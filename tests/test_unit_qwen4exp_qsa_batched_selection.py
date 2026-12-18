@@ -149,7 +149,7 @@ def test_prefill_chunk_forwards_the_runner_field() -> None:
 
     source = textwrap.dedent(
         inspect.getsource(
-            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps
+            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps
         )
     )
     call = next(
@@ -210,7 +210,8 @@ def test_per_row_fallback_survives_the_transport_change() -> None:
                     if isinstance(node, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == "direct_select"
                             for t in node.targets))
-    assert ast.unparse(decision) == "index_heads == 4 and index_dim == 128"
+    expected = ast.parse('not moving and index_heads == 4 and index_dim == 128', mode='eval')
+    assert ast.dump(decision) == ast.dump(expected.body)
 
 
 def test_cache_only_verifier_call_site_never_selects() -> None:

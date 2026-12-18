@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from hipengine.runtime.qwen4_exp_step_replay import VERIFY_CAPTURE, StepReplay, verify_replay_plan
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -60,6 +61,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_score_f32,
     qwen4_exp_qsa_score_rows_f32,
     qwen4_exp_qsa_topk_mask_rows_f32,
+    qwen4_exp_publish_selection,
     qwen4_exp_qsa_scatter_index_key_device_position_f32,
     qwen4_exp_qsa_scatter_index_keys_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
@@ -3462,14 +3464,21 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             stream=stream,
             runtime=active_runtime,
         )
-    index_state.append_rows(
-        scratch.index_k_projected.ptr,
-        start_position=start,
-        rows=count,
-        block_table_ptr=attention_state.block_table.ptr,
-        block_size=attention_state.block_size,
-        stream=stream,
-    )
+    moving = VERIFY_CAPTURE.get()
+    if moving:
+        for row in range(count):
+            index_state.append_device_position(
+                scratch.index_k_projected.ptr + row * index_dim * DType.FP32.itemsize,
+                position_ptr=metadata.positions.ptr + row * DType.INT64.itemsize,
+                block_table_ptr=attention_state.block_table.ptr,
+                block_size=attention_state.block_size, block_table_len=metadata.block_table_len,
+                stream=stream)
+    else:
+        index_state.append_rows(
+            scratch.index_k_projected.ptr, start_position=start, rows=count,
+            block_table_ptr=attention_state.block_table.ptr,
+            block_size=attention_state.block_size, stream=stream)
+
     qwen35_write_paged_kv_f32_batch_spans(
         scratch.key.ptr,
         scratch.value_projected.ptr,
@@ -3609,7 +3618,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             scratch.context.ptr,
             metadata.spans(start_row=0, rows=dense_rows, decode=True),
             dense_rows,
-            start + dense_rows,
+            min(index_state.dense_equivalent_limit, metadata.max_positions) if moving else start + dense_rows,
             attention_state.block_size,
             query_heads,
             kv_heads,
@@ -3621,20 +3630,27 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
         )
     sparse_rows = count - dense_rows
     if sparse_rows:
-        index_state.prepare_complete_blocks(
-            (start + count) // index_state.compression_ratio,
-            key_norm_weight_ptr=weights.index_k_norm_weight_ptr,
-            rotary_dim=index_rotary_dim,
-            theta=theta,
-            eps=eps,
-            stream=stream,
-        )
+        if moving:
+            for row in range(count):
+                qwen4_exp_qsa_pool_norm_rope_f32(
+                    index_state.raw_keys.ptr, index_state.member_indices.ptr,
+                    index_state.block_starts.ptr, weights.index_k_norm_weight_ptr,
+                    index_state.pooled_keys.ptr, metadata.score_blocks,
+                    index_state.compression_ratio, index_dim, index_rotary_dim, theta, eps,
+                    position_ptr=metadata.positions.ptr + row * DType.INT64.itemsize,
+                    stream=stream, runtime=active_runtime)
+        else:
+            index_state.prepare_complete_blocks(
+                (start + count) // index_state.compression_ratio,
+                key_norm_weight_ptr=weights.index_k_norm_weight_ptr,
+                rotary_dim=index_rotary_dim, theta=theta, eps=eps, stream=stream)
         mask_direct = False
         if batched_selection:
-            score_blocks = (start + count) // index_state.compression_ratio
+            # Replay scores a fixed plane. Device positions bound each row's top-k.
+            score_blocks = metadata.score_blocks if moving else (start + count) // index_state.compression_ratio
             if score_blocks > metadata.score_blocks:
                 raise ValueError("QSA score width exceeds prefill metadata capacity")
-            direct_select = index_heads == 4 and index_dim == 128
+            direct_select = not moving and index_heads == 4 and index_dim == 128
             sparse_query_ptr = (
                 scratch.index_query.ptr
                 + dense_rows * index_heads * index_dim * DType.FP32.itemsize
@@ -3721,21 +3737,20 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 if selected_count > metadata.selection_capacity:
                     raise ValueError("QSA selection exceeds prefill metadata capacity")
         last_row = count - 1
-        active_runtime.memcpy_async(
-            index_state.selected_positions.ptr,
-            metadata.selected_positions.ptr
-            + last_row * metadata.selection_capacity * DType.INT64.itemsize,
-            index_state.selected_positions.nbytes,
-            HipMemcpyKind.DEVICE_TO_DEVICE,
-            stream,
-        )
-        active_runtime.memcpy_async(
-            index_state.selected_count.ptr,
-            metadata.selected_counts.ptr + last_row * DType.INT32.itemsize,
-            DType.INT32.itemsize,
-            HipMemcpyKind.DEVICE_TO_DEVICE,
-            stream,
-        )
+        positions = metadata.selected_positions.ptr + last_row * metadata.selection_capacity * DType.INT64.itemsize
+        selected = metadata.selected_counts.ptr + last_row * DType.INT32.itemsize
+        if moving:
+            qwen4_exp_publish_selection(
+                index_state.selected_positions.ptr, positions, index_state.selected_count.ptr,
+                selected, index_state.selected_positions.nbytes // DType.INT64.itemsize,
+                stream=stream, runtime=active_runtime)
+        else:
+            active_runtime.memcpy_async(
+                index_state.selected_positions.ptr, positions, index_state.selected_positions.nbytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+            active_runtime.memcpy_async(
+                index_state.selected_count.ptr, selected, DType.INT32.itemsize,
+                HipMemcpyKind.DEVICE_TO_DEVICE, stream)
         if qsa_wmma:
             selected_offset = (
                 dense_rows * metadata.selection_capacity * DType.INT64.itemsize
@@ -11420,6 +11435,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._device_transaction_lease = False
         # Batched verify with per-row state capture (MTP): device buffers sized
         # for the largest block seen, and the block awaiting its commit.
+        self._verify_replay = None
         self._verify_rows_buffers: dict[str, DeviceBuffer] = {}
         self._verify_rows_capacity = 0
         self._pending_verify_block: tuple[Any, ...] | None = None
@@ -11723,6 +11739,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         allocation stage) is only dispatched once the layers are rebound.
         """
 
+        if getattr(self, '_verify_replay', None) is not None:
+            self._verify_replay.close()
+            self._verify_replay = None
         resident = self.resident
         self.gdn_bindings = {
             layer: bind_qwen4_exp_gdn_layer(resident, layer)
@@ -12026,6 +12045,9 @@ class Qwen4ExpGGUFResidentModelRunner:
             "ple_out": rows * cfg.residual_width * DType.FP32.itemsize,
             "argmax_ids": rows * DType.INT64.itemsize,
         }
+        if self._verify_replay is not None:
+            self._verify_replay.close()
+            self._verify_replay = None
         for buffer in self._verify_rows_buffers.values():
             free(buffer, runtime=self.runtime)
         self._verify_rows_buffers = {}
@@ -13031,6 +13053,38 @@ class Qwen4ExpGGUFResidentModelRunner:
                 nbytes=staged.nbytes,
                 wall_ns=time.perf_counter_ns() - ple_h2d_started,
             )
+        def layers(stream):
+            return self._prefill_layer_steps(start, count, q4_dp4a_enabled, q4_dp4a_layers,
+                                             rope_positions_ptr, defer_decode_position, yield_layers, stream)
+
+        plan = None
+        if (not yield_layers and defer_decode_position and rope_positions_ptr is None
+                and _GDN_STATE_ROWS_CAPTURE.get() is not None and _VERIFY_Q5K_GATE.get()):
+            plan = verify_replay_plan(self, start, count)
+        if plan is None:
+            residual_ptr = yield from layers(0)
+        else:
+            sparse, transport = plan
+            owner = self._verify_replay
+            if owner is None or owner.options['transport'] != transport:
+                if owner is not None:
+                    owner.close()
+                owner = self._verify_replay = StepReplay(self.runtime, self.backend, transport)
+            policy = (self.prefill_residual.ptr, _VERIFY_GR_DECODE_ROWS.get(), q4_dp4a_decision,
+                      self.qsa_flash_prefill_policy)
+            residual_ptr = owner.verify(self, start, count, sparse, policy, layers)
+        if yield_layers:
+            # Final hidden readback and head projection run outside the last layer window.
+            self.runtime.device_synchronize()
+            yield 'prefill_layers_complete'
+            invalidate_f16_mirror()
+        hidden_seeds = self._read_hidden_seed_rows(residual_ptr, count) if capture_hidden_seeds else None
+        self.position += count
+        return residual_ptr + (count - 1) * cfg.residual_width * DType.BF16.itemsize, hidden_seeds
+
+    def _prefill_layer_steps(self, start, count, q4_dp4a_enabled, q4_dp4a_layers,
+                             rope_positions_ptr, defer_decode_position, yield_layers, stream):
+        cfg = self.config
         residual_ptr = self.prefill_residual.ptr
         gdn_conv_row_bytes = (
             (2 * cfg.gdn_group_count * cfg.gdn_state_size + cfg.gdn_inner_size)
@@ -13053,7 +13107,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             if pending_write is not None:
                 _qwen4_exp_gr_flush_write(
                     pending_write, output_ptr, count, cfg.residual_branch_count,
-                    cfg.hidden_size, stream=0, runtime=self.runtime)
+                    cfg.hidden_size, stream=stream, runtime=self.runtime)
                 pending_write = None
 
         for layer, kind in enumerate(cfg.layer_types):
@@ -13093,7 +13147,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     hidden=cfg.hidden_size,
                     conv_kernel=cfg.ple_conv_kernel,
                     dilation=cfg.ple_ngram_size,
-                    runtime=self.runtime,
+                    runtime=self.runtime, stream=stream,
                 ).ptr
             if kind == "gdn":
                 binding = self.gdn_bindings[layer]
@@ -13132,7 +13186,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     pending_write=pending_write,
-                    defer_write=deferred,
+                    defer_write=deferred, stream=stream,
                     prefill_variant=self.gdn_prefill_variant,
                     gdn_decode_rowsplit=self.gdn_decode_rowsplit,
                     gdn_colwarps_prefill=self.gdn_colwarps_prefill,
@@ -13258,30 +13312,11 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     pending_write=pending_write,
-                    defer_write=deferred,
+                    defer_write=deferred, stream=stream,
                 ).ptr
             pending_write = deferred[0] if deferred else None
         flush_pending(residual_ptr)
-        if yield_layers:
-            # Keep final hidden readback, head projection and batch import out
-            # of the last layer's decode-stall window, even when that tail used
-            # less than the target time share.
-            self.runtime.device_synchronize()
-            yield "prefill_layers_complete"
-            invalidate_f16_mirror()
-        hidden_seeds = (
-            self._read_hidden_seed_rows(residual_ptr, count)
-            if capture_hidden_seeds
-            else None
-        )
-        self.position += count
-        return (
-            residual_ptr
-            + (count - 1)
-            * cfg.residual_width
-            * DType.BF16.itemsize,
-            hidden_seeds,
-        )
+        return residual_ptr
 
     def prefill_serial(
         self,
@@ -13598,6 +13633,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, "layer_graph_cache", None) is not None:
             self.layer_graph_cache.close()
             self.layer_graph_cache = None
+        if getattr(self, '_verify_replay', None) is not None:
+            self._verify_replay.close()
+            self._verify_replay = None
         if self._target_verify_output is not None:
             self._target_verify_output.close()
             self._target_verify_output = None

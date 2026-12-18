@@ -151,7 +151,7 @@ def test_layer_defaults_to_the_exact_bulk_owner(
 def test_prefill_chunk_forwards_the_runner_field() -> None:
     source = textwrap.dedent(
         inspect.getsource(
-            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps
+            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps
         )
     )
     call = next(

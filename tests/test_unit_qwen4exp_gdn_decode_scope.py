@@ -71,7 +71,7 @@ def test_unbound_defaults_to_strict(function):
 
 
 @pytest.mark.parametrize("function", [runtime.Qwen4ExpGGUFResidentModelRunner.step,
-                                     runtime.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps,
+                                     runtime.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps,
                                      runtime.run_qwen4_exp_gdn_layer])
 def test_every_scalar_gdn_call_forwards_owner(function):
     calls = [node for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function))))

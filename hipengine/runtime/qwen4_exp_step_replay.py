@@ -5,10 +5,40 @@ kernels only reference runner-owned allocations, never a request's host data.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from hipengine.core.pm4.transport import (
     create_graph_submission, create_graph_submission_context, resolve_submission_transport_factory,
     select_submission_transport,
 )
+
+
+VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=False)
+
+
+def verify_replay_plan(runner, start, rows):
+    """Require a fixed layer schedule, contiguous appends and no pooling backlog."""
+    policy = runner.qsa_flash_prefill_policy
+    if (rows not in (3, 4) or runner.mixed_taps or not runner.qsa_batched_selection
+            or not getattr(policy, 'split_sparse', False) or not runner.index_states
+            or runner.config.attention_head_count != 16):
+        return None
+    sparse = start >= runner.index_states[0].dense_equivalent_limit
+    # Flash gathers into scratch sized to the host context at capture time.
+    if not sparse and policy.enabled:
+        return None
+    for ix in runner.index_states:
+        if (ix.closed or ix.count != start or sparse != (start >= ix.dense_equivalent_limit)
+                or (not sparse and start + rows > ix.dense_equivalent_limit)):
+            return None
+        if sparse and (ix.pooled_count != start // ix.compression_ratio
+                       or runner.qsa_prefill_metadata.score_blocks > ix.capacity // ix.compression_ratio):
+            return None
+    transport = select_submission_transport(default_transport='pm4')
+    if transport == 'hipgraph':
+        return None
+    resolve_submission_transport_factory(runner.backend, transport)
+    return sparse, transport
 
 
 def create_step_replay(batch):
@@ -53,6 +83,7 @@ class StepReplay:
         self.context = None
         self.stream = None
         self.entries = {}
+        self.outputs = {}
         self.captures = self.replays = 0
 
     def run(self, indices, position, sparse, policy, execute):
@@ -68,7 +99,7 @@ class StepReplay:
                 try:
                     for ix in indices:
                         ix.capture_step = True
-                    execute(self.stream)
+                    output = execute(self.stream)
                 finally:
                     for ix in indices:
                         ix.capture_step = False
@@ -76,13 +107,14 @@ class StepReplay:
                 submission = create_graph_submission(
                     **self.options, graph=graph, stream=self.stream, submission_context=self.context)
                 self.entries[key] = submission
+                self.outputs[key] = output
             finally:
                 if graph:
                     self.runtime.graph_destroy(graph)
             # Capture advanced the host mirrors but did not execute any kernels.
             submission.launch(0)
             self.captures += 1
-            return
+            return output
 
         self.entries[key].launch(0)
         # Never retry an issued native step: the runner poisons the slot on
@@ -93,11 +125,36 @@ class StepReplay:
                 ix.reuse_attention_positions_after_append()
                 ix.pooled_count_host[0] = (position + 1) // ix.compression_ratio
         self.replays += 1
+        return self.outputs[key]
+
+    def verify(self, runner, start, rows, sparse, policy, layers):
+        """Rebind the position planes; only capture traverses the Python layers."""
+        runner.qsa_prefill_metadata.set_contiguous(start, rows)
+
+        def execute(stream):
+            token = VERIFY_CAPTURE.set(True)
+            try:
+                steps = layers(stream)
+                try:
+                    next(steps)
+                except StopIteration as done:
+                    return done.value
+                raise RuntimeError('verification cannot yield between layers')
+            finally:
+                VERIFY_CAPTURE.reset(token)
+
+        result = self.run((), start, sparse, (rows, policy), execute)
+        for ix in runner.index_states:
+            ix.count = start + rows
+            if sparse:
+                ix.pooled_count = ix.count // ix.compression_ratio
+        return result
 
     def close(self):
         for key in list(self.entries):
             self.entries[key].close()
             del self.entries[key]
+            del self.outputs[key]
         if self.context is not None:
             self.context.close()
             self.context = None

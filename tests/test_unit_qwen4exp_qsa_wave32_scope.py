@@ -235,7 +235,7 @@ def test_the_runner_call_sites_forward_the_field() -> None:
     """c1 decode and the prefill chunk path read the runner's own decision."""
 
     forwarded = []
-    for name in ("step", "_prefill_chunk_steps"):
+    for name in ("step", "_prefill_layer_steps"):
         source = textwrap.dedent(
             inspect.getsource(
                 getattr(runner_module.Qwen4ExpGGUFResidentModelRunner, name)))
@@ -245,7 +245,7 @@ def test_the_runner_call_sites_forward_the_field() -> None:
         assert isinstance(value, ast.Attribute), (name, ast.dump(calls[0]))
         assert value.attr == FIELD, name
         forwarded.append(name)
-    assert forwarded == ["step", "_prefill_chunk_steps"]
+    assert forwarded == ["step", "_prefill_layer_steps"]
 
 
 def test_the_attention_is_never_inside_the_captured_moe_graph() -> None:

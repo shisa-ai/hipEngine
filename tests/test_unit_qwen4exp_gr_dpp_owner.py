@@ -277,7 +277,8 @@ def test_the_runner_module_has_no_reader_for_the_retired_key() -> None:
 
 
 def _calls_named(source: str, names) -> list[ast.Call]:
-    tree = ast.parse(inspect.cleandoc(source))
+    import textwrap
+    tree = ast.parse(textwrap.dedent(source))
     return [
         node
         for node in ast.walk(tree)
@@ -401,7 +402,7 @@ def test_the_layers_take_the_owner_with_the_parent_default(
 
 
 def test_the_runner_forwards_its_own_decision() -> None:
-    for name in ("step", "_prefill_chunk_steps"):
+    for name in ("step", "_prefill_layer_steps"):
         source = inspect.getsource(
             getattr(runner_module.Qwen4ExpGGUFResidentModelRunner, name))
         calls = _calls_named(source, LAYERS)

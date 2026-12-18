@@ -20,6 +20,12 @@ __device__ inline int64_t qwen4_exp_mrope_position(
   return positions[static_cast<int64_t>(axis) * rows + row];
 }
 
+__global__ void publish_selection(int64_t* out, const int64_t* positions,
+                                  int32_t* count, const int32_t* selected, int capacity) {
+  for (int j = threadIdx.x; j < capacity; j += 256) out[j] = positions[j];
+  if (!threadIdx.x) *count = *selected;
+}
+
 __global__ void qsa_scatter_index_key_device_position_f32_kernel(
     const float* __restrict__ source,
     float* __restrict__ destination,
@@ -2554,6 +2560,13 @@ extern "C" int hipengine_qwen4_exp_qsa_scatter_index_keys_f32(
       static_cast<const int32_t*>(block_table), start_position, rows,
       block_size, index_dim);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_publish_selection(
+    int64_t* out, const int64_t* positions, int32_t* count,
+    const int32_t* selected, int capacity, hipStream_t stream) {
+  publish_selection<<<1, 256, 0, stream>>>(out, positions, count, selected, capacity);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_qwen4_exp_qsa_scatter_index_key_device_position_f32(

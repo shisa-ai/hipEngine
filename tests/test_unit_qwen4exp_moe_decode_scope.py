@@ -60,7 +60,7 @@ def test_scope_restores_after_failure_and_preserves_peer():
     runtime.run_qwen4_exp_moe, runtime.run_qwen4_exp_dense_qsa_layer,
     runtime.run_qwen4_exp_qsa_prefill_layer, runtime.run_qwen4_exp_gdn_layer,
     runtime.Qwen4ExpGGUFResidentModelRunner.step,
-    runtime.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps,
+    runtime.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps,
     batch.run_qwen4_exp_batch_gdn_layer, batch.run_qwen4_exp_batch_qsa_layer,
     batch._run_layer_ffn, batch.Qwen4ExpGGUFBatchRunner._execute_layers,
 ])

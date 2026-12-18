@@ -1086,6 +1086,17 @@ def qwen4_exp_qsa_scatter_index_keys_f32(
     )
 
 
+def qwen4_exp_publish_selection(out, positions, count, selected, capacity, *, stream, runtime):
+    """Publish the final row in a kernel-only graph (no memcpy nodes)."""
+    if min(out, positions, count, selected) <= 0 or not 0 < capacity < 2**31 - 256:
+        raise ValueError('invalid QSA selection pointers or capacity')
+    fn = signed_kernel_fn(
+        build_qwen4_exp_qsa(load=True), 'hipengine_qwen4_exp_publish_selection',
+        (ctypes.c_void_p,) * 4 + (ctypes.c_int, ctypes.c_void_p), ctypes.c_int,
+    )
+    _check_launch(runtime, fn(out, positions, count, selected, capacity, stream))
+
+
 def qwen4_exp_qsa_scatter_index_key_device_position_f32(
     source_ptr: int,
     destination_ptr: int,

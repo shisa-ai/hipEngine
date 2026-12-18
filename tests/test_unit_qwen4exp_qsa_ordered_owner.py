@@ -567,7 +567,7 @@ def test_the_prefill_route_keeps_its_own_selection() -> None:
         assert FIELD not in parameters, name
     source = textwrap.dedent(
         inspect.getsource(
-            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps))
+            runner_module.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps))
     calls = _calls_named(source, (PREFILL_LAYER,))
     assert len(calls) == 1
     assert _keyword(calls[0], FIELD) is None

@@ -618,7 +618,7 @@ def test_the_runner_defaults_to_the_unbound_parent():
 def test_the_prefill_chunk_forwards_the_runner_field():
     source = textwrap.dedent(
         inspect.getsource(
-            runtime.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps
+            runtime.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps
         )
     )
     call = next(

@@ -74,7 +74,7 @@ def test_campaign_binds_and_restores_runner_without_writing_env(package, selecte
 
 def test_prefill_layer_and_runner_forward_choice_but_decode_does_not_read_it():
     layer = inspect.getsource(module.run_qwen4_exp_qsa_prefill_layer)
-    prefill = inspect.getsource(module.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps)
+    prefill = inspect.getsource(module.Qwen4ExpGGUFResidentModelRunner._prefill_layer_steps)
     mixer = inspect.getsource(module.run_qwen4_exp_qsa_prefill_token_mixer)
     assert "h256_mode=h256_mode" in layer
     assert "h256_mode=self.qsa_h256_prefill_mode" in prefill
