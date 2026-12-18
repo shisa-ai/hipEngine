@@ -49,7 +49,10 @@ def test_loom_experts(hip_test_target_arch, layer, rows, g, d):
         stack.callback(lib.close)
         op = resolve(backend=lib.backend, layer='moe_routed', quant=f'gguf_q{g}_k+gguf_q{d}_k', variant=VARIANT)
         tasks, mid, out = device(TASK_BYTES), device(count * 512 * 2), device(count * 2048 * 2)
-        op(device(x), device(ids), tasks, *map(device, weights), mid, out, rows, library=lib)
+        dx = device(x)
+        op(dx, device(ids), tasks, *map(device, weights), mid, out, rows, library=lib)
+        # Preconversion must not overwrite the input used by other projections.
+        np.testing.assert_array_equal(read(dx, x.shape, 'u2'), x)
         records = read(tasks, TASK_BYTES // 4, 'i4')
         assert 0 < records[0] <= 512
         lanes = []

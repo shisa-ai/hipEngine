@@ -1,6 +1,6 @@
 // hipEngine: inline dependencies, consume int64 expert IDs and retain prefill roots. See NOTICE.txt.
 // Qwen4-35B-A3B Config-Driven Routed MoE Prefill Kernels (gfx1151, RDNA3):
-//   - @q4_moe_gate_q4k / @q4_moe_gate_q5k: [M x H] -> [M*K x FFN] (Q4_K L0..23, Q5_K L24..39)
+//   - @q4_moe_gate_f16_q4k / @q4_moe_gate_f16_q5k: [M x H] -> [M*K x FFN] (Q4_K L0..23, Q5_K L24..39)
 //     Direct f32->f16 hidden publication (no redundant f32->bf16->f32->f16 round-trip = 8x tighter hidden!).
 //   - @q4_moe_down_q5k: [M*K x FFN] -> [M*K x H] (NEW Q5_K Down, L0..15, K=512 = 2 superblocks!)
 //   - @q4_moe_down_q6k: [M*K x FFN] -> [M*K x H] (NEW Q6_K Down, L16..39, K=512 = 2 superblocks!)
@@ -1819,7 +1819,7 @@ kernel.def target(@q4_moe_w32) @q4_expert_routes(%active_rows: index) {
 
 // Persistent prefill entry kernels (0 WGs when active_rows == 0; 1024 WGs when active_rows > 0!)
 // Default: f32_deq=true for Q4_K/Q5_K (3.82x tighter weight accuracy vs Qwen3.8 Push #4!) + w32 Q6_K!
-kernel.def target(@q4_moe_w32) @q4_moe_gate_q4k(%active_rows: index) {
+kernel.def target(@q4_moe_w32) @q4_moe_gate_f16_q4k(%active_rows: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
@@ -1843,11 +1843,11 @@ kernel.def target(@q4_moe_w32) @q4_moe_gate_q4k(%active_rows: index) {
   kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
 } launch(%input: buffer, %tasks: buffer, %gate: buffer, %up: buffer, %output: buffer) {
   %f = scalar.constant false : i1 %tr = scalar.constant true : i1
-  func.call @q4_moe_gate_qk(%f, %tr, %f, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  func.call @q4_moe_gate_f16_qk(%f, %tr, %f, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
-kernel.def target(@q4_moe_w32) @q4_moe_gate_q5k(%active_rows: index) {
+kernel.def target(@q4_moe_w32) @q4_moe_gate_f16_q5k(%active_rows: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
@@ -1872,7 +1872,7 @@ kernel.def target(@q4_moe_w32) @q4_moe_gate_q5k(%active_rows: index) {
 } launch(%input: buffer, %tasks: buffer, %gate: buffer, %up: buffer, %output: buffer) {
   %tr = scalar.constant true : i1
   %fl = scalar.constant false : i1
-  func.call @q4_moe_gate_qk(%tr, %tr, %fl, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  func.call @q4_moe_gate_f16_qk(%tr, %tr, %fl, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 

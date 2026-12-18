@@ -5,6 +5,20 @@ from unittest.mock import Mock
 from hipengine.runtime import qwen4_exp_runner as rr
 
 
+def test_preconvert_reuses_down_output_until_gate_finishes(monkeypatch):
+    from hipengine.kernels.hip_gfx1100.quant import loom_experts as ex
+
+    events = []
+    def kernel(name):
+        return NS(root=name, launch=lambda args, **kw: events.append((name, tuple(args), kw['stream'])))
+    lib = NS(route=kernel('routes'), gates={4: kernel('gate')}, downs={5: kernel('down')},
+             spans=NS(ptr=100), runtime=object())
+    monkeypatch.setattr(ex, 'bf16_to_fp16', lambda *args, **kw: events.append(('cast', args, kw['stream'])))
+    ex._run(4, 5, 1, 2, 3, 4, 5, 6, 7, 8, 513, library=lib, stream=9)
+    assert events == [('routes', (100 + 512 * 12, 2, 3), 9), ('cast', (1, 8, 513 * 2048), 9),
+                      ('gate', (8, 3, 4, 5, 7), 9), ('down', (7, 3, 6, 8), 9)]
+
+
 def test_routed_loom_selection(monkeypatch):
     rt = object()
     owner = NS(loom_q8_enabled=True, backend='hip_gfx1100', runtime=rt)

@@ -9,6 +9,7 @@ from hipengine.core.memory import copy_host_to_device, free, malloc
 from hipengine.kernels import launch_census
 from hipengine.kernels.backends import hip_target_arch_for_backend
 from hipengine.kernels.registry import KernelKey, register
+from ..convert.cast import bf16_to_fp16
 
 VARIANT = 'loom_routed_f16'
 # Each expert may contribute a partial tile in addition to full 128-route tiles.
@@ -31,7 +32,7 @@ class LoomExperts:
                 return stack.enter_context(LoomKernel(path, root, runtime=runtime))
 
             self.route = load('q4_expert_routes')
-            self.gates = {q: load(f'q4_moe_gate_q{q}k') for q in (4, 5)}
+            self.gates = {q: load(f'q4_moe_gate_f16_q{q}k') for q in (4, 5)}
             self.downs = {q: load(f'q4_moe_down_q{q}k_prefill') for q in (5, 6)}
             spans = (ct.c_int32 * (4096 * 3))(*(v for i in range(1, 4097) for v in (i, 1, i)))
             self.spans = malloc(ct.sizeof(spans), runtime=runtime)
@@ -53,7 +54,10 @@ def _run(g, d, x, ids, tasks, gate, up, down, intermediate, output, rows, *, lib
                       block=(threads, 1, 1), stream=stream)
 
     launch(library.route, 1, 1024, library.spans.ptr + (rows - 1) * 12, ids, tasks)
-    launch(library.gates[g], _RECORDS * 8, 256, x, tasks, gate, up, intermediate)
+    # Convert once per token, not once per expert and column tile. The down
+    # output has top_k times the required space and is idle until gate finishes.
+    bf16_to_fp16(x, output, rows * 2048, stream=stream, runtime=library.runtime)
+    launch(library.gates[g], _RECORDS * 8, 256, output, tasks, gate, up, intermediate)
     launch(library.downs[d], _RECORDS * 16, 256, intermediate, tasks, down, output)
 
 
