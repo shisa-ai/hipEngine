@@ -37,8 +37,19 @@ def test_gdn_verify_inputs_admission(monkeypatch, rows):
             assert select(*args) is None
 
 
+def test_gfx1100_registers_exact_coefficient_pair():
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import qwen4_gdn_coeff_pair_f32
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels()
+    assert runner.resolve(backend='hip_gfx1100', layer='linear_pair', quant='f32',
+                          variant=runner.QWEN4_GDN_COEFF_PAIR_VARIANT) is qwen4_gdn_coeff_pair_f32
+
+
 @pytest.mark.parametrize('rows,k,n,layout,registered,expected', [
     (1, 2048, 32, 'dense_f32', True, True),
+    (511, 2048, 32, 'dense_f32', True, False),
+    (512, 2048, 32, 'dense_f32', True, True),
     (777, 2048, 32, 'dense_f32', True, True),
     (4096, 2048, 32, 'dense_f32', True, True),
     (4097, 2048, 32, 'dense_f32', True, False),

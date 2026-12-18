@@ -20,6 +20,8 @@ def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
     for layer, quant, variant, launch in (
         ('gdn_inputs', 'gguf_q8_0', k.GDN_VERIFY_INPUTS_VARIANT,
          k.qwen4_exp_gdn_verify_inputs),
+        ('linear_pair', 'f32', dense.QWEN4_GDN_COEFF_PAIR_VARIANT,
+         dense.qwen4_gdn_coeff_pair_f32),
         ('linear_pair', 'gguf_q8_0', k.SHARED_VERIFY_GATE_VARIANT,
          k.qwen4_exp_shared_verify_gate),
         ('gr_decode', 'gguf_q8_0', k.GR_DOWN_K256_COL2_DPP_VARIANT,
