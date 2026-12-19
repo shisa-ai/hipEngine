@@ -135,6 +135,8 @@ class BulkFullAttentionSelectors:
     head_major_buffers: Callable[..., tuple[object, object, int] | None]
     paged_kv_copy_resolve: Callable[..., Callable[..., None] | None]
     ensure_split_rows: Callable[[int], BulkFullAttentionSplitView]
+    # Native WMMA flash prefill for the 16/2/256 head-major geometry.
+    flash_prefill_wmma_fn: Callable[..., None] | None = None
     # Owner-resolved Q8T16 broad-rowtile policy for this call's row width.
     # ``None`` keeps the ambient/session resolver.
     q8_t16_rowtile_all: bool | None = None
@@ -452,6 +454,89 @@ def run_full_attention_prefill_attn_rows(
             "paged_max_context_len must be positive and within the prefill scratch capacity"
         )
 
+    # Native WMMA flash prefill uses the same head-major BF16 scratch as the
+    # AOTriton route. Convert the query first, then resolve the shared
+    # head-major copy and buffers so both accelerated routes share one copy.
+    # Short prompt-tail rows also use it instead of the scalar native kernel.
+    wmma_fn = selectors.flash_prefill_wmma_fn
+    wmma_geometry = (
+        (cfg.head_count, cfg.head_count_kv, cfg.key_length) == (16, 2, 256)
+        and paged_max_context_len is None
+    )
+    wmma_candidate = bool(
+        not direct_int8_prefill
+        and wmma_fn is not None
+        and wmma_geometry
+        and views.full_query_bf16 is not None
+        and views.full_attn_bf16 is not None
+    )
+    if wmma_candidate or (use_aotriton and not direct_int8_prefill):
+        # Convert FP32 query to BF16 for the accelerated attention routes.
+        f32_to_bf16(
+            views.full_query.ptr,
+            views.full_query_bf16.ptr,
+            rows * geometry.q_width,
+            stream=stream,
+            library=cast_library,
+            runtime=runtime,
+        )
+    head_major_buffers = None
+    head_major_key = None
+    head_major_value = None
+    head_major_capacity = 0
+    copy_head_major = None
+    kv_key_ptr = views.key_cache.ptr
+    kv_value_ptr = views.value_cache.ptr
+    kv_strides = (geometry.kv_width * end, cfg.key_length, geometry.kv_width, 1)
+    if wmma_candidate or (use_aotriton and not direct_int8_prefill):
+        head_major_buffers = selectors.head_major_buffers(
+            views,
+            context_len=end,
+        )
+        if head_major_buffers is not None:
+            head_major_key, head_major_value, head_major_capacity = head_major_buffers
+            copy_variant = (
+                "head_major_dense_prefix_spans"
+                if views.head_major_kv_dense_prefix
+                else "head_major_spans"
+            )
+            copy_head_major = selectors.paged_kv_copy_resolve(
+                backend=backend,
+                layer="paged_kv_copy",
+                quant="bf16",
+                variant=copy_variant,
+                missing="none",
+            )
+    use_wmma_flash = bool(
+        wmma_candidate
+        and head_major_buffers is not None
+        and copy_head_major is not None
+    )
+    if use_wmma_flash or (use_aotriton and not direct_int8_prefill):
+        if copy_head_major is not None:
+            copy_head_major(
+                views.key_cache.ptr,
+                views.value_cache.ptr,
+                head_major_key.ptr,
+                head_major_value.ptr,
+                views.prefill_spans,
+                end,
+                head_major_capacity,
+                views.block_size,
+                cfg.head_count_kv,
+                cfg.key_length,
+                stream=stream,
+                library=kv_write_library,
+                runtime=runtime,
+            )
+            kv_key_ptr = head_major_key.ptr
+            kv_value_ptr = head_major_value.ptr
+            kv_strides = (
+                geometry.kv_width * head_major_capacity,
+                cfg.key_length * head_major_capacity,
+                cfg.key_length,
+                1,
+            )
     if direct_int8_prefill:
         # Direct INT8 leaves consume an FP16 gate; GGUF projections and qgate
         # splitting produce BF16. This row-local buffer is dead after attention,
@@ -564,69 +649,37 @@ def run_full_attention_prefill_attn_rows(
                 library=paged_attn_library,
                 runtime=runtime,
             )
+    elif use_wmma_flash:
+        wmma_fn(
+            views.full_query_bf16.ptr,
+            head_major_key.ptr,
+            head_major_value.ptr,
+            views.full_attn_bf16.ptr,
+            rows=rows,
+            start=start,
+            capacity=head_major_capacity,
+            num_q_heads=cfg.head_count,
+            num_kv_heads=cfg.head_count_kv,
+            head_dim=cfg.key_length,
+            scale=cfg.key_length ** -0.5,
+            stream=stream,
+            runtime=runtime,
+        )
+        qwen35_full_attn_gate_mul_bf16_to_bf16(
+            views.full_attn_bf16.ptr,
+            views.full_gate.ptr,
+            views.full_gated.ptr,
+            rows * cfg.head_count * cfg.key_length,
+            stream=stream,
+            library=paged_attn_library,
+            runtime=runtime,
+        )
     elif use_aotriton:
         aotriton_library = selectors.aotriton_prefill_library()
 
         # Keep pre/post work on the caller stream. Only the high-scratch
         # AOTriton dispatch moves to the event-linked isolated queue.
         aotriton_stream = stream
-
-        # Convert FP32 query to BF16 for AOTriton
-        f32_to_bf16(
-            views.full_query.ptr,
-            views.full_query_bf16.ptr,
-            rows * geometry.q_width,
-            stream=stream,
-            library=cast_library,
-            runtime=runtime,
-        )
-
-        kv_key_ptr = views.key_cache.ptr
-        kv_value_ptr = views.value_cache.ptr
-        kv_strides = (geometry.kv_width * end, cfg.key_length, geometry.kv_width, 1)
-        head_major_buffers = selectors.head_major_buffers(
-            views,
-            context_len=end,
-        )
-        if head_major_buffers is not None:
-            head_major_key, head_major_value, head_major_capacity = head_major_buffers
-            copy_variant = (
-                "head_major_dense_prefix_spans"
-                if views.head_major_kv_dense_prefix
-                else "head_major_spans"
-            )
-            copy_head_major = selectors.paged_kv_copy_resolve(
-                backend=backend,
-                layer="paged_kv_copy",
-                quant="bf16",
-                variant=copy_variant,
-                missing="none",
-            )
-            if copy_head_major is not None:
-                copy_head_major(
-                    views.key_cache.ptr,
-                    views.value_cache.ptr,
-                    head_major_key.ptr,
-                    head_major_value.ptr,
-                    views.prefill_spans,
-                    end,
-                    head_major_capacity,
-                    views.block_size,
-                    cfg.head_count_kv,
-                    cfg.key_length,
-                    stream=stream,
-                    library=kv_write_library,
-                    runtime=runtime,
-                )
-                kv_key_ptr = head_major_key.ptr
-                kv_value_ptr = head_major_value.ptr
-                kv_strides = (
-                    geometry.kv_width * head_major_capacity,
-                    cfg.key_length * head_major_capacity,
-                    cfg.key_length,
-                    1,
-                )
-
         k_tensor = aotriton_tensor4(
             kv_key_ptr,
             (1, cfg.head_count_kv, end, cfg.key_length),

@@ -107,6 +107,13 @@ from hipengine.kernels.hip_gfx1100.attention.aotriton_wrap import (
     plan_aotriton_wrap_build,
     register_aotriton_wrap_kernels,
 )
+from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+    build_flash_prefill_wmma,
+    flash_prefill_wmma_admits,
+    plan_flash_prefill_wmma_build,
+    qwen35_flash_prefill_wmma_bf16_head_major,
+    register_flash_prefill_wmma_kernels,
+)
 from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     build_qwen35_paged_kv_write,
     plan_qwen35_paged_kv_write_build,
@@ -278,6 +285,11 @@ __all__ = [
     "qwen35_write_paged_kv_mixed_value_fp16_prompt_spans",
     "qwen35_write_paged_kv_mixed_value_fp16_spans",
     "register_aotriton_wrap_kernels",
+    "build_flash_prefill_wmma",
+    "flash_prefill_wmma_admits",
+    "plan_flash_prefill_wmma_build",
+    "qwen35_flash_prefill_wmma_bf16_head_major",
+    "register_flash_prefill_wmma_kernels",
     "register_dms_compact_kernels",
     "register_laguna_kv_attention_kernels",
     "register_moonshine_attention_kernels",

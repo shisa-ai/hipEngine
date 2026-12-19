@@ -101,6 +101,7 @@ Paths below refer to the HIP source families unless a backend is named.
 | `activation_quant`, `weight_pack` | `quant/gguf_*` | Prepare packed projection operands. |
 | `paged_kv_write`, `paged_kv_copy` | `attention/paged_kv_write` | Update paged caches. |
 | `full_attn_*`, `paged_attn_*` | `attention/paged_attn_decode` | Compute attention. PARO's `bf16_context_batch_c1_exact_paro_spans` selects the c1-exact body on both HIP backends; the shared `bf16_context_batch_c1_exact_spans` selects c1-exact on gfx1100 and fixed256 on gfx1151 for GGUF. |
+| `full_attn_prefill` / `gguf_qwen35` / `flash_prefill_wmma_bf16_head_major` | `attention/flash_prefill_wmma` | 16 Q / 2 KV head, D256 causal prefill on gfx11 WMMA. Four wave pairs pack two query tokens and all eight GQA heads into 16 rows; each pair splits D256 into two 128-dim waves that exchange QK partials in LDS, run online softmax in FP32 and accumulate FP32 PV output. Reads the contiguous head-major BF16 KV scratch and serves both long chunks and short prompt-tail rows. |
 | `dms_*` | `attention/dms_compact*` | Maintain and attend over compact caches. |
 | `linear_attn_*conv_*`, `gdn_*recurrent*` | `linear_attn/` | Update convolutional and recurrent state. |
 | `qsa_*` | `attention/qwen4_exp_qsa` | Select blocks and compute sparse attention. |

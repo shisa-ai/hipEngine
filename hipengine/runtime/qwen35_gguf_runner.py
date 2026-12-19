@@ -806,6 +806,17 @@ def _bulk_full_attention_selectors(
         paged_kv_copy_resolve=resolve,
         ensure_split_rows=ensure_split_rows,
         q8_t16_rowtile_all=q8_t16_rowtile_all,
+        flash_prefill_wmma_fn=(
+            resolve(
+                backend=runner.backend,
+                layer="full_attn_prefill",
+                quant="gguf_qwen35",
+                variant="flash_prefill_wmma_bf16_head_major",
+                missing="none",
+            )
+            if getattr(runner, "backend", None) is not None
+            else None
+        ),
     )
 
 
