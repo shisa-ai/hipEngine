@@ -172,6 +172,11 @@ GGUF_PRIVATE_C1_DECODE_SCRATCH_ARENA_POLICIES = {
 # every size.
 GGUF_GDN_PREFILL_AUTO_MODE = "chain_rowsplit"
 GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS = 8192
+# Dedicated scratch holds both the cluster8 and direct scale planes. Only
+# single-slot production prompts switch; verification keeps the base route.
+GGUF_BF16_C1_PROMPT_GDN_ROWSPLIT = frozenset({
+    (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M"),
+})
 # Qwen3.5-0.8B has one V head per K head and only 64 exact-LDS32 blocks at
 # pp512. Complete 18-prompt semantic/decode gates and paired full-engine screens
 # admit the existing Vulkan-shaped cluster8 recurrence only for the listed
@@ -1637,6 +1642,7 @@ __all__ = [
     "GGUF_C2_PACKED_PREFILL_MAX_ROWS",
     "GGUF_COMPACT_WMMA_NO_READ_MAX_SELECTED_ROWS",
     "GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY",
+    "GGUF_BF16_C1_PROMPT_GDN_ROWSPLIT",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS_BY_KV_STORAGE",
     "GGUF_DECODE_GRAPH_SUBMISSION_POLICIES",

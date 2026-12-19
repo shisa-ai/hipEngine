@@ -24119,6 +24119,20 @@ class Qwen35GGUFResidentSession:
             for slot_index in range(len(session_tuple))
         ]
 
+    def _packed_prompt_gdn_scratch(self, scratch):
+        """Select the frozen prompt variant without changing shared verifier state."""
+        if not getattr(scratch, "gdn_c1_prompt_rowsplit", False):
+            return scratch
+        owner = getattr(self, "_resident_batch_owner", None) or self
+        if (
+            scratch.gdn_active_segments != 1
+            or owner.max_batch_size != 1
+            or self.kv_storage_dtype != DType.BF16
+            or not getattr(self.launch_decision_owner, "production", False)
+        ):
+            return scratch
+        return replace(scratch, gdn_effective_mode="chain_rowsplit")
+
     def _prefill_batch_native_single_slab(
         self,
         prompt_token_ids: list[list[int] | tuple[int, ...]] | tuple[list[int] | tuple[int, ...], ...],
@@ -24413,6 +24427,8 @@ class Qwen35GGUFResidentSession:
             copy_kv=not slot_local_full_prefill,
         )
         packed_scratch = packed_scratch_base.for_packed_verify_layout(layout, runtime=runtime, stream=stream)
+        if not return_hidden_seeds and not any(sink is not None for sink in sink_tuple):
+            packed_scratch = self._packed_prompt_gdn_scratch(packed_scratch)
         linear_state_plan = _packed_ar_prefill_linear_state_plan(layout)
         if linear_state_plan.capture_token_state_rows:
             self._ensure_verify_linear_state_row_buffers(
@@ -31346,6 +31362,7 @@ class _GGUFFullAttentionPrefillScratch:
     # unless gdn_mode_diagnostic admits verify-gate alternation.
     gdn_effective_mode: str = "auto"
     gdn_mode_diagnostic: bool = False
+    gdn_c1_prompt_rowsplit: bool = False
     metadata_prepare_path: str = "host_upload"
     allocation_mode: str = "dedicated"
     allocation_offsets: Mapping[str, tuple[int, int]] = field(
@@ -31419,9 +31436,11 @@ class _GGUFFullAttentionPrefillScratch:
         # Session-frozen GDN route, resolved once before any owner exists: the
         # dispatch marker and the scratch geometry must agree, and a policy
         # failure here must not leave device allocations to unwind.
+        gdn_plan = None
         try:
+            gdn_plan = _resolve_gguf_gdn_prefill_plan(runner.backend)
             gdn_mode = _gguf_gdn_prefill_session_mode(
-                runner.backend, weights=weights, cfg=cfg
+                runner.backend, weights=weights, cfg=cfg, plan=gdn_plan
             )
         except ValueError:
             # Unvalidated/exotic backends have no capability policy; keep the
@@ -31434,6 +31453,23 @@ class _GGUFFullAttentionPrefillScratch:
             segments=segments,
             allocate_kv_cache=allocate_kv_cache,
             gdn_mode=gdn_mode,
+        )
+        # A dedicated cluster8 allocation includes both Q/K scale planes
+        # and full-width Q/K. Never substitute a route on aliased storage.
+        diagnostic = _gguf_gdn_prefill_scratch_diagnostic()
+        prompt_rowsplit = (
+            gdn_mode == "chain_peer_cluster8"
+            and not diagnostic
+            and _gguf_gdn_prefill_mode() == "auto"
+            and not getattr(runner, "fp16_recurrent_state", False)
+            and plan.allocation_mode == "dedicated"
+            and _gguf_policy_identity(weights) in backend_package_capability(
+                runner.backend, "GGUF_BF16_C1_PROMPT_GDN_ROWSPLIT", ()
+            )
+            and gdn_plan is not None
+            and gdn_plan.has_chain_rowsplit
+            and gdn_plan.rowsplit_recurrent_segments is not None
+            and gdn_plan.exact_recurrent_segments_lds32_direct_nonvolatile is not None
         )
 
         def buf(nbytes: int):
@@ -31521,7 +31557,8 @@ class _GGUFFullAttentionPrefillScratch:
                 rows=rows,
                 backend=runner.backend,
                 gdn_effective_mode=gdn_mode,
-                gdn_mode_diagnostic=_gguf_gdn_prefill_scratch_diagnostic(),
+                gdn_mode_diagnostic=diagnostic,
+                gdn_c1_prompt_rowsplit=prompt_rowsplit,
                 block_table_tensor=block_table_tensor,
                 positions_tensor=positions_tensor,
                 context_counts_tensor=context_tensor,

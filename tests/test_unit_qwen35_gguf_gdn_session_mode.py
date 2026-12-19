@@ -249,6 +249,96 @@ def test_diagnostic_scratch_still_follows_env(monkeypatch):
     assert alternate == "chain_lds32_direct_nonvolatile"
 
 
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("production", "chain_rowsplit"),
+        ("strict", "chain_peer_cluster8"),
+        ("unbound", "chain_peer_cluster8"),
+        ("int8", "chain_peer_cluster8"),
+        ("fp16_state", "chain_peer_cluster8"),
+        ("concurrent", "chain_peer_cluster8"),
+        ("batch_view", "chain_peer_cluster8"),
+        ("packed", "chain_peer_cluster8"),
+        ("preset", "chain_peer_cluster8"),
+        ("diagnostic", "chain_peer_cluster8"),
+        ("explicit", "chain_peer_cluster8"),
+        ("missing_kernel", "chain_peer_cluster8"),
+        ("exact", "chain_lds32_direct_nonvolatile"),
+        ("other_quant", "chain_compact_peer_wave32"),
+        ("other_shape", "chain_peer_cluster8"),
+    ],
+)
+def test_dense_prompt_uses_its_own_frozen_recurrence(monkeypatch, case, expected):
+    from dataclasses import replace
+
+    from hipengine.core.dtype import DType
+    from hipengine.kernels.policy import QWEN35_DENSE_H1024_GEOMETRY
+    from hipengine.runtime.gguf_launch_policy import LaunchDecisionOwner
+    from tests.test_unit_qwen35_gguf_prefill_scratch_liveness import (
+        _clear_diagnostic_environment, _fake_dense_qwen36_runner, _install_fake_device,
+    )
+
+    _clear_diagnostic_environment(monkeypatch)
+    _install_fake_device(monkeypatch)
+    runner = _fake_dense_qwen36_runner()
+    runner.backend = "hip_gfx1151"
+    runner.fp16_recurrent_state = case == "fp16_state"
+    if case == "preset":
+        runner.weights.artifact_preset_key = "gguf_ud_q4_k_m"
+    if case == "other_quant":
+        runner.weights.file_type_name = "MOSTLY_Q4_K_S"
+    if case == "other_shape":
+        runner.weights.geometry = QWEN35_DENSE_H1024_GEOMETRY
+        runner.weights.config.ssm_time_step_rank = 16
+        runner.weights.config.ssm_inner_size = 2048
+    if case == "diagnostic":
+        monkeypatch.setenv("HIPENGINE_GGUF_VERIFY_GDN_SEMANTIC_GATE", "1")
+    if case in {"explicit", "exact"}:
+        _with_env(monkeypatch, mode="chain_peer_cluster8" if case == "explicit" else "exact")
+    if case == "missing_kernel":
+        plan = qgr._resolve_gguf_gdn_prefill_plan(runner.backend)
+        monkeypatch.setattr(qgr, "_resolve_gguf_gdn_prefill_plan", lambda _: replace(
+            plan, rowsplit_recurrent=None,
+        ))
+    session = object.__new__(qgr.Qwen35GGUFResidentSession)
+    session.runner = runner
+    session.max_batch_size = 4 if case == "concurrent" else 1
+    if case == "batch_view":
+        session._resident_batch_owner = SimpleNamespace(max_batch_size=4)
+    session.kv_storage_dtype = DType.INT8_PER_TOKEN_HEAD if case == "int8" else DType.BF16
+    session.launch_decision_owner = (
+        None if case == "unbound" else LaunchDecisionOwner(production=case != "strict")
+    )
+    slots = 2 if case == "packed" else 1
+    runtime = SimpleNamespace()
+    scratch = qgr._GGUFFullAttentionPrefillScratch.allocate(
+        runner, rows=256, capacity=4096, allocate_kv_cache=False, segments=slots, runtime=runtime,
+    )
+    assert sum(b.nbytes for b in scratch.buffers) == qgr._gguf_prefill_scratch_nbytes(
+        runner, rows=256, capacity=4096, segments=slots,
+    )
+    layout = qgr._build_gguf_packed_verify_layout([
+        qgr._GGUFPackedVerifySlotBlock(input_token_ids=(11, 12, 13), start_position=4)
+        for _ in range(slots)
+    ])
+    # The default and an explicit selection of the old default must remain
+    # distinguishable even if a diagnostic changes the environment later.
+    _with_env(monkeypatch, mode="exact" if case == "production" else "auto")
+    view = scratch.for_packed_verify_layout(layout, runtime=runtime)
+    prompt = session._packed_prompt_gdn_scratch(view)
+    assert prompt.gdn_effective_mode == expected
+    assert prompt.buffers is scratch.buffers
+    assert prompt.prefill_spans is view.prefill_spans
+    assert view.gdn_effective_mode == scratch.gdn_effective_mode
+    if case == "production":
+        assert view.gdn_effective_mode == "chain_peer_cluster8"
+        assert scratch.allocation_mode == "dedicated"
+        assert prompt.prefill_query_scale.ptr and prompt.prefill_key_scale.ptr
+    else:
+        assert prompt is view
+
+
 def test_scratch_freeze_fields_exist():
     import dataclasses
 
