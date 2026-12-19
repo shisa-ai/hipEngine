@@ -85,7 +85,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 103 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 122 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -97,6 +97,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   batched-versus-serial resident AR/MTP generation and radix prefix reuse).
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
+- Exact LM-head screening (`acc186435`): greedy target verification and
+  resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
+  coarse table and residual radius, then rescore survivors with the exact BF16
+  head. Winner values and argmax match the full BF16 head bitwise for rows 1-8
+  and zero-hidden ties; rows above 8 fall back to full logits. Same-host
+  `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096 --decode-tokens
+  24 --mtp-depths 1,2,3 --mtp-adaptive --repeats 3`: AR 0.939 -> 0.881 s
+  (25.55 -> 27.24 tok/s), MTP depth 1 28.85 -> 30.77 tok/s, depth 2 27.35 ->
+  29.15, depth 3 26.31 -> 27.17, adaptive 28.06 -> 29.12; token IDs identical.
 - Sparse/dense MQA prefill WMMA (`gfx1151`, pinned snapshot): direct parity
   against strict flash for dense and sparse paths with shuffled paged KV, a
   non-zero prefix position, a non-multiple-of-16 top-k, `-1` padding and an
@@ -392,9 +401,10 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive | 0.941 s | 25.5 tok/s |
-| Speculative MTP (depth 3) | 0.910 s | 26.4 tok/s |
-| Speculative MTP (adaptive depth) | 0.853 s | 28.1 tok/s |
+| Autoregressive | 0.881 s | 27.2 tok/s |
+| Speculative MTP (depth 1) | 0.780 s | 30.8 tok/s |
+| Speculative MTP (depth 3) | 0.883 s | 27.2 tok/s |
+| Speculative MTP (adaptive depth) | 0.824 s | 29.1 tok/s |
 
 Batched AR and MTP decode were measured through `SubmitPollTextGenerator`
 with a persistent generator, 64-token prompts and 32 generated tokens
@@ -440,8 +450,11 @@ dense/router/GDP/attention and 1024-token single-request chunks), measured on
 Against the loop's starting 512-token baseline of 2.125 s (240.9 tok/s), the
 combined stack is 3.34x faster; 4096 tokens was 5764.8 ms before the 1024-token
 chunk policy and 5316.0 ms before WMMA attention. On the same bench run, AR
-decode was 0.941 s (25.5 tok/s) and MTP depth 3 was 0.913 s (26.3 tok/s,
-token-identical to AR).
+decode was 0.881 s (27.2 tok/s) and MTP depth 3 was 0.883 s (27.2 tok/s,
+token-identical to AR). The exact LM-head screen (`acc186435`) lowered the
+greedy single-token head from 7.51 ms full BF16 to 5.05 ms coarse screening
+plus exact rescore in a standalone row-1 measurement, and cut the AR median
+from 0.939 s to 0.881 s in the bench A/B.
 
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
