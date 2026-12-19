@@ -84,7 +84,7 @@ a slot diverges.
 Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
-- `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
+- `pytest tests/test_unit_nemochonk.py tests/test_unit_nemochonk_mistral_parity.py
   tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 122 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
