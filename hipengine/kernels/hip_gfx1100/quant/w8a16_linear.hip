@@ -37,6 +37,38 @@ __device__ inline float scalar_to_float_qwen35(scalar_t value) {
   return static_cast<float>(value);
 }
 
+__device__ inline void w8_load_bf16x8(const uint16_t* __restrict__ src, float out[8]) {
+  const uint4 v = *reinterpret_cast<const uint4*>(src);
+  out[0] = bf16_bits_to_float(static_cast<uint16_t>(v.x));
+  out[1] = bf16_bits_to_float(static_cast<uint16_t>(v.x >> 16));
+  out[2] = bf16_bits_to_float(static_cast<uint16_t>(v.y));
+  out[3] = bf16_bits_to_float(static_cast<uint16_t>(v.y >> 16));
+  out[4] = bf16_bits_to_float(static_cast<uint16_t>(v.z));
+  out[5] = bf16_bits_to_float(static_cast<uint16_t>(v.z >> 16));
+  out[6] = bf16_bits_to_float(static_cast<uint16_t>(v.w));
+  out[7] = bf16_bits_to_float(static_cast<uint16_t>(v.w >> 16));
+}
+
+__device__ inline void w8_load_s8x8(const int8_t* __restrict__ src, float out[8]) {
+  const uint2 v = *reinterpret_cast<const uint2*>(src);
+  const uint32_t words[2] = {v.x, v.y};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t byte = (words[i >> 2] >> ((i & 3) * 8)) & 0xFFu;
+    out[i] = static_cast<float>(static_cast<int>(static_cast<int8_t>(byte)));
+  }
+}
+
+template <typename scalar_t>
+struct w8_lowp_vec8_enabled {
+  static constexpr bool value = false;
+};
+
+template <>
+struct w8_lowp_vec8_enabled<hip_bfloat16> {
+  static constexpr bool value = true;
+};
+
 __device__ inline float silu_f32(float value) {
   return value / (1.0f + expf(-value));
 }
@@ -180,28 +212,45 @@ __global__ void w8a16_linear_rowtile4_bf16_out_kernel(
   const float scale = weight_scale[row_out];
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
-  for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
-    const int8_t* w_ptr = weight + weight_row + k;
-    const float w0 = static_cast<float>(static_cast<int>(w_ptr[0]));
-    const float w1 = static_cast<float>(static_cast<int>(w_ptr[1]));
-    const float w2 = static_cast<float>(static_cast<int>(w_ptr[2]));
-    const float w3 = static_cast<float>(static_cast<int>(w_ptr[3]));
-    const float w4 = static_cast<float>(static_cast<int>(w_ptr[4]));
-    const float w5 = static_cast<float>(static_cast<int>(w_ptr[5]));
-    const float w6 = static_cast<float>(static_cast<int>(w_ptr[6]));
-    const float w7 = static_cast<float>(static_cast<int>(w_ptr[7]));
+  if ((hidden_size & 7) == 0) {
+    for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
+      float wv[8];
+      w8_load_s8x8(weight + weight_row + k, wv);
 #pragma unroll
-    for (int row = 0; row < 4; ++row) {
-      if (row < rows) {
-        const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
-        acc[row] += bf16_bits_to_float(h[0]) * w0;
-        acc[row] += bf16_bits_to_float(h[1]) * w1;
-        acc[row] += bf16_bits_to_float(h[2]) * w2;
-        acc[row] += bf16_bits_to_float(h[3]) * w3;
-        acc[row] += bf16_bits_to_float(h[4]) * w4;
-        acc[row] += bf16_bits_to_float(h[5]) * w5;
-        acc[row] += bf16_bits_to_float(h[6]) * w6;
-        acc[row] += bf16_bits_to_float(h[7]) * w7;
+      for (int row = 0; row < 4; ++row) {
+        if (row < rows) {
+          const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
+          float hv[8];
+          w8_load_bf16x8(h, hv);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[row] += hv[i] * wv[i];
+        }
+      }
+    }
+  } else {
+    for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
+      const int8_t* w_ptr = weight + weight_row + k;
+      const float w0 = static_cast<float>(static_cast<int>(w_ptr[0]));
+      const float w1 = static_cast<float>(static_cast<int>(w_ptr[1]));
+      const float w2 = static_cast<float>(static_cast<int>(w_ptr[2]));
+      const float w3 = static_cast<float>(static_cast<int>(w_ptr[3]));
+      const float w4 = static_cast<float>(static_cast<int>(w_ptr[4]));
+      const float w5 = static_cast<float>(static_cast<int>(w_ptr[5]));
+      const float w6 = static_cast<float>(static_cast<int>(w_ptr[6]));
+      const float w7 = static_cast<float>(static_cast<int>(w_ptr[7]));
+#pragma unroll
+      for (int row = 0; row < 4; ++row) {
+        if (row < rows) {
+          const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
+          acc[row] += bf16_bits_to_float(h[0]) * w0;
+          acc[row] += bf16_bits_to_float(h[1]) * w1;
+          acc[row] += bf16_bits_to_float(h[2]) * w2;
+          acc[row] += bf16_bits_to_float(h[3]) * w3;
+          acc[row] += bf16_bits_to_float(h[4]) * w4;
+          acc[row] += bf16_bits_to_float(h[5]) * w5;
+          acc[row] += bf16_bits_to_float(h[6]) * w6;
+          acc[row] += bf16_bits_to_float(h[7]) * w7;
+        }
       }
     }
   }
@@ -261,28 +310,45 @@ __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
 #pragma unroll
   for (int row = 0; row < ROWS; ++row) acc[row] = 0.0f;
   const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
-  for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
-    const int8_t* w_ptr = weight + weight_row + k;
-    const float w0 = static_cast<float>(static_cast<int>(w_ptr[0]));
-    const float w1 = static_cast<float>(static_cast<int>(w_ptr[1]));
-    const float w2 = static_cast<float>(static_cast<int>(w_ptr[2]));
-    const float w3 = static_cast<float>(static_cast<int>(w_ptr[3]));
-    const float w4 = static_cast<float>(static_cast<int>(w_ptr[4]));
-    const float w5 = static_cast<float>(static_cast<int>(w_ptr[5]));
-    const float w6 = static_cast<float>(static_cast<int>(w_ptr[6]));
-    const float w7 = static_cast<float>(static_cast<int>(w_ptr[7]));
+  if ((hidden_size & 7) == 0) {
+    for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
+      float wv[8];
+      w8_load_s8x8(weight + weight_row + k, wv);
 #pragma unroll
-    for (int row = 0; row < ROWS; ++row) {
-      if (row < rows) {
-        const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
-        acc[row] += bf16_bits_to_float(h[0]) * w0;
-        acc[row] += bf16_bits_to_float(h[1]) * w1;
-        acc[row] += bf16_bits_to_float(h[2]) * w2;
-        acc[row] += bf16_bits_to_float(h[3]) * w3;
-        acc[row] += bf16_bits_to_float(h[4]) * w4;
-        acc[row] += bf16_bits_to_float(h[5]) * w5;
-        acc[row] += bf16_bits_to_float(h[6]) * w6;
-        acc[row] += bf16_bits_to_float(h[7]) * w7;
+      for (int row = 0; row < ROWS; ++row) {
+        if (row < rows) {
+          const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
+          float hv[8];
+          w8_load_bf16x8(h, hv);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[row] += hv[i] * wv[i];
+        }
+      }
+    }
+  } else {
+    for (int64_t k = static_cast<int64_t>(tid) * 8; k + 7 < hidden_size; k += vec_stride) {
+      const int8_t* w_ptr = weight + weight_row + k;
+      const float w0 = static_cast<float>(static_cast<int>(w_ptr[0]));
+      const float w1 = static_cast<float>(static_cast<int>(w_ptr[1]));
+      const float w2 = static_cast<float>(static_cast<int>(w_ptr[2]));
+      const float w3 = static_cast<float>(static_cast<int>(w_ptr[3]));
+      const float w4 = static_cast<float>(static_cast<int>(w_ptr[4]));
+      const float w5 = static_cast<float>(static_cast<int>(w_ptr[5]));
+      const float w6 = static_cast<float>(static_cast<int>(w_ptr[6]));
+      const float w7 = static_cast<float>(static_cast<int>(w_ptr[7]));
+#pragma unroll
+      for (int row = 0; row < ROWS; ++row) {
+        if (row < rows) {
+          const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
+          acc[row] += bf16_bits_to_float(h[0]) * w0;
+          acc[row] += bf16_bits_to_float(h[1]) * w1;
+          acc[row] += bf16_bits_to_float(h[2]) * w2;
+          acc[row] += bf16_bits_to_float(h[3]) * w3;
+          acc[row] += bf16_bits_to_float(h[4]) * w4;
+          acc[row] += bf16_bits_to_float(h[5]) * w5;
+          acc[row] += bf16_bits_to_float(h[6]) * w6;
+          acc[row] += bf16_bits_to_float(h[7]) * w7;
+        }
       }
     }
   }
@@ -340,17 +406,44 @@ __global__ void w8a16_linear_lowp_out_kernel(
   const int64_t hidden_row = token * hidden_size;
   const int64_t weight_row = row * hidden_size;
   const int64_t vec_stride = blockDim.x * 8;
-  for (int64_t k = threadIdx.x * 8; k + 7 < hidden_size; k += vec_stride) {
-    const int64_t h_off = hidden_row + k;
-    const int64_t w_off = weight_row + k;
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 0]) * static_cast<float>(static_cast<int>(weight[w_off + 0]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 1]) * static_cast<float>(static_cast<int>(weight[w_off + 1]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 2]) * static_cast<float>(static_cast<int>(weight[w_off + 2]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 3]) * static_cast<float>(static_cast<int>(weight[w_off + 3]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 4]) * static_cast<float>(static_cast<int>(weight[w_off + 4]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 5]) * static_cast<float>(static_cast<int>(weight[w_off + 5]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 6]) * static_cast<float>(static_cast<int>(weight[w_off + 6]));
-    acc += scalar_to_float_qwen35(hidden_states[h_off + 7]) * static_cast<float>(static_cast<int>(weight[w_off + 7]));
+  if constexpr (w8_lowp_vec8_enabled<scalar_t>::value) {
+    if ((hidden_size & 7) == 0) {
+      for (int64_t k = threadIdx.x * 8; k + 7 < hidden_size; k += vec_stride) {
+        float hv[8];
+        float wv[8];
+        w8_load_bf16x8(
+            reinterpret_cast<const uint16_t*>(hidden_states + hidden_row + k), hv);
+        w8_load_s8x8(weight + weight_row + k, wv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc += hv[i] * wv[i];
+      }
+    } else {
+      for (int64_t k = threadIdx.x * 8; k + 7 < hidden_size; k += vec_stride) {
+        const int64_t h_off = hidden_row + k;
+        const int64_t w_off = weight_row + k;
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 0]) * static_cast<float>(static_cast<int>(weight[w_off + 0]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 1]) * static_cast<float>(static_cast<int>(weight[w_off + 1]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 2]) * static_cast<float>(static_cast<int>(weight[w_off + 2]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 3]) * static_cast<float>(static_cast<int>(weight[w_off + 3]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 4]) * static_cast<float>(static_cast<int>(weight[w_off + 4]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 5]) * static_cast<float>(static_cast<int>(weight[w_off + 5]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 6]) * static_cast<float>(static_cast<int>(weight[w_off + 6]));
+        acc += scalar_to_float_qwen35(hidden_states[h_off + 7]) * static_cast<float>(static_cast<int>(weight[w_off + 7]));
+      }
+    }
+  } else {
+    for (int64_t k = threadIdx.x * 8; k + 7 < hidden_size; k += vec_stride) {
+      const int64_t h_off = hidden_row + k;
+      const int64_t w_off = weight_row + k;
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 0]) * static_cast<float>(static_cast<int>(weight[w_off + 0]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 1]) * static_cast<float>(static_cast<int>(weight[w_off + 1]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 2]) * static_cast<float>(static_cast<int>(weight[w_off + 2]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 3]) * static_cast<float>(static_cast<int>(weight[w_off + 3]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 4]) * static_cast<float>(static_cast<int>(weight[w_off + 4]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 5]) * static_cast<float>(static_cast<int>(weight[w_off + 5]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 6]) * static_cast<float>(static_cast<int>(weight[w_off + 6]));
+      acc += scalar_to_float_qwen35(hidden_states[h_off + 7]) * static_cast<float>(static_cast<int>(weight[w_off + 7]));
+    }
   }
   for (int64_t k = (hidden_size & ~7) + threadIdx.x; k < hidden_size; k += blockDim.x) {
     acc += scalar_to_float_qwen35(hidden_states[hidden_row + k]) *

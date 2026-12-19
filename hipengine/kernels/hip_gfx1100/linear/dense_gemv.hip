@@ -119,6 +119,16 @@ __device__ inline void dense_wmma_load_bf16_operands(
                      : dense_wmma_zero_bf16x16();
 }
 
+template <typename scalar_t>
+struct dense_gemv_vec8_enabled {
+  static constexpr bool value = false;
+};
+
+template <>
+struct dense_gemv_vec8_enabled<uint16_t> {
+  static constexpr bool value = true;
+};
+
 template <typename scalar_t, typename out_t, bool kFuseResidual>
 __global__ void dense_gemv_out_kernel(
     const scalar_t* __restrict__ x,
@@ -137,17 +147,52 @@ __global__ void dense_gemv_out_kernel(
   float acc = 0.0f;
   const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
   const int64_t main_end = (in_features / vec_stride) * vec_stride;
-  for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
-    const scalar_t* x_ptr = x + x_base + k_base;
-    const scalar_t* w_ptr = weight + w_base + k_base;
-    acc = fmaf(scalar_to_float(x_ptr[0]), scalar_to_float(w_ptr[0]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[1]), scalar_to_float(w_ptr[1]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[2]), scalar_to_float(w_ptr[2]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[3]), scalar_to_float(w_ptr[3]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[4]), scalar_to_float(w_ptr[4]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[5]), scalar_to_float(w_ptr[5]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[6]), scalar_to_float(w_ptr[6]), acc);
-    acc = fmaf(scalar_to_float(x_ptr[7]), scalar_to_float(w_ptr[7]), acc);
+  if constexpr (dense_gemv_vec8_enabled<scalar_t>::value) {
+    if ((in_features & 7) == 0) {
+      for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
+        bf16x8_t xv;
+        bf16x8_t wv;
+        __builtin_memcpy(&xv, x + x_base + k_base, sizeof(xv));
+        __builtin_memcpy(&wv, weight + w_base + k_base, sizeof(wv));
+        float xf[8];
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          xf[i] = bf16_bits_to_float(xv[i]);
+          wf[i] = bf16_bits_to_float(wv[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc = fmaf(xf[i], wf[i], acc);
+        }
+      }
+    } else {
+      for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
+        const scalar_t* x_ptr = x + x_base + k_base;
+        const scalar_t* w_ptr = weight + w_base + k_base;
+        acc = fmaf(scalar_to_float(x_ptr[0]), scalar_to_float(w_ptr[0]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[1]), scalar_to_float(w_ptr[1]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[2]), scalar_to_float(w_ptr[2]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[3]), scalar_to_float(w_ptr[3]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[4]), scalar_to_float(w_ptr[4]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[5]), scalar_to_float(w_ptr[5]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[6]), scalar_to_float(w_ptr[6]), acc);
+        acc = fmaf(scalar_to_float(x_ptr[7]), scalar_to_float(w_ptr[7]), acc);
+      }
+    }
+  } else {
+    for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
+      const scalar_t* x_ptr = x + x_base + k_base;
+      const scalar_t* w_ptr = weight + w_base + k_base;
+      acc = fmaf(scalar_to_float(x_ptr[0]), scalar_to_float(w_ptr[0]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[1]), scalar_to_float(w_ptr[1]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[2]), scalar_to_float(w_ptr[2]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[3]), scalar_to_float(w_ptr[3]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[4]), scalar_to_float(w_ptr[4]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[5]), scalar_to_float(w_ptr[5]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[6]), scalar_to_float(w_ptr[6]), acc);
+      acc = fmaf(scalar_to_float(x_ptr[7]), scalar_to_float(w_ptr[7]), acc);
+    }
   }
   for (int64_t in_col = main_end + tid; in_col < in_features; in_col += blockDim.x) {
     acc = fmaf(scalar_to_float(x[x_base + in_col]), scalar_to_float(weight[w_base + in_col]), acc);
