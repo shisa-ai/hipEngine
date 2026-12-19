@@ -636,6 +636,26 @@ __device__ inline void stage_bf16_256x64(
       x, xs, safe1, local_row + 128, k_half * 32, k_col, in_features);
 }
 
+__device__ inline void stage_bf16_256x64_128(
+    const uint16_t* __restrict__ x,
+    half_t* __restrict__ xs,
+    int row_origin,
+    int k_base,
+    int rows,
+    int in_features,
+    int tid) {
+  const int local_row = tid >> 1;
+  const int k_half = tid & 1;
+  const int k_col = k_base + k_half * 32;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = row_origin + local_row + i * 64;
+    const int safe = row < rows ? row : 0;
+    stage_bf16_256x64_row(
+        x, xs, safe, local_row + i * 64, k_half * 32, k_col, in_features);
+  }
+}
+
 __device__ inline void wmma_large_256x128(
     const half_t* __restrict__ xs,
     const half_t* __restrict__ ws,
@@ -1054,6 +1074,167 @@ __global__ void gguf_q8_0_t16_prefill_wmma_m256_kernel(
       for (int j = 0; j < 8; ++j) {
         const int col =
             out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          const float value = gguf_q8_t16_finite_or_repair(
+              acc[tm][tn][j], x, tiles, out_row, col, in_features);
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(value);
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(128, 1)
+__global__ void gguf_q6_k_prefill_wmma_m256x64_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ half_t xs[256 * stride];
+  __shared__ half_t ws[64 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = wave * 64;
+  const int wave_col = 0;
+  const int out_origin = static_cast<int>(blockIdx.x) * 64;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  const int blocks_per_row = in_features / QK_K;
+  const int64_t row_bytes =
+      static_cast<int64_t>(blocks_per_row) * Q6_K_BLOCK_BYTES;
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64_128(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int col_local = tid >> 1;
+    const int k_half = tid & 1;
+    const int col = out_origin + col_local;
+    const int safe_col = col < out_features ? col : out_features - 1;
+    const int block_idx = k_base >> 8;
+    const int within_base = (k_base & 255) + k_half * 32;
+    const uint8_t* block =
+        qweight + static_cast<int64_t>(safe_col) * row_bytes +
+        static_cast<int64_t>(block_idx) * Q6_K_BLOCK_BYTES;
+    const float d = fp16_bytes_to_float(block + 208);
+    const int scale_idx = within_base >> 4;
+    const float sc0 =
+        d * static_cast<float>(static_cast<int8_t>(block[192 + scale_idx]));
+    const float sc1 =
+        d * static_cast<float>(static_cast<int8_t>(block[192 + scale_idx + 1]));
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+      const float q =
+          static_cast<float>(gguf_q6_k_quant(block, within_base + kk));
+      const float scale = kk < 16 ? sc0 : sc1;
+      ws[col_local * stride + k_half * 32 + kk] =
+          static_cast<half_t>(scale * q);
+    }
+    __syncthreads();
+    wmma_large_256x128(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(acc[tm][tn][j]);
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(128, 1)
+__global__ void gguf_q8_0_t16_prefill_wmma_m256x64_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ half_t xs[256 * stride];
+  __shared__ half_t ws[64 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = wave * 64;
+  const int wave_col = 0;
+  const int out_origin = static_cast<int>(blockIdx.x) * 64;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  const int blocks_per_row = in_features / Q8_0_QK;
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64_128(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int col_local = tid >> 1;
+    const int k_half = tid & 1;
+    const int col = out_origin + col_local;
+    const int safe_col = col < out_features ? col : out_features - 1;
+    const int col_tile = safe_col >> 4;
+    const int col_in_tile = safe_col & 15;
+    const int block_idx = (k_base >> 5) + k_half;
+    const uint8_t* tile =
+        tiles + (static_cast<int64_t>(col_tile) * blocks_per_row + block_idx) *
+                    Q8_0_T16_BLOCK_BYTES;
+    const half_t d_h = static_cast<half_t>(
+        fp16_bytes_to_float(tile + Q8_0_T16_D_OFFSET + col_in_tile * 2));
+    const int8_t* qs =
+        reinterpret_cast<const int8_t*>(tile + Q8_0_T16_Q_OFFSET);
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+      const int8_t q = qs[kk * Q8_0_T16_COLS + col_in_tile];
+      ws[col_local * stride + k_half * 32 + kk] =
+          d_h * static_cast<half_t>(static_cast<float>(q));
+    }
+    __syncthreads();
+    wmma_large_256x128(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = out_origin + wave_col + tm * 16 + 2 * j + half_id;
         if (col < out_features) {
           const float value = gguf_q8_t16_finite_or_repair(
               acc[tm][tn][j], x, tiles, out_row, col, in_features);
@@ -1489,6 +1670,73 @@ extern "C" int hipengine_gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
       static_cast<unsigned int>((rows + 255) / 256));
   hipLaunchKernelGGL(
       gguf_q8_0_t16_prefill_wmma_m256_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      tiles,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q6_k_wmma_m256x64_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* qweight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || qweight == nullptr || out == nullptr ||
+      rows <= 0 || rows > INT32_MAX || in_features <= 0 ||
+      in_features > INT32_MAX || (in_features % QK_K) != 0 ||
+      out_features <= 0 || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(128);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 63) / 64),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q6_k_prefill_wmma_m256x64_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      qweight,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || tiles == nullptr || out == nullptr ||
+      rows <= 0 || rows > INT32_MAX || in_features <= 0 ||
+      in_features > INT32_MAX || (in_features % Q8_0_QK) != 0 ||
+      out_features <= 0 || out_features > INT32_MAX ||
+      (out_features % Q8_0_T16_COLS) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(128);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 63) / 64),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q8_0_t16_prefill_wmma_m256x64_kernel,
       grid,
       block,
       0,

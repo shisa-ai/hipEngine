@@ -59,8 +59,10 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
     gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
     gguf_q5_k_wmma_m256_bf16_bf16_out,
     gguf_q6_k_wmma_m256_bf16_bf16_out,
+    gguf_q6_k_wmma_m256x64_bf16_bf16_out,
     gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
     gguf_q8_0_t16_wmma_m256_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     gguf_q5_k_wmma128_bf16_bf16_out,
@@ -240,8 +242,23 @@ def gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """Launch the production-only 256x128 raw-Q6 prefill owner."""
+    """Launch the production-only raw-Q6 prefill owner.
 
+    Narrow-output 1024-row chunks use the 256x64 tile so the grid fills the
+    gfx1151 CUs instead of running 16 blocks on 40 CUs; larger chunks already
+    fill the CUs and keep the 256x128 tile for its higher x-reuse.
+    """
+
+    if int(rows) <= 1024 and int(out_features) <= 512:
+        return gguf_q6_k_wmma_m256x64_bf16_bf16_out(
+            x_ptr,
+            qweight_ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            **kwargs,
+        )
     return gguf_q6_k_wmma_m256_bf16_bf16_out(
         x_ptr,
         qweight_ptr,
@@ -262,8 +279,23 @@ def gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """Launch the production-only 256x128 Q8T16 prefill owner."""
+    """Launch the production-only Q8T16 prefill owner.
 
+    Narrow-output 1024-row chunks use the 256x64 tile so the grid fills the
+    gfx1151 CUs instead of running 16 blocks; larger chunks already fill the
+    CUs and keep the 256x128 tile for its higher x-reuse.
+    """
+
+    if int(rows) <= 1024 and int(out_features) <= 512:
+        return gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out(
+            x_ptr,
+            tiles_ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            **kwargs,
+        )
     return gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
         x_ptr,
         tiles_ptr,

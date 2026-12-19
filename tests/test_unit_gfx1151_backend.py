@@ -3900,8 +3900,18 @@ def test_large_prefill_m256_dispatch_is_production_scoped(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         gfx1151_backend,
+        "gguf_q6_k_wmma_m256x64_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("q6m256x64"),
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
         "gguf_q8_0_t16_wmma_m256_bf16_bf16_out",
         lambda *args, **kwargs: calls.append("q8m256"),
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("q8m256x64"),
     )
     monkeypatch.setattr(
         q6p,
@@ -3945,11 +3955,39 @@ def test_large_prefill_m256_dispatch_is_production_scoped(monkeypatch) -> None:
         assert launched(q6_weight, 1024, 2048, 8192) == "q6m256"
         assert launched(q6_weight, 1024, 1024, 1024) == "q6old"
         assert launched(q8_weight, 1023, 2048, 512) == "q8old"
-        assert launched(q8_weight, 1024, 2048, 512) == "q8m256"
+        assert launched(q8_weight, 1024, 2048, 512) == "q8m256x64"
         assert launched(q8_weight, 1024, 2048, 1024) == "q8old"
         assert launched(q8_weight, 1024, 2048, 64) == "q8old"
     assert launched(q6_weight, 1024, 2048, 8192) == "q6old"
     assert launched(q8_weight, 1024, 2048, 512) == "q8old"
+
+
+def test_narrow_m256x64_dispatch_requires_short_chunk(monkeypatch) -> None:
+    calls = []
+    for name, tag in (
+        ("gguf_q6_k_wmma_m256_bf16_bf16_out", "q6m256"),
+        ("gguf_q6_k_wmma_m256x64_bf16_bf16_out", "q6m256x64"),
+        ("gguf_q8_0_t16_wmma_m256_bf16_bf16_out", "q8m256"),
+        ("gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out", "q8m256x64"),
+    ):
+        monkeypatch.setattr(
+            gfx1151_backend,
+            name,
+            lambda *args, _tag=tag, **kwargs: calls.append(_tag),
+        )
+    for wrapper, prefix in (
+        (gfx1151_backend.gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out, "q6"),
+        (gfx1151_backend.gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out, "q8"),
+    ):
+        for rows, out_features, expected in (
+            (1024, 512, f"{prefix}m256x64"),
+            (1025, 512, f"{prefix}m256"),
+            (2048, 512, f"{prefix}m256"),
+            (1024, 513, f"{prefix}m256"),
+        ):
+            calls.clear()
+            wrapper(1, 2, 3, rows, 2048, out_features)
+            assert calls == [expected]
 
 
 def test_gguf_weight_backend_drives_embedding_and_linear_dispatch() -> None:

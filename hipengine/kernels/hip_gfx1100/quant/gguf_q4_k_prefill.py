@@ -457,6 +457,88 @@ def gguf_q6_k_wmma_m256_bf16_bf16_out(
     )
 
 
+def _launch_m256x64(
+    symbol: str,
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int,
+    library: ctypes.CDLL | None,
+    runtime: HipRuntime | None,
+) -> None:
+    _validate_shape(rows, in_features, out_features)
+    library = library or build_gguf_q4_k_prefill(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, symbol)
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(weight_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(in_features),
+        ctypes.c_int64(out_features),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def gguf_q6_k_wmma_m256x64_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x64 LDS-staged raw Q6_K prefill kernel."""
+
+    _launch_m256x64(
+        "hipengine_gguf_q6_k_wmma_m256x64_bf16_bf16_out",
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
+def gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x64 LDS-staged Q8_0 T16 prefill kernel."""
+
+    _launch_m256x64(
+        "hipengine_gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out",
+        x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
 def gguf_q5_k_wmma_m256_bf16_bf16_out(
     x_ptr: int,
     qweight_ptr: int,
@@ -857,6 +939,8 @@ __all__ = [
     "gguf_q6_k_wmma_prefill_bf16_bf16_out",
     "gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out",
     "gguf_q6_k_wmma_m256_bf16_bf16_out",
+    "gguf_q6_k_wmma_m256x64_bf16_bf16_out",
     "gguf_q5_k_wmma_m256_bf16_bf16_out",
     "gguf_q8_0_t16_wmma_m256_bf16_bf16_out",
+    "gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out",
 ]
