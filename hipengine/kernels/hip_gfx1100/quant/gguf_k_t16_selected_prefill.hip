@@ -178,6 +178,48 @@ __device__ inline half16_t load_compact_row_half16(
 }
 
 template <>
+__device__ inline half16_t load_compact_row_half16<uint16_t>(
+    const uint16_t* __restrict__ x,
+    int64_t compact_row,
+    int64_t in_features,
+    int64_t k_base,
+    bool valid_row) {
+  if (!valid_row) {
+    half16_t out;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<half_t>(0.0f);
+    return out;
+  }
+  const uint16_t* __restrict__ ptr =
+      x + compact_row * in_features + k_base;
+  const uint4 a = *reinterpret_cast<const uint4*>(ptr);
+  const uint4 b = *reinterpret_cast<const uint4*>(ptr + 8);
+  const uint32_t words[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  union {
+    uint32_t u[8];
+    half16_t h;
+  } out;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t w = words[i];
+    union {
+      uint32_t u;
+      float f;
+    } lo, hi;
+    lo.u = w << 16;
+    hi.u = w & 0xFFFF0000u;
+    union {
+      half_t h[2];
+      uint32_t u;
+    } pair;
+    pair.h[0] = static_cast<half_t>(lo.f);
+    pair.h[1] = static_cast<half_t>(hi.f);
+    out.u[i] = pair.u;
+  }
+  return out.h;
+}
+
+template <>
 __device__ inline half16_t load_compact_row_half16<half_t>(
     const half_t* __restrict__ x,
     int64_t compact_row,
@@ -821,16 +863,18 @@ __global__ void gguf_k_t16_selected_wmma_prefill_tile64_kernel(
       }
     }
     __syncthreads();
+    if (wave_row_group * 16 < valid_rows) {
 #pragma unroll 1
-    for (int kt = 0; kt < K_TILES; ++kt) {
-      half16_t afrag;
-      half16_t wfrag0;
-      half16_t wfrag1;
-      __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wfrag0, &ws[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wfrag1, &ws[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag0, acc[0]);
-      acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag1, acc[1]);
+      for (int kt = 0; kt < K_TILES; ++kt) {
+        half16_t afrag;
+        half16_t wfrag0;
+        half16_t wfrag1;
+        __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
+        __builtin_memcpy(&wfrag0, &ws[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+        __builtin_memcpy(&wfrag1, &ws[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag0, acc[0]);
+        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag1, acc[1]);
+      }
     }
     __syncthreads();
   }

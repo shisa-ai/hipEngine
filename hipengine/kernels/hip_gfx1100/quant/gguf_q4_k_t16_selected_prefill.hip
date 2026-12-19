@@ -143,6 +143,48 @@ __device__ inline half16_t load_compact_row_half16(
 }
 
 template <>
+__device__ inline half16_t load_compact_row_half16<uint16_t>(
+    const uint16_t* __restrict__ x,
+    int64_t compact_row,
+    int64_t in_features,
+    int64_t k_base,
+    bool valid_row) {
+  if (!valid_row) {
+    half16_t out;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<half_t>(0.0f);
+    return out;
+  }
+  const uint16_t* __restrict__ ptr =
+      x + compact_row * in_features + k_base;
+  const uint4 a = *reinterpret_cast<const uint4*>(ptr);
+  const uint4 b = *reinterpret_cast<const uint4*>(ptr + 8);
+  const uint32_t words[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  union {
+    uint32_t u[8];
+    half16_t h;
+  } out;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t w = words[i];
+    union {
+      uint32_t u;
+      float f;
+    } lo, hi;
+    lo.u = w << 16;
+    hi.u = w & 0xFFFF0000u;
+    union {
+      half_t h[2];
+      uint32_t u;
+    } pair;
+    pair.h[0] = static_cast<half_t>(lo.f);
+    pair.h[1] = static_cast<half_t>(hi.f);
+    out.u[i] = pair.u;
+  }
+  return out.h;
+}
+
+template <>
 __device__ inline half16_t load_compact_row_half16<half_t>(
     const half_t* __restrict__ x,
     int64_t compact_row,
@@ -1066,6 +1108,7 @@ __global__ void gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_kernel(
   const int w_col0 = wave_col_group * 32 + lane16;
   const int w_col1 = w_col0 + 16;
 
+  if constexpr (qmicro) {
   for (int64_t k_base = 0; k_base < in_features; k_base += K_STEP) {
     {
       const int row_local = stage_idx;
@@ -1173,24 +1216,159 @@ __global__ void gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_kernel(
       __builtin_memcpy(&wsu[stage_idx * STRIDE + stage_kt * K_TILE], &zfrag, sizeof(half16_t));
     }
     __syncthreads();
+    if (wave_row_group * 16 < valid_rows) {
 #pragma unroll 1
-    for (int kt = 0; kt < K_TILES; ++kt) {
-      half16_t afrag;
-      half16_t wg0;
-      half16_t wg1;
-      half16_t wu0;
-      half16_t wu1;
-      __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wg0, &wsg[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wg1, &wsg[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wu0, &wsu[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      __builtin_memcpy(&wu1, &wsu[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
-      gate_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg0, gate_acc[0]);
-      gate_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg1, gate_acc[1]);
-      up_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu0, up_acc[0]);
-      up_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu1, up_acc[1]);
+      for (int kt = 0; kt < K_TILES; ++kt) {
+          half16_t afrag;
+          half16_t wg0;
+          half16_t wg1;
+          half16_t wu0;
+          half16_t wu1;
+          __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wg0, &wsg[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wg1, &wsg[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wu0, &wsu[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wu1, &wsu[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          gate_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg0, gate_acc[0]);
+          gate_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg1, gate_acc[1]);
+          up_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu0, up_acc[0]);
+        up_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu1, up_acc[1]);
+      }
     }
     __syncthreads();
+  }
+
+  } else {
+    const int widx = tid >> 7;
+    const int warp_tile = ((tid & 127) >> 5);
+    const int lane = tid & 31;
+    const int sb_local = lane >> 4;
+    const int rp = lane & 15;
+    const int tile_col_base = warp_tile * 16;
+    const int64_t tile_global_col = out_origin + tile_col_base;
+    const bool tile_valid = tile_global_col < out_features_a;
+    const int32_t out_tile_idx_w = static_cast<int32_t>(tile_global_col / T16_COLS);
+    half_t* __restrict__ ws = (widx == 0) ? wsg : wsu;
+    const int row_local = stage_idx;
+    const bool row_ok = row_local < valid_rows;
+    const int64_t crow = row_ok ? compact_base + tile_row_in_expert + row_local : 0;
+
+    auto load_raw = [&](int64_t kb, uint4& q_out, half16_t& x_out) {
+      x_out = load_compact_row_half16<scalar_t>(
+          x, crow, in_features, kb + stage_kt * K_TILE, row_ok);
+      if (tile_valid) {
+        const int32_t block_idx = static_cast<int32_t>(kb / QK_K);
+        const int32_t sb = static_cast<int32_t>((kb % QK_K) / Q4_SUBBLOCK) + sb_local;
+        const uint8_t* __restrict__ base =
+            (widx == 0 ? tiles_a : tiles_b) +
+            ((static_cast<int64_t>(expert) * out_tiles + out_tile_idx_w) *
+                 blocks_per_row + block_idx) * TILE_BYTES;
+        q_out = *reinterpret_cast<const uint4*>(
+            base + Q4_T16_Q_OFFSET +
+            (sb * Q4_SUBBLOCK + 2 * rp) * (T16_COLS / 2));
+      } else {
+        q_out = make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+
+    auto store_staged = [&](const uint4& chunk, const half16_t& xfrag, int64_t kb) {
+      __builtin_memcpy(&xs[row_local * STRIDE + stage_kt * K_TILE], &xfrag, sizeof(half16_t));
+      const int32_t sb = static_cast<int32_t>((kb % QK_K) / Q4_SUBBLOCK) + sb_local;
+      const int k0 = sb_local * 32 + 2 * rp;
+      if (tile_valid) {
+        const int32_t block_idx = static_cast<int32_t>(kb / QK_K);
+        const uint8_t* __restrict__ base =
+            (widx == 0 ? tiles_a : tiles_b) +
+            ((static_cast<int64_t>(expert) * out_tiles + out_tile_idx_w) *
+                 blocks_per_row + block_idx) * TILE_BYTES;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const uint4 d_half = *reinterpret_cast<const uint4*>(
+              base + Q4_T16_D_OFFSET + half * 16);
+          const uint4 m_half = *reinterpret_cast<const uint4*>(
+              base + Q4_T16_DMIN_OFFSET + half * 16);
+          const uint2 sc_half = *reinterpret_cast<const uint2*>(
+              base + Q4_T16_SCALE_OFFSET + sb * T16_COLS + half * 8);
+          const uint2 mn_half = *reinterpret_cast<const uint2*>(
+              base + Q4_T16_MIN_OFFSET + sb * T16_COLS + half * 8);
+          const uint32_t dw[4] = {d_half.x, d_half.y, d_half.z, d_half.w};
+          const uint32_t mw[4] = {m_half.x, m_half.y, m_half.z, m_half.w};
+          const uint32_t sw[2] = {sc_half.x, sc_half.y};
+          const uint32_t nw[2] = {mn_half.x, mn_half.y};
+          const uint32_t row0 = (half == 0) ? chunk.x : chunk.y;
+          const uint32_t row1 = (half == 0) ? chunk.z : chunk.w;
+#pragma unroll
+          for (int jj = 0; jj < 8; ++jj) {
+            const int j = half * 8 + jj;
+            const uint16_t d_bits = static_cast<uint16_t>(
+                dw[jj >> 1] >> (16 * (jj & 1)));
+            const uint16_t m_bits = static_cast<uint16_t>(
+                mw[jj >> 1] >> (16 * (jj & 1)));
+            const float d_f = fp16_bits_to_float(d_bits);
+            const float min_d_f = fp16_bits_to_float(m_bits);
+            const uint8_t scale = static_cast<uint8_t>(
+                sw[jj >> 2] >> (8 * (jj & 3)));
+            const uint8_t minv = static_cast<uint8_t>(
+                nw[jj >> 2] >> (8 * (jj & 3)));
+            const float sf = d_f * static_cast<float>(scale);
+            const float mf = min_d_f * static_cast<float>(minv);
+            const int sh = 4 * jj;
+            const float q0 = static_cast<float>((row0 >> sh) & 0x0Fu);
+            const float q1 = static_cast<float>((row1 >> sh) & 0x0Fu);
+            union {
+              half_t h[2];
+              uint32_t u;
+            } pair;
+            pair.h[0] = static_cast<half_t>(sf * q0 - mf);
+            pair.h[1] = static_cast<half_t>(sf * q1 - mf);
+            *reinterpret_cast<uint32_t*>(
+                &ws[(tile_col_base + j) * STRIDE + k0]) = pair.u;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          *reinterpret_cast<uint32_t*>(
+              &ws[(tile_col_base + j) * STRIDE + k0]) = 0u;
+        }
+      }
+    };
+
+    uint4 pf_q;
+    half16_t pf_x;
+    load_raw(0, pf_q, pf_x);
+    store_staged(pf_q, pf_x, 0);
+    __syncthreads();
+    for (int64_t k_base = 0; k_base < in_features; k_base += K_STEP) {
+      const bool has_next = k_base + K_STEP < in_features;
+      uint4 next_q;
+      half16_t next_x;
+      if (has_next) load_raw(k_base + K_STEP, next_q, next_x);
+      if (wave_row_group * 16 < valid_rows) {
+#pragma unroll 1
+        for (int kt = 0; kt < K_TILES; ++kt) {
+          half16_t afrag;
+          half16_t wg0;
+          half16_t wg1;
+          half16_t wu0;
+          half16_t wu1;
+          __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wg0, &wsg[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wg1, &wsg[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wu0, &wsu[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          __builtin_memcpy(&wu1, &wsu[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+          gate_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg0, gate_acc[0]);
+          gate_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wg1, gate_acc[1]);
+          up_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu0, up_acc[0]);
+          up_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wu1, up_acc[1]);
+        }
+      }
+      __syncthreads();
+      if (has_next) {
+        store_staged(next_q, next_x, k_base + K_STEP);
+        __syncthreads();
+      }
+    }
   }
 
 #pragma unroll
