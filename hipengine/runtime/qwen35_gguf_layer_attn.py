@@ -408,30 +408,6 @@ def run_linear_attention_alpha_beta_rows(
                 q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
             )
             return "f32_singletons"
-    if cfg.is_moe:
-        launch_gguf_linear(
-            layer.weight("ssm_alpha"),
-            norm_ptr,
-            views.linear_alpha.ptr,
-            rows=rows,
-            in_features=geometry.hidden_size,
-            out_features=cfg.ssm_time_step_rank,
-            stream=stream,
-            runtime=runtime,
-            q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
-        )
-        launch_gguf_linear(
-            layer.weight("ssm_beta"),
-            norm_ptr,
-            views.linear_beta.ptr,
-            rows=rows,
-            in_features=geometry.hidden_size,
-            out_features=cfg.ssm_time_step_rank,
-            stream=stream,
-            runtime=runtime,
-            q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
-        )
-        return "singletons"
     if launch_gguf_linear_pair(
         layer.weight("ssm_alpha"),
         layer.weight("ssm_beta"),

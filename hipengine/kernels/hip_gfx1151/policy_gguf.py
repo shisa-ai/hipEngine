@@ -434,11 +434,11 @@ GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES = {
         },
     },
 }
-# Qwen3.8 P5 independently qualifies the exact same-input F32 alpha/beta pair
-# for scalar recurrent layers. Native rows and every other shape retain two
-# singleton dense-F32 projections.
+# The exact same-input F32 alpha/beta pair is qualified for scalar recurrent
+# layers at the H2048/N32 and H5120/N48 decode shapes. Native rows and every
+# other shape retain two singleton dense-F32 projections.
 GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES = frozenset(
-    {(1, 5_120, 48, 48)}
+    {(1, 2_048, 32, 32), (1, 5_120, 48, 48)}
 )
 # Qwen3.8's 24 standard-Q6 recurrent QKV owners and Q4 gates consume the same
 # BF16 norm row. One local128 mixed grid preserves both singleton arithmetic

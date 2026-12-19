@@ -76,7 +76,7 @@ def test_dense_f32_pair_registers_on_independently_screened_backends() -> None:
         "hip_gfx1151",
         "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
         (),
-    ) == frozenset({(1, 5_120, 48, 48)})
+    ) == frozenset({(1, 2_048, 32, 32), (1, 5_120, 48, 48)})
     assert backend_package_capability(
         "hip_gfx1100",
         "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
@@ -216,15 +216,16 @@ def test_dense_f32_pair_wrapper_rejects_unscreened_shapes_before_loading() -> No
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("in_features,out_features", ((2048, 32), (5120, 48)))
 @pytest.mark.parametrize("rows", (1, 2, 3, 4))
-def test_dense_f32_pair_is_scalar_bit_exact_and_passes_cpu_kl_top1(rows: int) -> None:
+def test_dense_f32_pair_is_scalar_bit_exact_and_passes_cpu_kl_top1(
+    rows: int, in_features: int, out_features: int
+) -> None:
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
     library = dense_gemv_module.build_dense_gemv(load=True)
     pair = _pair_wrapper()
-    in_features = 5120
-    out_features = 48
     rng = np.random.default_rng(0xF32A + rows)
     x_bits = float_array_to_bf16_bits(
         rng.normal(0.0, 0.25, size=(rows, in_features)).astype(np.float32)

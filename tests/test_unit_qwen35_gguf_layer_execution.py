@@ -597,22 +597,30 @@ def test_alpha_beta_leaf_f32_singletons_route(monkeypatch) -> None:
     assert "output_dtype" not in log.events[0][2]
 
 
-def test_alpha_beta_leaf_moe_singletons_route(monkeypatch) -> None:
-    log = _Log()
-    monkeypatch.setattr(attn, "launch_gguf_linear", log.fn("linear"))
-    monkeypatch.setattr(attn, "launch_gguf_linear_pair", _fail("pair"))
-
-    route = attn.run_linear_attention_alpha_beta_rows(
-        **_alpha_beta_call(
-            norm_f32_ptr=None,
-            cfg=_attn_config(is_moe=True),
-            views=_alpha_beta_views(linear_alpha_f32=None, linear_beta_f32=None),
+def test_alpha_beta_leaf_moe_pair_route_and_fallback(monkeypatch) -> None:
+    for pair_ok, route_name, expected in (
+        (True, "pair", ["pair"]),
+        (False, "fallback", ["pair", "linear", "linear"]),
+    ):
+        log = _Log()
+        monkeypatch.setattr(attn, "launch_gguf_linear", log.fn("linear"))
+        monkeypatch.setattr(
+            attn, "launch_gguf_linear_pair", log.fn("pair", returns=pair_ok)
         )
-    )
 
-    assert route == "singletons"
-    assert [args[1] for _, args, _ in log.events] == [0x40, 0x40]
-    assert log.events[0][2]["out_features"] == 8
+        route = attn.run_linear_attention_alpha_beta_rows(
+            **_alpha_beta_call(
+                norm_f32_ptr=None,
+                cfg=_attn_config(is_moe=True),
+                views=_alpha_beta_views(linear_alpha_f32=None, linear_beta_f32=None),
+            )
+        )
+
+        assert route == route_name
+        assert log.labels() == expected
+        if not pair_ok:
+            assert [args[1] for _, args, _ in log.events[1:]] == [0x40, 0x40]
+            assert log.events[1][2]["out_features"] == 8
 
 
 def test_alpha_beta_leaf_pair_route_and_fallback_route(monkeypatch) -> None:
