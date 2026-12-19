@@ -1683,6 +1683,39 @@ def test_qwen4_35b_default_inherits_fast_routes(backend):
     assert production == fast
 
 
+@pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
+@pytest.mark.parametrize('quant', ['gguf_ud_q4_k_xl', QWEN4_35B_A3B_QUANT])
+def test_gfx1151_step_replay_does_not_select_split_attention(monkeypatch, profile, quant):
+    from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner
+    from hipengine.runtime import qwen4_exp_batch_runner as batches
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    plan = _resolve(ExecutionProfile(profile), quant=quant)
+    enabled = profile != 'strict' and quant == QWEN4_35B_A3B_QUANT
+    assert ('step_replay' in plan.manifest['graph_policy']) is enabled
+    owner = SimpleNamespace(_resident=object(), backend=QWEN4_EXP_BACKEND,
+                            runner=SimpleNamespace(max_sequence_length=4096))
+    plan.binder(owner, plan)
+    assert not owner.qsa_flash_prefill_policy.split_sparse
+    monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
+
+    def build(resident, **kw):
+        return SimpleNamespace(**kw, _step_replay=None, gdn_bindings={}, qsa_bindings={},
+                               selection=SimpleNamespace(ordered_c1_workspace=object(), split_sparse=False))
+
+    monkeypatch.setattr(batches, 'Qwen4ExpGGUFBatchRunner', build)
+    batch = make_qwen4_exp_ar_batch_runner(owner, state_slots=1)
+    assert not batch.selection.split_sparse
+    assert (batch._step_replay is not None) is enabled
+    if enabled:
+        assert batch._step_replay.min_capture_steps == 96
+        assert batch._step_replay.options['transport'] == 'pm4'
+    assert make_qwen4_exp_ar_batch_runner(owner, state_slots=2)._step_replay is None
+    monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
+    assert make_qwen4_exp_ar_batch_runner(owner, state_slots=1)._step_replay is None
+
+
 def test_qwen4_35b_wmma_attention_is_enabled_outside_strict():
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 

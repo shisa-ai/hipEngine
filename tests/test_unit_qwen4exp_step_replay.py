@@ -40,6 +40,25 @@ def test_transport_policy(monkeypatch, slots, injected, override, expected):
     assert (owner.options['transport'] if owner else None) == expected
 
 
+@pytest.mark.parametrize('remaining,expected', [(8, False), (95, False), (96, True), (97, True), (512, True)])
+def test_capture_budget_is_per_mode_and_policy(remaining, expected):
+    owner = replay.StepReplay(Mock(), 'hip_gfx1151', 'pm4', min_capture_steps=96)
+    assert owner.can_run(False, (), remaining) is expected
+    owner.entries[False, ()] = Mock()
+    assert owner.can_run(False, (), 1)
+    assert not owner.can_run(False, ('changed',), 1)
+    assert not owner.can_run(True, (), 1)
+    assert owner.can_run(True, (), remaining) is expected
+
+
+@pytest.mark.parametrize('position,end,sparse,expected', [
+    (512, 608, False, 96), (2040, 4096, False, 11), (2051, 2150, True, 99),
+    (512, None, False, 0), (3000, 3001, True, 1),
+])
+def test_capture_span_excludes_transitions_after_the_dense_boundary(position, end, sparse, expected):
+    assert replay.capture_span(position, end, sparse, 2051) == expected
+
+
 def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypatch):
     sub, rt = Mock(), Mock()
     monkeypatch.setattr(replay, 'create_graph_submission_context', lambda **kw: Mock())

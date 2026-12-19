@@ -655,11 +655,14 @@ def make_qwen4_exp_ar_batch_runner(
         pool_blocks="auto",
     )
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)
+    capture_steps = getattr(generator, 'ar_step_capture_steps', None)
     if getattr(policy, 'split_sparse', False):
         batch.selection.split_sparse = True
+        capture_steps = 0
+    if capture_steps is not None:
         from hipengine.runtime.qwen4_exp_step_replay import create_step_replay
         try:
-            batch._step_replay = create_step_replay(batch)
+            batch._step_replay = create_step_replay(batch, min_capture_steps=capture_steps)
         except BaseException:
             batch.close()
             raise

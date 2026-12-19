@@ -183,6 +183,7 @@ class _SlotAdmission:
     slot: int
     owner: int
     position: int = 0
+    requested_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1757,7 +1758,7 @@ class Qwen4ExpGGUFBatchRunner:
             self._zero_slot(parsed)
         self._poisoned.discard(parsed)
         self._next_owner += 1
-        self._admissions[parsed] = _SlotAdmission(parsed, self._next_owner)
+        self._admissions[parsed] = _SlotAdmission(parsed, self._next_owner, requested_end=positions)
         self._ple_hash_states.pop(parsed, None)
         return self._next_owner
 
@@ -2460,15 +2461,22 @@ class Qwen4ExpGGUFBatchRunner:
         mode = None
         if (replay is not None and owner_plans.reuse_single and self.state_slots == 1
                 and self._graphs is not None and self._graphs.enabled):
-            from hipengine.runtime.qwen4_exp_step_replay import capture_mode
-            mode = capture_mode(self.index_states, int(position_host[0]))
+            from hipengine.runtime.qwen4_exp_step_replay import capture_mode, capture_span
+            position = int(position_host[0])
+            mode = capture_mode(self.index_states, position)
+            if mode is not None:
+                policy = (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
+                          self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
+                          self.router_producer_variant, self.selection.split_sparse)
+                # Pool capacity is page-rounded and can overstate the request budget.
+                remaining = capture_span(position, self._admissions[0].requested_end, mode,
+                                         self.index_states[0].dense_equivalent_limit)
+                if not replay.can_run(mode, policy, remaining):
+                    mode = None
         if mode is None:
             self._execute_layers(rows, 0, self._graphs)
         else:
-            policy = (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
-                      self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
-                      self.router_producer_variant, self.selection.split_sparse)
-            replay.run(self.index_states, int(position_host[0]), mode, policy,
+            replay.run(self.index_states, position, mode, policy,
                        lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True))
         return self._finish_step(plan, position_host, capture_logits)
 

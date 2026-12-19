@@ -52,6 +52,11 @@ from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
 QWEN4_EXP_QUANTS = ("gguf_q4_k_m", "gguf_ud_q4_k_xl")
+_SEGMENTED = 'request_owned_exact_moe_graph_c1'
+# gfx1151 cold capture costs about 74 decode steps. Budget each attention
+# mode separately; an already resident graph pays no capture cost.
+_STEP_CAPTURE_STEPS = 96
+_STEP_REPLAY = f'{_SEGMENTED}_step_replay_pm4_min{_STEP_CAPTURE_STEPS}'
 #: Plan key for the Qwen4-35B-A3B geometry. Its plans are the Flash-Next UD
 #: plans re-expressed on its own scopes: the strict plan adds its exact
 #: shape-specific routes, and production takes the UD production lane.
@@ -2124,6 +2129,9 @@ def _bind(
     ))
     _publish_gr_iu8(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_selected_q8_down(generator, production=production, quant=resolved.manifest.get('quant'))
+    generator.ar_step_capture_steps = (
+        _STEP_CAPTURE_STEPS if production and resolved.manifest.get('graph_policy') == _STEP_REPLAY else None
+    )
     _publish_flash_prefill(
         generator, production=production, quant=resolved.manifest.get('quant'),
         split_sparse=any(row['selected_variant'] == QSA_SPLIT_VARIANT
@@ -2329,7 +2337,8 @@ def register_qwen4_exp_gfx1151_profiles(
         for quant in QWEN4_EXP_QUANTS
     }
     strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
-    _register_plans(QWEN4_EXP_BACKEND, strict_plans, gdn_prefill_variant)
+    _register_plans(QWEN4_EXP_BACKEND, strict_plans, gdn_prefill_variant,
+                    graph_policies={QWEN4_35B_A3B_QUANT: _STEP_REPLAY})
     return True
 
 
@@ -2358,8 +2367,9 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
 def _register_plans(
     backend: str, strict_plans: dict[str, tuple[VariantSelection, ...]],
     gdn_prefill_variant: str | None, *, discrete: bool = False,
-    production_binder=_production_binder,
+    production_binder=_production_binder, graph_policies: dict[str, str] | None = None,
 ) -> None:
+    graphs = graph_policies or {}
     for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
@@ -2369,7 +2379,7 @@ def _register_plans(
             plan=RuntimeProfilePlan(
                 selections=strict_selections,
                 kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy="request_owned_exact_moe_graph_c1",
+                graph_policy=_SEGMENTED,
                 binder=_strict_binder,
             ),
         )
@@ -2383,7 +2393,7 @@ def _register_plans(
                     quant, gdn_prefill_variant=gdn_prefill_variant, discrete=discrete,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy="request_owned_exact_moe_graph_c1",
+                graph_policy=graphs.get(quant, _SEGMENTED),
                 binder=production_binder,
                 qualification_failure=_WITHHELD_PRODUCTION.get(quant),
             ),
@@ -2401,7 +2411,7 @@ def _register_plans(
                     quant, gdn_prefill_variant=gdn_prefill_variant, fast=True, discrete=discrete,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy="request_owned_exact_moe_graph_c1",
+                graph_policy=graphs.get(quant, _SEGMENTED),
                 binder=_production_binder,
             ),
         )

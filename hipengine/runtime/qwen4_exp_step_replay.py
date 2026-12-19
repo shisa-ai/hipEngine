@@ -44,8 +44,8 @@ def verify_replay_plan(runner, start, rows):
     return sparse, transport
 
 
-def create_step_replay(batch):
-    """The discrete profile opts in only for fixed, single-slot bindings."""
+def create_step_replay(batch, *, min_capture_steps: int = 0):
+    """Capture only fixed, single-slot bindings with ordered attention scratch."""
     if batch.state_slots != 1 or batch.selection.ordered_c1_workspace is None:
         return None
     layers = (*batch.gdn_bindings.values(), *batch.qsa_bindings.values())
@@ -55,7 +55,14 @@ def create_step_replay(batch):
     if transport == 'hipgraph':
         return None
     resolve_submission_transport_factory(batch.backend, transport)
-    return StepReplay(batch.runtime, batch.backend, transport)
+    return StepReplay(batch.runtime, batch.backend, transport, min_capture_steps=min_capture_steps)
+
+
+def capture_span(position: int, end: int | None, sparse: bool, dense_limit: int) -> int:
+    """Remaining admitted steps (including this one) with the same attention mode."""
+    if end is None:
+        return 0
+    return (end if sparse else min(end, dense_limit)) - position
 
 
 def capture_mode(indices, position: int) -> bool | None:
@@ -79,8 +86,9 @@ def capture_mode(indices, position: int) -> bool | None:
 class StepReplay:
     """One persistent transport context with one generation per attention mode."""
 
-    def __init__(self, runtime, backend: str, transport: str):
+    def __init__(self, runtime, backend: str, transport: str, *, min_capture_steps: int = 0):
         self.runtime = runtime
+        self.min_capture_steps = min_capture_steps
         self.options = dict(runtime=runtime, backend=backend, gfx_arch=backend.removeprefix('hip_'),
                             transport=transport)
         self.context = None
@@ -89,6 +97,9 @@ class StepReplay:
         self.outputs = {}
         self.captures = self.replays = 0
         self.tap_key = None
+
+    def can_run(self, sparse, policy, remaining: int) -> bool:
+        return remaining >= self.min_capture_steps or (sparse, policy) in self.entries
 
     def run(self, indices, position, sparse, policy, execute):
         key = sparse, policy
