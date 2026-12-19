@@ -2828,6 +2828,239 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   }
 }
 
+// Dense causal MQA prefill with four query tokens per workgroup.
+// Each token owns four waves that split D256 into 64-dim groups and exchange
+// partial scores through LDS, matching the single-token owner's arithmetic
+// exactly. K and V tiles share one LDS buffer and are loaded in separate
+// passes so four query tokens fit in 64 KiB shared memory; the K/V load and
+// FP8 decode are amortized over all active tokens in the block. Sparse
+// attention keeps the single-token owner because each query token selects its
+// own key list.
+__global__ void nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel(
+    const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scales, const float* v_scales, uint16_t* out, int tokens,
+    int start_pos, int num_heads, int head_dim, float scale,
+    const int32_t* block_table, const int64_t* live_counts, int block_shift,
+    int max_blocks) {
+  constexpr int kTokenTile = 4;
+  constexpr int kHeads = 16;
+  constexpr int kHeadDim = 256;
+  constexpr int kDimGroups = 4;
+  constexpr int kDimTilesPerWave = (kHeadDim / 16) / kDimGroups;
+  constexpr int kKBatch = 16;
+  constexpr int kPad = 8;
+  constexpr int kStride = kHeadDim + kPad;
+  constexpr int kChunksPerKey = kHeadDim / 8;
+  constexpr int kChunksPerBlock = kHeads * kChunksPerKey;
+  constexpr int kThreads = kTokenTile * kDimGroups * 32;
+  __shared__ nemo_attn_half_t q_tile[kTokenTile][kHeads][kStride];
+  __shared__ nemo_attn_half_t kv_tile[kKBatch][kStride];
+  __shared__ float partial_scores[kTokenTile][kDimGroups][32][8];
+  __shared__ int64_t row_tile[kKBatch];
+
+  const int block_t = static_cast<int>(blockIdx.x) * kTokenTile;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int token_slot = wave >> 2;
+  const int wave_local = wave & 3;
+  const int tid_local = tid & 127;
+  const int lane = tid & 31;
+  const int lane_lo = lane & 15;
+  const int lane_hi = lane >> 4;
+  const int dim_group = wave_local;
+  const int t = block_t + token_slot;
+  const bool active_token = t < tokens;
+  const int live = nemochonk_live_count(live_counts);
+  const int token_total = active_token ? (live - tokens + t + 1) : 0;
+  const int last_t = block_t + ((block_t + kTokenTile - 1 < tokens)
+                                   ? (kTokenTile - 1)
+                                   : (tokens - 1 - block_t));
+  const int max_total = live - tokens + last_t + 1;
+
+  for (int chunk = tid_local; chunk < kChunksPerBlock; chunk += 128) {
+    const int head = chunk / kChunksPerKey;
+    const int dim = (chunk - head * kChunksPerKey) * 8;
+    if (active_token) {
+      const uint16_t* qrow =
+          q + (static_cast<int64_t>(t) * num_heads + head) * head_dim + dim;
+      *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[token_slot][head][dim]) =
+          nemo_attn_bf16x8_to_half8(qrow);
+    } else {
+      *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[token_slot][head][dim]) =
+          nemo_attn_zero_half8();
+    }
+  }
+
+  nemo_attn_f32x8_t acc[kDimTilesPerWave];
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) acc[dt] = nemo_attn_zero_f32x8();
+  float running_max = -INFINITY;
+  float running_sum = 0.0f;
+
+  for (int base = 0; base < max_total; base += kKBatch) {
+    if (tid < kKBatch) {
+      const int pos = base + tid;
+      int64_t row = -1;
+      if (pos < max_total) {
+        row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+      }
+      row_tile[tid] = row;
+    }
+    __syncthreads();
+
+    for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
+      const int key = chunk / kChunksPerKey;
+      const int dim = (chunk - key * kChunksPerKey) * 8;
+      const int64_t row = row_tile[key];
+      nemo_attn_half_t* kd = &kv_tile[key][dim];
+      if (row >= 0) {
+        const int blk = dim >> 7;
+        const int64_t row_off = row * kHeadDim + dim;
+        const float ks = k_scales[row * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
+      } else {
+        *reinterpret_cast<nemo_attn_half8_t*>(kd) = nemo_attn_zero_half8();
+      }
+    }
+    __syncthreads();
+
+    nemo_attn_f32x8_t scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t k_frag;
+      __builtin_memcpy(&k_frag, &kv_tile[lane_lo][tile * 16], sizeof(k_frag));
+      nemo_attn_half16_t q_frag;
+      __builtin_memcpy(
+          &q_frag, &q_tile[token_slot][lane_lo][tile * 16], sizeof(q_frag));
+      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
+    }
+    *reinterpret_cast<nemo_attn_f32x8_t*>(
+        &partial_scores[token_slot][dim_group][lane][0]) = scores;
+    __syncthreads();
+
+    for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
+      const int key = chunk / kChunksPerKey;
+      const int dim = (chunk - key * kChunksPerKey) * 8;
+      const int64_t row = row_tile[key];
+      nemo_attn_half_t* vd = &kv_tile[key][dim];
+      if (row >= 0) {
+        const int blk = dim >> 7;
+        const int64_t row_off = row * kHeadDim + dim;
+        const float vs = v_scales[row * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+      } else {
+        *reinterpret_cast<nemo_attn_half8_t*>(vd) = nemo_attn_zero_half8();
+      }
+    }
+    __syncthreads();
+
+    nemo_attn_f32x8_t total_scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int g = 0; g < kDimGroups; ++g) {
+      const nemo_attn_f32x8_t other =
+          *reinterpret_cast<const nemo_attn_f32x8_t*>(
+              &partial_scores[token_slot][g][lane][0]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) total_scores[e] += other[e];
+    }
+
+    float local_max = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int key = 2 * e + lane_hi;
+      const bool visible =
+          row_tile[key] >= 0 && base + key < token_total;
+      const float s = visible ? total_scores[e] * scale : -INFINITY;
+      total_scores[e] = s;
+      local_max = fmaxf(local_max, s);
+    }
+    const float batch_max = fmaxf(
+        local_max, __shfl_xor_sync(0xffffffffffffffffULL, local_max, 16));
+    const bool has_data = isfinite(batch_max);
+    const float next_max = has_data ? fmaxf(running_max, batch_max) : 0.0f;
+    const float previous_scale = !has_data
+        ? 1.0f
+        : (isfinite(running_max) ? expf(running_max - next_max) : 0.0f);
+    if (previous_scale != 1.0f) {
+#pragma unroll
+      for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[dt][e] *= previous_scale;
+      }
+    }
+
+    float probs[8];
+    float local_sum = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float s = total_scores[e];
+      const float p = (has_data && isfinite(s)) ? expf(s - next_max) : 0.0f;
+      probs[e] = p;
+      local_sum += p;
+    }
+    float partner[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      partner[e] = __shfl_xor_sync(0xffffffffffffffffULL, probs[e], 16);
+    }
+    const float batch_sum = local_sum +
+        __shfl_xor_sync(0xffffffffffffffffULL, local_sum, 16);
+    running_sum = previous_scale * running_sum + batch_sum;
+    running_max = has_data ? next_max : running_max;
+
+    nemo_attn_half16_t prob_frag;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const int e = k >> 1;
+      const float p = ((k & 1) == lane_hi) ? probs[e] : partner[e];
+      prob_frag[k] = static_cast<nemo_attn_half_t>(p);
+    }
+
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t v_frag;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        const bool visible =
+            row_tile[k] >= 0 && base + k < token_total;
+        v_frag[k] = visible ? kv_tile[k][tile * 16 + lane_lo]
+                            : static_cast<nemo_attn_half_t>(0.0f);
+      }
+      acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+          v_frag, prob_frag, acc[dt]);
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  const float inv = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
+  uint16_t* out_tile = reinterpret_cast<uint16_t*>(&q_tile[token_slot][0][0]);
+  if (active_token) {
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int head = lane_lo;
+        const int dim = tile * 16 + 2 * e + lane_hi;
+        out_tile[head * kStride + dim] = f32_to_bf16(acc[dt][e] * inv);
+      }
+    }
+  }
+  __syncthreads();
+  if (active_token) {
+    uint16_t* out_row = out + static_cast<int64_t>(t) * num_heads * head_dim;
+    for (int chunk = tid_local; chunk < kChunksPerBlock; chunk += 128) {
+      const int head = chunk / kChunksPerKey;
+      const int dim = (chunk - head * kChunksPerKey) * 8;
+      *reinterpret_cast<uint4*>(out_row + head * head_dim + dim) =
+          *reinterpret_cast<const uint4*>(&out_tile[head * kStride + dim]);
+    }
+  }
+}
+
 __global__ void nemochonk_mqa_dense_attention_fp8_paged_kernel(
     const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
     const float* k_scales, const float* v_scales, uint16_t* out, int tokens,
@@ -4773,13 +5006,22 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
   } else if (start_pos + tokens > NEMO_MAX_KEYS) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  dim3 grid(static_cast<unsigned>(tokens), 1, 1);
-  dim3 block(128, 1, 1);
-  hipLaunchKernelGGL(nemochonk_mqa_wmma_attention_fp8_paged_kernel, grid, block,
-                     0, stream, q, k_cache, v_cache, k_scales, v_scales,
-                     indices, out, tokens, start_pos, num_heads, head_dim,
-                     topk, scale, sparse, block_table, live_counts,
-                     block_shift, max_blocks);
+  if (!sparse && tokens >= 32) {
+    dim3 grid(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+    dim3 block(512, 1, 1);
+    hipLaunchKernelGGL(nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel,
+                       grid, block, 0, stream, q, k_cache, v_cache, k_scales,
+                       v_scales, out, tokens, start_pos, num_heads, head_dim,
+                       scale, block_table, live_counts, block_shift, max_blocks);
+  } else {
+    dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    dim3 block(128, 1, 1);
+    hipLaunchKernelGGL(nemochonk_mqa_wmma_attention_fp8_paged_kernel, grid, block,
+                       0, stream, q, k_cache, v_cache, k_scales, v_scales,
+                       indices, out, tokens, start_pos, num_heads, head_dim,
+                       topk, scale, sparse, block_table, live_counts,
+                       block_shift, max_blocks);
+  }
   return static_cast<int>(hipGetLastError());
 }
 

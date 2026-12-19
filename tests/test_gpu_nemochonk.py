@@ -389,6 +389,10 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
 
         # Dense causal path with a non-zero prefix position and shuffled pages.
         compare_attention(q_dev, 0, tokens, start_pos, 0, 0)
+        # Dispatch threshold: single-token dense owner below 32 tokens and the
+        # four-token dense owner at 32 with full blocks.
+        compare_attention(q_dev, 0, 31, 27, 0, 0)
+        compare_attention(q_dev, 0, 32, 26, 0, 0)
 
         # Sparse path with a non-multiple-of-16 topk, -1 padding, and an
         # all-invalid row that must produce zeros rather than NaN.
