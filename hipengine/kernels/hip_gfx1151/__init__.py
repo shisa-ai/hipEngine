@@ -92,6 +92,12 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b3w8r3_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w2_bf16_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w4_bf16_bf16_out,
@@ -599,7 +605,14 @@ _Q4_F16_OWNERS = {
     "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
     "shared_b2t2": gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
     "shared_b2w2": gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
+    "lowvgpr": gguf_q4_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out,
     "lowvgpr48": gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
+    "shared_b3w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out,
+    "shared_b4w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out,
+    "shared_b5w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out,
+    "shared_b4w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out,
+    "shared_b5w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out,
+    "shared_b6w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out,
 }
 
 

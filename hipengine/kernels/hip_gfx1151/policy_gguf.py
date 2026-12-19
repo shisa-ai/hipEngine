@@ -628,6 +628,31 @@ GGUF_Q4_T16_F16_MEASURED_OWNERS = frozenset(
         (17_408, 5_120, 37, 52, "lowvgpr48"),
         (17_408, 5_120, 69, 100, "lowvgpr48"),
         (17_408, 5_120, 101, 256, "shared_b2t2"),
+        # Muse Glimmer 1.5 UD-Q4_K_XL shapes measured on the Radeon 8060S
+        # (2026-12-20, real tensors, 21-row grid from 17 to 1024 rows, all
+        # owners bit-identical to the ladder's shared_b owner). Bands follow
+        # owner row-tile capacities (32/48/64/128/256 rows per block).
+        (6_656, 4_096, 17, 32, "lowvgpr"),
+        (6_656, 4_096, 33, 48, "lowvgpr48"),
+        (6_656, 4_096, 49, 128, "shared_b4w8r1s"),
+        (6_656, 4_096, 129, 256, "shared_b5w8r1s"),
+        (6_656, 4_096, 257, 768, "shared_b5w8r2s"),
+        (6_656, 4_096, 769, 1024, "shared_b6w8r2s"),
+        (6_656, 256, 17, 448, "shared_b2r1"),
+        (6_656, 256, 449, 768, "shared_b3w8r1s"),
+        (6_656, 256, 769, 1024, "shared_b4w8r1s"),
+        (4_096, 6_656, 17, 32, "shared_b2r1"),
+        (4_096, 6_656, 33, 48, "lowvgpr48"),
+        (4_096, 6_656, 49, 128, "shared_b3w8r1s"),
+        (4_096, 6_656, 129, 1024, "shared_b6w8r2s"),
+        (6_656, 19_968, 17, 32, "lowvgpr"),
+        (6_656, 19_968, 33, 48, "lowvgpr48"),
+        (6_656, 19_968, 49, 128, "shared_b3w8r1s"),
+        (6_656, 19_968, 129, 256, "shared_b4w8r2s"),
+        (6_656, 19_968, 257, 1024, "shared_b6w8r2s"),
+        (19_968, 6_656, 17, 32, "shared_b2r1"),
+        (19_968, 6_656, 33, 128, "shared_b3w8r1s"),
+        (19_968, 6_656, 129, 1024, "shared_b6w8r2s"),
     }
 )
 GGUF_Q4_T16_DENSE_LOWVGPR_MAX_ROWS = 32
