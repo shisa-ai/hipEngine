@@ -5215,6 +5215,17 @@ def register_gguf_t16_selected_gemv_kernels(*, replace: bool = True) -> None:
             replace=replace,
         )
 
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_chunk8_gemv_bf16_bf16_out",
+        ),
+        gguf_q4_k_t16_selected_chunk8_gemv_bf16_bf16_out,
+        replace=replace,
+    )
+
     for variant, fn in (
         (
             "selected_dual_t16_gemv_decode_compact_bf16_bf16_out",

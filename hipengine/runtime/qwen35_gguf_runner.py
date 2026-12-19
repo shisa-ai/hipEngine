@@ -465,7 +465,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     q8_t16_two_wave_prefill_session,
 )
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
-from hipengine.runtime.gguf_launch_policy import LaunchDecisionOwner, launch_decision_session
+from hipengine.runtime.gguf_launch_policy import (
+    LaunchDecisionOwner,
+    launch_decision_session,
+    selected_moe_down_variant,
+)
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_BF16,
     GGUF_ACTIVATION_F32,
@@ -11029,6 +11033,14 @@ def _gguf_t16_selected_c1_variant(
         return None
     if int(rows) % int(x_rows) != 0:
         return None
+    bound = selected_moe_down_variant(
+        backend,
+        str(quant_key),
+        in_features=int(in_features),
+        out_features=int(out_features),
+    )
+    if bound is not None:
+        return bound
     policies = backend_package_capability(
         backend,
         "GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE",

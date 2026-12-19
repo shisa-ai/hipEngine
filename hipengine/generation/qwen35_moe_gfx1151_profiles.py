@@ -222,10 +222,27 @@ def _binder(
         generator, str(resolved.manifest["backend"]), resolved.profile.value,
         arithmetic=PhysicalTargetArithmeticPlan(True, True, True),
     )
+    production = (
+        resolved.profile is ExecutionProfile.PRODUCTION
+        and not resolved.fell_back_to_strict
+    )
     generator.launch_decision_owner = LaunchDecisionOwner(
-        pack8_c1=(QWEN36_GGUF_BACKEND, _pack8_selection(production=True).selected_variant)
-        if resolved.profile is ExecutionProfile.PRODUCTION and not resolved.fell_back_to_strict
-        else None,
+        pack8_c1=(
+            (QWEN36_GGUF_BACKEND, _pack8_selection(production=True).selected_variant)
+            if production
+            else None
+        ),
+        selected_moe_down=(
+            (
+                QWEN36_GGUF_BACKEND,
+                "selected_chunk8_gemv_bf16_bf16_out",
+                "gguf_q4_k_t16_v1",
+                512,
+                2048,
+            )
+            if production
+            else None
+        ),
     )
     generator.use_pack8_moe_prefill = resolved.profile is ExecutionProfile.PRODUCTION
     _apply_profile_policy(
