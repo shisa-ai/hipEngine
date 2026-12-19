@@ -80,7 +80,8 @@ def test_qwen35_geometry_keys_describe_architecture_not_model_names() -> None:
         (QWEN35_DENSE_H5120_GEOMETRY, 256),
         (replace(QWEN35_DENSE_H5120_GEOMETRY, ssm_inner_size=4096), 1024),
         (QWEN35_DENSE_H1024_GEOMETRY, 1024),
-        (QWEN35_MOE_H2048_E256_GEOMETRY, 1024),
+        (QWEN35_MOE_H2048_E256_GEOMETRY, 2048),
+        (replace(QWEN35_MOE_H2048_E256_GEOMETRY, expert_count=128), 1024),
     ],
 )
 def test_gfx1151_q4_k_m_single_request_chunk_tracks_geometry(

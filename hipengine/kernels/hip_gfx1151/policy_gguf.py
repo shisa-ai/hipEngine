@@ -1455,6 +1455,9 @@ GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS = 1024
 # disabled. Keep the measured serving tiles for this geometry.
 GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY = {
     QWEN35_DENSE_H5120_GEOMETRY: 256,
+    # One 2048-row MoE visit beat two 1024-row visits. Partial slices also
+    # improved, including a 1025-token prompt that previously left one row.
+    QWEN35_MOE_H2048_E256_GEOMETRY: 2048,
 }
 # Bound fair scheduling to two consecutive 256-token chunks so one p512 row
 # becomes decode-ready per interruption instead of paying two partial-width
