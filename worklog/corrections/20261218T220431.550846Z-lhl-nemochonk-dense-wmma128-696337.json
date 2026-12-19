@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261218T220431.550846Z-lhl-nemochonk-dense-wmma128-696337.md",
+  "sha256": "0f88e90eb45126133ef0b583681a947e6ec5366a6d123a9261d6311fc3e660cc",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "base_commit recorded the 9-character abbreviation a573acaca; it resolves to a573acaca06d0b71d3ffd7f778f2a269ecbbbfa5 in this repository's history.",
+  "base_commit": "a573acaca06d0b71d3ffd7f778f2a269ecbbbfa5",
+  "superseded_by": null
+}

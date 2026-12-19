@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261218T221452.638926Z-lhl-nemochonk-router-skinny-wmma-c7fefb.md",
+  "sha256": "699d0bc1427dbf3f1cf5484975e8fa5f823067cd29278839def6698e6b0519db",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "base_commit recorded the 9-character abbreviation 6298eff8e; it resolves to 6298eff8e1a51e2e57353785f6a2356b5c56ea99 in this repository's history.",
+  "base_commit": "6298eff8e1a51e2e57353785f6a2356b5c56ea99",
+  "superseded_by": null
+}
