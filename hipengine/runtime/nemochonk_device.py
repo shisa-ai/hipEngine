@@ -1769,6 +1769,29 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
+        self._lm_head_screen_enabled = hidden % 32 == 0 and spec.vocab_size > 0
+        if self._lm_head_screen_enabled:
+            screen_rows = min(logit_rows, 8)
+            shards = min(64, spec.vocab_size)
+            self.ws["screen_codes"] = self.allocator.alloc(
+                spec.vocab_size * hidden
+            )
+            self._alloc_f32("screen_scales", spec.vocab_size)
+            self._alloc_f32("screen_radius", spec.vocab_size)
+            self._alloc_f32("screen_coarse", screen_rows * spec.vocab_size)
+            self._alloc_f32("screen_seed_scores", screen_rows * shards)
+            self._alloc_i32("screen_seed_ids", screen_rows * shards)
+            self._alloc_f32("screen_cutoff", screen_rows * 2)
+            self._alloc_i32("screen_seed_best", screen_rows)
+            self._alloc_i32("screen_survivors", screen_rows * spec.vocab_size)
+            self.glue.lm_head_screen_pack(
+                self.weights.ptr("lm_head"),
+                self.ws["screen_codes"],
+                self.ws["screen_scales"],
+                self.ws["screen_radius"],
+                spec.vocab_size,
+                hidden,
+            )
 
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
@@ -2748,6 +2771,7 @@ class NemochonkDeviceRunner:
         exact_arithmetic: bool = False,
         hidden_dst: int = 0,
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        argmax_only: bool = False,
     ) -> tuple[int, int]:
         """Run a forward pass keeping logits and hidden rows on the device.
 
@@ -2771,9 +2795,30 @@ class NemochonkDeviceRunner:
                 device_outputs=True,
                 hidden_dst=int(hidden_dst),
                 embedding_overrides=embedding_overrides,
+                argmax_only=bool(argmax_only),
             )
         finally:
             self._exact_arithmetic = previous_exact
+
+    def _lm_head_screen_argmax(self, hidden_ptr: int, rows: int) -> None:
+        self.glue.lm_head_screen_argmax(
+            hidden_ptr,
+            self.weights.ptr("lm_head"),
+            self.ws["screen_codes"],
+            self.ws["screen_scales"],
+            self.ws["screen_radius"],
+            self.ws["screen_coarse"],
+            self.ws["screen_seed_scores"],
+            self.ws["screen_seed_ids"],
+            self.ws["screen_cutoff"],
+            self.ws["screen_seed_best"],
+            self.ws["screen_survivors"],
+            self.ws["argmax_ids"],
+            0,
+            rows,
+            self.spec.hidden_size,
+            self.spec.vocab_size,
+        )
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:
@@ -2784,6 +2829,15 @@ class NemochonkDeviceRunner:
             )
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
+        if logits_ptr == self.ws.get("argmax_ids"):
+            host = self._argmax_host[:rows]
+            self.runtime.memcpy(
+                host.ctypes.data,
+                logits_ptr,
+                rows * 4,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            return [int(value) for value in host]
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -2861,6 +2915,7 @@ class NemochonkDeviceRunner:
         device_outputs: bool = False,
         hidden_dst: int = 0,
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        argmax_only: bool = False,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -3409,6 +3464,23 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
+            if (
+                argmax_only
+                and self._lm_head_screen_enabled
+                and (tokens if all_logits else 1) <= 8
+            ):
+                if all_logits:
+                    if tokens > self.MAX_LOGIT_ROWS:
+                        raise ValueError(
+                            "device all_logits supports at most "
+                            f"{self.MAX_LOGIT_ROWS} rows"
+                        )
+                    self._lm_head_screen_argmax(self.ws["final_hidden"], tokens)
+                else:
+                    self._lm_head_screen_argmax(
+                        self.ws["final_hidden"] + (tokens - 1) * hidden * 2, 1
+                    )
+                return self.ws["argmax_ids"], hidden_ptr
             if all_logits:
                 if tokens > self.MAX_LOGIT_ROWS:
                     raise ValueError(
@@ -3504,6 +3576,7 @@ class NemochonkDeviceRunner:
         logit_segment_indices: Sequence[int] | None = None,
         exact_arithmetic: bool = False,
         save_snapshots: bool = False,
+        argmax_only: bool = False,
     ) -> tuple[int, int]:
         """Run one batched resident forward over per-slot token segments.
 
@@ -3534,6 +3607,7 @@ class NemochonkDeviceRunner:
                 segment_hidden_dsts=segment_hidden_dsts,
                 logit_segment_indices=logit_segment_indices,
                 save_snapshots=save_snapshots,
+                argmax_only=bool(argmax_only),
             )
         finally:
             self._exact_arithmetic = previous_exact
@@ -3552,6 +3626,7 @@ class NemochonkDeviceRunner:
         segment_hidden_dsts: Sequence[int] | None = None,
         logit_segment_indices: Sequence[int] | None = None,
         save_snapshots: bool = False,
+        argmax_only: bool = False,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -4177,6 +4252,26 @@ class NemochonkDeviceRunner:
             if not compute_logits:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
+            if (
+                argmax_only
+                and self._lm_head_screen_enabled
+                and (total_tokens if all_logits else 1) <= 8
+            ):
+                if resolved_logit_indices is not None:
+                    raise ValueError(
+                        "argmax_only cannot combine with logit_segment_indices"
+                    )
+                if all_logits:
+                    self._lm_head_screen_argmax(
+                        self.ws["final_hidden"], total_tokens
+                    )
+                else:
+                    self._lm_head_screen_argmax(
+                        self.ws["final_hidden"]
+                        + (total_tokens - 1) * hidden * 2,
+                        1,
+                    )
+                return self.ws["argmax_ids"], hidden_ptr
             if all_logits:
                 self._gemm_f32(
                     self.ws["final_hidden"],

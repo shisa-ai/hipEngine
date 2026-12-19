@@ -1190,6 +1190,7 @@ class NemochonkGenerator:
                         return_hidden=True,
                         save_snapshots=True,
                         exact_arithmetic=True,
+                        argmax_only=True,
                     )
                     target_ids = runner.argmax_logits(logits_ptr, batch_rows)
                     accepted_drafts = 0
@@ -1595,6 +1596,7 @@ class NemochonkGenerator:
                 part,
                 compute_logits=last,
                 embedding_overrides=embedding_overrides,
+                argmax_only=last,
             )
             if embedding_overrides is None:
                 self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
@@ -1635,7 +1637,9 @@ class NemochonkGenerator:
                 break
             if step + 1 >= request.max_tokens:
                 break
-            logits_ptr, _ = runner.forward_device([token_id], compute_logits=True)
+            logits_ptr, _ = runner.forward_device(
+                [token_id], compute_logits=True, argmax_only=True
+            )
             token_id = int(runner.argmax_logits(logits_ptr, 1)[0])
             state.observe(token_id)
         text = self._decode_generated(generated, finish_reason=finish_reason)
@@ -2682,6 +2686,9 @@ class NemochonkResidentModelRunner:
             for row, _candidates, _start_pos in group:
                 widths = row.mtp_stats.setdefault("verification_batch_widths", {})
                 widths[str(total_tokens)] = int(widths.get(str(total_tokens), 0)) + 1
+            greedy_flags = [
+                _greedy_device_path_allowed(row.request) for row, _c, _n in group
+            ]
             logits_ptr, hidden_ptr = device.forward_batch(
                 segments,
                 all_logits=True,
@@ -2689,10 +2696,8 @@ class NemochonkResidentModelRunner:
                 return_hidden=True,
                 exact_arithmetic=True,
                 save_snapshots=True,
+                argmax_only=all(greedy_flags),
             )
-            greedy_flags = [
-                _greedy_device_path_allowed(row.request) for row, _c, _n in group
-            ]
             argmax_tokens = (
                 device.argmax_logits(logits_ptr, total_tokens)
                 if any(greedy_flags)
@@ -3101,17 +3106,18 @@ class NemochonkResidentModelRunner:
                 )
                 for row, token_id in advancing
             ]
-            logits_ptr, _ = device.forward_batch(
-                segments,
-                all_logits=True,
-                compute_logits=True,
-            )
-            for row, _token_id in advancing:
-                row.position += 1
             greedy_allowed = [
                 _greedy_device_path_allowed(row.request)
                 for row, _token_id in advancing
             ]
+            logits_ptr, _ = device.forward_batch(
+                segments,
+                all_logits=True,
+                compute_logits=True,
+                argmax_only=all(greedy_allowed),
+            )
+            for row, _token_id in advancing:
+                row.position += 1
             argmax_tokens: list[int] | None = None
             if any(greedy_allowed):
                 argmax_tokens = device.argmax_logits(logits_ptr, len(advancing))

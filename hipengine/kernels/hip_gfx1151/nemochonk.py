@@ -605,4 +605,25 @@ class NemochonkGlue:
              head_dim, topk, scale, block_table, live_counts, block_shift, max_blocks),
         )
 
+    def lm_head_screen_pack(self, weight, codes, scales, radius, vocab, hidden):
+        self._call(
+            "hipengine_nemochonk_lm_head_screen_pack",
+            (_V, _V, _V, _V, _I, _I),
+            (weight, codes, scales, radius, vocab, hidden),
+        )
+
+    def lm_head_screen_argmax(
+        self, x, weight, codes, scales, radius, coarse, seed_scores, seed_ids,
+        cutoff, seed_best, survivors, out_ids, out_values, rows, hidden, vocab,
+    ):
+        self._call(
+            "hipengine_nemochonk_lm_head_screen_argmax",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (
+                x, weight, codes, scales, radius, coarse, seed_scores, seed_ids,
+                cutoff, seed_best, survivors, out_ids, out_values, rows, hidden,
+                vocab,
+            ),
+        )
+
 __all__ = ["NemochonkGlue", "build_nemochonk_glue"]

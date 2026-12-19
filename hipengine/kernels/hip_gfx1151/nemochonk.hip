@@ -3639,6 +3639,416 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Exact greedy LM-head screening
+// ---------------------------------------------------------------------------
+// The coarse table approximates the BF16 output head with per-row signed Q8
+// codes and scales.  A residual radius bounds the difference from the BF16
+// head; every candidate whose upper bound cannot beat an exact seed score is
+// skipped.  Survivors are rescored with the same 256-thread FMA and LDS
+// reduction order as dense_gemv_bf16_f32_out, so the selected token matches
+// the full BF16 head exactly.
+__global__ void nemochonk_screen_pack_kernel(
+    const uint16_t* __restrict__ weight,
+    uint8_t* __restrict__ codes,
+    float* __restrict__ scales,
+    float* __restrict__ radius,
+    int vocab,
+    int hidden) {
+  const int row = blockIdx.x;
+  if (row >= vocab) return;
+  const int tid = threadIdx.x;
+  const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
+  uint8_t* crow = codes + static_cast<size_t>(row) * hidden;
+  __shared__ float sval[256];
+  float peak = 0.0f;
+  for (int k = tid; k < hidden; k += 256) {
+    peak = fmaxf(peak, fabsf(bf16_to_f32(wrow[k])));
+  }
+  sval[tid] = peak;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
+    __syncthreads();
+  }
+  const float scale = sval[0] > 0.0f ? sval[0] / 127.0f : 0.0f;
+  float ee = 0.0f;
+  float ww = 0.0f;
+  for (int k = tid; k < hidden; k += 256) {
+    const float w = bf16_to_f32(wrow[k]);
+    const int q = scale != 0.0f
+        ? static_cast<int>(fminf(127.0f, fmaxf(-127.0f, rintf(w / scale))))
+        : 0;
+    crow[k] = static_cast<uint8_t>(q & 255);
+    const float dq = static_cast<float>(q) * scale;
+    const float err = w - dq;
+    ee += err * err;
+    ww += w * w;
+  }
+  sval[tid] = ee;
+  __shared__ float swe[256];
+  swe[tid] = ww;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      sval[tid] += sval[tid + s];
+      swe[tid] += swe[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    scales[row] = scale;
+    const float te = sval[0];
+    const float tw = swe[0];
+    radius[row] = (!isfinite(te) || !isfinite(tw))
+        ? INFINITY
+        : 1.002f * sqrtf(te) + 0.002f * sqrtf(tw);
+  }
+}
+
+template <int Rows>
+__global__ void nemochonk_screen_coarse_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    float* __restrict__ coarse,
+    int rows,
+    int hidden,
+    int vocab) {
+  const int v = blockIdx.x;
+  if (v >= vocab) return;
+  const int tid = threadIdx.x;
+  const int row_base = blockIdx.y * Rows;
+  const uint8_t* crow = codes + static_cast<size_t>(v) * hidden;
+  const float scale = scales[v];
+  float acc[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  const int vec_stride = 256 * 8;
+  const int main_end = (hidden / vec_stride) * vec_stride;
+  for (int k = tid * 8; k < main_end; k += vec_stride) {
+    uint64_t packed = 0;
+    __builtin_memcpy(&packed, crow + k, sizeof(packed));
+    float wv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int q = static_cast<int>(
+          static_cast<int8_t>((packed >> (j * 8)) & 255u));
+      wv[j] = static_cast<float>(q) * scale;
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const uint16_t* xp =
+          x + static_cast<size_t>(row_base + r) * hidden + k;
+      uint16_t xv[8];
+      __builtin_memcpy(xv, xp, sizeof(xv));
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc[r] = fmaf(bf16_to_f32(xv[j]), wv[j], acc[r]);
+      }
+    }
+  }
+  for (int k = main_end + tid; k < hidden; k += 256) {
+    const float wv = static_cast<float>(
+        static_cast<int8_t>(crow[k])) * scale;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const uint16_t* xp =
+          x + static_cast<size_t>(row_base + r) * hidden + k;
+      acc[r] = fmaf(bf16_to_f32(xp[0]), wv, acc[r]);
+    }
+  }
+  __shared__ float sdata[Rows][256];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) sdata[r][tid] = acc[r];
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) sdata[r][tid] += sdata[r][tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      coarse[static_cast<size_t>(row_base + r) * vocab + v] = sdata[r][0];
+    }
+  }
+}
+
+__global__ void nemochonk_screen_seed_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    const float* __restrict__ coarse,
+    float* __restrict__ seed_scores,
+    int32_t* __restrict__ seed_ids,
+    int rows,
+    int hidden,
+    int vocab,
+    int shards) {
+  const int row = blockIdx.y;
+  const int shard = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int begin = static_cast<int>(
+      (static_cast<long long>(shard) * vocab) / shards);
+  const int end = static_cast<int>(
+      (static_cast<long long>(shard + 1) * vocab) / shards);
+  __shared__ float sval[256];
+  __shared__ int32_t sid[256];
+  float best = -INFINITY;
+  int32_t best_id = INT32_MAX;
+  for (int i = begin + tid; i < end; i += 256) {
+    const float value = coarse[static_cast<size_t>(row) * vocab + i];
+    if (value > best || (value == best && i < best_id)) {
+      best = value;
+      best_id = i;
+    }
+  }
+  sval[tid] = best;
+  sid[tid] = best_id;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float ov = sval[tid + s];
+      const int32_t oi = sid[tid + s];
+      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
+        sval[tid] = ov;
+        sid[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  const int seed = sid[0];
+  if (seed < 0 || seed >= vocab) {
+    if (tid == 0) {
+      seed_scores[static_cast<size_t>(row) * shards + shard] = -INFINITY;
+      seed_ids[static_cast<size_t>(row) * shards + shard] = -1;
+    }
+    return;
+  }
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  const uint16_t* wp = weight + static_cast<size_t>(seed) * hidden;
+  float acc = 0.0f;
+  const int vec_stride = 256 * 8;
+  const int main_end = (hidden / vec_stride) * vec_stride;
+  for (int k = tid * 8; k < main_end; k += vec_stride) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc = fmaf(bf16_to_f32(xp[k + j]), bf16_to_f32(wp[k + j]), acc);
+    }
+  }
+  for (int k = main_end + tid; k < hidden; k += 256) {
+    acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
+  }
+  sval[tid] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] += sval[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    seed_scores[static_cast<size_t>(row) * shards + shard] = sval[0];
+    seed_ids[static_cast<size_t>(row) * shards + shard] = seed;
+  }
+}
+
+__global__ void nemochonk_screen_prepare_kernel(
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ seed_scores,
+    const int32_t* __restrict__ seed_ids,
+    float* __restrict__ cutoff,
+    int32_t* __restrict__ seed_best,
+    int rows,
+    int hidden,
+    int shards) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ double dval[256];
+  __shared__ float sval[256];
+  __shared__ int32_t sid[256];
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  double norm = 0.0;
+  for (int k = tid; k < hidden; k += 256) {
+    const float value = bf16_to_f32(xp[k]);
+    norm += static_cast<double>(value) * static_cast<double>(value);
+  }
+  dval[tid] = norm;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) dval[tid] += dval[tid + s];
+    __syncthreads();
+  }
+  float peak = -INFINITY;
+  int32_t best_id = INT32_MAX;
+  for (int s = tid; s < shards; s += 256) {
+    const float value = seed_scores[static_cast<size_t>(row) * shards + s];
+    const int32_t id = seed_ids[static_cast<size_t>(row) * shards + s];
+    if (value > peak || (value == peak && id < best_id)) {
+      peak = value;
+      best_id = id;
+    }
+  }
+  sval[tid] = peak;
+  sid[tid] = best_id;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float ov = sval[tid + s];
+      const int32_t oi = sid[tid + s];
+      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
+        sval[tid] = ov;
+        sid[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    cutoff[row * 2] = sval[0];
+    cutoff[row * 2 + 1] = static_cast<float>(sqrt(dval[0]) * 1.0005);
+    seed_best[row] = sid[0];
+  }
+}
+
+__global__ void nemochonk_screen_rescore_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    const float* __restrict__ radius,
+    const float* __restrict__ coarse,
+    const float* __restrict__ cutoff,
+    const int32_t* __restrict__ seed_best,
+    int32_t* __restrict__ survivors,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_values,
+    int rows,
+    int hidden,
+    int vocab) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float sdata[256];
+  __shared__ int count;
+  const float peak = cutoff[row * 2];
+  const float norm = cutoff[row * 2 + 1];
+  float best = peak;
+  int32_t best_id = seed_best[row];
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  const float* crow = coarse + static_cast<size_t>(row) * vocab;
+  int32_t* srow = survivors + static_cast<size_t>(row) * vocab;
+  if (tid == 0) count = 0;
+  __syncthreads();
+  for (int id = tid; id < vocab; id += 256) {
+    const double upper =
+        static_cast<double>(crow[id]) +
+        static_cast<double>(norm) * static_cast<double>(radius[id]);
+    if (!(upper < static_cast<double>(peak))) {
+      const int pos = atomicAdd(&count, 1);
+      srow[pos] = id;
+    }
+  }
+  __syncthreads();
+  const int n = count;
+  for (int j = 0; j < n; ++j) {
+    const int sid = srow[j];
+    const uint16_t* wp = weight + static_cast<size_t>(sid) * hidden;
+    float acc = 0.0f;
+    const int vec_stride = 256 * 8;
+    const int main_end = (hidden / vec_stride) * vec_stride;
+    for (int k = tid * 8; k < main_end; k += vec_stride) {
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        acc = fmaf(bf16_to_f32(xp[k + q]), bf16_to_f32(wp[k + q]), acc);
+      }
+    }
+    for (int k = main_end + tid; k < hidden; k += 256) {
+      acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
+    }
+    sdata[tid] = acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+      if (tid < s) sdata[tid] += sdata[tid + s];
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const float value = sdata[0];
+      if (value > best || (value == best && sid < best_id)) {
+        best = value;
+        best_id = sid;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_ids[row] = best_id;
+    if (out_values != nullptr) out_values[row] = best;
+  }
+}
+
+extern "C" int hipengine_nemochonk_lm_head_screen_pack(
+    const uint16_t* weight, uint8_t* codes, float* scales, float* radius,
+    int vocab, int hidden, hipStream_t stream) {
+  if (vocab <= 0 || hidden <= 0 || (hidden % 32) != 0 || weight == nullptr ||
+      codes == nullptr || scales == nullptr || radius == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(nemochonk_screen_pack_kernel,
+                     dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0,
+                     stream, weight, codes, scales, radius, vocab, hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
+    const uint16_t* x, const uint16_t* weight, const uint8_t* codes,
+    const float* scales, const float* radius, float* coarse,
+    float* seed_scores, int32_t* seed_ids, float* cutoff,
+    int32_t* seed_best, int32_t* survivors, int32_t* out_ids,
+    float* out_values, int rows, int hidden, int vocab, hipStream_t stream) {
+  if (rows <= 0 || rows > 8 || hidden <= 0 || (hidden % 32) != 0 ||
+      vocab <= 0 || x == nullptr || weight == nullptr || codes == nullptr ||
+      scales == nullptr || radius == nullptr || coarse == nullptr ||
+      seed_scores == nullptr || seed_ids == nullptr || cutoff == nullptr ||
+      seed_best == nullptr || survivors == nullptr || out_ids == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int shards = vocab < 64 ? vocab : 64;
+#define NEMO_SCREEN_COARSE(R)                                                  \
+  hipLaunchKernelGGL(                                                          \
+      (nemochonk_screen_coarse_kernel<R>),                                     \
+      dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0, stream, x,      \
+      codes, scales, coarse, rows, hidden, vocab)
+  switch (rows) {
+    case 1: NEMO_SCREEN_COARSE(1); break;
+    case 2: NEMO_SCREEN_COARSE(2); break;
+    case 3: NEMO_SCREEN_COARSE(3); break;
+    case 4: NEMO_SCREEN_COARSE(4); break;
+    case 5: NEMO_SCREEN_COARSE(5); break;
+    case 6: NEMO_SCREEN_COARSE(6); break;
+    case 7: NEMO_SCREEN_COARSE(7); break;
+    default: NEMO_SCREEN_COARSE(8); break;
+  }
+#undef NEMO_SCREEN_COARSE
+  hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_seed_kernel,
+      dim3(static_cast<unsigned>(shards), static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, weight, coarse, seed_scores, seed_ids,
+      rows, hidden, vocab, shards);
+  status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_prepare_kernel, dim3(static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, seed_scores, seed_ids, cutoff, seed_best,
+      rows, hidden, shards);
+  status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_rescore_kernel, dim3(static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, weight, radius, coarse, cutoff, seed_best,
+      survivors, out_ids, out_values, rows, hidden, vocab);
+  return static_cast<int>(hipGetLastError());
+}
+
 // ---------------------------------------------------------------------------
 // C ABI launchers
 // ---------------------------------------------------------------------------
