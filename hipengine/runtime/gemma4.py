@@ -151,11 +151,9 @@ _LOGITS_ROW_CHUNK = 8
 # not ask for a specific one. The per-layer scratch is sized from this, and the
 # scratch is what makes the difference between a context that loads and one
 # that does not: on the real 26B UD-Q4_K_XL artifact, sizing it for the whole
-# 8192-token context costs 52.68 GB against 3.29 GB for a 512-token block, on
-# top of 17.00 GB of resident blocks and 1.85 GB of KV. A prompt wider than
-# this is forwarded as consecutive blocks, which is exact.
-# Tokens per prefill pass. This is the ubatch equivalent: a prompt wider than
-# this is forwarded as consecutive blocks.
+# 8192-token context originally cost 52.68 GB against 3.29 GB at 512 rows, on
+# top of 17.00 GB of resident blocks and 1.85 GB of KV. Wider prompts run as
+# consecutive blocks. A backend may supply its own automatic limit below.
 #
 # Raising this to 1024 to match llama.cpp's ubatch was measured in an earlier
 # pass and did not pay: the weight-reuse argument (64 tokens per expert against
@@ -802,9 +800,8 @@ def gemma4_require_context_capacity(
     drift from what the launchers do.
 
     ``rows`` is the widest block that will be submitted, and it widens a windowed
-    layer's band. It defaults to the block ``Gemma4Runner`` derives when it is not
-    told one, so a caller checking the geometry before a load reaches the same
-    answer the runner will.
+    layer's band. It defaults to the portable runner limit. A generator requesting
+    a different automatic limit must pass that width here before loading weights.
 
     This is a capability refusal and it is deliberately loud and named. It is also
     deliberately callable without weights, so a caller can raise it before paying
@@ -1058,11 +1055,8 @@ def _gemma4_block_wmma_session(enabled: bool):
 # min_rows is per shape because the chain loses below 512 rows (0.45x-0.55x)
 # against the exact owner, so the 64-row tail keeps it. (2112, 2816) is absent
 # deliberately: 2112 is not a multiple of 128, so the d4 packing cannot serve it
-# and that shape keeps its exact owner too. The runner's block size is
-# `DEFAULT_PREFILL_BLOCK` = 512, so in the shipped configuration the only row
-# count a prefill block can present is 512 (or fewer, on a short tail) -- which
-# is exactly the crossover this table encodes. A raised block size would need a
-# fresh measurement before these values mean anything.
+# and that shape keeps its exact owner too. This table was calibrated at
+# 512 rows. Larger runner blocks do not raise GEMMA4_Q8_MMQ_MAX_ROWS.
 GEMMA4_Q8_MMQ_MIN_ROWS: dict[tuple[int, int], int] = {
     (2816, 2112): 512,
     (2816, 2048): 512,
@@ -1088,6 +1082,9 @@ class Gemma4Runner:
     weights: Gemma4DeviceWeights
     capacity: int
     max_block: int = 0
+    #: Unlike an explicit max_block, a backend's preferred width is subject
+    #: to the same free-memory check as the portable default.
+    auto_block_limit: int = field(default=DEFAULT_PREFILL_BLOCK, kw_only=True)
     #: History reserve, in rows, kept below the first live key of a bounded
     #: sliding layer so the decode graph's frozen bucket origin and end stay
     #: inside the cache. Defaults to the graph's bucket width; the graph refuses
@@ -1182,7 +1179,9 @@ class Gemma4Runner:
         # block is the caller's request and fails loudly if it does not fit.
         auto_block = self.max_block <= 0
         if auto_block:
-            self.max_block = min(self.capacity, DEFAULT_PREFILL_BLOCK)
+            if self.auto_block_limit <= 0:
+                raise ValueError("auto_block_limit must be positive")
+            self.max_block = min(self.capacity, self.auto_block_limit)
         if self.max_block > self.capacity:
             raise ValueError("max_block must not exceed capacity")
         # A capability refusal, raised here rather than at request time. Callers
@@ -2000,9 +1999,9 @@ class Gemma4Runner:
         ``max_block`` bounds the per-layer scratch, which is a property of the
         widest block a device is asked to hold rather than of the context: at
         the real 26B artifact's default context the difference is 52.68 GB of
-        scratch against 3.29 GB. Chunking is exact here -- the mask is built
-        from absolute positions, and a one-token-at-a-time path is already
-        bit-identical to a dense prefill.
+        scratch against 3.29 GB. The mask uses absolute positions. Changing
+        block width can change the projection and routing arithmetic, so
+        production outputs need not be identical across split schedules.
 
         ``apply_softcap=False`` returns the raw projection, before
         ``final_logit_softcapping``. The cap is part of the model's output

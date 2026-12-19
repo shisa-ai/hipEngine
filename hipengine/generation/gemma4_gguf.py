@@ -39,10 +39,16 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import validate_sampling_params
-from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+from hipengine.kernels.backends import (
+    backend_package_capability,
+    hip_target_arch_for_backend,
+    resolve_backend,
+)
+from hipengine.kernels.cpu_reference.gemma4 import Gemma4TextConfig
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.safetensors import WeightIndex
 from hipengine.runtime.gemma4 import (
+    DEFAULT_PREFILL_BLOCK,
     Gemma4DeviceWeights,
     Gemma4Runner,
     gemma4_require_context_capacity,
@@ -697,6 +703,30 @@ class Gemma4GGUFGenerator:
 
         return resolve_gemma4_prefill_attention_variants(backend=self.backend) or None
 
+    def _prefill_block_limit(
+        self, config: Gemma4TextConfig, storage: str, variants: tuple[str, ...] | None,
+    ) -> int:
+        """Select the text AR ceiling before admission, not a forced allocation."""
+        from hipengine.generation.gemma4_gguf_profiles import PREFILL_ATTENTION_PRODUCTION_VARIANTS
+
+        if (
+            storage != "bf16"
+            or self.supports_vision
+            or self.supports_speculative
+            or variants != PREFILL_ATTENTION_PRODUCTION_VARIANTS
+        ):
+            return DEFAULT_PREFILL_BLOCK
+        blocks = backend_package_capability(self.backend, "GGUF_GEMMA4_PREFILL_BLOCKS")
+        if not blocks:
+            return DEFAULT_PREFILL_BLOCK
+        geometry = (
+            config.hidden_size, config.intermediate_size, config.moe_intermediate_size,
+            config.num_experts, config.top_k_experts,
+        )
+        limit = blocks.get(geometry, DEFAULT_PREFILL_BLOCK)
+        # Keep shorter contexts on their existing split and memory-fit ladder.
+        return limit if self.context_length >= limit else DEFAULT_PREFILL_BLOCK
+
     def _ensure_runner(
         self,
         *,
@@ -725,11 +755,15 @@ class Gemma4GGUFGenerator:
         # charge the user for the refusal. Gemma4Runner repeats the check when it
         # is constructed; this is the same check, earlier, and it names the
         # selected INT8 bound when INT8 is asked for rather than the BF16 one.
+        config = gemma4_text_config_from_reader(self.reader)
+        variants = self._resolve_prefill_attention_variants()
+        block_limit = self._prefill_block_limit(config, storage, variants)
         gemma4_require_context_capacity(
-            gemma4_text_config_from_reader(self.reader),
+            config,
             self.context_length,
+            rows=min(self.context_length, block_limit),
             kv_storage=storage,
-            variants=self._resolve_prefill_attention_variants(),
+            variants=variants,
         )
         started = time.perf_counter()
         weights = self._weights
@@ -746,8 +780,9 @@ class Gemma4GGUFGenerator:
             runner = Gemma4Runner(
                 weights=weights,
                 capacity=self.context_length,
+                auto_block_limit=block_limit,
                 max_logits_rows=max(1, int(self._speculative_max_logits_rows)),
-                prefill_attention_variants=self._resolve_prefill_attention_variants(),
+                prefill_attention_variants=variants,
                 decode_attention_variants=self.decode_attention_variants,
                 exact_prefill_attention_variants=self.exact_prefill_attention_variants,
                 # The production profile verifies a speculative block on the

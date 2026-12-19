@@ -62,6 +62,11 @@ does not imply token-by-token delivery during generation.
   rows to bound per-layer global scratch. Other head geometries retain their
   shared-memory capability limit. Available GPU memory can impose a lower
   practical capacity; the default context is 8192.
+- The text generator normally processes prompts in blocks of up to 1024
+  tokens. On gfx1151 the production 26B-A4B BF16 KV path can use 2048
+  when the context and free memory permit. It halves the block to fit
+  memory. A different split can change the generated tokens. See the
+  [block comparison and quality checks](../../worklog/entries/20261219T225240.494998Z-lhl-gemma4-gfx1151-prefill-165eea.md).
 - Image input uses a separate vision sidecar; see the
   [Gemma 4 image interface](../reference/GEMMA4-VISION.md). Audio input is not
   implemented. Text-only speculative decoding with the assistant head is
@@ -69,8 +74,8 @@ does not imply token-by-token delivery during generation.
 
 ## Exercised coverage
 
-The review exercised direct generation, a 793-token prompt crossing the default
-512-token prefill block, server chat with thinking enabled and disabled, SSE
+The review exercised direct generation, a 793-token prompt crossing the
+then-default 512-token prefill block, server chat with thinking enabled and disabled, SSE
 answer/reasoning separation, and an unsupported-tool request. The final live
 server returned a clean Paris answer with end-of-turn stopping and HTTP 400 for
 the unsupported tool request. Targeted Gemma regression tests cover request

@@ -582,6 +582,81 @@ def test_the_fit_check_is_charged_the_runners_own_reserve(
         runner.close()
 
 
+@pytest.mark.parametrize(
+    "case,capacity,expected",
+    [
+        ("production", 4096, 2048),
+        ("production", 2048, 2048),
+        ("production", 2047, 1024),
+        ("production", 379, 379),
+        ("strict", 4096, 1024),
+        ("other_backend", 4096, 1024),
+        ("other_experts", 4096, 1024),
+        ("int8", 4096, 1024),
+        ("vision", 4096, 1024),
+        ("speculative", 4096, 1024),
+        ("tight", 4096, 2048),
+    ],
+)
+def test_generator_prefill_ceiling_reaches_admission_and_memory_fit(
+    monkeypatch, case, capacity, expected,
+):
+    from dataclasses import replace
+
+    from hipengine.generation import gemma4_gguf as generation
+    from hipengine.generation.gemma4_gguf_profiles import PREFILL_ATTENTION_PRODUCTION_VARIANTS
+
+    config = _real_config()
+    if case == "other_experts":
+        config = replace(config, top_k_experts=4)
+    generator = generation.Gemma4GGUFGenerator(
+        "/unused.gguf", object(), object(), context_length=capacity,
+        backend="hip_gfx1100" if case == "other_backend" else "hip_gfx1151",
+        prefill_attention_variants=(
+            ("gemma4_plain",) if case == "strict" else PREFILL_ATTENTION_PRODUCTION_VARIANTS
+        ),
+    )
+    generator._reader = object()
+    if case == "speculative":
+        generator._speculative_provider = SimpleNamespace(close=lambda: None)
+    if case == "vision":
+        generator._vision_config = object()
+    monkeypatch.setattr(generation, "gemma4_text_config_from_reader", lambda _: config)
+    monkeypatch.setattr(
+        gemma4_module, "Gemma4Int8KVCache", lambda **kw: SimpleNamespace(close=lambda: None),
+    )
+    seen = []
+    allocator = _FakeAllocator()
+    monkeypatch.setattr(gemma4_module, "malloc", allocator.malloc)
+    monkeypatch.setattr(gemma4_module, "free", allocator.free)
+
+    def admit(*args, **kwargs):
+        seen.append(("admit", kwargs.get("rows")))
+
+    def load(*args, **kwargs):
+        seen.append(("load", None))
+        weights = _weights(config)
+        weights.free = lambda: None
+        return weights
+
+    def fit(block, **kwargs):
+        seen.append(("fit", block))
+        return 1024 if case == "tight" else block
+
+    monkeypatch.setattr(generation, "gemma4_require_context_capacity", admit)
+    monkeypatch.setattr(generation, "load_gemma4_device_weights", load)
+    monkeypatch.setattr(gemma4_module, "_fit_prefill_block", fit)
+    try:
+        runner = generator._ensure_runner(storage="int8_per_token_head" if case == "int8" else "bf16")
+        assert seen == [("admit", expected), ("load", None), ("fit", expected)]
+        chosen = 1024 if case == "tight" else expected
+        assert runner.max_block == chosen
+        if not runner.uses_int8_kv:
+            assert runner._kv_capacity[0] == min(capacity, REAL_WINDOW - 1 + BUCKET + chosen)
+    finally:
+        generator.close()
+
+
 def test_the_resident_formula_follows_a_nondefault_reserve() -> None:
     """A larger reserve charges more KV rows and a larger staging plane."""
 

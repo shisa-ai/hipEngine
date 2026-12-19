@@ -1440,6 +1440,12 @@ GGUF_SPECDEC2_PROPOSAL_LM_HEAD_ROWTILE_POLICIES = frozenset(
 )
 GGUF_SPECDEC2_NATIVE_TARGET_GRAPH_MAX_CONTEXT = 65544
 GGUF_SPECDEC2_NATIVE_TARGET_MAX_CONTEXT = 65544
+
+# Gemma 4 text AR, BF16 KV and production attention. A single 2048-row
+# block beat two 1024-row blocks. The runner still shrinks to fit memory.
+# Key: hidden, dense FFN, expert FFN, experts, active experts.
+GGUF_GEMMA4_PREFILL_BLOCKS = {(2816, 2112, 704, 128, 8): 2048}
+
 # F4's clean all-candidate, all-workload production gate selects fair:256 at
 # +5.90% exact mixed-load SLO goodput over fair:128. Scope the default to the
 # measured Q4_K_M generator registry entry; other quants/backends retain their
@@ -1667,6 +1673,7 @@ __all__ = [
     "GGUF_GDN_PREFILL_COMPACT_PEER_CHUNK_ROWS",
     "GGUF_GDN_PREFILL_EXACT_MODE",
     "GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS",
+    "GGUF_GEMMA4_PREFILL_BLOCKS",
     "GGUF_HOST_TOKEN_EMBEDDING_C1",
     "GGUF_HOST_TOKEN_EMBEDDING_C1_GGML_TYPES",
     "GGUF_IQ_DENSE_DECODE_POLICY",

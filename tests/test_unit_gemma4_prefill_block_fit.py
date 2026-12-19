@@ -125,6 +125,18 @@ def test_the_block_steps_down_when_the_card_cannot_hold_it() -> None:
     assert _fit(1024, free, config=config) == 512
 
 
+def test_wider_auto_block_still_steps_down_to_the_portable_limit() -> None:
+    config = _config()
+    needed = _resident_bytes(
+        block=2048, capacity=CAPACITY, hidden=HIDDEN,
+        config=config, dense_widths=_dense_widths(config),
+    )
+    boundary = needed + _FIT_RESERVE_BYTES
+    assert _fit(2048, boundary - 1, config=config) == 1024
+    assert _fit(2048, boundary, config=config) == 2048
+    assert _fit(2048, boundary + 1, config=config) == 2048
+
+
 def test_a_runtime_that_cannot_answer_leaves_the_block_alone() -> None:
     """A missing measurement is not a reason to refuse to run."""
 
