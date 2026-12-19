@@ -162,7 +162,8 @@ _EXPECTED_DENSE_FIELD_SIZES = {
     "moe_expert_start_wmma": 16,
     "moe_total_compact": 8,
     "moe_wmma_total": 8,
-    "moe_tile_expert": 16,
+    # One placeholder expert, three rows plus 64 of padding, five int64 tiles.
+    "moe_tile_expert": 40,
     "moe_sorted_lanes": 24,
     "moe_sorted_experts": 24,
     "moe_sorted_weights": 12,
@@ -254,9 +255,10 @@ def test_moe_and_split_geometry_fields() -> None:
     assert plan.moe_experts == 4
     assert plan.moe_top_k == 2
     assert plan.moe_selected_rows_capacity == 16
-    assert plan.moe_wmma_rows_capacity == 16 + 16 * 4
+    # Reserve for the 64-row route but also cover the 16-row tile map.
+    assert plan.moe_wmma_rows_capacity == 16 + 64 * 4
     assert plan.field_sizes["moe_group_counts"] == 4 * 4
-    assert plan.field_sizes["moe_tile_expert"] == 5 * 8
+    assert plan.field_sizes["moe_tile_expert"] == 17 * 8
 
 
 def test_source_f16_policy_sizes_the_activation_and_weight_planes() -> None:

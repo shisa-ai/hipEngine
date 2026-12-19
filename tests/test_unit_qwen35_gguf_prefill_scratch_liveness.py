@@ -1284,7 +1284,9 @@ def test_gfx1151_right_sized_short_scratch_uses_owner_slots(monkeypatch) -> None
     # grown via ensure_full_attn_split_query_rows by the native fallback.
     # BF16 QKV remains live throughout the FP32 Conv write; it no longer
     # shares the Conv owner while that launch is reading its input.
-    assert sum(buffer.nbytes for buffer in scratch.buffers) == 78_902_696
+    # 768 × 8 lanes plus 64 rows per expert, mapped at 16 rows per tile.
+    assert scratch.moe_tile_expert.nbytes == 1_408 * 8
+    assert sum(buffer.nbytes for buffer in scratch.buffers) == 78_908_840
     assert len(set(scratch.allocation_groups.values())) == 21
     assert scratch.moe_down_out_f32 == DeviceBuffer(ptr=0, nbytes=0)
     assert scratch.conv_out.ptr == scratch.moe_down_out.ptr
@@ -1309,7 +1311,8 @@ def test_gfx1151_short_diagnostics_keep_dedicated_scratch_fallback(monkeypatch) 
     # Includes standalone full-attention RoPE cos/sin buffers. Split-K
     # partials are demand-driven: sized for one query row here (was 16),
     # grown via ensure_full_attn_split_query_rows by the native fallback.
-    assert sum(buffer.nbytes for buffer in scratch.buffers) == 354_832_840
+    assert scratch.moe_tile_expert.nbytes == 1_408 * 8
+    assert sum(buffer.nbytes for buffer in scratch.buffers) == 354_838_984
     assert scratch.moe_down_out_f32.ptr != 0
     assert not scratch.allocation_offsets
     assert not scratch.allocation_groups
@@ -1330,7 +1333,8 @@ def test_gfx1151_exact_prefill_scratch_uses_bounded_liveness_owners(monkeypatch)
     assert scratch.allocation_mode == "liveness_aliased"
     # The indexed Conv input/output must be disjoint even though bulk
     # prefill normally consumes the separate FP32 QKV projection plane.
-    assert sum(buffer.nbytes for buffer in scratch.buffers) == 421_015_720
+    assert scratch.moe_tile_expert.nbytes == 3_072 * 8
+    assert sum(buffer.nbytes for buffer in scratch.buffers) == 421_021_864
     assert max(buffer.nbytes for buffer in scratch.buffers) <= 384 * _MIB
     assert scratch.linear_qkv.ptr != scratch.conv_out.ptr
     assert scratch.prefill_query == DeviceBuffer(ptr=0, nbytes=0)
