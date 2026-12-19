@@ -1,0 +1,486 @@
+{
+  "ar": {
+    "generated_token_ids": [
+      13125,
+      1046,
+      13125,
+      1460,
+      1263,
+      11205,
+      1320,
+      1327,
+      29487,
+      1398,
+      10188,
+      1046,
+      3339,
+      1460,
+      1327,
+      24996,
+      11205,
+      1320,
+      10188,
+      1413,
+      1327,
+      9056,
+      1398,
+      1327
+    ],
+    "median_seconds": 0.881480420997832,
+    "median_tok_per_s": 27.226923512188854,
+    "seconds": [
+      0.881480420997832,
+      0.8832001370028593,
+      0.8791535159689374
+    ],
+    "text": " Paris. Paris is a city in the north of France. It is the largest city in France and the capital of the",
+    "tokens": 24
+  },
+  "backend": "hip_gfx1151",
+  "context_length": 8192,
+  "decode_tokens": 24,
+  "generated_at": "2026-12-19T12:02:50.512040+00:00",
+  "load_seconds": 18.310373996035196,
+  "metadata_seconds": 16.539493452990428,
+  "model_path": "/home/lhl/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6",
+  "mtp": {
+    "1": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        13125,
+        1460,
+        1263,
+        11205,
+        1320,
+        1327,
+        29487,
+        1398,
+        10188,
+        1046,
+        3339,
+        1460,
+        1327,
+        24996,
+        11205,
+        1320,
+        10188,
+        1413,
+        1327,
+        9056,
+        1398,
+        1327
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.7453943529981188,
+      "median_tok_per_s": 32.19772178775893,
+      "seconds": [
+        0.7453943529981188,
+        0.7447350999573246,
+        0.7454399419948459
+      ],
+      "stats": {
+        "bonus_tokens": 9,
+        "correction_positions": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "corrections": 5,
+        "draft_acceptance_rate": 0.6428571428571429,
+        "drafts_accepted": 9,
+        "drafts_drafted": 14,
+        "emitted_tokens": 24,
+        "iterations": 14,
+        "mtp_forwards": 14,
+        "target_forwards": 14,
+        "verification_rows": 28
+      },
+      "tokens": 24
+    },
+    "2": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        13125,
+        1460,
+        1263,
+        11205,
+        1320,
+        1327,
+        29487,
+        1398,
+        10188,
+        1046,
+        3339,
+        1460,
+        1327,
+        24996,
+        11205,
+        1320,
+        10188,
+        1413,
+        1327,
+        9056,
+        1398,
+        1327
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.7780202380381525,
+      "median_tok_per_s": 30.847526615140687,
+      "seconds": [
+        0.7776914029964246,
+        0.7780202380381525,
+        0.7782595519674942
+      ],
+      "stats": {
+        "bonus_tokens": 3,
+        "correction_positions": [
+          0,
+          0,
+          1,
+          1,
+          1,
+          0,
+          0,
+          1
+        ],
+        "corrections": 8,
+        "draft_acceptance_rate": 0.5,
+        "drafts_accepted": 12,
+        "drafts_drafted": 24,
+        "emitted_tokens": 24,
+        "iterations": 12,
+        "mtp_forwards": 24,
+        "target_forwards": 12,
+        "verification_rows": 36
+      },
+      "tokens": 24
+    },
+    "3": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        13125,
+        1460,
+        1263,
+        11205,
+        1320,
+        1327,
+        29487,
+        1398,
+        10188,
+        1046,
+        3339,
+        1460,
+        1327,
+        24996,
+        11205,
+        1320,
+        10188,
+        1413,
+        1327,
+        9056,
+        1398,
+        1327
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.8207044790033251,
+      "median_tok_per_s": 29.243169269827714,
+      "seconds": [
+        0.8201131320092827,
+        0.8207044790033251,
+        0.8211287829908542
+      ],
+      "stats": {
+        "bonus_tokens": 1,
+        "correction_positions": [
+          2,
+          0,
+          1,
+          1,
+          1,
+          0,
+          2,
+          0,
+          1
+        ],
+        "corrections": 9,
+        "draft_acceptance_rate": 0.40625,
+        "drafts_accepted": 13,
+        "drafts_drafted": 32,
+        "emitted_tokens": 24,
+        "iterations": 11,
+        "mtp_forwards": 32,
+        "target_forwards": 11,
+        "verification_rows": 43
+      },
+      "tokens": 24
+    },
+    "adaptive": {
+      "generated_token_ids": [
+        13125,
+        1046,
+        13125,
+        1460,
+        1263,
+        11205,
+        1320,
+        1327,
+        29487,
+        1398,
+        10188,
+        1046,
+        3339,
+        1460,
+        1327,
+        24996,
+        11205,
+        1320,
+        10188,
+        1413,
+        1327,
+        9056,
+        1398,
+        1327
+      ],
+      "matches_ar": true,
+      "median_seconds": 0.7285538390278816,
+      "median_tok_per_s": 32.941971772495904,
+      "seconds": [
+        0.728052992024459,
+        0.7285538390278816,
+        0.7290055839694105
+      ],
+      "stats": {
+        "bonus_tokens": 6,
+        "correction_positions": [
+          2,
+          0,
+          0,
+          2,
+          0
+        ],
+        "corrections": 5,
+        "draft_acceptance_rate": 0.5217391304347826,
+        "drafts_accepted": 12,
+        "drafts_drafted": 23,
+        "emitted_tokens": 24,
+        "iterations": 11,
+        "mtp_forwards": 23,
+        "target_forwards": 11,
+        "verification_rows": 34
+      },
+      "tokens": 24
+    }
+  },
+  "prefill": {
+    "1024": {
+      "median_seconds": 0.7529732370167039,
+      "median_tok_per_s": 1359.942093104278,
+      "seconds": [
+        0.7524365240242332,
+        0.7529732370167039,
+        0.75383536395384
+      ],
+      "tokens": 1024
+    },
+    "4096": {
+      "median_seconds": 2.9583283420070074,
+      "median_tok_per_s": 1384.5657163332878,
+      "seconds": [
+        2.9367602790007368,
+        2.9583283420070074,
+        3.0075818490004167
+      ],
+      "tokens": 4096
+    },
+    "512": {
+      "median_seconds": 0.45620547101134434,
+      "median_tok_per_s": 1122.3013149425124,
+      "seconds": [
+        0.4580268149729818,
+        0.45620547101134434,
+        0.4549605379579589
+      ],
+      "tokens": 512
+    }
+  },
+  "profile_decode": {
+    "available": true,
+    "stages": [
+      {
+        "calls": 32,
+        "ms": 7.876706004142761,
+        "name": "gemm_bf16_3072x18432"
+      },
+      {
+        "calls": 1,
+        "ms": 7.470963954925537,
+        "name": "gemm_f32_3072x262144"
+      },
+      {
+        "calls": 28,
+        "ms": 4.208031952381134,
+        "name": "hipengine_nemochonk_mxfp4_grouped_accum"
+      },
+      {
+        "calls": 36,
+        "ms": 2.867590956389904,
+        "name": "gemm_bf16_4096x3072"
+      },
+      {
+        "calls": 32,
+        "ms": 2.6615619882941246,
+        "name": "hipengine_nemochonk_gdp_recurrence_bf16"
+      },
+      {
+        "calls": 28,
+        "ms": 2.513200983405113,
+        "name": "hipengine_nemochonk_mxfp4_grouped_relu2"
+      },
+      {
+        "calls": 72,
+        "ms": 1.8701939955353737,
+        "name": "hipengine_nemochonk_wide_write_bf16"
+      },
+      {
+        "calls": 28,
+        "ms": 1.681238990277052,
+        "name": "gemm_bf16_3072x4096"
+      },
+      {
+        "calls": 32,
+        "ms": 0.8822590000927448,
+        "name": "gemm_bf16_1536x3072"
+      },
+      {
+        "calls": 4,
+        "ms": 0.7936529815196991,
+        "name": "gemm_bf16_12288x3072"
+      },
+      {
+        "calls": 28,
+        "ms": 0.666611997410655,
+        "name": "gemm_f32_3072x512"
+      },
+      {
+        "calls": 4,
+        "ms": 0.6647690087556839,
+        "name": "gemm_bf16_3072x12288"
+      },
+      {
+        "calls": 8,
+        "ms": 0.5203759968280792,
+        "name": "gemm_bf16_3072x4608"
+      },
+      {
+        "calls": 28,
+        "ms": 0.49941899441182613,
+        "name": "gemm_bf16_768x3072"
+      },
+      {
+        "calls": 28,
+        "ms": 0.4766510035842657,
+        "name": "hipengine_nemochonk_router_topk"
+      },
+      {
+        "calls": 28,
+        "ms": 0.45413200184702873,
+        "name": "gemm_bf16_3072x768"
+      },
+      {
+        "calls": 64,
+        "ms": 0.3612359971739352,
+        "name": "hipengine_nemochonk_copy_rows_bf16"
+      },
+      {
+        "calls": 28,
+        "ms": 0.2716660015285015,
+        "name": "hipengine_nemochonk_grouped_reduce_f32_to_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.24646500032395124,
+        "name": "hipengine_nemochonk_gdp_conv_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.22498199762776494,
+        "name": "gemm_bf16_3072x96"
+      },
+      {
+        "calls": 28,
+        "ms": 0.19292399752885103,
+        "name": "hipengine_nemochonk_rms_norm_bf16"
+      },
+      {
+        "calls": 8,
+        "ms": 0.18671000003814697,
+        "name": "hipengine_nemochonk_mqa_dense_attention_fp8_paged"
+      },
+      {
+        "calls": 32,
+        "ms": 0.18494899943470955,
+        "name": "hipengine_nemochonk_group_rms_norm_gated_bf16"
+      },
+      {
+        "calls": 32,
+        "ms": 0.15918000182136893,
+        "name": "hipengine_nemochonk_clamped_relu2_bf16"
+      },
+      {
+        "calls": 8,
+        "ms": 0.07029199972748756,
+        "name": "hipengine_nemochonk_mqa_kv_append_fp8_paged"
+      },
+      {
+        "calls": 8,
+        "ms": 0.05822800053283572,
+        "name": "gemm_bf16_3072x132"
+      },
+      {
+        "calls": 8,
+        "ms": 0.05618399986997247,
+        "name": "hipengine_nemochonk_indexer_k_norm_append_fp8_paged"
+      },
+      {
+        "calls": 1,
+        "ms": 0.017913999035954475,
+        "name": "hipengine_nemochonk_wide_read_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.009498000144958496,
+        "name": "hipengine_nemochonk_repeat_streams_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.00937699992209673,
+        "name": "hipengine_nemochonk_embed_bf16"
+      },
+      {
+        "calls": 1,
+        "ms": 0.006692000199109316,
+        "name": "hipengine_nemochonk_set_live_i64"
+      }
+    ],
+    "token_id": 13125,
+    "total_event_ms": 38.16365680471063
+  },
+  "prompt": "The capital of France is",
+  "repeats": 3,
+  "route": {
+    "execution_path": "nemochonk_device_prefill_then_decode",
+    "fp8_indexer": true,
+    "fp8_kv_cache": true,
+    "mtp_fp8_indexer": true,
+    "mtp_fp8_kv_cache": false,
+    "supports_speculative_mtp": true
+  },
+  "schema": "hipengine.nemochonk.bench.v1",
+  "temperature": 0.0,
+  "top_p": 1.0
+}

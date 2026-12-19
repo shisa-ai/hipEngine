@@ -409,10 +409,11 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive | 0.881 s | 27.2 tok/s |
-| Speculative MTP (depth 1) | 0.781 s | 30.7 tok/s |
-| Speculative MTP (depth 3) | 0.887 s | 27.1 tok/s |
-| Speculative MTP (adaptive depth) | 0.779 s | 30.8 tok/s |
+| Autoregressive | 0.882 s | 27.2 tok/s |
+| Speculative MTP (depth 1) | 0.745 s | 32.2 tok/s |
+| Speculative MTP (depth 2) | 0.778 s | 30.9 tok/s |
+| Speculative MTP (depth 3) | 0.821 s | 29.2 tok/s |
+| Speculative MTP (adaptive depth) | 0.729 s | 32.9 tok/s |
 
 Batched AR and MTP decode were measured through `SubmitPollTextGenerator`
 with a persistent generator, 64-token prompts and 32 generated tokens
@@ -467,6 +468,39 @@ from 0.939 s to 0.881 s in the bench A/B. The adaptive MTP policy
 (`562491219`) cut adaptive MTP from 0.824 s (29.1 tok/s) to 0.779 s
 (30.8 tok/s) on the same 24-token bench.
 
+Exact-row W8 rowtile verification (`386c17b61`) specialized the two-, three-
+and four-row target verification tiles for MTP: same-host bench A/B moved
+adaptive MTP from 0.7720 s (31.09 tok/s) to 0.7288 s (32.93 tok/s, +5.9%),
+depth 1 from 31.01 to 32.20 tok/s, depth 2 from 29.24 to 30.83, and depth 3
+from 27.27 to 29.22, with identical AR/MTP token IDs; the two-row verification
+stage event sum fell from 633.89 to 601.73 ms over 14 cycles. The final
+24-token bench after the rowtile and fallback units is
+`benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json`: AR 0.8815 s
+(27.23 tok/s), depth 1 0.7454 s (32.20), depth 2 0.7780 s (30.85), depth 3
+0.8207 s (29.24), adaptive 0.7286 s (32.94), all token-identical to AR.
+
+Adaptive AR fallback (`ee9b41c65`) handles wide mixed-acceptance resident
+batches: when a width 4-7 row's depth-1 acceptance stays below 90% for two
+cycles, the shared cycle takes one target-only step and hands the row to the
+plain AR decode path. Serving evidence
+(`benchmarks/results/2026-12-19-nemochonk-mtp-ar-fallback.json`) measured
+distinct-prompt width 4/5/6/7 MTP/AR ratios improving from
+0.938/0.917/0.916/0.891 to 0.967/0.972/0.967/0.957 (64.5/62.9/66.7/69.2
+aggregate tok/s) while all-accepted width 4-7 results stayed at
+1.185/1.124/1.138/1.038; widths 1-3 and 8 keep the prior policy. The telemetry
+block reports `ar_output_tokens_in_cycles`, `first_fallback_position` and
+`ar_step_reason_counts` and excludes post-fallback AR tokens from
+`mtp_output_tokens`.
+
+Rejected MTP policy experiments (recorded in `benchmarks/EXPERIMENTS.md`):
+draft-confidence gating from the fused W8 draft head's top-1 logit (mixed
+prompt A/B slightly slower overall, 29.12 to 28.94 tok/s); context-length-only
+depth thresholds (4K-32K probes showed no monotonic rule; acceptance path
+dominates); and depth 4-5 or tree speculation (depth 4-5 slower than depth 3
+and failed capital token parity beyond the checkpoint-declared depth 3; tree
+verification needs tree-mask attention/indexer and rollback support not
+present in the NemoChonk path).
+
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
 run produced a different greedy continuation on this prompt
@@ -520,6 +554,12 @@ elementwise/normalization glue.
   `NemochonkCapabilityMiss` naming `hip_gfx1151 only`, and explicit registry
   resolution fails with a missing-generation-implementation error. The MTP
   serving declaration admits `gfx1151` only.
+- **MTP depth and tree scope.** The checkpoint declares a single-layer MTP
+  head with depth 3; resident adaptive depth selects 1-3 with the sticky AR
+  fallback at widths 4-7. Depth 4-5 is not supported: probes were slower than
+  depth 3 and changed greedy tokens on the capital prompt. Tree speculation is
+  not implemented; it would require tree-mask attention/indexer handling and
+  per-branch rollback in the NemoChonk path.
 - **Resident capacity up to eight.** The scheduler-owned runner keeps one
   GDP state slot and paged `KVLiveSpans` block table per active request (up to
   eight, default capacity eight; `max_active_requests` /
