@@ -60,7 +60,8 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
     score_blocks = (context + config.qsa_compression_ratio - 1) // config.qsa_compression_ratio
 
     def gr(n):
-        return 4 * n * (2 * branches * h + low + branches + h)
+        # Each GR owner allocates one grid barrier, independent of row count.
+        return 4 * n * (2 * branches * h + low + branches + h) + 256
 
     def moe(n):
         compact = n * top_k

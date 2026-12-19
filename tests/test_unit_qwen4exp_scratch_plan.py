@@ -23,7 +23,8 @@ def test_scratch_plan_matches_real_allocation_recipes(context, chunk):
     nonscratch = kv + _qsa_index_state_bytes(cfg, context) + _runtime_state_bytes_per_request(cfg)
     planned = qwen4_exp_scratch_breakdown(cfg, context_tokens=context, prefill_chunk_size=chunk)
     assert sum(planned.values()) == actual["prepared_bytes"] - nonscratch
-    for name in ("gdn_prefill_scratch", "qsa_prefill_scratch", "ple_prefill_scratch",
+    for name in ("gdn_scratch", "qsa_scratch", "head_scratch", "ple_scratch",
+                 "gdn_prefill_scratch", "qsa_prefill_scratch", "ple_prefill_scratch",
                  "qsa_prefill_metadata", "_prefill_buffers", "_buffers"):
         assert planned[name] == actual["owner_bytes"][name]
 

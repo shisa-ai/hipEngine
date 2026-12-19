@@ -70,6 +70,9 @@ class _FakeDevice:
         del self.live[int(ptr)]
         self.freed.append(int(ptr))
 
+    def memset(self, ptr: int, value: int, nbytes: int) -> None:
+        self.view(ptr)[:nbytes] = bytes([value]) * nbytes
+
     def memcpy(self, destination, source, nbytes, kind) -> None:
         count = int(nbytes)
         if kind == MemcpyKind.HOST_TO_DEVICE:

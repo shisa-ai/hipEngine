@@ -15,15 +15,14 @@ def config():
     return qwen4_exp_gguf_config_from_metadata(_info())
 
 
-def test_allocation_sequence_matches_frozen_census_except_retired_moe_scratch():
+def test_allocation_sequence_matches_frozen_census_with_moe_and_barrier_deltas():
     path = Path(__file__).resolve().parents[1] / (
         "benchmarks/results/2026-09-15-chunk4096-accounting/artifact.json")
     frozen = json.loads(path.read_bytes())["captures"]["resume-scratch-census.json"]
     for row in frozen["records"]:
         actual = census(config(), context=row["context"], chunk=row["chunk"])
-        # Preserve the historical artifact; account only for the removed layer
-        # buffers (the F32 MoE staging and the fused-combine BF16 shared output),
-        # leaving every surviving allocation and byte count exact.
+        # Keep the old artifact intact. Account explicitly for the retired MoE
+        # buffers and the new grid barrier after each GR mixed plane.
         rows = min(row["context"], row["chunk"])
         hidden = config().hidden_size
         retired = {
@@ -38,8 +37,23 @@ def test_allocation_sequence_matches_frozen_census_except_retired_moe_scratch():
         }
         assert {item["owner"]: item["nbytes"] for item in row["allocations"]
                 if item["owner"] in retired} == retired
-        expected = [item for item in row["allocations"] if item["owner"] not in retired]
+        gr_owners = {"head_scratch"} | {
+            f"{layer}.{part}"
+            for layer in ("gdn_scratch", "qsa_scratch", "gdn_prefill_scratch", "qsa_prefill_scratch")
+            for part in ("attention_gr", "ffn_gr")
+        }
+        expected = []
         owners = dict(row["owner_bytes"])
+        for item in row["allocations"]:
+            if item["owner"] in retired:
+                continue
+            expected.append(item)
+            owner, _, field = item["owner"].rpartition(".")
+            if field == "mixed" and owner in gr_owners:
+                gr_owners.remove(owner)
+                expected.append({"owner": f"{owner}.barrier", "nbytes": 256})
+                owners[owner.split(".")[0]] += 256
+        assert not gr_owners
         for name, nbytes in retired.items():
             owners[name.split(".")[0]] -= nbytes
         assert actual["allocations"] == expected
