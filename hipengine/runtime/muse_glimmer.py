@@ -12,9 +12,8 @@ Bring-up contracts:
   SWA is applied inside the attention kernels from the layer window, full layers are NoPE
   (identity rotary tables), and the paged KVLiveSpans migration is a recorded
   performance-phase decision, not a silent shortcut.
-* Logits leave the device as F32 and take ``logit_scale`` + tanh softcap on the
-  host in float32, matching the CPU reference exactly; the device softcap
-  kernel is a performance-phase replacement with its own gate.
+* Logits leave the device as F32 after ``logit_scale`` + tanh softcap in the
+  BF16->F32 logits kernel (one device pass); the host copy is unmodified.
 * Prefill runs in bounded chunks so the scratch stays small; each
   chunk attends over the full live cache through the same registered wrapper.
 """
@@ -608,7 +607,13 @@ class MuseGlimmerResidentSession:
         self._linear(self.loaded.weight("output.weight"), self.normed.ptr,
                      self.logits_bf16.ptr, 1, hidden, cfg.vocab_size,
                      output_dtype="bf16", backend=self.backend, **kw)
-        bf16_to_f32(self.logits_bf16.ptr, self.logits_f32.ptr, cfg.vocab_size, **kw)
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+
+        bf16_to_f32_logits(
+            self.logits_bf16.ptr, self.logits_f32.ptr, cfg.vocab_size,
+            float(cfg.logit_scale), float(cfg.final_logit_softcapping or 0.0),
+            **kw,
+        )
 
     def _decode_step_graph(self, graph_exec: int, token_id: int) -> np.ndarray:
         rt = self.runtime
@@ -620,15 +625,7 @@ class MuseGlimmerResidentSession:
         copy_device_to_host(self._logits_host.ctypes.data, self.logits_f32, runtime=rt)
         self._record_history(np.asarray([token_id], dtype=np.int64), pos)
         self._length = pos + 1
-        # Same float32 ufunc sequence as the eager path, evaluated in place.
-        logits = self._softcap_host
-        np.multiply(self._logits_host, np.float32(self.config.logit_scale), out=logits)
-        cap = self.config.final_logit_softcapping
-        if cap:
-            np.divide(logits, np.float32(cap), out=logits)
-            np.tanh(logits, out=logits)
-            np.multiply(np.float32(cap), logits, out=logits)
-        return logits.copy()
+        return self._logits_host.copy()
 
     # -- HIP graph verify --------------------------------------------------
     def _ensure_verify_graph(self, tokens: int, tap_layers: tuple[int, ...]):
@@ -818,8 +815,14 @@ class MuseGlimmerResidentSession:
         self._linear(self.loaded.weight("output.weight"), self.normed.ptr,
                      self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
                      output_dtype="bf16", backend=self.backend, **kw)
-        bf16_to_f32(self.logits_bf16.ptr, self._vg_logits_buf.ptr,
-                    tokens * cfg.vocab_size, **kw)
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+
+        bf16_to_f32_logits(
+            self.logits_bf16.ptr, self._vg_logits_buf.ptr,
+            tokens * cfg.vocab_size,
+            float(cfg.logit_scale), float(cfg.final_logit_softcapping or 0.0),
+            **kw,
+        )
 
     def _verify_with_taps_graph(self, graph_exec: int, ids: np.ndarray,
                                 tap_layers: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
@@ -836,11 +839,7 @@ class MuseGlimmerResidentSession:
         copy_device_to_host(
             logits_host.ctypes.data,
             DeviceBuffer(self._vg_logits_buf.ptr, tokens * cfg.vocab_size * 4), runtime=rt)
-        logits = logits_host * np.float32(cfg.logit_scale)
-        cap = cfg.final_logit_softcapping
-        if cap:
-            logits = np.float32(cap) * np.tanh(logits / np.float32(cap))
-        logits = np.ascontiguousarray(logits, dtype=np.float32)
+        logits = np.ascontiguousarray(logits_host, dtype=np.float32)
         staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
         copy_device_to_host(
             staging.ctypes.data,
@@ -1236,10 +1235,17 @@ class MuseGlimmerResidentSession:
                 self.logits_bf16.ptr, tokens, hidden, cfg.vocab_size,
                 output_dtype="bf16", backend=self.backend, runtime=rt,
             )
+            from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+
             logits_buf = malloc(tokens * cfg.vocab_size * 4, runtime=rt)
             try:
-                bf16_to_f32(self.logits_bf16.ptr, logits_buf.ptr,
-                            tokens * cfg.vocab_size, runtime=rt)
+                bf16_to_f32_logits(
+                    self.logits_bf16.ptr, logits_buf.ptr,
+                    tokens * cfg.vocab_size,
+                    float(cfg.logit_scale),
+                    float(cfg.final_logit_softcapping or 0.0),
+                    runtime=rt,
+                )
                 logits_host = np.empty((tokens, cfg.vocab_size), dtype=np.float32)
                 copy_device_to_host(logits_host.ctypes.data, logits_buf, runtime=rt)
             finally:
@@ -1256,17 +1262,19 @@ class MuseGlimmerResidentSession:
                 self.logits_bf16.ptr, 1, hidden, cfg.vocab_size,
                 output_dtype="bf16", backend=self.backend, runtime=rt,
             )
-            bf16_to_f32(self.logits_bf16.ptr, self.logits_f32.ptr,
-                        cfg.vocab_size, runtime=rt)
+            from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32_logits
+
+            bf16_to_f32_logits(
+                self.logits_bf16.ptr, self.logits_f32.ptr, cfg.vocab_size,
+                float(cfg.logit_scale),
+                float(cfg.final_logit_softcapping or 0.0),
+                runtime=rt,
+            )
             copy_device_to_host(
                 self._logits_host.ctypes.data, self.logits_f32, runtime=rt
             )
-            logits_host = self._logits_host[None, :]
-        logits = logits_host * np.float32(cfg.logit_scale)
-        cap = cfg.final_logit_softcapping
-        if cap:
-            logits = np.float32(cap) * np.tanh(logits / np.float32(cap))
-        logits = np.ascontiguousarray(logits, dtype=np.float32)
+            logits_host = self._logits_host[None, :].copy()
+        logits = np.ascontiguousarray(logits_host, dtype=np.float32)
         if tap_layers is None:
             return logits[0] if not all_logits else logits
         if len(tap_layers) == 0:

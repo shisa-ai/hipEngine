@@ -17,6 +17,7 @@ from hipengine.kernels.hip_gfx1100.convert import (
     bf16_to_fp16,
     bf16_to_fp16_scaled_rows,
     bf16_to_f32,
+    bf16_to_f32_logits,
     f32_to_bf16,
     f32_to_fp16,
     f32_scale_rows,
@@ -82,6 +83,8 @@ def test_cast_wrappers_validate_before_gpu_load() -> None:
     with pytest.raises(ValueError, match="count"):
         bf16_to_f32(0, 0, 0)
     with pytest.raises(ValueError, match="count"):
+        bf16_to_f32_logits(0, 0, 0, 0.196116135, 20.0)
+    with pytest.raises(ValueError, match="count"):
         f32_to_fp16(0, 0, 0)
     with pytest.raises(ValueError, match="count"):
         fp16_to_f32(0, 0, 0)
@@ -109,6 +112,38 @@ def _hip_available() -> bool:
     except OSError:
         return False
     return True
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_bf16_to_f32_logits_matches_host_scale_and_softcap() -> None:
+    rng = np.random.default_rng(7)
+    values = (rng.standard_normal(4099) * 60.0).astype(np.float32)
+    bits = (values.view(np.uint32) >> 16).astype(np.uint16)
+    expected_base = (bits.astype(np.uint32) << 16).view(np.float32)
+    scale, cap = 0.196116135, 20.0
+    expected = np.float32(cap) * np.tanh(
+        expected_base * np.float32(scale) / np.float32(cap)
+    )
+    buffers = []
+    try:
+        source = malloc(bits.nbytes)
+        out = malloc(expected.nbytes)
+        buffers.extend((source, out))
+        copy_host_to_device(source, host_array_ptr(bits), bits.nbytes)
+        bf16_to_f32_logits(source.ptr, out.ptr, bits.size, scale, cap)
+        actual = np.empty_like(expected)
+        copy_device_to_host(host_array_ptr(actual), out, actual.nbytes)
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.5e-6)
+        assert int(np.argmax(actual)) == int(np.argmax(expected))
+        # cap == 0 applies scale only.
+        bf16_to_f32_logits(source.ptr, out.ptr, bits.size, scale, 0.0)
+        copy_device_to_host(host_array_ptr(actual), out, actual.nbytes)
+        np.testing.assert_allclose(
+            actual, expected_base * np.float32(scale), rtol=0.0, atol=0.0
+        )
+    finally:
+        for buf in buffers:
+            free(buf)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

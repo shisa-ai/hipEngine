@@ -1,6 +1,7 @@
 // Torch-free dtype cast helpers for hipEngine runtime glue.
 
 #include <hip/hip_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 using half_t = _Float16;
@@ -38,6 +39,22 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ x, float* __rest
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < count) {
     out[idx] = bf16_bits_to_float(x[idx]);
+  }
+}
+
+__global__ void bf16_to_f32_logits_kernel(
+    const uint16_t* __restrict__ x,
+    float* __restrict__ out,
+    int64_t count,
+    float scale,
+    float cap) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    float value = bf16_bits_to_float(x[idx]) * scale;
+    if (cap != 0.0f) {
+      value = cap * tanhf(value / cap);
+    }
+    out[idx] = value;
   }
 }
 
@@ -191,6 +208,24 @@ extern "C" int hipengine_bf16_to_f32(const uint16_t* x, float* out, int64_t coun
   const int threads = 256;
   const int blocks = static_cast<int>((count + threads - 1) / threads);
   hipLaunchKernelGGL(bf16_to_f32_kernel, dim3(blocks), dim3(threads), 0, stream, x, out, count);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_bf16_to_f32_logits(
+    const uint16_t* x,
+    float* out,
+    int64_t count,
+    float scale,
+    float cap,
+    hipStream_t stream) {
+  if (!x || !out || !valid_count(count)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int threads = 256;
+  const int blocks = static_cast<int>((count + threads - 1) / threads);
+  hipLaunchKernelGGL(
+      bf16_to_f32_logits_kernel, dim3(blocks), dim3(threads), 0, stream,
+      x, out, count, scale, cap);
   return static_cast<int>(hipGetLastError());
 }
 

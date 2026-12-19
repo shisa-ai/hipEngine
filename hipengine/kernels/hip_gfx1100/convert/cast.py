@@ -13,6 +13,7 @@ _SOURCE = Path(__file__).with_name("cast.hip")
 _OUTPUT_NAME = "cast.so"
 _SYMBOL_F32_TO_BF16 = "hipengine_f32_to_bf16"
 _SYMBOL_BF16_TO_F32 = "hipengine_bf16_to_f32"
+_SYMBOL_BF16_TO_F32_LOGITS = "hipengine_bf16_to_f32_logits"
 _SYMBOL_F32_TO_FP16 = "hipengine_f32_to_fp16"
 _SYMBOL_FP16_TO_F32 = "hipengine_fp16_to_f32"
 _SYMBOL_FP16_TO_BF16 = "hipengine_fp16_to_bf16"
@@ -88,6 +89,45 @@ def bf16_to_f32(
     """Convert a contiguous BF16-bit buffer to FP32."""
 
     _launch_cast(_SYMBOL_BF16_TO_F32, x_ptr, out_ptr, count, stream=stream, library=library, runtime=runtime)
+
+
+def bf16_to_f32_logits(
+    x_ptr: int,
+    out_ptr: int,
+    count: int,
+    scale: float,
+    cap: float,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Convert BF16 logits to FP32 and apply ``logit_scale`` + tanh softcap."""
+
+    if count <= 0:
+        raise ValueError("count must be positive")
+    library = library or build_cast(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_BF16_TO_F32_LOGITS)
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(count),
+        ctypes.c_float(scale),
+        ctypes.c_float(cap),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
 
 
 def f32_to_fp16(
