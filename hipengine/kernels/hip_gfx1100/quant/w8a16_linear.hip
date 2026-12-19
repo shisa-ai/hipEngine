@@ -290,7 +290,7 @@ __global__ void w8a16_linear_rowtile4_bf16_out_kernel(
   }
 }
 
-template <int ROWS>
+template <int ROWS, bool EXACT_ROWS = false>
 __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
     const uint16_t* __restrict__ hidden_states,
     const int8_t* __restrict__ weight,
@@ -316,7 +316,7 @@ __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
       w8_load_s8x8(weight + weight_row + k, wv);
 #pragma unroll
       for (int row = 0; row < ROWS; ++row) {
-        if (row < rows) {
+        if (EXACT_ROWS || row < rows) {
           const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
           float hv[8];
           w8_load_bf16x8(h, hv);
@@ -338,7 +338,7 @@ __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
       const float w7 = static_cast<float>(static_cast<int>(w_ptr[7]));
 #pragma unroll
       for (int row = 0; row < ROWS; ++row) {
-        if (row < rows) {
+        if (EXACT_ROWS || row < rows) {
           const uint16_t* h = hidden_states + static_cast<int64_t>(row) * hidden_size + k;
           acc[row] += bf16_bits_to_float(h[0]) * w0;
           acc[row] += bf16_bits_to_float(h[1]) * w1;
@@ -356,7 +356,7 @@ __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
     const float w = static_cast<float>(static_cast<int>(weight[weight_row + k]));
 #pragma unroll
     for (int row = 0; row < ROWS; ++row) {
-      if (row < rows) {
+      if (EXACT_ROWS || row < rows) {
         acc[row] += bf16_bits_to_float(
             hidden_states[static_cast<int64_t>(row) * hidden_size + k]) * w;
       }
@@ -380,7 +380,7 @@ __global__ void w8a16_linear_rowtile_n_bf16_out_kernel(
   if (tid == 0) {
 #pragma unroll
     for (int row = 0; row < ROWS; ++row) {
-      if (row < rows) {
+      if (EXACT_ROWS || row < rows) {
         out[static_cast<int64_t>(row) * out_features + row_out] =
             float_to_bf16_bits(partial[row][0] * scale);
       }
@@ -1414,19 +1414,63 @@ extern "C" int hipengine_w8a16_rowtile4_out_bf16(
   if (rows <= 0 || rows > 4 || hidden_size <= 0 || out_features <= 0 || threads != 128) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  hipLaunchKernelGGL(
-      w8a16_linear_rowtile4_bf16_out_kernel,
-      dim3(static_cast<unsigned int>(out_features)),
-      dim3(128),
-      0,
-      stream,
-      hidden_states,
-      weight,
-      weight_scale,
-      out,
-      rows,
-      hidden_size,
-      out_features);
+  if (rows == 2) {
+    hipLaunchKernelGGL(
+        (w8a16_linear_rowtile_n_bf16_out_kernel<2, true>),
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(128),
+        0,
+        stream,
+        hidden_states,
+        weight,
+        weight_scale,
+        out,
+        rows,
+        hidden_size,
+        out_features);
+  } else if (rows == 3) {
+    hipLaunchKernelGGL(
+        (w8a16_linear_rowtile_n_bf16_out_kernel<3, true>),
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(128),
+        0,
+        stream,
+        hidden_states,
+        weight,
+        weight_scale,
+        out,
+        rows,
+        hidden_size,
+        out_features);
+  } else if (rows == 4) {
+    hipLaunchKernelGGL(
+        (w8a16_linear_rowtile_n_bf16_out_kernel<4, true>),
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(128),
+        0,
+        stream,
+        hidden_states,
+        weight,
+        weight_scale,
+        out,
+        rows,
+        hidden_size,
+        out_features);
+  } else {
+    hipLaunchKernelGGL(
+        w8a16_linear_rowtile4_bf16_out_kernel,
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(128),
+        0,
+        stream,
+        hidden_states,
+        weight,
+        weight_scale,
+        out,
+        rows,
+        hidden_size,
+        out_features);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
