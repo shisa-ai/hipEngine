@@ -934,3 +934,49 @@ acceptance 0.430 -> 0.434 (unchanged). Re-ran the context budget sweep: optimum
 still ~4 (acceptance-driven), exact throughout. The draft only proposes; the
 exact verify keeps output correct. Record:
 `worklog/entries/20261108T201319.751636Z-lhl-muse-glimmer-392318.md`.
+
+**Muse Glimmer 1.5 pass (2026-12-20, gfx1151/8060S).** Prefill owner tuning
+landed in `40164047d`: measured F16-staged Q4T16 bands for the 6656/4096/19968
+shapes cut prefill 128/512/1024/4096 from 0.418/0.891/1.760/7.384 s to
+0.248/0.856/1.677/7.049 s (515/598/611/581 tok/s); all owners bit-identical to
+the ladder's shared_b owner, decode unchanged.
+
+DFlash 1.5 (`dflash.conv_kernel_size=2`, `conv_group_size=16`,
+`selector_rank=256`, `selector_top_k=16`) is wired through the existing DFlash2
+machinery:
+
+- CPU reference/config: `MuseGlimmerDFlashConfig` reads the optional DFlash2
+  metadata, `draft_block_forward` applies grouped dynamic conv around attention
+  and FFN, and `selector_lattice`/`draft_block_ids` implement the top-16
+  bilinear selector walk. `grouped_dynamic_convolve` now also accepts 2-D
+  `(tokens, hidden)` input.
+- Loader: `upload_glimmer_tensor` uploads BF16 tensors as `dense_bf16`.
+- Kernels: new `dflash2_grouped_conv_f32base` (Muse stores `conv_base` as F32,
+  unlike the Qwen DFlash2 BF16 base); selector reuses `dflash2_top16_rows` and
+  `dflash2_selector`.
+- Runtime/provider: `MuseGlimmerDFlashDrafter` runs conv side 0/1 per sublayer
+  and the selector on device; `draft_block_ids` returns selector proposals
+  without copying full logits to host; DFlash1 falls back to row argmax. The
+  provider validates DFlash2 tensor presence and registers the gfx1100 peer.
+
+Validation on the local 1.5 target/draft artifacts:
+
+- Real-weight GPU vs CPU reference draft parity: final normed hidden cosine
+  0.999972 (max abs 0.0358), per-row logit cosine ~1.0, 15/16 argmax match, and
+  the GPU selector path equals the CPU lattice path on the same logits/hidden.
+- Ten-prompt `mtpbench-code-general-ja` suite, greedy, `max_tokens=48`,
+  `candidate_budget=4`: 10/10 exact vs true AR; spec 24.69 s vs AR 64.15 s
+  (first AR prompt includes ~30 s target materialization; excluding it 20.01 s
+  vs 31.50 s, 1.57x); accepted 292/709 (41.2%), 468 committed tokens, 188 draft
+  forwards, 198 target forwards. Prompt-0 budget sweep (32 tokens) was exact at
+  budgets 2/4/6/8/12/15 with 1.87/1.57/1.57/1.57/1.49/1.50 s; default budget 4
+  retained pending a suite-level depth sweep.
+- Warm 16-row draft block ~27 ms; selector adds ~3.7 ms (30.8 ms total).
+- Tests: `tests/test_unit_muse_glimmer_dflash2.py`,
+  `tests/test_gpu_muse_glimmer_dflash2_kernels.py`,
+  `tests/test_live_muse_glimmer_dflash2.py` (exactness, acceptance, public
+  `hipengine.LLM` surface) pass alongside existing DFlash2 and Muse loading
+  tests. No llama.cpp 1.5 DFlash2 baseline was measured on this host.
+- Kernel trace (`HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace`)
+  captured `dflash2_grouped_conv_f32base_kernel` dispatch under the expected
+  name.

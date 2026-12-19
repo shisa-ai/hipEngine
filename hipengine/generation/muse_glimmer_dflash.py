@@ -104,6 +104,39 @@ class MuseGlimmerDFlashTextProvider:
                 f"candidate budget {self.candidate_budget} exceeds the trained "
                 f"block capacity {dcfg.block_size - 1}"
             )
+        if dcfg.is_dflash2:
+            present = {tensor.name for tensor in reader.info.tensors}
+            required = []
+            if dcfg.conv_kernel_size > 0:
+                for layer in range(dcfg.n_layers):
+                    p = f"blk.{layer}."
+                    required.extend(
+                        [
+                            p + "attn_conv_base",
+                            p + "attn_conv_proj.weight",
+                            p + "ffn_conv_base",
+                            p + "ffn_conv_proj.weight",
+                        ]
+                    )
+            if dcfg.selector_top_k > 0:
+                required.extend(
+                    [
+                        "selector_hidden.weight",
+                        "selector_predecessor.weight",
+                        "selector_successor.weight",
+                    ]
+                )
+                if dcfg.selector_top_k > session.config.vocab_size:
+                    raise ValueError(
+                        f"draft selector_top_k {dcfg.selector_top_k} exceeds target "
+                        f"vocab {session.config.vocab_size}"
+                    )
+            missing = [name for name in required if name not in present]
+            if missing:
+                raise ValueError(
+                    "DFlash2 draft artifact is missing required tensors: "
+                    + ", ".join(missing)
+                )
         self._dcfg = dcfg
         self._drafter = MuseGlimmerDFlashDrafter(
             reader, dcfg, target_weights=session.loaded,
@@ -258,9 +291,12 @@ class MuseGlimmerDFlashTextProvider:
                 [last_committed] + [dcfg.mask_token_id] * n_draft,
                 dtype=np.int64,
             )
-            draft_logits = drafter.draft_block(block)
+            draft_ids = drafter.draft_block_ids(block)
             self.counters.draft_forwards += 1
-            draft_ids = [int(np.argmax(draft_logits[i])) for i in range(1, n_draft + 1)]
+            if len(draft_ids) != n_draft:
+                raise RuntimeError(
+                    f"drafter returned {len(draft_ids)} ids for a {n_draft}-row draft"
+                )
             self.counters.proposed += len(draft_ids)
 
             # Verify the deferred root (if any) plus the draft block in one
@@ -385,6 +421,17 @@ register_speculative_provider(
     # (~21.3-21.7 tok/s); acceptance decays with draft depth and the verify
     # cost grows, while >=8 crosses the rowtile chunk boundary and collapses.
     # budget=4 is the sweep peak (worklog 20261106T150626, /tmp budget sweep).
+    candidate_budget=4,
+)
+
+register_speculative_provider(
+    SpeculativeProviderKey(
+        provider="dflash",
+        target_model="muse_glimmer_gguf",
+        backend="hip_gfx1100",
+        quant="gguf_q4_k_m",
+    ),
+    make_muse_glimmer_dflash_text_provider,
     candidate_budget=4,
 )
 

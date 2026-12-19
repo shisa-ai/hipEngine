@@ -35,6 +35,7 @@ from hipengine.loading.materialize import (
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight, GGUFWeightSpec
 
 LAYOUT_RAW_GGUF = "raw_gguf"
+LAYOUT_DENSE_BF16 = "dense_bf16"
 LAYOUT_Q4_K_PACK8 = "q4_k_pack8"
 LAYOUT_GGUF_Q4_K_T16 = "gguf_q4_k_t16_v1"
 LAYOUT_GGUF_Q5_K_T16 = "gguf_q5_k_t16_v1"
@@ -193,6 +194,11 @@ def upload_glimmer_tensor(
     if ggml_type_name == "F32":
         allocs["raw"] = load_host_array_to_device(name, raw, runtime=runtime)
         spec = MuseGlimmerWeightSpec(layout="dense_f32", quant_key="f32")
+    elif ggml_type_name == "BF16":
+        allocs["raw"] = load_host_array_to_device_as_dtype(
+            name, raw, DType.BF16, source_dtype="BF16", runtime=runtime
+        )
+        spec = MuseGlimmerWeightSpec(layout=LAYOUT_DENSE_BF16, quant_key="bf16")
     elif ggml_type_name == "Q4_K" and not force_raw:
         packed = repack_gguf_q4_k_tile16(raw if raw.ndim == 3 else raw[None, ...])
         allocs["tiles"] = load_host_array_to_device_as_dtype(

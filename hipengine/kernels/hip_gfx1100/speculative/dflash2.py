@@ -19,6 +19,7 @@ from hipengine.kernels.registry import KernelKey, register
 _SOURCE = Path(__file__).with_name("dflash2.hip")
 _OUTPUT_NAME = "dflash2.so"
 _SYMBOL_GROUPED_CONV = "hipengine_dflash2_grouped_conv"
+_SYMBOL_GROUPED_CONV_F32BASE = "hipengine_dflash2_grouped_conv_f32base"
 _SYMBOL_TOP16_ROWS = "hipengine_dflash2_top16_rows"
 _SYMBOL_SELECTOR = "hipengine_dflash2_selector"
 _SYMBOL_SLIDING_ATTENTION = "hipengine_dflash2_sliding_attention_f32_bf16"
@@ -123,6 +124,76 @@ def dflash2_grouped_conv(
         ctypes.c_int64(hidden_size),
         ctypes.c_int32(group_size),
         ctypes.c_int32(groups),
+        ctypes.c_int64(dyn_offset),
+        ctypes.c_int64(dyn_stride),
+        ctypes.c_int64(threads),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dflash2_grouped_conv_f32base(
+    hidden_bf16_ptr: int,
+    dyn_bf16_ptr: int,
+    base_f32_ptr: int,
+    out_bf16_ptr: int,
+    rows: int,
+    hidden_size: int,
+    group_size: int,
+    kernel_size: int,
+    *,
+    dyn_offset: int = 0,
+    dyn_stride: int | None = None,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Causal grouped dynamic conv with an F32 base kernel side slice.
+
+    ``base`` points at one ``(kernel_size, hidden_size)`` F32 side slice;
+    ``dyn`` is the strided BF16 coefficient view for that side.  Compact
+    ``(rows, 2*kernel_size*groups)`` dynamic buffers default to that stride.
+    """
+    if rows <= 0 or hidden_size <= 0 or group_size <= 0 or hidden_size % group_size != 0:
+        raise ValueError("grouped dynamic conv requires group_size dividing hidden_size")
+    if kernel_size <= 0:
+        raise ValueError("grouped dynamic conv requires a positive kernel_size")
+    groups = hidden_size // group_size
+    if dyn_stride is None:
+        dyn_stride = 2 * kernel_size * groups
+    if dyn_offset < 0 or dyn_stride <= 0:
+        raise ValueError("grouped dynamic conv dyn offset/stride must be non-negative")
+    library = library or build_dflash2(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_GROUPED_CONV_F32BASE)
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(hidden_bf16_ptr),
+        ctypes.c_void_p(dyn_bf16_ptr),
+        ctypes.c_void_p(base_f32_ptr),
+        ctypes.c_void_p(out_bf16_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(hidden_size),
+        ctypes.c_int32(group_size),
+        ctypes.c_int32(groups),
+        ctypes.c_int32(kernel_size),
         ctypes.c_int64(dyn_offset),
         ctypes.c_int64(dyn_stride),
         ctypes.c_int64(threads),
@@ -349,6 +420,11 @@ def register_dflash2_kernels(*, replace: bool = True) -> None:
         replace=replace,
     )
     register(
+        KernelKey("hip_gfx1100", "dflash2_grouped_conv_f32base", "bf16"),
+        dflash2_grouped_conv_f32base,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "dflash2_selector", "bf16"),
         dflash2_selector,
         replace=replace,
@@ -367,6 +443,7 @@ __all__ = [
     "DFLASH2_SELECTOR_MAX_RANK",
     "build_dflash2",
     "dflash2_grouped_conv",
+    "dflash2_grouped_conv_f32base",
     "dflash2_selector",
     "dflash2_top16_rows",
     "plan_dflash2_build",

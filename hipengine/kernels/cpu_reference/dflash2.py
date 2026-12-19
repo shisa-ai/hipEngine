@@ -73,7 +73,8 @@ def grouped_dynamic_convolve(
             )
         values_g = values.reshape(*values.shape[:-1], groups, group_size)
         dyn = dynamic_arr[..., offset, :]  # (..., length, groups)
-        kernel = base_g[offset][np.newaxis, np.newaxis, :, :] + dyn[..., :, :, np.newaxis]
+        base_shape = (1,) * (hidden_arr.ndim - 1) + (groups, group_size)
+        kernel = base_g[offset].reshape(base_shape) + dyn[..., :, :, np.newaxis]
         output_g += kernel * values_g
     return output_g.reshape(hidden_arr.shape)
 

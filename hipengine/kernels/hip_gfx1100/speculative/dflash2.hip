@@ -76,6 +76,47 @@ __global__ void dflash2_grouped_conv_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Grouped dynamic causal conv with an F32 base kernel (DFlash2 GGUF stores
+// ``conv_base`` as F32 while hidden/dynamic stay BF16).  ``base`` is the
+// selected side slice ``(kernel_size, hidden_size)``; ``dyn`` is the strided
+// BF16 coefficient view for that side (tap-major within a group block).
+// ---------------------------------------------------------------------------
+__global__ void dflash2_grouped_conv_f32base_kernel(
+    const uint16_t* __restrict__ hidden,
+    const uint16_t* __restrict__ dyn,
+    const float* __restrict__ base,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t hidden_size,
+    int32_t group_size,
+    int32_t groups,
+    int32_t kernel_size,
+    int64_t dyn_offset,
+    int64_t dyn_stride) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = rows * hidden_size;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t t = idx / hidden_size;
+  const int64_t c = idx % hidden_size;
+  const int32_t g = static_cast<int32_t>(c / group_size);
+  const int64_t drow = t * dyn_stride + dyn_offset;
+  float acc = 0.0f;
+  for (int32_t tap = 0; tap < kernel_size; ++tap) {
+    if (t < tap) {
+      continue;
+    }
+    const float b = base[static_cast<int64_t>(tap) * hidden_size + c];
+    const float d = bf16_bits_to_float(
+        dyn[drow + static_cast<int64_t>(tap) * groups + g]);
+    const float h = bf16_bits_to_float(hidden[(t - tap) * hidden_size + c]);
+    acc += (b + d) * h;
+  }
+  out[idx] = float_to_bf16_bits(acc);
+}
+
+// ---------------------------------------------------------------------------
 // Top-16 over (rows, vocab) FP32 logits, descending, one block per row.
 // ---------------------------------------------------------------------------
 #define DFLASH2_TOPK 16
@@ -470,6 +511,36 @@ extern "C" int hipengine_dflash2_grouped_conv(
                      hidden, dyn, base, out, rows, hidden_size, group_size, groups,
                      dyn_offset, dyn_stride);
   return 0;
+}
+
+extern "C" int hipengine_dflash2_grouped_conv_f32base(
+    const uint16_t* hidden,
+    const uint16_t* dyn,
+    const float* base,
+    uint16_t* out,
+    int64_t rows,
+    int64_t hidden_size,
+    int32_t group_size,
+    int32_t groups,
+    int32_t kernel_size,
+    int64_t dyn_offset,
+    int64_t dyn_stride,
+    int64_t threads,
+    hipStream_t stream) {
+  if (rows <= 0 || hidden_size <= 0 || group_size <= 0 || groups <= 0 ||
+      kernel_size <= 0 || dyn_offset < 0 || dyn_stride <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t total = rows * hidden_size;
+  const int64_t block = (threads > 0) ? threads : 256;
+  const int64_t grid = (total + block - 1) / block;
+  hipLaunchKernelGGL(dflash2_grouped_conv_f32base_kernel,
+                     dim3(static_cast<unsigned int>(grid)),
+                     dim3(static_cast<unsigned int>(block)),
+                     0, stream,
+                     hidden, dyn, base, out, rows, hidden_size, group_size, groups,
+                     kernel_size, dyn_offset, dyn_stride);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_dflash2_top16_rows(
