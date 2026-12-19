@@ -351,13 +351,14 @@ class NemochonkGlue:
 
     def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
                              expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
-                             chunk_expert, chunk_start, chunk_rows, chunk_count):
+                             chunk_expert, chunk_start, chunk_rows, chunk_count,
+                             chunk_rows_max=64):
         self._call(
             "hipengine_nemochonk_sort_pairs_by_expert",
-            (_V, _V, _I, _I, _I, _V, _V, _V, _V, _V, _V, _V, _V),
+            (_V, _V, _I, _I, _I, _V, _V, _V, _V, _V, _V, _V, _V, _I),
             (selected, weights, pairs, n_experts, top_k, expert_offsets,
              sorted_tokens, sorted_weights, sorted_orig, chunk_expert,
-             chunk_start, chunk_rows, chunk_count),
+             chunk_start, chunk_rows, chunk_count, chunk_rows_max),
         )
 
     def sorted_mxfp4_relu2(self, routed_in, w, scale, sorted_tokens,
@@ -375,6 +376,26 @@ class NemochonkGlue:
                            pair_accum, k, n):
         self._call(
             "hipengine_nemochonk_sorted_mxfp4_accum",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
+            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+             chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
+        )
+
+    def sorted_mxfp4_wmma_relu2(self, routed_in, w, scale, sorted_tokens,
+                                chunk_expert, chunk_start, chunk_rows, chunk_count,
+                                pair_hidden, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_wmma_relu2",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _F),
+            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
+             chunk_rows, chunk_count, pair_hidden, k, n, clamp_scale),
+        )
+
+    def sorted_mxfp4_wmma_accum(self, pair_hidden, w, scale, sorted_orig,
+                                sorted_weights, chunk_expert, chunk_start,
+                                chunk_rows, chunk_count, pair_accum, k, n):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_wmma_accum",
             (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
             (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
              chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
@@ -528,6 +549,19 @@ class NemochonkGlue:
              block_shift, max_blocks),
         )
 
+    def mqa_wmma_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
+                                     indices, out, tokens, start_pos, num_heads,
+                                     head_dim, topk, scale, sparse, spans,
+                                     block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_wmma_attention_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V, _V, _I, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens,
+             start_pos, num_heads, head_dim, topk, scale, sparse, block_table,
+             live_counts, block_shift, max_blocks),
+        )
+
     def mqa_dense_attention_paged(self, q, k_cache, v_cache, out, tokens, start_pos,
                                   num_heads, head_dim, scale, spans, block_shift,
                                   max_blocks):
@@ -570,6 +604,27 @@ class NemochonkGlue:
             (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F, _V, _V, _I, _I),
             (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens, num_heads,
              head_dim, topk, scale, block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def lm_head_screen_pack(self, weight, codes, scales, radius, vocab, hidden):
+        self._call(
+            "hipengine_nemochonk_lm_head_screen_pack",
+            (_V, _V, _V, _V, _I, _I),
+            (weight, codes, scales, radius, vocab, hidden),
+        )
+
+    def lm_head_screen_argmax(
+        self, x, weight, codes, scales, radius, coarse, seed_scores, seed_ids,
+        cutoff, seed_best, survivors, out_ids, out_values, rows, hidden, vocab,
+    ):
+        self._call(
+            "hipengine_nemochonk_lm_head_screen_argmax",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (
+                x, weight, codes, scales, radius, coarse, seed_scores, seed_ids,
+                cutoff, seed_best, survivors, out_ids, out_values, rows, hidden,
+                vocab,
+            ),
         )
 
 __all__ = ["NemochonkGlue", "build_nemochonk_glue"]

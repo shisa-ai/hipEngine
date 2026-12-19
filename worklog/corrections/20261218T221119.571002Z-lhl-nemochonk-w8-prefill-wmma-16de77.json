@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261218T221119.571002Z-lhl-nemochonk-w8-prefill-wmma-16de77.md",
+  "sha256": "3a3a6258e5159de9ecac4006205565a4998f45cf4b7108708bee62ffe8b8fbcc",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "base_commit recorded the 9-character abbreviation bfc92cbf6; it resolves to bfc92cbf6e6650444f244977f36b3f1eeb7395f3 in this repository's history.",
+  "base_commit": "bfc92cbf6e6650444f244977f36b3f1eeb7395f3",
+  "superseded_by": null
+}

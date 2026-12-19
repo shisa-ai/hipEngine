@@ -25,6 +25,7 @@ from hipengine.kernels.registry import KernelKey, register
 _SOURCE = Path(__file__).with_name("gguf_q6_k_pack8_gemv.hip")
 _OUTPUT_NAME = "gguf_q6_k_pack8_gemv.so"
 _SYM_BF16_BF16 = "hipengine_gguf_q6_k_pack8_gemv_decode_bf16_bf16_out"
+_SYM_PAIR_BF16_BF16 = "hipengine_gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out"
 _SYM_FP16_FP16 = "hipengine_gguf_q6_k_pack8_gemv_decode_fp16_fp16_out"
 _SYM_BF16_F32 = "hipengine_gguf_q6_k_pack8_gemv_decode_bf16_f32_out"
 _SYM_FP16_F32 = "hipengine_gguf_q6_k_pack8_gemv_decode_fp16_f32_out"
@@ -162,6 +163,59 @@ def _make_launch(symbol: str):
 
 
 gguf_q6_k_pack8_gemv_decode_bf16_bf16_out = _make_launch(_SYM_BF16_BF16)
+
+def _make_pair_launch(symbol: str):
+    def launch(
+        x_ptr: int,
+        qweight_a_ptr: int,
+        qweight_b_ptr: int,
+        out_a_ptr: int,
+        out_b_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        *,
+        stream: int = 0,
+        library: ctypes.CDLL | None = None,
+        runtime: HipRuntime | None = None,
+    ) -> None:
+        _check_common(rows, in_features, out_features)
+        library = library or build_gguf_q6_k_pack8_gemv(load=True)
+        runtime = runtime or get_hip_runtime()
+        fn = getattr(library, symbol)
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        fn.restype = ctypes.c_int
+        err = fn(
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(qweight_a_ptr),
+            ctypes.c_void_p(qweight_b_ptr),
+            ctypes.c_void_p(out_a_ptr),
+            ctypes.c_void_p(out_b_ptr),
+            ctypes.c_int64(rows),
+            ctypes.c_int64(in_features),
+            ctypes.c_int64(out_features),
+            ctypes.c_void_p(stream),
+        )
+        if int(err) != HIP_SUCCESS:
+            runtime.check(int(err))
+
+    launch.__name__ = symbol[len("hipengine_") :]
+    return launch
+
+
+gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out = _make_pair_launch(
+    _SYM_PAIR_BF16_BF16
+)
 gguf_q6_k_pack8_gemv_decode_fp16_fp16_out = _make_launch(_SYM_FP16_FP16)
 gguf_q6_k_pack8_gemv_decode_bf16_f32_out = _make_launch(_SYM_BF16_F32)
 gguf_q6_k_pack8_gemv_decode_fp16_f32_out = _make_launch(_SYM_FP16_F32)
@@ -1371,6 +1425,11 @@ def register_gguf_q6_k_pack8_gemv_kernels(*, replace: bool = True) -> None:
         replace=replace,
     )
     register(
+        KernelKey("hip_gfx1100", "linear_pair", "gguf_q6_k", "pack8_gemv_decode_bf16_bf16_out"),
+        gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "linear", "gguf_q6_k", "pack8_gemv_decode_fp16_fp16_out"),
         gguf_q6_k_pack8_gemv_decode_fp16_fp16_out,
         replace=replace,
@@ -1513,6 +1572,7 @@ register_gguf_q6_k_pack8_gemv_kernels()
 __all__ = [
     "build_gguf_q6_k_pack8_gemv",
     "gguf_q6_k_pack8_gemv_decode_bf16_bf16_out",
+    "gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out",
     "gguf_q6_k_pack8_gemv_decode_bf16_f32_out",
     "gguf_q6_k_pack8_gemv_decode_bf16_top1_gather_f32",
     "gguf_q6_k_pack8_gemv_decode_bf16_top1_stage1_f32",

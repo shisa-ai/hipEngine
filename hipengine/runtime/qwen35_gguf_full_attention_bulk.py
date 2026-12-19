@@ -177,11 +177,14 @@ def run_full_attention_prefill_attn_rows(
     stage_prefix: str = "prefill_full_attn",
     gpu_stage_recorder: StageRecorder | None = None,
     kv_write_only: bool = False,
+    route_sink: list[str] | None = None,
 ) -> bool:
     """Run the attention half of one bulk prefill layer.
 
     ``kv_write_only`` appends the post-RoPE K/V rows and returns: no query
     projection, attention or output. ``full_query`` is then a KV-width scratch.
+    The returned bool reports whether the AOTriton branch actually ran. When
+    ``route_sink`` is supplied, the selected route name is appended to it.
     """
 
     cast_library = selectors.cast_library()
@@ -431,6 +434,8 @@ def run_full_attention_prefill_attn_rows(
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_kv_write")
     if kv_write_only:
+        if route_sink is not None:
+            route_sink.append("kv_write_only")
         return False
     threshold = int(
         PrefillConfig().attn_aotriton_min_tokens
@@ -463,6 +468,8 @@ def run_full_attention_prefill_attn_rows(
         (cfg.head_count, cfg.head_count_kv, cfg.key_length) == (16, 2, 256)
         and paged_max_context_len is None
     )
+    # Native WMMA flash is an independent production owner, not an AOTriton
+    # fallback; allow_aotriton gates only the AOTriton route below.
     wmma_candidate = bool(
         not direct_int8_prefill
         and wmma_fn is not None
@@ -549,7 +556,9 @@ def run_full_attention_prefill_attn_rows(
             library=cast_library,
             runtime=runtime,
         )
+    route = "native"
     if direct_hadamard_int8:
+        route = "int8_hadamard"
         qwen35_paged_attn_prefill_int8_hadamard_group32_gqa_gate_fp16_spans(
             views.full_query.ptr,
             views.key_cache.ptr,
@@ -580,6 +589,7 @@ def run_full_attention_prefill_attn_rows(
             geometry=(cfg.head_count, cfg.head_count_kv, cfg.key_length),
             scale_dtype=append_metadata.scale_dtype,
         )
+        route = f"int8_{kernel_choice}"
         if kernel_choice == "sequential":
             qwen35_paged_attn_prefill_int8_gqa_gate_bf16_out_spans(
                 views.full_query.ptr,
@@ -650,6 +660,7 @@ def run_full_attention_prefill_attn_rows(
                 runtime=runtime,
             )
     elif use_wmma_flash:
+        route = "wmma_flash"
         wmma_fn(
             views.full_query_bf16.ptr,
             head_major_key.ptr,
@@ -675,6 +686,7 @@ def run_full_attention_prefill_attn_rows(
             runtime=runtime,
         )
     elif use_aotriton:
+        route = "aotriton"
         aotriton_library = selectors.aotriton_prefill_library()
 
         # Keep pre/post work on the caller stream. Only the high-scratch
@@ -816,7 +828,9 @@ def run_full_attention_prefill_attn_rows(
         )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_core_gate")
-    used_aotriton = use_aotriton
+    used_aotriton = route == "aotriton"
+    if route_sink is not None:
+        route_sink.append(route)
     if not selectors.try_launch_dense_q8_single_dp4a(
         layer.weight("attn_output"),
         views.full_gated.ptr,

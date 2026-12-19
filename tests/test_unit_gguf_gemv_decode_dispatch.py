@@ -902,3 +902,55 @@ def test_variant_specific_library_overrides_quant_default() -> None:
     )
     assert key == _q_gemv_decode("gguf_q6_k")
     assert kwargs["library"] is decode_library
+
+
+def test_gfx1151_raw_q5_q6_decode_uses_fixed_meta_siblings() -> None:
+    from hipengine.kernels.registry import is_registered, registered_keys, unregister
+    from hipengine.runtime.gguf_linear import _gemv_decode_dispatch
+
+    keys_before = set(registered_keys())
+    try:
+        from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+
+        register_gfx1151_kernels()
+        expected = {
+            "gguf_q5_k": "wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
+            "gguf_q6_k": "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
+        }
+        for quant, variant in expected.items():
+            dispatch = GGUFLinearDispatch(
+                KernelKey(
+                    "hip_gfx1151",
+                    "linear",
+                    quant,
+                    "pack8_gemv_bf16_bf16_out",
+                ),
+                "raw",
+            )
+            routed = _gemv_decode_dispatch(
+                dispatch,
+                rows=1,
+                use_gemv_decode=True,
+            )
+            assert routed.key.variant == variant
+            assert is_registered(routed.key)
+            # Explicit 64/128/256-thread callers keep the pack8 owner; the
+            # fixed-meta siblings only accept the default/32-thread launch.
+            for threads in (64, 128, 256):
+                fallback = _gemv_decode_dispatch(
+                    dispatch,
+                    rows=1,
+                    use_gemv_decode=True,
+                    threads=threads,
+                )
+                assert fallback.key.variant == "pack8_gemv_decode_bf16_bf16_out"
+                assert is_registered(fallback.key)
+            assert _gemv_decode_dispatch(
+                dispatch,
+                rows=1,
+                use_gemv_decode=True,
+                threads=32,
+            ).key.variant == variant
+    finally:
+        for key in set(registered_keys()) - keys_before:
+            unregister(key)

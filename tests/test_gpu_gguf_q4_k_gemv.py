@@ -29,6 +29,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_pack8_gemv_bf16_f32_out,
     gguf_q4_k_pack8_gemv_f32_f32_out,
     gguf_q4_k_pack8_gemv_fp16_f32_out,
+    gguf_q4_k_pack8_preload_bf16_bf16_out,
     plan_gguf_q4_k_gemv_build,
 )
 from hipengine.kernels.registry import resolve
@@ -412,3 +413,40 @@ def test_laguna_pack8_dual_silu_preserves_the_unfused_bf16_boundaries() -> None:
             free(allocation)
 
     np.testing.assert_array_equal(candidate, control)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize("in_features", (512, 2048, 5120))
+def test_q4_k_pack8_preload_rows1_is_bit_exact_to_t128_gemv(in_features: int) -> None:
+    out_features = 16
+    qweight = make_q4_k_weight(out_features, in_features)
+    packed = repack_gguf_q4_k_pack8(qweight)
+    x = ((np.arange(in_features, dtype=np.float32) % 11) - 5) / 8.0
+    x_bits = np.ascontiguousarray(x.astype(np.float32)).view(np.uint32)
+    x_bf16 = ((x_bits + 0x7FFF + ((x_bits >> 16) & 1)) >> 16).astype(np.uint16)
+    x_bf16 = x_bf16.reshape(1, in_features)
+    library = build_gguf_q4_k_gemv(load=True)
+    host_arrays = [x_bf16, packed.qweight, packed.scales, packed.mins]
+    allocations = [malloc(array.nbytes) for array in host_arrays]
+    outputs = [malloc(out_features * 2), malloc(out_features * 2)]
+    try:
+        for array, allocation in zip(host_arrays, allocations, strict=True):
+            copy_host_to_device(allocation, host_array_ptr(array), array.nbytes)
+        x_buf, q_buf, s_buf, m_buf = allocations
+        retained, candidate = outputs
+        gguf_q4_k_pack8_gemv_bf16_bf16_out(
+            x_buf.ptr, q_buf.ptr, s_buf.ptr, m_buf.ptr, retained.ptr,
+            1, in_features, out_features, threads=128, library=library,
+        )
+        gguf_q4_k_pack8_preload_bf16_bf16_out(
+            x_buf.ptr, q_buf.ptr, s_buf.ptr, m_buf.ptr, candidate.ptr,
+            1, in_features, out_features, threads=128, library=library,
+        )
+        a = np.empty(out_features, dtype=np.uint16)
+        b = np.empty(out_features, dtype=np.uint16)
+        copy_device_to_host(host_array_ptr(a), retained, a.nbytes)
+        copy_device_to_host(host_array_ptr(b), candidate, b.nbytes)
+        np.testing.assert_array_equal(a, b)
+    finally:
+        for allocation in (*outputs, *allocations):
+            free(allocation)

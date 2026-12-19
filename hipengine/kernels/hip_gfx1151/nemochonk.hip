@@ -17,6 +17,7 @@
 #define NEMO_ROUTER_MAX_EXPERTS 1024
 #define NEMO_SORT_MAX_EXPERTS 1024
 #define NEMO_SORT_CHUNK_ROWS 16
+#define NEMO_WMMA_SORT_CHUNK_ROWS 64
 
 namespace {
 
@@ -149,6 +150,72 @@ __device__ __forceinline__ void e4m3x8_scaled_to_bf16(const uint8_t* src, float 
   packed.z = out[2];
   packed.w = out[3];
   *reinterpret_cast<uint4*>(dst) = packed;
+}
+
+using nemo_attn_half_t = _Float16;
+using nemo_attn_half8_t = nemo_attn_half_t __attribute__((ext_vector_type(8)));
+using nemo_attn_half16_t = nemo_attn_half_t __attribute__((ext_vector_type(16)));
+using nemo_attn_f32x8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ nemo_attn_half8_t nemo_attn_zero_half8() {
+  return nemo_attn_half8_t{
+      static_cast<nemo_attn_half_t>(0.0f), static_cast<nemo_attn_half_t>(0.0f),
+      static_cast<nemo_attn_half_t>(0.0f), static_cast<nemo_attn_half_t>(0.0f),
+      static_cast<nemo_attn_half_t>(0.0f), static_cast<nemo_attn_half_t>(0.0f),
+      static_cast<nemo_attn_half_t>(0.0f), static_cast<nemo_attn_half_t>(0.0f)};
+}
+
+__device__ __forceinline__ nemo_attn_f32x8_t nemo_attn_zero_f32x8() {
+  return nemo_attn_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+// BF16 -> FP16 is exact over FP16's normal range; clamp out-of-range values so
+// a masked operand can never become an infinity that poisons a WMMA tile.
+__device__ __forceinline__ nemo_attn_half8_t nemo_attn_bf16x8_to_half8(
+    const uint16_t* src) {
+  constexpr float kFp16Max = 65504.0f;
+  const uint4 raw = *reinterpret_cast<const uint4*>(src);
+  nemo_attn_half8_t out;
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float lo = __uint_as_float((words[i] & 0xFFFFU) << 16);
+    const float hi = __uint_as_float(words[i] & 0xFFFF0000U);
+    out[2 * i] = static_cast<nemo_attn_half_t>(
+        fminf(fmaxf(lo, -kFp16Max), kFp16Max));
+    out[2 * i + 1] = static_cast<nemo_attn_half_t>(
+        fminf(fmaxf(hi, -kFp16Max), kFp16Max));
+  }
+  return out;
+}
+
+// Decode eight E4M3 cache values with one block scale into FP16. The strict
+// flash kernel rounds each decoded value through BF16 before its FP32 dot; do
+// the same here so the WMMA operands match that route, then convert to FP16.
+__device__ __forceinline__ void nemo_attn_e4m3x8_scaled_to_half(
+    const uint8_t* src, float scale, nemo_attn_half_t* dst) {
+  constexpr float kFp16Max = 65504.0f;
+  const uint2 raw = *reinterpret_cast<const uint2*>(src);
+  nemo_attn_half8_t out;
+  const uint32_t words[2] = {raw.x, raw.y};
+#pragma unroll
+  for (int w = 0; w < 2; ++w) {
+    const uint32_t word = words[w];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int shift = j * 16;
+      const uint8_t c0 = static_cast<uint8_t>((word >> shift) & 0xFFu);
+      const uint8_t c1 = static_cast<uint8_t>((word >> (shift + 8)) & 0xFFu);
+      const float v0 = bf16_to_f32(f32_to_bf16(e4m3_to_f32(c0) * scale));
+      const float v1 = bf16_to_f32(f32_to_bf16(e4m3_to_f32(c1) * scale));
+      out[w * 4 + j * 2] = static_cast<nemo_attn_half_t>(
+          fminf(fmaxf(v0, -kFp16Max), kFp16Max));
+      out[w * 4 + j * 2 + 1] = static_cast<nemo_attn_half_t>(
+          fminf(fmaxf(v1, -kFp16Max), kFp16Max));
+    }
+  }
+  *reinterpret_cast<nemo_attn_half8_t*>(dst) = out;
 }
 
 __device__ __forceinline__ uint8_t f32_to_e4m3(float value) {
@@ -806,6 +873,258 @@ __global__ void nemochonk_gdp_recurrence_prefill_bf16_kernel(
     for (int r = 0; r < elems; ++r) {
       const int j = lane + (r << 5);
       if (j < qk_dim) state[state_head_base + v * qk_dim + j] = s[r];
+    }
+  }
+}
+
+
+__device__ inline float4 gdp_rs_scale4(float4 v, float s) {
+  return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
+}
+
+__device__ inline float gdp_rs_dot4(float4 a, float4 b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__device__ inline float4 gdp_rs_load_bf16x4(const uint16_t* p) {
+  const uint2 bits = *reinterpret_cast<const uint2*>(p);
+  return make_float4(
+      bf16_to_f32(static_cast<uint16_t>(bits.x & 0xFFFFu)),
+      bf16_to_f32(static_cast<uint16_t>(bits.x >> 16)),
+      bf16_to_f32(static_cast<uint16_t>(bits.y & 0xFFFFu)),
+      bf16_to_f32(static_cast<uint16_t>(bits.y >> 16)));
+}
+
+__device__ inline float gdp_rs_group4_sum(float value) {
+  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 1);
+  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 2);
+  return value;
+}
+
+template <int HOUSEHOLDER>
+struct GdpRowsplitWindow {
+  float4 q;
+  float4 k[HOUSEHOLDER];
+  float v[HOUSEHOLDER];
+  float decay_logit;
+  float beta_logits[HOUSEHOLDER];
+};
+
+// Row-split GDP prefill recurrence adapted from the Ornith/Qwen4 gfx1151
+// layout: four lanes own one value column (32 keys each as eight float4
+// vectors), four waves cover 32 columns per block, and a double-buffered
+// four-token LDS window hides the global q/k/v/decay/beta loads. The state
+// stays in the checkpoint's row-major [head][v][qk] layout; output and
+// snapshot writes keep the same layout as the column-warp prefill kernel.
+template <int HOUSEHOLDER>
+__launch_bounds__(128, 2)
+__global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
+    const uint16_t* __restrict__ convolved,
+    const uint16_t* __restrict__ decay_logits,
+    const uint16_t* __restrict__ beta_logits,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ state,
+    uint16_t* __restrict__ out,
+    int tokens,
+    int v_heads,
+    int qk_dim,
+    int v_dim,
+    int decay_stride,
+    int beta_stride,
+    float* __restrict__ state_snapshots,
+    int snapshot_tokens) {
+  constexpr int kQK = 128;
+  constexpr int kLanesPerRow = 4;
+  constexpr int kKeysPerLane = kQK / kLanesPerRow;
+  constexpr int kVec = kKeysPerLane / 4;  // eight float4 per lane
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerWave = 32 / kLanesPerRow;
+  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;  // 32 columns
+  constexpr int kW = 4;
+  constexpr int kAhead = 3;
+  const int head = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int segment = lane & (kLanesPerRow - 1);
+  const int row_local = warp * kRowsPerWave + (lane >> 2);
+  const int row = blockIdx.y * kRowsPerBlock + row_local;
+  const int qk_slot = (lane % kVec) * kLanesPerRow + (lane / kVec);
+  const bool row_valid = row < v_dim;
+  const int conv_dim =
+      v_heads * qk_dim + v_heads * HOUSEHOLDER * (qk_dim + v_dim);
+  const int q_base = head * qk_dim;
+  const int k_base = v_heads * qk_dim + head * HOUSEHOLDER * qk_dim;
+  const int v_base = v_heads * qk_dim +
+      v_heads * HOUSEHOLDER * qk_dim + head * HOUSEHOLDER * v_dim;
+  const int out_dim = v_heads * v_dim;
+  const int64_t state_head_base =
+      static_cast<int64_t>(head) * v_dim * qk_dim;
+  const int64_t total_state =
+      static_cast<int64_t>(v_heads) * v_dim * qk_dim;
+  const float a = -expf(a_log[head]);
+  const float dtb = dt_bias[head];
+  const float qk_scale = rsqrtf(static_cast<float>(qk_dim));
+
+  __shared__ float4 s_qk[2][kW][1 + HOUSEHOLDER][32];
+  __shared__ float s_v[2][kW][HOUSEHOLDER][32];
+  __shared__ float s_decay[2][kW];
+  __shared__ float s_beta[2][kW][HOUSEHOLDER];
+
+  float4 s[kVec];
+  if (row_valid) {
+    const float* state_col =
+        state + state_head_base + static_cast<int64_t>(row) * qk_dim +
+        segment * kKeysPerLane;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      s[i] = *reinterpret_cast<const float4*>(state_col + i * 4);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) s[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+  }
+
+  GdpRowsplitWindow<HOUSEHOLDER> r0;
+  GdpRowsplitWindow<HOUSEHOLDER> r1;
+  GdpRowsplitWindow<HOUSEHOLDER> r2;
+  const int last_token = tokens - 1;
+  const int v_col = blockIdx.y * kRowsPerBlock + lane;
+
+  const auto load_window = [&](int w, GdpRowsplitWindow<HOUSEHOLDER>& r) {
+    const int t = min(w * kW + warp, last_token);
+    const int64_t conv_row = static_cast<int64_t>(t) * conv_dim;
+    r.q = gdp_rs_load_bf16x4(convolved + conv_row + q_base + lane * 4);
+#pragma unroll
+    for (int h = 0; h < HOUSEHOLDER; ++h) {
+      r.k[h] = gdp_rs_load_bf16x4(
+          convolved + conv_row + k_base + h * qk_dim + lane * 4);
+      r.v[h] = v_col < v_dim
+          ? bf16_to_f32(convolved[conv_row + v_base + h * v_dim + v_col])
+          : 0.0f;
+    }
+    if (lane == 0) {
+      r.decay_logit =
+          bf16_to_f32(decay_logits[static_cast<int64_t>(t) * decay_stride + head]);
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        r.beta_logits[h] = bf16_to_f32(
+            beta_logits[static_cast<int64_t>(t) * beta_stride +
+                        head * HOUSEHOLDER + h]);
+      }
+    } else {
+      r.decay_logit = 0.0f;
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) r.beta_logits[h] = 0.0f;
+    }
+  };
+
+  const auto commit_window = [&](const GdpRowsplitWindow<HOUSEHOLDER>& r,
+                                 int lds) {
+    float qsum = gdp_rs_dot4(r.q, r.q);
+    qsum = warp_sum(qsum);
+    s_qk[lds][warp][0][qk_slot] =
+        gdp_rs_scale4(r.q, rsqrtf(qsum + 1e-6f) * qk_scale);
+#pragma unroll
+    for (int h = 0; h < HOUSEHOLDER; ++h) {
+      float ksum = gdp_rs_dot4(r.k[h], r.k[h]);
+      ksum = warp_sum(ksum);
+      s_qk[lds][warp][1 + h][qk_slot] =
+          gdp_rs_scale4(r.k[h], rsqrtf(ksum + 1e-6f));
+      s_v[lds][warp][h][lane] = r.v[h];
+    }
+    if (lane == 0) {
+      s_decay[lds][warp] = expf(a * softplusf_n(r.decay_logit + dtb));
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        s_beta[lds][warp][h] = sigmoidf_n(r.beta_logits[h]);
+      }
+    }
+  };
+
+  const int n_windows = (tokens + kW - 1) / kW;
+  load_window(0, r0);
+  if (n_windows > 1) load_window(1, r1);
+  if (n_windows > 2) load_window(2, r2);
+  commit_window(r0, 0);
+  __syncthreads();
+
+  const auto run_window = [&](int w, GdpRowsplitWindow<HOUSEHOLDER>& cur,
+                              const GdpRowsplitWindow<HOUSEHOLDER>& next) {
+    if (w >= n_windows) return;
+    const int lds = w & 1;
+    if (w + kAhead < n_windows) load_window(w + kAhead, cur);
+    const int t_end = min(kW, tokens - w * kW);
+    for (int tl = 0; tl < t_end; ++tl) {
+      const float decay = s_decay[lds][tl];
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        s[i].x *= decay;
+        s[i].y *= decay;
+        s[i].z *= decay;
+        s[i].w *= decay;
+      }
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        float4 kc[kVec];
+        float mem = 0.0f;
+        const float4* k4 = s_qk[lds][tl][1 + h];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          kc[i] = k4[i * kLanesPerRow + segment];
+          mem += gdp_rs_dot4(s[i], kc[i]);
+        }
+        mem = gdp_rs_group4_sum(mem);
+        const float value = s_v[lds][tl][h][row_local];
+        const float delta = (value - mem) * s_beta[lds][tl][h];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          s[i].x += delta * kc[i].x;
+          s[i].y += delta * kc[i].y;
+          s[i].z += delta * kc[i].z;
+          s[i].w += delta * kc[i].w;
+        }
+      }
+      const float4* q4 = s_qk[lds][tl][0];
+      float core = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        core += gdp_rs_dot4(s[i], q4[i * kLanesPerRow + segment]);
+      }
+      core = gdp_rs_group4_sum(core);
+      const int t = w * kW + tl;
+      if (segment == 0 && row_valid) {
+        out[static_cast<int64_t>(t) * out_dim + head * v_dim + row] =
+            f32_to_bf16(core);
+      }
+      if (state_snapshots != nullptr && t < snapshot_tokens && row_valid) {
+        float* snap_col = state_snapshots +
+            static_cast<int64_t>(t) * total_state + state_head_base +
+            static_cast<int64_t>(row) * qk_dim + segment * kKeysPerLane;
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          *reinterpret_cast<float4*>(snap_col + i * 4) = s[i];
+        }
+      }
+    }
+    if (w + 1 < n_windows) commit_window(next, lds ^ 1);
+    __syncthreads();
+  };
+
+  for (int w = 0; w < n_windows; w += kAhead) {
+    run_window(w, r0, r1);
+    run_window(w + 1, r1, r2);
+    run_window(w + 2, r2, r0);
+  }
+
+  if (row_valid) {
+    float* state_col =
+        state + state_head_base + static_cast<int64_t>(row) * qk_dim +
+        segment * kKeysPerLane;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      *reinterpret_cast<float4*>(state_col + i * 4) = s[i];
     }
   }
 }
@@ -2304,6 +2623,444 @@ __global__ void nemochonk_mqa_flash_attention_fp8_paged_kernel(
   }
 }
 
+// WMMA prefill attention for the FP8 paged MQA cache at the production
+// geometry: 16 query heads sharing one KV head, head_dim 256, top-k 2048.
+// One block owns one query token. Four waves split the 256 output dimensions
+// into four 64-dimension groups; each wave computes its partial QK score tile
+// with FP16 WMMA (operands are exact BF16 values decoded from the cache),
+// publishes the partial through LDS, and accumulates its 64 output dimensions
+// with a second WMMA after the online-softmax update. The strict flash kernel
+// stays registered as the fallback for other geometries, exact verification,
+// and short prompts.
+__global__ void __launch_bounds__(128, 2)
+nemochonk_mqa_wmma_attention_fp8_paged_kernel(
+    const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scales, const float* v_scales, const int32_t* indices,
+    uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
+    int topk, float scale, int sparse, const int32_t* block_table,
+    const int64_t* live_counts, int block_shift, int max_blocks) {
+  constexpr int kHeads = 16;
+  constexpr int kHeadDim = 256;
+  constexpr int kDimGroups = 4;
+  constexpr int kDimTilesPerWave = (kHeadDim / 16) / kDimGroups;
+  constexpr int kKBatch = 16;
+  constexpr int kPad = 8;
+  constexpr int kStride = kHeadDim + kPad;
+  constexpr int kChunksPerKey = kHeadDim / 8;
+  constexpr int kChunksPerBlock = kHeads * kChunksPerKey;
+  constexpr int kThreads = 128;
+  __shared__ nemo_attn_half_t q_tile[kHeads][kStride];
+  __shared__ nemo_attn_half_t k_tile[kKBatch][kStride];
+  __shared__ nemo_attn_half_t v_tile[kKBatch][kStride];
+  __shared__ float partial_scores[kDimGroups][32][8];
+  __shared__ int64_t row_tile[kKBatch];
+
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int lane_lo = lane & 15;
+  const int lane_hi = lane >> 4;
+  const int dim_group = wave;
+  const int32_t* irow = sparse ? indices + static_cast<int64_t>(t) * topk : nullptr;
+
+  const uint16_t* qrow = q + static_cast<int64_t>(t) * num_heads * head_dim;
+  for (int chunk = tid; chunk < kChunksPerBlock; chunk += kThreads) {
+    const int head = chunk / kChunksPerKey;
+    const int dim = (chunk - head * kChunksPerKey) * 8;
+    *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[head][dim]) =
+        nemo_attn_bf16x8_to_half8(qrow + head * head_dim + dim);
+  }
+
+  const int live = nemochonk_live_count(live_counts);
+  const int total = sparse ? topk : (live - tokens + t + 1);
+  nemo_attn_f32x8_t acc[kDimTilesPerWave];
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) acc[dt] = nemo_attn_zero_f32x8();
+  float running_max = -INFINITY;
+  float running_sum = 0.0f;
+
+  for (int base = 0; base < total; base += kKBatch) {
+    if (tid < kKBatch) {
+      const int pos = base + tid;
+      int64_t row = -1;
+      if (sparse) {
+        if (pos < topk) {
+          const int idx = irow[pos];
+          if (idx >= 0) {
+            row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
+          }
+        }
+      } else if (pos < total) {
+        row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+      }
+      row_tile[tid] = row;
+    }
+    __syncthreads();
+
+    for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
+      const int key = chunk / kChunksPerKey;
+      const int dim = (chunk - key * kChunksPerKey) * 8;
+      const int64_t row = row_tile[key];
+      nemo_attn_half_t* kd = &k_tile[key][dim];
+      nemo_attn_half_t* vd = &v_tile[key][dim];
+      if (row >= 0) {
+        const int blk = dim >> 7;
+        const int64_t row_off = row * kHeadDim + dim;
+        const float ks = k_scales[row * 2 + blk];
+        const float vs = v_scales[row * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
+        nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+      } else {
+        *reinterpret_cast<nemo_attn_half8_t*>(kd) = nemo_attn_zero_half8();
+        *reinterpret_cast<nemo_attn_half8_t*>(vd) = nemo_attn_zero_half8();
+      }
+    }
+    __syncthreads();
+
+    nemo_attn_f32x8_t scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t k_frag;
+      __builtin_memcpy(&k_frag, &k_tile[lane_lo][tile * 16], sizeof(k_frag));
+      nemo_attn_half16_t q_frag;
+      __builtin_memcpy(&q_frag, &q_tile[lane_lo][tile * 16], sizeof(q_frag));
+      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
+    }
+    *reinterpret_cast<nemo_attn_f32x8_t*>(&partial_scores[dim_group][lane][0]) = scores;
+    __syncthreads();
+
+    nemo_attn_f32x8_t total_scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int g = 0; g < kDimGroups; ++g) {
+      const nemo_attn_f32x8_t other =
+          *reinterpret_cast<const nemo_attn_f32x8_t*>(&partial_scores[g][lane][0]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) total_scores[e] += other[e];
+    }
+
+    float local_max = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int key = 2 * e + lane_hi;
+      const bool visible = row_tile[key] >= 0;
+      const float s = visible ? total_scores[e] * scale : -INFINITY;
+      total_scores[e] = s;
+      local_max = fmaxf(local_max, s);
+    }
+    const float batch_max = fmaxf(
+        local_max, __shfl_xor_sync(0xffffffffffffffffULL, local_max, 16));
+    const bool has_data = isfinite(batch_max);
+    const float next_max = has_data ? fmaxf(running_max, batch_max) : 0.0f;
+    const float previous_scale = !has_data
+        ? 1.0f
+        : (isfinite(running_max) ? expf(running_max - next_max) : 0.0f);
+    if (previous_scale != 1.0f) {
+#pragma unroll
+      for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[dt][e] *= previous_scale;
+      }
+    }
+
+    float probs[8];
+    float local_sum = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float s = total_scores[e];
+      const float p = (has_data && isfinite(s)) ? expf(s - next_max) : 0.0f;
+      probs[e] = p;
+      local_sum += p;
+    }
+    float partner[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      partner[e] = __shfl_xor_sync(0xffffffffffffffffULL, probs[e], 16);
+    }
+    const float batch_sum = local_sum +
+        __shfl_xor_sync(0xffffffffffffffffULL, local_sum, 16);
+    running_sum = previous_scale * running_sum + batch_sum;
+    running_max = has_data ? next_max : running_max;
+
+    nemo_attn_half16_t prob_frag;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const int e = k >> 1;
+      const float p = ((k & 1) == lane_hi) ? probs[e] : partner[e];
+      prob_frag[k] = static_cast<nemo_attn_half_t>(p);
+    }
+
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t v_frag;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        v_frag[k] = v_tile[k][tile * 16 + lane_lo];
+      }
+      acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+          v_frag, prob_frag, acc[dt]);
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  const float inv = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
+  uint16_t* out_tile = reinterpret_cast<uint16_t*>(&q_tile[0][0]);
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+    const int tile = dim_group * kDimTilesPerWave + dt;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int head = lane_lo;
+      const int dim = tile * 16 + 2 * e + lane_hi;
+      out_tile[head * kStride + dim] = f32_to_bf16(acc[dt][e] * inv);
+    }
+  }
+  __syncthreads();
+  uint16_t* out_row = out + static_cast<int64_t>(t) * num_heads * head_dim;
+  for (int chunk = tid; chunk < kChunksPerBlock; chunk += kThreads) {
+    const int head = chunk / kChunksPerKey;
+    const int dim = (chunk - head * kChunksPerKey) * 8;
+    *reinterpret_cast<uint4*>(out_row + head * head_dim + dim) =
+        *reinterpret_cast<const uint4*>(&out_tile[head * kStride + dim]);
+  }
+}
+
+// Dense causal MQA prefill with four query tokens per workgroup.
+// Each token owns four waves that split D256 into 64-dim groups and exchange
+// partial scores through LDS, matching the single-token owner's arithmetic
+// exactly. K and V tiles share one LDS buffer and are loaded in separate
+// passes so four query tokens fit in 64 KiB shared memory; the K/V load and
+// FP8 decode are amortized over all active tokens in the block. Sparse
+// attention keeps the single-token owner because each query token selects its
+// own key list.
+__global__ void nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel(
+    const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scales, const float* v_scales, uint16_t* out, int tokens,
+    int start_pos, int num_heads, int head_dim, float scale,
+    const int32_t* block_table, const int64_t* live_counts, int block_shift,
+    int max_blocks) {
+  constexpr int kTokenTile = 4;
+  constexpr int kHeads = 16;
+  constexpr int kHeadDim = 256;
+  constexpr int kDimGroups = 4;
+  constexpr int kDimTilesPerWave = (kHeadDim / 16) / kDimGroups;
+  constexpr int kKBatch = 16;
+  constexpr int kPad = 8;
+  constexpr int kStride = kHeadDim + kPad;
+  constexpr int kChunksPerKey = kHeadDim / 8;
+  constexpr int kChunksPerBlock = kHeads * kChunksPerKey;
+  constexpr int kThreads = kTokenTile * kDimGroups * 32;
+  __shared__ nemo_attn_half_t q_tile[kTokenTile][kHeads][kStride];
+  __shared__ nemo_attn_half_t kv_tile[kKBatch][kStride];
+  __shared__ float partial_scores[kTokenTile][kDimGroups][32][8];
+  __shared__ int64_t row_tile[kKBatch];
+
+  const int block_t = static_cast<int>(blockIdx.x) * kTokenTile;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int token_slot = wave >> 2;
+  const int wave_local = wave & 3;
+  const int tid_local = tid & 127;
+  const int lane = tid & 31;
+  const int lane_lo = lane & 15;
+  const int lane_hi = lane >> 4;
+  const int dim_group = wave_local;
+  const int t = block_t + token_slot;
+  const bool active_token = t < tokens;
+  const int live = nemochonk_live_count(live_counts);
+  const int token_total = active_token ? (live - tokens + t + 1) : 0;
+  const int last_t = block_t + ((block_t + kTokenTile - 1 < tokens)
+                                   ? (kTokenTile - 1)
+                                   : (tokens - 1 - block_t));
+  const int max_total = live - tokens + last_t + 1;
+
+  for (int chunk = tid_local; chunk < kChunksPerBlock; chunk += 128) {
+    const int head = chunk / kChunksPerKey;
+    const int dim = (chunk - head * kChunksPerKey) * 8;
+    if (active_token) {
+      const uint16_t* qrow =
+          q + (static_cast<int64_t>(t) * num_heads + head) * head_dim + dim;
+      *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[token_slot][head][dim]) =
+          nemo_attn_bf16x8_to_half8(qrow);
+    } else {
+      *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[token_slot][head][dim]) =
+          nemo_attn_zero_half8();
+    }
+  }
+
+  nemo_attn_f32x8_t acc[kDimTilesPerWave];
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) acc[dt] = nemo_attn_zero_f32x8();
+  float running_max = -INFINITY;
+  float running_sum = 0.0f;
+
+  for (int base = 0; base < max_total; base += kKBatch) {
+    if (tid < kKBatch) {
+      const int pos = base + tid;
+      int64_t row = -1;
+      if (pos < max_total) {
+        row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+      }
+      row_tile[tid] = row;
+    }
+    __syncthreads();
+
+    for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
+      const int key = chunk / kChunksPerKey;
+      const int dim = (chunk - key * kChunksPerKey) * 8;
+      const int64_t row = row_tile[key];
+      nemo_attn_half_t* kd = &kv_tile[key][dim];
+      if (row >= 0) {
+        const int blk = dim >> 7;
+        const int64_t row_off = row * kHeadDim + dim;
+        const float ks = k_scales[row * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
+      } else {
+        *reinterpret_cast<nemo_attn_half8_t*>(kd) = nemo_attn_zero_half8();
+      }
+    }
+    __syncthreads();
+
+    nemo_attn_f32x8_t scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t k_frag;
+      __builtin_memcpy(&k_frag, &kv_tile[lane_lo][tile * 16], sizeof(k_frag));
+      nemo_attn_half16_t q_frag;
+      __builtin_memcpy(
+          &q_frag, &q_tile[token_slot][lane_lo][tile * 16], sizeof(q_frag));
+      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
+    }
+    *reinterpret_cast<nemo_attn_f32x8_t*>(
+        &partial_scores[token_slot][dim_group][lane][0]) = scores;
+    __syncthreads();
+
+    for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
+      const int key = chunk / kChunksPerKey;
+      const int dim = (chunk - key * kChunksPerKey) * 8;
+      const int64_t row = row_tile[key];
+      nemo_attn_half_t* vd = &kv_tile[key][dim];
+      if (row >= 0) {
+        const int blk = dim >> 7;
+        const int64_t row_off = row * kHeadDim + dim;
+        const float vs = v_scales[row * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+      } else {
+        *reinterpret_cast<nemo_attn_half8_t*>(vd) = nemo_attn_zero_half8();
+      }
+    }
+    __syncthreads();
+
+    nemo_attn_f32x8_t total_scores = nemo_attn_zero_f32x8();
+#pragma unroll
+    for (int g = 0; g < kDimGroups; ++g) {
+      const nemo_attn_f32x8_t other =
+          *reinterpret_cast<const nemo_attn_f32x8_t*>(
+              &partial_scores[token_slot][g][lane][0]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) total_scores[e] += other[e];
+    }
+
+    float local_max = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int key = 2 * e + lane_hi;
+      const bool visible =
+          row_tile[key] >= 0 && base + key < token_total;
+      const float s = visible ? total_scores[e] * scale : -INFINITY;
+      total_scores[e] = s;
+      local_max = fmaxf(local_max, s);
+    }
+    const float batch_max = fmaxf(
+        local_max, __shfl_xor_sync(0xffffffffffffffffULL, local_max, 16));
+    const bool has_data = isfinite(batch_max);
+    const float next_max = has_data ? fmaxf(running_max, batch_max) : 0.0f;
+    const float previous_scale = !has_data
+        ? 1.0f
+        : (isfinite(running_max) ? expf(running_max - next_max) : 0.0f);
+    if (previous_scale != 1.0f) {
+#pragma unroll
+      for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[dt][e] *= previous_scale;
+      }
+    }
+
+    float probs[8];
+    float local_sum = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float s = total_scores[e];
+      const float p = (has_data && isfinite(s)) ? expf(s - next_max) : 0.0f;
+      probs[e] = p;
+      local_sum += p;
+    }
+    float partner[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      partner[e] = __shfl_xor_sync(0xffffffffffffffffULL, probs[e], 16);
+    }
+    const float batch_sum = local_sum +
+        __shfl_xor_sync(0xffffffffffffffffULL, local_sum, 16);
+    running_sum = previous_scale * running_sum + batch_sum;
+    running_max = has_data ? next_max : running_max;
+
+    nemo_attn_half16_t prob_frag;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const int e = k >> 1;
+      const float p = ((k & 1) == lane_hi) ? probs[e] : partner[e];
+      prob_frag[k] = static_cast<nemo_attn_half_t>(p);
+    }
+
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+      nemo_attn_half16_t v_frag;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        const bool visible =
+            row_tile[k] >= 0 && base + k < token_total;
+        v_frag[k] = visible ? kv_tile[k][tile * 16 + lane_lo]
+                            : static_cast<nemo_attn_half_t>(0.0f);
+      }
+      acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+          v_frag, prob_frag, acc[dt]);
+    }
+    __syncthreads();
+  }
+
+  __syncthreads();
+  const float inv = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
+  uint16_t* out_tile = reinterpret_cast<uint16_t*>(&q_tile[token_slot][0][0]);
+  if (active_token) {
+#pragma unroll
+    for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+      const int tile = dim_group * kDimTilesPerWave + dt;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int head = lane_lo;
+        const int dim = tile * 16 + 2 * e + lane_hi;
+        out_tile[head * kStride + dim] = f32_to_bf16(acc[dt][e] * inv);
+      }
+    }
+  }
+  __syncthreads();
+  if (active_token) {
+    uint16_t* out_row = out + static_cast<int64_t>(t) * num_heads * head_dim;
+    for (int chunk = tid_local; chunk < kChunksPerBlock; chunk += 128) {
+      const int head = chunk / kChunksPerKey;
+      const int dim = (chunk - head * kChunksPerKey) * 8;
+      *reinterpret_cast<uint4*>(out_row + head * head_dim + dim) =
+          *reinterpret_cast<const uint4*>(&out_tile[head * kStride + dim]);
+    }
+  }
+}
+
 __global__ void nemochonk_mqa_dense_attention_fp8_paged_kernel(
     const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
     const float* k_scales, const float* v_scales, uint16_t* out, int tokens,
@@ -2727,7 +3484,7 @@ __global__ void nemochonk_sort_pairs_by_expert_kernel(
     const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
     int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
     int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
-    int32_t* chunk_rows, int32_t* chunk_count) {
+    int32_t* chunk_rows, int32_t* chunk_count, int chunk_rows_max) {
   __shared__ int32_t counts[NEMO_SORT_MAX_EXPERTS];
   __shared__ int32_t cursor[NEMO_SORT_MAX_EXPERTS];
   const int tid = threadIdx.x;
@@ -2745,12 +3502,12 @@ __global__ void nemochonk_sort_pairs_by_expert_kernel(
       expert_offsets[e] = offset;
       cursor[e] = offset;
       const int count = counts[e];
-      for (int start = 0; start < count; start += NEMO_SORT_CHUNK_ROWS) {
+      for (int start = 0; start < count; start += chunk_rows_max) {
         chunk_expert[chunk_count_value] = e;
         chunk_start[chunk_count_value] = offset + start;
         const int remaining = count - start;
         chunk_rows[chunk_count_value] =
-            remaining < NEMO_SORT_CHUNK_ROWS ? remaining : NEMO_SORT_CHUNK_ROWS;
+            remaining < chunk_rows_max ? remaining : chunk_rows_max;
         ++chunk_count_value;
       }
       offset += count;
@@ -2957,6 +3714,174 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
   }
 }
 
+
+// WMMA sorted-pair MXFP4 expert projections for multi-token prefill.
+// Each block stages up to a 64-row token chunk and 128 output columns,
+// decoding MXFP4 weights once per chunk into BF16 shared tiles and reusing
+// them across all rows of the chunk. Four waves each own 32 output columns
+// (two 16x16 WMMA tiles) and four 16-row row groups (eight accumulators per
+// lane), skipping row groups beyond the chunk's valid row count.
+typedef uint16_t nemo_bf16x16_t __attribute__((ext_vector_type(16)));
+typedef float nemo_f32x8_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void nemochonk_decode_mxfp4_block32(
+    const uint8_t* __restrict__ src,
+    const uint8_t* __restrict__ scale_row,
+    int scale_index,
+    uint16_t* __restrict__ dst) {
+  const float sc = e8m0_value(scale_row[scale_index]);
+  const uint4 raw = *reinterpret_cast<const uint4*>(src);
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t word = words[w];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t byte = (word >> (j * 8)) & 0xFFu;
+      dst[w * 8 + j * 2] = f32_to_bf16(e2m1_value(byte & 0x0Fu) * sc);
+      dst[w * 8 + j * 2 + 1] = f32_to_bf16(e2m1_value(byte >> 4) * sc);
+    }
+  }
+}
+
+template <bool kAccum, int BK>
+__launch_bounds__(128, 2)
+__global__ void nemochonk_sorted_mxfp4_wmma_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_rows,
+    const float* __restrict__ sorted_weights,
+    const int32_t* __restrict__ chunk_expert,
+    const int32_t* __restrict__ chunk_start,
+    const int32_t* __restrict__ chunk_rows,
+    const int32_t* __restrict__ chunk_count,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ out_f32,
+    int k,
+    int n,
+    float clamp_scale) {
+  constexpr int kBN = 128;
+  constexpr int kRowTile = 16;
+  constexpr int kRowTiles = NEMO_WMMA_SORT_CHUNK_ROWS / kRowTile;
+  constexpr int kRows = kRowTiles * kRowTile;
+  constexpr int kStride = BK + 8;
+  constexpr int kVecPerRow = BK / 8;
+  __shared__ uint16_t sW[kBN][kStride];
+  __shared__ uint16_t sX[kRows][kStride];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int lane_row = lane & 15;
+  const int col0 = static_cast<int>(blockIdx.x) * kBN;
+  const int worker = static_cast<int>(blockIdx.y);
+  const int workers = static_cast<int>(gridDim.y);
+  const int half_bytes = k >> 1;
+  const int scale_row = k >> 5;
+  const int num_chunks = chunk_count[0];
+
+  for (int c = worker; c < num_chunks; c += workers) {
+    const int expert = chunk_expert[c];
+    const int start = chunk_start[c];
+    const int rows = chunk_rows[c];
+    if (rows <= 0) continue;
+    const int row_tiles = (rows + kRowTile - 1) / kRowTile;
+    const int padded_rows = row_tiles * kRowTile;
+    const int64_t base = static_cast<int64_t>(expert) * n;
+    nemo_f32x8_t acc[kRowTiles][2];
+#pragma unroll
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) acc[rt][j][v] = 0.0f;
+      }
+    }
+    for (int k0 = 0; k0 < k; k0 += BK) {
+      __syncthreads();
+      const int col = col0 + tid;
+      if (col < n) {
+        const uint8_t* wrow = w + (base + col) * half_bytes + (k0 >> 1);
+        const uint8_t* srow = scale + (base + col) * scale_row;
+#pragma unroll
+        for (int blk = 0; blk < BK / 32; ++blk) {
+          nemochonk_decode_mxfp4_block32(
+              wrow + blk * 16, srow, (k0 >> 5) + blk, &sW[tid][blk * 32]);
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < BK; ++i) sW[tid][i] = 0;
+      }
+      const int total_vecs = padded_rows * kVecPerRow;
+      for (int vidx = tid; vidx < total_vecs; vidx += 128) {
+        const int r = vidx / kVecPerRow;
+        const int kk = (vidx - r * kVecPerRow) * 8;
+        uint4 value = make_uint4(0u, 0u, 0u, 0u);
+        if (r < rows) {
+          int64_t row_index;
+          if constexpr (kAccum) {
+            row_index = start + r;
+          } else {
+            row_index = sorted_rows[start + r];
+          }
+          value = *reinterpret_cast<const uint4*>(x + row_index * k + k0 + kk);
+        }
+        *reinterpret_cast<uint4*>(&sX[r][kk]) = value;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int kk = 0; kk < BK / 16; ++kk) {
+        nemo_bf16x16_t a_frag[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int a_col = warp * 32 + j * 16 + lane_row;
+          __builtin_memcpy(&a_frag[j], &sW[a_col][kk * 16], sizeof(nemo_bf16x16_t));
+        }
+#pragma unroll
+        for (int rt = 0; rt < kRowTiles; ++rt) {
+          if (rt < row_tiles) {
+            nemo_bf16x16_t b_frag;
+            __builtin_memcpy(
+                &b_frag, &sX[rt * kRowTile + lane_row][kk * 16], sizeof(nemo_bf16x16_t));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+              acc[rt][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                  a_frag[j], b_frag, acc[rt][j]);
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+      if (rt >= row_tiles) continue;
+      const int row = rt * kRowTile + lane_row;
+      if (row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          const int out_col = col0 + warp * 32 + j * 16 + v * 2 + (lane >> 4);
+          if (out_col < n) {
+            const float total = acc[rt][j][v];
+            if constexpr (kAccum) {
+              const int orig = sorted_rows[start + row];
+              out_f32[static_cast<int64_t>(orig) * n + out_col] =
+                  sorted_weights[start + row] * bf16_round(total);
+            } else {
+              const float rounded = bf16_round(total);
+              const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+              const float relu = clamped > 0.f ? clamped : 0.f;
+              out_bf16[static_cast<int64_t>(start + row) * n + out_col] =
+                  f32_to_bf16(relu * relu);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, uint16_t* out,
                                                             int tokens, int top_k, int width) {
   const int t = blockIdx.x;
@@ -2969,6 +3894,416 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
     }
     orow[d] = f32_to_bf16(sum);
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Exact greedy LM-head screening
+// ---------------------------------------------------------------------------
+// The coarse table approximates the BF16 output head with per-row signed Q8
+// codes and scales.  A residual radius bounds the difference from the BF16
+// head; every candidate whose upper bound cannot beat an exact seed score is
+// skipped.  Survivors are rescored with the same 256-thread FMA and LDS
+// reduction order as dense_gemv_bf16_f32_out, so the selected token matches
+// the full BF16 head exactly.
+__global__ void nemochonk_screen_pack_kernel(
+    const uint16_t* __restrict__ weight,
+    uint8_t* __restrict__ codes,
+    float* __restrict__ scales,
+    float* __restrict__ radius,
+    int vocab,
+    int hidden) {
+  const int row = blockIdx.x;
+  if (row >= vocab) return;
+  const int tid = threadIdx.x;
+  const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
+  uint8_t* crow = codes + static_cast<size_t>(row) * hidden;
+  __shared__ float sval[256];
+  float peak = 0.0f;
+  for (int k = tid; k < hidden; k += 256) {
+    peak = fmaxf(peak, fabsf(bf16_to_f32(wrow[k])));
+  }
+  sval[tid] = peak;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
+    __syncthreads();
+  }
+  const float scale = sval[0] > 0.0f ? sval[0] / 127.0f : 0.0f;
+  float ee = 0.0f;
+  float ww = 0.0f;
+  for (int k = tid; k < hidden; k += 256) {
+    const float w = bf16_to_f32(wrow[k]);
+    const int q = scale != 0.0f
+        ? static_cast<int>(fminf(127.0f, fmaxf(-127.0f, rintf(w / scale))))
+        : 0;
+    crow[k] = static_cast<uint8_t>(q & 255);
+    const float dq = static_cast<float>(q) * scale;
+    const float err = w - dq;
+    ee += err * err;
+    ww += w * w;
+  }
+  sval[tid] = ee;
+  __shared__ float swe[256];
+  swe[tid] = ww;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      sval[tid] += sval[tid + s];
+      swe[tid] += swe[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    scales[row] = scale;
+    const float te = sval[0];
+    const float tw = swe[0];
+    radius[row] = (!isfinite(te) || !isfinite(tw))
+        ? INFINITY
+        : 1.002f * sqrtf(te) + 0.002f * sqrtf(tw);
+  }
+}
+
+template <int Rows>
+__global__ void nemochonk_screen_coarse_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    float* __restrict__ coarse,
+    int rows,
+    int hidden,
+    int vocab) {
+  const int v = blockIdx.x;
+  if (v >= vocab) return;
+  const int tid = threadIdx.x;
+  const int row_base = blockIdx.y * Rows;
+  const uint8_t* crow = codes + static_cast<size_t>(v) * hidden;
+  const float scale = scales[v];
+  float acc[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  const int vec_stride = 256 * 8;
+  const int main_end = (hidden / vec_stride) * vec_stride;
+  for (int k = tid * 8; k < main_end; k += vec_stride) {
+    uint64_t packed = 0;
+    __builtin_memcpy(&packed, crow + k, sizeof(packed));
+    float wv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int q = static_cast<int>(
+          static_cast<int8_t>((packed >> (j * 8)) & 255u));
+      wv[j] = static_cast<float>(q) * scale;
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const uint16_t* xp =
+          x + static_cast<size_t>(row_base + r) * hidden + k;
+      uint16_t xv[8];
+      __builtin_memcpy(xv, xp, sizeof(xv));
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc[r] = fmaf(bf16_to_f32(xv[j]), wv[j], acc[r]);
+      }
+    }
+  }
+  for (int k = main_end + tid; k < hidden; k += 256) {
+    const float wv = static_cast<float>(
+        static_cast<int8_t>(crow[k])) * scale;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const uint16_t* xp =
+          x + static_cast<size_t>(row_base + r) * hidden + k;
+      acc[r] = fmaf(bf16_to_f32(xp[0]), wv, acc[r]);
+    }
+  }
+  __shared__ float sdata[Rows][256];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) sdata[r][tid] = acc[r];
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) sdata[r][tid] += sdata[r][tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      coarse[static_cast<size_t>(row_base + r) * vocab + v] = sdata[r][0];
+    }
+  }
+}
+
+__global__ void nemochonk_screen_seed_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    const float* __restrict__ coarse,
+    float* __restrict__ seed_scores,
+    int32_t* __restrict__ seed_ids,
+    int rows,
+    int hidden,
+    int vocab,
+    int shards) {
+  const int row = blockIdx.y;
+  const int shard = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int begin = static_cast<int>(
+      (static_cast<long long>(shard) * vocab) / shards);
+  const int end = static_cast<int>(
+      (static_cast<long long>(shard + 1) * vocab) / shards);
+  __shared__ float sval[256];
+  __shared__ int32_t sid[256];
+  float best = -INFINITY;
+  int32_t best_id = INT32_MAX;
+  for (int i = begin + tid; i < end; i += 256) {
+    const float value = coarse[static_cast<size_t>(row) * vocab + i];
+    if (value > best || (value == best && i < best_id)) {
+      best = value;
+      best_id = i;
+    }
+  }
+  sval[tid] = best;
+  sid[tid] = best_id;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float ov = sval[tid + s];
+      const int32_t oi = sid[tid + s];
+      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
+        sval[tid] = ov;
+        sid[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  const int seed = sid[0];
+  if (seed < 0 || seed >= vocab) {
+    if (tid == 0) {
+      seed_scores[static_cast<size_t>(row) * shards + shard] = -INFINITY;
+      seed_ids[static_cast<size_t>(row) * shards + shard] = -1;
+    }
+    return;
+  }
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  const uint16_t* wp = weight + static_cast<size_t>(seed) * hidden;
+  float acc = 0.0f;
+  const int vec_stride = 256 * 8;
+  const int main_end = (hidden / vec_stride) * vec_stride;
+  for (int k = tid * 8; k < main_end; k += vec_stride) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc = fmaf(bf16_to_f32(xp[k + j]), bf16_to_f32(wp[k + j]), acc);
+    }
+  }
+  for (int k = main_end + tid; k < hidden; k += 256) {
+    acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
+  }
+  sval[tid] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sval[tid] += sval[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    seed_scores[static_cast<size_t>(row) * shards + shard] = sval[0];
+    seed_ids[static_cast<size_t>(row) * shards + shard] = seed;
+  }
+}
+
+__global__ void nemochonk_screen_prepare_kernel(
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ seed_scores,
+    const int32_t* __restrict__ seed_ids,
+    float* __restrict__ cutoff,
+    int32_t* __restrict__ seed_best,
+    int rows,
+    int hidden,
+    int shards) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ double dval[256];
+  __shared__ float sval[256];
+  __shared__ int32_t sid[256];
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  double norm = 0.0;
+  for (int k = tid; k < hidden; k += 256) {
+    const float value = bf16_to_f32(xp[k]);
+    norm += static_cast<double>(value) * static_cast<double>(value);
+  }
+  dval[tid] = norm;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) dval[tid] += dval[tid + s];
+    __syncthreads();
+  }
+  float peak = -INFINITY;
+  int32_t best_id = INT32_MAX;
+  for (int s = tid; s < shards; s += 256) {
+    const float value = seed_scores[static_cast<size_t>(row) * shards + s];
+    const int32_t id = seed_ids[static_cast<size_t>(row) * shards + s];
+    if (value > peak || (value == peak && id < best_id)) {
+      peak = value;
+      best_id = id;
+    }
+  }
+  sval[tid] = peak;
+  sid[tid] = best_id;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float ov = sval[tid + s];
+      const int32_t oi = sid[tid + s];
+      if (ov > sval[tid] || (ov == sval[tid] && oi < sid[tid])) {
+        sval[tid] = ov;
+        sid[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    cutoff[row * 2] = sval[0];
+    cutoff[row * 2 + 1] = static_cast<float>(sqrt(dval[0]) * 1.0005);
+    seed_best[row] = sid[0];
+  }
+}
+
+__global__ void nemochonk_screen_rescore_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    const float* __restrict__ radius,
+    const float* __restrict__ coarse,
+    const float* __restrict__ cutoff,
+    const int32_t* __restrict__ seed_best,
+    int32_t* __restrict__ survivors,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_values,
+    int rows,
+    int hidden,
+    int vocab) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float sdata[256];
+  __shared__ int count;
+  const float peak = cutoff[row * 2];
+  const float norm = cutoff[row * 2 + 1];
+  float best = peak;
+  int32_t best_id = seed_best[row];
+  const uint16_t* xp = x + static_cast<size_t>(row) * hidden;
+  const float* crow = coarse + static_cast<size_t>(row) * vocab;
+  int32_t* srow = survivors + static_cast<size_t>(row) * vocab;
+  if (tid == 0) count = 0;
+  __syncthreads();
+  for (int id = tid; id < vocab; id += 256) {
+    const double upper =
+        static_cast<double>(crow[id]) +
+        static_cast<double>(norm) * static_cast<double>(radius[id]);
+    if (!(upper < static_cast<double>(peak))) {
+      const int pos = atomicAdd(&count, 1);
+      srow[pos] = id;
+    }
+  }
+  __syncthreads();
+  const int n = count;
+  for (int j = 0; j < n; ++j) {
+    const int sid = srow[j];
+    const uint16_t* wp = weight + static_cast<size_t>(sid) * hidden;
+    float acc = 0.0f;
+    const int vec_stride = 256 * 8;
+    const int main_end = (hidden / vec_stride) * vec_stride;
+    for (int k = tid * 8; k < main_end; k += vec_stride) {
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        acc = fmaf(bf16_to_f32(xp[k + q]), bf16_to_f32(wp[k + q]), acc);
+      }
+    }
+    for (int k = main_end + tid; k < hidden; k += 256) {
+      acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
+    }
+    sdata[tid] = acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+      if (tid < s) sdata[tid] += sdata[tid + s];
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const float value = sdata[0];
+      if (value > best || (value == best && sid < best_id)) {
+        best = value;
+        best_id = sid;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_ids[row] = best_id;
+    if (out_values != nullptr) out_values[row] = best;
+  }
+}
+
+extern "C" int hipengine_nemochonk_lm_head_screen_pack(
+    const uint16_t* weight, uint8_t* codes, float* scales, float* radius,
+    int vocab, int hidden, hipStream_t stream) {
+  if (vocab <= 0 || hidden <= 0 || (hidden % 32) != 0 || weight == nullptr ||
+      codes == nullptr || scales == nullptr || radius == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(nemochonk_screen_pack_kernel,
+                     dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0,
+                     stream, weight, codes, scales, radius, vocab, hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
+    const uint16_t* x, const uint16_t* weight, const uint8_t* codes,
+    const float* scales, const float* radius, float* coarse,
+    float* seed_scores, int32_t* seed_ids, float* cutoff,
+    int32_t* seed_best, int32_t* survivors, int32_t* out_ids,
+    float* out_values, int rows, int hidden, int vocab, hipStream_t stream) {
+  if (rows <= 0 || rows > 8 || hidden <= 0 || (hidden % 32) != 0 ||
+      vocab <= 0 || x == nullptr || weight == nullptr || codes == nullptr ||
+      scales == nullptr || radius == nullptr || coarse == nullptr ||
+      seed_scores == nullptr || seed_ids == nullptr || cutoff == nullptr ||
+      seed_best == nullptr || survivors == nullptr || out_ids == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int shards = vocab < 64 ? vocab : 64;
+#define NEMO_SCREEN_COARSE(R)                                                  \
+  hipLaunchKernelGGL(                                                          \
+      (nemochonk_screen_coarse_kernel<R>),                                     \
+      dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0, stream, x,      \
+      codes, scales, coarse, rows, hidden, vocab)
+  switch (rows) {
+    case 1: NEMO_SCREEN_COARSE(1); break;
+    case 2: NEMO_SCREEN_COARSE(2); break;
+    case 3: NEMO_SCREEN_COARSE(3); break;
+    case 4: NEMO_SCREEN_COARSE(4); break;
+    case 5: NEMO_SCREEN_COARSE(5); break;
+    case 6: NEMO_SCREEN_COARSE(6); break;
+    case 7: NEMO_SCREEN_COARSE(7); break;
+    default: NEMO_SCREEN_COARSE(8); break;
+  }
+#undef NEMO_SCREEN_COARSE
+  hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_seed_kernel,
+      dim3(static_cast<unsigned>(shards), static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, weight, coarse, seed_scores, seed_ids,
+      rows, hidden, vocab, shards);
+  status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_prepare_kernel, dim3(static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, seed_scores, seed_ids, cutoff, seed_best,
+      rows, hidden, shards);
+  status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hipLaunchKernelGGL(
+      nemochonk_screen_rescore_kernel, dim3(static_cast<unsigned>(rows)),
+      dim3(NEMO_BLOCK), 0, stream, x, weight, radius, coarse, cutoff, seed_best,
+      survivors, out_ids, out_values, rows, hidden, vocab);
+  return static_cast<int>(hipGetLastError());
 }
 
 // ---------------------------------------------------------------------------
@@ -3150,6 +4485,28 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
       decay_logits == nullptr || beta_logits == nullptr || a_log == nullptr ||
       dt_bias == nullptr || state == nullptr || out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (qk_dim == 128 && householder >= 1 && householder <= 6) {
+    const int gy = (v_dim + 31) / 32;
+#define NEMO_LAUNCH_GDP_ROWSPLIT(H)                                                \
+  do {                                                                             \
+    hipLaunchKernelGGL(                                                            \
+        (nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel<H>),                \
+        dim3(static_cast<unsigned>(v_heads), static_cast<unsigned>(gy)),           \
+        dim3(128), 0, stream, convolved, decay_logits, beta_logits, a_log,         \
+        dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, decay_stride,         \
+        beta_stride, state_snapshots, snapshot_tokens);                            \
+    return static_cast<int>(hipGetLastError());                                    \
+  } while (0)
+    switch (householder) {
+      case 1: NEMO_LAUNCH_GDP_ROWSPLIT(1);
+      case 2: NEMO_LAUNCH_GDP_ROWSPLIT(2);
+      case 3: NEMO_LAUNCH_GDP_ROWSPLIT(3);
+      case 4: NEMO_LAUNCH_GDP_ROWSPLIT(4);
+      case 5: NEMO_LAUNCH_GDP_ROWSPLIT(5);
+      case 6: NEMO_LAUNCH_GDP_ROWSPLIT(6);
+    }
+#undef NEMO_LAUNCH_GDP_ROWSPLIT
   }
   const int v_groups = (v_dim + NEMO_GDP_PREFILL_WARPS - 1) / NEMO_GDP_PREFILL_WARPS;
   const int elems = (qk_dim + 31) >> 5;
@@ -3628,6 +4985,46 @@ extern "C" int hipengine_nemochonk_mqa_flash_attention_fp8_paged(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
+    const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scales, const float* v_scales, const int32_t* indices,
+    uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
+    int topk, float scale, int sparse, const int32_t* block_table,
+    const int64_t* live_counts, int block_shift, int max_blocks,
+    hipStream_t stream) {
+  if (tokens <= 0 || start_pos < 0 || num_heads != 16 || head_dim != 256 ||
+      block_shift < 0 || block_shift > 30 || max_blocks <= 0 || q == nullptr ||
+      k_cache == nullptr || v_cache == nullptr || k_scales == nullptr ||
+      v_scales == nullptr || out == nullptr || block_table == nullptr ||
+      live_counts == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (sparse) {
+    if (indices == nullptr || topk <= 0 || topk > NEMO_MAX_KEYS) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
+  } else if (start_pos + tokens > NEMO_MAX_KEYS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (!sparse && tokens >= 32) {
+    dim3 grid(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+    dim3 block(512, 1, 1);
+    hipLaunchKernelGGL(nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel,
+                       grid, block, 0, stream, q, k_cache, v_cache, k_scales,
+                       v_scales, out, tokens, start_pos, num_heads, head_dim,
+                       scale, block_table, live_counts, block_shift, max_blocks);
+  } else {
+    dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    dim3 block(128, 1, 1);
+    hipLaunchKernelGGL(nemochonk_mqa_wmma_attention_fp8_paged_kernel, grid, block,
+                       0, stream, q, k_cache, v_cache, k_scales, v_scales,
+                       indices, out, tokens, start_pos, num_heads, head_dim,
+                       topk, scale, sparse, block_table, live_counts,
+                       block_shift, max_blocks);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int hipengine_nemochonk_mqa_dense_attention_fp8_paged(
     const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
     const float* k_scales, const float* v_scales, uint16_t* out, int tokens,
@@ -3742,8 +5139,9 @@ extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
     const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
     int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
     int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
-    int32_t* chunk_rows, int32_t* chunk_count, hipStream_t stream) {
+    int32_t* chunk_rows, int32_t* chunk_count, int chunk_rows_max, hipStream_t stream) {
   if (pairs <= 0 || n_experts <= 0 || n_experts > NEMO_SORT_MAX_EXPERTS || top_k <= 0 ||
+      chunk_rows_max <= 0 || chunk_rows_max > NEMO_WMMA_SORT_CHUNK_ROWS ||
       selected == nullptr || weights == nullptr || expert_offsets == nullptr ||
       sorted_tokens == nullptr || sorted_weights == nullptr || sorted_orig == nullptr ||
       chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
@@ -3752,7 +5150,7 @@ extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
   }
   NEMO_LAUNCH_1D(nemochonk_sort_pairs_by_expert_kernel, 1, NEMO_BLOCK, selected, weights, pairs,
                  n_experts, top_k, expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
-                 chunk_expert, chunk_start, chunk_rows, chunk_count);
+                 chunk_expert, chunk_start, chunk_rows, chunk_count, chunk_rows_max);
 }
 
 extern "C" int hipengine_nemochonk_sorted_mxfp4_relu2(
@@ -3792,6 +5190,58 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_accum(
   nemochonk_sorted_mxfp4_accum_kernel<<<grid, block, 0, stream>>>(
       pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert, chunk_start,
       chunk_rows, chunk_count, pair_accum, k, n);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_relu2(
+    const uint16_t* routed_in, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_tokens, const int32_t* chunk_expert,
+    const int32_t* chunk_start, const int32_t* chunk_rows,
+    const int32_t* chunk_count, uint16_t* pair_hidden, int k, int n,
+    float clamp_scale, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || routed_in == nullptr || w == nullptr ||
+      scale == nullptr || sorted_tokens == nullptr || chunk_expert == nullptr ||
+      chunk_start == nullptr || chunk_rows == nullptr || chunk_count == nullptr ||
+      pair_hidden == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 127) / 128, 16, 1);
+  dim3 block(128, 1, 1);
+  if ((k % 64) == 0) {
+    nemochonk_sorted_mxfp4_wmma_kernel<false, 64><<<grid, block, 0, stream>>>(
+        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
+        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
+  } else {
+    nemochonk_sorted_mxfp4_wmma_kernel<false, 32><<<grid, block, 0, stream>>>(
+        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
+        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_accum(
+    const uint16_t* pair_hidden, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_orig, const float* sorted_weights,
+    const int32_t* chunk_expert, const int32_t* chunk_start,
+    const int32_t* chunk_rows, const int32_t* chunk_count,
+    float* pair_accum, int k, int n, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
+      scale == nullptr || sorted_orig == nullptr || sorted_weights == nullptr ||
+      chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
+      chunk_count == nullptr || pair_accum == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 127) / 128, 64, 1);
+  dim3 block(128, 1, 1);
+  if ((k % 64) == 0) {
+    nemochonk_sorted_mxfp4_wmma_kernel<true, 64><<<grid, block, 0, stream>>>(
+        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
+  } else {
+    nemochonk_sorted_mxfp4_wmma_kernel<true, 32><<<grid, block, 0, stream>>>(
+        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
+  }
   return static_cast<int>(hipGetLastError());
 }
 

@@ -57,7 +57,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools/tool results and image marker expansion |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
 | `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
-| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
+| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), WMMA sparse/dense MQA prefill attention, FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four/eight/sixteen-row row-tile linear |
 | `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
@@ -69,7 +69,11 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 The device runner keeps all trunk weights, expert banks, paged KV storage, GDP
 state and MTP weights resident. Sparse MQA uses dense attention while the
 visible context is within `min(index_topk, 2048)` and the indexer-selected
-sparse path afterward. MTP verification batches the root token and up to three
+sparse path afterward. On the production FP8 KV path, multi-token dense and
+sparse MQA prefill at the 16-head x 256-dim geometry use the WMMA attention
+kernel; the strict flash and scalar kernels remain the fallback for other
+geometries, BF16 KV caches and exact-arithmetic verification. MTP verification
+batches the root token and up to three
 drafts per active row in one target forward using the row-exact GEMV reduction
 order, with GDP snapshots for rollback. Target and MTP KV caches share the
 paged pool; retained prefix pages are reference-counted and copy-on-write when
@@ -81,7 +85,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 103 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 122 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -93,6 +97,29 @@ libraries, 2026-12-18) against the pinned snapshot above:
   batched-versus-serial resident AR/MTP generation and radix prefix reuse).
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
+- Exact LM-head screening (`acc186435`): greedy target verification and
+  resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
+  coarse table and residual radius, then rescore survivors with the exact BF16
+  head. Winner values and argmax match the full BF16 head bitwise for rows 1-8
+  and zero-hidden ties; rows above 8 fall back to full logits. Same-host
+  `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096 --decode-tokens
+  24 --mtp-depths 1,2,3 --mtp-adaptive --repeats 3`: AR 0.939 -> 0.881 s
+  (25.55 -> 27.24 tok/s), MTP depth 1 28.85 -> 30.77 tok/s, depth 2 27.35 ->
+  29.15, depth 3 26.31 -> 27.17, adaptive 28.06 -> 29.12; token IDs identical.
+- Sparse/dense MQA prefill WMMA (`gfx1151`, pinned snapshot): direct parity
+  against strict flash for dense and sparse paths with shuffled paged KV, a
+  non-zero prefix position, a non-multiple-of-16 top-k, `-1` padding and an
+  all-masked row (`tests/test_gpu_nemochonk.py`, `max_abs <= 0.02`,
+  `mean_abs <= 2e-4`). Real-checkpoint stage profile at a 4096-token prompt:
+  attention 720.54 -> 134.99 ms and total wall 5210.56 -> 4612.78 ms.
+  `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096 --repeats 3`
+  medians: 512 650.3 -> 635.4 ms (787.3 -> 805.8 tok/s), 1024 1174.4 ->
+  1127.3 ms (872.0 -> 908.4 tok/s), 4096 5316.0 -> 4698.8 ms (770.5 ->
+  871.7 tok/s, -11.6%). Quality/retrieval gate rerun over the full gold and
+  long-retrieval corpora (strict BF16 reference vs W8/FP8 default): PASS,
+  combined ΔNLL -0.00176 over 3,267 tokens (limits +0.005 mean / +0.02
+  category), retrieval 16/16 on both arms, top-1 agreement 0.9783
+  (diagnostic).
 - W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
@@ -112,7 +139,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   raised `positions 8192..8192 exceed context 8192`. Product `LLM.generate`
   AR and MTP matched at 2049 and 4096 tokens. FP8 auto and `off` produced the
   same top-1 and 8-token greedy continuations at every tested length; prefill
-  was 194-237 tok/s (2047-2049), 210 tok/s (4096), and 219 tok/s (8180);
+  was 194-237 tok/s (2047-2049), 210 tok/s (4096), and 219 tok/s (8180)
+  before the prefill optimization stack; after the combined W8/FP8 WMMA stack
+  real-checkpoint prefill medians are 635.4 ms at 512 tokens (805.8 tok/s),
+  1127.3 ms at 1024 (908.4 tok/s), and 4698.8 ms at 4096 (871.7 tok/s);
   single-token decode was 22.0/21.8/21.8/20.8/19.1 tok/s. Runner workspace
   plus state grew from 467 MB at 2048 to 482/512/572 MB at 4096/8192/16384;
   FP8 off used 553 MB at 8192 (40.6 MB more). Cross-chunk arithmetic paths
@@ -141,13 +171,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   3,267 tokens was +0.00163 and top-1 agreement was 98.56% (diagnostic).
 - Committed 18-prompt task battery (10 `mtpbench-code-general-ja` prompts plus
   8 `gdn-prefill-category-heldouts` prompts), exact rendered chat token ids,
-  greedy generation: code items with natural EOS and a 1024/1536-token cap
-  scored 5/6 on both BF16 strict and W8 production (compile plus pytest or
-  script assertions; `heldout_code_interval_schedule` did not complete on
-  either arm), and non-code items at 128 tokens passed language/script
-  presence checks 11/12 on both arms (`heldout_general_ja_speculative` stayed
-  in English reasoning). Combined task-battery result was 16/18 on both arms,
-  with no W8 regression against strict.
+  greedy generation: on the current combined stack, code items with natural
+  EOS and a 1024/1536-token cap scored 5/6 on W8 production and 4/6 on BF16
+  strict (compile plus pytest or script assertions;
+  `heldout_code_interval_schedule` did not complete on either arm and strict
+  `code_merge_intervals` emitted a failing test assertion), and non-code items
+  at 128 tokens passed language/script presence checks 11/12 on both arms
+  (`heldout_general_ja_speculative` stayed in English reasoning). Combined
+  task-battery result was 16/18 production versus 15/18 strict, with no W8
+  regression against strict.
 - Retained production quality-gate artifact:
   `benchmarks/results/2026-12-18-nemochonk-quality-gate.json`, produced by
   `uv run python scripts/nemochonk_quality_gate.py --model <snapshot>
@@ -264,18 +296,26 @@ libraries, 2026-12-18) against the pinned snapshot above:
   checkpoint the four-row verify pass was 77.5 ms. With 64-token prompts and
   32 decode tokens (all drafts accepted), aggregate decode measured 53.1 tok/s
   at capacity 1, 73.2 at capacity 2, 90.2 at capacity 4 and 96.7 at capacity 8
-  (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). With eight distinct 64-token prompts
-  and 32 decode tokens, adaptive MTP acceptance was 179/213 drafts (84.0%) and
-  aggregate MTP decode was 59.8 tok/s against 74.3 tok/s AR, so MTP remains an
-  explicit request path rather than an automatic default. The retained
-  serving-evidence artifact
-  `benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`
+  (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). The adaptive depth policy
+  (`562491219`) uses a width-aware acceptance window (three cycles at widths
+  1-2, one cycle at width 3+), thresholds 0.68/0.70/0.90/1.0, a depth-1 lock
+  after a wide-batch downshift, one depth for the whole resident batch, depth 1
+  at full eight-row capacity, and only starts a new resident cycle after every
+  speculative row drained its pending tokens. On the 24-token greedy
+  single-request bench, adaptive MTP improved from 0.8243 s (29.12 tok/s) to
+  0.7789 s (30.81 tok/s), token-identical to AR and matching fixed depth 1
+  (0.7814 s, 30.71 tok/s) while keeping depth 3 for high-acceptance prompts.
+  Paired same-process A/B against the old controller (both synchronized)
+  measured distinct-prompt width-3 52.1 -> 55.9 tok/s, width-4 60.7 -> 61.9,
+  and width-8 68.6 -> 70.4 tok/s. The retained
+  `benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json`
   (produced by `scripts/nemochonk_mtp_serving_evidence.py`) measures widths
   1-8 for both all-accepted and distinct-prompt cases: adaptive MTP was
-  1.20-1.99x AR on all-accepted prompts, but 0.81-1.03x AR on mixed-acceptance
-  distinct prompts at widths 3-8 (five of six below AR; width 8 measured
-  60.0 vs 74.5 tok/s at 84% acceptance). Automatic serving therefore stays
-  explicit-only. Radix prefix reuse works for speculative rows as well:
+  1.10-1.71x AR on all-accepted prompts and 0.89-1.04x AR on mixed-acceptance
+  distinct prompts at widths 3-8 (widths 3/4/8 1.04/1.00/1.00x; widths 5-7
+  0.89-0.92x; width 8 measured 73.7 vs 73.6 tok/s at 94.0% acceptance, versus
+  60.0 vs 74.5 tok/s in the 2026-12-18 artifact). Automatic serving therefore
+  stays explicit-only. Radix prefix reuse works for speculative rows as well:
   AR-only entries are skipped when no hidden prefix exists, and a speculative
   entry replaces/extends the prefix with hidden rows and MTP KV for later MTP
   requests. Capacity-8 resident MTP edge coverage now includes sampled and
@@ -369,9 +409,11 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive | 0.941 s | 25.5 tok/s |
-| Speculative MTP (depth 3) | 0.910 s | 26.4 tok/s |
-| Speculative MTP (adaptive depth) | 0.853 s | 28.1 tok/s |
+| Autoregressive | 0.882 s | 27.2 tok/s |
+| Speculative MTP (depth 1) | 0.745 s | 32.2 tok/s |
+| Speculative MTP (depth 2) | 0.778 s | 30.9 tok/s |
+| Speculative MTP (depth 3) | 0.821 s | 29.2 tok/s |
+| Speculative MTP (adaptive depth) | 0.729 s | 32.9 tok/s |
 
 Batched AR and MTP decode were measured through `SubmitPollTextGenerator`
 with a persistent generator, 64-token prompts and 32 generated tokens
@@ -402,6 +444,62 @@ routed expert banks, GDP recurrence and per-slot attention still scale with the
 number of active rows. With eight distinct 64-token prompts (same 32 decode
 tokens), adaptive MTP accepted 179 of 213 drafts (84.0%) and measured 59.8
 tok/s aggregate decode against 74.3 tok/s AR on the same host.
+
+Combined prefill stack (W8 trunk + FP8 indexer/KV + WMMA routed experts,
+dense/router/GDP/attention and 1024-token single-request chunks), measured on
+`gfx1151` with `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096
+--repeats 3` on the pinned snapshot:
+
+| Prompt tokens | Prefill median | Rate |
+| ---: | ---: | ---: |
+| 512 | 635.4 ms | 805.8 tok/s |
+| 1024 | 1127.3 ms | 908.4 tok/s |
+| 4096 | 4698.8 ms | 871.7 tok/s |
+
+Against the loop's starting 512-token baseline of 2.125 s (240.9 tok/s), the
+combined stack is 3.34x faster; 4096 tokens was 5764.8 ms before the 1024-token
+chunk policy and 5316.0 ms before WMMA attention. On the same bench run, AR
+decode was 0.881 s (27.2 tok/s), MTP depth 1 was 0.781 s (30.7 tok/s), MTP
+depth 3 was 0.887 s (27.1 tok/s), and adaptive MTP was 0.779 s (30.8 tok/s),
+all token-identical to AR. The exact LM-head screen (`acc186435`) lowered the
+greedy single-token head from 7.51 ms full BF16 to 5.05 ms coarse screening
+plus exact rescore in a standalone row-1 measurement, and cut the AR median
+from 0.939 s to 0.881 s in the bench A/B. The adaptive MTP policy
+(`562491219`) cut adaptive MTP from 0.824 s (29.1 tok/s) to 0.779 s
+(30.8 tok/s) on the same 24-token bench.
+
+Exact-row W8 rowtile verification (`386c17b61`) specialized the two-, three-
+and four-row target verification tiles for MTP: same-host bench A/B moved
+adaptive MTP from 0.7720 s (31.09 tok/s) to 0.7288 s (32.93 tok/s, +5.9%),
+depth 1 from 31.01 to 32.20 tok/s, depth 2 from 29.24 to 30.83, and depth 3
+from 27.27 to 29.22, with identical AR/MTP token IDs; the two-row verification
+stage event sum fell from 633.89 to 601.73 ms over 14 cycles. The final
+24-token bench after the rowtile and fallback units is
+`benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json`: AR 0.8815 s
+(27.23 tok/s), depth 1 0.7454 s (32.20), depth 2 0.7780 s (30.85), depth 3
+0.8207 s (29.24), adaptive 0.7286 s (32.94), all token-identical to AR.
+
+Adaptive AR fallback (`ee9b41c65`) handles wide mixed-acceptance resident
+batches: when a width 4-7 row's depth-1 acceptance stays below 90% for two
+cycles, the shared cycle takes one target-only step and hands the row to the
+plain AR decode path. Serving evidence
+(`benchmarks/results/2026-12-19-nemochonk-mtp-ar-fallback.json`) measured
+distinct-prompt width 4/5/6/7 MTP/AR ratios improving from
+0.938/0.917/0.916/0.891 to 0.967/0.972/0.967/0.957 (64.5/62.9/66.7/69.2
+aggregate tok/s) while all-accepted width 4-7 results stayed at
+1.185/1.124/1.138/1.038; widths 1-3 and 8 keep the prior policy. The telemetry
+block reports `ar_output_tokens_in_cycles`, `first_fallback_position` and
+`ar_step_reason_counts` and excludes post-fallback AR tokens from
+`mtp_output_tokens`.
+
+Rejected MTP policy experiments (recorded in `benchmarks/EXPERIMENTS.md`):
+draft-confidence gating from the fused W8 draft head's top-1 logit (mixed
+prompt A/B slightly slower overall, 29.12 to 28.94 tok/s); context-length-only
+depth thresholds (4K-32K probes showed no monotonic rule; acceptance path
+dominates); and depth 4-5 or tree speculation (depth 4-5 slower than depth 3
+and failed capital token parity beyond the checkpoint-declared depth 3; tree
+verification needs tree-mask attention/indexer and rollback support not
+present in the NemoChonk path).
 
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
@@ -456,6 +554,12 @@ elementwise/normalization glue.
   `NemochonkCapabilityMiss` naming `hip_gfx1151 only`, and explicit registry
   resolution fails with a missing-generation-implementation error. The MTP
   serving declaration admits `gfx1151` only.
+- **MTP depth and tree scope.** The checkpoint declares a single-layer MTP
+  head with depth 3; resident adaptive depth selects 1-3 with the sticky AR
+  fallback at widths 4-7. Depth 4-5 is not supported: probes were slower than
+  depth 3 and changed greedy tokens on the capital prompt. Tree speculation is
+  not implemented; it would require tree-mask attention/indexer handling and
+  per-branch rollback in the NemoChonk path.
 - **Resident capacity up to eight.** The scheduler-owned runner keeps one
   GDP state slot and paged `KVLiveSpans` block table per active request (up to
   eight, default capacity eight; `max_active_requests` /
@@ -500,21 +604,27 @@ elementwise/normalization glue.
   device-resident batched draft/verify path and adaptive depth;
   sampled/processed-argmax MTP keeps host logits for its sampler. Automatic MTP
   stays off: retained serving evidence
-  (`benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`, widths
-  1-8) measured adaptive MTP 1.20-1.99x AR on all-accepted prompts but
-  0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of six
-  below AR; width 8 60.0 vs 74.5 tok/s at 84% acceptance). MTP is a
+  (`benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json`, widths
+  1-8) measured adaptive MTP 1.10-1.71x AR on all-accepted prompts and
+  0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths 5-7
+  remain below AR at 0.89-0.92x; width 8 73.7 vs 73.6 tok/s at 94.0%
+  acceptance). MTP is a
   single-layer sequential drafter; sampled and processed-argmax MTP is covered
   by capacity-8 tiny-fixture tests and the short-generation real-checkpoint
   edge smoke, while long-context sampled MTP remains unmeasured.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
-  (16/18 both; code 5/6 both). The retained quality-gate artifact
+  (current combined stack: production 16/18 with code 5/6 and non-code 11/12;
+  strict 15/18 with code 4/6 and non-code 11/12). The retained historical
+  quality-gate artifact
   `benchmarks/results/2026-12-18-nemochonk-quality-gate.json` records strict
   0.81551 versus W8 0.81718 gold NLL, combined ΔNLL +0.00163 over 3,267
   tokens, 16/16 retrieval on both arms, and historical named refusals for the
   structured-output/tool-schema probes; constrained JSON, guided formats and
   Mistral tool calls are now implemented and real-checkpoint qualified above.
+  The current combined stack quality/retrieval rerun passed with combined
+  ΔNLL -0.00176 over 3,267 tokens, category deltas within limits, 16/16
+  retrieval on both arms and 0.9783 top-1 agreement (diagnostic).
   No installed llama.cpp, Gufo or vLLM engine
   supports the snapshot on this host, so the measured throughput numbers above
   are a hipEngine bring-up baseline, not a published cross-engine result.

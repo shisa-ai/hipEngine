@@ -63,6 +63,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_selected_dual_q8_1_dp4a_gemv_bf16_bf16_out,
     gguf_q4_k_qmicro_t16_selected_dual_silu_gemv_bf16_bf16_out,
     gguf_q4_k_t16_selected_dual_silu_gemv_bf16_bf16_out,
+    gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out,
     gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out,
     gguf_q4_k_t16_selected_dual_silu_q8_1_dp4a_gemv_bf16_bf16_out,
     gguf_q4_k_t16_selected_dual_silu_q8_1x2_dp4a_gemv_bf16_bf16_out,
@@ -94,6 +95,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q5_k_t16_selected_gemv_decode_compact_bf16_bf16_out,
     gguf_q5_k_t16_selected_gemv_decode_compact_fp16_fp16_out,
     gguf_q5_k_t16_selected_pairreuse_gemv_decode_compact_bf16_bf16_out,
+    gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out,
     gguf_q6_k_t16_selected_gemv_bf16_bf16_out,
     gguf_q6_k_t16_qmicro_planar_selected_natural_gemv_bf16_bf16_out,
     gguf_q6_k_t16_qmicro_planar_selected_natural_parallel_gemv_bf16_bf16_out,
@@ -3874,6 +3876,80 @@ def test_q4_t16_selected_chunk8_matches_direct_quality_gate(
     cand_bits = _run_direct_single(
         gguf_q4_k_t16_selected_chunk8_gemv_bf16_bf16_out,
         x_bf16, selected, tiles, out_features, np.uint16,
+        t16_selected_library,
+    )
+
+    ref = _bf16_u16_to_f32(ref_bits)
+    cand = _bf16_u16_to_f32(cand_bits)
+    kl_mean, kl_max = _softmax_kl(ref, cand)
+    assert kl_mean <= 0.05
+    assert kl_max <= 0.10
+    assert _top1(ref, cand) >= 0.90
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+def test_q6_t16_selected_chunk8_matches_direct_quality_gate(
+    t16_selected_library,
+) -> None:
+    rows = 8
+    selected = (np.arange(rows, dtype=np.int64) * 5) % 5
+    in_features, out_features = 512, 2048
+    num_experts = 5
+    rng = np.random.default_rng(20260631)
+    qw = _stack_experts(
+        make_q6_k_weight, out_features, in_features, num_experts, seed=71
+    )
+    tiles = repack_gguf_q6_k_tile16(qw).tiles
+    x = rng.normal(0.0, 0.1, size=(1, in_features)).astype(np.float32)
+    x_bf16 = _f32_to_bf16_u16(x)
+
+    ref_bits = _run_direct_single(
+        gguf_q6_k_t16_selected_gemv_bf16_bf16_out,
+        x_bf16, selected, tiles, out_features, np.uint16,
+        t16_selected_library,
+    )
+    cand_bits = _run_direct_single(
+        gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out,
+        x_bf16, selected, tiles, out_features, np.uint16,
+        t16_selected_library,
+    )
+
+    ref = _bf16_u16_to_f32(ref_bits)
+    cand = _bf16_u16_to_f32(cand_bits)
+    kl_mean, kl_max = _softmax_kl(ref, cand)
+    assert kl_mean <= 0.05
+    assert kl_max <= 0.10
+    assert _top1(ref, cand) >= 0.90
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+def test_q4_t16_selected_dual_silu_chunk8_matches_tile8_quality_gate(
+    t16_selected_library,
+) -> None:
+    rows = 8
+    selected = (np.arange(rows, dtype=np.int64) * 7) % 5
+    in_features, out_features = 2048, 512
+    num_experts = 5
+    rng = np.random.default_rng(20260632)
+    qa = _stack_experts(
+        make_q4_k_weight, out_features, in_features, num_experts, seed=73
+    )
+    qb = _stack_experts(
+        make_q4_k_weight, out_features, in_features, num_experts, seed=79
+    )
+    ta = repack_gguf_q4_k_tile16(qa).tiles
+    tb = repack_gguf_q4_k_tile16(qb).tiles
+    x = rng.normal(0.0, 0.1, size=(1, in_features)).astype(np.float32)
+    x_bf16 = _f32_to_bf16_u16(x)
+
+    ref_bits = _run_direct_dual_silu(
+        gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out,
+        x_bf16, selected, ta, tb, out_features, np.uint16,
+        t16_selected_library,
+    )
+    cand_bits = _run_direct_dual_silu(
+        gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out,
+        x_bf16, selected, ta, tb, out_features, np.uint16,
         t16_selected_library,
     )
 

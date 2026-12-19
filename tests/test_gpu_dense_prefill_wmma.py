@@ -200,3 +200,159 @@ def test_dense_prefill_wmma_matches_reference(n: int, k: int, rows: int) -> None
     assert float(np.mean(np.argmax(expected, 1) == np.argmax(got, 1))) >= 0.90
     assert np.abs(got.astype(np.float64) - ref.astype(np.float64)).max() <= 0.035 * scale
     assert float(np.mean(np.argmax(ref, 1) == np.argmax(got, 1))) >= 0.99
+
+
+@pytest.mark.parametrize(
+    ("rows", "k", "n"),
+    [
+        (17, 64, 64),
+        (255, 128, 128),
+        (256, 192, 200),
+        (257, 256, 128),
+        (512, 384, 320),
+    ],
+)
+@requires_rocm
+def test_dense_prefill_bf16_wmma256x64_matches_128_tile(
+    rows: int, k: int, n: int
+) -> None:
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_prefill_bf16_wmma256x64_out_bf16,
+        dense_prefill_bf16_wmma_out_bf16,
+    )
+
+    rng = np.random.default_rng(20261219)
+    weights = np.ascontiguousarray(
+        float_array_to_bf16_bits(rng.normal(0, 0.08, size=(n, k)).astype(np.float32))
+    )
+    x = np.ascontiguousarray(
+        float_array_to_bf16_bits(rng.normal(0, 0.35, size=(rows, k)).astype(np.float32))
+    )
+    runtime = get_hip_runtime()
+    library = build_dense_gemv(load=True)
+    host_ref = np.empty((rows, n), dtype=np.uint16)
+    host_64 = np.empty((rows, n), dtype=np.uint16)
+    buffers = []
+
+    def upload(array):
+        buf = malloc(array.nbytes, runtime=runtime)
+        buffers.append(buf)
+        copy_host_to_device(buf, host_array_ptr(array), runtime=runtime)
+        return buf
+
+    try:
+        x_dev = upload(x)
+        w_dev = upload(weights)
+        ref_dev = malloc(host_ref.nbytes, runtime=runtime)
+        out64_dev = malloc(host_64.nbytes, runtime=runtime)
+        buffers.extend((ref_dev, out64_dev))
+        dense_prefill_bf16_wmma_out_bf16(
+            x_dev.ptr, w_dev.ptr, ref_dev.ptr, rows, k, n,
+            library=library, runtime=runtime,
+        )
+        dense_prefill_bf16_wmma256x64_out_bf16(
+            x_dev.ptr, w_dev.ptr, out64_dev.ptr, rows, k, n,
+            library=library, runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(host_ref), ref_dev, runtime=runtime)
+        copy_device_to_host(host_array_ptr(host_64), out64_dev, runtime=runtime)
+    finally:
+        for buf in buffers:
+            free(buf, runtime=runtime)
+
+    assert np.array_equal(host_64, host_ref)
+    assert np.isfinite(bf16_to_float32(host_64)).all()
+    expected = (
+        bf16_to_float32(x).astype(np.float64)
+        @ bf16_to_float32(weights).astype(np.float64).T
+    )
+    got = bf16_to_float32(host_64).astype(np.float64)
+    scale = max(float(np.abs(expected).max()), 1e-6)
+    assert float(np.abs(got - expected).max()) <= 1.0e-2 * scale
+
+
+@requires_rocm
+def test_dense_prefill_bf16_wmma256_rejects_unaligned_k() -> None:
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_prefill_bf16_wmma256x64_out_bf16,
+    )
+
+    with pytest.raises(ValueError, match="in_features % 32"):
+        dense_prefill_bf16_wmma256x64_out_bf16(
+            1, 2, 3, 16, 40, 128, library=object(), runtime=object()
+        )
+
+
+@pytest.mark.parametrize(
+    ("rows", "k", "n"),
+    [
+        (1, 32, 1),
+        (31, 64, 63),
+        (32, 96, 64),
+        (33, 128, 65),
+        (129, 256, 130),
+    ],
+)
+@requires_rocm
+def test_dense_prefill_bf16_wmma_small_tiles_match_reference(
+    rows: int, k: int, n: int
+) -> None:
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_prefill_bf16_wmma_bf16_out,
+        dense_prefill_bf16_wmma_f32_out,
+    )
+
+    rng = np.random.default_rng(20261218)
+    weights = np.ascontiguousarray(
+        float_array_to_bf16_bits(rng.normal(0, 0.08, size=(n, k)).astype(np.float32))
+    )
+    x = np.ascontiguousarray(
+        float_array_to_bf16_bits(rng.normal(0, 0.35, size=(rows, k)).astype(np.float32))
+    )
+    expected = (
+        bf16_to_float32(x).astype(np.float64)
+        @ bf16_to_float32(weights).astype(np.float64).T
+    )
+    runtime = get_hip_runtime()
+    library = build_dense_gemv(load=True)
+    host_f32 = np.empty((rows, n), dtype=np.float32)
+    host_bf16 = np.empty((rows, n), dtype=np.uint16)
+    buffers = []
+
+    def upload(array):
+        buf = malloc(array.nbytes, runtime=runtime)
+        buffers.append(buf)
+        copy_host_to_device(buf, host_array_ptr(array), runtime=runtime)
+        return buf
+
+    try:
+        x_dev = upload(x)
+        w_dev = upload(weights)
+        f32_dev = malloc(host_f32.nbytes, runtime=runtime)
+        bf16_dev = malloc(host_bf16.nbytes, runtime=runtime)
+        buffers.extend((f32_dev, bf16_dev))
+        dense_prefill_bf16_wmma_f32_out(
+            x_dev.ptr, w_dev.ptr, f32_dev.ptr, rows, k, n,
+            library=library, runtime=runtime,
+        )
+        dense_prefill_bf16_wmma_bf16_out(
+            x_dev.ptr, w_dev.ptr, bf16_dev.ptr, rows, k, n,
+            library=library, runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(host_f32), f32_dev, runtime=runtime)
+        copy_device_to_host(host_array_ptr(host_bf16), bf16_dev, runtime=runtime)
+    finally:
+        for buf in buffers:
+            free(buf, runtime=runtime)
+
+    scale = max(float(np.abs(expected).max()), 1e-6)
+    assert np.isfinite(host_f32).all()
+    assert np.isfinite(bf16_to_float32(host_bf16)).all()
+    assert float(np.abs(host_f32.astype(np.float64) - expected).max()) <= 2.0e-3 * scale
+    bf16_vals = bf16_to_float32(host_bf16).astype(np.float64)
+    assert float(np.abs(bf16_vals - expected).max()) <= 1.0e-2 * scale
+    assert np.array_equal(
+        host_bf16, float_array_to_bf16_bits(host_f32.astype(np.float32))
+    )

@@ -3004,6 +3004,107 @@ int launch_q6_t16_qmicro_planar_q8_1_dp4a(
   return hipGetLastError();
 }
 
+// Production gfx1151 dense Q6 T16 c1 owner: 32-lane blocks own 8-k chunks so
+// per-column d/dmin and superblock scales decode once per chunk instead of per
+// K step. It keeps the strict T16 tile layout but regroups scale*q and changes
+// the K ownership/reduction order, so it is not bit-identical to the strict GEMV.
+__launch_bounds__(32)
+__global__ void q6_t16_gemv_chunk8_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  const int64_t out_tile = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+  const int64_t blocks_per_row = in_features / QK_K;
+  const uint16_t* __restrict__ x_row = x + row * in_features;
+  const int64_t units = blocks_per_row * 32;
+  float acc[T16_COLS];
+#pragma unroll
+  for (int c = 0; c < T16_COLS; ++c) acc[c] = 0.0f;
+  for (int64_t u = tid; u < units; u += 32) {
+    const int64_t blk = u / 32;
+    const int within = static_cast<int>(u % 32);
+    const int g16 = within >> 1;
+    const int k0 = within * 8;
+    const uint8_t* __restrict__ tile =
+        tiles + (out_tile * blocks_per_row + blk) * Q6_T16_BLOCK_BYTES;
+    const uint4 d_v = *reinterpret_cast<const uint4*>(tile + Q6_T16_D_OFFSET);
+    const uint4 d_v2 =
+        *reinterpret_cast<const uint4*>(tile + Q6_T16_D_OFFSET + 16);
+    const uint32_t dw[8] = {d_v.x, d_v.y, d_v.z, d_v.w,
+                            d_v2.x, d_v2.y, d_v2.z, d_v2.w};
+    const uint4 sc = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_SCALE_OFFSET + g16 * 16);
+    const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
+    float eff[T16_COLS];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int c0 = 2 * p;
+      const int c1 = c0 + 1;
+      const float d0 = fp16_bits_to_float(static_cast<uint16_t>(dw[p]));
+      const float d1 = fp16_bits_to_float(static_cast<uint16_t>(dw[p] >> 16));
+      eff[c0] = d0 * static_cast<float>(
+          static_cast<int>(static_cast<int8_t>(
+              (sw[c0 >> 2] >> ((c0 & 3) * 8)) & 0xFFu)));
+      eff[c1] = d1 * static_cast<float>(
+          static_cast<int>(static_cast<int8_t>(
+              (sw[c1 >> 2] >> ((c1 & 3) * 8)) & 0xFFu)));
+    }
+    const uint4 ql0 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * 8);
+    const uint4 ql1 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * 8 + 16);
+    const uint4 ql2 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * 8 + 32);
+    const uint4 ql3 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * 8 + 48);
+    const uint2 qh0 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * 4);
+    const uint2 qh1 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * 4 + 8);
+    const uint2 qh2 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * 4 + 16);
+    const uint2 qh3 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * 4 + 24);
+    const uint4 xr =
+        *reinterpret_cast<const uint4*>(x_row + blk * QK_K + k0);
+    const uint16_t* xs = reinterpret_cast<const uint16_t*>(&xr);
+    const uint32_t qlw[16] = {
+        ql0.x, ql0.y, ql0.z, ql0.w, ql1.x, ql1.y, ql1.z, ql1.w,
+        ql2.x, ql2.y, ql2.z, ql2.w, ql3.x, ql3.y, ql3.z, ql3.w};
+    const uint32_t qhw[8] = {qh0.x, qh0.y, qh1.x, qh1.y,
+                             qh2.x, qh2.y, qh3.x, qh3.y};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint64_t ql =
+          (static_cast<uint64_t>(qlw[2 * j + 1]) << 32) | qlw[2 * j];
+      const uint32_t qh = qhw[j];
+      const float xv = bf16_bits_to_float(xs[j]);
+#pragma unroll
+      for (int c = 0; c < T16_COLS; ++c) {
+        const int q = (static_cast<int>((ql >> (c * 4)) & 0x0Fu) |
+                       (static_cast<int>((qh >> (c * 2)) & 0x03u) << 4)) - 32;
+        acc[c] += xv * (eff[c] * static_cast<float>(q));
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < T16_COLS; ++c) GGUF_T16_WAVE_REDUCE(acc[c]);
+  if (tid == 0) {
+    uint16_t* __restrict__ out_row =
+        out + row * out_features + out_tile * T16_COLS;
+#pragma unroll
+    for (int c = 0; c < T16_COLS; ++c) {
+      out_row[c] = float_to_bf16_bits(acc[c]);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int
@@ -3598,6 +3699,22 @@ extern "C" int hipengine_gguf_q6_k_t16_gemv_decode_bf16_bf16_out(
     const void* x, const void* tiles, void* out, int64_t rows, int64_t in_features,
     int64_t out_features, hipStream_t stream) {
   return launch_q6_t16<uint16_t, uint16_t>(x, tiles, out, rows, in_features, out_features, stream);
+}
+
+extern "C" int hipengine_gguf_q6_k_t16_gemv_chunk8_decode_bf16_bf16_out(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !tiles || !out || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || (in_features % QK_K) || (out_features % T16_COLS)) {
+    return hipErrorInvalidValue;
+  }
+  dim3 block(32);
+  dim3 grid(static_cast<unsigned>(out_features / T16_COLS),
+            static_cast<unsigned>(rows));
+  q6_t16_gemv_chunk8_kernel<<<grid, block, 0, stream>>>(
+      static_cast<const uint16_t*>(x), static_cast<const uint8_t*>(tiles),
+      static_cast<uint16_t*>(out), rows, in_features, out_features);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q6_k_t16_gemv_decode_bf16_f32_top1_stage1(

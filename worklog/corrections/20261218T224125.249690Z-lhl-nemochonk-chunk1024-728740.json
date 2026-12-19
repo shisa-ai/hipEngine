@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261218T224125.249690Z-lhl-nemochonk-chunk1024-728740.md",
+  "sha256": "7aa429608f2aa0d5f581f1567df8e0e94a7ccbc68b9bea78183dc36dfb6f95c3",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "base_commit recorded the 9-character abbreviation a4b71fea0; it resolves to a4b71fea038e5fda1aae707213d23d475f94311f in this repository's history.",
+  "base_commit": "a4b71fea038e5fda1aae707213d23d475f94311f",
+  "superseded_by": null
+}

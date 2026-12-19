@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261218T222129.481591Z-lhl-nemochonk-gdp-rowsplit-9e52bf.md",
+  "sha256": "9a0d19c49b97fa96ab204e908878b881ae7235ce9378d266a41bbc7c3ff6a6f8",
+  "defects": [
+    "abbreviated_base_commit"
+  ],
+  "reason": "base_commit recorded the 9-character abbreviation c01bb0512; it resolves to c01bb05129e13ba70f5ca8b12e72ea85c23c8b13 in this repository's history.",
+  "base_commit": "c01bb05129e13ba70f5ca8b12e72ea85c23c8b13",
+  "superseded_by": null
+}

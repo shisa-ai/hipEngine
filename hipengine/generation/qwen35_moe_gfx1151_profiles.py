@@ -227,6 +227,7 @@ def _binder(
         and not resolved.fell_back_to_strict
     )
     generator.launch_decision_owner = LaunchDecisionOwner(
+        production=production,
         pack8_c1=(
             (QWEN36_GGUF_BACKEND, _pack8_selection(production=True).selected_variant)
             if production
@@ -237,8 +238,8 @@ def _binder(
                 QWEN36_GGUF_BACKEND,
                 "selected_chunk8_gemv_bf16_bf16_out",
                 "gguf_q4_k_t16_v1",
-                512,
-                2048,
+                256,
+                16,
             )
             if production
             else None

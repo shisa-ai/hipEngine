@@ -52,7 +52,16 @@ def test_large_tile_wrappers_route_at_measured_row_thresholds(monkeypatch):
         assert calls[-1][0] == expected
     calls.clear()
     q4(1, 2, 3, 4, 5, 1024, 1024, 1024, stream=0)
+    assert calls[-1][0] == "q4new"
+    calls.clear()
+    q4(1, 2, 3, 4, 5, 1024, 1023, 1024, stream=0)
     assert calls[-1][0] == "q4old"
+    calls.clear()
+    q4(1, 2, 3, 4, 5, 1024, 1024, 1022, stream=0)
+    assert calls[-1][0] == "q4old"
+    calls.clear()
+    q4(1, 2, 3, 4, 5, 1024, 256, 8, stream=0)
+    assert calls[-1][0] == "q4new"
     calls.clear()
     q4(1, 2, 3, 4, 5, 1024, 2048, 4096, tile_m=64, tile_n=16, stream=0)
     assert calls[-1][0] == "q4old"

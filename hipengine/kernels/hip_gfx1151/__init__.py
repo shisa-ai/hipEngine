@@ -76,6 +76,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_pack8_dual_prefill_bf16_bf16_out,
     gguf_q4_k_pack8_dual_silu_bf16_bf16_out,
     gguf_q4_k_pack8_gemv_bf16_bf16_out,
+    gguf_q4_k_pack8_preload_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_bf16_bf16_out,
@@ -185,7 +186,7 @@ TARGET_ARCH = _policy_capability.TARGET_ARCH
 
 def _q4_pack8_t128(*args, **kwargs):
     kwargs["threads"] = 128
-    return gguf_q4_k_pack8_gemv_bf16_bf16_out(*args, **kwargs)
+    return gguf_q4_k_pack8_preload_bf16_bf16_out(*args, **kwargs)
 
 
 def _qwen35_08b_q4_pack8_dual_silu_t128(*args, **kwargs):
@@ -283,9 +284,8 @@ def gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out(
 ):
     """Launch the production-only Q8T16 prefill owner.
 
-    Narrow-output 1024-row chunks use the 256x64 tile so the grid fills the
-    gfx1151 CUs instead of running 16 blocks; larger chunks already fill the
-    CUs and keep the 256x128 tile for its higher x-reuse.
+    Chunks up to 1024 rows use the 128x64 occupancy owner so the grid fills
+    the gfx1151 CUs; larger chunks use 256x128 for its higher x-reuse.
     """
 
     if int(rows) <= 1024:
@@ -1936,12 +1936,6 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
             "linear",
             "gguf_q4_k",
             "local32_fixed_meta_gemv_decode_bf16_f32_out",
-        ),
-        # Q6 local32 standalone ownership is likewise W7900-only pending a gate.
-        (
-            "linear",
-            "gguf_q6_k",
-            "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
         ),
         # Paired-output SWAR Q5 reconstruction is W7900-only pending an independent gate.
         (

@@ -1991,6 +1991,132 @@ __global__ void gguf_q4_k_pack8_prefill_out_kernel(
   }
 }
 
+// Single-row resident-pack8 decode with scales/mins staged once per block in
+// shared memory. The K traversal, FMA order, reduction tree and BF16 store are
+// identical to gguf_q4_k_pack8_prefill_out_kernel at the same block size.
+template <typename scalar_t, typename out_t>
+__launch_bounds__(128, 4)
+__global__ void gguf_q4_k_pack8_preload_out_kernel(
+    const scalar_t* __restrict__ x,
+    const int32_t* __restrict__ qweight,
+    const float* __restrict__ scales,
+    const float* __restrict__ mins,
+    out_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features,
+    int out_packed) {
+  const int64_t out_pack = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  if (out_pack >= out_packed || row >= rows) return;
+
+  const int64_t out_col = out_pack << 3;
+  const int64_t x_base = row * static_cast<int64_t>(in_features);
+  const int64_t qw_base = out_pack * static_cast<int64_t>(in_features);
+
+  extern __shared__ float smem[];
+  const int groups = in_features >> 5;
+  float* __restrict__ s_scale = smem;
+  float* __restrict__ s_min = smem + groups * 8;
+  const int total = groups * 8;
+  for (int idx = tid; idx < total; idx += blockDim.x) {
+    const int g = idx >> 3;
+    const int c = idx & 7;
+    s_scale[idx] = scales[g * out_features + out_col + c];
+    s_min[idx] = mins[g * out_features + out_col + c];
+  }
+  __syncthreads();
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+  const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+  const int64_t main_end = (in_features / vec_stride) * vec_stride;
+  for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end;
+       k_base += vec_stride) {
+    const int64_t group32 = k_base >> 5;
+    const float* __restrict__ scale_ptr = s_scale + group32 * 8;
+    const float* __restrict__ min_ptr = s_min + group32 * 8;
+    const uint4 qw0 = *reinterpret_cast<const uint4*>(qweight + qw_base + k_base);
+    const uint4 qw1 = *reinterpret_cast<const uint4*>(qweight + qw_base + k_base + 4);
+    const float4 sf0 = *reinterpret_cast<const float4*>(scale_ptr);
+    const float4 sf1 = *reinterpret_cast<const float4*>(scale_ptr + 4);
+    const float4 mf0 = *reinterpret_cast<const float4*>(min_ptr);
+    const float4 mf1 = *reinterpret_cast<const float4*>(min_ptr + 4);
+    const uint32_t pw[8] = {qw0.x, qw0.y, qw0.z, qw0.w,
+                            qw1.x, qw1.y, qw1.z, qw1.w};
+    const float sv[8] = {sf0.x, sf0.y, sf0.z, sf0.w,
+                         sf1.x, sf1.y, sf1.z, sf1.w};
+    const float mv[8] = {mf0.x, mf0.y, mf0.z, mf0.w,
+                         mf1.x, mf1.y, mf1.z, mf1.w};
+    float xv8[8];
+    if constexpr (sizeof(scalar_t) == 2) {
+      const uint4 xr = *reinterpret_cast<const uint4*>(x + x_base + k_base);
+      const scalar_t* xs = reinterpret_cast<const scalar_t*>(&xr);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) xv8[j] = scalar_to_float<scalar_t>(xs[j]);
+    } else {
+      const float4 xf0 = *reinterpret_cast<const float4*>(x + x_base + k_base);
+      const float4 xf1 = *reinterpret_cast<const float4*>(x + x_base + k_base + 4);
+      xv8[0] = xf0.x; xv8[1] = xf0.y; xv8[2] = xf0.z; xv8[3] = xf0.w;
+      xv8[4] = xf1.x; xv8[5] = xf1.y; xv8[6] = xf1.z; xv8[7] = xf1.w;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float xv = xv8[j];
+      const uint32_t pwj = pw[j];
+      const float q0 = static_cast<float>((pwj >> pack8_shift_for_lane(0)) & 0x0Fu);
+      const float q1 = static_cast<float>((pwj >> pack8_shift_for_lane(1)) & 0x0Fu);
+      const float q2 = static_cast<float>((pwj >> pack8_shift_for_lane(2)) & 0x0Fu);
+      const float q3 = static_cast<float>((pwj >> pack8_shift_for_lane(3)) & 0x0Fu);
+      const float q4 = static_cast<float>((pwj >> pack8_shift_for_lane(4)) & 0x0Fu);
+      const float q5 = static_cast<float>((pwj >> pack8_shift_for_lane(5)) & 0x0Fu);
+      const float q6 = static_cast<float>((pwj >> pack8_shift_for_lane(6)) & 0x0Fu);
+      const float q7 = static_cast<float>((pwj >> pack8_shift_for_lane(7)) & 0x0Fu);
+      acc0 = fmaf(xv, q0 * sv[0] - mv[0], acc0);
+      acc1 = fmaf(xv, q1 * sv[1] - mv[1], acc1);
+      acc2 = fmaf(xv, q2 * sv[2] - mv[2], acc2);
+      acc3 = fmaf(xv, q3 * sv[3] - mv[3], acc3);
+      acc4 = fmaf(xv, q4 * sv[4] - mv[4], acc4);
+      acc5 = fmaf(xv, q5 * sv[5] - mv[5], acc5);
+      acc6 = fmaf(xv, q6 * sv[6] - mv[6], acc6);
+      acc7 = fmaf(xv, q7 * sv[7] - mv[7], acc7);
+    }
+  }
+
+  for (int64_t in_col = main_end + tid; in_col < in_features; in_col += blockDim.x) {
+    const int64_t group32 = in_col >> 5;
+    const uint32_t pw = static_cast<uint32_t>(qweight[qw_base + in_col]);
+    const float* __restrict__ scale_ptr = s_scale + group32 * 8;
+    const float* __restrict__ min_ptr = s_min + group32 * 8;
+    const float xv = scalar_to_float<scalar_t>(x[x_base + in_col]);
+    acc0 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(0)) & 0x0Fu) * scale_ptr[0] - min_ptr[0], acc0);
+    acc1 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(1)) & 0x0Fu) * scale_ptr[1] - min_ptr[1], acc1);
+    acc2 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(2)) & 0x0Fu) * scale_ptr[2] - min_ptr[2], acc2);
+    acc3 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(3)) & 0x0Fu) * scale_ptr[3] - min_ptr[3], acc3);
+    acc4 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(4)) & 0x0Fu) * scale_ptr[4] - min_ptr[4], acc4);
+    acc5 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(5)) & 0x0Fu) * scale_ptr[5] - min_ptr[5], acc5);
+    acc6 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(6)) & 0x0Fu) * scale_ptr[6] - min_ptr[6], acc6);
+    acc7 = fmaf(xv, static_cast<float>((pw >> pack8_shift_for_lane(7)) & 0x0Fu) * scale_ptr[7] - min_ptr[7], acc7);
+  }
+
+  GGUF_Q4K_PACK8_REDUCE(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                        r0, r1, r2, r3, r4, r5, r6, r7);
+  if (tid == 0) {
+    const int64_t out_base = row * static_cast<int64_t>(out_features) + out_col;
+    store_output<out_t>(out, out_base + 0, r0);
+    store_output<out_t>(out, out_base + 1, r1);
+    store_output<out_t>(out, out_base + 2, r2);
+    store_output<out_t>(out, out_base + 3, r3);
+    store_output<out_t>(out, out_base + 4, r4);
+    store_output<out_t>(out, out_base + 5, r5);
+    store_output<out_t>(out, out_base + 6, r6);
+    store_output<out_t>(out, out_base + 7, r7);
+  }
+}
+
 struct pack8_row_acc {
   float a0;
   float a1;
@@ -2655,6 +2781,35 @@ int launch_gguf_q4_k_pack8_gemv_out(
       static_cast<int>(rows),
       static_cast<int>(in_features),
       static_cast<int>(out_features),
+      static_cast<int>(out_packed));
+  return static_cast<int>(hipGetLastError());
+}
+
+template <typename scalar_t, typename out_t>
+int launch_gguf_q4_k_pack8_preload_out(
+    const scalar_t* x,
+    const int32_t* qweight,
+    const float* scales,
+    const float* mins,
+    out_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (x == nullptr || qweight == nullptr || scales == nullptr || mins == nullptr ||
+      out == nullptr || rows != 1 || in_features <= 0 || out_features <= 0 ||
+      (in_features % QK_K) != 0 || (out_features % 8) != 0 || threads != 128 ||
+      in_features > 16384) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t out_packed = out_features >> 3;
+  const dim3 block(static_cast<unsigned int>(threads));
+  const dim3 grid(static_cast<unsigned int>(out_packed), static_cast<unsigned int>(rows));
+  const size_t shmem = static_cast<size_t>(in_features >> 5) * 8 * 2 * sizeof(float);
+  gguf_q4_k_pack8_preload_out_kernel<scalar_t, out_t><<<grid, block, shmem, stream>>>(
+      x, qweight, scales, mins, out, static_cast<int>(rows),
+      static_cast<int>(in_features), static_cast<int>(out_features),
       static_cast<int>(out_packed));
   return static_cast<int>(hipGetLastError());
 }
@@ -3535,6 +3690,21 @@ extern "C" int hipengine_gguf_q4_k_pack8_gemv_bf16_bf16_out(
     int64_t threads,
     hipStream_t stream) {
   return launch_gguf_q4_k_pack8_gemv_out<uint16_t, uint16_t>(
+      x, qweight, scales, mins, out, rows, in_features, out_features, threads, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_pack8_preload_bf16_bf16_out(
+    const uint16_t* x,
+    const int32_t* qweight,
+    const float* scales,
+    const float* mins,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  return launch_gguf_q4_k_pack8_preload_out<uint16_t, uint16_t>(
       x, qweight, scales, mins, out, rows, in_features, out_features, threads, stream);
 }
 

@@ -29,6 +29,7 @@ from hipengine.kernels.cpu_reference import gguf_quant_gemv
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_pack8_gemv import (
     build_gguf_q6_k_pack8_gemv,
     gguf_q6_k_pack8_gemv_decode_bf16_bf16_out,
+    gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out,
     gguf_q6_k_pack8_gemv_decode_bf16_f32_out,
     gguf_q6_k_pack8_gemv_decode_bf16_top1_gather_f32,
     gguf_q6_k_pack8_gemv_decode_q8_1_dp4a_top1_gather_f32,
@@ -105,6 +106,12 @@ def test_p9_b4b_registry_keys_resolve() -> None:
     ):
         fn = resolve(backend="hip_gfx1100", layer="linear", quant="gguf_q6_k", variant=variant)
         assert fn is not None, f"missing registry entry: {variant}"
+    assert resolve(
+        backend="hip_gfx1100",
+        layer="linear_pair",
+        quant="gguf_q6_k",
+        variant="pack8_gemv_decode_bf16_bf16_out",
+    ) is gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out
     assert resolve(
         backend="hip_gfx1100",
         layer="linear+argmax",
@@ -269,6 +276,51 @@ def test_top1_stage2_maps_compact_winner_to_full_vocab(q6_k_dense_library) -> No
 
 _HALF_TOL = dict(atol=1.0e-3, rtol=1.0e-2)
 _F32_TOL = dict(atol=5.0e-3, rtol=5.0e-3)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize(
+    "in_features,out_features",
+    [(2048, 512), (3072, 1024)],
+)
+def test_q6_k_pack8_pair_is_bit_exact_to_singletons(
+    in_features, out_features, q6_k_dense_library
+) -> None:
+    rng = np.random.default_rng(0x6A + in_features + out_features)
+    x = _f32_to_bf16_u16(rng.normal(0.0, 0.3, size=(1, in_features)))
+    weight_a = make_q6_k_weight(out_features, in_features)
+    weight_b = np.roll(weight_a, 3, axis=0)
+    expected_a = _run_dense(
+        gguf_q6_k_pack8_gemv_decode_bf16_bf16_out,
+        x, weight_a, 1, in_features, out_features, np.uint16, q6_k_dense_library,
+    )
+    expected_b = _run_dense(
+        gguf_q6_k_pack8_gemv_decode_bf16_bf16_out,
+        x, weight_b, 1, in_features, out_features, np.uint16, q6_k_dense_library,
+    )
+    buffers = []
+    try:
+        x_d = malloc(x.nbytes); buffers.append(x_d)
+        wa_d = malloc(weight_a.nbytes); buffers.append(wa_d)
+        wb_d = malloc(weight_b.nbytes); buffers.append(wb_d)
+        oa_d = malloc(expected_a.nbytes); buffers.append(oa_d)
+        ob_d = malloc(expected_b.nbytes); buffers.append(ob_d)
+        copy_host_to_device(x_d, host_array_ptr(x), x.nbytes)
+        copy_host_to_device(wa_d, host_array_ptr(weight_a), weight_a.nbytes)
+        copy_host_to_device(wb_d, host_array_ptr(weight_b), weight_b.nbytes)
+        gguf_q6_k_pair_pack8_gemv_decode_bf16_bf16_out(
+            x_d.ptr, wa_d.ptr, wb_d.ptr, oa_d.ptr, ob_d.ptr,
+            1, in_features, out_features, library=q6_k_dense_library,
+        )
+        actual_a = np.empty_like(expected_a)
+        actual_b = np.empty_like(expected_b)
+        copy_device_to_host(host_array_ptr(actual_a), oa_d, actual_a.nbytes)
+        copy_device_to_host(host_array_ptr(actual_b), ob_d, actual_b.nbytes)
+    finally:
+        for b in reversed(buffers):
+            free(b)
+    np.testing.assert_array_equal(actual_a, expected_a)
+    np.testing.assert_array_equal(actual_b, expected_b)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

@@ -4851,79 +4851,106 @@ __global__ __launch_bounds__(128, 4) void q4_k_t16_selected_dual_silu_tile8_gemv
         tiles_a, expert_id, out_tile, blk, out_tiles, blocks_per_row);
     const uint8_t* __restrict__ tile_b = expert_tile_ptr<Q4_T16_BLOCK_BYTES>(
         tiles_b, expert_id, out_tile, blk, out_tiles, blocks_per_row);
+    // d/dmin are constant over the 256-K block: load each eight-column half
+    // with one uint4 per buffer/array and convert once per block.
+    const uint4 da_v = *reinterpret_cast<const uint4*>(
+        tile_a + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dmina_v = *reinterpret_cast<const uint4*>(
+        tile_a + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint4 db_v = *reinterpret_cast<const uint4*>(
+        tile_b + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dminb_v = *reinterpret_cast<const uint4*>(
+        tile_b + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint32_t da_w[4] = {da_v.x, da_v.y, da_v.z, da_v.w};
+    const uint32_t dmina_w[4] = {dmina_v.x, dmina_v.y, dmina_v.z, dmina_v.w};
+    const uint32_t db_w[4] = {db_v.x, db_v.y, db_v.z, db_v.w};
+    const uint32_t dminb_w[4] = {dminb_v.x, dminb_v.y, dminb_v.z, dminb_v.w};
+    float daf[8];
+    float dminaf[8];
+    float dbf[8];
+    float dminbf[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      daf[2 * p] = fp16_bits_to_float(static_cast<uint16_t>(da_w[p]));
+      daf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(da_w[p] >> 16));
+      dminaf[2 * p] =
+          fp16_bits_to_float(static_cast<uint16_t>(dmina_w[p]));
+      dminaf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(dmina_w[p] >> 16));
+      dbf[2 * p] = fp16_bits_to_float(static_cast<uint16_t>(db_w[p]));
+      dbf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(db_w[p] >> 16));
+      dminbf[2 * p] =
+          fp16_bits_to_float(static_cast<uint16_t>(dminb_w[p]));
+      dminbf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(dminb_w[p] >> 16));
+    }
     const int64_t k_base = blk * QK_K;
     for (int k_in_block = tid; k_in_block < QK_K; k_in_block += kThreads) {
       const float xv = scalar_to_float<scalar_t>(x_row[k_base + k_in_block]);
       const int sb = k_in_block >> 5;
       const int lane32 = k_in_block & 31;
-      // The four packed nibble bytes for this thread's columns
-      // [col_base, col_base+8) are consecutive and 4-byte aligned, so one
-      // aligned uint32 load per buffer replaces four byte loads.  The
-      // coefficient bytes for columns (col0, col0+1) are adjacent, so each
-      // pair also takes one uint32 (d/dmin) plus one uint16 (scale/min) load.
-      // The arithmetic expression per column is byte-for-byte the same as
-      // t16_q4_weight, so the BF16 output is unchanged.
       const uint32_t packed_word_a = *reinterpret_cast<const uint32_t*>(
           tile_a + Q4_T16_Q_OFFSET +
           (sb * Q4_SUBBLOCK + lane32) * (T16_COLS / 2) + (col_base >> 1));
       const uint32_t packed_word_b = *reinterpret_cast<const uint32_t*>(
           tile_b + Q4_T16_Q_OFFSET +
           (sb * Q4_SUBBLOCK + lane32) * (T16_COLS / 2) + (col_base >> 1));
+      const uint2 sa = *reinterpret_cast<const uint2*>(
+          tile_a + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+      const uint2 ma = *reinterpret_cast<const uint2*>(
+          tile_a + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+      const uint2 sbv = *reinterpret_cast<const uint2*>(
+          tile_b + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+      const uint2 mbv = *reinterpret_cast<const uint2*>(
+          tile_b + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+      const uint32_t sa_w[2] = {sa.x, sa.y};
+      const uint32_t ma_w[2] = {ma.x, ma.y};
+      const uint32_t sb_w[2] = {sbv.x, sbv.y};
+      const uint32_t mb_w[2] = {mbv.x, mbv.y};
 #pragma unroll
-      for (int local_pair = 0; local_pair < kTileCols / 2; ++local_pair) {
-        const int local_col0 = local_pair * 2;
-        const int local_col1 = local_col0 + 1;
-        const int col0 = col_base + local_col0;
+      for (int p = 0; p < 4; ++p) {
+        const int c0 = p * 2;
+        const int c1 = c0 + 1;
         const uint8_t packed_a = static_cast<uint8_t>(
-            (packed_word_a >> (8 * local_pair)) & 0xFFu);
+            (packed_word_a >> (8 * p)) & 0xFFu);
         const uint8_t packed_b = static_cast<uint8_t>(
-            (packed_word_b >> (8 * local_pair)) & 0xFFu);
-        const uint32_t d_a = *reinterpret_cast<const uint32_t*>(
-            tile_a + Q4_T16_D_OFFSET + col0 * 2);
-        const uint32_t dmin_a = *reinterpret_cast<const uint32_t*>(
-            tile_a + Q4_T16_DMIN_OFFSET + col0 * 2);
-        const uint16_t scale_a = *reinterpret_cast<const uint16_t*>(
-            tile_a + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col0);
-        const uint16_t min_a = *reinterpret_cast<const uint16_t*>(
-            tile_a + Q4_T16_MIN_OFFSET + sb * T16_COLS + col0);
-        const uint32_t d_b = *reinterpret_cast<const uint32_t*>(
-            tile_b + Q4_T16_D_OFFSET + col0 * 2);
-        const uint32_t dmin_b = *reinterpret_cast<const uint32_t*>(
-            tile_b + Q4_T16_DMIN_OFFSET + col0 * 2);
-        const uint16_t scale_b = *reinterpret_cast<const uint16_t*>(
-            tile_b + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col0);
-        const uint16_t min_b = *reinterpret_cast<const uint16_t*>(
-            tile_b + Q4_T16_MIN_OFFSET + sb * T16_COLS + col0);
-        const float d_a0 = fp16_bits_to_float(static_cast<uint16_t>(d_a));
-        const float d_a1 = fp16_bits_to_float(static_cast<uint16_t>(d_a >> 16));
-        const float dmin_a0 = fp16_bits_to_float(static_cast<uint16_t>(dmin_a));
-        const float dmin_a1 =
-            fp16_bits_to_float(static_cast<uint16_t>(dmin_a >> 16));
-        const float d_b0 = fp16_bits_to_float(static_cast<uint16_t>(d_b));
-        const float d_b1 = fp16_bits_to_float(static_cast<uint16_t>(d_b >> 16));
-        const float dmin_b0 = fp16_bits_to_float(static_cast<uint16_t>(dmin_b));
-        const float dmin_b1 =
-            fp16_bits_to_float(static_cast<uint16_t>(dmin_b >> 16));
+            (packed_word_b >> (8 * p)) & 0xFFu);
+        const int wi = p >> 1;
+        const int sh = (p & 1) * 16;
+        const float scale_a0 =
+            static_cast<float>((sa_w[wi] >> sh) & 0xFFu);
+        const float scale_a1 =
+            static_cast<float>((sa_w[wi] >> (sh + 8)) & 0xFFu);
+        const float min_a0 =
+            static_cast<float>((ma_w[wi] >> sh) & 0xFFu);
+        const float min_a1 =
+            static_cast<float>((ma_w[wi] >> (sh + 8)) & 0xFFu);
+        const float scale_b0 =
+            static_cast<float>((sb_w[wi] >> sh) & 0xFFu);
+        const float scale_b1 =
+            static_cast<float>((sb_w[wi] >> (sh + 8)) & 0xFFu);
+        const float min_b0 =
+            static_cast<float>((mb_w[wi] >> sh) & 0xFFu);
+        const float min_b1 =
+            static_cast<float>((mb_w[wi] >> (sh + 8)) & 0xFFu);
         const float wv_a0 =
-            d_a0 * static_cast<float>(scale_a & 0xFFu) *
-                static_cast<float>(packed_a & 0x0Fu) -
-            dmin_a0 * static_cast<float>(min_a & 0xFFu);
+            daf[c0] * scale_a0 * static_cast<float>(packed_a & 0x0Fu) -
+            dminaf[c0] * min_a0;
         const float wv_a1 =
-            d_a1 * static_cast<float>(scale_a >> 8) *
-                static_cast<float>(packed_a >> 4) -
-            dmin_a1 * static_cast<float>(min_a >> 8);
+            daf[c1] * scale_a1 * static_cast<float>(packed_a >> 4) -
+            dminaf[c1] * min_a1;
         const float wv_b0 =
-            d_b0 * static_cast<float>(scale_b & 0xFFu) *
-                static_cast<float>(packed_b & 0x0Fu) -
-            dmin_b0 * static_cast<float>(min_b & 0xFFu);
+            dbf[c0] * scale_b0 * static_cast<float>(packed_b & 0x0Fu) -
+            dminbf[c0] * min_b0;
         const float wv_b1 =
-            d_b1 * static_cast<float>(scale_b >> 8) *
-                static_cast<float>(packed_b >> 4) -
-            dmin_b1 * static_cast<float>(min_b >> 8);
-        acc_a[local_col0] += xv * wv_a0;
-        acc_a[local_col1] += xv * wv_a1;
-        acc_b[local_col0] += xv * wv_b0;
-        acc_b[local_col1] += xv * wv_b1;
+            dbf[c1] * scale_b1 * static_cast<float>(packed_b >> 4) -
+            dminbf[c1] * min_b1;
+        acc_a[c0] += xv * wv_a0;
+        acc_a[c1] += xv * wv_a1;
+        acc_b[c0] += xv * wv_b0;
+        acc_b[c1] += xv * wv_b1;
       }
     }
   }
@@ -5708,6 +5735,14 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
       tile = expert_tile_ptr<Q6_T16_BLOCK_BYTES>(tiles, expert_id, out_tile, blk, out_tiles, blocks_per_row);
     }
     const int64_t k_base = blk * QK_K;
+    float d_col[T16_COLS];
+    if constexpr (qtype == 6) {
+#pragma unroll
+      for (int col = 0; col < T16_COLS; ++col) {
+        d_col[col] = fp16_bytes_to_float(
+            tile + Q6_T16_D_OFFSET + col * 2);
+      }
+    }
     for (int k_in_block = tid; k_in_block < QK_K; k_in_block += blockDim.x) {
       const float xv = scalar_to_float<scalar_t>(x_row[k_base + k_in_block]);
       if constexpr (qtype == 4) {
@@ -5770,10 +5805,8 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
                   (high_packed >> (2 * col4)) & 0x03u;
               const int q =
                   static_cast<int>(low | (high << 4)) - 32;
-              const float d = fp16_bytes_to_float(
-                  tile + Q6_T16_D_OFFSET + col * 2);
               const float scale =
-                  d * static_cast<float>(
+                  d_col[col] * static_cast<float>(
                           scales[g16 * T16_COLS + col]);
               acc[col] += xv * (scale * static_cast<float>(q));
             }
@@ -5788,12 +5821,10 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
           const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
 #pragma unroll
           for (int col = 0; col < T16_COLS; ++col) {
-            const float d = fp16_bytes_to_float(
-                tile + Q6_T16_D_OFFSET + col * 2);
             const int scale_i = static_cast<int>(static_cast<int8_t>(
                 sw[col >> 2] >> ((col & 3) * 8)));
             const float scale =
-                d * static_cast<float>(scale_i);
+                d_col[col] * static_cast<float>(scale_i);
             const int q_i = static_cast<int>(
                 ((ql >> (col * 4)) & 0x0Fu) |
                 (((qh >> (col * 2)) & 0x03u) << 4)) - 32;
@@ -5918,6 +5949,249 @@ __global__ __launch_bounds__(32) void q4_t16_selected_chunk8_gemv_bf16_bf16_kern
             qw[kk * 2 + (col >> 3)] >> (8 * ((col >> 1) & 3)));
         const float q = static_cast<float>((col & 1) ? (packed >> 4) : (packed & 0x0Fu));
         acc[col] += xv[kk] * (ds * q - dm);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int col = 0; col < T16_COLS; ++col) GGUF_T16_WAVE_REDUCE(acc[col]);
+  if (tid == 0) {
+    uint16_t* __restrict__ out_row = out + row * out_features + out_tile * T16_COLS;
+#pragma unroll
+    for (int col = 0; col < T16_COLS; ++col) out_row[col] = float_to_scalar<uint16_t>(acc[col]);
+  }
+}
+
+// Production selected Q4T16 dual-SiLU GEMV: eight-k runs per thread, one
+// wave per eight-column half tile. Each thread decodes its sub-block's column
+// scales and mins once per eight k values and regroups the weight as
+// (d*scale)*q - (dmin*min). The 32-lane eight-k ownership changes the
+// reduction tree, so this is a production variant, not bit-identical to the
+// exact tile8 owner.
+__global__ __launch_bounds__(32) void q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_kernel(
+    const uint16_t* __restrict__ x,
+    const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ tiles_a,
+    const uint8_t* __restrict__ tiles_b,
+    uint16_t* __restrict__ out,
+    int64_t x_rows,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t num_experts) {
+  constexpr int kChunk = 8;
+  constexpr int kUnitsPerBlock = QK_K / kChunk;
+  const int64_t out_group = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+  const int64_t expert_id = selected[row];
+  if (expert_id < 0 || expert_id >= num_experts) return;
+  const int64_t lanes_per_x_row = rows / x_rows;
+  const int64_t x_row_idx = (x_rows == 1) ? 0 : (row / lanes_per_x_row);
+  const int64_t blocks_per_row = in_features / QK_K;
+  const int64_t out_tiles = out_features / T16_COLS;
+  const int64_t out_tile = out_group >> 1;
+  const int col_base = static_cast<int>(out_group & 1) * 8;
+  const uint16_t* __restrict__ x_row = x + x_row_idx * in_features;
+  const int64_t units = blocks_per_row * kUnitsPerBlock;
+
+  float acc_a[8];
+  float acc_b[8];
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    acc_a[c] = 0.0f;
+    acc_b[c] = 0.0f;
+  }
+  for (int64_t u = tid; u < units; u += 32) {
+    const int64_t blk = u / kUnitsPerBlock;
+    const int within = static_cast<int>(u % kUnitsPerBlock);
+    const int sb = within >> 2;
+    const int k0 = within * kChunk;
+    const uint8_t* __restrict__ ta = expert_tile_ptr<Q4_T16_BLOCK_BYTES>(
+        tiles_a, expert_id, out_tile, blk, out_tiles, blocks_per_row);
+    const uint8_t* __restrict__ tb = expert_tile_ptr<Q4_T16_BLOCK_BYTES>(
+        tiles_b, expert_id, out_tile, blk, out_tiles, blocks_per_row);
+    const uint4 da = *reinterpret_cast<const uint4*>(ta + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dma = *reinterpret_cast<const uint4*>(ta + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint4 db = *reinterpret_cast<const uint4*>(tb + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dmb = *reinterpret_cast<const uint4*>(tb + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint2 sa = *reinterpret_cast<const uint2*>(
+        ta + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+    const uint2 ma = *reinterpret_cast<const uint2*>(
+        ta + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+    const uint2 sbv = *reinterpret_cast<const uint2*>(
+        tb + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+    const uint2 mbv = *reinterpret_cast<const uint2*>(
+        tb + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+    const uint32_t daw[4] = {da.x, da.y, da.z, da.w};
+    const uint32_t dmaw[4] = {dma.x, dma.y, dma.z, dma.w};
+    const uint32_t dbw[4] = {db.x, db.y, db.z, db.w};
+    const uint32_t dmbw[4] = {dmb.x, dmb.y, dmb.z, dmb.w};
+    const uint32_t saw[2] = {sa.x, sa.y};
+    const uint32_t maw[2] = {ma.x, ma.y};
+    const uint32_t sbw[2] = {sbv.x, sbv.y};
+    const uint32_t mbw[2] = {mbv.x, mbv.y};
+    float esa[8], ema[8], esb[8], emb[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int c0 = 2 * p;
+      const int c1 = c0 + 1;
+      const int wi = p >> 1;
+      const int sh = (p & 1) * 16;
+      const float da0 = fp16_bits_to_float(static_cast<uint16_t>(daw[p]));
+      const float da1 = fp16_bits_to_float(static_cast<uint16_t>(daw[p] >> 16));
+      const float dma0 = fp16_bits_to_float(static_cast<uint16_t>(dmaw[p]));
+      const float dma1 = fp16_bits_to_float(static_cast<uint16_t>(dmaw[p] >> 16));
+      const float db0 = fp16_bits_to_float(static_cast<uint16_t>(dbw[p]));
+      const float db1 = fp16_bits_to_float(static_cast<uint16_t>(dbw[p] >> 16));
+      const float dmb0 = fp16_bits_to_float(static_cast<uint16_t>(dmbw[p]));
+      const float dmb1 = fp16_bits_to_float(static_cast<uint16_t>(dmbw[p] >> 16));
+      esa[c0] = da0 * static_cast<float>((saw[wi] >> sh) & 0xFFu);
+      esa[c1] = da1 * static_cast<float>((saw[wi] >> (sh + 8)) & 0xFFu);
+      ema[c0] = dma0 * static_cast<float>((maw[wi] >> sh) & 0xFFu);
+      ema[c1] = dma1 * static_cast<float>((maw[wi] >> (sh + 8)) & 0xFFu);
+      esb[c0] = db0 * static_cast<float>((sbw[wi] >> sh) & 0xFFu);
+      esb[c1] = db1 * static_cast<float>((sbw[wi] >> (sh + 8)) & 0xFFu);
+      emb[c0] = dmb0 * static_cast<float>((mbw[wi] >> sh) & 0xFFu);
+      emb[c1] = dmb1 * static_cast<float>((mbw[wi] >> (sh + 8)) & 0xFFu);
+    }
+    const int64_t k_base = blk * QK_K;
+    const uint4 xr = *reinterpret_cast<const uint4*>(x_row + k_base + k0);
+    const uint16_t* xs = reinterpret_cast<const uint16_t*>(&xr);
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int k = k0 + j;
+      const uint32_t pa = *reinterpret_cast<const uint32_t*>(
+          ta + Q4_T16_Q_OFFSET + k * (T16_COLS / 2) + (col_base >> 1));
+      const uint32_t pb = *reinterpret_cast<const uint32_t*>(
+          tb + Q4_T16_Q_OFFSET + k * (T16_COLS / 2) + (col_base >> 1));
+      const float xv = bf16_bits_to_float(xs[j]);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int c0 = 2 * p;
+        const int c1 = c0 + 1;
+        const uint8_t qa = static_cast<uint8_t>((pa >> (8 * p)) & 0xFFu);
+        const uint8_t qb = static_cast<uint8_t>((pb >> (8 * p)) & 0xFFu);
+        acc_a[c0] += xv * (esa[c0] * static_cast<float>(qa & 0x0Fu) - ema[c0]);
+        acc_a[c1] += xv * (esa[c1] * static_cast<float>(qa >> 4) - ema[c1]);
+        acc_b[c0] += xv * (esb[c0] * static_cast<float>(qb & 0x0Fu) - emb[c0]);
+        acc_b[c1] += xv * (esb[c1] * static_cast<float>(qb >> 4) - emb[c1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 8; ++c) GGUF_T16_WAVE_REDUCE(acc_a[c]);
+#pragma unroll
+  for (int c = 0; c < 8; ++c) GGUF_T16_WAVE_REDUCE(acc_b[c]);
+  if (tid == 0) {
+    uint16_t* __restrict__ out_row =
+        out + row * out_features + out_tile * T16_COLS + col_base;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const float gate = round_trip_scalar_to_float<uint16_t>(acc_a[c]);
+      const float up = round_trip_scalar_to_float<uint16_t>(acc_b[c]);
+      const float sig = 1.0f / (1.0f + expf(-gate));
+      out_row[c] = float_to_scalar<uint16_t>(gate * sig * up);
+    }
+  }
+}
+
+// Production selected Q6T16 GEMV: eight-k runs per thread, one wave per tile.
+// Regroups each weight as (d*scale)*q and decodes each sub-block's column
+// scales once per eight k values, matching the Q4 chunk8 production owner.
+// Its K ownership and reduction order differ from the exact direct owner.
+__global__ __launch_bounds__(32) void q6_k_t16_selected_chunk8_gemv_bf16_bf16_kernel(
+    const uint16_t* __restrict__ x,
+    const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ tiles,
+    uint16_t* __restrict__ out,
+    int64_t x_rows,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t num_experts) {
+  constexpr int kChunk = 8;
+  constexpr int kUnitsPerBlock = QK_K / kChunk;
+  const int64_t out_tile = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+  const int64_t expert_id = selected[row];
+  if (expert_id < 0 || expert_id >= num_experts) return;
+  const int64_t lanes_per_x_row = rows / x_rows;
+  const int64_t x_row_idx = (x_rows == 1) ? 0 : (row / lanes_per_x_row);
+  const int64_t blocks_per_row = in_features / QK_K;
+  const int64_t out_tiles = out_features / T16_COLS;
+  const uint16_t* __restrict__ x_row = x + x_row_idx * in_features;
+  const int64_t units = blocks_per_row * kUnitsPerBlock;
+
+  float acc[T16_COLS];
+#pragma unroll
+  for (int col = 0; col < T16_COLS; ++col) acc[col] = 0.0f;
+
+  for (int64_t u = tid; u < units; u += 32) {
+    const int64_t blk = u / kUnitsPerBlock;
+    const int within = static_cast<int>(u % kUnitsPerBlock);
+    const int g16 = within >> 1;
+    const int k0 = within * kChunk;
+    const uint8_t* __restrict__ tile = expert_tile_ptr<Q6_T16_BLOCK_BYTES>(
+        tiles, expert_id, out_tile, blk, out_tiles, blocks_per_row);
+    const uint4 d_lo = *reinterpret_cast<const uint4*>(tile + Q6_T16_D_OFFSET);
+    const uint4 d_hi = *reinterpret_cast<const uint4*>(tile + Q6_T16_D_OFFSET + 16);
+    const uint32_t dw[8] = {d_lo.x, d_lo.y, d_lo.z, d_lo.w,
+                            d_hi.x, d_hi.y, d_hi.z, d_hi.w};
+    const uint4 sc = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_SCALE_OFFSET + g16 * T16_COLS);
+    const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
+    float eff[T16_COLS];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int c0 = 2 * p;
+      const int c1 = c0 + 1;
+      const float d0 = fp16_bits_to_float(static_cast<uint16_t>(dw[p]));
+      const float d1 = fp16_bits_to_float(static_cast<uint16_t>(dw[p] >> 16));
+      eff[c0] = d0 * static_cast<float>(static_cast<int8_t>(
+          (sw[c0 >> 2] >> ((c0 & 3) * 8)) & 0xFFu));
+      eff[c1] = d1 * static_cast<float>(static_cast<int8_t>(
+          (sw[c1 >> 2] >> ((c1 & 3) * 8)) & 0xFFu));
+    }
+    const uint4 ql0 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * (T16_COLS / 2));
+    const uint4 ql1 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * (T16_COLS / 2) + 16);
+    const uint4 ql2 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * (T16_COLS / 2) + 32);
+    const uint4 ql3 = *reinterpret_cast<const uint4*>(
+        tile + Q6_T16_QL_OFFSET + k0 * (T16_COLS / 2) + 48);
+    const uint2 qh0 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * (T16_COLS / 4));
+    const uint2 qh1 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * (T16_COLS / 4) + 8);
+    const uint2 qh2 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * (T16_COLS / 4) + 16);
+    const uint2 qh3 = *reinterpret_cast<const uint2*>(
+        tile + Q6_T16_QH_OFFSET + k0 * (T16_COLS / 4) + 24);
+    const uint4 xr = *reinterpret_cast<const uint4*>(
+        x_row + blk * QK_K + k0);
+    const uint16_t* xs = reinterpret_cast<const uint16_t*>(&xr);
+    const uint32_t qlw[16] = {ql0.x, ql0.y, ql0.z, ql0.w,
+                              ql1.x, ql1.y, ql1.z, ql1.w,
+                              ql2.x, ql2.y, ql2.z, ql2.w,
+                              ql3.x, ql3.y, ql3.z, ql3.w};
+    const uint32_t qhw[8] = {qh0.x, qh0.y, qh1.x, qh1.y,
+                             qh2.x, qh2.y, qh3.x, qh3.y};
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const uint64_t ql = (static_cast<uint64_t>(qlw[2 * j + 1]) << 32) |
+                          qlw[2 * j];
+      const uint32_t qh = qhw[j];
+      const float xv = bf16_bits_to_float(xs[j]);
+#pragma unroll
+      for (int col = 0; col < T16_COLS; ++col) {
+        const int q = (static_cast<int>((ql >> (col * 4)) & 0x0Fu) |
+                       (static_cast<int>((qh >> (col * 2)) & 0x03u) << 4)) - 32;
+        acc[col] += xv * (eff[col] * static_cast<float>(q));
       }
     }
   }
@@ -9512,6 +9786,53 @@ extern "C" int hipengine_gguf_q5_k_t16_selected_gemv_fp16_fp16_out(
   return launch_qk_direct<half_t, 5>(x, selected, tiles, out, x_rows, rows,
                                     in_features, out_features, num_experts,
                                     stream);
+}
+
+extern "C" int
+hipengine_gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out(
+    const void* x, const void* selected, const void* tiles_a,
+    const void* tiles_b, void* out, int64_t x_rows, int64_t rows,
+    int64_t num_experts, int64_t in_features, int64_t out_features,
+    hipStream_t stream) {
+  if (!x || !selected || !tiles_a || !tiles_b || !out || x_rows <= 0 ||
+      rows <= 0 || num_experts <= 0 || in_features <= 0 || out_features <= 0 ||
+      (rows % x_rows) != 0 || (in_features % QK_K) != 0 ||
+      (out_features % T16_COLS) != 0) {
+    return hipErrorInvalidValue;
+  }
+  hipLaunchKernelGGL(q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_kernel,
+                     dim3(static_cast<unsigned int>(out_features / 8),
+                          static_cast<unsigned int>(rows)),
+                     dim3(32), 0, stream,
+                     reinterpret_cast<const uint16_t*>(x),
+                     reinterpret_cast<const int64_t*>(selected),
+                     reinterpret_cast<const uint8_t*>(tiles_a),
+                     reinterpret_cast<const uint8_t*>(tiles_b),
+                     reinterpret_cast<uint16_t*>(out),
+                     x_rows, rows, in_features, out_features, num_experts);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out(
+    const void* x, const void* selected, const void* tiles, void* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, hipStream_t stream) {
+  if (!x || !selected || !tiles || !out || x_rows <= 0 || rows <= 0 ||
+      num_experts <= 0 || in_features <= 0 || out_features <= 0 ||
+      (rows % x_rows) != 0 || (in_features % QK_K) != 0 ||
+      (out_features % T16_COLS) != 0) {
+    return hipErrorInvalidValue;
+  }
+  hipLaunchKernelGGL(q6_k_t16_selected_chunk8_gemv_bf16_bf16_kernel,
+                     dim3(static_cast<unsigned int>(out_features / T16_COLS),
+                          static_cast<unsigned int>(rows)),
+                     dim3(32), 0, stream,
+                     reinterpret_cast<const uint16_t*>(x),
+                     reinterpret_cast<const int64_t*>(selected),
+                     reinterpret_cast<const uint8_t*>(tiles),
+                     reinterpret_cast<uint16_t*>(out),
+                     x_rows, rows, in_features, out_features, num_experts);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_gguf_q6_k_t16_selected_gemv_bf16_bf16_out(

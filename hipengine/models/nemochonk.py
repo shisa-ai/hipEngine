@@ -717,11 +717,11 @@ class NemochonkModel:
     generation_surfaces: tuple[str, ...] = ("text",)
     # Resident capacity 1-8, BF16 KV, and the checkpoint's depth-3 drafter
     # with per-slot MTP state and batched draft/verify passes. Retained serving
-    # evidence (benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json)
-    # measured adaptive MTP at 1.20-1.99x AR on all-accepted prompts but
-    # 0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of
-    # six below AR, c8 0.81x). Automatic serving therefore stays off; explicit
-    # requests admit on this capability declaration.
+    # evidence (benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json)
+    # measured adaptive MTP at 1.10-1.71x AR on all-accepted prompts and
+    # 0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths
+    # 5-7 below AR, width 8 1.00x). Automatic serving therefore stays off;
+    # explicit requests admit on this capability declaration.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (

@@ -60,38 +60,83 @@ _SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 
 
 class _AdaptiveMTPDepth:
-    """Choose between checkpoint depth and depth 1 from recent acceptance."""
+    """Choose between checkpoint depth and depth 1 from recent draft acceptance.
+
+    A short cycle window smooths noise (three cycles at widths 1-2, one cycle
+    at width 3+); the decision threshold rises with the active resident row
+    width because batched verification costs grow with width while depth 3
+    adds more verification and draft rows.
+    """
 
     def __init__(self, max_depth: int, *, adaptive: bool) -> None:
         self.max_depth = max(1, int(max_depth))
         self.adaptive = bool(adaptive) and self.max_depth > 1
         self.depth = self.max_depth
         self._recent: list[tuple[int, int]] = []
-        self._low_streak = 0
-        self._high_streak = 0
+        self._locked_depth_one = False
+        self._depth_one_recent: list[tuple[int, int]] = []
+        self.ar_fallback = False
 
-    def update(self, accepted: int, budget: int) -> None:
-        if not self.adaptive or budget != self.depth:
+    def _threshold(self, width: int) -> float:
+        base = 0.68 if self.max_depth >= 3 else 0.60
+        width = max(1, int(width))
+        if width == 1:
+            return base
+        if width == 2:
+            return min(1.0, base + 0.02)
+        if width == 3:
+            return min(1.0, base + 0.22)
+        return 1.0
+
+    def _observe_depth_one(
+        self, accepted: int, budget: int, width: int
+    ) -> None:
+        # A resident batch can fall back to a target-only AR cycle when depth 1
+        # still rejects enough drafts that verification is pure overhead.  The
+        # fallback is sticky for the row so MTP state never has to be replayed
+        # after a gap; widths 1-2 already beat AR and width 8 is close to AR.
+        if not (4 <= int(width) <= 7) or int(budget) != 1:
+            return
+        self._depth_one_recent.append((int(accepted), int(budget)))
+        window = 2
+        if len(self._depth_one_recent) > window:
+            self._depth_one_recent.pop(0)
+        if len(self._depth_one_recent) < window:
+            return
+        rate = sum(a for a, _ in self._depth_one_recent) / max(
+            1, sum(b for _, b in self._depth_one_recent)
+        )
+        if rate < 0.90:
+            self.ar_fallback = True
+
+    def update(self, accepted: int, budget: int, *, width: int = 1) -> None:
+        if not self.adaptive or self.ar_fallback or int(budget) <= 0:
+            return
+        width = max(1, int(width))
+        if self._locked_depth_one:
+            self._observe_depth_one(accepted, budget, width)
+            return
+        if int(budget) < self.depth:
+            if self.depth > 1:
+                self._observe_depth_one(accepted, budget, width)
             return
         self._recent.append((int(accepted), int(budget)))
-        window = 4 if self.depth > 1 else 6
+        # Wider resident batches observe more drafts per cycle, so they can
+        # decide in one cycle while narrow batches keep a three-cycle window.
+        window = 3 if width <= 2 else 1
         if len(self._recent) > window:
             self._recent.pop(0)
         if len(self._recent) < window:
             return
-        rate = sum(a for a, _ in self._recent) / max(1, sum(b for _, b in self._recent))
-        if self.depth > 1:
-            self._low_streak = self._low_streak + 1 if rate < 0.35 else 0
-            if self._low_streak >= 2:
-                self.depth = 1
-                self._recent.clear()
-                self._low_streak = self._high_streak = 0
-        else:
-            self._high_streak = self._high_streak + 1 if rate > 0.55 else 0
-            if self._high_streak >= 2:
-                self.depth = self.max_depth
-                self._recent.clear()
-                self._low_streak = self._high_streak = 0
+        rate = sum(a for a, _ in self._recent) / max(
+            1, sum(b for _, b in self._recent)
+        )
+        new_depth = self.max_depth if rate >= self._threshold(width) else 1
+        if new_depth != self.depth:
+            self.depth = new_depth
+            if new_depth == 1 and width >= 3:
+                self._locked_depth_one = True
+            self._recent.clear()
 
 
 def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
@@ -247,6 +292,13 @@ class NemochonkGenerator:
     supports_stream_logprobs = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
+    # A single resident request uses 2048-token prefill chunks to amortize
+    # expert weight reads, grouping and matrix-core launches; concurrent fair
+    # serving keeps the 512-token chunk that matches the prior production path.
+    # LLM applies the single-request override only when resident capacity is
+    # one.
+    engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
+    single_request_max_prefill_chunk_tokens = 2048
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
     vision_media_input = "items"
@@ -1184,6 +1236,7 @@ class NemochonkGenerator:
                         return_hidden=True,
                         save_snapshots=True,
                         exact_arithmetic=True,
+                        argmax_only=True,
                     )
                     target_ids = runner.argmax_logits(logits_ptr, batch_rows)
                     accepted_drafts = 0
@@ -1589,6 +1642,7 @@ class NemochonkGenerator:
                 part,
                 compute_logits=last,
                 embedding_overrides=embedding_overrides,
+                argmax_only=last,
             )
             if embedding_overrides is None:
                 self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
@@ -1629,7 +1683,9 @@ class NemochonkGenerator:
                 break
             if step + 1 >= request.max_tokens:
                 break
-            logits_ptr, _ = runner.forward_device([token_id], compute_logits=True)
+            logits_ptr, _ = runner.forward_device(
+                [token_id], compute_logits=True, argmax_only=True
+            )
             token_id = int(runner.argmax_logits(logits_ptr, 1)[0])
             state.observe(token_id)
         text = self._decode_generated(generated, finish_reason=finish_reason)
@@ -1769,8 +1825,16 @@ class NemochonkGenerator:
         accepted = max(0, int(stats.get("drafts_accepted", 0)))
         drafted = max(0, int(stats.get("drafts_drafted", 0)))
         # The prompt-root token is emitted before the first speculative cycle;
-        # every later token comes from a committed verify cycle.
-        mtp_output_tokens = max(0, int(generated_tokens) - 1) if cycles > 0 else 0
+        # every later token comes from a committed verify cycle, except tokens
+        # produced by a sticky target-only AR fallback cycle.
+        fallback_tokens = max(0, int(stats.get("ar_fallback_tokens", 0)))
+        first_fallback_position = stats.get("first_fallback_position")
+        if cycles <= 0:
+            mtp_output_tokens = 0
+        elif fallback_tokens and first_fallback_position is not None:
+            mtp_output_tokens = max(0, int(first_fallback_position) - 1)
+        else:
+            mtp_output_tokens = max(0, int(generated_tokens) - 1)
         histogram = {
             str(int(depth)): int(count)
             for depth, count in (stats.get("depth_histogram") or {}).items()
@@ -1793,9 +1857,13 @@ class NemochonkGenerator:
             "accepted_draft_tokens": accepted,
             "selected_depth_histogram": histogram,
             "mtp_output_tokens": mtp_output_tokens,
-            "ar_output_tokens_in_cycles": 0,
-            "first_fallback_position": None,
-            "ar_step_reason_counts": {},
+            "ar_output_tokens_in_cycles": fallback_tokens,
+            "first_fallback_position": first_fallback_position,
+            "ar_step_reason_counts": (
+                {"adaptive_mtp_ar_fallback": fallback_tokens}
+                if fallback_tokens
+                else {}
+            ),
             "recoverable_failures": 0,
             "failure_reason_counts": {},
             "failure_reasons": [],
@@ -1914,6 +1982,7 @@ class _NemochonkResidentRow:
     prompt_hidden_ptr: int = 0
     mtp_prefill_count: int = 0
     mtp_prefill_initialized: bool = False
+    mtp_fallback_transitioned: bool = False
     mtp_stats: dict[str, Any] = field(default_factory=dict)
 
 
@@ -1989,6 +2058,19 @@ class NemochonkResidentModelRunner:
             if self._device_runner is not None:
                 self._device_runner.clear_prefix_checkpoint()
 
+    def _device_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
+        """Effective per-call prefill token budget.
+
+        Concurrent fair serving keeps the prior 512-token device chunk even
+        when the scheduler hands out smaller slices, so route selection and
+        parity stay unchanged. Only the single-request 2048-token policy (or
+        an explicit larger chunk) widens the device call.
+        """
+
+        configured = int(self._prefill_chunk_size)
+        effective = 512 if configured <= 512 else configured
+        return max(1, min(int(device.max_tokens), effective))
+
     @property
     def packed_prefill_max_rows(self) -> int:
         """Pack only rows whose next chunks fit one device prefill call.
@@ -2001,7 +2083,7 @@ class NemochonkResidentModelRunner:
             return max(1, min(int(self._packed_prefill_override), self.capacity))
         if self._device_runner is None:
             return 1
-        budget = int(self._device_runner.max_tokens)
+        budget = self._device_prefill_budget(self._device_runner)
         chunk_size = max(1, int(self._prefill_chunk_size))
         rows = [
             row
@@ -2378,7 +2460,7 @@ class NemochonkResidentModelRunner:
         ):
             return
         device = self._require_device_runner()
-        if position <= 0 or position % device.max_tokens != 0:
+        if position <= 0 or position % self._device_prefill_budget(device) != 0:
             return
         if position > len(row.prompt_ids) or row.slot is None:
             return
@@ -2560,7 +2642,7 @@ class NemochonkResidentModelRunner:
         spec = self.generator.spec
         hidden = spec.hidden_size
         # Each item is [row, candidates, budget, current_mtp_position].
-        draft_items: list[list[Any]] = []
+        active_rows: list[tuple[_NemochonkResidentRow, int]] = []
         for row in rows:
             if row.slot is None or row.verify_root is None or not row.mtp_ready:
                 raise RuntimeError("NemoChonk speculative row is not primed")
@@ -2570,11 +2652,44 @@ class NemochonkResidentModelRunner:
             remaining = int(row.request.max_tokens) - len(row.generated_ids)
             if remaining <= 0:
                 continue
-            budget = max(1, min(int(controller.depth), remaining))
+            active_rows.append((row, remaining))
+        # Keep one depth for the whole resident batch so rows stay synchronized
+        # and share verification and draft weight passes.
+        group_depth = (
+            min(int(row.depth_controller.depth) for row, _ in active_rows)
+            if active_rows
+            else 1
+        )
+        if len(active_rows) >= 8 and all(
+            row.depth_controller is not None and bool(row.depth_controller.adaptive)
+            for row, _ in active_rows
+        ):
+            # At full eight-row capacity depth 1 already amortizes weights and
+            # matches or beats depth 3 even with perfect acceptance.
+            group_depth = 1
+        if active_rows and any(
+            bool(row.depth_controller and row.depth_controller.ar_fallback)
+            for row, _ in active_rows
+        ):
+            # One row below the AR-fallback acceptance floor makes the shared
+            # target-only cycle faster than verifying drafts for the batch.
+            for row, _ in active_rows:
+                if row.depth_controller is not None:
+                    row.depth_controller.ar_fallback = True
+            group_depth = 0
+        draft_items: list[list[Any]] = []
+        for row, remaining in active_rows:
+            controller = row.depth_controller
+            assert controller is not None
             stats = row.mtp_stats
             stats["iterations"] = int(stats.get("iterations", 0)) + 1
-            stats["drafts_drafted"] = int(stats.get("drafts_drafted", 0)) + budget
             histogram = stats.setdefault("depth_histogram", {})
+            if group_depth == 0:
+                histogram["0"] = int(histogram.get("0", 0)) + 1
+                draft_items.append([row, [], 0, int(row.position)])
+                continue
+            budget = max(1, min(group_depth, remaining))
+            stats["drafts_drafted"] = int(stats.get("drafts_drafted", 0)) + budget
             histogram[str(budget)] = int(histogram.get(str(budget), 0)) + 1
             slot = int(row.slot)
             if row.draft_next_token is None or not row.draft_hidden_buf:
@@ -2626,6 +2741,7 @@ class NemochonkResidentModelRunner:
                     int(hidden_ptr) + index * hidden * 2,
                 )
                 item[3] = int(item[3]) + 1
+        cycle_width = max(1, len(draft_items))
         prepared: list[tuple[_NemochonkResidentRow, list[int], int]] = [
             (item[0], item[1], int(item[0].position)) for item in draft_items
         ]
@@ -2663,17 +2779,26 @@ class NemochonkResidentModelRunner:
             for row, _candidates, _start_pos in group:
                 widths = row.mtp_stats.setdefault("verification_batch_widths", {})
                 widths[str(total_tokens)] = int(widths.get(str(total_tokens), 0)) + 1
-            logits_ptr, hidden_ptr = device.forward_batch(
-                segments,
-                all_logits=True,
-                compute_logits=True,
-                return_hidden=True,
-                exact_arithmetic=True,
-                save_snapshots=True,
-            )
             greedy_flags = [
                 _greedy_device_path_allowed(row.request) for row, _c, _n in group
             ]
+            if group_depth == 0:
+                logits_ptr, hidden_ptr = device.forward_batch(
+                    segments,
+                    all_logits=True,
+                    compute_logits=True,
+                    argmax_only=all(greedy_flags),
+                )
+            else:
+                logits_ptr, hidden_ptr = device.forward_batch(
+                    segments,
+                    all_logits=True,
+                    compute_logits=True,
+                    return_hidden=True,
+                    exact_arithmetic=True,
+                    save_snapshots=True,
+                    argmax_only=all(greedy_flags),
+                )
             argmax_tokens = (
                 device.argmax_logits(logits_ptr, total_tokens)
                 if any(greedy_flags)
@@ -2738,7 +2863,7 @@ class NemochonkResidentModelRunner:
                     continue
                 controller = row.depth_controller
                 if controller is not None:
-                    controller.update(accepted_drafts, budget)
+                    controller.update(accepted_drafts, budget, width=cycle_width)
                 slot = int(row.slot)
                 if correction is not None:
                     stats["corrections"] = int(stats.get("corrections", 0)) + 1
@@ -2763,6 +2888,24 @@ class NemochonkResidentModelRunner:
                     row.verify_root = int(correction)
                     continue
                 bonus = select_target(budget)
+                if budget == 0:
+                    # Hand the row to the plain AR decode path after this
+                    # target-only step.  ``bonus`` is emitted by decode_batch
+                    # in this same tick, so no pending queue or MTP update is
+                    # needed and subsequent ticks pay no speculative overhead.
+                    stats["ar_fallback_tokens"] = (
+                        int(stats.get("ar_fallback_tokens", 0)) + 1
+                    )
+                    if stats.get("first_fallback_position") is None:
+                        stats["first_fallback_position"] = len(row.generated_ids)
+                    row.position = int(start_pos) + 1
+                    row.pending.clear()
+                    row.speculative = False
+                    row.mtp_fallback_transitioned = True
+                    row.next_token = int(bonus)
+                    row.next_token_logprob = None
+                    row.verify_root = None
+                    continue
                 stats["bonus_tokens"] = int(stats.get("bonus_tokens", 0)) + 1
                 if self._append_speculative_pending(row, bonus):
                     continue
@@ -2869,6 +3012,7 @@ class NemochonkResidentModelRunner:
         if not active_rows:
             return
         hidden = device.spec.hidden_size
+        chunk_budget = self._device_prefill_budget(device)
         while True:
             batch_entries: list[tuple[_NemochonkResidentRow, tuple[int, ...], bool, int]] = []
             total_tokens = 0
@@ -2880,17 +3024,17 @@ class NemochonkResidentModelRunner:
                     remaining = row.prefill_tokens_seen - row.position
                     if remaining <= 0:
                         continue
-                    take = min(device.max_tokens, remaining)
+                    take = min(chunk_budget, remaining)
                     is_last = row.position + take == row.prefill_tokens_seen
                 else:
-                    # Buffer scheduler prefill chunks until a full device chunk
-                    # is available so W8/BF16 route selection matches serial
-                    # prefill regardless of the scheduler chunk size.
-                    if row.prefill_tokens_seen - row.position < device.max_tokens:
+                    # Buffer scheduler prefill chunks until a full effective
+                    # device chunk is available so W8/BF16 route selection
+                    # matches serial prefill regardless of scheduler chunk size.
+                    if row.prefill_tokens_seen - row.position < chunk_budget:
                         continue
-                    take = device.max_tokens
+                    take = chunk_budget
                     is_last = False
-                if batch_entries and total_tokens + take > device.max_tokens:
+                if batch_entries and total_tokens + take > chunk_budget:
                     continue
                 part = row.prompt_ids[row.position : row.position + take]
                 hidden_dst = (
@@ -2900,7 +3044,7 @@ class NemochonkResidentModelRunner:
                 )
                 batch_entries.append((row, part, is_last, hidden_dst))
                 total_tokens += take
-                if total_tokens >= device.max_tokens:
+                if total_tokens >= chunk_budget:
                     break
             if not batch_entries:
                 break
@@ -2957,6 +3101,13 @@ class NemochonkResidentModelRunner:
                         self._prime_speculative_row(row, device, root_token)
                 raise_if_generation_deadline_expired(row.lifetime or row.request)
 
+    @staticmethod
+    def _speculative_batch_ready(
+        rows: Sequence[_NemochonkResidentRow],
+    ) -> bool:
+        """Run a resident MTP cycle only when every row's pending queue drained."""
+        return all(not row.pending for row in rows)
+
     def decode_batch(
         self,
         work: WorkItem,
@@ -2968,7 +3119,7 @@ class NemochonkResidentModelRunner:
         device = self._require_device_runner()
         events: list[GeneratedToken] = []
         advancing: list[tuple[_NemochonkResidentRow, int]] = []
-        speculative_cycle_rows: list[_NemochonkResidentRow] = []
+        speculative_rows: list[_NemochonkResidentRow] = []
         for request_id in work.request_ids:
             row = self._row(request_id)
             deadline_request = row.lifetime or row.request
@@ -2980,12 +3131,11 @@ class NemochonkResidentModelRunner:
             if row.speculative:
                 if not row.mtp_ready:
                     raise RuntimeError("NemoChonk speculative row is not primed")
-                if not row.pending:
-                    speculative_cycle_rows.append(row)
+                speculative_rows.append(row)
             elif row.next_token is None:
                 raise RuntimeError("NemoChonk resident row has no next token")
-        if speculative_cycle_rows:
-            self._run_speculative_cycles(speculative_cycle_rows, device)
+        if speculative_rows and self._speculative_batch_ready(speculative_rows):
+            self._run_speculative_cycles(speculative_rows, device)
         for request_id in work.request_ids:
             row = self._row(request_id)
             deadline_request = row.lifetime or row.request
@@ -3012,9 +3162,9 @@ class NemochonkResidentModelRunner:
                 continue
             if row.speculative:
                 if not row.pending:
-                    raise RuntimeError(
-                        "NemoChonk speculative decode produced no pending token"
-                    )
+                    # Wait for the rest of the speculative batch to drain its
+                    # pending tokens so the next cycle keeps every row together.
+                    continue
                 token_id = int(row.pending.popleft())
             else:
                 if row.next_token is None:
@@ -3081,17 +3231,18 @@ class NemochonkResidentModelRunner:
                 )
                 for row, token_id in advancing
             ]
-            logits_ptr, _ = device.forward_batch(
-                segments,
-                all_logits=True,
-                compute_logits=True,
-            )
-            for row, _token_id in advancing:
-                row.position += 1
             greedy_allowed = [
                 _greedy_device_path_allowed(row.request)
                 for row, _token_id in advancing
             ]
+            logits_ptr, _ = device.forward_batch(
+                segments,
+                all_logits=True,
+                compute_logits=True,
+                argmax_only=all(greedy_allowed),
+            )
+            for row, _token_id in advancing:
+                row.position += 1
             argmax_tokens: list[int] | None = None
             if any(greedy_allowed):
                 argmax_tokens = device.argmax_logits(logits_ptr, len(advancing))
@@ -3146,7 +3297,7 @@ class NemochonkResidentModelRunner:
         if finish is None:
             finish = completed.finish_details
         generated = tuple(int(token) for token in row.generated_ids)
-        if row.speculative:
+        if row.speculative or row.mtp_fallback_transitioned:
             stats = row.mtp_stats
             stats["emitted_tokens"] = len(generated)
             telemetry = self.generator._mtp_telemetry(

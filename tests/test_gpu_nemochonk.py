@@ -111,12 +111,26 @@ def test_device_sorted_moe_matches_reference_above_64_tokens(
     try:
         ref = NemochonkReference(spec, host, capacity=128)
         tokens = list(range(10, 10 + length))
-        runner.reset()
-        device_logits = runner.forward(tokens, all_logits=True)
         reference_logits = ref.forward(tokens)
-        np.testing.assert_allclose(
-            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        # Exact verification arithmetic keeps the scalar sorted kernels and
+        # matches the reference tightly.
+        runner.reset()
+        exact_logits = runner.forward(
+            tokens, all_logits=True, exact_arithmetic=True
         )
+        np.testing.assert_allclose(
+            exact_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+        # Production prefill uses the BF16 WMMA expert route; accumulation
+        # order differs within the BF16 precision class.
+        runner.reset()
+        wmma_logits = runner.forward(tokens, all_logits=True)
+        rel_l2 = float(
+            np.linalg.norm(wmma_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        assert rel_l2 <= 8e-3, f"WMMA sorted MoE rel_l2={rel_l2}"
+        assert float(np.max(np.abs(wmma_logits - reference_logits))) <= 0.02
     finally:
         runner.close()
         weights.free()
@@ -131,12 +145,22 @@ def test_device_gdp_prefill_matches_reference_above_threshold(tmp_path: Path):
     try:
         ref = NemochonkReference(spec, host, capacity=128)
         tokens = list(range(10, 75))
-        runner.reset()
-        device_logits = runner.forward(tokens, all_logits=True)
         reference_logits = ref.forward(tokens)
-        np.testing.assert_allclose(
-            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        runner.reset()
+        exact_logits = runner.forward(
+            tokens, all_logits=True, exact_arithmetic=True
         )
+        np.testing.assert_allclose(
+            exact_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+        runner.reset()
+        wmma_logits = runner.forward(tokens, all_logits=True)
+        rel_l2 = float(
+            np.linalg.norm(wmma_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        assert rel_l2 <= 8e-3, f"GDP+WMMA MoE rel_l2={rel_l2}"
+        assert float(np.max(np.abs(wmma_logits - reference_logits))) <= 0.02
     finally:
         runner.close()
         weights.free()
@@ -263,6 +287,130 @@ def test_device_flash_dense_mqa_matches_reference(tmp_path: Path):
     finally:
         runner.close()
         weights.free()
+
+
+def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits, round_bf16
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(
+            ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        return ptr
+
+    def download_bf16(ptr: int, shape: tuple[int, ...]) -> np.ndarray:
+        bits = np.zeros(shape, dtype=np.uint16)
+        runtime.memcpy(
+            bits.ctypes.data, ptr, bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    try:
+        rng = np.random.default_rng(17)
+        heads, dim, page = 16, 256, 16
+        max_pages = 8
+        live = 58
+        tokens, start_pos = 37, 21
+        physical_tokens = max_pages * page
+        q = round_bf16(
+            (rng.standard_normal((tokens, heads, dim)) * 0.5).astype(np.float32)
+        )
+        k_raw = round_bf16(
+            (rng.standard_normal((physical_tokens, dim)) * 0.7).astype(np.float32)
+        )
+        v_raw = round_bf16(
+            (rng.standard_normal((physical_tokens, dim)) * 0.9).astype(np.float32)
+        )
+        k_codes, k_scales = quantize_e4m3_blocks(k_raw, 128)
+        v_codes, v_scales = quantize_e4m3_blocks(v_raw, 128)
+        block_table = rng.permutation(max_pages).astype(np.int32)
+        block_table_dev = upload(block_table)
+        live_dev = upload(np.array([live], dtype=np.int64))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(
+                block_table_dev, (max_pages,), DType.INT32, device
+            ),
+            live_counts=Tensor.from_handle(
+                live_dev, (1,), DType.INT64, device
+            ),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        q_dev = upload(float32_to_bf16_bits(q))
+        k_cache = upload(k_codes)
+        v_cache = upload(v_codes)
+        k_scale_dev = upload(k_scales.astype(np.float32))
+        v_scale_dev = upload(v_scales.astype(np.float32))
+        scale = float(dim ** -0.5)
+        block_shift = page.bit_length() - 1
+
+        def compare_attention(
+            q_ptr: int,
+            indices_ptr: int,
+            out_tokens: int,
+            out_start: int,
+            topk: int,
+            sparse: int,
+        ) -> np.ndarray:
+            flash_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            wmma_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            glue.mqa_flash_attention_fp8_paged(
+                q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
+                indices_ptr, flash_ptr, out_tokens, out_start, heads, dim,
+                topk, scale, sparse, spans, block_shift, max_pages,
+            )
+            glue.mqa_wmma_attention_fp8_paged(
+                q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
+                indices_ptr, wmma_ptr, out_tokens, out_start, heads, dim,
+                topk, scale, sparse, spans, block_shift, max_pages,
+            )
+            runtime.stream_synchronize(0)
+            flash = download_bf16(flash_ptr, (out_tokens, heads, dim))
+            wmma = download_bf16(wmma_ptr, (out_tokens, heads, dim))
+            diff = np.abs(flash - wmma)
+            assert float(diff.max()) <= 0.02
+            assert float(diff.mean()) <= 2e-4
+            return wmma
+
+        # Dense causal path with a non-zero prefix position and shuffled pages.
+        compare_attention(q_dev, 0, tokens, start_pos, 0, 0)
+        # Dispatch threshold: single-token dense owner below 32 tokens and the
+        # four-token dense owner at 32 with full blocks.
+        compare_attention(q_dev, 0, 31, 27, 0, 0)
+        compare_attention(q_dev, 0, 32, 26, 0, 0)
+
+        # Sparse path with a non-multiple-of-16 topk, -1 padding, and an
+        # all-invalid row that must produce zeros rather than NaN.
+        sparse_tokens, topk = 19, 37
+        indices = np.full((sparse_tokens, topk), -1, dtype=np.int32)
+        for row in range(1, sparse_tokens):
+            count = min(live, 5 + row)
+            indices[row, :count] = rng.choice(
+                live, size=count, replace=False
+            ).astype(np.int32)
+        indices_dev = upload(indices)
+        wmma_sparse = compare_attention(
+            q_dev, indices_dev, sparse_tokens, 0, topk, 1
+        )
+        assert np.all(wmma_sparse[0] == 0.0)
+        assert np.isfinite(wmma_sparse).all()
+    finally:
+        allocator.free_all()
 
 
 def test_device_indexer_topk_stable_ties_and_prefix(tmp_path: Path):
@@ -450,6 +598,195 @@ def test_device_mxfp4_kernel_matches_decoded_experts(tmp_path: Path):
         weights.free()
 
 
+def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import (
+        NemochonkHostWeights,
+        bf16_bits_to_float32,
+        float32_to_bf16_bits,
+        load_nemochonk_spec,
+        round_bf16,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.quant.mxfp import decode_mxfp4_expert
+    from hipengine.runtime.nemochonk_device import (
+        DeviceAllocator,
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(
+        pattern="ME",
+        num_experts=2,
+        experts_per_tok=2,
+        expert_hidden_dim=64,
+        expert_latent_dim=32,
+    )
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=128)
+    allocator = DeviceAllocator(runner.runtime)
+    try:
+        tokens, top_k = 41, 2
+        pairs = tokens * top_k
+        selected = np.zeros(pairs, dtype=np.int32)
+        selected[64:] = 1
+        pair_weights = np.linspace(0.25, 1.25, pairs, dtype=np.float32)
+        rng = np.random.default_rng(11)
+        x = round_bf16(
+            rng.standard_normal((tokens, spec.expert_latent_dim)).astype(np.float32) * 0.5
+        )
+        x_bits = float32_to_bf16_bits(x)
+
+        def dev(array):
+            buf = allocator.alloc(array.nbytes)
+            runner.runtime.memcpy(
+                buf, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            return buf
+
+        def host_f32(ptr, count):
+            out = np.zeros(count, dtype=np.float32)
+            runner.runtime.memcpy(
+                out.ctypes.data, ptr, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            return out
+
+        def host_bf16(ptr, count):
+            bits = np.zeros(count, dtype=np.uint16)
+            runner.runtime.memcpy(
+                bits.ctypes.data, ptr, bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            return bf16_bits_to_float32(bits)
+
+        selected_dev = dev(selected)
+        weights_dev = dev(pair_weights)
+        expert_offsets = allocator.alloc((spec.num_experts + 1) * 4)
+        sorted_tokens = allocator.alloc(pairs * 4)
+        sorted_weights = allocator.alloc(pairs * 4)
+        sorted_orig = allocator.alloc(pairs * 4)
+        chunk_expert = allocator.alloc(pairs * 4)
+        chunk_start = allocator.alloc(pairs * 4)
+        chunk_rows = allocator.alloc(pairs * 4)
+        chunk_count = allocator.alloc(4)
+        runner.glue.sort_pairs_by_expert(
+            selected_dev,
+            weights_dev,
+            pairs,
+            spec.num_experts,
+            top_k,
+            expert_offsets,
+            sorted_tokens,
+            sorted_weights,
+            sorted_orig,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            64,
+        )
+        chunk_count_host = np.zeros(1, dtype=np.int32)
+        runner.runtime.memcpy(
+            chunk_count_host.ctypes.data,
+            chunk_count,
+            4,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        assert int(chunk_count_host[0]) == 2
+        rows_host = np.zeros(pairs, dtype=np.int32)
+        runner.runtime.memcpy(
+            rows_host.ctypes.data, chunk_rows, pairs * 4, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        assert rows_host[:2].tolist() == [64, 18]
+
+        x_dev = dev(x_bits)
+        pair_hidden = allocator.alloc(pairs * spec.expert_hidden_dim * 2)
+        pair_accum = allocator.alloc(pairs * spec.expert_latent_dim * 4)
+        runner.glue.sorted_mxfp4_wmma_relu2(
+            x_dev,
+            weights.ptr("b0.expert_w1"),
+            weights.ptr("b0.expert_w1_scale"),
+            sorted_tokens,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            pair_hidden,
+            spec.expert_latent_dim,
+            spec.expert_hidden_dim,
+            spec.activation_clamp_scale,
+        )
+        runner.glue.sorted_mxfp4_wmma_accum(
+            pair_hidden,
+            weights.ptr("b0.expert_w2"),
+            weights.ptr("b0.expert_w2_scale"),
+            sorted_orig,
+            sorted_weights,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            pair_accum,
+            spec.expert_hidden_dim,
+            spec.expert_latent_dim,
+        )
+        got_hidden = host_bf16(pair_hidden, pairs * spec.expert_hidden_dim).reshape(
+            pairs, spec.expert_hidden_dim
+        )
+        got_accum = host_f32(pair_accum, pairs * spec.expert_latent_dim).reshape(
+            pairs, spec.expert_latent_dim
+        )
+
+        w1_bank, s1_bank = host.expert_bank_arrays(0, "w1")
+        w2_bank, s2_bank = host.expert_bank_arrays(0, "w2")
+        expected_hidden = np.zeros(
+            (pairs, spec.expert_hidden_dim), dtype=np.float32
+        )
+        expected_accum = np.zeros((pairs, spec.expert_latent_dim), dtype=np.float32)
+        for pair in range(pairs):
+            token = pair // top_k
+            expert = int(selected[pair])
+            w1 = round_bf16(
+                decode_mxfp4_expert(w1_bank[expert], s1_bank[expert]).astype(np.float32)
+            )
+            w2 = round_bf16(
+                decode_mxfp4_expert(w2_bank[expert], s2_bank[expert]).astype(np.float32)
+            )
+            total = round_bf16(x[token] @ w1.T)
+            clamped = spec.activation_clamp_scale * np.tanh(
+                total / spec.activation_clamp_scale
+            )
+            relu = np.maximum(clamped, 0.0)
+            expected_hidden[pair] = round_bf16(relu * relu)
+            expected_accum[pair] = pair_weights[pair] * round_bf16(
+                expected_hidden[pair] @ w2.T
+            )
+
+        hidden_rel = float(
+            np.linalg.norm(got_hidden - expected_hidden)
+            / (np.linalg.norm(expected_hidden) + 1e-8)
+        )
+        accum_rel = float(
+            np.linalg.norm(got_accum - expected_accum)
+            / (np.linalg.norm(expected_accum) + 1e-8)
+        )
+        assert hidden_rel <= 8e-3, f"hidden rel_l2={hidden_rel}"
+        assert accum_rel <= 8e-3, f"accum rel_l2={accum_rel}"
+        assert float(np.max(np.abs(got_hidden - expected_hidden))) <= 0.02
+        assert float(np.max(np.abs(got_accum - expected_accum))) <= 0.02
+        assert np.isfinite(got_hidden).all() and np.isfinite(got_accum).all()
+    finally:
+        allocator.free_all()
+        runner.close()
+        weights.free()
+
+
 def test_device_mtp_forward_matches_reference(tmp_path: Path):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
     from hipengine.loading.safetensors import load_weight_index
@@ -549,8 +886,18 @@ def test_device_mtp_sorted_moe_matches_reference_above_64_tokens(tmp_path: Path)
         reference_logits, reference_hidden = ref.mtp_forward(
             tokens, hidden, return_hidden=True
         )
-        np.testing.assert_allclose(device_logits, reference_logits, atol=3e-5, rtol=3e-5)
-        np.testing.assert_allclose(device_hidden, reference_hidden, atol=3e-5, rtol=3e-5)
+        logits_rel_l2 = float(
+            np.linalg.norm(device_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        hidden_rel_l2 = float(
+            np.linalg.norm(device_hidden - reference_hidden)
+            / (np.linalg.norm(reference_hidden) + 1e-8)
+        )
+        assert logits_rel_l2 <= 8e-3, f"MTP WMMA MoE logits rel_l2={logits_rel_l2}"
+        assert hidden_rel_l2 <= 8e-3, f"MTP WMMA MoE hidden rel_l2={hidden_rel_l2}"
+        assert float(np.max(np.abs(device_logits - reference_logits))) <= 0.02
+        assert float(np.max(np.abs(device_hidden - reference_hidden))) <= 0.02
     finally:
         mtp_runner.close()
         weights.free()
@@ -1378,6 +1725,125 @@ def test_device_argmax_and_forward_device_parity(tmp_path: Path):
         np.testing.assert_array_equal(got_mtp_hidden, mtp_host_hidden)
     finally:
         mtp_runner.close()
+        runner.close()
+        weights.free()
+
+
+def test_device_lm_head_screen_argmax_matches_exact_head(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+
+    spec, host, weights, runner = _build_runner(
+        tmp_path, "M-M*E", with_mtp=True
+    )
+    runtime = runner.runtime
+    hidden = spec.hidden_size
+    try:
+        assert runner._lm_head_screen_enabled
+        for rows in (1, 2, 3, 4, 8):
+            tokens = list(range(3, 3 + rows))
+            runner.reset()
+            logits_ptr, _ = runner.forward_device(
+                tokens, all_logits=True, exact_arithmetic=True
+            )
+            full_logits = np.stack(
+                [
+                    runner.copy_logits_row(logits_ptr, row, rows)
+                    for row in range(rows)
+                ]
+            )
+            full_ids = runner.argmax_logits(logits_ptr, rows)
+
+            runner.reset()
+            argmax_ptr, hidden_ptr = runner.forward_device(
+                tokens,
+                all_logits=True,
+                exact_arithmetic=True,
+                argmax_only=True,
+                return_hidden=True,
+            )
+            assert argmax_ptr == runner.ws["argmax_ids"]
+            screen_ids = runner.argmax_logits(argmax_ptr, rows)
+            assert screen_ids == full_ids
+
+            out_values = runner.allocator.alloc(rows * 4)
+            try:
+                runner.glue.lm_head_screen_argmax(
+                    hidden_ptr,
+                    runner.weights.ptr("lm_head"),
+                    runner.ws["screen_codes"],
+                    runner.ws["screen_scales"],
+                    runner.ws["screen_radius"],
+                    runner.ws["screen_coarse"],
+                    runner.ws["screen_seed_scores"],
+                    runner.ws["screen_seed_ids"],
+                    runner.ws["screen_cutoff"],
+                    runner.ws["screen_seed_best"],
+                    runner.ws["screen_survivors"],
+                    runner.ws["argmax_ids"],
+                    out_values,
+                    rows,
+                    hidden,
+                    spec.vocab_size,
+                )
+                runtime.stream_synchronize(0)
+                values = np.zeros(rows, dtype=np.float32)
+                runtime.memcpy(
+                    values.ctypes.data,
+                    out_values,
+                    values.nbytes,
+                    HipMemcpyKind.DEVICE_TO_HOST,
+                )
+                for row, token_id in enumerate(screen_ids):
+                    assert values[row] == full_logits[row, token_id]
+            finally:
+                runner.allocator.free(out_values)
+
+        # All-zero hidden scores tie at zero; both paths must pick token 0.
+        zero_hidden = runner.allocator.alloc(hidden * 2)
+        out_values = runner.allocator.alloc(4)
+        try:
+            runtime.memset(zero_hidden, 0, hidden * 2)
+            runner.glue.lm_head_screen_argmax(
+                zero_hidden,
+                runner.weights.ptr("lm_head"),
+                runner.ws["screen_codes"],
+                runner.ws["screen_scales"],
+                runner.ws["screen_radius"],
+                runner.ws["screen_coarse"],
+                runner.ws["screen_seed_scores"],
+                runner.ws["screen_seed_ids"],
+                runner.ws["screen_cutoff"],
+                runner.ws["screen_seed_best"],
+                runner.ws["screen_survivors"],
+                runner.ws["argmax_ids"],
+                out_values,
+                1,
+                hidden,
+                spec.vocab_size,
+            )
+            runtime.stream_synchronize(0)
+            assert runner.argmax_logits(runner.ws["argmax_ids"], 1) == [0]
+        finally:
+            runner.allocator.free(zero_hidden)
+            runner.allocator.free(out_values)
+
+        # More than eight rows deliberately falls back to the full head.
+        tokens = list(range(1, 10))
+        runner.reset()
+        logits_ptr, _ = runner.forward_device(
+            tokens, all_logits=True, exact_arithmetic=True
+        )
+        full_ids = runner.argmax_logits(logits_ptr, len(tokens))
+        runner.reset()
+        fallback_ptr, _ = runner.forward_device(
+            tokens,
+            all_logits=True,
+            exact_arithmetic=True,
+            argmax_only=True,
+        )
+        assert fallback_ptr == runner.ws["logits"]
+        assert runner.argmax_logits(fallback_ptr, len(tokens)) == full_ids
+    finally:
         runner.close()
         weights.free()
 
@@ -2455,6 +2921,19 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(
         NemochonkDeviceRunner, "forward_batch", recording_forward_batch
+    )
+    from hipengine.generation.nemochonk import NemochonkResidentModelRunner
+
+    original_cycles = NemochonkResidentModelRunner._run_speculative_cycles
+
+    def recording_cycles(self, rows, device):
+        for row in self._rows.values():
+            if getattr(row, "speculative", False) and row.finish_details is None:
+                assert not row.pending
+        return original_cycles(self, rows, device)
+
+    monkeypatch.setattr(
+        NemochonkResidentModelRunner, "_run_speculative_cycles", recording_cycles
     )
     try:
         adapter = SubmitPollTextGenerator(
@@ -4011,6 +4490,96 @@ def test_generator_resident_mtp_variable_budgets_match_ar(tmp_path: Path):
         finally:
             adapter.close()
             gen.close()
+
+
+def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypatch):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        _AdaptiveMTPDepth,
+    )
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    original_update = _AdaptiveMTPDepth.update
+
+    def force_fallback(self, accepted, budget, *, width=1):
+        original_update(self, accepted, budget, width=width)
+        if int(width) >= 4:
+            self.ar_fallback = True
+
+    monkeypatch.setattr(_AdaptiveMTPDepth, "update", force_fallback)
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=4,
+        config=EngineLoopConfig(
+            max_active_requests=4,
+            max_prefill_chunk_tokens=5,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    try:
+        prompts = tuple(
+            tuple(range(5 + row * 10, 17 + row * 10)) for row in range(4)
+        )
+        requests = [
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=10,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        ]
+        expected = [
+            adapter.generate_detailed(request)[0] for request in requests
+        ]
+        submissions = [
+            adapter.submit_speculative_detailed(request) for request in requests
+        ]
+        ticks = 0
+        while not all(
+            adapter.generation_complete(submission) for submission in submissions
+        ):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 500:
+                raise RuntimeError("resident MTP AR fallback stalled")
+        actual = [
+            adapter.take_result(submission)[0] for submission in submissions
+        ]
+        for want, got in zip(expected, actual, strict=True):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+            spec = got.telemetry.diagnostics["specdec2_mtp2"]
+            assert spec["selected_depth_histogram"].get("0") == 1
+            assert spec["ar_output_tokens_in_cycles"] == 1
+            assert spec["first_fallback_position"] is not None
+            assert spec["mtp_output_tokens"] == spec["first_fallback_position"] - 1
+            assert spec["ar_step_reason_counts"] == {
+                "adaptive_mtp_ar_fallback": 1
+            }
+    finally:
+        adapter.close()
+        gen.close()
 
 
 def test_generator_resident_mtp_sampled_processed_stops_and_context(tmp_path: Path):

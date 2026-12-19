@@ -53,6 +53,9 @@ _SYMBOL_PACK8_FP16_FP16_OUT = "hipengine_gguf_q4_k_pack8_gemv_fp16_fp16_out"
 _SYMBOL_PACK8_BF16_F32_OUT = "hipengine_gguf_q4_k_pack8_gemv_bf16_f32_out"
 _SYMBOL_PACK8_BF16_FP16_OUT = "hipengine_gguf_q4_k_pack8_gemv_bf16_fp16_out"
 _SYMBOL_PACK8_BF16_BF16_OUT = "hipengine_gguf_q4_k_pack8_gemv_bf16_bf16_out"
+_SYMBOL_PACK8_PRELOAD_BF16_BF16_OUT = (
+    "hipengine_gguf_q4_k_pack8_preload_bf16_bf16_out"
+)
 _SYMBOL_PACK8_BF16_RESIDUAL_BF16_OUT = (
     "hipengine_gguf_q4_k_pack8_gemv_bf16_residual_bf16_out"
 )
@@ -363,6 +366,57 @@ def gguf_q4_k_pack8_gemv_bf16_bf16_out(
         in_features,
         out_features,
         threads=threads,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q4_k_pack8_preload_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    scales_ptr: int,
+    mins_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Single-row pack8 decode with block-staged scales/mins; other rows fall back."""
+
+    launch_threads = 128 if threads == 0 else int(threads)
+    if rows == 1 and launch_threads == 128 and in_features <= 16384:
+        _launch_pack8(
+            _SYMBOL_PACK8_PRELOAD_BF16_BF16_OUT,
+            x_ptr,
+            qweight_ptr,
+            scales_ptr,
+            mins_ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            threads=128,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
+    gguf_q4_k_pack8_gemv_bf16_bf16_out(
+        x_ptr,
+        qweight_ptr,
+        scales_ptr,
+        mins_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        threads=launch_threads,
         stream=stream,
         library=library,
         runtime=runtime,
@@ -1681,6 +1735,7 @@ __all__ = [
     "gguf_q4_k_pack8_gemv_fp16_fp16_out",
     "gguf_q4_k_pack8_rowtile_bf16_bf16_out",
     "gguf_q4_k_pack8_exact_prefill_tile8x8_bf16_bf16_out",
+    "gguf_q4_k_pack8_preload_bf16_bf16_out",
     "gguf_q4_k_pack8_prefill_bf16_bf16_out",
     "gguf_q4_k_pack8_prefill_bf16_residual_bf16_out",
     "gguf_q4_k_pack8_prefill_bf16_f32_out",

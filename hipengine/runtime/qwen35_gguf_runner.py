@@ -467,7 +467,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_launch_policy import (
     LaunchDecisionOwner,
+    capability_variant,
     launch_decision_session,
+    production_profile_enabled,
     selected_moe_down_variant,
 )
 from hipengine.runtime.gguf_linear import (
@@ -4990,6 +4992,7 @@ class Qwen35GGUFFullStackRunner:
                 prefill_scratch = _GGUFFullAttentionPrefillScratch.allocate(self, rows=rows, runtime=runtime)
                 buffers.extend(prefill_scratch.buffers)
                 split_growth_scratch = prefill_scratch
+                route: list[str] = []
                 used_aotriton = self._run_full_attention_prefill_layer_aotriton(
                     layer_id,
                     hidden_buf.ptr,
@@ -4998,8 +5001,19 @@ class Qwen35GGUFFullStackRunner:
                     cos_table_ptr=prefill_scratch.cos_table.ptr,
                     sin_table_ptr=prefill_scratch.sin_table.ptr,
                     max_positions=rows,
+                    route_sink=route,
                 )
-                mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}" if used_aotriton else "native_gqa_bf16"
+                route_name = route[0] if route else None
+                if route_name == "aotriton":
+                    mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}"
+                elif route_name == "wmma_flash":
+                    mode = "wmma_flash_bf16_head_major"
+                elif route_name is not None and route_name.startswith("int8_"):
+                    mode = route_name
+                elif used_aotriton:
+                    mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}"
+                else:
+                    mode = "native_gqa_bf16"
             else:
                 scratch = _FullStackScratch.allocate(self, runtime=runtime)
                 buffers.extend(scratch.buffers)
@@ -5054,6 +5068,7 @@ class Qwen35GGUFFullStackRunner:
         stage_prefix: str = "prefill_full_attn",
         gpu_stage_recorder: _HipEventStageRecorder | None = None,
         verify_f32_post_norm: bool | None = None,
+        route_sink: list[str] | None = None,
     ) -> bool:
         assert self.weights is not None
         layer = self.weights.layer(layer_id)
@@ -5104,6 +5119,7 @@ class Qwen35GGUFFullStackRunner:
             capture_qk=capture_qk,
             stage_prefix=stage_prefix,
             gpu_stage_recorder=gpu_stage_recorder,
+            route_sink=route_sink,
         )
         self._run_post_attention_ffn_rows(
             layer_id,
@@ -11011,6 +11027,22 @@ def _gguf_q5_t16_selected_qwen_tile8_enabled(backend: str | None) -> bool:
     )
 
 
+def _gguf_t16_selected_q6_down_pairreuse_applies(
+    quant_key: str,
+    *,
+    x_rows: int,
+    rows: int,
+) -> bool:
+    """Whether the physical C8 Q6 pairreuse owner must take this down launch."""
+
+    return (
+        str(quant_key) == "gguf_q6_k_t16_v1"
+        and _gguf_t16_selected_q6_down_pairreuse_enabled()
+        and int(x_rows) == 64
+        and int(rows) == 64
+    )
+
+
 def _gguf_t16_selected_c1_variant(
     backend: str | None,
     quant_key: str,
@@ -11020,18 +11052,25 @@ def _gguf_t16_selected_c1_variant(
     in_features: int,
     out_features: int,
 ) -> str | None:
-    """Resolve a backend-qualified selected-expert single-token owner by shape.
+    """Resolve a backend-qualified selected-expert single-token owner.
 
     In the selected-expert path ``x_rows == rows == selected_rows`` (top_k) for a
     single token, and ``x_rows`` counts tokens only when a caller batches several
-    of them. The shape policy is the admission, not ``x_rows``: the row-to-x
-    mapping is the same one the direct selected owner uses, so this resolver only
-    requires the geometry the kernel supports.
+    of them. The row-to-x mapping is the same one the direct selected owner
+    uses, so this resolver only requires the geometry the kernel supports.
+
+    Production-only chunk8 owners are gated by the active profile owner and the
+    backend alignment capability; strict keeps the exact direct owner. The
+    physical C8 Q6 pairreuse owner takes precedence over the chunk8 policy.
     """
 
     if backend is None or int(rows) <= 0 or int(x_rows) <= 0:
         return None
     if int(rows) % int(x_rows) != 0:
+        return None
+    if _gguf_t16_selected_q6_down_pairreuse_applies(
+        str(quant_key), x_rows=x_rows, rows=rows
+    ):
         return None
     bound = selected_moe_down_variant(
         backend,
@@ -11046,13 +11085,25 @@ def _gguf_t16_selected_c1_variant(
         "GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE",
         {},
     )
-    if not isinstance(policies, Mapping):
+    if isinstance(policies, Mapping):
+        quant_policies = policies.get(str(quant_key), {})
+        if isinstance(quant_policies, Mapping):
+            variant = quant_policies.get((int(in_features), int(out_features)))
+            if isinstance(variant, str) and variant:
+                return variant
+    if not production_profile_enabled():
         return None
-    quant_policies = policies.get(str(quant_key), {})
-    if not isinstance(quant_policies, Mapping):
-        return None
-    variant = quant_policies.get((int(in_features), int(out_features)))
-    return variant if isinstance(variant, str) and variant else None
+    production_policies = backend_package_capability(
+        backend,
+        "GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES",
+        {},
+    )
+    return capability_variant(
+        production_policies,
+        str(quant_key),
+        in_features=int(in_features),
+        out_features=int(out_features),
+    )
 
 
 @contextmanager
@@ -35507,6 +35558,51 @@ def _launch_selected_raw_gguf_moe_pair_silu(
         # grid: rocprofv3 measures VGPR 200 -> 88 and LDS 1024 -> 512 at the
         # production 2048x512x8 shape, which raises the isolated leaf from
         # ~57 to ~51 us (21.1 -> 23.6 GB/s) on gfx1151.
+        variant = None
+        backend = getattr(weight_a, "backend", None)
+        if (
+            backend is not None
+            and production_profile_enabled()
+            and int(rows) > 0
+            and int(x_rows) > 0
+            and int(rows) % int(x_rows) == 0
+        ):
+            policies = backend_package_capability(
+                backend,
+                "GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES",
+                {},
+            )
+            variant = capability_variant(
+                policies,
+                str(weight_a.spec.quant_key),
+                in_features=int(in_features),
+                out_features=int(out_features),
+            )
+        if isinstance(variant, str) and variant:
+            fn = _resolve_exact_selected_moe_kernel(
+                weight_a.spec.quant_key, variant
+            )
+            if fn is not None:
+                _validate_raw_rank3_expert_weight(
+                    weight_a,
+                    num_experts=num_experts,
+                    in_features=in_features,
+                    out_features=out_features,
+                )
+                _validate_raw_rank3_expert_weight(
+                    weight_b,
+                    num_experts=num_experts,
+                    in_features=in_features,
+                    out_features=out_features,
+                )
+                selected_abi("dual_silu").call(
+                    fn,
+                    (x_ptr, selected_ptr, weight_a.allocation("tiles").tensor.ptr,
+                     weight_b.allocation("tiles").tensor.ptr, out_ptr),
+                    locals(), positional_dimensions=True,
+                    stream=stream, runtime=runtime,
+                )
+                return True
         selected_abi("dual_silu").call(
             gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out,
             (x_ptr, selected_ptr, weight_a.allocation("tiles").tensor.ptr,
@@ -35759,13 +35855,19 @@ def _launch_selected_raw_gguf_moe_linear(
     use_q8_1_input = False
     sync_stages = bool(sync_stage_timings and stage_timings is not None and stage_prefix)
     t_stage = time.perf_counter() if sync_stages else 0.0
-    selected_c1_variant = _gguf_t16_selected_c1_variant(
-        backend,
-        quant_key,
-        x_rows=x_rows,
-        rows=rows,
-        in_features=in_features,
-        out_features=out_features,
+    selected_c1_variant = (
+        None
+        if _gguf_t16_selected_q6_down_pairreuse_applies(
+            quant_key, x_rows=x_rows, rows=rows
+        )
+        else _gguf_t16_selected_c1_variant(
+            backend,
+            quant_key,
+            x_rows=x_rows,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+        )
     )
     if selected_c1_variant is not None:
         fn = _resolve_exact_selected_moe_kernel(quant_key, selected_c1_variant)
@@ -35968,9 +36070,9 @@ def _launch_selected_raw_gguf_moe_linear(
     elif quant_key == "gguf_q6_k_t16_v1":
         fn = (
             gguf_q6_k_t16_selected_pairreuse_gemv_bf16_bf16_out
-            if _gguf_t16_selected_q6_down_pairreuse_enabled()
-            and x_rows == 64
-            and rows == 64
+            if _gguf_t16_selected_q6_down_pairreuse_applies(
+                quant_key, x_rows=x_rows, rows=rows
+            )
             else gguf_q6_k_t16_selected_gemv_bf16_bf16_out
         )
     else:

@@ -407,6 +407,51 @@ def test_adaptive_mtp_depth_policy():
         low.update(1, 1)
     assert low.depth == 3
 
+    # Three-cycle window: two bad cycles keep depth 3, the third drops to 1.
+    quick = _AdaptiveMTPDepth(3, adaptive=True)
+    quick.update(2, 3)
+    quick.update(2, 3)
+    assert quick.depth == 3
+    quick.update(2, 3)
+    assert quick.depth == 1
+    for _ in range(3):
+        quick.update(1, 1)
+    assert quick.depth == 3
+
+    # Width-aware thresholds: width 2 needs >0.75, width 4 needs perfect.
+    width_two = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(3):
+        width_two.update(2, 3, width=2)
+    assert width_two.depth == 1
+    width_four = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(3):
+        width_four.update(3, 3, width=4)
+    assert width_four.depth == 3
+    for _ in range(3):
+        width_four.update(2, 3, width=4)
+    assert width_four.depth == 1
+    # Once a wider resident batch drops to depth 1 it stays there.
+    for _ in range(10):
+        width_four.update(1, 1, width=4)
+    assert width_four.depth == 1
+
+    # Widths 4-7 fall back to AR only after two depth-1 cycles stay below 90%.
+    fallback = _AdaptiveMTPDepth(3, adaptive=True)
+    fallback.update(2, 3, width=5)
+    assert fallback.depth == 1
+    fallback.update(0, 1, width=5)
+    assert not fallback.ar_fallback
+    fallback.update(1, 1, width=5)
+    assert fallback.ar_fallback
+    # High acceptance, narrow batches and width 8 never trigger AR fallback.
+    for width, accepted in ((5, 1), (3, 0), (8, 0)):
+        stable = _AdaptiveMTPDepth(3, adaptive=True)
+        stable.update(2, 3, width=width)
+        assert stable.depth == 1
+        for _ in range(4):
+            stable.update(accepted, 1, width=width)
+        assert not stable.ar_fallback
+
     fixed = _AdaptiveMTPDepth(3, adaptive=False)
     for _ in range(10):
         fixed.update(0, 3)
@@ -627,6 +672,30 @@ def test_small_row_bf16_dispatch_boundaries(monkeypatch):
     assert not device_module._prefill_skinny_rows_use_rowtile(128, 256)
     assert not device_module._prefill_skinny_rows_use_rowtile(129, 132)
 
+    assert device_module._prefill_narrow_uses_w32(64, 768)
+    assert device_module._prefill_narrow_uses_w32(512, 512)
+    assert not device_module._prefill_narrow_uses_w32(512, 768)
+    assert not device_module._prefill_narrow_uses_w32(1024, 512)
+    assert device_module._prefill_narrow_uses_w32(1024, 132)
+
+    assert device_module._prefill_w8_eligible(512, 12288)
+    assert device_module._prefill_w8_eligible(512, 1536)
+    assert device_module._prefill_w8_eligible(1024, 768)
+    assert not device_module._prefill_w8_eligible(512, 768)
+    assert not device_module._prefill_w8_eligible(1024, 3072)
+    assert not device_module._prefill_w8_eligible(512, 4608)
+
+    assert not device_module._prefill_w8_uses_256x64(512, 1536)
+    assert device_module._prefill_w8_uses_256x64(1024, 1536)
+    assert device_module._prefill_w8_uses_256x64(512, 3072)
+    assert not device_module._prefill_w8_uses_256x64(1024, 3072)
+    assert not device_module._prefill_w8_uses_256x64(512, 12288)
+
+    assert device_module._prefill_bf16_uses_256x64(256, 8192)
+    assert device_module._prefill_bf16_uses_256x64(1024, 18432)
+    assert not device_module._prefill_bf16_uses_256x64(255, 18432)
+    assert not device_module._prefill_bf16_uses_256x64(1024, 8191)
+
     assert device_module._small_rows_wmma_uses_m64(17, 3072, 1024)
     assert device_module._small_rows_wmma_uses_m64(24, 768, 4608)
     assert not device_module._small_rows_wmma_uses_m64(16, 768, 3072)
@@ -762,26 +831,30 @@ def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
     from hipengine.models.nemochonk import NEMOCHONK
     from hipengine.speculative.serving import SpeculativeMTPServingKey
 
-    artifact = Path(
-        "benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json"
+    artifacts = (
+        Path("benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json"),
+        Path("benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json"),
     )
-    payload = json.loads(artifact.read_text())
-    assert payload["schema"] == "hipengine.nemochonk.mtp_serving_evidence.v1"
-    rows = payload["rows"]
-    assert {(row["scenario"], row["width"]) for row in rows} == {
-        (scenario, width)
-        for scenario in ("all_accepted", "distinct_prompts")
-        for width in range(1, 9)
-    }
-    assert all(row["tokens_match"] for row in rows)
-    all_accepted = [
-        row for row in rows if row["scenario"] == "all_accepted"
-    ]
-    distinct = [
-        row for row in rows if row["scenario"] == "distinct_prompts"
-    ]
-    assert all(row["mtp_to_ar"] > 1.0 for row in all_accepted)
-    assert any(row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3)
+    for artifact in artifacts:
+        payload = json.loads(artifact.read_text())
+        assert payload["schema"] == "hipengine.nemochonk.mtp_serving_evidence.v1"
+        rows = payload["rows"]
+        assert {(row["scenario"], row["width"]) for row in rows} == {
+            (scenario, width)
+            for scenario in ("all_accepted", "distinct_prompts")
+            for width in range(1, 9)
+        }
+        assert all(row["tokens_match"] for row in rows)
+        all_accepted = [
+            row for row in rows if row["scenario"] == "all_accepted"
+        ]
+        distinct = [
+            row for row in rows if row["scenario"] == "distinct_prompts"
+        ]
+        assert all(row["mtp_to_ar"] > 1.0 for row in all_accepted)
+        assert any(
+            row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3
+        )
     implementation = NEMOCHONK.speculative_mtp_serving_implementations[0]
     assert implementation.automatic_eligible is False
     decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(
@@ -1139,3 +1212,67 @@ def test_generator_allows_ar_grammar_and_refuses_speculative_grammar(tmp_path: P
         assert not _greedy_device_path_allowed(forcing_request)
     finally:
         generator.close()
+
+
+def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from hipengine.generation import EngineLoopConfig
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        NemochonkResidentModelRunner,
+    )
+    from hipengine.llm import (
+        _apply_single_request_prefill_chunk_default,
+        _engine_loop_config_with_generator_defaults,
+    )
+    from hipengine.models.nemochonk import NEMOCHONK
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        assert generator.engine_loop_config_defaults == {
+            "max_prefill_chunk_tokens": 512
+        }
+        assert generator.single_request_max_prefill_chunk_tokens == 2048
+        base = EngineLoopConfig()
+        concurrent = _engine_loop_config_with_generator_defaults(base, generator)
+        assert concurrent.max_prefill_chunk_tokens == 512
+        single = _apply_single_request_prefill_chunk_default(
+            concurrent, generator, resident_capacity=1
+        )
+        assert single.max_prefill_chunk_tokens == 2048
+        assert (
+            _apply_single_request_prefill_chunk_default(
+                concurrent, generator, resident_capacity=2
+            )
+            == concurrent
+        )
+        pinned = _apply_single_request_prefill_chunk_default(
+            concurrent,
+            generator,
+            resident_capacity=1,
+            environ={"HIPENGINE_MAX_PREFILL_CHUNK_TOKENS": "256"},
+        )
+        assert pinned.max_prefill_chunk_tokens == 512
+    finally:
+        generator.close()
+
+    resident = object.__new__(NemochonkResidentModelRunner)
+    resident._prefill_chunk_size = 512
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 512
+    resident._prefill_chunk_size = 1024
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
+    resident._prefill_chunk_size = 2048
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=2048)) == 2048
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
+    resident._prefill_chunk_size = 5
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=128)) == 128
+    resident._prefill_chunk_size = 1024
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=256)) == 256

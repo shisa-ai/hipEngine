@@ -783,6 +783,164 @@ def test_qwen_q5_t16_tile8_uses_gfx1151_capability_and_peer_fallback(
     assert calls == ["tile8", "baseline"]
 
 
+def test_qwen_q6_t16_selected_down_chunk8_is_production_capability_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hipengine.runtime.gguf_launch_policy import (
+        LaunchDecisionOwner,
+        launch_decision_session,
+    )
+
+    def weight_for(in_features: int, out_features: int) -> _FakeWeight:
+        return _FakeWeight(
+            "ffn_down_exps",
+            "gguf_q6_k_t16_v1",
+            14,
+            experts=256,
+            out_features=out_features,
+            in_features=in_features,
+        )
+
+    calls: list[str] = []
+    chunk8_variant = "selected_chunk8_gemv_bf16_bf16_out"
+
+    def resolve_selected(quant_key: str, variant: str):
+        if quant_key == "gguf_q6_k_t16_v1" and variant == chunk8_variant:
+            return lambda *args, **kwargs: calls.append("chunk8")
+        return None
+
+    monkeypatch.setattr(qgr, "_resolve_exact_selected_moe_kernel", resolve_selected)
+    monkeypatch.setattr(
+        qgr,
+        "gguf_q6_k_t16_selected_gemv_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("baseline"),
+    )
+    monkeypatch.setattr(
+        qgr,
+        "gguf_q6_k_t16_selected_pairreuse_gemv_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("pairreuse"),
+    )
+    kwargs = dict(
+        num_experts=256,
+        stream=7,
+        runtime=object(),
+    )
+
+    def launch(weight, *, x_rows: int, rows: int, in_features: int, out_features: int) -> None:
+        qgr._launch_selected_raw_gguf_moe_linear(
+            weight,
+            100,
+            130,
+            150,
+            x_rows=x_rows,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            backend="hip_gfx1151",
+            **kwargs,
+        )
+
+    # Production admits any 256/16-aligned shape, not only the measured one.
+    with launch_decision_session(LaunchDecisionOwner(production=True)):
+        launch(weight_for(512, 2048), x_rows=8, rows=8, in_features=512, out_features=2048)
+        launch(weight_for(1024, 4096), x_rows=8, rows=8, in_features=1024, out_features=4096)
+        launch(weight_for(512, 2040), x_rows=8, rows=8, in_features=512, out_features=2040)
+    # Strict and unprofiled calls retain the exact direct owner.
+    with launch_decision_session(LaunchDecisionOwner(production=False)):
+        launch(weight_for(512, 2048), x_rows=8, rows=8, in_features=512, out_features=2048)
+    launch(weight_for(512, 2048), x_rows=8, rows=8, in_features=512, out_features=2048)
+
+    # The physical C8 Q6 pairreuse owner takes precedence over chunk8.
+    with launch_decision_session(LaunchDecisionOwner(production=True)), \
+            qgr._gguf_t16_selected_q6_down_pairreuse_min_rows_scope(8):
+        launch(weight_for(512, 2048), x_rows=64, rows=64, in_features=512, out_features=2048)
+
+    assert calls == [
+        "chunk8",
+        "chunk8",
+        "baseline",
+        "baseline",
+        "baseline",
+        "pairreuse",
+    ]
+
+
+def test_qwen_q4_t16_selected_dual_silu_chunk8_is_production_capability_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hipengine.runtime.gguf_launch_policy import (
+        LaunchDecisionOwner,
+        launch_decision_session,
+    )
+
+    def weight_for(in_features: int, out_features: int, ptr: int) -> _FakeWeight:
+        weight = _FakeWeight(
+            "ffn_gate_exps",
+            "gguf_q4_k_t16_v1",
+            ptr,
+            experts=256,
+            out_features=out_features,
+            in_features=in_features,
+        )
+        weight.backend = "hip_gfx1151"
+        return weight
+
+    calls: list[str] = []
+    chunk8_variant = "selected_dual_silu_chunk8_gemv_bf16_bf16_out"
+
+    def resolve_selected(quant_key: str, variant: str):
+        if quant_key == "gguf_q4_k_t16_v1" and variant == chunk8_variant:
+            return lambda *args, **kwargs: calls.append("chunk8")
+        return None
+
+    monkeypatch.setattr(qgr, "_resolve_exact_selected_moe_kernel", resolve_selected)
+    monkeypatch.setattr(
+        qgr,
+        "gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("tile8"),
+    )
+
+    def launch(
+        *,
+        x_rows: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+    ) -> None:
+        qgr._launch_selected_raw_gguf_moe_pair_silu(
+            weight_for(in_features, out_features, 12),
+            weight_for(in_features, out_features, 13),
+            100,
+            130,
+            150,
+            x_rows=x_rows,
+            rows=rows,
+            num_experts=256,
+            in_features=in_features,
+            out_features=out_features,
+            stream=7,
+            runtime=object(),
+        )
+
+    with launch_decision_session(LaunchDecisionOwner(production=True)):
+        launch(x_rows=1, rows=8, in_features=2048, out_features=512)
+        launch(x_rows=2, rows=16, in_features=4096, out_features=1024)
+        launch(x_rows=1, rows=8, in_features=2048, out_features=500)
+        launch(x_rows=3, rows=8, in_features=2048, out_features=512)
+    with launch_decision_session(LaunchDecisionOwner(production=False)):
+        launch(x_rows=1, rows=8, in_features=2048, out_features=512)
+    launch(x_rows=1, rows=8, in_features=2048, out_features=512)
+
+    assert calls == [
+        "chunk8",
+        "chunk8",
+        "tile8",
+        "tile8",
+        "tile8",
+        "tile8",
+    ]
+
+
 def test_qwen_q5_t16_tile8_gfx1100_keeps_16col_fallback_off_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

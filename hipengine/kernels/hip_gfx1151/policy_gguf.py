@@ -434,16 +434,59 @@ GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES = {
         },
     },
 }
-# Qwen3.8 P5 independently qualifies the exact same-input F32 alpha/beta pair
-# for scalar recurrent layers. Native rows and every other shape retain two
-# singleton dense-F32 projections.
-GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES = frozenset(
-    {(1, 5_120, 48, 48)}
-)
+# The same-input F32 alpha/beta pair is bit-exact to the two singleton dense-F32
+# projections and its wrapper supports rows 1-4 with arbitrary positive widths
+# (the pair requires equal output widths). Production profile owners admit it
+# by capability; strict profile owners keep the singletons, while unbound direct
+# launches retain the backend-qualified route.
+GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY = {
+    "rows_min": 1,
+    "rows_max": 4,
+    "out_features_equal": True,
+}
 # Qwen3.8's 24 standard-Q6 recurrent QKV owners and Q4 gates consume the same
 # BF16 norm row. One local128 mixed grid preserves both singleton arithmetic
 # trees while removing their serial launch boundary. Shape/backend misses and
 # native rows retain the two registered primitive projections.
+# Raw-Q5/Q6 rows==1 fixed-meta decode siblings replace the pack8 decode owner
+# after the generic raw-row rewrite when the caller keeps the default/32-thread
+# launch; explicit 64/128/256-thread callers and registry misses retain the
+# registered pack8 owner.
+# Production-only changed-arithmetic chunk8 owners. Each entry declares the
+# kernel's alignment capability, so any aligned shape in a supported family
+# inherits the owner; strict profile owners retain the exact tile8/direct
+# kernels. The Q4 dual-SiLU and Q6 down kernels regroup each eight-k chunk and
+# change the reduction order relative to their exact tile8/direct owners.
+GGUF_T16_DENSE_C1_PRODUCTION_POLICIES = {
+    "gguf_q6_k_t16_v1": {
+        "variant": "t16_gemv_chunk8_decode_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
+    },
+}
+GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES = {
+    "gguf_q6_k_t16_v1": {
+        "variant": "selected_chunk8_gemv_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
+    },
+}
+GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES = {
+    "gguf_q4_k_t16_v1": {
+        "variant": "selected_dual_silu_chunk8_gemv_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
+    },
+}
+
+GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES = {
+    ("gguf_q5_k", "pack8_gemv_decode_bf16_bf16_out"): (
+        "wave32x2_fixed_meta_gemv_decode_bf16_bf16_out"
+    ),
+    ("gguf_q6_k", "pack8_gemv_decode_bf16_bf16_out"): (
+        "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out"
+    ),
+}
 GGUF_Q6_Q4_T16_MIXED_GRID_DECODE_SHAPES = frozenset(
     {(1, 5_120, 10_240, 6_144)}
 )
@@ -1431,18 +1474,15 @@ GGUF_Q8_T16_DUAL_WMMA_PREFILL_POLICIES = {
 # (382.041 vs 392.219 tok/s), so LCP-3 conservatively inherits its 64K ceiling.
 GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
 # Dense full-chunk 256x128 LDS-staged prefill owners. The production prefill
-# session binds these shapes; strict and partial chunks keep the incumbent
-# routes. Q6_K reuses each decoded weight over measured (K, N) shapes; Q8_0
-# T16 admits dense prefill chunks on alignment capability and routes full
-# chunks to the occupancy-optimized 128x64 owner.
+# session binds these owners by kernel capability; strict and partial chunks
+# keep the incumbent routes. Q6_K admits any 256-element QK_K input alignment,
+# and Q8_0 T16 admits dense prefill chunks on alignment capability; their
+# backend wrappers choose the narrow-output occupancy owners when applicable.
 GGUF_LARGE_PREFILL_M256_POLICIES = {
     ("linear", "gguf_q6_k", "wmma_prefill_bf16_bf16_out"): {
         "variant": "wmma_m256_bf16_bf16_out",
-        "min_rows_by_shape": {
-            (512, 2048): 512,
-            (2048, 512): 512,
-            (2048, 8192): 512,
-        },
+        "min_rows": 512,
+        "in_features_align": 256,
     },
     ("linear", "gguf_q8_0_t16_v1", "t16_wmma_prefill_bf16_bf16_out"): {
         "variant": "t16_wmma_m256_bf16_bf16_out",
@@ -1564,7 +1604,7 @@ __all__ = [
     "GGUF_DENSE_BF16_WMMA_BULK_PREFILL_SHAPES",
     "GGUF_DENSE_DOWN_RESIDUAL_DECODE_POLICIES",
     "GGUF_DENSE_F32_ALPHA_BETA_CONV_DECODE_SHAPES",
-    "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
+    "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY",
     "GGUF_DENSE_PAIR_SILU_DECODE_POLICIES",
     "GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES",
     "GGUF_DENSE_PREFILL_SCRATCH_ROW_CAP_POLICIES",
@@ -1732,6 +1772,10 @@ __all__ = [
     "GGUF_Q6_PLANAR_SHARED4_144_SHAPES",
     "GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS",
     "GGUF_Q6_PREFILL_SHARED3R1_MIN_ROWS",
+    "GGUF_T16_DENSE_C1_PRODUCTION_POLICIES",
+    "GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES",
+    "GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES",
+    "GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES",
     "GGUF_Q6_Q4_T16_MIXED_GRID_DECODE_SHAPES",
     "GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES",
     "GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS",

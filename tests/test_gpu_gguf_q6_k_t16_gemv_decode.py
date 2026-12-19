@@ -22,6 +22,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     build_gguf_q6_k_t16_gemv,
+    gguf_q6_k_t16_gemv_chunk8_decode_bf16_bf16_out,
     gguf_q6_k_t16_gemv_decode_bf16_f32_out,
     gguf_q6_k_t16_gemv_decode_bf16_f32_top1_stage1,
     gguf_q6_k_t16_gemv_rowtile_bf16_f32_out,
@@ -763,6 +764,45 @@ def test_p9_h3_q6_t16_bf16_f32_matches_cpu_oracle(rows, in_features, out_feature
 
     expected = gguf_quant_gemv(x_ref, qweight, GGMLQuantizationType.Q6_K)
     np.testing.assert_allclose(actual, expected, atol=1.0e-3, rtol=5.0e-3)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+def test_q6_t16_dense_chunk8_matches_strict_decode(q6_t16_library) -> None:
+    in_features, out_features = 512, 256
+    rng = np.random.default_rng(0xC019)
+    qweight = make_q6_k_weight(out_features, in_features)
+    tiles = repack_gguf_q6_k_tile16(qweight[None, ...]).tiles
+    x = _f32_to_bf16_u16(
+        rng.normal(0.0, 0.3, size=(1, in_features)).astype(np.float32)
+    )
+
+    expected = _run_single(
+        t16_mod.gguf_q6_k_t16_gemv_decode_bf16_bf16_out,
+        x,
+        tiles,
+        1,
+        in_features,
+        out_features,
+        np.uint16,
+        q6_t16_library,
+    )
+    actual = _run_single(
+        gguf_q6_k_t16_gemv_chunk8_decode_bf16_bf16_out,
+        x,
+        tiles,
+        1,
+        in_features,
+        out_features,
+        np.uint16,
+        q6_t16_library,
+    )
+
+    np.testing.assert_allclose(
+        _bf16_u16_to_f32(actual),
+        _bf16_u16_to_f32(expected),
+        atol=1.0e-2,
+        rtol=2.0e-2,
+    )
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

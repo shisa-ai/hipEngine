@@ -136,6 +136,7 @@ def test_linear_attention_alpha_beta_f32_projection_outputs_use_dense_f32_when_a
     )
     monkeypatch.setattr(qgr, "launch_gguf_linear", linear)
     monkeypatch.setattr(layer_attn, "launch_gguf_linear", qgr.launch_gguf_linear)
+    monkeypatch.setattr(layer_attn, "launch_gguf_linear_pair", lambda *a, **k: False)
     monkeypatch.setattr(qgr, "f32_to_bf16", cast)
     monkeypatch.setattr(layer_attn, "f32_to_bf16", qgr.f32_to_bf16)
 
@@ -180,6 +181,7 @@ def test_linear_attention_alpha_beta_f32_falls_back_to_f32_singletons(
 
     monkeypatch.setattr(qgr, "launch_gguf_linear", linear)
     monkeypatch.setattr(layer_attn, "launch_gguf_linear", qgr.launch_gguf_linear)
+    monkeypatch.setattr(layer_attn, "launch_gguf_linear_pair", lambda *a, **k: False)
 
     route = _runner()._run_linear_attention_alpha_beta_rows(
         _Layer(),
@@ -215,6 +217,7 @@ def test_linear_attention_alpha_beta_uses_bf16_mirror_without_f32_input(
 
     monkeypatch.setattr(qgr, "launch_gguf_linear", linear)
     monkeypatch.setattr(layer_attn, "launch_gguf_linear", qgr.launch_gguf_linear)
+    monkeypatch.setattr(layer_attn, "launch_gguf_linear_pair", lambda *a, **k: False)
 
     route = _runner()._run_linear_attention_alpha_beta_rows(
         _Layer(),
@@ -226,7 +229,7 @@ def test_linear_attention_alpha_beta_uses_bf16_mirror_without_f32_input(
         runtime=SimpleNamespace(),
     )
 
-    assert route == "singletons"
+    assert route == "fallback"
     assert [call[1][0] for call in calls] == ["ssm_alpha", "ssm_beta"]
     assert [call[1][1] for call in calls] == [100, 100]
     assert all("activation_dtype" not in call[2] for call in calls)

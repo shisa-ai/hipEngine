@@ -202,6 +202,51 @@ def test_dense_gemv_bf16_hidden_weight_f32_output_matches_cpu_reference() -> Non
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("in_features", (1024, 1026))
+def test_dense_gemv_bf16_f32_output_vector_path_matches_cpu_reference(
+    in_features: int,
+) -> None:
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    library = build_dense_gemv(load=True)
+    rng = np.random.default_rng(0xBF16 + in_features)
+    x_bits = float_array_to_bf16_bits(
+        (rng.standard_normal((1, in_features), dtype=np.float32) * 0.125).astype(np.float32)
+    )
+    weight_bits = float_array_to_bf16_bits(
+        (rng.standard_normal((3, in_features), dtype=np.float32) * 0.0625).astype(np.float32)
+    )
+    out = np.empty((1, 3), dtype=np.float32)
+    buffers = []
+    try:
+        dx = malloc(x_bits.nbytes, runtime=runtime)
+        dw = malloc(weight_bits.nbytes, runtime=runtime)
+        dout = malloc(out.nbytes, runtime=runtime)
+        buffers.extend((dx, dw, dout))
+        copy_host_to_device(dx, host_array_ptr(x_bits), runtime=runtime)
+        copy_host_to_device(dw, host_array_ptr(weight_bits), runtime=runtime)
+        dense_gemv_bf16_f32_out(
+            dx.ptr,
+            dw.ptr,
+            dout.ptr,
+            rows=1,
+            in_features=in_features,
+            out_features=3,
+            threads=128,
+            library=library,
+            runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(out), dout, runtime=runtime)
+    finally:
+        for buf in reversed(buffers):
+            free(buf, runtime=runtime)
+    expected = bf16_to_float32(x_bits) @ bf16_to_float32(weight_bits).T
+    np.testing.assert_allclose(out, expected, rtol=2e-6, atol=2e-6)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 def test_dense_gemv_f32_hidden_bf16_weight_f32_output_matches_cpu_reference() -> None:
     from hipengine.core.hip import get_hip_runtime
 

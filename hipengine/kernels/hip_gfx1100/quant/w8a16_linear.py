@@ -17,6 +17,8 @@ _SYMBOL_BF16_LOWP = "hipengine_w8a16_linear_bf16_lowp_out"
 _SYMBOL_BF16_ROWTILE4 = "hipengine_w8a16_rowtile4_out_bf16"
 _SYMBOL_BF16_ROWTILE8 = "hipengine_w8a16_rowtile8_out_bf16"
 _SYMBOL_BF16_ROWTILE16 = "hipengine_w8a16_rowtile16_out_bf16"
+_SYMBOL_BF16_PREFILL_WMMA128 = "hipengine_w8a16_prefill_wmma128_out_bf16"
+_SYMBOL_BF16_PREFILL_WMMA256X64 = "hipengine_w8a16_prefill_wmma256x64_out_bf16"
 _SYMBOL_FP16_LOWP = "hipengine_w8a16_linear_fp16_lowp_out"
 _SYMBOL_SHARED_GATE_UP_SILU_FP16 = "hipengine_w8a16_shared_gate_up_silu_fp16"
 _SYMBOL_SHARED_GATE_UP_SILU_FP16_TOKEN_TILE2 = "hipengine_w8a16_shared_gate_up_silu_fp16_token_tile2"
@@ -263,6 +265,76 @@ def w8a16_rowtile16_out_bf16(
         hidden_size,
         out_features,
         threads=128,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def w8a16_prefill_wmma128_out_bf16(
+    hidden_ptr: int,
+    weight_ptr: int,
+    weight_scale_ptr: int,
+    out_ptr: int,
+    rows: int,
+    hidden_size: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch BF16-input, INT8-weight prefill WMMA (128x64) with BF16 output."""
+
+    if rows <= 0 or hidden_size <= 0 or out_features <= 0:
+        raise ValueError("rows, hidden_size and out_features must be positive")
+    if hidden_size % 32 != 0:
+        raise ValueError("hidden_size must be divisible by 32 for prefill WMMA")
+    _launch(
+        _SYMBOL_BF16_PREFILL_WMMA128,
+        hidden_ptr,
+        weight_ptr,
+        weight_scale_ptr,
+        out_ptr,
+        rows,
+        hidden_size,
+        out_features,
+        threads=128,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def w8a16_prefill_wmma256x64_out_bf16(
+    hidden_ptr: int,
+    weight_ptr: int,
+    weight_scale_ptr: int,
+    out_ptr: int,
+    rows: int,
+    hidden_size: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch BF16-input, INT8-weight prefill WMMA (256x64) with BF16 output."""
+
+    if rows <= 0 or hidden_size <= 0 or out_features <= 0:
+        raise ValueError("rows, hidden_size and out_features must be positive")
+    if hidden_size % 32 != 0:
+        raise ValueError("hidden_size must be divisible by 32 for prefill WMMA")
+    _launch(
+        _SYMBOL_BF16_PREFILL_WMMA256X64,
+        hidden_ptr,
+        weight_ptr,
+        weight_scale_ptr,
+        out_ptr,
+        rows,
+        hidden_size,
+        out_features,
+        threads=256,
         stream=stream,
         library=library,
         runtime=runtime,
