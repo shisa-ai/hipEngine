@@ -823,14 +823,26 @@ __device__ inline void qwen35_router_reduce_row_f32w(
   float acc = 0.0f;
   const int64_t vec_stride = blockDim.x * 8;
   for (int64_t k = tid * 8; k + 7 < hidden_size; k += vec_stride) {
-    acc += scalar_to_float_qwen35(hidden[k + 0]) * weight_row[k + 0];
-    acc += scalar_to_float_qwen35(hidden[k + 1]) * weight_row[k + 1];
-    acc += scalar_to_float_qwen35(hidden[k + 2]) * weight_row[k + 2];
-    acc += scalar_to_float_qwen35(hidden[k + 3]) * weight_row[k + 3];
-    acc += scalar_to_float_qwen35(hidden[k + 4]) * weight_row[k + 4];
-    acc += scalar_to_float_qwen35(hidden[k + 5]) * weight_row[k + 5];
-    acc += scalar_to_float_qwen35(hidden[k + 6]) * weight_row[k + 6];
-    acc += scalar_to_float_qwen35(hidden[k + 7]) * weight_row[k + 7];
+    const uint4 h4 = *reinterpret_cast<const uint4*>(hidden + k);
+    const float4 w0 = *reinterpret_cast<const float4*>(weight_row + k);
+    const float4 w1 = *reinterpret_cast<const float4*>(weight_row + k + 4);
+    const uint32_t hw[4] = {h4.x, h4.y, h4.z, h4.w};
+    const float h0 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[0]));
+    const float h1 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[0] >> 16));
+    const float h2 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[1]));
+    const float h3 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[1] >> 16));
+    const float h4v = scalar_to_float_qwen35(static_cast<uint16_t>(hw[2]));
+    const float h5 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[2] >> 16));
+    const float h6 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[3]));
+    const float h7 = scalar_to_float_qwen35(static_cast<uint16_t>(hw[3] >> 16));
+    acc += h0 * w0.x;
+    acc += h1 * w0.y;
+    acc += h2 * w0.z;
+    acc += h3 * w0.w;
+    acc += h4v * w1.x;
+    acc += h5 * w1.y;
+    acc += h6 * w1.z;
+    acc += h7 * w1.w;
   }
   for (int64_t k = (hidden_size & ~7) + tid; k < hidden_size; k += blockDim.x) {
     acc += scalar_to_float_qwen35(hidden[k]) * weight_row[k];

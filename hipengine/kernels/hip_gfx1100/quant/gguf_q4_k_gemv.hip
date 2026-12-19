@@ -1900,43 +1900,51 @@ __global__ void gguf_q4_k_pack8_prefill_out_kernel(
     const int64_t group32 = k_base >> 5;
     const float* __restrict__ scale_ptr = scales + group32 * out_features + out_col;
     const float* __restrict__ min_ptr = mins + group32 * out_features + out_col;
-    const float s0 = scale_ptr[0];
-    const float s1 = scale_ptr[1];
-    const float s2 = scale_ptr[2];
-    const float s3 = scale_ptr[3];
-    const float s4 = scale_ptr[4];
-    const float s5 = scale_ptr[5];
-    const float s6 = scale_ptr[6];
-    const float s7 = scale_ptr[7];
-    const float m0 = min_ptr[0];
-    const float m1 = min_ptr[1];
-    const float m2 = min_ptr[2];
-    const float m3 = min_ptr[3];
-    const float m4 = min_ptr[4];
-    const float m5 = min_ptr[5];
-    const float m6 = min_ptr[6];
-    const float m7 = min_ptr[7];
+    const uint4 qw0 = *reinterpret_cast<const uint4*>(qweight + qw_base + k_base);
+    const uint4 qw1 = *reinterpret_cast<const uint4*>(qweight + qw_base + k_base + 4);
+    const float4 sf0 = *reinterpret_cast<const float4*>(scale_ptr);
+    const float4 sf1 = *reinterpret_cast<const float4*>(scale_ptr + 4);
+    const float4 mf0 = *reinterpret_cast<const float4*>(min_ptr);
+    const float4 mf1 = *reinterpret_cast<const float4*>(min_ptr + 4);
+    const uint32_t pw[8] = {qw0.x, qw0.y, qw0.z, qw0.w,
+                            qw1.x, qw1.y, qw1.z, qw1.w};
+    const float sv[8] = {sf0.x, sf0.y, sf0.z, sf0.w,
+                         sf1.x, sf1.y, sf1.z, sf1.w};
+    const float mv[8] = {mf0.x, mf0.y, mf0.z, mf0.w,
+                         mf1.x, mf1.y, mf1.z, mf1.w};
+    float xv8[8];
+    if constexpr (sizeof(scalar_t) == 2) {
+      const uint4 xr = *reinterpret_cast<const uint4*>(x + x_base + k_base);
+      const scalar_t* xs = reinterpret_cast<const scalar_t*>(&xr);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) xv8[j] = scalar_to_float<scalar_t>(xs[j]);
+    } else {
+      const float4 xf0 = *reinterpret_cast<const float4*>(x + x_base + k_base);
+      const float4 xf1 = *reinterpret_cast<const float4*>(x + x_base + k_base + 4);
+      xv8[0] = xf0.x; xv8[1] = xf0.y; xv8[2] = xf0.z; xv8[3] = xf0.w;
+      xv8[4] = xf1.x; xv8[5] = xf1.y; xv8[6] = xf1.z; xv8[7] = xf1.w;
+    }
 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float xv = scalar_to_float<scalar_t>(x[x_base + k_base + j]);
-      const uint32_t pw = static_cast<uint32_t>(qweight[qw_base + k_base + j]);
-      const float q0 = static_cast<float>((pw >> pack8_shift_for_lane(0)) & 0x0Fu);
-      const float q1 = static_cast<float>((pw >> pack8_shift_for_lane(1)) & 0x0Fu);
-      const float q2 = static_cast<float>((pw >> pack8_shift_for_lane(2)) & 0x0Fu);
-      const float q3 = static_cast<float>((pw >> pack8_shift_for_lane(3)) & 0x0Fu);
-      const float q4 = static_cast<float>((pw >> pack8_shift_for_lane(4)) & 0x0Fu);
-      const float q5 = static_cast<float>((pw >> pack8_shift_for_lane(5)) & 0x0Fu);
-      const float q6 = static_cast<float>((pw >> pack8_shift_for_lane(6)) & 0x0Fu);
-      const float q7 = static_cast<float>((pw >> pack8_shift_for_lane(7)) & 0x0Fu);
-      acc0 = fmaf(xv, q0 * s0 - m0, acc0);
-      acc1 = fmaf(xv, q1 * s1 - m1, acc1);
-      acc2 = fmaf(xv, q2 * s2 - m2, acc2);
-      acc3 = fmaf(xv, q3 * s3 - m3, acc3);
-      acc4 = fmaf(xv, q4 * s4 - m4, acc4);
-      acc5 = fmaf(xv, q5 * s5 - m5, acc5);
-      acc6 = fmaf(xv, q6 * s6 - m6, acc6);
-      acc7 = fmaf(xv, q7 * s7 - m7, acc7);
+      const float xv = xv8[j];
+      const uint32_t pwj = pw[j];
+      const float q0 = static_cast<float>((pwj >> pack8_shift_for_lane(0)) & 0x0Fu);
+      const float q1 = static_cast<float>((pwj >> pack8_shift_for_lane(1)) & 0x0Fu);
+      const float q2 = static_cast<float>((pwj >> pack8_shift_for_lane(2)) & 0x0Fu);
+      const float q3 = static_cast<float>((pwj >> pack8_shift_for_lane(3)) & 0x0Fu);
+      const float q4 = static_cast<float>((pwj >> pack8_shift_for_lane(4)) & 0x0Fu);
+      const float q5 = static_cast<float>((pwj >> pack8_shift_for_lane(5)) & 0x0Fu);
+      const float q6 = static_cast<float>((pwj >> pack8_shift_for_lane(6)) & 0x0Fu);
+      const float q7 = static_cast<float>((pwj >> pack8_shift_for_lane(7)) & 0x0Fu);
+      acc0 = fmaf(xv, q0 * sv[0] - mv[0], acc0);
+      acc1 = fmaf(xv, q1 * sv[1] - mv[1], acc1);
+      acc2 = fmaf(xv, q2 * sv[2] - mv[2], acc2);
+      acc3 = fmaf(xv, q3 * sv[3] - mv[3], acc3);
+      acc4 = fmaf(xv, q4 * sv[4] - mv[4], acc4);
+      acc5 = fmaf(xv, q5 * sv[5] - mv[5], acc5);
+      acc6 = fmaf(xv, q6 * sv[6] - mv[6], acc6);
+      acc7 = fmaf(xv, q7 * sv[7] - mv[7], acc7);
     }
   }
 

@@ -15,6 +15,7 @@
 namespace {
 
 using half_t = _Float16;
+typedef half_t __attribute__((ext_vector_type(16))) half16_t;
 
 constexpr int Q8_0_BLOCK = 32;
 constexpr int T16_COLS = 16;
@@ -121,16 +122,16 @@ __global__ __launch_bounds__(128, 4) void q8_0_t16_gemv_kernel(
     const int lane = static_cast<int>(k & (Q8_0_BLOCK - 1));
     const uint8_t* __restrict__ tile =
         tiles + (static_cast<int64_t>(out_tile) * blocks_per_row + block_idx) * T16_BLOCK_BYTES;
-    const int8_t* __restrict__ q = reinterpret_cast<const int8_t*>(tile + T16_D_BYTES + lane * T16_COLS);
+    const half16_t d_h = *reinterpret_cast<const half16_t*>(tile);
+    const uint4 qv = *reinterpret_cast<const uint4*>(tile + T16_D_BYTES + lane * T16_COLS);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
-    float d[T16_COLS];
 #pragma unroll
     for (int col = 0; col < T16_COLS; ++col) {
-      d[col] = fp16_bytes_to_float(tile + col * 2);
-    }
-#pragma unroll
-    for (int col = 0; col < T16_COLS; ++col) {
-      acc[col] += xv * (d[col] * static_cast<float>(q[col]));
+      const float d = static_cast<float>(d_h[col]);
+      const int8_t q_col = static_cast<int8_t>(
+          (qw[col >> 2] >> ((col & 3) * 8)) & 0xFFu);
+      acc[col] += xv * (d * static_cast<float>(q_col));
     }
   }
 
@@ -363,17 +364,16 @@ __global__ __launch_bounds__(1024, 1) void q8_0_t16_dual_split_gemv_kernel(
       const int64_t k = block_idx * Q8_0_BLOCK + lane;
       const uint8_t* __restrict__ tile =
           tiles + (static_cast<int64_t>(local_tile) * blocks_per_row + block_idx) * T16_BLOCK_BYTES;
-      const int8_t* __restrict__ q =
-          reinterpret_cast<const int8_t*>(tile + T16_D_BYTES + lane * T16_COLS);
+      const half16_t d_h = *reinterpret_cast<const half16_t*>(tile);
+      const uint4 qv = *reinterpret_cast<const uint4*>(tile + T16_D_BYTES + lane * T16_COLS);
+      const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
       const float xv = scalar_to_float<scalar_t>(x_row[k]);
-      float d[T16_COLS];
 #pragma unroll
       for (int col = 0; col < T16_COLS; ++col) {
-        d[col] = fp16_bytes_to_float(tile + col * 2);
-      }
-#pragma unroll
-      for (int col = 0; col < T16_COLS; ++col) {
-        acc[col] += xv * (d[col] * static_cast<float>(q[col]));
+        const float d = static_cast<float>(d_h[col]);
+        const int8_t q_col = static_cast<int8_t>(
+            (qw[col >> 2] >> ((col & 3) * 8)) & 0xFFu);
+        acc[col] += xv * (d * static_cast<float>(q_col));
       }
     }
   } else {
@@ -382,17 +382,16 @@ __global__ __launch_bounds__(1024, 1) void q8_0_t16_dual_split_gemv_kernel(
       const int lane = static_cast<int>(k & (Q8_0_BLOCK - 1));
       const uint8_t* __restrict__ tile =
           tiles + (static_cast<int64_t>(local_tile) * blocks_per_row + block_idx) * T16_BLOCK_BYTES;
-      const int8_t* __restrict__ q =
-          reinterpret_cast<const int8_t*>(tile + T16_D_BYTES + lane * T16_COLS);
+      const half16_t d_h = *reinterpret_cast<const half16_t*>(tile);
+      const uint4 qv = *reinterpret_cast<const uint4*>(tile + T16_D_BYTES + lane * T16_COLS);
+      const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
       const float xv = scalar_to_float<scalar_t>(x_row[k]);
-      float d[T16_COLS];
 #pragma unroll
       for (int col = 0; col < T16_COLS; ++col) {
-        d[col] = fp16_bytes_to_float(tile + col * 2);
-      }
-#pragma unroll
-      for (int col = 0; col < T16_COLS; ++col) {
-        acc[col] += xv * (d[col] * static_cast<float>(q[col]));
+        const float d = static_cast<float>(d_h[col]);
+        const int8_t q_col = static_cast<int8_t>(
+            (qw[col >> 2] >> ((col & 3) * 8)) & 0xFFu);
+        acc[col] += xv * (d * static_cast<float>(q_col));
       }
     }
   }

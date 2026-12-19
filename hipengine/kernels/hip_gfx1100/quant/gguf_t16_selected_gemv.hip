@@ -5779,15 +5779,25 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
             }
           }
         } else {
+          const uint4 sc = *reinterpret_cast<const uint4*>(
+              tile + Q6_T16_SCALE_OFFSET + g16 * T16_COLS);
+          const uint64_t ql = *reinterpret_cast<const uint64_t*>(
+              tile + Q6_T16_QL_OFFSET + k_in_block * (T16_COLS / 2));
+          const uint32_t qh = *reinterpret_cast<const uint32_t*>(
+              tile + Q6_T16_QH_OFFSET + k_in_block * (T16_COLS / 4));
+          const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
 #pragma unroll
           for (int col = 0; col < T16_COLS; ++col) {
             const float d = fp16_bytes_to_float(
                 tile + Q6_T16_D_OFFSET + col * 2);
+            const int scale_i = static_cast<int>(static_cast<int8_t>(
+                sw[col >> 2] >> ((col & 3) * 8)));
             const float scale =
-                d * static_cast<float>(
-                        scales[g16 * T16_COLS + col]);
-            const float q = static_cast<float>(
-                t16_q6_quant(tile, k_in_block, col));
+                d * static_cast<float>(scale_i);
+            const int q_i = static_cast<int>(
+                ((ql >> (col * 4)) & 0x0Fu) |
+                (((qh >> (col * 2)) & 0x03u) << 4)) - 32;
+            const float q = static_cast<float>(q_i);
             acc[col] += xv * (scale * q);
           }
         }

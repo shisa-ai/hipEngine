@@ -303,17 +303,32 @@ __global__ __launch_bounds__(128, 4) void q6_k_t16_gemv_kernel(
   for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
     const uint8_t* __restrict__ tile =
         tiles + (out_tile * blocks_per_row + blk) * Q6_T16_BLOCK_BYTES;
+    const half16_t d_h =
+        *reinterpret_cast<const half16_t*>(tile + Q6_T16_D_OFFSET);
+    float d_col[T16_COLS];
+#pragma unroll
+    for (int col = 0; col < T16_COLS; ++col) {
+      d_col[col] = static_cast<float>(d_h[col]);
+    }
     const int64_t k_base = blk * QK_K;
     for (int k_in_block = tid; k_in_block < QK_K; k_in_block += blockDim.x) {
       const int g16 = k_in_block >> 4;
-      const int8_t* __restrict__ scales = reinterpret_cast<const int8_t*>(tile + Q6_T16_SCALE_OFFSET);
+      const uint4 sc = *reinterpret_cast<const uint4*>(
+          tile + Q6_T16_SCALE_OFFSET + g16 * T16_COLS);
+      const uint64_t ql = *reinterpret_cast<const uint64_t*>(
+          tile + Q6_T16_QL_OFFSET + k_in_block * (T16_COLS / 2));
+      const uint32_t qh = *reinterpret_cast<const uint32_t*>(
+          tile + Q6_T16_QH_OFFSET + k_in_block * (T16_COLS / 4));
+      const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
       const float xv = scalar_to_float<scalar_t>(x_row[k_base + k_in_block]);
 #pragma unroll
       for (int col = 0; col < T16_COLS; ++col) {
-        const float d = fp16_bytes_to_float(tile + Q6_T16_D_OFFSET + col * 2);
-        const int scale_i = static_cast<int>(scales[g16 * T16_COLS + col]);
-        const int q_i = t16_q6_quant(tile, k_in_block, col);
-        acc[col] += xv * (d * static_cast<float>(scale_i * q_i));
+        const int scale_i = static_cast<int>(static_cast<int8_t>(
+            (sw[col >> 2] >> ((col & 3) * 8)) & 0xFFu));
+        const int q_i = static_cast<int>(
+            ((ql >> (col * 4)) & 0x0Fu) |
+            (((qh >> (col * 2)) & 0x03u) << 4)) - 32;
+        acc[col] += xv * (d_col[col] * static_cast<float>(scale_i * q_i));
       }
     }
   }
