@@ -365,7 +365,10 @@ owns timestamp/quarantine stress controls. `pm4_stateful_local` is already
 rejected: canonical `pm4` uses stateful registers with local dependencies.
 The transport selector remains the supported explicit rollback interface in
 `hipengine/core/pm4/transport.py`; do not delete these distinct comparisons as
-unused aliases.
+unused aliases. Muse Glimmer on gfx1151 also needs HIP graphs as the strict
+reference, for short initial requests, and when native graph inspection rejects
+a capture. Keep the `hipgraph` rollback until the native path covers these
+cases and another independent reference can isolate submission regressions.
 
 Done when: resolve the recorded ROCm/ROCm#6529 lifecycle investigation on
 gfx1100 and validate public automatic/explicit transport, rebuild, cancellation,

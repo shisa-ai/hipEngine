@@ -174,6 +174,7 @@ def register_builtin_generators() -> None:
     from hipengine.generation.inkling2_gguf import register_inkling2_gguf_profiles
     from hipengine.generation.inkling2_mini_gfx1100 import register_inkling2_gfx1100_profiles
     from hipengine.generation.llama_dense_profiles import register_llama_dense_profiles
+    from hipengine.generation.muse_glimmer_gguf import register_muse_glimmer_profiles
     from hipengine.generation.qwen35_dense_gfx1100_profiles import (
         register_qwen36_dense_gguf_gfx1100_profiles,
     )
@@ -196,6 +197,7 @@ def register_builtin_generators() -> None:
     register_inkling2_gfx1100_profiles()
     register_inkling2_gguf_profiles()
     register_llama_dense_profiles()
+    register_muse_glimmer_profiles()
     register_qwen36_dense_gguf_gfx1100_profiles()
     register_qwen36_moe_gguf_gfx1100_profiles()
     register_qwen36_gguf_gfx1151_profiles()

@@ -1,0 +1,165 @@
+"""Budget, overrides and ownership for Muse's resident decode graph."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from hipengine.core.pm4 import transport
+from hipengine.core.pm4.errors import Pm4InspectionError
+from hipengine.execution_profiles import resolve_default_execution_profile, resolve_runtime_profile
+from hipengine.generation import register_builtin_generators
+from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession as Session
+
+
+def test_muse_plans_change_submission_not_arithmetic():
+    register_builtin_generators()
+    identity = dict(model='muse_glimmer_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    assert resolve_default_execution_profile(**identity).value == 'production'
+    plans = [resolve_runtime_profile(**identity, profile=p) for p in ('strict', 'production', 'fast')]
+    assert [p.manifest['graph_policy'] for p in plans] == [
+        'hipgraph', 'pm4_min32', 'pm4_min32']
+    for p in plans:
+        assert not p.fell_back_to_strict
+        assert p.manifest['selections'][0]['selected_variant'] == 'muse_glimmer_shared'
+        assert p.strict_manifest_sha256 == plans[0].manifest_sha256
+    identity['backend'] = 'hip_gfx1100'
+    assert resolve_default_execution_profile(**identity) is None
+
+
+def _session(monkeypatch, *, override=None, policy='pm4_min32'):
+    if override is None:
+        monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
+    else:
+        monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', override)
+    s = object.__new__(Session)
+    s.backend = 'hip_gfx1151'
+    s.runtime = Mock()
+    s.runtime.graph_instantiate.return_value = 19
+    s._length = 1024
+    s._graph_stream = 1
+    s._attn_split_cfg = (64, 16)
+    s._configure_decode_graph(policy)
+    return s
+
+
+@pytest.mark.parametrize('length,steps,native', [
+    (50, 31, False), (50, 32, True), (50, 127, True),
+    (2018, 80, False), (2017, 80, True), (2048, 32, False),
+])
+def test_budget_ends_at_split_change(monkeypatch, length, steps, native):
+    s = _session(monkeypatch)
+    s._length = length
+    assert s._want_native(steps) is native
+    s._attn_split_cfg = (64, 64)  # full mode stays sticky across shorter prompts
+    assert s._want_native(steps) is (steps >= 32)
+
+
+def test_upgrade_keeps_capture_and_queue_until_session_close(monkeypatch):
+    s = _session(monkeypatch)
+    context = Mock()
+    native = SimpleNamespace(name='pm4', close=Mock())
+    context.instantiate.return_value = native
+    factory = Mock(return_value=context)
+    monkeypatch.setattr(transport, 'create_graph_submission_context', factory)
+    s._bind_decode_graph(17, 8)
+    hip = s._graph_exec
+    assert hip.name == 'hipgraph' and not factory.called and not s.runtime.graph_destroy.called
+    assert s._ensure_decode_graph(10) is hip
+    assert s._ensure_decode_graph(33) is native
+    assert hip.closed and s._ensure_decode_graph(1) is native
+    s.runtime.graph_destroy.assert_called_once_with(17)
+    s._length = 2049
+    s._cross_attn_split_threshold()
+    native.close.assert_called_once()
+    assert not context.close.called and not s._graph_exec
+    s._bind_decode_graph(27, 64)
+    assert context.instantiate.call_count == 2 and factory.call_count == 1
+    assert s._graph_exec is native
+
+
+def test_hip_instantiate_failure_releases_capture_and_records_eager_fallback(monkeypatch):
+    s = _session(monkeypatch)
+    s.runtime.graph_instantiate.side_effect = RuntimeError('capture not supported')
+    s._bind_decode_graph(17, 8)
+    assert s._graph_failed and s._graph_fallback == 'capture not supported'
+    assert not s._pending_graph and s._ensure_decode_graph(33) is None
+    s.runtime.graph_destroy.assert_called_once_with(17)
+
+
+def test_unknown_transport_is_not_a_policy(monkeypatch):
+    with pytest.raises(transport.MissingSubmissionTransportError):
+        _session(monkeypatch, override='auto')
+
+
+def test_failed_launch_never_retries_or_publishes_state(monkeypatch):
+    s = _session(monkeypatch)
+    s._closed = False
+    s._g_staging = object()
+    s._g_staging_host = np.zeros(3, dtype=np.int64)
+    monkeypatch.setattr('hipengine.runtime.muse_glimmer.copy_host_array_to_device', Mock())
+    graph = SimpleNamespace(launch=Mock(side_effect=RuntimeError('queue failure')))
+    with pytest.raises(RuntimeError, match='queue failure'):
+        s._decode_step_graph(graph, 33)
+    with pytest.raises(RuntimeError, match='close'):
+        s.reset()
+    graph.launch.assert_called_once()
+    assert not any(s.decode_launches.values()) and s._length == 1024
+    assert not s.runtime.graph_launch.called
+
+
+def test_skip_native_and_drop_pending_graph_on_mode_change(monkeypatch):
+    s = _session(monkeypatch)
+    s._bind_decode_graph(17, 4)
+    s._length = 2049
+    s._cross_attn_split_threshold()
+    s.runtime.graph_exec_destroy.assert_called_once_with(19)
+    s.runtime.graph_destroy.assert_called_once_with(17)
+    assert not s._graph_exec and not s._pending_graph
+
+
+@pytest.mark.parametrize('policy,override', [
+    ('hipgraph', None), ('hipgraph', 'pm4'), ('pm4_min32', 'hipgraph'),
+])
+def test_strict_and_rollback_keep_hip(monkeypatch, policy, override):
+    s = _session(monkeypatch, policy=policy, override=override)
+    s._bind_decode_graph(17, 4096)
+    assert s._graph_exec.name == 'hipgraph' and not s._pending_graph
+    s.runtime.graph_destroy.assert_called_once_with(17)
+
+
+def test_failed_upgrade_keeps_working_hip_submission_without_retry(monkeypatch):
+    s = _session(monkeypatch)
+    s._bind_decode_graph(17, 4)
+    original = s._graph_exec
+    context = Mock()
+    context.instantiate.side_effect = Pm4InspectionError('scratch required')
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=context))
+    for budget in (32, 80):
+        assert s._ensure_decode_graph(budget) is original
+    assert not original.closed and not s._pending_graph
+    assert s.decode_graph_stats(s.decode_launches)['fallback'] == 'scratch required'
+    context.instantiate.assert_called_once()
+    s.runtime.graph_destroy.assert_called_once_with(17)
+    s.runtime.graph_instantiate.assert_called_once_with(17)
+    s._release_decode_graph()
+    assert original.closed
+    s.runtime.graph_exec_destroy.assert_called_once_with(19)
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_only_implicit_native_can_fall_back_before_launch(monkeypatch, explicit):
+    s = _session(monkeypatch, override='pm4' if explicit else None)
+    context = Mock()
+    context.instantiate.side_effect = Pm4InspectionError('scratch required')
+    monkeypatch.setattr(transport, 'create_graph_submission_context', Mock(return_value=context))
+    if explicit:
+        with pytest.raises(Pm4InspectionError, match='scratch'):
+            s._bind_decode_graph(17, 1)
+        assert not s.runtime.graph_instantiate.called
+    else:
+        s._bind_decode_graph(17, 100)
+        assert s._graph_exec.name == 'hipgraph' and 'scratch' in s._graph_fallback
+        assert not s._pending_graph
+    s.runtime.graph_destroy.assert_called_once_with(17)

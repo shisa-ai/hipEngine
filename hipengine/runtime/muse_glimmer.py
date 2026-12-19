@@ -1,4 +1,4 @@
-"""Muse Glimmer resident text session on gfx11 (bring-up, eager).
+"""Muse Glimmer resident text session on gfx11.
 
 Composes registered kernels only -- no model branches in dispatch. The layer
 dataflow mirrors ``hipengine.kernels.cpu_reference.muse_glimmer`` stage for
@@ -22,7 +22,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+from subprocess import CalledProcessError
 from typing import Callable, Sequence
 
 import numpy as np
@@ -51,7 +53,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_grouped_gemv import (
     Q6_HOISTED_VARIANT,
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.kernels.backends import backend_package_capability
+from hipengine.kernels.backends import backend_package_capability, hip_target_arch_for_backend
 from hipengine.loading.muse_glimmer_gguf import MuseGlimmerLoadedWeights
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (
@@ -114,12 +116,14 @@ class MuseGlimmerResidentSession:
         *,
         max_context: int,
         prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
+        graph_policy: str = 'hipgraph',
         runtime: HipRuntime | None = None,
     ) -> None:
         self.runtime = runtime or get_hip_runtime()
         self.loaded = loaded
         self.config = loaded.config
         self.backend = loaded.backend
+        self._configure_decode_graph(graph_policy)
         waves = backend_package_capability(
             self.backend, "MUSE_GLIMMER_DECODE_GEMV_WAVES", None
         )
@@ -330,9 +334,10 @@ class MuseGlimmerResidentSession:
         ))
         for stream in streams:
             rt.stream_synchronize(stream)
-        if getattr(self, "_graph_exec", 0):
-            rt.graph_exec_destroy(self._graph_exec)
-            self._graph_exec = 0
+        self._release_decode_graph()
+        if self._graph_context is not None:
+            self._graph_context.close()
+            self._graph_context = None
         cache = getattr(self, "_verify_graph_exec", None)
         if cache:
             for graph_exec in cache.values():
@@ -356,6 +361,8 @@ class MuseGlimmerResidentSession:
     def _require_open(self) -> None:
         if self._closed:
             raise RuntimeError("the Muse Glimmer resident session is closed")
+        if getattr(self, '_decode_poisoned', False):
+            raise RuntimeError('decode submission failed; close the resident session')
 
     # -- forward -----------------------------------------------------------
     def prefill(self, token_ids: Sequence[int], *, start: int = 0) -> np.ndarray:
@@ -386,7 +393,7 @@ class MuseGlimmerResidentSession:
         assert logits is not None
         return logits
 
-    def decode_step(self, token_id: int) -> np.ndarray:
+    def decode_step(self, token_id: int, *, remaining_steps: int = 1) -> np.ndarray:
         """Append one token and return its logits (F32)."""
 
         self._require_open()
@@ -394,9 +401,10 @@ class MuseGlimmerResidentSession:
             raise ValueError("the KV cache is full; reset or raise max_context")
         self._cross_attn_split_threshold()
         if self._image_overrides is None:
-            graph = self._ensure_decode_graph()
+            graph = self._ensure_decode_graph(remaining_steps)
             if graph is not None:
                 return self._decode_step_graph(graph, int(token_id))
+        self.decode_launches['eager'] += 1
         return self._forward_block(
             np.asarray([int(token_id)], dtype=np.int64), position_offset=self._length
         )
@@ -437,10 +445,9 @@ class MuseGlimmerResidentSession:
             return
         self._attn_split_cfg = (self._DECODE_ATTN_SPLIT_KEYS, self._DECODE_ATTN_BLOCKS)
         rt = self.runtime
-        if getattr(self, "_graph_exec", 0):
-            rt.graph_exec_destroy(self._graph_exec)
-            self._graph_exec = 0
+        self._release_decode_graph()
         self._graph_failed = False
+        self._graph_fallback = None
         cache = getattr(self, "_verify_graph_exec", None)
         if cache:
             for g in cache.values():
@@ -448,22 +455,99 @@ class MuseGlimmerResidentSession:
             cache.clear()
         self._verify_graph_failed = False
 
-    def _ensure_decode_graph(self):
-        """Capture the decode step once; replay eliminates the per-step host
-        dispatch bubble (~17 ms at 1068 launches). Returns the exec handle or
-        None if capture is unavailable (the eager path remains the fallback).
-        """
+    def _configure_decode_graph(self, policy: str) -> None:
+        from hipengine.core.pm4.transport import (
+            resolve_submission_transport_factory, select_submission_transport,
+        )
 
-        if getattr(self, "_graph_exec", 0):
+        if policy not in ('hipgraph', 'pm4_min32'):
+            raise ValueError(f'unknown Muse Glimmer graph policy {policy!r}')
+        self._auto_native = policy == 'pm4_min32' and 'HIPENGINE_SUBMISSION_TRANSPORT' not in os.environ
+        self._transport = ('hipgraph' if policy == 'hipgraph' else
+                           select_submission_transport(default_transport='pm4'))
+        resolve_submission_transport_factory(self.backend, self._transport)
+        self._graph_context = self._graph_exec = None
+        self._graph_failed = False
+        self._pending_graph = 0
+        self._graph_fallback = None
+        self.decode_launches = dict(hipgraph=0, pm4=0, aql=0, eager=0)
+
+    def decode_graph_stats(self, before: dict[str, int]) -> dict:
+        return {'launches': {k: v - before[k] for k, v in self.decode_launches.items()},
+                'fallback': self._graph_fallback}
+
+    def _release_decode_graph(self) -> None:
+        if self._graph_exec is not None:
+            self._graph_exec.close()
+            self._graph_exec = None
+        if self._pending_graph:
+            self.runtime.graph_destroy(self._pending_graph)
+            self._pending_graph = 0
+
+    def _want_native(self, remaining: int) -> bool:
+        if self._transport == 'hipgraph':
+            return False
+        if not self._auto_native:
+            return True
+        # The step starting at the threshold is the last short-mode step.
+        if self._attn_split_config()[1] != self._DECODE_ATTN_BLOCKS:
+            remaining = min(remaining, self._ATTN_SHORT_THRESHOLD + 1 - self._length)
+        return remaining >= 32
+
+    def _bind_decode_graph(self, graph: int, remaining: int) -> None:
+        """Consume a capture or upgrade an existing HIP executable without recapture."""
+        from hipengine.core.pm4 import transport
+        from hipengine.core.pm4.errors import Pm4InspectionError
+        from hipengine.core.pm4.native import NativePm4Error
+
+        options = dict(runtime=self.runtime, backend=self.backend,
+                       gfx_arch=hip_target_arch_for_backend(self.backend))
+        capture = dict(graph=graph, stream=self._graph_stream)
+        self._pending_graph = 0
+        try:
+            native = self._want_native(remaining)
+            if native:
+                try:
+                    if self._graph_context is None:
+                        self._graph_context = transport.create_graph_submission_context(
+                            **options, transport=self._transport)
+                    submission = transport.create_graph_submission(
+                        **options, **capture, transport=self._transport,
+                        submission_context=self._graph_context)
+                except (Pm4InspectionError, NativePm4Error, OSError, CalledProcessError) as error:
+                    if not self._auto_native:
+                        raise
+                    self._graph_fallback = str(error)
+                else:
+                    old, self._graph_exec = self._graph_exec, submission
+                    if old is not None:
+                        old.close()
+                    return
+            if self._graph_exec is None:
+                try:
+                    self._graph_exec = transport.create_graph_submission(
+                        **options, **capture, transport='hipgraph')
+                except RuntimeError as error:
+                    self._graph_failed = True
+                    self._graph_fallback = str(error)
+                    return
+            # Keep a short request's source graph for one later native
+            # instantiation against the same stable staging and KV buffers.
+            if self._auto_native and not native:
+                self._pending_graph = graph
+        finally:
+            if not self._pending_graph:
+                self.runtime.graph_destroy(graph)
+
+    def _ensure_decode_graph(self, remaining_steps: int = 1):
+        if self._graph_exec is not None:
+            if self._pending_graph and self._want_native(remaining_steps):
+                self._bind_decode_graph(self._pending_graph, remaining_steps)
             return self._graph_exec
-        if getattr(self, "_graph_failed", False):
+        if self._graph_failed:
             return None
         rt = self.runtime
         try:
-            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                muse_glimmer_decode_attention_shared, muse_glimmer_kv_append,
-            )
-
             stream = self._graph_stream = getattr(self, "_graph_stream", 0) or rt.stream_create()
             # One staging allocation [token, pos, key_end] (int64) so each
             # replay uploads its position-dependent inputs in a single copy.
@@ -491,14 +575,14 @@ class MuseGlimmerResidentSession:
                 raise
             if not graph:
                 raise RuntimeError("decode graph capture produced no graph")
-            try:
-                self._graph_exec = rt.graph_instantiate(graph)
-            finally:
-                rt.graph_destroy(graph)
-            return self._graph_exec
-        except Exception:
+        except Exception as error:
+            if not self._auto_native and self._transport != 'hipgraph':
+                raise
             self._graph_failed = True
+            self._graph_fallback = str(error)
             return None
+        self._bind_decode_graph(graph, remaining_steps)
+        return self._graph_exec
 
     def _decode_graph_body(self, stream: int) -> None:
         """Kernel-only decode sequence with graph-stable arguments.
@@ -615,14 +699,20 @@ class MuseGlimmerResidentSession:
             **kw,
         )
 
-    def _decode_step_graph(self, graph_exec: int, token_id: int) -> np.ndarray:
+    def _decode_step_graph(self, graph_exec, token_id: int) -> np.ndarray:
         rt = self.runtime
         pos = self._length
         self._g_staging_host[:] = (token_id, pos, pos + 1)
         copy_host_array_to_device(self._g_staging, self._g_staging_host, runtime=rt)
-        rt.graph_launch(graph_exec, self._graph_stream)
-        rt.stream_synchronize(self._graph_stream)
-        copy_device_to_host(self._logits_host.ctypes.data, self.logits_f32, runtime=rt)
+        try:
+            graph_exec.launch(self._graph_stream)
+            rt.stream_synchronize(self._graph_stream)
+            copy_device_to_host(self._logits_host.ctypes.data, self.logits_f32, runtime=rt)
+        except BaseException:
+            # A submitted step may have written KV. Never retry it on HIP.
+            self._decode_poisoned = True
+            raise
+        self.decode_launches[graph_exec.name] += 1
         self._record_history(np.asarray([token_id], dtype=np.int64), pos)
         self._length = pos + 1
         return self._logits_host.copy()
@@ -1370,7 +1460,7 @@ class MuseGlimmerResidentSession:
 
     # -- introspection -----------------------------------------------------
     def execution_path(self) -> str:
-        return "muse_glimmer_gguf_resident_eager"
+        return "muse_glimmer_gguf_resident_ar"
 
 
 __all__ = ["DEFAULT_PREFILL_CHUNK", "MuseGlimmerResidentSession"]

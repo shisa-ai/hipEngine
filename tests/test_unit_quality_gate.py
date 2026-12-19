@@ -218,6 +218,24 @@ def test_inkling_gate_chunks_prompt_and_closes_each_session(count):
         gate.run_arm(generator, [dict(item, gold_ids=[1] * 4)], label='test')
 
 
+def test_muse_gate_feeds_gold_with_remaining_step_budget():
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    calls = []
+    generator = object.__new__(MuseGlimmerGGUFGenerator)
+    session = SimpleNamespace(
+        reset=lambda: calls.append('reset'),
+        prefill=lambda ids: _logits_for(ids[-1] + 1),
+        decode_step=lambda token, *, remaining_steps: (
+            calls.append((token, remaining_steps)) or _logits_for(token + 1)),
+    )
+    generator._ensure_session = lambda: session
+    item = dict(id='row', prompt_ids=[2, 3], gold_ids=[4, 10, 11])
+    result = gate.run_arm(generator, [item], label='test')['row']
+    assert result.argmax == [4, 5, 11]
+    assert calls == ['reset', (4, 2), (10, 1)]
+
+
 def test_a_generator_without_a_forcing_runner_is_refused_by_name() -> None:
     with pytest.raises(gate.GateError, match="reset, prefill, step"):
         gate.forcing_runner(SimpleNamespace(runner=None))

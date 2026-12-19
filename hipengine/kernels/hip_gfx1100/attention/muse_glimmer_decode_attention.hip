@@ -347,8 +347,10 @@ void muse_glimmer_decode_attn_shared_kernel(
         for (int j = 0; j < 8; ++j) {
           const float mine = scores[j];
           const float partner = __shfl_xor(mine, 16);
-          p_frag[2 * j + half_id] = static_cast<half_t>(mine);
-          p_frag[2 * j + (half_id ^ 1)] = static_cast<half_t>(partner);
+          // Select values, not vector indices. Dynamic inserts cost 64 B of
+          // private memory on gfx1151, which excludes the graph from PM4.
+          p_frag[2 * j] = static_cast<half_t>(half_id ? partner : mine);
+          p_frag[2 * j + 1] = static_cast<half_t>(half_id ? mine : partner);
         }
         unsigned visible_keys = 0xFFFFu;
         if (partial) {

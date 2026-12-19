@@ -21,7 +21,8 @@ The arms are built the way ``hipengine.LLM`` builds them (same quant and
 profile resolution), and teacher forcing drives the generator's single-request
 runner: ``reset()``, ``prefill(ids)`` and ``step(token)``, each returning a
 result with full-vocabulary ``logits``. Inkling GGUF uses a fresh text session
-per item and its profile's prompt block width instead.
+per item and its profile's prompt block width instead. Muse Glimmer reuses its
+resident session and budgets graph creation by the remaining decode steps.
 
 Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
 
@@ -46,6 +47,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -327,7 +329,30 @@ def build_arm(model: str, *, backend: str, quant: str, profile: str,
     return generator, identity
 
 
+class _MuseForcingRunner:
+    """Score through the resident AR session with the same budget as generation."""
+
+    def __init__(self, generator):
+        self.session = generator._ensure_session()
+
+    def reset(self):
+        self.session.reset()
+
+    def prefill_for_scoring(self, ids, *, steps):
+        self.remaining = steps
+        return SimpleNamespace(logits=self.session.prefill(ids))
+
+    def step(self, token):
+        logits = self.session.decode_step(token, remaining_steps=self.remaining)
+        self.remaining -= 1
+        return SimpleNamespace(logits=logits)
+
+
 def forcing_runner(generator: Any) -> Any:
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    if isinstance(generator, MuseGlimmerGGUFGenerator):
+        return _MuseForcingRunner(generator)
     runner = getattr(generator, "runner", None)
     missing = [name for name in ("reset", "prefill", "step")
                if not callable(getattr(runner, name, None))]

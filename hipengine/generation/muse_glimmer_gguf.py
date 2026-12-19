@@ -1,6 +1,6 @@
 """Public generation for Muse Glimmer GGUF text checkpoints.
 
-Prefill-then-decode on the resident eager session
+Prefill-then-decode on the resident session
 (:class:`hipengine.runtime.muse_glimmer.MuseGlimmerResidentSession`). Token
 selection is the shared :func:`hipengine.generation.sampling.select_token`, so
 temperature, top-k/top-p/min-p, logit bias, and the history penalties mean here
@@ -45,7 +45,7 @@ from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
 from hipengine.tokenization.gguf import MuseGlimmerGGUFTokenizer
 
 _MUSE_GLIMMER_QUANT = "gguf_q4_k_m"
-_MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_eager"
+_MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_ar"
 #: The production llama.cpp launcher serves this model at 8192 positions; the
 #: artifact declares 131072 and the cache admits any positive bound up to it.
 _DEFAULT_CONTEXT = 8192
@@ -318,7 +318,9 @@ class MuseGlimmerGGUFGenerator:
         loaded = materialize_muse_glimmer_weights(reader, backend=self.backend)
         try:
             session = MuseGlimmerResidentSession(
-                loaded, max_context=self.context_length
+                loaded, max_context=self.context_length,
+                graph_policy=getattr(self, 'execution_profile_manifest', {}).get(
+                    'graph_policy', 'hipgraph'),
             )
         except Exception:
             loaded.free()
@@ -420,6 +422,7 @@ class MuseGlimmerGGUFGenerator:
 
         decode_started = time.perf_counter()
         self.last_prefill_seconds = decode_started - started
+        before = session.decode_launches.copy()
         for step in range(request.max_tokens):
             raise_if_generation_deadline_expired(request)
             selection = select_token(
@@ -441,7 +444,8 @@ class MuseGlimmerGGUFGenerator:
                 break
             if step + 1 >= request.max_tokens:
                 break
-            row_logits = np.asarray(session.decode_step(token_id), dtype=np.float32)
+            row_logits = np.asarray(session.decode_step(
+                token_id, remaining_steps=request.max_tokens - step - 1), dtype=np.float32)
 
         text = self.tokenizer.decode(generated, skip_special=False)
         self.last_decode_seconds = time.perf_counter() - decode_started
@@ -461,6 +465,7 @@ class MuseGlimmerGGUFGenerator:
                 mode=self._prefix_cache_mode, prompt_tokens=len(prompt_ids),
                 generated_tokens=len(generated), reused_tokens=reused,
                 execution_path=self.execution_path,
+                decode_graph=session.decode_graph_stats(before),
             ),
         )
 
@@ -565,7 +570,7 @@ class MuseGlimmerGGUFGenerator:
 
 def prefix_cache_telemetry(
     *, mode: str, prompt_tokens: int, generated_tokens: int, reused_tokens: int,
-    execution_path: str,
+    execution_path: str, decode_graph: dict | None = None,
 ) -> GenerationTelemetry:
     """Per-request prefix-cache block (``usage.prompt_tokens_details.cached_tokens``)."""
 
@@ -578,6 +583,7 @@ def prefix_cache_telemetry(
         ),
         event="generation_complete",
         diagnostics={
+            **({'decode_graph': decode_graph} if decode_graph is not None else {}),
             "prefix_cache": {
                 "mode": mode,
                 "lookup": mode != "off",
@@ -651,6 +657,35 @@ def make_muse_glimmer_gguf_generator_gfx1100(
         execution_profile=execution_profile,
         vision_model_path=vision_model_path,
     )
+
+
+def register_muse_glimmer_profiles() -> None:
+    """Same attention and KV in both plans; only the AR graph transport differs."""
+    from hipengine.execution_profiles import (
+        RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
+        register_runtime_profile_plan, registered_runtime_profile_keys,
+    )
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+        register_muse_glimmer_decode_attention_kernels,
+    )
+    from hipengine.kernels.registry import KernelKey, is_registered
+
+    backend = 'hip_gfx1151'
+    variant = 'muse_glimmer_shared'
+    if not is_registered(KernelKey(backend, 'attention_decode', 'bf16', variant)):
+        register_muse_glimmer_decode_attention_kernels()
+    registered = registered_runtime_profile_keys()
+    identity = dict(model='muse_glimmer_gguf', backend=backend, quant=_MUSE_GLIMMER_QUANT)
+    for profile in ('strict', 'fast', 'production'):
+        if RuntimeProfileKey(**identity, profile=profile) in registered:
+            continue
+        strict = profile == 'strict'
+        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
+            selections=(VariantSelection('attention_decode', 'resident_ar', variant,
+                                         None if strict else variant, registry_quant='bf16'),),
+            kv_policy='contiguous_bf16', graph_policy='hipgraph' if strict else 'pm4_min32',
+            factory=make_muse_glimmer_gguf_generator_gfx1151,
+        ))
 
 
 register_text_generator(

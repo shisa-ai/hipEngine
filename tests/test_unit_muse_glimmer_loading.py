@@ -261,7 +261,9 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session._closed = False
     session._graph_stream = 1
     session._vg_stream = 2
-    session._graph_exec = 3
+    session._graph_exec = SimpleNamespace(close=lambda: events.append(('submission', 3)))
+    session._pending_graph = 0
+    session._graph_context = SimpleNamespace(close=lambda: events.append(('context', None)))
     session._verify_graph_exec = {(2, ()): 4, (3, ()): 5}
     session._prefill_fullgemm_workspace = SimpleNamespace(
         close=lambda: events.append(("workspace", None)),
@@ -276,7 +278,8 @@ def test_session_close_releases_graph_resources_before_backing_storage(monkeypat
     session.close()  # Idempotent.
     assert events == [
         ("stream_synchronize", 1), ("stream_synchronize", 2),
-        ("graph_exec_destroy", 3), ("graph_exec_destroy", 4), ("graph_exec_destroy", 5),
+        ('submission', 3), ('context', None),
+        ("graph_exec_destroy", 4), ("graph_exec_destroy", 5),
         ("stream_destroy", 1), ("stream_destroy", 2),
         ("free", "_g_staging"), ("free", "_vg_key_end"),
         ("free", "_vg_tap_buf"), ("free", "_vg_logits_buf"), ("workspace", None),
