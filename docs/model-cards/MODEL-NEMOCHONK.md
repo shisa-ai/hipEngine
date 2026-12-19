@@ -296,18 +296,26 @@ libraries, 2026-12-18) against the pinned snapshot above:
   checkpoint the four-row verify pass was 77.5 ms. With 64-token prompts and
   32 decode tokens (all drafts accepted), aggregate decode measured 53.1 tok/s
   at capacity 1, 73.2 at capacity 2, 90.2 at capacity 4 and 96.7 at capacity 8
-  (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). With eight distinct 64-token prompts
-  and 32 decode tokens, adaptive MTP acceptance was 179/213 drafts (84.0%) and
-  aggregate MTP decode was 59.8 tok/s against 74.3 tok/s AR, so MTP remains an
-  explicit request path rather than an automatic default. The retained
-  serving-evidence artifact
-  `benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`
+  (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). The adaptive depth policy
+  (`562491219`) uses a width-aware acceptance window (three cycles at widths
+  1-2, one cycle at width 3+), thresholds 0.68/0.70/0.90/1.0, a depth-1 lock
+  after a wide-batch downshift, one depth for the whole resident batch, depth 1
+  at full eight-row capacity, and only starts a new resident cycle after every
+  speculative row drained its pending tokens. On the 24-token greedy
+  single-request bench, adaptive MTP improved from 0.8243 s (29.12 tok/s) to
+  0.7789 s (30.81 tok/s), token-identical to AR and matching fixed depth 1
+  (0.7814 s, 30.71 tok/s) while keeping depth 3 for high-acceptance prompts.
+  Paired same-process A/B against the old controller (both synchronized)
+  measured distinct-prompt width-3 52.1 -> 55.9 tok/s, width-4 60.7 -> 61.9,
+  and width-8 68.6 -> 70.4 tok/s. The retained
+  `benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json`
   (produced by `scripts/nemochonk_mtp_serving_evidence.py`) measures widths
   1-8 for both all-accepted and distinct-prompt cases: adaptive MTP was
-  1.20-1.99x AR on all-accepted prompts, but 0.81-1.03x AR on mixed-acceptance
-  distinct prompts at widths 3-8 (five of six below AR; width 8 measured
-  60.0 vs 74.5 tok/s at 84% acceptance). Automatic serving therefore stays
-  explicit-only. Radix prefix reuse works for speculative rows as well:
+  1.10-1.71x AR on all-accepted prompts and 0.89-1.04x AR on mixed-acceptance
+  distinct prompts at widths 3-8 (widths 3/4/8 1.04/1.00/1.00x; widths 5-7
+  0.89-0.92x; width 8 measured 73.7 vs 73.6 tok/s at 94.0% acceptance, versus
+  60.0 vs 74.5 tok/s in the 2026-12-18 artifact). Automatic serving therefore
+  stays explicit-only. Radix prefix reuse works for speculative rows as well:
   AR-only entries are skipped when no hidden prefix exists, and a speculative
   entry replaces/extends the prefix with hidden rows and MTP KV for later MTP
   requests. Capacity-8 resident MTP edge coverage now includes sampled and
@@ -402,9 +410,9 @@ in a persistent process after load, prompt `"The capital of France is"`,
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
 | Autoregressive | 0.881 s | 27.2 tok/s |
-| Speculative MTP (depth 1) | 0.780 s | 30.8 tok/s |
-| Speculative MTP (depth 3) | 0.883 s | 27.2 tok/s |
-| Speculative MTP (adaptive depth) | 0.824 s | 29.1 tok/s |
+| Speculative MTP (depth 1) | 0.781 s | 30.7 tok/s |
+| Speculative MTP (depth 3) | 0.887 s | 27.1 tok/s |
+| Speculative MTP (adaptive depth) | 0.779 s | 30.8 tok/s |
 
 Batched AR and MTP decode were measured through `SubmitPollTextGenerator`
 with a persistent generator, 64-token prompts and 32 generated tokens
@@ -450,11 +458,14 @@ dense/router/GDP/attention and 1024-token single-request chunks), measured on
 Against the loop's starting 512-token baseline of 2.125 s (240.9 tok/s), the
 combined stack is 3.34x faster; 4096 tokens was 5764.8 ms before the 1024-token
 chunk policy and 5316.0 ms before WMMA attention. On the same bench run, AR
-decode was 0.881 s (27.2 tok/s) and MTP depth 3 was 0.883 s (27.2 tok/s,
-token-identical to AR). The exact LM-head screen (`acc186435`) lowered the
+decode was 0.881 s (27.2 tok/s), MTP depth 1 was 0.781 s (30.7 tok/s), MTP
+depth 3 was 0.887 s (27.1 tok/s), and adaptive MTP was 0.779 s (30.8 tok/s),
+all token-identical to AR. The exact LM-head screen (`acc186435`) lowered the
 greedy single-token head from 7.51 ms full BF16 to 5.05 ms coarse screening
 plus exact rescore in a standalone row-1 measurement, and cut the AR median
-from 0.939 s to 0.881 s in the bench A/B.
+from 0.939 s to 0.881 s in the bench A/B. The adaptive MTP policy
+(`562491219`) cut adaptive MTP from 0.824 s (29.1 tok/s) to 0.779 s
+(30.8 tok/s) on the same 24-token bench.
 
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
@@ -553,10 +564,11 @@ elementwise/normalization glue.
   device-resident batched draft/verify path and adaptive depth;
   sampled/processed-argmax MTP keeps host logits for its sampler. Automatic MTP
   stays off: retained serving evidence
-  (`benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`, widths
-  1-8) measured adaptive MTP 1.20-1.99x AR on all-accepted prompts but
-  0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of six
-  below AR; width 8 60.0 vs 74.5 tok/s at 84% acceptance). MTP is a
+  (`benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json`, widths
+  1-8) measured adaptive MTP 1.10-1.71x AR on all-accepted prompts and
+  0.89-1.04x AR on mixed-acceptance distinct prompts at widths 3-8 (widths 5-7
+  remain below AR at 0.89-0.92x; width 8 73.7 vs 73.6 tok/s at 94.0%
+  acceptance). MTP is a
   single-layer sequential drafter; sampled and processed-argmax MTP is covered
   by capacity-8 tiny-fixture tests and the short-generation real-checkpoint
   edge smoke, while long-context sampled MTP remains unmeasured.
