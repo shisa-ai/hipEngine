@@ -4851,79 +4851,106 @@ __global__ __launch_bounds__(128, 4) void q4_k_t16_selected_dual_silu_tile8_gemv
         tiles_a, expert_id, out_tile, blk, out_tiles, blocks_per_row);
     const uint8_t* __restrict__ tile_b = expert_tile_ptr<Q4_T16_BLOCK_BYTES>(
         tiles_b, expert_id, out_tile, blk, out_tiles, blocks_per_row);
+    // d/dmin are constant over the 256-K block: load each eight-column half
+    // with one uint4 per buffer/array and convert once per block.
+    const uint4 da_v = *reinterpret_cast<const uint4*>(
+        tile_a + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dmina_v = *reinterpret_cast<const uint4*>(
+        tile_a + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint4 db_v = *reinterpret_cast<const uint4*>(
+        tile_b + Q4_T16_D_OFFSET + col_base * 2);
+    const uint4 dminb_v = *reinterpret_cast<const uint4*>(
+        tile_b + Q4_T16_DMIN_OFFSET + col_base * 2);
+    const uint32_t da_w[4] = {da_v.x, da_v.y, da_v.z, da_v.w};
+    const uint32_t dmina_w[4] = {dmina_v.x, dmina_v.y, dmina_v.z, dmina_v.w};
+    const uint32_t db_w[4] = {db_v.x, db_v.y, db_v.z, db_v.w};
+    const uint32_t dminb_w[4] = {dminb_v.x, dminb_v.y, dminb_v.z, dminb_v.w};
+    float daf[8];
+    float dminaf[8];
+    float dbf[8];
+    float dminbf[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      daf[2 * p] = fp16_bits_to_float(static_cast<uint16_t>(da_w[p]));
+      daf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(da_w[p] >> 16));
+      dminaf[2 * p] =
+          fp16_bits_to_float(static_cast<uint16_t>(dmina_w[p]));
+      dminaf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(dmina_w[p] >> 16));
+      dbf[2 * p] = fp16_bits_to_float(static_cast<uint16_t>(db_w[p]));
+      dbf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(db_w[p] >> 16));
+      dminbf[2 * p] =
+          fp16_bits_to_float(static_cast<uint16_t>(dminb_w[p]));
+      dminbf[2 * p + 1] =
+          fp16_bits_to_float(static_cast<uint16_t>(dminb_w[p] >> 16));
+    }
     const int64_t k_base = blk * QK_K;
     for (int k_in_block = tid; k_in_block < QK_K; k_in_block += kThreads) {
       const float xv = scalar_to_float<scalar_t>(x_row[k_base + k_in_block]);
       const int sb = k_in_block >> 5;
       const int lane32 = k_in_block & 31;
-      // The four packed nibble bytes for this thread's columns
-      // [col_base, col_base+8) are consecutive and 4-byte aligned, so one
-      // aligned uint32 load per buffer replaces four byte loads.  The
-      // coefficient bytes for columns (col0, col0+1) are adjacent, so each
-      // pair also takes one uint32 (d/dmin) plus one uint16 (scale/min) load.
-      // The arithmetic expression per column is byte-for-byte the same as
-      // t16_q4_weight, so the BF16 output is unchanged.
       const uint32_t packed_word_a = *reinterpret_cast<const uint32_t*>(
           tile_a + Q4_T16_Q_OFFSET +
           (sb * Q4_SUBBLOCK + lane32) * (T16_COLS / 2) + (col_base >> 1));
       const uint32_t packed_word_b = *reinterpret_cast<const uint32_t*>(
           tile_b + Q4_T16_Q_OFFSET +
           (sb * Q4_SUBBLOCK + lane32) * (T16_COLS / 2) + (col_base >> 1));
+      const uint2 sa = *reinterpret_cast<const uint2*>(
+          tile_a + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+      const uint2 ma = *reinterpret_cast<const uint2*>(
+          tile_a + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+      const uint2 sbv = *reinterpret_cast<const uint2*>(
+          tile_b + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_base);
+      const uint2 mbv = *reinterpret_cast<const uint2*>(
+          tile_b + Q4_T16_MIN_OFFSET + sb * T16_COLS + col_base);
+      const uint32_t sa_w[2] = {sa.x, sa.y};
+      const uint32_t ma_w[2] = {ma.x, ma.y};
+      const uint32_t sb_w[2] = {sbv.x, sbv.y};
+      const uint32_t mb_w[2] = {mbv.x, mbv.y};
 #pragma unroll
-      for (int local_pair = 0; local_pair < kTileCols / 2; ++local_pair) {
-        const int local_col0 = local_pair * 2;
-        const int local_col1 = local_col0 + 1;
-        const int col0 = col_base + local_col0;
+      for (int p = 0; p < 4; ++p) {
+        const int c0 = p * 2;
+        const int c1 = c0 + 1;
         const uint8_t packed_a = static_cast<uint8_t>(
-            (packed_word_a >> (8 * local_pair)) & 0xFFu);
+            (packed_word_a >> (8 * p)) & 0xFFu);
         const uint8_t packed_b = static_cast<uint8_t>(
-            (packed_word_b >> (8 * local_pair)) & 0xFFu);
-        const uint32_t d_a = *reinterpret_cast<const uint32_t*>(
-            tile_a + Q4_T16_D_OFFSET + col0 * 2);
-        const uint32_t dmin_a = *reinterpret_cast<const uint32_t*>(
-            tile_a + Q4_T16_DMIN_OFFSET + col0 * 2);
-        const uint16_t scale_a = *reinterpret_cast<const uint16_t*>(
-            tile_a + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col0);
-        const uint16_t min_a = *reinterpret_cast<const uint16_t*>(
-            tile_a + Q4_T16_MIN_OFFSET + sb * T16_COLS + col0);
-        const uint32_t d_b = *reinterpret_cast<const uint32_t*>(
-            tile_b + Q4_T16_D_OFFSET + col0 * 2);
-        const uint32_t dmin_b = *reinterpret_cast<const uint32_t*>(
-            tile_b + Q4_T16_DMIN_OFFSET + col0 * 2);
-        const uint16_t scale_b = *reinterpret_cast<const uint16_t*>(
-            tile_b + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col0);
-        const uint16_t min_b = *reinterpret_cast<const uint16_t*>(
-            tile_b + Q4_T16_MIN_OFFSET + sb * T16_COLS + col0);
-        const float d_a0 = fp16_bits_to_float(static_cast<uint16_t>(d_a));
-        const float d_a1 = fp16_bits_to_float(static_cast<uint16_t>(d_a >> 16));
-        const float dmin_a0 = fp16_bits_to_float(static_cast<uint16_t>(dmin_a));
-        const float dmin_a1 =
-            fp16_bits_to_float(static_cast<uint16_t>(dmin_a >> 16));
-        const float d_b0 = fp16_bits_to_float(static_cast<uint16_t>(d_b));
-        const float d_b1 = fp16_bits_to_float(static_cast<uint16_t>(d_b >> 16));
-        const float dmin_b0 = fp16_bits_to_float(static_cast<uint16_t>(dmin_b));
-        const float dmin_b1 =
-            fp16_bits_to_float(static_cast<uint16_t>(dmin_b >> 16));
+            (packed_word_b >> (8 * p)) & 0xFFu);
+        const int wi = p >> 1;
+        const int sh = (p & 1) * 16;
+        const float scale_a0 =
+            static_cast<float>((sa_w[wi] >> sh) & 0xFFu);
+        const float scale_a1 =
+            static_cast<float>((sa_w[wi] >> (sh + 8)) & 0xFFu);
+        const float min_a0 =
+            static_cast<float>((ma_w[wi] >> sh) & 0xFFu);
+        const float min_a1 =
+            static_cast<float>((ma_w[wi] >> (sh + 8)) & 0xFFu);
+        const float scale_b0 =
+            static_cast<float>((sb_w[wi] >> sh) & 0xFFu);
+        const float scale_b1 =
+            static_cast<float>((sb_w[wi] >> (sh + 8)) & 0xFFu);
+        const float min_b0 =
+            static_cast<float>((mb_w[wi] >> sh) & 0xFFu);
+        const float min_b1 =
+            static_cast<float>((mb_w[wi] >> (sh + 8)) & 0xFFu);
         const float wv_a0 =
-            d_a0 * static_cast<float>(scale_a & 0xFFu) *
-                static_cast<float>(packed_a & 0x0Fu) -
-            dmin_a0 * static_cast<float>(min_a & 0xFFu);
+            daf[c0] * scale_a0 * static_cast<float>(packed_a & 0x0Fu) -
+            dminaf[c0] * min_a0;
         const float wv_a1 =
-            d_a1 * static_cast<float>(scale_a >> 8) *
-                static_cast<float>(packed_a >> 4) -
-            dmin_a1 * static_cast<float>(min_a >> 8);
+            daf[c1] * scale_a1 * static_cast<float>(packed_a >> 4) -
+            dminaf[c1] * min_a1;
         const float wv_b0 =
-            d_b0 * static_cast<float>(scale_b & 0xFFu) *
-                static_cast<float>(packed_b & 0x0Fu) -
-            dmin_b0 * static_cast<float>(min_b & 0xFFu);
+            dbf[c0] * scale_b0 * static_cast<float>(packed_b & 0x0Fu) -
+            dminbf[c0] * min_b0;
         const float wv_b1 =
-            d_b1 * static_cast<float>(scale_b >> 8) *
-                static_cast<float>(packed_b >> 4) -
-            dmin_b1 * static_cast<float>(min_b >> 8);
-        acc_a[local_col0] += xv * wv_a0;
-        acc_a[local_col1] += xv * wv_a1;
-        acc_b[local_col0] += xv * wv_b0;
-        acc_b[local_col1] += xv * wv_b1;
+            dbf[c1] * scale_b1 * static_cast<float>(packed_b >> 4) -
+            dminbf[c1] * min_b1;
+        acc_a[c0] += xv * wv_a0;
+        acc_a[c1] += xv * wv_a1;
+        acc_b[c0] += xv * wv_b0;
+        acc_b[c1] += xv * wv_b1;
       }
     }
   }
@@ -5708,6 +5735,14 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
       tile = expert_tile_ptr<Q6_T16_BLOCK_BYTES>(tiles, expert_id, out_tile, blk, out_tiles, blocks_per_row);
     }
     const int64_t k_base = blk * QK_K;
+    float d_col[T16_COLS];
+    if constexpr (qtype == 6) {
+#pragma unroll
+      for (int col = 0; col < T16_COLS; ++col) {
+        d_col[col] = fp16_bytes_to_float(
+            tile + Q6_T16_D_OFFSET + col * 2);
+      }
+    }
     for (int k_in_block = tid; k_in_block < QK_K; k_in_block += blockDim.x) {
       const float xv = scalar_to_float<scalar_t>(x_row[k_base + k_in_block]);
       if constexpr (qtype == 4) {
@@ -5770,10 +5805,8 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
                   (high_packed >> (2 * col4)) & 0x03u;
               const int q =
                   static_cast<int>(low | (high << 4)) - 32;
-              const float d = fp16_bytes_to_float(
-                  tile + Q6_T16_D_OFFSET + col * 2);
               const float scale =
-                  d * static_cast<float>(
+                  d_col[col] * static_cast<float>(
                           scales[g16 * T16_COLS + col]);
               acc[col] += xv * (scale * static_cast<float>(q));
             }
@@ -5788,12 +5821,10 @@ __global__ __launch_bounds__(128, 2) void qk_t16_selected_direct_gemv_kernel(
           const uint32_t sw[4] = {sc.x, sc.y, sc.z, sc.w};
 #pragma unroll
           for (int col = 0; col < T16_COLS; ++col) {
-            const float d = fp16_bytes_to_float(
-                tile + Q6_T16_D_OFFSET + col * 2);
             const int scale_i = static_cast<int>(static_cast<int8_t>(
                 sw[col >> 2] >> ((col & 3) * 8)));
             const float scale =
-                d * static_cast<float>(scale_i);
+                d_col[col] * static_cast<float>(scale_i);
             const int q_i = static_cast<int>(
                 ((ql >> (col * 4)) & 0x0Fu) |
                 (((qh >> (col * 2)) & 0x03u) << 4)) - 32;
