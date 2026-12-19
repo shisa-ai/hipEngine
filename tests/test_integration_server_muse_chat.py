@@ -12,7 +12,6 @@ from hipengine.server.api import ServerConfig, create_app
 
 class MuseEngine:
     max_sequence_length = None
-    supports_vision = True
     vision_uses_chat_template = MuseGlimmerGGUFGenerator.vision_uses_chat_template
     vision_prompt_marker = MuseGlimmerGGUFGenerator.vision_prompt_marker
 
@@ -24,9 +23,15 @@ class MuseEngine:
     def __init__(self, reply):
         self.reply = reply
         target = object.__new__(MuseGlimmerGGUFGenerator)
+        # The media route reads the generator's capability, just like LLM.
+        target.vision_model_path = 'fake-mmproj.gguf'
         target.chat_tool_parser = MuseGlimmerToolParser()
         target.chat_reasoning_parser = MuseGlimmerReasoningParser(None)
         self._text_generator = target
+
+    @property
+    def supports_vision(self):
+        return self._text_generator.supports_vision
 
     def count_tokens(self, text):
         return len(text.split())
