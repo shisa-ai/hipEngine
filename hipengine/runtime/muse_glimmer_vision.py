@@ -52,10 +52,26 @@ class MuseGlimmerVisionRunner:
                          'transpose', 'softmax', 'gather', 'shuffle')
         }
         try:
+            has_second_patch = any(
+                tensor.name == 'v.patch_embd.weight.1' for tensor in reader.info.tensors
+            )
             for tensor in reader.info.tensors:
+                if tensor.name == 'v.patch_embd.weight.1' and has_second_patch:
+                    continue
                 array = np.ascontiguousarray(reader.dequantize_tensor(tensor.name), dtype=np.float32)
                 if tensor.name == 'v.patch_embd.weight':
+                    if has_second_patch:
+                        array = array + np.ascontiguousarray(
+                            reader.dequantize_tensor('v.patch_embd.weight.1'), dtype=np.float32
+                        )
                     array = array.reshape(array.shape[0], -1)
+                elif tensor.name == 'v.position_embd.weight' and config.is_1_5:
+                    c = array.shape[1]
+                    array = np.ascontiguousarray(
+                        array.reshape(config.pos_grid, config.pos_grid, c)
+                        .transpose(1, 0, 2)
+                        .reshape(config.pos_grid * config.pos_grid, c)
+                    )
                 self._weights[tensor.name] = self._upload(array)
             self.blas = Rocblas.load()
         except BaseException:
@@ -125,10 +141,17 @@ class MuseGlimmerVisionRunner:
 
         # Host-side input preparation (patch im2col, position resize, permutations).
         cols = patch_columns(p, cfg.patch_size)
-        pos_rows = bilinear_resize_pos(
-            np.asarray(self.reader.dequantize_tensor('v.position_embd.weight'), dtype=np.float32),
-            cfg.pos_grid, gw, gh,
+        pos_table = np.asarray(
+            self.reader.dequantize_tensor('v.position_embd.weight'), dtype=np.float32
         )
+        if cfg.is_1_5:
+            c = pos_table.shape[1]
+            pos_table = np.ascontiguousarray(
+                pos_table.reshape(cfg.pos_grid, cfg.pos_grid, c)
+                .transpose(1, 0, 2)
+                .reshape(cfg.pos_grid * cfg.pos_grid, c)
+            )
+        pos_rows = bilinear_resize_pos(pos_table, cfg.pos_grid, gw, gh)
         sp_perm, inv_perm, pos_w, pos_h, slens = window_permutations(gw, gh, cfg.pos_grid)
         mask = window_mask(n, slens)
 

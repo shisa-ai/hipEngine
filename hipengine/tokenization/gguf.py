@@ -30,6 +30,13 @@ _MUSE_GLIMMER_GPT4O_SPLIT = (
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|"
     r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Muse Glimmer 1.5 uses the Inkling 2 / GPT-4o pre-tokenization split (same
+# expression as ``tokenization/inkling2_gguf.py``) with no normalizer.
+_MUSE_GLIMMER_INKLING2_SPLIT = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Gemma 4 GGUF tokens are SPM-style: the normalizer turns spaces into U+2581 and
 # the merges run on raw UTF-8 with no GPT-2 byte encoding. llama.cpp only splits
 # on newlines, because its BPE merge lookup asserts that no token spans one.
@@ -341,10 +348,10 @@ class MuseGlimmerGGUFTokenizer(Qwen35GGUFTokenizer):
         metadata = info.metadata
         model = metadata.get("tokenizer.ggml.model")
         pre = metadata.get("tokenizer.ggml.pre")
-        if model != "gpt2" or pre != "llama4":
+        if model != "gpt2" or pre not in ("llama4", "inkling2"):
             raise ValueError(
-                "Muse Glimmer GGUF tokenizer expected 'gpt2'/'llama4', "
-                f"got {model!r}/{pre!r}"
+                "Muse Glimmer GGUF tokenizer expected 'gpt2'/'llama4' (1.0) or "
+                f"'gpt2'/'inkling2' (1.5), got {model!r}/{pre!r}"
             )
         return cls(
             tokens=tuple(str(token) for token in metadata["tokenizer.ggml.tokens"]),
@@ -356,6 +363,7 @@ class MuseGlimmerGGUFTokenizer(Qwen35GGUFTokenizer):
             padding_token_id=_optional_int(metadata.get("tokenizer.ggml.padding_token_id")),
             add_bos_token=bool(metadata.get("tokenizer.ggml.add_bos_token", False)),
             chat_template=str(metadata.get("tokenizer.chat_template", "")),
+            encoder_recipe="muse_glimmer" if pre == "llama4" else "muse_glimmer_inkling2",
         )
 
     @property
@@ -551,7 +559,7 @@ def _build_hf_encoder(
 ) -> Tokenizer:
     token_values = tuple(str(token) for token in tokens)
     type_values = tuple(int(kind) for kind in token_types)
-    if recipe in ("qwen35", "qwen4", "muse_glimmer"):
+    if recipe in ("qwen35", "qwen4", "muse_glimmer", "muse_glimmer_inkling2"):
         vocabulary = {
             token: token_id
             for token_id, (token, kind) in enumerate(
@@ -608,25 +616,30 @@ def _build_hf_encoder(
             trim_offsets=False,
             use_regex=False,
         )
-    elif recipe == "muse_glimmer":
+    elif recipe in ("muse_glimmer", "muse_glimmer_inkling2"):
         # GPT4O split on raw text, then GPT-2 byte encoding; no normalizer.
+        split = (
+            _MUSE_GLIMMER_GPT4O_SPLIT
+            if recipe == "muse_glimmer"
+            else _MUSE_GLIMMER_INKLING2_SPLIT
+        )
         encoder.pre_tokenizer = hf_pre_tokenizers.Sequence(
             [
                 hf_pre_tokenizers.Split(
-                    Regex(_MUSE_GLIMMER_GPT4O_SPLIT),
+                    Regex(split),
                     behavior="isolated",
                     invert=False,
                 ),
                 hf_pre_tokenizers.ByteLevel(
                     add_prefix_space=False,
-                    trim_offsets=False,
+                    trim_offsets=recipe == "muse_glimmer_inkling2",
                     use_regex=False,
                 ),
             ]
         )
         encoder.decoder = decoders.ByteLevel(
             add_prefix_space=False,
-            trim_offsets=False,
+            trim_offsets=recipe == "muse_glimmer_inkling2",
             use_regex=False,
         )
     elif recipe == "hy4":

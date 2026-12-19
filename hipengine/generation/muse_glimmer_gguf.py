@@ -590,8 +590,9 @@ def prefix_cache_telemetry(
     )
 
 
-def make_muse_glimmer_gguf_generator_gfx1151(
+def _make_muse_glimmer_gguf_generator(
     *,
+    backend: str,
     model_path: str | Path,
     weight_index: GGUFModelInfo,
     model_plugin: Any,
@@ -603,13 +604,53 @@ def make_muse_glimmer_gguf_generator_gfx1151(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
-        backend="hip_gfx1151",
+        backend=backend,
         execution_profile=execution_profile,
         vision_model_path=vision_model_path,
     )
     if max_sequence_length is not None:
         generator.declare_max_sequence_length(int(max_sequence_length))
     return generator
+
+
+def make_muse_glimmer_gguf_generator_gfx1151(
+    *,
+    model_path: str | Path,
+    weight_index: GGUFModelInfo,
+    model_plugin: Any,
+    max_sequence_length: int | None = None,
+    execution_profile: str | None = None,
+    vision_model_path: str | Path | None = None,
+) -> MuseGlimmerGGUFGenerator:
+    return _make_muse_glimmer_gguf_generator(
+        backend="hip_gfx1151",
+        model_path=model_path,
+        weight_index=weight_index,
+        model_plugin=model_plugin,
+        max_sequence_length=max_sequence_length,
+        execution_profile=execution_profile,
+        vision_model_path=vision_model_path,
+    )
+
+
+def make_muse_glimmer_gguf_generator_gfx1100(
+    *,
+    model_path: str | Path,
+    weight_index: GGUFModelInfo,
+    model_plugin: Any,
+    max_sequence_length: int | None = None,
+    execution_profile: str | None = None,
+    vision_model_path: str | Path | None = None,
+) -> MuseGlimmerGGUFGenerator:
+    return _make_muse_glimmer_gguf_generator(
+        backend="hip_gfx1100",
+        model_path=model_path,
+        weight_index=weight_index,
+        model_plugin=model_plugin,
+        max_sequence_length=max_sequence_length,
+        execution_profile=execution_profile,
+        vision_model_path=vision_model_path,
+    )
 
 
 register_text_generator(
@@ -619,8 +660,16 @@ register_text_generator(
     factory=make_muse_glimmer_gguf_generator_gfx1151,
 )
 
+register_text_generator(
+    model="muse_glimmer_gguf",
+    backend="hip_gfx1100",
+    quant=_MUSE_GLIMMER_QUANT,
+    factory=make_muse_glimmer_gguf_generator_gfx1100,
+)
+
 
 __all__ = [
     "MuseGlimmerGGUFGenerator",
+    "make_muse_glimmer_gguf_generator_gfx1100",
     "make_muse_glimmer_gguf_generator_gfx1151",
 ]

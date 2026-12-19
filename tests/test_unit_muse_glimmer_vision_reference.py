@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from hipengine.kernels.cpu_reference.muse_glimmer_vision import (
+    MuseGlimmerVisionConfig,
     bilinear_resize_pos,
     downsample_permutation,
     erf_approx,
@@ -19,6 +21,7 @@ from hipengine.kernels.cpu_reference.muse_glimmer_vision import (
     window_mask,
     window_permutations,
 )
+from hipengine.loading.gguf import GGUFModelInfo, GGUFTensorInfo
 
 
 def test_erf_approx_error_bound() -> None:
@@ -128,3 +131,31 @@ def test_layer_norm_population_variance_and_bias() -> None:
     mean, var = 2.0, 2.0 / 3.0
     ref = (x - mean) / math.sqrt(var + 1e-5) * w + b
     assert np.allclose(out, ref, atol=1e-6)
+
+
+def test_vision_config_reads_projector_type_and_marks_1_5() -> None:
+    pos = GGUFTensorInfo(
+        name="v.position_embd.weight", shape=(1024, 1536),
+        ggml_shape=(1536, 1024), ggml_type=0, ggml_type_name="F32",
+        n_elements=1024 * 1536, nbytes=1024 * 1536 * 4, offset=0,
+        data_offset=0, byte_shape=(1024, 1536),
+    )
+    for key in ("clip.vision.projector_type", "clip.projector_type"):
+        metadata = {
+            key: "muse-glimmer-1.5",
+            "clip.vision.embedding_length": 1536,
+            "clip.vision.attention.head_count": 16,
+            "clip.vision.block_count": 2,
+            "clip.vision.feed_forward_length": 8960,
+            "clip.vision.patch_size": 14,
+            "clip.vision.image_size": 896,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.projection_dim": 6656,
+            "clip.vision.attention.layer_norm_epsilon": 1e-5,
+            "clip.vision.image_mean": [0.5, 0.5, 0.5],
+            "clip.vision.image_std": [0.5, 0.5, 0.5],
+        }
+        info = GGUFModelInfo(Path("mmproj.gguf"), 3, 32, metadata, (pos,), 0)
+        cfg = MuseGlimmerVisionConfig.from_gguf_info(info)
+        assert cfg.is_1_5 is True
+        assert cfg.pos_grid == 32

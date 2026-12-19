@@ -48,13 +48,17 @@ class MuseGlimmerVisionConfig:
     image_mean: tuple[float, ...]
     image_std: tuple[float, ...]
     max_image_tokens: int
+    is_1_5: bool = False
 
     @classmethod
     def from_gguf_info(cls, info: GGUFModelInfo) -> "MuseGlimmerVisionConfig":
         md = info.metadata
-        if md.get("clip.projector_type") != "muse-glimmer":
+        projector = md.get(
+            "clip.vision.projector_type", md.get("clip.projector_type")
+        )
+        if projector not in ("muse-glimmer", "muse-glimmer-1.5"):
             raise ValueError(
-                f"expected muse-glimmer projector, got {md.get('clip.projector_type')!r}"
+                f"expected muse-glimmer or muse-glimmer-1.5 projector, got {projector!r}"
             )
         p = "clip.vision."
         n_embd = int(md[p + "embedding_length"])
@@ -80,6 +84,7 @@ class MuseGlimmerVisionConfig:
             image_mean=tuple(float(v) for v in md[p + "image_mean"]),
             image_std=tuple(float(v) for v in md[p + "image_std"]),
             max_image_tokens=4096,
+            is_1_5=projector == "muse-glimmer-1.5",
         )
 
 
@@ -347,10 +352,27 @@ def forward(
     if grid_h % f or grid_w % f:
         raise ValueError("patch grid must be divisible by the merge size")
 
-    x = patchify(pixels_chw, get("v.patch_embd.weight"), patch)
-    pos = bilinear_resize_pos(
-        get("v.position_embd.weight"), cfg.pos_grid, grid_w, grid_h
-    )
+    patch_weight = get("v.patch_embd.weight")
+    if cfg.is_1_5:
+        # 1.5 stores the two temporal patch-embedding slabs separately; a
+        # still image repeats the same pixels across both, so the effective
+        # conv kernel is their sum.
+        try:
+            patch_weight = patch_weight + get("v.patch_embd.weight.1")
+        except KeyError:
+            pass
+    x = patchify(pixels_chw, patch_weight, patch)
+    pos_table = get("v.position_embd.weight")
+    if cfg.is_1_5:
+        # 1.5 reads the learned table at (width, height); transpose the flat
+        # table into our (height, width) raster orientation.
+        c = pos_table.shape[1]
+        pos_table = (
+            pos_table.reshape(cfg.pos_grid, cfg.pos_grid, c)
+            .transpose(1, 0, 2)
+            .reshape(cfg.pos_grid * cfg.pos_grid, c)
+        )
+    pos = bilinear_resize_pos(pos_table, cfg.pos_grid, grid_w, grid_h)
     x = (x + pos).astype(np.float32)
 
     sp_perm, inv_perm, pos_w, pos_h, slens = window_permutations(
