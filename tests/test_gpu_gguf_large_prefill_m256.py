@@ -1,9 +1,11 @@
-"""Correctness and operator-gate checks for the 256x128 dense GGUF prefill owners.
+"""Correctness and operator-gate checks for the dense GGUF prefill owners.
 
-The four kernels share one 256-row x 128-column LDS-staged schedule and are
-used by gfx1151 for full prefill chunks. Q4_K pack8, Q6_K raw and Q8_0 T16
-must stay bit-exact to their registered rollback kernels; Q5_K raw keeps the
-BF16 WMMA operand class and must stay bit-exact to its 128x64 owner.
+The 256x128 kernels serve Q4_K pack8, Q6_K raw, Q8_0 T16 and raw Q5_K full
+prefill chunks; gfx1151 routes Q8_0 chunks up to 1024 rows to the 128x64
+occupancy owner and Q5_K to the pipelined vector-staged kernel. Q4_K pack8,
+Q6_K raw and Q8_0 T16 stay bit-exact to their registered rollback kernels;
+the exact Q5_K 256x128 owner stays bit-exact to its 128x64 owner, while the
+pipelined FP16-staged Q5_K owner is gated against the float64 reference.
 """
 
 from __future__ import annotations
@@ -29,11 +31,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
     gguf_q4_k_pack8_wmma_m256_bf16_bf16_out,
     gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
     gguf_q5_k_wmma_m256_bf16_bf16_out,
+    gguf_q5_k_wmma_m256_vec_bf16_bf16_out,
     gguf_q6_k_wmma_m256_bf16_bf16_out,
     gguf_q6_k_wmma_m256x64_bf16_bf16_out,
     gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
     gguf_q8_0_t16_wmma_m256_bf16_bf16_out,
     gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     build_gguf_q8_0_t16_prefill,
@@ -257,6 +261,57 @@ def test_gguf_q5_k_m256_retains_bf16_exponent_range() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q5_k_m256_vec_matches_reference_and_retains_range() -> None:
+    in_features, out_features = 512, 71
+    raw = make_q5_k_weight(out_features, in_features)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        weight_dev = buffers.upload(raw)
+        out_dev = buffers.allocate(_ROWS[-1] * out_features * 2)
+        for rows in _ROWS:
+            x = _activation(rows, in_features, seed=rows + 11)
+            x_dev = buffers.upload(x)
+            gguf_q5_k_wmma_m256_vec_bf16_bf16_out(
+                x_dev.ptr,
+                weight_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            reference = _reference(
+                x, raw, GGMLQuantizationType.Q5_K, out_features, in_features
+            )
+            diff = _bf16_to_f32(candidate).astype(np.float64) - reference
+            assert np.isfinite(diff).all()
+            rel_l2 = np.linalg.norm(diff) / np.linalg.norm(reference)
+            assert rel_l2 <= 8e-3
+        rows = 7
+        x = _activation(rows, in_features, seed=7, large_row=True)
+        x_dev = buffers.upload(x)
+        gguf_q5_k_wmma_m256_vec_bf16_bf16_out(
+            x_dev.ptr,
+            weight_dev.ptr,
+            out_dev.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=library,
+            runtime=buffers.runtime,
+        )
+        buffers.runtime.device_synchronize()
+        out = buffers.download(out_dev, (rows, out_features))
+        assert np.isfinite(_bf16_to_f32(out)).all()
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 def test_gguf_q6_k_m256_is_exact_to_rollback_and_reference() -> None:
     in_features, out_features = 512, 128
     raw = make_q6_k_weight(out_features, in_features)
@@ -433,6 +488,64 @@ def test_gguf_q8_0_t16_m256x64_is_exact_to_m256() -> None:
             buffers.runtime.device_synchronize()
             candidate = buffers.download(out_dev, (rows, out_features))
             np.testing.assert_array_equal(candidate, expected)
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q8_0_t16_m128x64_is_exact_to_m256() -> None:
+    in_features, out_features = 2048, 512
+    raw = make_q8_0_weight(out_features, in_features)
+    packed = repack_gguf_q8_0_tile16(raw)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        tiles_dev = buffers.upload(packed.tiles)
+        out_dev = buffers.allocate(1024 * out_features * 2)
+        for rows in (1, 7, 33, 127, 128, 129, 255, 256, 257, 1024):
+            x = _activation(rows, in_features, seed=rows + 21)
+            x_dev = buffers.upload(x)
+            gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+                x_dev.ptr,
+                tiles_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            expected = buffers.download(out_dev, (rows, out_features))
+            gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out(
+                x_dev.ptr,
+                tiles_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            np.testing.assert_array_equal(candidate, expected)
+        rows = 7
+        x = _activation(rows, in_features, seed=9, large_row=True)
+        x_dev = buffers.upload(x)
+        gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out(
+            x_dev.ptr,
+            tiles_dev.ptr,
+            out_dev.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=library,
+            runtime=buffers.runtime,
+        )
+        buffers.runtime.device_synchronize()
+        out = buffers.download(out_dev, (rows, out_features))
+        assert np.isfinite(_bf16_to_f32(out)).all()
     finally:
         buffers.close()
 

@@ -1433,7 +1433,8 @@ GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
 # Dense full-chunk 256x128 LDS-staged prefill owners. The production prefill
 # session binds these shapes; strict and partial chunks keep the incumbent
 # routes. Q6_K reuses each decoded weight over measured (K, N) shapes; Q8_0
-# T16 admits the narrow-output geometry validated against its four-wave owner.
+# T16 admits dense prefill chunks on alignment capability and routes full
+# chunks to the occupancy-optimized 128x64 owner.
 GGUF_LARGE_PREFILL_M256_POLICIES = {
     ("linear", "gguf_q6_k", "wmma_prefill_bf16_bf16_out"): {
         "variant": "wmma_m256_bf16_bf16_out",
@@ -1448,7 +1449,13 @@ GGUF_LARGE_PREFILL_M256_POLICIES = {
         "min_rows": 1024,
         "in_features_align": 32,
         "out_features_align": 16,
-        "out_features_range": (128, 512),
+        "threads_must_be_zero": True,
+    },
+    ("linear", "gguf_q8_0_t16_v1", "wmma_prefill_bf16_bf16_out"): {
+        "variant": "t16_wmma_m256_bf16_bf16_out",
+        "min_rows": 1024,
+        "in_features_align": 32,
+        "out_features_align": 16,
         "threads_must_be_zero": True,
     },
 }

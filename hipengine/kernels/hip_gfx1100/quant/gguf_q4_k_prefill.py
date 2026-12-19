@@ -539,6 +539,48 @@ def gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out(
     )
 
 
+def gguf_q5_k_wmma_m256_vec_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the vectorized f16-WMMA 256x128 raw Q5_K prefill kernel."""
+
+    _launch_m256x64(
+        "hipengine_gguf_q5_k_wmma_m256_vec_bf16_bf16_out",
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
+def gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 128x64 LDS-staged Q8_0 T16 prefill kernel."""
+
+    _launch_m256x64(
+        "hipengine_gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out",
+        x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
 def gguf_q5_k_wmma_m256_bf16_bf16_out(
     x_ptr: int,
     qweight_ptr: int,
@@ -940,7 +982,9 @@ __all__ = [
     "gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out",
     "gguf_q6_k_wmma_m256_bf16_bf16_out",
     "gguf_q6_k_wmma_m256x64_bf16_bf16_out",
+    "gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out",
     "gguf_q5_k_wmma_m256_bf16_bf16_out",
+    "gguf_q5_k_wmma_m256_vec_bf16_bf16_out",
     "gguf_q8_0_t16_wmma_m256_bf16_bf16_out",
     "gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out",
 ]

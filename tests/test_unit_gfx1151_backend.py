@@ -3817,8 +3817,8 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
     monkeypatch.setattr(gguf_k_gemv, "_launch", lambda quant, symbol, *a, **kw: calls.append(symbol))
     monkeypatch.setattr(
         gfx1151_backend,
-        "gguf_q5_k_wmma_m256_bf16_bf16_out",
-        lambda *a, **kw: calls.append("hipengine_gguf_q5_k_wmma_m256_bf16_bf16_out"),
+        "gguf_q5_k_wmma_m256_vec_bf16_bf16_out",
+        lambda *a, **kw: calls.append("hipengine_gguf_q5_k_wmma_m256_vec_bf16_bf16_out"),
     )
     raw = SimpleNamespace(tensor=SimpleNamespace(ptr=200))
 
@@ -3865,7 +3865,7 @@ def test_large_prefill_dispatchers_route_by_measured_geometry(monkeypatch) -> No
     calls = []
     monkeypatch.setattr(
         gfx1151_backend,
-        "gguf_q5_k_wmma_m256_bf16_bf16_out",
+        "gguf_q5_k_wmma_m256_vec_bf16_bf16_out",
         lambda *args, **kwargs: calls.append(("q5new", args[3], args[4], args[5])),
     )
     monkeypatch.setattr(
@@ -3914,6 +3914,11 @@ def test_large_prefill_m256_dispatch_is_production_scoped(monkeypatch) -> None:
         lambda *args, **kwargs: calls.append("q8m256x64"),
     )
     monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("q8m128x64"),
+    )
+    monkeypatch.setattr(
         q6p,
         "_launch",
         lambda symbol, *args, **kwargs: calls.append("q6old"),
@@ -3955,9 +3960,9 @@ def test_large_prefill_m256_dispatch_is_production_scoped(monkeypatch) -> None:
         assert launched(q6_weight, 1024, 2048, 8192) == "q6m256"
         assert launched(q6_weight, 1024, 1024, 1024) == "q6old"
         assert launched(q8_weight, 1023, 2048, 512) == "q8old"
-        assert launched(q8_weight, 1024, 2048, 512) == "q8m256x64"
-        assert launched(q8_weight, 1024, 2048, 1024) == "q8old"
-        assert launched(q8_weight, 1024, 2048, 64) == "q8old"
+        assert launched(q8_weight, 1024, 2048, 512) == "q8m128x64"
+        assert launched(q8_weight, 1024, 2048, 1024) == "q8m128x64"
+        assert launched(q8_weight, 1024, 2048, 64) == "q8m128x64"
     assert launched(q6_weight, 1024, 2048, 8192) == "q6old"
     assert launched(q8_weight, 1024, 2048, 512) == "q8old"
 
@@ -3969,6 +3974,7 @@ def test_narrow_m256x64_dispatch_requires_short_chunk(monkeypatch) -> None:
         ("gguf_q6_k_wmma_m256x64_bf16_bf16_out", "q6m256x64"),
         ("gguf_q8_0_t16_wmma_m256_bf16_bf16_out", "q8m256"),
         ("gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out", "q8m256x64"),
+        ("gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out", "q8m128x64"),
     ):
         monkeypatch.setattr(
             gfx1151_backend,
@@ -3980,10 +3986,10 @@ def test_narrow_m256x64_dispatch_requires_short_chunk(monkeypatch) -> None:
         (gfx1151_backend.gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out, "q8"),
     ):
         for rows, out_features, expected in (
-            (1024, 512, f"{prefix}m256x64"),
+            (1024, 512, f"{prefix}m256x64" if prefix == "q6" else "q8m128x64"),
             (1025, 512, f"{prefix}m256"),
             (2048, 512, f"{prefix}m256"),
-            (1024, 513, f"{prefix}m256"),
+            (1024, 513, f"{prefix}m256" if prefix == "q6" else "q8m128x64"),
         ):
             calls.clear()
             wrapper(1, 2, 3, rows, 2048, out_features)

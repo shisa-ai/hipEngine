@@ -58,11 +58,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
     gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
     gguf_q5_k_wmma_m256_bf16_bf16_out,
+    gguf_q5_k_wmma_m256_vec_bf16_bf16_out,
     gguf_q6_k_wmma_m256_bf16_bf16_out,
     gguf_q6_k_wmma_m256x64_bf16_bf16_out,
     gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
     gguf_q8_0_t16_wmma_m256_bf16_bf16_out,
     gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     gguf_q5_k_wmma128_bf16_bf16_out,
@@ -205,7 +207,7 @@ def gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """Select the 256x128 raw-Q5 owner for full prefill chunks."""
+    """Select the pipelined 256x128 raw-Q5 owner for full prefill chunks."""
 
     if (
         int(rows) >= _LARGE_PREFILL_MIN_ROWS
@@ -213,7 +215,7 @@ def gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out(
         and int(out_features) >= 128
     ):
         kwargs.pop("threads", None)
-        return gguf_q5_k_wmma_m256_bf16_bf16_out(
+        return gguf_q5_k_wmma_m256_vec_bf16_bf16_out(
             x_ptr,
             qweight_ptr,
             out_ptr,
@@ -286,8 +288,8 @@ def gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out(
     CUs and keep the 256x128 tile for its higher x-reuse.
     """
 
-    if int(rows) <= 1024 and int(out_features) <= 512:
-        return gguf_q8_0_t16_wmma_m256x64_bf16_bf16_out(
+    if int(rows) <= 1024:
+        return gguf_q8_0_t16_wmma_m128x64_bf16_bf16_out(
             x_ptr,
             tiles_ptr,
             out_ptr,
