@@ -1223,14 +1223,14 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
         assert generator.engine_loop_config_defaults == {
             "max_prefill_chunk_tokens": 512
         }
-        assert generator.single_request_max_prefill_chunk_tokens == 1024
+        assert generator.single_request_max_prefill_chunk_tokens == 2048
         base = EngineLoopConfig()
         concurrent = _engine_loop_config_with_generator_defaults(base, generator)
         assert concurrent.max_prefill_chunk_tokens == 512
         single = _apply_single_request_prefill_chunk_default(
             concurrent, generator, resident_capacity=1
         )
-        assert single.max_prefill_chunk_tokens == 1024
+        assert single.max_prefill_chunk_tokens == 2048
         assert (
             _apply_single_request_prefill_chunk_default(
                 concurrent, generator, resident_capacity=2
@@ -1251,6 +1251,9 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
     resident._prefill_chunk_size = 512
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 512
     resident._prefill_chunk_size = 1024
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
+    resident._prefill_chunk_size = 2048
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=2048)) == 2048
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
     resident._prefill_chunk_size = 5
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=128)) == 128

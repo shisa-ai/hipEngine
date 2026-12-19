@@ -261,12 +261,13 @@ class NemochonkGenerator:
     supports_stream_logprobs = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
-    # A single resident request uses 1024-token prefill chunks to amortize
-    # expert grouping and matrix-core launches; concurrent fair serving keeps
-    # the 512-token chunk that matches the prior production path. LLM applies
-    # the single-request override only when resident capacity is one.
+    # A single resident request uses 2048-token prefill chunks to amortize
+    # expert weight reads, grouping and matrix-core launches; concurrent fair
+    # serving keeps the 512-token chunk that matches the prior production path.
+    # LLM applies the single-request override only when resident capacity is
+    # one.
     engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
-    single_request_max_prefill_chunk_tokens = 1024
+    single_request_max_prefill_chunk_tokens = 2048
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
     vision_media_input = "items"
@@ -2018,7 +2019,7 @@ class NemochonkResidentModelRunner:
 
         Concurrent fair serving keeps the prior 512-token device chunk even
         when the scheduler hands out smaller slices, so route selection and
-        parity stay unchanged. Only the single-request 1024-token policy (or
+        parity stay unchanged. Only the single-request 2048-token policy (or
         an explicit larger chunk) widens the device call.
         """
 
