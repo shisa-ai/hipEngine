@@ -8628,11 +8628,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         retained_owner_bytes = self._retained_prefix_device_bytes(retained_keys)
         pool_capacity_bytes = 0
         if pool is not None:
-            stats = pool.stats
             capacity_pages = (
                 int(pool.high_water_pages)
                 if pool.high_water_pages is not None
-                else int(stats.current_pages)
+                else int(pool.current_pages)
             )
             pool_capacity_bytes = capacity_pages * page_bytes
         return {
