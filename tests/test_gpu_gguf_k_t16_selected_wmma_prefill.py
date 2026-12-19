@@ -20,6 +20,7 @@ chain used by the raw-Q5/Q6 selected fixture, since T16 is bit-lossless.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -59,6 +60,14 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_selected_wmma_prefill_pair32_nwave_fp16_fp16_out,
     gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_bf16_bf16_out,
     gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_fp16_fp16_out,
+    gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
 )
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf import GGMLQuantizationType
@@ -135,6 +144,18 @@ _PAIR32_WRAPPERS: dict[tuple[str, str], Any] = {
     ("gguf_q5_k_qmicro_t16_v1", "fp16"): gguf_q5_k_qmicro_t16_selected_wmma_prefill_pair32_nwave_fp16_fp16_out,
     ("gguf_q6_k_t16_v1", "bf16"): gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_bf16_bf16_out,
     ("gguf_q6_k_t16_v1", "fp16"): gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_fp16_fp16_out,
+}
+
+
+_TILE64_WRAPPERS: dict[tuple[str, str], Any] = {
+    ("gguf_q4_k_t16_v1", "bf16"): gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    ("gguf_q4_k_t16_v1", "fp16"): gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    ("gguf_q5_k_t16_v1", "bf16"): gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    ("gguf_q5_k_t16_v1", "fp16"): gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    ("gguf_q5_k_qmicro_t16_v1", "bf16"): gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    ("gguf_q5_k_qmicro_t16_v1", "fp16"): gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+    ("gguf_q6_k_t16_v1", "bf16"): gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+    ("gguf_q6_k_t16_v1", "fp16"): gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
 }
 
 
@@ -716,6 +737,57 @@ def test_r12_pair32_nwave_is_bit_exact_with_compact_baseline(
             f"{quant}/{dtype} pair32_nwave is not bit-exact with the compact "
             f"baseline (max abs diff "
             f"{np.max(np.abs(actual - expected))!r})"
+        )
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("quant", sorted({q for q, _ in _TILE64_WRAPPERS}))
+@pytest.mark.parametrize(
+    ("counts", "in_features", "out_features"),
+    [
+        ([5, 11, 0, 23], 256, 48),
+        ([0, 16, 17], 512, 64),
+        ([1, 63, 65, 7], 512, 48),
+    ],
+)
+def test_tile64_selected_down_is_bit_exact_with_compact_baseline(
+    quant: str, counts: list[int], in_features: int, out_features: int
+) -> None:
+    """The 64-row LDS-staged down owner reproduces the compact baseline."""
+
+    for dtype in ("bf16", "fp16"):
+        fixture = _build_compact_t16_fixture(
+            quant=quant,
+            counts=counts,
+            in_features=in_features,
+            out_features=out_features,
+            dtype=dtype,
+            seed=29,
+        )
+        expected = _run_selected_t16_gpu(fixture)
+        padded = [((count + 63) // 64) * 64 for count in counts]
+        start_wmma = np.zeros(len(counts) + 1, dtype=np.int64)
+        start_wmma[1:] = np.cumsum(np.asarray(padded, dtype=np.int64))
+        tile_expert = np.asarray(
+            [
+                expert
+                for expert, count in enumerate(padded)
+                for _ in range(count // 64)
+            ],
+            dtype=np.int64,
+        )
+        fixture64 = dataclasses.replace(
+            fixture,
+            expert_start_wmma=start_wmma,
+            tile_expert=tile_expert,
+            wmma_total_rows=int(start_wmma[-1]),
+        )
+        actual = _run_selected_t16_gpu(
+            fixture64, wrapper=_TILE64_WRAPPERS[(quant, dtype)]
+        )
+        assert np.array_equal(actual, expected), (
+            f"{quant}/{dtype} tile64 is not bit-exact with the compact baseline "
+            f"(max abs diff {np.max(np.abs(actual - expected))!r})"
         )
 
 

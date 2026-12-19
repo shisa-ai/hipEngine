@@ -425,6 +425,7 @@ from hipengine.kernels.hip_gfx1100.moe.group_scatter import (
     qwen35_moe_group_count,
     qwen35_moe_group_prefix,
     qwen35_moe_group_scatter_gather_lowp,
+    qwen35_moe_mmq64_tile_map,
     qwen35_moe_wmma_tile_map,
     register_qwen35_moe_group_scatter_kernels,
 )
@@ -11431,26 +11432,31 @@ def _gguf_compact_wmma_no_read_max_selected_rows(backend: str) -> int:
 def _compact_wmma_static_upper_bound(
     selected_rows: int,
     num_experts: int,
+    *,
+    tile_rows: int = 16,
 ) -> tuple[int, int]:
     """Return the tight routing-independent padded-row/tile upper bound.
 
-    Compact WMMA pads each active expert to a 16-row tile.  For ``S`` selected
-    rows and ``A=min(S, E)`` potentially active experts, assigning one row to
-    every active expert creates ``A`` tiles.  Every further tile requires 16
-    additional rows, so the exact worst-case tile count is
-    ``A + floor((S-A)/16)``.  Unused tiles are initialized to expert ``-1`` and
-    rejected by every compact selected kernel.
+    Compact WMMA pads each active expert to a ``tile_rows`` tile.  For ``S``
+    selected rows and ``A=min(S, E)`` potentially active experts, assigning
+    one row to every active expert creates ``A`` tiles.  Every further tile
+    requires ``tile_rows`` additional rows, so the exact worst-case tile count
+    is ``A + floor((S-A)/tile_rows)``.  Unused tiles are initialized to expert
+    ``-1`` and rejected by every compact selected kernel.
     """
 
     selected_rows = int(selected_rows)
     num_experts = int(num_experts)
+    tile_rows = int(tile_rows)
     if selected_rows <= 0:
         raise ValueError("selected_rows must be positive")
     if num_experts <= 0:
         raise ValueError("num_experts must be positive")
+    if tile_rows <= 0:
+        raise ValueError("tile_rows must be positive")
     active_experts = min(selected_rows, num_experts)
-    upper_tiles = active_experts + (selected_rows - active_experts) // 16
-    return upper_tiles * 16, upper_tiles
+    upper_tiles = active_experts + (selected_rows - active_experts) // tile_rows
+    return upper_tiles * tile_rows, upper_tiles
 
 
 def _gguf_token_embedding_rows_f32(
@@ -32701,6 +32707,14 @@ _COMPACT_MOE_Q4_DUAL_MODE_KEYS = {
             "gguf_q4_k_t16_v1",
             "selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out",
         ),
+        # 64-row-tile LDS-staged sibling matching the Loom 64x64 weight-reuse
+        # geometry; selected by the same production auto mode.
+        "tile64": KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out",
+        ),
     },
 }
 _COMPACT_MOE_DOWN_KEYS = {
@@ -32758,6 +32772,12 @@ _COMPACT_MOE_DOWN_MODE_KEYS = {
             key.layer,
             key.quant,
             "selected_wmma_prefill_pair32_nwave_bf16_bf16_out",
+        ),
+        "tile64": KernelKey(
+            key.backend,
+            key.layer,
+            key.quant,
+            "selected_wmma_prefill_tile64_bf16_bf16_out",
         ),
     }
     for quant_key, key in _COMPACT_MOE_DOWN_KEYS.items()
@@ -33190,7 +33210,7 @@ _GGUF_Q4_T16_SELECTED_PREFILL_MODE_ENV = (
     "HIPENGINE_GGUF_Q4_T16_SELECTED_PREFILL_MODE"
 )
 _GGUF_Q4_T16_SELECTED_PREFILL_MODES = frozenset(
-    {"auto", "baseline", "shared_x", "pair32"}
+    {"auto", "baseline", "shared_x", "pair32", "tile64"}
 )
 
 
@@ -33210,6 +33230,8 @@ class _CompactMoeWmmaPlan:
     gate_allocation: str
     up_allocation: str
     down_allocation: str
+    tile_rows: int = 16
+    gate_up_fused: bool = False
 
 
 @dataclass(frozen=True)
@@ -34410,15 +34432,22 @@ def _try_run_post_attention_moe_rows_compact_wmma(
     )
     if use_wmma:
         wmma_rows_capacity = int(getattr(scratch, "moe_wmma_rows_capacity", 0))
+        wmma_tile_rows = int(getattr(plan, "tile_rows", 16))
         wmma_total_upper_rows, wmma_total_upper_tiles = _compact_wmma_static_upper_bound(
             selected_rows,
             num_experts,
+            tile_rows=wmma_tile_rows,
         )
         use_wmma_total_upper_bound = (
             selected_rows <= _gguf_compact_wmma_no_read_max_selected_rows(runner.backend)
             and wmma_total_upper_rows <= wmma_rows_capacity
         )
-        qwen35_moe_wmma_tile_map(
+        tile_map_fn = (
+            qwen35_moe_mmq64_tile_map
+            if wmma_tile_rows == 64
+            else qwen35_moe_wmma_tile_map
+        )
+        tile_map_fn(
             scratch.moe_expert_start_compact.ptr,
             scratch.moe_expert_start_wmma.ptr,
             scratch.moe_tile_expert.ptr,
@@ -34446,6 +34475,7 @@ def _try_run_post_attention_moe_rows_compact_wmma(
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_scheduler", stage_prefix)
 
+    gate_up_fused = bool(getattr(plan, "gate_up_fused", False))
     if use_wmma:
         gate_up_fn(
             scratch.moe_down_out.ptr,
@@ -34454,7 +34484,7 @@ def _try_run_post_attention_moe_rows_compact_wmma(
             scratch.moe_tile_expert.ptr,
             gate_weight.allocation(plan.gate_allocation).tensor.ptr,
             up_weight.allocation(plan.up_allocation).tensor.ptr,
-            scratch.ffn_gate_up.ptr,
+            scratch.ffn_intermediate.ptr if gate_up_fused else scratch.ffn_gate_up.ptr,
             selected_rows,
             hidden_size,
             expert_ffn,
@@ -34480,14 +34510,15 @@ def _try_run_post_attention_moe_rows_compact_wmma(
         )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_selected_gate_up", stage_prefix)
-    silu_mul_dual_out_bf16(
-        scratch.ffn_gate_up.ptr,
-        scratch.ffn_intermediate.ptr,
-        rows=selected_rows,
-        features=expert_ffn,
-        stream=stream,
-        runtime=runtime,
-    )
+    if not gate_up_fused:
+        silu_mul_dual_out_bf16(
+            scratch.ffn_gate_up.ptr,
+            scratch.ffn_intermediate.ptr,
+            rows=selected_rows,
+            features=expert_ffn,
+            stream=stream,
+            runtime=runtime,
+        )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_selected_silu", stage_prefix)
     if use_wmma:
@@ -35054,6 +35085,8 @@ def _resolve_compact_moe_wmma_kernels(
     mode_keys = _COMPACT_MOE_Q4_DUAL_MODE_KEYS.get(gate_up_pair)
     selected_requested_mode = None
     selected_mode = None
+    selected_tile_rows = 16
+    gate_up_fused = False
     if mode_keys is not None:
         selected_requested_mode = _gguf_q4_t16_selected_prefill_requested_mode()
         selected_mode = _gguf_q4_t16_selected_prefill_mode(backend)
@@ -35074,6 +35107,26 @@ def _resolve_compact_moe_wmma_kernels(
         )
         if down_mode_keys is not None:
             down_key = down_mode_keys["pair32"]
+    elif selected_mode == "tile64":
+        down_mode_keys = _COMPACT_MOE_DOWN_MODE_KEYS.get(
+            down_weight.spec.quant_key
+        )
+        tile_down = (
+            None if down_mode_keys is None else down_mode_keys.get(selected_mode)
+        )
+        if tile_down is None:
+            if selected_requested_mode not in {None, "auto"}:
+                raise RuntimeError(
+                    "explicit Q4 T16 selected prefill mode is unavailable: "
+                    f"{selected_mode!r} on {backend!r}"
+                )
+            selected_mode = "baseline"
+            gate_up_key = mode_keys["baseline"]
+            down_key = down_baseline_key
+        else:
+            down_key = tile_down
+            selected_tile_rows = 64
+            gate_up_fused = True
     if gate_up_key is None or down_key is None:
         return None
     required = (*_COMPACT_MOE_SCHEDULER_KEYS, *_COMPACT_MOE_FUSED_KEYS, gate_up_key, down_key)
@@ -35092,6 +35145,8 @@ def _resolve_compact_moe_wmma_kernels(
             return None
         gate_up_key = mode_keys["baseline"]
         down_key = down_baseline_key
+        selected_tile_rows = 16
+        gate_up_fused = False
         required = (
             *_COMPACT_MOE_SCHEDULER_KEYS,
             *_COMPACT_MOE_FUSED_KEYS,
@@ -35107,6 +35162,8 @@ def _resolve_compact_moe_wmma_kernels(
         gate_allocation=_selected_wmma_allocation_name(gate_weight),
         up_allocation=_selected_wmma_allocation_name(up_weight),
         down_allocation=_selected_wmma_allocation_name(down_weight),
+        tile_rows=selected_tile_rows,
+        gate_up_fused=gate_up_fused,
     )
 
 

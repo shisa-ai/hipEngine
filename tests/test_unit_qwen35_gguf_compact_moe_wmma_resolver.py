@@ -78,7 +78,7 @@ def test_t16_q4_q5_q6_resolves_returns_plan_with_tiles_allocations(
 
 
 @pytest.mark.parametrize("stale_ds4", [None, "0", "1", "true"])
-@pytest.mark.parametrize("selected_mode", ["baseline", "shared_x", "pair32"])
+@pytest.mark.parametrize("selected_mode", ["baseline", "shared_x", "pair32", "tile64"])
 def test_retired_ds4_override_preserves_selected_prefill_mode(
     monkeypatch: pytest.MonkeyPatch, stale_ds4: str | None, selected_mode: str,
 ) -> None:
@@ -174,14 +174,13 @@ def test_t16_q4_explicit_pair32_mode_resolves_gate_up_and_down(
     assert "selected_wmma_prefill_compact_bf16_bf16_out" not in resolved_variants
 
 
-def test_t16_q4_gfx1151_auto_resolves_paired_nwave(
+def test_t16_q4_gfx1151_auto_resolves_tile64_fused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """gfx1151 automatic selection is the paired multi-wave body.
+    """gfx1151 automatic selection is the 64-row fused gate+up+SiLU route.
 
-    The paired bodies are raw-bit identical to the compact baseline and passed
-    the repeated-128K gate that blocked ``shared_x``, so they are now the
-    automatic route on gfx1151; ``shared_x`` stays blocked.
+    Both legs are raw-bit identical to the compact baseline; ``shared_x``
+    stays blocked by the long-context queue gate.
     """
 
     monkeypatch.delenv("HIPENGINE_GGUF_Q4_T16_SELECTED_PREFILL_MODE", raising=False)
@@ -200,8 +199,10 @@ def test_t16_q4_gfx1151_auto_resolves_paired_nwave(
     plan = qgr._resolve_compact_moe_wmma_kernels(gate, up, down)
 
     assert plan is not None
-    assert "selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out" in resolved_variants
-    assert "selected_wmma_prefill_pair32_nwave_bf16_bf16_out" in resolved_variants
+    assert plan.gate_up_fused is True
+    assert plan.tile_rows == 64
+    assert "selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out" in resolved_variants
+    assert "selected_wmma_prefill_tile64_bf16_bf16_out" in resolved_variants
     assert not any("shared_x" in variant for variant in resolved_variants)
 
 
@@ -265,15 +266,23 @@ def test_t16_q4_missing_explicit_shared_x_kernel_fails_closed(
 
 
 @pytest.mark.parametrize("missing_leg", ["gate_up", "down"])
-@pytest.mark.parametrize("requested_mode", ["auto", "pair32"])
-def test_pair32_missing_leg_preserves_explicit_failure_or_whole_plan_rollback(
+@pytest.mark.parametrize(
+    ("requested_mode", "explicit"),
+    [("auto", False), ("tile64", True), ("pair32", True)],
+)
+def test_selected_mode_missing_leg_preserves_explicit_failure_or_whole_plan_rollback(
     monkeypatch: pytest.MonkeyPatch, missing_leg: str, requested_mode: str,
+    explicit: bool,
 ) -> None:
     monkeypatch.setenv("HIPENGINE_GGUF_Q4_T16_SELECTED_PREFILL_MODE", requested_mode)
     monkeypatch.setattr(qgr, "_ensure_compact_moe_wmma_registered", lambda: None)
     monkeypatch.setattr(qgr, "load_backend_kernel_package", lambda backend: None)
-    gate_variant = "selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out"
-    down_variant = "selected_wmma_prefill_pair32_nwave_bf16_bf16_out"
+    if requested_mode == "pair32":
+        gate_variant = "selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out"
+        down_variant = "selected_wmma_prefill_pair32_nwave_bf16_bf16_out"
+    else:
+        gate_variant = "selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out"
+        down_variant = "selected_wmma_prefill_tile64_bf16_bf16_out"
     missing_variant = gate_variant if missing_leg == "gate_up" else down_variant
     functions: dict[str, object] = {}
 
@@ -288,7 +297,7 @@ def test_pair32_missing_leg_preserves_explicit_failure_or_whole_plan_rollback(
         _fake_weight("gguf_q4_k_t16_v1", backend="hip_gfx1151"),
         _fake_weight("gguf_q5_k_t16_v1", backend="hip_gfx1151"),
     )
-    if requested_mode == "pair32":
+    if explicit:
         with pytest.raises(RuntimeError, match="explicit Q4 T16 selected prefill mode"):
             qgr._resolve_compact_moe_wmma_kernels(*weights)
         return
@@ -296,6 +305,8 @@ def test_pair32_missing_leg_preserves_explicit_failure_or_whole_plan_rollback(
     plan = qgr._resolve_compact_moe_wmma_kernels(*weights)
 
     assert plan is not None
+    assert plan.gate_up_fused is False
+    assert plan.tile_rows == 16
     assert plan.gate_up_fn is functions["selected_dual_wmma_prefill_compact_bf16_bf16_out"]
     assert plan.down_fn is functions["selected_wmma_prefill_compact_bf16_bf16_out"]
     assert (plan.gate_allocation, plan.up_allocation, plan.down_allocation) == (

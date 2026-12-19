@@ -68,6 +68,7 @@ _PREFILL_SCRATCH_Q8_1_BLOCK_BYTES = 36
 _PREFILL_SCRATCH_FULL_ATTN_SPLIT_BATCH_ROWS = 16
 _PREFILL_SCRATCH_FULL_ATTN_SPLIT_QUERY_ROWS = 1
 _PREFILL_SCRATCH_WMMA_ROW_PAD = 16
+_PREFILL_SCRATCH_WMMA_ROW_PAD_MAX = 64
 _PREFILL_SCRATCH_Q6_F16_FIELDS = ("q6_f16_x", "q6_f16_weight")
 
 _PREFILL_SCRATCH_KV_FIELD_ORDER = ("key_cache", "value_cache")
@@ -714,7 +715,7 @@ def build_prefill_scratch_plan(
     moe_experts = max(1, int(cfg.expert_count))
     moe_selected_rows_capacity = rows * moe_top_k
     moe_wmma_rows_capacity = moe_selected_rows_capacity + (
-        _PREFILL_SCRATCH_WMMA_ROW_PAD * moe_experts
+        _PREFILL_SCRATCH_WMMA_ROW_PAD_MAX * moe_experts
     )
     moe_tile_capacity = max(
         1, (moe_wmma_rows_capacity + _PREFILL_SCRATCH_WMMA_ROW_PAD - 1) // _PREFILL_SCRATCH_WMMA_ROW_PAD

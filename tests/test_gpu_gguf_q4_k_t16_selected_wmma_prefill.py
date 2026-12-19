@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -18,7 +20,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_t16_selected_prefill import (
     gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_shared_x_fp16_fp16_out,
     gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out,
     gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_fp16_fp16_out,
+    gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out,
+    gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out,
     plan_gguf_q4_k_t16_selected_prefill_build,
+)
+from hipengine.kernels.hip_gfx1100.fused.paro_silu import (
+    silu_mul_dual_out_bf16,
+    silu_mul_dual_out_fp16,
 )
 from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf_q4_k import (
@@ -80,6 +88,15 @@ def test_gguf_q4_k_t16_selected_wmma_registry_and_build_plan(monkeypatch: pytest
             variant="selected_dual_q8_1_ds4_wmma32_prefill_compact32_bf16_bf16_out",
         )
         is gguf_q4_k_t16_selected_dual_q8_1_ds4_wmma32_prefill_compact32_bf16_bf16_out
+    )
+    assert (
+        resolve(
+            backend="hip_gfx1100",
+            layer="moe_linear",
+            quant="gguf_q4_k_t16_v1",
+            variant="selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out",
+        )
+        is gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out
     )
 
     artifact = plan_gguf_q4_k_t16_selected_prefill_build(compiler_version="test-compiler")
@@ -265,6 +282,61 @@ def _run_t16_selected_dual_gpu(
     return _decode_output(host_out, dtype)
 
 
+def _run_dual_silu_gpu(gate_up_raw: np.ndarray, dtype: str, features: int) -> np.ndarray:
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rows = int(gate_up_raw.shape[0])
+    host_out = np.zeros((rows, features), dtype=np.uint16)
+    bufs = []
+    try:
+        gate_dev = malloc(gate_up_raw.nbytes, runtime=runtime)
+        out_dev = malloc(host_out.nbytes, runtime=runtime)
+        bufs.extend((gate_dev, out_dev))
+        copy_host_to_device(
+            gate_dev,
+            host_array_ptr(np.ascontiguousarray(gate_up_raw)),
+            runtime=runtime,
+        )
+        (silu_mul_dual_out_bf16 if dtype == "bf16" else silu_mul_dual_out_fp16)(
+            gate_dev.ptr,
+            out_dev.ptr,
+            rows=rows,
+            features=features,
+            runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(host_out), out_dev, runtime=runtime)
+    finally:
+        for buf in reversed(bufs):
+            free(buf, runtime=runtime)
+    return host_out
+
+
+def _pad_compact_fixture_tile64(fixture, tile_rows: int = 64):
+    counts = [
+        int(fixture.expert_start_compact[i + 1] - fixture.expert_start_compact[i])
+        for i in range(fixture.num_experts)
+    ]
+    padded = [((count + tile_rows - 1) // tile_rows) * tile_rows for count in counts]
+    start_wmma = np.zeros(fixture.num_experts + 1, dtype=np.int64)
+    start_wmma[1:] = np.cumsum(np.asarray(padded, dtype=np.int64))
+    tile_expert = np.asarray(
+        [
+            expert
+            for expert, count in enumerate(padded)
+            for _ in range(count // tile_rows)
+        ],
+        dtype=np.int64,
+    )
+    return dataclasses.replace(
+        fixture,
+        expert_start_wmma=start_wmma,
+        tile_expert=tile_expert,
+        wmma_total_rows=int(start_wmma[-1]),
+    )
+
+
 def _run_t16_q8_1_ds4_wmma32_selected_dual_gpu(fixture) -> np.ndarray:
     from hipengine.core.hip import get_hip_runtime
 
@@ -408,6 +480,96 @@ def test_q4_k_t16_pair32_nwave_matches_baseline_bytes(dtype: str, counts: list[i
     baseline = _run_t16_selected_dual_gpu(fixture, dtype, raw_bits=True)
     candidate = _run_t16_selected_dual_gpu(fixture, dtype, pair32_nwave=True, raw_bits=True)
     np.testing.assert_array_equal(candidate, baseline)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+@pytest.mark.parametrize("counts", [[0, 16, 17, 31], [5, 11, 0, 23], [1, 63, 65, 7]])
+def test_q4_k_t16_tile64_fused_matches_baseline_silu_bytes(
+    dtype: str, counts: list[int]
+) -> None:
+    """The fused 64-row gate+up+SiLU owner reproduces baseline bytes exactly."""
+
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    library = build_gguf_q4_k_t16_selected_prefill(load=True)
+    features = 64
+    fixture = _build_compact_fixture(
+        counts=counts,
+        in_features=512,
+        out_features_a=features,
+        out_features_b=features,
+        dtype=dtype,
+        seed=31,
+    )
+    baseline = _run_t16_selected_dual_gpu(fixture, dtype, raw_bits=True)
+    expected = _run_dual_silu_gpu(baseline, dtype, features)
+    fixture64 = _pad_compact_fixture_tile64(fixture)
+    tiles_a = repack_gguf_q4_k_tile16(fixture64.qweight_a).tiles
+    tiles_b = repack_gguf_q4_k_tile16(fixture64.qweight_b).tiles
+    host_out = np.zeros((fixture64.compact_rows, features), dtype=np.uint16)
+    wrapper = (
+        gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out
+        if dtype == "bf16"
+        else gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out
+    )
+    bufs = []
+    try:
+        x_dev = malloc(fixture64.x_host.nbytes, runtime=runtime)
+        start_compact_dev = malloc(
+            fixture64.expert_start_compact.nbytes, runtime=runtime
+        )
+        start_wmma_dev = malloc(fixture64.expert_start_wmma.nbytes, runtime=runtime)
+        tile_expert_dev = malloc(fixture64.tile_expert.nbytes, runtime=runtime)
+        tiles_a_dev = malloc(tiles_a.nbytes, runtime=runtime)
+        tiles_b_dev = malloc(tiles_b.nbytes, runtime=runtime)
+        out_dev = malloc(host_out.nbytes, runtime=runtime)
+        bufs.extend(
+            (
+                x_dev,
+                start_compact_dev,
+                start_wmma_dev,
+                tile_expert_dev,
+                tiles_a_dev,
+                tiles_b_dev,
+                out_dev,
+            )
+        )
+        for dev, arr in (
+            (x_dev, fixture64.x_host),
+            (start_compact_dev, fixture64.expert_start_compact),
+            (start_wmma_dev, fixture64.expert_start_wmma),
+            (tile_expert_dev, fixture64.tile_expert),
+            (tiles_a_dev, tiles_a),
+            (tiles_b_dev, tiles_b),
+        ):
+            copy_host_to_device(
+                dev, host_array_ptr(np.ascontiguousarray(arr)), runtime=runtime
+            )
+        wrapper(
+            x_dev.ptr,
+            start_compact_dev.ptr,
+            start_wmma_dev.ptr,
+            tile_expert_dev.ptr,
+            tiles_a_dev.ptr,
+            tiles_b_dev.ptr,
+            out_dev.ptr,
+            fixture64.compact_rows,
+            fixture64.in_features,
+            features,
+            features,
+            fixture64.num_experts,
+            fixture64.wmma_total_rows,
+            library=library,
+            runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(host_out), out_dev, runtime=runtime)
+    finally:
+        for buf in reversed(bufs):
+            free(buf, runtime=runtime)
+    np.testing.assert_array_equal(host_out, expected)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

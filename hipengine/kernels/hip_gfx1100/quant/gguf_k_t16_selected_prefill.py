@@ -76,6 +76,18 @@ _PAIR32_SYMBOLS = {
 }
 _PAIR32_VARIANT = "selected_wmma_prefill_pair32_nwave_bf16_bf16_out"
 _PAIR32_VARIANT_FP16 = "selected_wmma_prefill_pair32_nwave_fp16_fp16_out"
+_TILE64_SYMBOLS = {
+    ("gguf_q4_k_t16", "bf16"): "hipengine_gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    ("gguf_q4_k_t16", "fp16"): "hipengine_gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    ("gguf_q5_k_t16", "bf16"): "hipengine_gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    ("gguf_q5_k_t16", "fp16"): "hipengine_gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    ("gguf_q5_k_qmicro_t16", "bf16"): "hipengine_gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    ("gguf_q5_k_qmicro_t16", "fp16"): "hipengine_gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    ("gguf_q6_k_t16", "bf16"): "hipengine_gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    ("gguf_q6_k_t16", "fp16"): "hipengine_gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+}
+_TILE64_VARIANT = "selected_wmma_prefill_tile64_bf16_bf16_out"
+_TILE64_VARIANT_FP16 = "selected_wmma_prefill_tile64_fp16_fp16_out"
 _PAIR32_QUANT_KEYS = {
     "gguf_q4_k_t16": "gguf_q4_k_t16_v1",
     "gguf_q5_k_t16": "gguf_q5_k_t16_v1",
@@ -402,6 +414,33 @@ gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_bf16_bf16_out = _make_wrapper(
 )
 gguf_q6_k_t16_selected_wmma_prefill_pair32_nwave_fp16_fp16_out = _make_wrapper(
     "gguf_q6_k_t16", "fp16", _PAIR32_SYMBOLS
+)
+
+
+# 64-row-tile LDS-staged siblings (same ABI, bit-identical).
+gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out = _make_wrapper(
+    "gguf_q4_k_t16", "bf16", _TILE64_SYMBOLS
+)
+gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out = _make_wrapper(
+    "gguf_q4_k_t16", "fp16", _TILE64_SYMBOLS
+)
+gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out = _make_wrapper(
+    "gguf_q5_k_t16", "bf16", _TILE64_SYMBOLS
+)
+gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out = _make_wrapper(
+    "gguf_q5_k_t16", "fp16", _TILE64_SYMBOLS
+)
+gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out = _make_wrapper(
+    "gguf_q5_k_qmicro_t16", "bf16", _TILE64_SYMBOLS
+)
+gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out = _make_wrapper(
+    "gguf_q5_k_qmicro_t16", "fp16", _TILE64_SYMBOLS
+)
+gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out = _make_wrapper(
+    "gguf_q6_k_t16", "bf16", _TILE64_SYMBOLS
+)
+gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out = _make_wrapper(
+    "gguf_q6_k_t16", "fp16", _TILE64_SYMBOLS
 )
 
 
@@ -2491,6 +2530,40 @@ def register_gguf_k_t16_selected_prefill_kernels(*, replace: bool = True) -> Non
             replace=replace,
         )
 
+    for quant, fn_bf16, fn_fp16 in (
+        (
+            "gguf_q4_k_t16",
+            gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+            gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+        ),
+        (
+            "gguf_q5_k_t16",
+            gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+            gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+        ),
+        (
+            "gguf_q5_k_qmicro_t16",
+            gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+            gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+        ),
+        (
+            "gguf_q6_k_t16",
+            gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out,
+            gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out,
+        ),
+    ):
+        quant_key = _PAIR32_QUANT_KEYS[quant]
+        register(
+            KernelKey("hip_gfx1100", "moe_linear", quant_key, _TILE64_VARIANT),
+            fn_bf16,
+            replace=replace,
+        )
+        register(
+            KernelKey("hip_gfx1100", "moe_linear", quant_key, _TILE64_VARIANT_FP16),
+            fn_fp16,
+            replace=replace,
+        )
+
     for quant_key, fn in (
         (
             "gguf_q4_k_t16_v1",
@@ -2575,6 +2648,14 @@ __all__ = [
     "gguf_q6_k_t16_selected_expert_major_wmma_comp_bf16_bf16_out",
     "gguf_q6_k_t16_selected_wmma_prefill_compact_bf16_bf16_out",
     "gguf_q6_k_t16_selected_wmma_prefill_compact_fp16_fp16_out",
+    "gguf_q4_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    "gguf_q4_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    "gguf_q5_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    "gguf_q5_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    "gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    "gguf_q5_k_qmicro_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
+    "gguf_q6_k_t16_selected_wmma_prefill_tile64_bf16_bf16_out",
+    "gguf_q6_k_t16_selected_wmma_prefill_tile64_fp16_fp16_out",
     "plan_gguf_k_t16_selected_prefill_build",
     "register_gguf_k_t16_selected_prefill_kernels",
 ]

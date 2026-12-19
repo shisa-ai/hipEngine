@@ -99,6 +99,15 @@ __device__ inline uint16_t float_to_bf16_bits(float value) {
   return static_cast<uint16_t>(in.u32 >> 16);
 }
 
+__device__ inline float fp16_bits_to_float(uint16_t bits) {
+  union {
+    uint16_t u16;
+    half_t f16;
+  } in;
+  in.u16 = bits;
+  return static_cast<float>(in.f16);
+}
+
 __device__ inline float fp16_bytes_to_float(const uint8_t* ptr) {
   const uint16_t bits = static_cast<uint16_t>(ptr[0]) |
                         (static_cast<uint16_t>(ptr[1]) << 8);
@@ -534,6 +543,315 @@ __global__ void gguf_k_t16_selected_wmma_prefill_compact_kernel(
 // ``gguf_k_t16_selected_wmma_prefill_compact_kernel``.  Each output accumulator
 // keeps the baseline K traversal order and the baseline operand order
 // (activation first, weight second).
+// 64-row-tile selected down owner: one block covers a 64-row expert tile
+// and 64 output columns, staging activation and dequantized weight in LDS
+// for eight waves (16x32 output tile per wave).  K order and operand order
+// match the baseline selected kernel, so results stay byte-identical.
+template <typename scalar_t, int qtype, bool qmicro = false>
+__launch_bounds__(256, 2)
+__global__ void gguf_k_t16_selected_wmma_prefill_tile64_kernel(
+    const scalar_t* __restrict__ x,
+    const int64_t* __restrict__ expert_start_compact,
+    const int64_t* __restrict__ expert_start_wmma,
+    const int64_t* __restrict__ tile_expert,
+    const uint8_t* __restrict__ tiles,
+    scalar_t* __restrict__ out,
+    int64_t compact_rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t num_experts,
+    int64_t wmma_total_rows) {
+  static_assert(qtype == 4 || qtype == 5 || qtype == 6, "qtype must be 4, 5, or 6");
+  constexpr int TILE_ROWS = 64;
+  constexpr int BLOCK_COLS = 64;
+  constexpr int STRIDE = 72;
+  constexpr int K_STEP = 64;
+  constexpr int K_TILES = K_STEP / K_TILE;
+  constexpr int tile_bytes = qtype_block_bytes<qtype, qmicro>();
+  __shared__ half_t xs[TILE_ROWS * STRIDE];
+  __shared__ half_t ws[BLOCK_COLS * STRIDE];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int half_id = lane >> 4;
+  const int64_t out_origin = static_cast<int64_t>(blockIdx.x) * BLOCK_COLS;
+  const int64_t row_tile = static_cast<int64_t>(blockIdx.y);
+  const int64_t row_tiles_total = wmma_total_rows / TILE_ROWS;
+  if (out_origin >= out_features || row_tile >= row_tiles_total) return;
+  const int64_t expert = tile_expert[row_tile];
+  if (expert < 0 || expert >= num_experts) return;
+  const int64_t compact_base = expert_start_compact[expert];
+  const int64_t expert_count = expert_start_compact[expert + 1] - compact_base;
+  const int64_t tile_row_in_expert = row_tile * TILE_ROWS - expert_start_wmma[expert];
+  const int64_t valid_rows64 = expert_count - tile_row_in_expert;
+  const int valid_rows = valid_rows64 <= 0 ? 0 : (valid_rows64 >= TILE_ROWS ? TILE_ROWS : static_cast<int>(valid_rows64));
+  if (valid_rows <= 0) return;
+
+  const int32_t blocks_per_row = static_cast<int32_t>(in_features / QK_K);
+  const int32_t out_tiles = static_cast<int32_t>(out_features / T16_COLS);
+  const int stage_idx = tid >> 2;
+  const int stage_kt = tid & 3;
+  const int64_t global_col = out_origin + stage_idx;
+  const bool local_valid = global_col < out_features;
+  const int32_t out_tile_idx = static_cast<int32_t>(global_col / T16_COLS);
+  const int col_in_tile = static_cast<int>(global_col & (T16_COLS - 1));
+  const uint8_t* tile_base = local_valid
+      ? tiles + (static_cast<int64_t>(expert) * out_tiles + out_tile_idx) *
+                blocks_per_row * tile_bytes
+      : tiles;
+
+  float8_t acc[2];
+#pragma unroll
+  for (int tm = 0; tm < 2; ++tm) {
+    acc[tm] = float8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+  const int wave_row_group = wave >> 1;
+  const int wave_col_group = wave & 1;
+  const int a_row = wave_row_group * 16 + lane16;
+  const int w_col0 = wave_col_group * 32 + lane16;
+  const int w_col1 = w_col0 + 16;
+
+  for (int64_t k_base = 0; k_base < in_features; k_base += K_STEP) {
+    if constexpr ((qtype == 4 || qtype == 6) && !qmicro) {
+      if (tid < 128) {
+        const int warp_tile = tid >> 5;
+        const int lane = tid & 31;
+        const int sb_local = lane >> 4;
+        const int rp = lane & 15;
+        const int tile_col_base = warp_tile * 16;
+        const int64_t tile_global_col = out_origin + tile_col_base;
+        const bool tile_valid = tile_global_col < out_features;
+        const int32_t block_idx = static_cast<int32_t>(k_base / QK_K);
+        const int32_t k_in_block = static_cast<int32_t>(k_base % QK_K);
+        const int32_t base_sb = k_in_block / Q4_SUBBLOCK;
+        const int32_t sb = base_sb + sb_local;
+        const int k0 = sb_local * 32 + 2 * rp;
+        if (tile_valid) {
+          const int32_t out_tile_idx = static_cast<int32_t>(
+              tile_global_col / T16_COLS);
+          const uint8_t* __restrict__ base =
+              tiles + ((static_cast<int64_t>(expert) * out_tiles + out_tile_idx) *
+                           blocks_per_row + block_idx) * tile_bytes;
+          if constexpr (qtype == 4) {
+            const uint4 chunk = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_Q_OFFSET +
+                (sb * Q4_SUBBLOCK + 2 * rp) * (T16_COLS / 2));
+            const uint4 d_lo = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_D_OFFSET);
+            const uint4 d_hi = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_D_OFFSET + 16);
+            const uint4 m_lo = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_DMIN_OFFSET);
+            const uint4 m_hi = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_DMIN_OFFSET + 16);
+            const uint4 sc4 = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_SCALE_OFFSET + sb * T16_COLS);
+            const uint4 mn4 = *reinterpret_cast<const uint4*>(
+                base + Q4_T16_MIN_OFFSET + sb * T16_COLS);
+            const uint32_t dw[8] = {
+                d_lo.x, d_lo.y, d_lo.z, d_lo.w,
+                d_hi.x, d_hi.y, d_hi.z, d_hi.w,
+            };
+            const uint32_t mw[8] = {
+                m_lo.x, m_lo.y, m_lo.z, m_lo.w,
+                m_hi.x, m_hi.y, m_hi.z, m_hi.w,
+            };
+            const uint32_t sw[4] = {sc4.x, sc4.y, sc4.z, sc4.w};
+            const uint32_t nw[4] = {mn4.x, mn4.y, mn4.z, mn4.w};
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+              const uint16_t d_bits = static_cast<uint16_t>(
+                  dw[j >> 1] >> (16 * (j & 1)));
+              const uint16_t m_bits = static_cast<uint16_t>(
+                  mw[j >> 1] >> (16 * (j & 1)));
+              const float d_f = fp16_bits_to_float(d_bits);
+              const float min_d_f = fp16_bits_to_float(m_bits);
+              const uint8_t scale = static_cast<uint8_t>(
+                  sw[j >> 2] >> (8 * (j & 3)));
+              const uint8_t minv = static_cast<uint8_t>(
+                  nw[j >> 2] >> (8 * (j & 3)));
+              const float sf = d_f * static_cast<float>(scale);
+              const float mf = min_d_f * static_cast<float>(minv);
+              const uint32_t w0 = (j < 8) ? chunk.x : chunk.y;
+              const uint32_t w1 = (j < 8) ? chunk.z : chunk.w;
+              const int sh = 4 * (j & 7);
+              const float q0 = static_cast<float>((w0 >> sh) & 0x0Fu);
+              const float q1 = static_cast<float>((w1 >> sh) & 0x0Fu);
+              union {
+                half_t h[2];
+                uint32_t u;
+              } pair;
+              pair.h[0] = static_cast<half_t>(sf * q0 - mf);
+              pair.h[1] = static_cast<half_t>(sf * q1 - mf);
+              *reinterpret_cast<uint32_t*>(
+                  &ws[(tile_col_base + j) * STRIDE + k0]) = pair.u;
+            }
+          } else {
+            const int32_t k_in_block = static_cast<int32_t>(k_base % QK_K);
+            const int32_t k_abs = k_in_block + sb_local * 32 + 2 * rp;
+            const uint4 ql = *reinterpret_cast<const uint4*>(
+                base + Q6_T16_QL_OFFSET + k_abs * (T16_COLS / 2));
+            const uint2 qh = *reinterpret_cast<const uint2*>(
+                base + Q6_T16_QH_OFFSET + k_abs * (T16_COLS / 4));
+            const uint4 d_lo = *reinterpret_cast<const uint4*>(
+                base + Q6_T16_D_OFFSET);
+            const uint4 d_hi = *reinterpret_cast<const uint4*>(
+                base + Q6_T16_D_OFFSET + 16);
+            const int32_t g16 = k_abs >> 4;
+            const uint4 sc4 = *reinterpret_cast<const uint4*>(
+                base + Q6_T16_SCALE_OFFSET + g16 * T16_COLS);
+            const uint32_t dw[8] = {
+                d_lo.x, d_lo.y, d_lo.z, d_lo.w,
+                d_hi.x, d_hi.y, d_hi.z, d_hi.w,
+            };
+            const uint32_t sw[4] = {sc4.x, sc4.y, sc4.z, sc4.w};
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+              const uint16_t d_bits = static_cast<uint16_t>(
+                  dw[j >> 1] >> (16 * (j & 1)));
+              const float d_f = fp16_bits_to_float(d_bits);
+              const int8_t scale = static_cast<int8_t>(
+                  static_cast<uint8_t>(sw[j >> 2] >> (8 * (j & 3))));
+              const float sf = d_f * static_cast<float>(scale);
+              const uint32_t w0 = (j < 8) ? ql.x : ql.y;
+              const uint32_t w1 = (j < 8) ? ql.z : ql.w;
+              const int sh = 4 * (j & 7);
+              const int lo0 = (w0 >> sh) & 0x0Fu;
+              const int lo1 = (w1 >> sh) & 0x0Fu;
+              const int hi0 = (qh.x >> (2 * j)) & 0x03u;
+              const int hi1 = (qh.y >> (2 * j)) & 0x03u;
+              const float q0 = static_cast<float>((lo0 | (hi0 << 4)) - 32);
+              const float q1 = static_cast<float>((lo1 | (hi1 << 4)) - 32);
+              union {
+                half_t h[2];
+                uint32_t u;
+              } pair;
+              pair.h[0] = static_cast<half_t>(sf * q0);
+              pair.h[1] = static_cast<half_t>(sf * q1);
+              *reinterpret_cast<uint32_t*>(
+                  &ws[(tile_col_base + j) * STRIDE + k0]) = pair.u;
+            }
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 16; ++j) {
+            *reinterpret_cast<uint32_t*>(
+                &ws[(tile_col_base + j) * STRIDE + k0]) = 0u;
+          }
+        }
+      } else {
+        const int worker = tid - 128;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+          const int item = worker + pass * 128;
+          const int row_local = item >> 2;
+          const int row_kt = item & 3;
+          const bool ok = row_local < valid_rows;
+          const int64_t crow = ok ? compact_base + tile_row_in_expert + row_local : 0;
+          const half16_t frag = load_compact_row_half16<scalar_t>(
+              x, crow, in_features, k_base + row_kt * K_TILE, ok);
+          __builtin_memcpy(&xs[row_local * STRIDE + row_kt * K_TILE], &frag,
+                           sizeof(half16_t));
+        }
+      }
+    } else {
+      {
+        const int row_local = stage_idx;
+        const bool ok = row_local < valid_rows;
+        const int64_t crow = ok ? compact_base + tile_row_in_expert + row_local : 0;
+        const half16_t frag = load_compact_row_half16<scalar_t>(
+            x, crow, in_features, k_base + stage_kt * K_TILE, ok);
+        __builtin_memcpy(&xs[row_local * STRIDE + stage_kt * K_TILE], &frag, sizeof(half16_t));
+      }
+      if (local_valid) {
+        const int32_t block_idx = static_cast<int32_t>(k_base / QK_K);
+        const int32_t k_in_block = static_cast<int32_t>(k_base % QK_K);
+        const uint8_t* __restrict__ tile = tile_base + block_idx * tile_bytes;
+        half16_t wfrag;
+        if constexpr (qtype == 4 || qtype == 5) {
+          constexpr int d_offset = qtype == 4
+              ? Q4_T16_D_OFFSET
+              : (qmicro ? Q5_QMICRO_T16_D_OFFSET : Q5_T16_D_OFFSET);
+          constexpr int dmin_offset = qtype == 4
+              ? Q4_T16_DMIN_OFFSET
+              : (qmicro ? Q5_QMICRO_T16_DMIN_OFFSET : Q5_T16_DMIN_OFFSET);
+          const int32_t kt_index = (k_in_block / K_TILE) + stage_kt;
+          const int32_t sb = kt_index / K_TILES_PER_SUBBLOCK;
+          const int32_t kt = kt_index % K_TILES_PER_SUBBLOCK;
+          const float d_f = fp16_bytes_to_float(tile + d_offset + col_in_tile * 2);
+          const float dmin_f = fp16_bytes_to_float(tile + dmin_offset + col_in_tile * 2);
+          const uint8_t scale = qtype == 4
+              ? tile[Q4_T16_SCALE_OFFSET + sb * T16_COLS + col_in_tile]
+              : (qmicro ? qmicro_coefficient(tile, 0, sb, col_in_tile)
+                        : tile[Q5_T16_SCALE_OFFSET + sb * T16_COLS + col_in_tile]);
+          const uint8_t minv = qtype == 4
+              ? tile[Q4_T16_MIN_OFFSET + sb * T16_COLS + col_in_tile]
+              : (qmicro ? qmicro_coefficient(tile, 1, sb, col_in_tile)
+                        : tile[Q5_T16_MIN_OFFSET + sb * T16_COLS + col_in_tile]);
+          const float scale_f = d_f * static_cast<float>(scale);
+          const float min_f = dmin_f * static_cast<float>(minv);
+#pragma unroll
+          for (int kk = 0; kk < 16; ++kk) {
+            const int lane32 = kt * K_TILE + kk;
+            const uint8_t q = qtype == 4
+                ? q4_t16_quant(tile, sb, lane32, col_in_tile)
+                : q5_t16_quant<qmicro>(tile, sb, lane32, col_in_tile);
+            wfrag[kk] = static_cast<half_t>(scale_f * static_cast<float>(q) - min_f);
+          }
+        } else {
+          const float d_f = fp16_bytes_to_float(tile + Q6_T16_D_OFFSET + col_in_tile * 2);
+          const int8_t* __restrict__ scales =
+              reinterpret_cast<const int8_t*>(tile + Q6_T16_SCALE_OFFSET);
+          const int g16 = (k_in_block / K_TILE) + stage_kt;
+          const float scale_f = d_f * static_cast<float>(scales[g16 * T16_COLS + col_in_tile]);
+          const int k_off = k_in_block + stage_kt * K_TILE;
+#pragma unroll
+          for (int kk = 0; kk < 16; ++kk) {
+            const int q = q6_t16_quant(tile, k_off + kk, col_in_tile);
+            wfrag[kk] = static_cast<half_t>(scale_f * static_cast<float>(q));
+          }
+        }
+        __builtin_memcpy(&ws[stage_idx * STRIDE + stage_kt * K_TILE], &wfrag, sizeof(half16_t));
+      } else {
+        half16_t zfrag;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) zfrag[i] = static_cast<half_t>(0.0f);
+        __builtin_memcpy(&ws[stage_idx * STRIDE + stage_kt * K_TILE], &zfrag, sizeof(half16_t));
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int kt = 0; kt < K_TILES; ++kt) {
+      half16_t afrag;
+      half16_t wfrag0;
+      half16_t wfrag1;
+      __builtin_memcpy(&afrag, &xs[a_row * STRIDE + kt * K_TILE], sizeof(half16_t));
+      __builtin_memcpy(&wfrag0, &ws[w_col0 * STRIDE + kt * K_TILE], sizeof(half16_t));
+      __builtin_memcpy(&wfrag1, &ws[w_col1 * STRIDE + kt * K_TILE], sizeof(half16_t));
+      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag0, acc[0]);
+      acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, wfrag1, acc[1]);
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 2; ++tm) {
+    const int64_t col = out_origin + wave_col_group * 32 + tm * 16 + lane16;
+    if (col >= out_features) continue;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int local_row = wave_row_group * 16 + half_id + j * 2;
+      if (local_row < valid_rows) {
+        const int64_t compact_row = compact_base + tile_row_in_expert + local_row;
+        if (compact_row < compact_rows) {
+          out[compact_row * out_features + col] = float_to_scalar<scalar_t>(acc[tm][j]);
+        }
+      }
+    }
+  }
+}
+
 template <typename scalar_t, int qtype, bool qmicro = false, int NUM_WAVES = 4>
 __launch_bounds__(NUM_WAVES * 32, 8 / NUM_WAVES)
 __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
@@ -2626,6 +2944,38 @@ int launch_k_t16_selected(
   return static_cast<int>(hipGetLastError());
 }
 
+template <typename scalar_t, int qtype, bool qmicro = false>
+int launch_k_t16_selected_tile64(
+    const scalar_t* x,
+    const int64_t* expert_start_compact,
+    const int64_t* expert_start_wmma,
+    const int64_t* tile_expert,
+    const uint8_t* tiles,
+    scalar_t* out,
+    int64_t compact_rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t num_experts,
+    int64_t wmma_total_rows,
+    hipStream_t stream) {
+  if (!valid_selected_k_t16_common(
+          x, expert_start_compact, expert_start_wmma, tile_expert, tiles,
+          out, compact_rows, in_features, out_features, num_experts,
+          wmma_total_rows)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(256);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 63) / 64),
+      static_cast<unsigned int>((wmma_total_rows + 63) / 64));
+  hipLaunchKernelGGL(
+      (gguf_k_t16_selected_wmma_prefill_tile64_kernel<scalar_t, qtype, qmicro>),
+      grid, block, 0, stream, x, expert_start_compact, expert_start_wmma,
+      tile_expert, tiles, out, compact_rows, in_features, out_features,
+      num_experts, wmma_total_rows);
+  return static_cast<int>(hipGetLastError());
+}
+
 template <typename scalar_t, int qtype, bool qmicro = false, int NUM_WAVES = 4>
 int launch_k_t16_selected_pair32_nwave(
     const scalar_t* x,
@@ -4079,6 +4429,47 @@ HIPENGINE_GGUF_K_T16_SELECTED_PAIR32_EXPORT(gguf_q4_k_t16, 4, false)
 HIPENGINE_GGUF_K_T16_SELECTED_PAIR32_EXPORT(gguf_q5_k_t16, 5, false)
 HIPENGINE_GGUF_K_T16_SELECTED_PAIR32_EXPORT(gguf_q5_k_qmicro_t16, 5, true)
 HIPENGINE_GGUF_K_T16_SELECTED_PAIR32_EXPORT(gguf_q6_k_t16, 6, false)
+
+#define HIPENGINE_GGUF_K_T16_SELECTED_TILE64_EXPORT(NAME, QTYPE, QMICRO) \
+extern "C" int hipengine_##NAME##_selected_wmma_prefill_tile64_bf16_bf16_out( \
+    const uint16_t* x, \
+    const int64_t* expert_start_compact, \
+    const int64_t* expert_start_wmma, \
+    const int64_t* tile_expert, \
+    const uint8_t* tiles, \
+    uint16_t* out, \
+    int64_t compact_rows, \
+    int64_t in_features, \
+    int64_t out_features, \
+    int64_t num_experts, \
+    int64_t wmma_total_rows, \
+    hipStream_t stream) { \
+  return launch_k_t16_selected_tile64<uint16_t, QTYPE, QMICRO>( \
+      x, expert_start_compact, expert_start_wmma, tile_expert, tiles, out, \
+      compact_rows, in_features, out_features, num_experts, wmma_total_rows, stream); \
+} \
+extern "C" int hipengine_##NAME##_selected_wmma_prefill_tile64_fp16_fp16_out( \
+    const half_t* x, \
+    const int64_t* expert_start_compact, \
+    const int64_t* expert_start_wmma, \
+    const int64_t* tile_expert, \
+    const uint8_t* tiles, \
+    half_t* out, \
+    int64_t compact_rows, \
+    int64_t in_features, \
+    int64_t out_features, \
+    int64_t num_experts, \
+    int64_t wmma_total_rows, \
+    hipStream_t stream) { \
+  return launch_k_t16_selected_tile64<half_t, QTYPE, QMICRO>( \
+      x, expert_start_compact, expert_start_wmma, tile_expert, tiles, out, \
+      compact_rows, in_features, out_features, num_experts, wmma_total_rows, stream); \
+}
+
+HIPENGINE_GGUF_K_T16_SELECTED_TILE64_EXPORT(gguf_q4_k_t16, 4, false)
+HIPENGINE_GGUF_K_T16_SELECTED_TILE64_EXPORT(gguf_q5_k_t16, 5, false)
+HIPENGINE_GGUF_K_T16_SELECTED_TILE64_EXPORT(gguf_q5_k_qmicro_t16, 5, true)
+HIPENGINE_GGUF_K_T16_SELECTED_TILE64_EXPORT(gguf_q6_k_t16, 6, false)
 
 #define HIPENGINE_GGUF_K_T16_EXPERT_MAJOR_COMP_EXPORT(NAME, QTYPE) \
 extern "C" int hipengine_##NAME##_selected_expert_major_wmma_comp_bf16_bf16_out( \

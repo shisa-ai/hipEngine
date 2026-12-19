@@ -42,6 +42,18 @@ _SYMBOL_PAIR32_NWAVE_BF16 = (
 _SYMBOL_PAIR32_NWAVE_FP16 = (
     "hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_fp16_fp16_out"
 )
+_SYMBOL_TILE64_BF16 = (
+    "hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_bf16_bf16_out"
+)
+_SYMBOL_TILE64_FP16 = (
+    "hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fp16_fp16_out"
+)
+_SYMBOL_TILE64_FUSED_BF16 = (
+    "hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out"
+)
+_SYMBOL_TILE64_FUSED_FP16 = (
+    "hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out"
+)
 _ENV_LAUNCH_BOUNDS = "HIPENGINE_GGUF_SELECTED_WMMA_LAUNCH_BOUNDS"
 _Q4_K_BLOCK = 256
 
@@ -652,6 +664,174 @@ def gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_fp16_fp16_out(
     )
 
 
+def gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_bf16_bf16_out(
+    x_ptr: int,
+    expert_start_compact_ptr: int,
+    expert_start_wmma_ptr: int,
+    tile_expert_ptr: int,
+    tiles_a_ptr: int,
+    tiles_b_ptr: int,
+    out_ptr: int,
+    compact_rows: int,
+    in_features: int,
+    out_features_a: int,
+    out_features_b: int,
+    num_experts: int,
+    wmma_total_rows: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 64-row-tile LDS-staged Q4T16 gate+up variant."""
+
+    _launch(
+        _SYMBOL_TILE64_BF16,
+        x_ptr,
+        expert_start_compact_ptr,
+        expert_start_wmma_ptr,
+        tile_expert_ptr,
+        tiles_a_ptr,
+        tiles_b_ptr,
+        out_ptr,
+        compact_rows,
+        in_features,
+        out_features_a,
+        out_features_b,
+        num_experts,
+        wmma_total_rows,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fp16_fp16_out(
+    x_ptr: int,
+    expert_start_compact_ptr: int,
+    expert_start_wmma_ptr: int,
+    tile_expert_ptr: int,
+    tiles_a_ptr: int,
+    tiles_b_ptr: int,
+    out_ptr: int,
+    compact_rows: int,
+    in_features: int,
+    out_features_a: int,
+    out_features_b: int,
+    num_experts: int,
+    wmma_total_rows: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 64-row-tile LDS-staged Q4T16 gate+up variant."""
+
+    _launch(
+        _SYMBOL_TILE64_FP16,
+        x_ptr,
+        expert_start_compact_ptr,
+        expert_start_wmma_ptr,
+        tile_expert_ptr,
+        tiles_a_ptr,
+        tiles_b_ptr,
+        out_ptr,
+        compact_rows,
+        in_features,
+        out_features_a,
+        out_features_b,
+        num_experts,
+        wmma_total_rows,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out(
+    x_ptr: int,
+    expert_start_compact_ptr: int,
+    expert_start_wmma_ptr: int,
+    tile_expert_ptr: int,
+    tiles_a_ptr: int,
+    tiles_b_ptr: int,
+    out_ptr: int,
+    compact_rows: int,
+    in_features: int,
+    out_features_a: int,
+    out_features_b: int,
+    num_experts: int,
+    wmma_total_rows: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the fused gate+up+SiLU 64-row-tile Q4T16 variant."""
+
+    _launch(
+        _SYMBOL_TILE64_FUSED_BF16,
+        x_ptr,
+        expert_start_compact_ptr,
+        expert_start_wmma_ptr,
+        tile_expert_ptr,
+        tiles_a_ptr,
+        tiles_b_ptr,
+        out_ptr,
+        compact_rows,
+        in_features,
+        out_features_a,
+        out_features_b,
+        num_experts,
+        wmma_total_rows,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out(
+    x_ptr: int,
+    expert_start_compact_ptr: int,
+    expert_start_wmma_ptr: int,
+    tile_expert_ptr: int,
+    tiles_a_ptr: int,
+    tiles_b_ptr: int,
+    out_ptr: int,
+    compact_rows: int,
+    in_features: int,
+    out_features_a: int,
+    out_features_b: int,
+    num_experts: int,
+    wmma_total_rows: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the fused gate+up+SiLU 64-row-tile Q4T16 variant."""
+
+    _launch(
+        _SYMBOL_TILE64_FUSED_FP16,
+        x_ptr,
+        expert_start_compact_ptr,
+        expert_start_wmma_ptr,
+        tile_expert_ptr,
+        tiles_a_ptr,
+        tiles_b_ptr,
+        out_ptr,
+        compact_rows,
+        in_features,
+        out_features_a,
+        out_features_b,
+        num_experts,
+        wmma_total_rows,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
 def _check_common(
     compact_rows: int,
     in_features: int,
@@ -794,6 +974,46 @@ def register_gguf_q4_k_t16_selected_prefill_kernels(*, replace: bool = True) -> 
         replace=replace,
     )
     register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_wmma_prefill_tile64_bf16_bf16_out",
+        ),
+        gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_bf16_bf16_out,
+        replace=replace,
+    )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_wmma_prefill_tile64_fp16_fp16_out",
+        ),
+        gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fp16_fp16_out,
+        replace=replace,
+    )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out",
+        ),
+        gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out,
+        replace=replace,
+    )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out",
+        ),
+        gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "moe_linear", "gguf_q4_k_t16_v1",
                   "selected_dual_wmma_prefill_fused_bf16_bf16_out"),
         gguf_q4_k_t16_selected_dual_wmma_prefill_fused_bf16_bf16_out,
@@ -835,6 +1055,10 @@ __all__ = [
     "gguf_q4_k_t16_selected_dual_q8_1_ds4_wmma32_prefill_compact32_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_fp16_fp16_out",
+    "gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_bf16_bf16_out",
+    "gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fp16_fp16_out",
+    "gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_bf16_bf16_out",
+    "gguf_q4_k_t16_selected_dual_wmma_prefill_tile64_fused_fp16_fp16_out",
     "gguf_q4_k_t16_selected_dual_wmma_prefill_fused_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_column_major_bf16_bf16_out",
