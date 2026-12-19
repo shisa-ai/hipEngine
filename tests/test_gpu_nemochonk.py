@@ -4492,6 +4492,96 @@ def test_generator_resident_mtp_variable_budgets_match_ar(tmp_path: Path):
             gen.close()
 
 
+def test_generator_resident_mtp_ar_fallback_matches_ar(tmp_path: Path, monkeypatch):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        _AdaptiveMTPDepth,
+    )
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    original_update = _AdaptiveMTPDepth.update
+
+    def force_fallback(self, accepted, budget, *, width=1):
+        original_update(self, accepted, budget, width=width)
+        if int(width) >= 4:
+            self.ar_fallback = True
+
+    monkeypatch.setattr(_AdaptiveMTPDepth, "update", force_fallback)
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=4,
+        config=EngineLoopConfig(
+            max_active_requests=4,
+            max_prefill_chunk_tokens=5,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    try:
+        prompts = tuple(
+            tuple(range(5 + row * 10, 17 + row * 10)) for row in range(4)
+        )
+        requests = [
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=10,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        ]
+        expected = [
+            adapter.generate_detailed(request)[0] for request in requests
+        ]
+        submissions = [
+            adapter.submit_speculative_detailed(request) for request in requests
+        ]
+        ticks = 0
+        while not all(
+            adapter.generation_complete(submission) for submission in submissions
+        ):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 500:
+                raise RuntimeError("resident MTP AR fallback stalled")
+        actual = [
+            adapter.take_result(submission)[0] for submission in submissions
+        ]
+        for want, got in zip(expected, actual, strict=True):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+            spec = got.telemetry.diagnostics["specdec2_mtp2"]
+            assert spec["selected_depth_histogram"].get("0") == 1
+            assert spec["ar_output_tokens_in_cycles"] == 1
+            assert spec["first_fallback_position"] is not None
+            assert spec["mtp_output_tokens"] == spec["first_fallback_position"] - 1
+            assert spec["ar_step_reason_counts"] == {
+                "adaptive_mtp_ar_fallback": 1
+            }
+    finally:
+        adapter.close()
+        gen.close()
+
+
 def test_generator_resident_mtp_sampled_processed_stops_and_context(tmp_path: Path):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,

@@ -74,6 +74,8 @@ class _AdaptiveMTPDepth:
         self.depth = self.max_depth
         self._recent: list[tuple[int, int]] = []
         self._locked_depth_one = False
+        self._depth_one_recent: list[tuple[int, int]] = []
+        self.ar_fallback = False
 
     def _threshold(self, width: int) -> float:
         base = 0.68 if self.max_depth >= 3 else 0.60
@@ -86,13 +88,42 @@ class _AdaptiveMTPDepth:
             return min(1.0, base + 0.22)
         return 1.0
 
+    def _observe_depth_one(
+        self, accepted: int, budget: int, width: int
+    ) -> None:
+        # A resident batch can fall back to a target-only AR cycle when depth 1
+        # still rejects enough drafts that verification is pure overhead.  The
+        # fallback is sticky for the row so MTP state never has to be replayed
+        # after a gap; widths 1-2 already beat AR and width 8 is close to AR.
+        if not (4 <= int(width) <= 7) or int(budget) != 1:
+            return
+        self._depth_one_recent.append((int(accepted), int(budget)))
+        window = 2
+        if len(self._depth_one_recent) > window:
+            self._depth_one_recent.pop(0)
+        if len(self._depth_one_recent) < window:
+            return
+        rate = sum(a for a, _ in self._depth_one_recent) / max(
+            1, sum(b for _, b in self._depth_one_recent)
+        )
+        if rate < 0.90:
+            self.ar_fallback = True
+
     def update(self, accepted: int, budget: int, *, width: int = 1) -> None:
-        if not self.adaptive or self._locked_depth_one or budget < self.depth:
+        if not self.adaptive or self.ar_fallback or int(budget) <= 0:
+            return
+        width = max(1, int(width))
+        if self._locked_depth_one:
+            self._observe_depth_one(accepted, budget, width)
+            return
+        if int(budget) < self.depth:
+            if self.depth > 1:
+                self._observe_depth_one(accepted, budget, width)
             return
         self._recent.append((int(accepted), int(budget)))
         # Wider resident batches observe more drafts per cycle, so they can
         # decide in one cycle while narrow batches keep a three-cycle window.
-        window = 3 if int(width) <= 2 else 1
+        window = 3 if width <= 2 else 1
         if len(self._recent) > window:
             self._recent.pop(0)
         if len(self._recent) < window:
@@ -1794,8 +1825,16 @@ class NemochonkGenerator:
         accepted = max(0, int(stats.get("drafts_accepted", 0)))
         drafted = max(0, int(stats.get("drafts_drafted", 0)))
         # The prompt-root token is emitted before the first speculative cycle;
-        # every later token comes from a committed verify cycle.
-        mtp_output_tokens = max(0, int(generated_tokens) - 1) if cycles > 0 else 0
+        # every later token comes from a committed verify cycle, except tokens
+        # produced by a sticky target-only AR fallback cycle.
+        fallback_tokens = max(0, int(stats.get("ar_fallback_tokens", 0)))
+        first_fallback_position = stats.get("first_fallback_position")
+        if cycles <= 0:
+            mtp_output_tokens = 0
+        elif fallback_tokens and first_fallback_position is not None:
+            mtp_output_tokens = max(0, int(first_fallback_position) - 1)
+        else:
+            mtp_output_tokens = max(0, int(generated_tokens) - 1)
         histogram = {
             str(int(depth)): int(count)
             for depth, count in (stats.get("depth_histogram") or {}).items()
@@ -1818,9 +1857,13 @@ class NemochonkGenerator:
             "accepted_draft_tokens": accepted,
             "selected_depth_histogram": histogram,
             "mtp_output_tokens": mtp_output_tokens,
-            "ar_output_tokens_in_cycles": 0,
-            "first_fallback_position": None,
-            "ar_step_reason_counts": {},
+            "ar_output_tokens_in_cycles": fallback_tokens,
+            "first_fallback_position": first_fallback_position,
+            "ar_step_reason_counts": (
+                {"adaptive_mtp_ar_fallback": fallback_tokens}
+                if fallback_tokens
+                else {}
+            ),
             "recoverable_failures": 0,
             "failure_reason_counts": {},
             "failure_reasons": [],
@@ -1939,6 +1982,7 @@ class _NemochonkResidentRow:
     prompt_hidden_ptr: int = 0
     mtp_prefill_count: int = 0
     mtp_prefill_initialized: bool = False
+    mtp_fallback_transitioned: bool = False
     mtp_stats: dict[str, Any] = field(default_factory=dict)
 
 
@@ -2623,15 +2667,29 @@ class NemochonkResidentModelRunner:
             # At full eight-row capacity depth 1 already amortizes weights and
             # matches or beats depth 3 even with perfect acceptance.
             group_depth = 1
+        if active_rows and any(
+            bool(row.depth_controller and row.depth_controller.ar_fallback)
+            for row, _ in active_rows
+        ):
+            # One row below the AR-fallback acceptance floor makes the shared
+            # target-only cycle faster than verifying drafts for the batch.
+            for row, _ in active_rows:
+                if row.depth_controller is not None:
+                    row.depth_controller.ar_fallback = True
+            group_depth = 0
         draft_items: list[list[Any]] = []
         for row, remaining in active_rows:
             controller = row.depth_controller
             assert controller is not None
-            budget = max(1, min(group_depth, remaining))
             stats = row.mtp_stats
             stats["iterations"] = int(stats.get("iterations", 0)) + 1
-            stats["drafts_drafted"] = int(stats.get("drafts_drafted", 0)) + budget
             histogram = stats.setdefault("depth_histogram", {})
+            if group_depth == 0:
+                histogram["0"] = int(histogram.get("0", 0)) + 1
+                draft_items.append([row, [], 0, int(row.position)])
+                continue
+            budget = max(1, min(group_depth, remaining))
+            stats["drafts_drafted"] = int(stats.get("drafts_drafted", 0)) + budget
             histogram[str(budget)] = int(histogram.get(str(budget), 0)) + 1
             slot = int(row.slot)
             if row.draft_next_token is None or not row.draft_hidden_buf:
@@ -2724,15 +2782,23 @@ class NemochonkResidentModelRunner:
             greedy_flags = [
                 _greedy_device_path_allowed(row.request) for row, _c, _n in group
             ]
-            logits_ptr, hidden_ptr = device.forward_batch(
-                segments,
-                all_logits=True,
-                compute_logits=True,
-                return_hidden=True,
-                exact_arithmetic=True,
-                save_snapshots=True,
-                argmax_only=all(greedy_flags),
-            )
+            if group_depth == 0:
+                logits_ptr, hidden_ptr = device.forward_batch(
+                    segments,
+                    all_logits=True,
+                    compute_logits=True,
+                    argmax_only=all(greedy_flags),
+                )
+            else:
+                logits_ptr, hidden_ptr = device.forward_batch(
+                    segments,
+                    all_logits=True,
+                    compute_logits=True,
+                    return_hidden=True,
+                    exact_arithmetic=True,
+                    save_snapshots=True,
+                    argmax_only=all(greedy_flags),
+                )
             argmax_tokens = (
                 device.argmax_logits(logits_ptr, total_tokens)
                 if any(greedy_flags)
@@ -2822,6 +2888,24 @@ class NemochonkResidentModelRunner:
                     row.verify_root = int(correction)
                     continue
                 bonus = select_target(budget)
+                if budget == 0:
+                    # Hand the row to the plain AR decode path after this
+                    # target-only step.  ``bonus`` is emitted by decode_batch
+                    # in this same tick, so no pending queue or MTP update is
+                    # needed and subsequent ticks pay no speculative overhead.
+                    stats["ar_fallback_tokens"] = (
+                        int(stats.get("ar_fallback_tokens", 0)) + 1
+                    )
+                    if stats.get("first_fallback_position") is None:
+                        stats["first_fallback_position"] = len(row.generated_ids)
+                    row.position = int(start_pos) + 1
+                    row.pending.clear()
+                    row.speculative = False
+                    row.mtp_fallback_transitioned = True
+                    row.next_token = int(bonus)
+                    row.next_token_logprob = None
+                    row.verify_root = None
+                    continue
                 stats["bonus_tokens"] = int(stats.get("bonus_tokens", 0)) + 1
                 if self._append_speculative_pending(row, bonus):
                     continue
@@ -3213,7 +3297,7 @@ class NemochonkResidentModelRunner:
         if finish is None:
             finish = completed.finish_details
         generated = tuple(int(token) for token in row.generated_ids)
-        if row.speculative:
+        if row.speculative or row.mtp_fallback_transitioned:
             stats = row.mtp_stats
             stats["emitted_tokens"] = len(generated)
             telemetry = self.generator._mtp_telemetry(

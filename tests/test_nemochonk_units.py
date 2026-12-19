@@ -435,6 +435,23 @@ def test_adaptive_mtp_depth_policy():
         width_four.update(1, 1, width=4)
     assert width_four.depth == 1
 
+    # Widths 4-7 fall back to AR only after two depth-1 cycles stay below 90%.
+    fallback = _AdaptiveMTPDepth(3, adaptive=True)
+    fallback.update(2, 3, width=5)
+    assert fallback.depth == 1
+    fallback.update(0, 1, width=5)
+    assert not fallback.ar_fallback
+    fallback.update(1, 1, width=5)
+    assert fallback.ar_fallback
+    # High acceptance, narrow batches and width 8 never trigger AR fallback.
+    for width, accepted in ((5, 1), (3, 0), (8, 0)):
+        stable = _AdaptiveMTPDepth(3, adaptive=True)
+        stable.update(2, 3, width=width)
+        assert stable.depth == 1
+        for _ in range(4):
+            stable.update(accepted, 1, width=width)
+        assert not stable.ar_fallback
+
     fixed = _AdaptiveMTPDepth(3, adaptive=False)
     for _ in range(10):
         fixed.update(0, 3)
