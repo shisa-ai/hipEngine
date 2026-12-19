@@ -594,6 +594,195 @@ def test_device_mxfp4_kernel_matches_decoded_experts(tmp_path: Path):
         weights.free()
 
 
+def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import (
+        NemochonkHostWeights,
+        bf16_bits_to_float32,
+        float32_to_bf16_bits,
+        load_nemochonk_spec,
+        round_bf16,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.quant.mxfp import decode_mxfp4_expert
+    from hipengine.runtime.nemochonk_device import (
+        DeviceAllocator,
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(
+        pattern="ME",
+        num_experts=2,
+        experts_per_tok=2,
+        expert_hidden_dim=64,
+        expert_latent_dim=32,
+    )
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=128)
+    allocator = DeviceAllocator(runner.runtime)
+    try:
+        tokens, top_k = 41, 2
+        pairs = tokens * top_k
+        selected = np.zeros(pairs, dtype=np.int32)
+        selected[64:] = 1
+        pair_weights = np.linspace(0.25, 1.25, pairs, dtype=np.float32)
+        rng = np.random.default_rng(11)
+        x = round_bf16(
+            rng.standard_normal((tokens, spec.expert_latent_dim)).astype(np.float32) * 0.5
+        )
+        x_bits = float32_to_bf16_bits(x)
+
+        def dev(array):
+            buf = allocator.alloc(array.nbytes)
+            runner.runtime.memcpy(
+                buf, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            return buf
+
+        def host_f32(ptr, count):
+            out = np.zeros(count, dtype=np.float32)
+            runner.runtime.memcpy(
+                out.ctypes.data, ptr, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            return out
+
+        def host_bf16(ptr, count):
+            bits = np.zeros(count, dtype=np.uint16)
+            runner.runtime.memcpy(
+                bits.ctypes.data, ptr, bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            return bf16_bits_to_float32(bits)
+
+        selected_dev = dev(selected)
+        weights_dev = dev(pair_weights)
+        expert_offsets = allocator.alloc((spec.num_experts + 1) * 4)
+        sorted_tokens = allocator.alloc(pairs * 4)
+        sorted_weights = allocator.alloc(pairs * 4)
+        sorted_orig = allocator.alloc(pairs * 4)
+        chunk_expert = allocator.alloc(pairs * 4)
+        chunk_start = allocator.alloc(pairs * 4)
+        chunk_rows = allocator.alloc(pairs * 4)
+        chunk_count = allocator.alloc(4)
+        runner.glue.sort_pairs_by_expert(
+            selected_dev,
+            weights_dev,
+            pairs,
+            spec.num_experts,
+            top_k,
+            expert_offsets,
+            sorted_tokens,
+            sorted_weights,
+            sorted_orig,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            64,
+        )
+        chunk_count_host = np.zeros(1, dtype=np.int32)
+        runner.runtime.memcpy(
+            chunk_count_host.ctypes.data,
+            chunk_count,
+            4,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        assert int(chunk_count_host[0]) == 2
+        rows_host = np.zeros(pairs, dtype=np.int32)
+        runner.runtime.memcpy(
+            rows_host.ctypes.data, chunk_rows, pairs * 4, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        assert rows_host[:2].tolist() == [64, 18]
+
+        x_dev = dev(x_bits)
+        pair_hidden = allocator.alloc(pairs * spec.expert_hidden_dim * 2)
+        pair_accum = allocator.alloc(pairs * spec.expert_latent_dim * 4)
+        runner.glue.sorted_mxfp4_wmma_relu2(
+            x_dev,
+            weights.ptr("b0.expert_w1"),
+            weights.ptr("b0.expert_w1_scale"),
+            sorted_tokens,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            pair_hidden,
+            spec.expert_latent_dim,
+            spec.expert_hidden_dim,
+            spec.activation_clamp_scale,
+        )
+        runner.glue.sorted_mxfp4_wmma_accum(
+            pair_hidden,
+            weights.ptr("b0.expert_w2"),
+            weights.ptr("b0.expert_w2_scale"),
+            sorted_orig,
+            sorted_weights,
+            chunk_expert,
+            chunk_start,
+            chunk_rows,
+            chunk_count,
+            pair_accum,
+            spec.expert_hidden_dim,
+            spec.expert_latent_dim,
+        )
+        got_hidden = host_bf16(pair_hidden, pairs * spec.expert_hidden_dim).reshape(
+            pairs, spec.expert_hidden_dim
+        )
+        got_accum = host_f32(pair_accum, pairs * spec.expert_latent_dim).reshape(
+            pairs, spec.expert_latent_dim
+        )
+
+        w1_bank, s1_bank = host.expert_bank_arrays(0, "w1")
+        w2_bank, s2_bank = host.expert_bank_arrays(0, "w2")
+        expected_hidden = np.zeros(
+            (pairs, spec.expert_hidden_dim), dtype=np.float32
+        )
+        expected_accum = np.zeros((pairs, spec.expert_latent_dim), dtype=np.float32)
+        for pair in range(pairs):
+            token = pair // top_k
+            expert = int(selected[pair])
+            w1 = round_bf16(
+                decode_mxfp4_expert(w1_bank[expert], s1_bank[expert]).astype(np.float32)
+            )
+            w2 = round_bf16(
+                decode_mxfp4_expert(w2_bank[expert], s2_bank[expert]).astype(np.float32)
+            )
+            total = round_bf16(x[token] @ w1.T)
+            clamped = spec.activation_clamp_scale * np.tanh(
+                total / spec.activation_clamp_scale
+            )
+            relu = np.maximum(clamped, 0.0)
+            expected_hidden[pair] = round_bf16(relu * relu)
+            expected_accum[pair] = pair_weights[pair] * round_bf16(
+                expected_hidden[pair] @ w2.T
+            )
+
+        hidden_rel = float(
+            np.linalg.norm(got_hidden - expected_hidden)
+            / (np.linalg.norm(expected_hidden) + 1e-8)
+        )
+        accum_rel = float(
+            np.linalg.norm(got_accum - expected_accum)
+            / (np.linalg.norm(expected_accum) + 1e-8)
+        )
+        assert hidden_rel <= 8e-3, f"hidden rel_l2={hidden_rel}"
+        assert accum_rel <= 8e-3, f"accum rel_l2={accum_rel}"
+        assert float(np.max(np.abs(got_hidden - expected_hidden))) <= 0.02
+        assert float(np.max(np.abs(got_accum - expected_accum))) <= 0.02
+        assert np.isfinite(got_hidden).all() and np.isfinite(got_accum).all()
+    finally:
+        allocator.free_all()
+        runner.close()
+        weights.free()
+
+
 def test_device_mtp_forward_matches_reference(tmp_path: Path):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
     from hipengine.loading.safetensors import load_weight_index

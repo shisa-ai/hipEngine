@@ -351,13 +351,14 @@ class NemochonkGlue:
 
     def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
                              expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
-                             chunk_expert, chunk_start, chunk_rows, chunk_count):
+                             chunk_expert, chunk_start, chunk_rows, chunk_count,
+                             chunk_rows_max=64):
         self._call(
             "hipengine_nemochonk_sort_pairs_by_expert",
-            (_V, _V, _I, _I, _I, _V, _V, _V, _V, _V, _V, _V, _V),
+            (_V, _V, _I, _I, _I, _V, _V, _V, _V, _V, _V, _V, _V, _I),
             (selected, weights, pairs, n_experts, top_k, expert_offsets,
              sorted_tokens, sorted_weights, sorted_orig, chunk_expert,
-             chunk_start, chunk_rows, chunk_count),
+             chunk_start, chunk_rows, chunk_count, chunk_rows_max),
         )
 
     def sorted_mxfp4_relu2(self, routed_in, w, scale, sorted_tokens,

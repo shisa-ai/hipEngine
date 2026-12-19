@@ -77,6 +77,10 @@ class NemochonkDeviceError(RuntimeError):
     pass
 
 
+NEMO_SORTED_MOE_EXACT_CHUNK_ROWS = 16
+NEMO_SORTED_MOE_WMMA_CHUNK_ROWS = 64
+
+
 def _w8_trunk_key(key: str) -> bool:
     if key in {"embed", "lm_head"}:
         return False
@@ -3343,6 +3347,9 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_start"],
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
+                        NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
+                        if self._exact_arithmetic
+                        else NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
                     )
                     if self._exact_arithmetic:
                         self.glue.sorted_mxfp4_relu2(
@@ -4118,6 +4125,9 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_start"],
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
+                        NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
+                        if self._exact_arithmetic
+                        else NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
                     )
                     if self._exact_arithmetic:
                         self.glue.sorted_mxfp4_relu2(
@@ -5418,6 +5428,7 @@ class NemochonkMTPDeviceRunner:
                         self.ws["chunk_start"],
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
+                        NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
                     )
                     self.glue.sorted_mxfp4_wmma_relu2(
                         self.ws["routed_in"],
@@ -5826,6 +5837,7 @@ class NemochonkMTPDeviceRunner:
                     self.ws["chunk_start"],
                     self.ws["chunk_rows"],
                     self.ws["chunk_count"],
+                    NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
                 )
                 self.glue.sorted_mxfp4_wmma_relu2(
                     self.ws["routed_in"],

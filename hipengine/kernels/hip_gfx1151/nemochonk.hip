@@ -17,6 +17,7 @@
 #define NEMO_ROUTER_MAX_EXPERTS 1024
 #define NEMO_SORT_MAX_EXPERTS 1024
 #define NEMO_SORT_CHUNK_ROWS 16
+#define NEMO_WMMA_SORT_CHUNK_ROWS 64
 
 namespace {
 
@@ -3250,7 +3251,7 @@ __global__ void nemochonk_sort_pairs_by_expert_kernel(
     const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
     int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
     int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
-    int32_t* chunk_rows, int32_t* chunk_count) {
+    int32_t* chunk_rows, int32_t* chunk_count, int chunk_rows_max) {
   __shared__ int32_t counts[NEMO_SORT_MAX_EXPERTS];
   __shared__ int32_t cursor[NEMO_SORT_MAX_EXPERTS];
   const int tid = threadIdx.x;
@@ -3268,12 +3269,12 @@ __global__ void nemochonk_sort_pairs_by_expert_kernel(
       expert_offsets[e] = offset;
       cursor[e] = offset;
       const int count = counts[e];
-      for (int start = 0; start < count; start += NEMO_SORT_CHUNK_ROWS) {
+      for (int start = 0; start < count; start += chunk_rows_max) {
         chunk_expert[chunk_count_value] = e;
         chunk_start[chunk_count_value] = offset + start;
         const int remaining = count - start;
         chunk_rows[chunk_count_value] =
-            remaining < NEMO_SORT_CHUNK_ROWS ? remaining : NEMO_SORT_CHUNK_ROWS;
+            remaining < chunk_rows_max ? remaining : chunk_rows_max;
         ++chunk_count_value;
       }
       offset += count;
@@ -3482,10 +3483,11 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
 
 
 // WMMA sorted-pair MXFP4 expert projections for multi-token prefill.
-// Each block stages a 16-row token chunk and 128 output columns, decoding
-// MXFP4 weights once per chunk into BF16 shared tiles and reusing them across
-// all rows of the chunk. Four waves each own 32 output columns (two 16x16
-// WMMA tiles) and accumulate in FP32.
+// Each block stages up to a 64-row token chunk and 128 output columns,
+// decoding MXFP4 weights once per chunk into BF16 shared tiles and reusing
+// them across all rows of the chunk. Four waves each own 32 output columns
+// (two 16x16 WMMA tiles) and four 16-row row groups (eight accumulators per
+// lane), skipping row groups beyond the chunk's valid row count.
 typedef uint16_t nemo_bf16x16_t __attribute__((ext_vector_type(16)));
 typedef float nemo_f32x8_t __attribute__((ext_vector_type(8)));
 
@@ -3527,13 +3529,17 @@ __global__ void nemochonk_sorted_mxfp4_wmma_kernel(
     int n,
     float clamp_scale) {
   constexpr int kBN = 128;
-  constexpr int kRows = 16;
+  constexpr int kRowTile = 16;
+  constexpr int kRowTiles = NEMO_WMMA_SORT_CHUNK_ROWS / kRowTile;
+  constexpr int kRows = kRowTiles * kRowTile;
   constexpr int kStride = BK + 8;
+  constexpr int kVecPerRow = BK / 8;
   __shared__ uint16_t sW[kBN][kStride];
   __shared__ uint16_t sX[kRows][kStride];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int lane_row = lane & 15;
   const int col0 = static_cast<int>(blockIdx.x) * kBN;
   const int worker = static_cast<int>(blockIdx.y);
   const int workers = static_cast<int>(gridDim.y);
@@ -3545,12 +3551,18 @@ __global__ void nemochonk_sorted_mxfp4_wmma_kernel(
     const int expert = chunk_expert[c];
     const int start = chunk_start[c];
     const int rows = chunk_rows[c];
+    if (rows <= 0) continue;
+    const int row_tiles = (rows + kRowTile - 1) / kRowTile;
+    const int padded_rows = row_tiles * kRowTile;
     const int64_t base = static_cast<int64_t>(expert) * n;
-    nemo_f32x8_t acc[2];
+    nemo_f32x8_t acc[kRowTiles][2];
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int rt = 0; rt < kRowTiles; ++rt) {
 #pragma unroll
-      for (int v = 0; v < 8; ++v) acc[j][v] = 0.0f;
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) acc[rt][j][v] = 0.0f;
+      }
     }
     for (int k0 = 0; k0 < k; k0 += BK) {
       __syncthreads();
@@ -3567,10 +3579,11 @@ __global__ void nemochonk_sorted_mxfp4_wmma_kernel(
 #pragma unroll
         for (int i = 0; i < BK; ++i) sW[tid][i] = 0;
       }
-      for (int idx = tid; idx < kRows * BK; idx += 128) {
-        const int r = idx / BK;
-        const int kk = idx - r * BK;
-        uint16_t value = 0;
+      const int total_vecs = padded_rows * kVecPerRow;
+      for (int vidx = tid; vidx < total_vecs; vidx += 128) {
+        const int r = vidx / kVecPerRow;
+        const int kk = (vidx - r * kVecPerRow) * 8;
+        uint4 value = make_uint4(0u, 0u, 0u, 0u);
         if (r < rows) {
           int64_t row_index;
           if constexpr (kAccum) {
@@ -3578,35 +3591,46 @@ __global__ void nemochonk_sorted_mxfp4_wmma_kernel(
           } else {
             row_index = sorted_rows[start + r];
           }
-          value = x[row_index * k + k0 + kk];
+          value = *reinterpret_cast<const uint4*>(x + row_index * k + k0 + kk);
         }
-        sX[r][kk] = value;
+        *reinterpret_cast<uint4*>(&sX[r][kk]) = value;
       }
       __syncthreads();
 #pragma unroll
       for (int kk = 0; kk < BK / 16; ++kk) {
-        nemo_bf16x16_t b_frag;
-        const int b_row = lane & 15;
-        __builtin_memcpy(&b_frag, &sX[b_row][kk * 16], sizeof(nemo_bf16x16_t));
+        nemo_bf16x16_t a_frag[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-          nemo_bf16x16_t a_frag;
-          const int a_col = warp * 32 + j * 16 + (lane & 15);
-          __builtin_memcpy(&a_frag, &sW[a_col][kk * 16], sizeof(nemo_bf16x16_t));
-          acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-              a_frag, b_frag, acc[j]);
+          const int a_col = warp * 32 + j * 16 + lane_row;
+          __builtin_memcpy(&a_frag[j], &sW[a_col][kk * 16], sizeof(nemo_bf16x16_t));
+        }
+#pragma unroll
+        for (int rt = 0; rt < kRowTiles; ++rt) {
+          if (rt < row_tiles) {
+            nemo_bf16x16_t b_frag;
+            __builtin_memcpy(
+                &b_frag, &sX[rt * kRowTile + lane_row][kk * 16], sizeof(nemo_bf16x16_t));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+              acc[rt][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                  a_frag[j], b_frag, acc[rt][j]);
+            }
+          }
         }
       }
     }
-    const int row = lane & 15;
-    if (row < rows) {
+#pragma unroll
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+      if (rt >= row_tiles) continue;
+      const int row = rt * kRowTile + lane_row;
+      if (row >= rows) continue;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
           const int out_col = col0 + warp * 32 + j * 16 + v * 2 + (lane >> 4);
           if (out_col < n) {
-            const float total = acc[j][v];
+            const float total = acc[rt][j][v];
             if constexpr (kAccum) {
               const int orig = sorted_rows[start + row];
               out_f32[static_cast<int64_t>(orig) * n + out_col] =
@@ -4873,8 +4897,9 @@ extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
     const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
     int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
     int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
-    int32_t* chunk_rows, int32_t* chunk_count, hipStream_t stream) {
+    int32_t* chunk_rows, int32_t* chunk_count, int chunk_rows_max, hipStream_t stream) {
   if (pairs <= 0 || n_experts <= 0 || n_experts > NEMO_SORT_MAX_EXPERTS || top_k <= 0 ||
+      chunk_rows_max <= 0 || chunk_rows_max > NEMO_WMMA_SORT_CHUNK_ROWS ||
       selected == nullptr || weights == nullptr || expert_offsets == nullptr ||
       sorted_tokens == nullptr || sorted_weights == nullptr || sorted_orig == nullptr ||
       chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
@@ -4883,7 +4908,7 @@ extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
   }
   NEMO_LAUNCH_1D(nemochonk_sort_pairs_by_expert_kernel, 1, NEMO_BLOCK, selected, weights, pairs,
                  n_experts, top_k, expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
-                 chunk_expert, chunk_start, chunk_rows, chunk_count);
+                 chunk_expert, chunk_start, chunk_rows, chunk_count, chunk_rows_max);
 }
 
 extern "C" int hipengine_nemochonk_sorted_mxfp4_relu2(
