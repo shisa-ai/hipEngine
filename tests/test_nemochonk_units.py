@@ -407,6 +407,34 @@ def test_adaptive_mtp_depth_policy():
         low.update(1, 1)
     assert low.depth == 3
 
+    # Three-cycle window: two bad cycles keep depth 3, the third drops to 1.
+    quick = _AdaptiveMTPDepth(3, adaptive=True)
+    quick.update(2, 3)
+    quick.update(2, 3)
+    assert quick.depth == 3
+    quick.update(2, 3)
+    assert quick.depth == 1
+    for _ in range(3):
+        quick.update(1, 1)
+    assert quick.depth == 3
+
+    # Width-aware thresholds: width 2 needs >0.75, width 4 needs perfect.
+    width_two = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(3):
+        width_two.update(2, 3, width=2)
+    assert width_two.depth == 1
+    width_four = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(3):
+        width_four.update(3, 3, width=4)
+    assert width_four.depth == 3
+    for _ in range(3):
+        width_four.update(2, 3, width=4)
+    assert width_four.depth == 1
+    # Once a wider resident batch drops to depth 1 it stays there.
+    for _ in range(10):
+        width_four.update(1, 1, width=4)
+    assert width_four.depth == 1
+
     fixed = _AdaptiveMTPDepth(3, adaptive=False)
     for _ in range(10):
         fixed.update(0, 3)
@@ -762,26 +790,30 @@ def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
     from hipengine.models.nemochonk import NEMOCHONK
     from hipengine.speculative.serving import SpeculativeMTPServingKey
 
-    artifact = Path(
-        "benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json"
+    artifacts = (
+        Path("benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json"),
+        Path("benchmarks/results/2026-12-19-nemochonk-mtp-policy-evidence.json"),
     )
-    payload = json.loads(artifact.read_text())
-    assert payload["schema"] == "hipengine.nemochonk.mtp_serving_evidence.v1"
-    rows = payload["rows"]
-    assert {(row["scenario"], row["width"]) for row in rows} == {
-        (scenario, width)
-        for scenario in ("all_accepted", "distinct_prompts")
-        for width in range(1, 9)
-    }
-    assert all(row["tokens_match"] for row in rows)
-    all_accepted = [
-        row for row in rows if row["scenario"] == "all_accepted"
-    ]
-    distinct = [
-        row for row in rows if row["scenario"] == "distinct_prompts"
-    ]
-    assert all(row["mtp_to_ar"] > 1.0 for row in all_accepted)
-    assert any(row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3)
+    for artifact in artifacts:
+        payload = json.loads(artifact.read_text())
+        assert payload["schema"] == "hipengine.nemochonk.mtp_serving_evidence.v1"
+        rows = payload["rows"]
+        assert {(row["scenario"], row["width"]) for row in rows} == {
+            (scenario, width)
+            for scenario in ("all_accepted", "distinct_prompts")
+            for width in range(1, 9)
+        }
+        assert all(row["tokens_match"] for row in rows)
+        all_accepted = [
+            row for row in rows if row["scenario"] == "all_accepted"
+        ]
+        distinct = [
+            row for row in rows if row["scenario"] == "distinct_prompts"
+        ]
+        assert all(row["mtp_to_ar"] > 1.0 for row in all_accepted)
+        assert any(
+            row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3
+        )
     implementation = NEMOCHONK.speculative_mtp_serving_implementations[0]
     assert implementation.automatic_eligible is False
     decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(

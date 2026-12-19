@@ -60,38 +60,52 @@ _SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 
 
 class _AdaptiveMTPDepth:
-    """Choose between checkpoint depth and depth 1 from recent acceptance."""
+    """Choose between checkpoint depth and depth 1 from recent draft acceptance.
+
+    A short cycle window smooths noise (three cycles at widths 1-2, one cycle
+    at width 3+); the decision threshold rises with the active resident row
+    width because batched verification costs grow with width while depth 3
+    adds more verification and draft rows.
+    """
 
     def __init__(self, max_depth: int, *, adaptive: bool) -> None:
         self.max_depth = max(1, int(max_depth))
         self.adaptive = bool(adaptive) and self.max_depth > 1
         self.depth = self.max_depth
         self._recent: list[tuple[int, int]] = []
-        self._low_streak = 0
-        self._high_streak = 0
+        self._locked_depth_one = False
 
-    def update(self, accepted: int, budget: int) -> None:
-        if not self.adaptive or budget != self.depth:
+    def _threshold(self, width: int) -> float:
+        base = 0.68 if self.max_depth >= 3 else 0.60
+        width = max(1, int(width))
+        if width == 1:
+            return base
+        if width == 2:
+            return min(1.0, base + 0.02)
+        if width == 3:
+            return min(1.0, base + 0.22)
+        return 1.0
+
+    def update(self, accepted: int, budget: int, *, width: int = 1) -> None:
+        if not self.adaptive or self._locked_depth_one or budget < self.depth:
             return
         self._recent.append((int(accepted), int(budget)))
-        window = 4 if self.depth > 1 else 6
+        # Wider resident batches observe more drafts per cycle, so they can
+        # decide in one cycle while narrow batches keep a three-cycle window.
+        window = 3 if int(width) <= 2 else 1
         if len(self._recent) > window:
             self._recent.pop(0)
         if len(self._recent) < window:
             return
-        rate = sum(a for a, _ in self._recent) / max(1, sum(b for _, b in self._recent))
-        if self.depth > 1:
-            self._low_streak = self._low_streak + 1 if rate < 0.35 else 0
-            if self._low_streak >= 2:
-                self.depth = 1
-                self._recent.clear()
-                self._low_streak = self._high_streak = 0
-        else:
-            self._high_streak = self._high_streak + 1 if rate > 0.55 else 0
-            if self._high_streak >= 2:
-                self.depth = self.max_depth
-                self._recent.clear()
-                self._low_streak = self._high_streak = 0
+        rate = sum(a for a, _ in self._recent) / max(
+            1, sum(b for _, b in self._recent)
+        )
+        new_depth = self.max_depth if rate >= self._threshold(width) else 1
+        if new_depth != self.depth:
+            self.depth = new_depth
+            if new_depth == 1 and width >= 3:
+                self._locked_depth_one = True
+            self._recent.clear()
 
 
 def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
@@ -2583,7 +2597,7 @@ class NemochonkResidentModelRunner:
         spec = self.generator.spec
         hidden = spec.hidden_size
         # Each item is [row, candidates, budget, current_mtp_position].
-        draft_items: list[list[Any]] = []
+        active_rows: list[tuple[_NemochonkResidentRow, int]] = []
         for row in rows:
             if row.slot is None or row.verify_root is None or not row.mtp_ready:
                 raise RuntimeError("NemoChonk speculative row is not primed")
@@ -2593,7 +2607,26 @@ class NemochonkResidentModelRunner:
             remaining = int(row.request.max_tokens) - len(row.generated_ids)
             if remaining <= 0:
                 continue
-            budget = max(1, min(int(controller.depth), remaining))
+            active_rows.append((row, remaining))
+        # Keep one depth for the whole resident batch so rows stay synchronized
+        # and share verification and draft weight passes.
+        group_depth = (
+            min(int(row.depth_controller.depth) for row, _ in active_rows)
+            if active_rows
+            else 1
+        )
+        if len(active_rows) >= 8 and all(
+            row.depth_controller is not None and bool(row.depth_controller.adaptive)
+            for row, _ in active_rows
+        ):
+            # At full eight-row capacity depth 1 already amortizes weights and
+            # matches or beats depth 3 even with perfect acceptance.
+            group_depth = 1
+        draft_items: list[list[Any]] = []
+        for row, remaining in active_rows:
+            controller = row.depth_controller
+            assert controller is not None
+            budget = max(1, min(group_depth, remaining))
             stats = row.mtp_stats
             stats["iterations"] = int(stats.get("iterations", 0)) + 1
             stats["drafts_drafted"] = int(stats.get("drafts_drafted", 0)) + budget
@@ -2649,6 +2682,7 @@ class NemochonkResidentModelRunner:
                     int(hidden_ptr) + index * hidden * 2,
                 )
                 item[3] = int(item[3]) + 1
+        cycle_width = max(1, len(draft_items))
         prepared: list[tuple[_NemochonkResidentRow, list[int], int]] = [
             (item[0], item[1], int(item[0].position)) for item in draft_items
         ]
@@ -2762,7 +2796,7 @@ class NemochonkResidentModelRunner:
                     continue
                 controller = row.depth_controller
                 if controller is not None:
-                    controller.update(accepted_drafts, budget)
+                    controller.update(accepted_drafts, budget, width=cycle_width)
                 slot = int(row.slot)
                 if correction is not None:
                     stats["corrections"] = int(stats.get("corrections", 0)) + 1
@@ -2982,6 +3016,13 @@ class NemochonkResidentModelRunner:
                         self._prime_speculative_row(row, device, root_token)
                 raise_if_generation_deadline_expired(row.lifetime or row.request)
 
+    @staticmethod
+    def _speculative_batch_ready(
+        rows: Sequence[_NemochonkResidentRow],
+    ) -> bool:
+        """Run a resident MTP cycle only when every row's pending queue drained."""
+        return all(not row.pending for row in rows)
+
     def decode_batch(
         self,
         work: WorkItem,
@@ -2993,7 +3034,7 @@ class NemochonkResidentModelRunner:
         device = self._require_device_runner()
         events: list[GeneratedToken] = []
         advancing: list[tuple[_NemochonkResidentRow, int]] = []
-        speculative_cycle_rows: list[_NemochonkResidentRow] = []
+        speculative_rows: list[_NemochonkResidentRow] = []
         for request_id in work.request_ids:
             row = self._row(request_id)
             deadline_request = row.lifetime or row.request
@@ -3005,12 +3046,11 @@ class NemochonkResidentModelRunner:
             if row.speculative:
                 if not row.mtp_ready:
                     raise RuntimeError("NemoChonk speculative row is not primed")
-                if not row.pending:
-                    speculative_cycle_rows.append(row)
+                speculative_rows.append(row)
             elif row.next_token is None:
                 raise RuntimeError("NemoChonk resident row has no next token")
-        if speculative_cycle_rows:
-            self._run_speculative_cycles(speculative_cycle_rows, device)
+        if speculative_rows and self._speculative_batch_ready(speculative_rows):
+            self._run_speculative_cycles(speculative_rows, device)
         for request_id in work.request_ids:
             row = self._row(request_id)
             deadline_request = row.lifetime or row.request
@@ -3037,9 +3077,9 @@ class NemochonkResidentModelRunner:
                 continue
             if row.speculative:
                 if not row.pending:
-                    raise RuntimeError(
-                        "NemoChonk speculative decode produced no pending token"
-                    )
+                    # Wait for the rest of the speculative batch to drain its
+                    # pending tokens so the next cycle keeps every row together.
+                    continue
                 token_id = int(row.pending.popleft())
             else:
                 if row.next_token is None:

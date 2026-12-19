@@ -2729,6 +2729,19 @@ def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         NemochonkDeviceRunner, "forward_batch", recording_forward_batch
     )
+    from hipengine.generation.nemochonk import NemochonkResidentModelRunner
+
+    original_cycles = NemochonkResidentModelRunner._run_speculative_cycles
+
+    def recording_cycles(self, rows, device):
+        for row in self._rows.values():
+            if getattr(row, "speculative", False) and row.finish_details is None:
+                assert not row.pending
+        return original_cycles(self, rows, device)
+
+    monkeypatch.setattr(
+        NemochonkResidentModelRunner, "_run_speculative_cycles", recording_cycles
+    )
     try:
         adapter = SubmitPollTextGenerator(
             gen,
