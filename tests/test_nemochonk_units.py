@@ -655,6 +655,30 @@ def test_small_row_bf16_dispatch_boundaries(monkeypatch):
     assert not device_module._prefill_skinny_rows_use_rowtile(128, 256)
     assert not device_module._prefill_skinny_rows_use_rowtile(129, 132)
 
+    assert device_module._prefill_narrow_uses_w32(64, 768)
+    assert device_module._prefill_narrow_uses_w32(512, 512)
+    assert not device_module._prefill_narrow_uses_w32(512, 768)
+    assert not device_module._prefill_narrow_uses_w32(1024, 512)
+    assert device_module._prefill_narrow_uses_w32(1024, 132)
+
+    assert device_module._prefill_w8_eligible(512, 12288)
+    assert device_module._prefill_w8_eligible(512, 1536)
+    assert device_module._prefill_w8_eligible(1024, 768)
+    assert not device_module._prefill_w8_eligible(512, 768)
+    assert not device_module._prefill_w8_eligible(1024, 3072)
+    assert not device_module._prefill_w8_eligible(512, 4608)
+
+    assert not device_module._prefill_w8_uses_256x64(512, 1536)
+    assert device_module._prefill_w8_uses_256x64(1024, 1536)
+    assert device_module._prefill_w8_uses_256x64(512, 3072)
+    assert not device_module._prefill_w8_uses_256x64(1024, 3072)
+    assert not device_module._prefill_w8_uses_256x64(512, 12288)
+
+    assert device_module._prefill_bf16_uses_256x64(256, 8192)
+    assert device_module._prefill_bf16_uses_256x64(1024, 18432)
+    assert not device_module._prefill_bf16_uses_256x64(255, 18432)
+    assert not device_module._prefill_bf16_uses_256x64(1024, 8191)
+
     assert device_module._small_rows_wmma_uses_m64(17, 3072, 1024)
     assert device_module._small_rows_wmma_uses_m64(24, 768, 4608)
     assert not device_module._small_rows_wmma_uses_m64(16, 768, 3072)

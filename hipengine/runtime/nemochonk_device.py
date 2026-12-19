@@ -33,6 +33,7 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
     w8a16_prefill_wmma128_out_bf16,
+    w8a16_prefill_wmma256x64_out_bf16,
     w8a16_rowtile16_out_bf16,
     w8a16_rowtile4_out_bf16,
     w8a16_rowtile8_out_bf16,
@@ -48,6 +49,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_rowtile16_out_bf16,
     dense_gemv_rowtile_out_bf16,
     dense_prefill_bf16_wmma_bf16_out,
+    dense_prefill_bf16_wmma256x64_out_bf16,
     dense_prefill_bf16_wmma_f32_out,
     dense_prefill_bf16_wmma_out_bf16,
     dense_prefill_bf16_wmma_out_bf16_m64,
@@ -323,6 +325,40 @@ def _prefill_skinny_rows_use_rowtile(rows: int, out_features: int) -> bool:
     """Tiny output widths under-fill the WMMA grid at short prefill rows."""
 
     return out_features < 256 and rows <= 128
+
+
+def _prefill_narrow_uses_w32(rows: int, out_features: int) -> bool:
+    """Pick the 32x64 tile when a 128-row tile would under-fill the grid."""
+
+    if out_features < 256:
+        return True
+    return rows <= 128 or (rows <= 512 and out_features <= 512)
+
+
+def _prefill_w8_uses_256x64(rows: int, out_features: int) -> bool:
+    """Pick the 256-row W8 tile when weight traffic outweighs barrier hiding."""
+
+    if out_features >= 8192:
+        return False
+    if out_features <= 2048:
+        return rows > 768
+    return rows <= 768
+
+
+def _prefill_w8_eligible(rows: int, out_features: int) -> bool:
+    """W8 on-the-fly dequantization wins for wide or tall prefill shapes."""
+
+    if out_features >= 8192:
+        return True
+    if out_features >= 1024:
+        return out_features <= 2048
+    return rows >= 1024 and out_features >= 640
+
+
+def _prefill_bf16_uses_256x64(rows: int, out_features: int) -> bool:
+    """Wide BF16 projections amortize weight reads with a 256-row tile."""
+
+    return rows >= 256 and out_features >= 8192
 
 
 def _small_rows_wmma_uses_m64(
@@ -2342,28 +2378,51 @@ class NemochonkDeviceRunner:
                 self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
             elif _prefill_wmma_uses_m64(rows, out_features):
                 if out_features < 1024:
-                    dense_prefill_bf16_wmma_bf16_out(
-                        x, weight, out, rows, in_features, out_features,
-                        runtime=self.runtime,
-                    )
+                    if _prefill_narrow_uses_w32(rows, out_features):
+                        dense_prefill_bf16_wmma_bf16_out(
+                            x, weight, out, rows, in_features, out_features,
+                            runtime=self.runtime,
+                        )
+                    elif w8 is not None and rows >= 1024 and out_features >= 640:
+                        w8a16_prefill_wmma128_out_bf16(
+                            x, w8[0], w8[1], out, rows, in_features, out_features,
+                            runtime=self.runtime,
+                        )
+                    else:
+                        dense_prefill_bf16_wmma_out_bf16(
+                            x, weight, out, rows, in_features, out_features,
+                            runtime=self.runtime,
+                        )
                 else:
                     dense_prefill_bf16_wmma_out_bf16_m64(
                         x, weight, out, rows, in_features, out_features, runtime=self.runtime
                     )
-            elif w8 is not None and out_features >= 4096:
-                # On-the-fly W8 dequantization wins once the output width
-                # makes the weight stream HBM-bound; narrower output tiles
-                # stay on the BF16 WMMA kernel where conversion issue cost
-                # outweighs the halved weight traffic.
-                w8a16_prefill_wmma128_out_bf16(
-                    x,
-                    w8[0],
-                    w8[1],
-                    out,
-                    rows,
-                    in_features,
-                    out_features,
-                    runtime=self.runtime,
+            elif w8 is not None and _prefill_w8_eligible(rows, out_features):
+                if _prefill_w8_uses_256x64(rows, out_features):
+                    w8a16_prefill_wmma256x64_out_bf16(
+                        x,
+                        w8[0],
+                        w8[1],
+                        out,
+                        rows,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
+                else:
+                    w8a16_prefill_wmma128_out_bf16(
+                        x,
+                        w8[0],
+                        w8[1],
+                        out,
+                        rows,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
+            elif _prefill_bf16_uses_256x64(rows, out_features):
+                dense_prefill_bf16_wmma256x64_out_bf16(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             else:
                 dense_prefill_bf16_wmma_out_bf16(
@@ -4648,7 +4707,23 @@ class NemochonkMTPDeviceRunner:
             if _prefill_skinny_rows_use_rowtile(rows, out_features):
                 self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
             elif _prefill_wmma_uses_m64(rows, out_features):
-                dense_prefill_bf16_wmma_out_bf16_m64(
+                if out_features < 1024:
+                    if _prefill_narrow_uses_w32(rows, out_features):
+                        dense_prefill_bf16_wmma_bf16_out(
+                            x, weight, out, rows, in_features, out_features,
+                            runtime=self.runtime,
+                        )
+                    else:
+                        dense_prefill_bf16_wmma_out_bf16(
+                            x, weight, out, rows, in_features, out_features,
+                            runtime=self.runtime,
+                        )
+                else:
+                    dense_prefill_bf16_wmma_out_bf16_m64(
+                        x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                    )
+            elif _prefill_bf16_uses_256x64(rows, out_features):
+                dense_prefill_bf16_wmma256x64_out_bf16(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             else:

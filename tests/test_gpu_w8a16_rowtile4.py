@@ -254,6 +254,58 @@ def test_w8a16_prefill_wmma128_matches_reference_and_edge_shapes():
                 runtime.free(ptr)
 
 
+def test_w8a16_prefill_wmma256x64_matches_wmma128_bitwise():
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+        w8a16_prefill_wmma128_out_bf16,
+        w8a16_prefill_wmma256x64_out_bf16,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(29)
+    cases = (
+        (1, 32, 1),
+        (17, 64, 64),
+        (255, 128, 128),
+        (257, 192, 130),
+        (512, 384, 320),
+        (513, 64, 129),
+    )
+    for rows, hidden, out_features in cases:
+        qweight = rng.integers(-127, 128, size=(out_features, hidden), dtype=np.int8)
+        scales = (rng.random(out_features, dtype=np.float32) * 0.02 + 0.001).astype(
+            np.float32
+        )
+        x = rng.standard_normal(rows * hidden).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(qweight.nbytes)
+        s_ptr = runtime.malloc(scales.nbytes)
+        ref_ptr = runtime.malloc(rows * out_features * 2)
+        out_ptr = runtime.malloc(rows * out_features * 2)
+        try:
+            runtime.memcpy(x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(w_ptr, qweight.ctypes.data, qweight.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(s_ptr, scales.ctypes.data, scales.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            w8a16_prefill_wmma128_out_bf16(
+                x_ptr, w_ptr, s_ptr, ref_ptr, rows, hidden, out_features,
+                runtime=runtime,
+            )
+            w8a16_prefill_wmma256x64_out_bf16(
+                x_ptr, w_ptr, s_ptr, out_ptr, rows, hidden, out_features,
+                runtime=runtime,
+            )
+            runtime.stream_synchronize(0)
+            ref_bits = np.empty((rows, out_features), dtype=np.uint16)
+            out_bits = np.empty((rows, out_features), dtype=np.uint16)
+            runtime.memcpy(ref_bits.ctypes.data, ref_ptr, ref_bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            runtime.memcpy(out_bits.ctypes.data, out_ptr, out_bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            assert np.array_equal(out_bits, ref_bits)
+        finally:
+            for ptr in (x_ptr, w_ptr, s_ptr, ref_ptr, out_ptr):
+                runtime.free(ptr)
+
+
 def test_w8a16_prefill_wmma128_rejects_unaligned_hidden():
     from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
         w8a16_prefill_wmma128_out_bf16,
