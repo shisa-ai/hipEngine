@@ -78,6 +78,10 @@ class _Harness:
         replacement_split_count: int = 7,
         replacement_batch_rows: int | None = None,
         q8_output: bool = False,
+        flash: bool = False,
+        head_count: int = 4,
+        head_count_kv: int = 2,
+        key_length: int = 16,
     ) -> None:
         self.rows = rows
         self.start = start
@@ -95,6 +99,11 @@ class _Harness:
         self.replacement_split_count = replacement_split_count
         self.replacement_batch_rows = replacement_batch_rows
         self.q8_output = q8_output
+        self.flash = flash
+        self.head_count = head_count
+        self.head_count_kv = head_count_kv
+        self.key_length = key_length
+        self.route: list[str] = []
         self.log: list[tuple[str, tuple, dict]] = []
         self.stage_marks: list[str] = []
         self.runtime = object()
@@ -196,6 +205,7 @@ class _Harness:
             head_major_buffers=self._head_major_buffers,
             paged_kv_copy_resolve=self._resolve_copy,
             ensure_split_rows=self._ensure_split,
+            flash_prefill_wmma_fn=self._flash if self.flash else None,
         )
         self.policy = bulk.BulkFullAttentionPolicy(
             aotriton_prefill_allowed=lambda backend: True,
@@ -306,20 +316,24 @@ class _Harness:
 
         return copy
 
+    def _flash(self, *args, **kwargs):
+        self.log.append(("wmma_flash", args, kwargs))
+
     def _capture(self):
         self.log.append(("capture", (), {}))
 
     def call(self, **overrides):
         stage = NS(mark=self.stage_marks.append)
-        return bulk.run_full_attention_prefill_attn_rows(
+        route: list[str] = []
+        result = bulk.run_full_attention_prefill_attn_rows(
             0,
             self.layer,
             1,
             self.views,
             cfg=NS(
-                head_count=4,
-                head_count_kv=2,
-                key_length=16,
+                head_count=self.head_count,
+                head_count_kv=self.head_count_kv,
+                key_length=self.key_length,
                 rope_dimension_count=8,
                 rms_norm_eps=1e-6,
             ),
@@ -340,8 +354,11 @@ class _Harness:
             capture_qk=self._capture if self.dms is not None else None,
             stage_prefix="p",
             gpu_stage_recorder=stage,
+            route_sink=route,
             **overrides,
         )
+        self.route = route
+        return result
 
     def labels(self) -> list[str]:
         return [label for label, _, _ in self.log]
@@ -396,12 +413,36 @@ def test_aotriton_threshold_neighbors_and_unrelated_rows(
     )
 
     assert harness.call() is expected_aotriton
+    assert harness.route == ["aotriton" if expected_aotriton else "native"]
     if expected_aotriton:
         assert "aotriton_attn_fwd_compact_varlen" in harness.labels()
         assert "native" not in harness.labels()
     else:
         assert "aotriton_attn_fwd_compact_varlen" not in harness.labels()
         assert "native" in harness.labels()
+
+
+def test_wmma_flash_route_is_reported_without_claiming_aotriton(monkeypatch) -> None:
+    harness = _Harness(
+        monkeypatch,
+        rows=8,
+        threshold=4,
+        mode="v2",
+        flash=True,
+        head_count=16,
+        head_count_kv=2,
+        key_length=256,
+        head_major=True,
+        copy_kernel=True,
+    )
+
+    assert harness.call() is False
+    assert harness.route == ["wmma_flash"]
+    labels = harness.labels()
+    assert "wmma_flash" in labels
+    assert "aotriton_attn_fwd_compact_varlen" not in labels
+    assert "aotriton_attn_fwd_v3_compact_varlen" not in labels
+    assert "native" not in labels
 
 
 def test_packed_prefill_uses_row_local_spans_kernel(monkeypatch) -> None:

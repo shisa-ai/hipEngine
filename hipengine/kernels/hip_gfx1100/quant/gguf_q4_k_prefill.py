@@ -38,14 +38,12 @@ _ALLOWED_TILES = {
     (64, 32),
 }
 
-# Resident pack8 shapes where the 256-row x 128-column LDS-staged kernel
-# reuses each decoded weight across the full gfx1151 prefill chunk. Raw Q6_K
-# and Q8_0 T16 shapes live in the gfx1151 prefill dispatch policy.
-_Q4_LARGE_TILE_SHAPES = frozenset({
-    (2048, 4096),
-    (4096, 2048),
-    (2048, 8192),
-})
+# Resident pack8 256-row x 128-column LDS-staged prefill owner. Its launcher
+# accepts any GGUF Q4_K input alignment and pack8 output width; admit it by
+# those kernel capabilities rather than a shape allowlist. Raw Q6_K and Q8_0
+# T16 capability policies live in the gfx1151 prefill dispatch policy.
+_Q4_LARGE_TILE_IN_FEATURES_ALIGN = 256
+_Q4_LARGE_TILE_OUT_FEATURES_ALIGN = 8
 _Q4_LARGE_TILE_MIN_ROWS = 256
 
 
@@ -795,7 +793,10 @@ def _make_pack8_gfx1151_wrapper(variant: str):
             and tile_n is None
             and threads == 0
             and rows >= _Q4_LARGE_TILE_MIN_ROWS
-            and (int(in_features), int(out_features)) in _Q4_LARGE_TILE_SHAPES
+            and int(in_features) > 0
+            and int(in_features) % _Q4_LARGE_TILE_IN_FEATURES_ALIGN == 0
+            and int(out_features) > 0
+            and int(out_features) % _Q4_LARGE_TILE_OUT_FEATURES_ALIGN == 0
         ):
             gguf_q4_k_pack8_wmma_m256_bf16_bf16_out(
                 x_ptr,

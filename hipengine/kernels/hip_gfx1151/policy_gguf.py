@@ -1462,18 +1462,15 @@ GGUF_Q8_T16_DUAL_WMMA_PREFILL_POLICIES = {
 # (382.041 vs 392.219 tok/s), so LCP-3 conservatively inherits its 64K ceiling.
 GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
 # Dense full-chunk 256x128 LDS-staged prefill owners. The production prefill
-# session binds these shapes; strict and partial chunks keep the incumbent
-# routes. Q6_K reuses each decoded weight over measured (K, N) shapes; Q8_0
-# T16 admits dense prefill chunks on alignment capability and routes full
-# chunks to the occupancy-optimized 128x64 owner.
+# session binds these owners by kernel capability; strict and partial chunks
+# keep the incumbent routes. Q6_K admits any 256-element QK_K input alignment,
+# and Q8_0 T16 admits dense prefill chunks on alignment capability; their
+# backend wrappers choose the narrow-output occupancy owners when applicable.
 GGUF_LARGE_PREFILL_M256_POLICIES = {
     ("linear", "gguf_q6_k", "wmma_prefill_bf16_bf16_out"): {
         "variant": "wmma_m256_bf16_bf16_out",
-        "min_rows_by_shape": {
-            (512, 2048): 512,
-            (2048, 512): 512,
-            (2048, 8192): 512,
-        },
+        "min_rows": 512,
+        "in_features_align": 256,
     },
     ("linear", "gguf_q8_0_t16_v1", "t16_wmma_prefill_bf16_bf16_out"): {
         "variant": "t16_wmma_m256_bf16_bf16_out",

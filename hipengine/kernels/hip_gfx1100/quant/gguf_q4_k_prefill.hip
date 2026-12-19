@@ -1657,6 +1657,7 @@ __global__ void gguf_q5_k_prefill_wmma_m256_vec_kernel(
             const int local_col =
                 wave_col + tm * 16 + 2 * j + half_id;
             const int col_out = out_origin + local_col;
+            if (col_out >= out_features) continue;
             const float value = gguf_q5_k_finite_or_repair(
                 acc[tm][tn][j], x, qweight, out_row, col_out, in_features);
             smem[local_row * 128 + local_col] = float_to_bf16_bits(value);

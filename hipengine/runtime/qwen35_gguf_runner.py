@@ -4990,6 +4990,7 @@ class Qwen35GGUFFullStackRunner:
                 prefill_scratch = _GGUFFullAttentionPrefillScratch.allocate(self, rows=rows, runtime=runtime)
                 buffers.extend(prefill_scratch.buffers)
                 split_growth_scratch = prefill_scratch
+                route: list[str] = []
                 used_aotriton = self._run_full_attention_prefill_layer_aotriton(
                     layer_id,
                     hidden_buf.ptr,
@@ -4998,8 +4999,19 @@ class Qwen35GGUFFullStackRunner:
                     cos_table_ptr=prefill_scratch.cos_table.ptr,
                     sin_table_ptr=prefill_scratch.sin_table.ptr,
                     max_positions=rows,
+                    route_sink=route,
                 )
-                mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}" if used_aotriton else "native_gqa_bf16"
+                route_name = route[0] if route else None
+                if route_name == "aotriton":
+                    mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}"
+                elif route_name == "wmma_flash":
+                    mode = "wmma_flash_bf16_head_major"
+                elif route_name is not None and route_name.startswith("int8_"):
+                    mode = route_name
+                elif used_aotriton:
+                    mode = f"aotriton_{_gguf_aotriton_prefill_mode(0, rows, rows)}"
+                else:
+                    mode = "native_gqa_bf16"
             else:
                 scratch = _FullStackScratch.allocate(self, runtime=runtime)
                 buffers.extend(scratch.buffers)
@@ -5054,6 +5066,7 @@ class Qwen35GGUFFullStackRunner:
         stage_prefix: str = "prefill_full_attn",
         gpu_stage_recorder: _HipEventStageRecorder | None = None,
         verify_f32_post_norm: bool | None = None,
+        route_sink: list[str] | None = None,
     ) -> bool:
         assert self.weights is not None
         layer = self.weights.layer(layer_id)
@@ -5104,6 +5117,7 @@ class Qwen35GGUFFullStackRunner:
             capture_qk=capture_qk,
             stage_prefix=stage_prefix,
             gpu_stage_recorder=gpu_stage_recorder,
+            route_sink=route_sink,
         )
         self._run_post_attention_ffn_rows(
             layer_id,

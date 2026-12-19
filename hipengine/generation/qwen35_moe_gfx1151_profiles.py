@@ -237,8 +237,8 @@ def _binder(
                 QWEN36_GGUF_BACKEND,
                 "selected_chunk8_gemv_bf16_bf16_out",
                 "gguf_q4_k_t16_v1",
-                512,
-                2048,
+                256,
+                16,
             )
             if production
             else None

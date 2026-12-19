@@ -152,12 +152,15 @@ def test_direct_int8_prefill_converts_gate_and_output_at_kernel_boundary(
         _run_post_attention_ffn_rows=noop, _full_attn_prefill_native_fn=lambda: attention,
     )
 
+    route: list[str] = []
     used_aotriton = runner_mod.Qwen35GGUFFullStackRunner._run_full_attention_prefill_layer_aotriton(
         runner, 0, 1, 2, scratch, cos_table_ptr=3, sin_table_ptr=4,
         max_positions=rows + 7, stream=7, allow_aotriton=False,
+        route_sink=route,
     )
 
     assert used_aotriton is False
+    assert route == ([f"int8_{kernel}"] if kernel != "native" else ["native"])
     assert launches == [kernel] and consumed == [True]
     assert casts == (
         [] if kernel == "native" else ["gate", "output"] if kernel == "hadamard" else ["gate"]

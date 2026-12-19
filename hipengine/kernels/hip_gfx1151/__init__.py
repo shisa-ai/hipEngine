@@ -284,9 +284,8 @@ def gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out(
 ):
     """Launch the production-only Q8T16 prefill owner.
 
-    Narrow-output 1024-row chunks use the 256x64 tile so the grid fills the
-    gfx1151 CUs instead of running 16 blocks; larger chunks already fill the
-    CUs and keep the 256x128 tile for its higher x-reuse.
+    Chunks up to 1024 rows use the 128x64 occupancy owner so the grid fills
+    the gfx1151 CUs; larger chunks use 256x128 for its higher x-reuse.
     """
 
     if int(rows) <= 1024:

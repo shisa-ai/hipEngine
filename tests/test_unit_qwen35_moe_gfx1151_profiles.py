@@ -311,7 +311,11 @@ def test_binder_owns_broad_rowtile_policy_without_rewriting_any_env(
     assert q4["selected_variant"] == (
         "pack8_t128_bf16_bf16_out" if expected else "pack8_bf16_bf16_out"
     )
-    from hipengine.runtime.gguf_launch_policy import launch_decision_session, pack8_c1_variant
+    from hipengine.runtime.gguf_launch_policy import (
+        launch_decision_session,
+        pack8_c1_variant,
+        selected_moe_down_variant,
+    )
 
     with launch_decision_session(generator.launch_decision_owner):
         for k in (768, 1024, 4096):
@@ -319,7 +323,47 @@ def test_binder_owns_broad_rowtile_policy_without_rewriting_any_env(
             assert variant == (q4["selected_variant"] if expected and k >= 1024 else None)
         assert pack8_c1_variant("hip_gfx1100", 1, 2048) is None
         assert pack8_c1_variant(QWEN36_GGUF_BACKEND, 2, 2048) is None
+        expected_down = (
+            "selected_chunk8_gemv_bf16_bf16_out" if expected else None
+        )
+        for in_features, out_features in ((256, 16), (512, 2048), (1024, 64)):
+            assert selected_moe_down_variant(
+                QWEN36_GGUF_BACKEND,
+                "gguf_q4_k_t16_v1",
+                in_features=in_features,
+                out_features=out_features,
+            ) == expected_down
+        assert selected_moe_down_variant(
+            QWEN36_GGUF_BACKEND,
+            "gguf_q4_k_t16_v1",
+            in_features=255,
+            out_features=2048,
+        ) is None
+        assert selected_moe_down_variant(
+            QWEN36_GGUF_BACKEND,
+            "gguf_q4_k_t16_v1",
+            in_features=512,
+            out_features=2040,
+        ) is None
+        assert selected_moe_down_variant(
+            QWEN36_GGUF_BACKEND,
+            "gguf_q6_k_t16_v1",
+            in_features=512,
+            out_features=2048,
+        ) is None
+        assert selected_moe_down_variant(
+            "hip_gfx1100",
+            "gguf_q4_k_t16_v1",
+            in_features=512,
+            out_features=2048,
+        ) is None
     assert pack8_c1_variant(QWEN36_GGUF_BACKEND, 1, 2048) is None
+    assert selected_moe_down_variant(
+        QWEN36_GGUF_BACKEND,
+        "gguf_q4_k_t16_v1",
+        in_features=512,
+        out_features=2048,
+    ) is None
     assert os.environ.get(ROWTILE_ALL_ENV) == inherited
     assert os.environ[pair] == "caller-pair"
     assert os.environ[col8] == "caller-column"

@@ -23,7 +23,7 @@ class LaunchDecisionOwner:
         *,
         capacity: int = 256,
         pack8_c1: tuple[str, str] | None = None,
-        selected_moe_down: tuple[str, str, int, int, str] | None = None,
+        selected_moe_down: tuple[str, str, str, int, int] | None = None,
     ) -> None:
         self.pack8_c1 = pack8_c1
         self.selected_moe_down = selected_moe_down
@@ -86,17 +86,18 @@ def selected_moe_down_variant(
     in_features: int,
     out_features: int,
 ) -> str | None:
-    """Resolve the bound production selected-MoE down GEMV by exact shape."""
+    """Resolve the bound production selected-MoE down GEMV by capability."""
     owner = _owner.get()
     if owner is None or owner.selected_moe_down is None:
         return None
-    target, variant, bound_quant, bound_in, bound_out = owner.selected_moe_down
-    if (
-        target != backend
-        or bound_quant != quant_key
-        or bound_in != int(in_features)
-        or bound_out != int(out_features)
-    ):
+    target, variant, bound_quant, in_align, out_align = owner.selected_moe_down
+    if target != backend or bound_quant != quant_key:
+        return None
+    if int(in_features) <= 0 or int(out_features) <= 0:
+        return None
+    if int(in_align) > 0 and int(in_features) % int(in_align):
+        return None
+    if int(out_align) > 0 and int(out_features) % int(out_align):
         return None
     return variant
 
