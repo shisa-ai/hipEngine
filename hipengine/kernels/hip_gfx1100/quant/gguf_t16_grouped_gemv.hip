@@ -104,7 +104,7 @@ struct GroupArgs {
 };
 
 template <int WAVES>
-__global__ __launch_bounds__(32 * WAVES)
+__global__ __launch_bounds__(32 * WAVES, 16 / WAVES)
 void q4_k_t16_tile16_grouped_gemv_kernel(
     const uint16_t* __restrict__ x,
     GroupArgs args,
@@ -134,24 +134,36 @@ void q4_k_t16_tile16_grouped_gemv_kernel(
         tiles + (out_tile * blocks_per_row + blk) * Q4_T16_BLOCK_BYTES;
     const uint4* __restrict__ q =
         reinterpret_cast<const uint4*>(tile + Q4_T16_Q_OFFSET + tid * 64);
-    uint4 qv[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) qv[i] = q[i];
     const uint4 xr = *reinterpret_cast<const uint4*>(x + blk * QK_K + tid * 8);
+
+    // The 16-column header is identical for every lane in the wave: d/dmin
+    // are 32 B each and the subblock's scale/min bytes are 16 B each. Load
+    // them as six aligned uint4 vectors instead of 32 scalar loads; the
+    // decoded values and per-column FMA expression are unchanged.
+    const uint4 d_lo = *reinterpret_cast<const uint4*>(tile + Q4_T16_D_OFFSET);
+    const uint4 d_hi = *reinterpret_cast<const uint4*>(tile + Q4_T16_D_OFFSET + 16);
+    const uint4 dm_lo = *reinterpret_cast<const uint4*>(tile + Q4_T16_DMIN_OFFSET);
+    const uint4 dm_hi = *reinterpret_cast<const uint4*>(tile + Q4_T16_DMIN_OFFSET + 16);
+    const uint4 sc_vec = *reinterpret_cast<const uint4*>(
+        tile + Q4_T16_SCALE_OFFSET + sb * T16_COLS);
+    const uint4 mn_vec = *reinterpret_cast<const uint4*>(
+        tile + Q4_T16_MIN_OFFSET + sb * T16_COLS);
+    const uint32_t dw[8] = {d_lo.x, d_lo.y, d_lo.z, d_lo.w, d_hi.x, d_hi.y, d_hi.z, d_hi.w};
+    const uint32_t dmw[8] = {dm_lo.x, dm_lo.y, dm_lo.z, dm_lo.w, dm_hi.x, dm_hi.y, dm_hi.z, dm_hi.w};
+    const uint32_t scw[4] = {sc_vec.x, sc_vec.y, sc_vec.z, sc_vec.w};
+    const uint32_t mnw[4] = {mn_vec.x, mn_vec.y, mn_vec.z, mn_vec.w};
 
     float scale[T16_COLS];
     float min_value[T16_COLS];
 #pragma unroll
     for (int pair = 0; pair < T16_COLS / 2; ++pair) {
       const int col0 = 2 * pair;
-      const uint32_t d =
-          *reinterpret_cast<const uint32_t*>(tile + Q4_T16_D_OFFSET + col0 * 2);
-      const uint32_t dmin =
-          *reinterpret_cast<const uint32_t*>(tile + Q4_T16_DMIN_OFFSET + col0 * 2);
-      const uint16_t coeff_scale = *reinterpret_cast<const uint16_t*>(
-          tile + Q4_T16_SCALE_OFFSET + sb * T16_COLS + col0);
-      const uint16_t coeff_min = *reinterpret_cast<const uint16_t*>(
-          tile + Q4_T16_MIN_OFFSET + sb * T16_COLS + col0);
+      const uint32_t d = dw[pair];
+      const uint32_t dmin = dmw[pair];
+      const uint32_t coeff_scale =
+          (scw[pair >> 1] >> (8 * ((pair & 1) * 2))) & 0xFFFFu;
+      const uint32_t coeff_min =
+          (mnw[pair >> 1] >> (8 * ((pair & 1) * 2))) & 0xFFFFu;
       scale[col0] = fp16_bits_to_float(static_cast<uint16_t>(d)) *
                     static_cast<float>(coeff_scale & 0xFFu);
       scale[col0 + 1] = fp16_bits_to_float(static_cast<uint16_t>(d >> 16)) *
@@ -162,25 +174,43 @@ void q4_k_t16_tile16_grouped_gemv_kernel(
                             static_cast<float>(coeff_min >> 8);
     }
 
-    const uint32_t* qw = reinterpret_cast<const uint32_t*>(qv);
-    const uint32_t* xw = reinterpret_cast<const uint32_t*>(&xr);
+    const uint32_t xw[4] = {xr.x, xr.y, xr.z, xr.w};
+    // Consume one uint4 (two K values, eight bytes each) at a time. The
+    // per-column FMA order is unchanged; keeping only one q vector live cuts
+    // the register footprint enough for twice the wave occupancy.
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float xv = bf16_bits_to_float(
-          static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1))));
+    for (int g = 0; g < 4; ++g) {
+      const uint4 qv = q[g];
 #pragma unroll
-      for (int pair = 0; pair < T16_COLS / 2; ++pair) {
-        const uint8_t packed = static_cast<uint8_t>(
-            (qw[j * 2 + (pair >> 2)] >> (8 * (pair & 3))) & 0xFFu);
-        const int col0 = 2 * pair;
-        acc[col0] = fmaf(
-            xv,
-            static_cast<float>(packed & 0x0Fu) * scale[col0] - min_value[col0],
-            acc[col0]);
-        acc[col0 + 1] = fmaf(
-            xv,
-            static_cast<float>(packed >> 4) * scale[col0 + 1] - min_value[col0 + 1],
-            acc[col0 + 1]);
+      for (int jj = 0; jj < 2; ++jj) {
+        const int j = g * 2 + jj;
+        const float xv = bf16_bits_to_float(
+            static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1))));
+        const uint32_t w0 = jj == 0 ? qv.x : qv.z;
+        const uint32_t w1 = jj == 0 ? qv.y : qv.w;
+#pragma unroll
+        for (int p4 = 0; p4 < 4; ++p4) {
+          const uint8_t packed0 = static_cast<uint8_t>((w0 >> (8 * p4)) & 0xFFu);
+          const int c0 = 2 * p4;
+          acc[c0] = fmaf(
+              xv,
+              static_cast<float>(packed0 & 0x0Fu) * scale[c0] - min_value[c0],
+              acc[c0]);
+          acc[c0 + 1] = fmaf(
+              xv,
+              static_cast<float>(packed0 >> 4) * scale[c0 + 1] - min_value[c0 + 1],
+              acc[c0 + 1]);
+          const uint8_t packed1 = static_cast<uint8_t>((w1 >> (8 * p4)) & 0xFFu);
+          const int c1 = 8 + 2 * p4;
+          acc[c1] = fmaf(
+              xv,
+              static_cast<float>(packed1 & 0x0Fu) * scale[c1] - min_value[c1],
+              acc[c1]);
+          acc[c1 + 1] = fmaf(
+              xv,
+              static_cast<float>(packed1 >> 4) * scale[c1 + 1] - min_value[c1 + 1],
+              acc[c1 + 1]);
+        }
       }
     }
   }

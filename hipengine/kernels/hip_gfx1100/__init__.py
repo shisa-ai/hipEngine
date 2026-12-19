@@ -5,6 +5,16 @@ from hipengine.kernels.policy import (
     QWEN35_MOE_H2048_E256_GEOMETRY,
 )
 
+# Muse Glimmer decode grouped-GEMV wave counts per launch group, swept on the
+# W7900. Each choice keeps decode logits bit-identical; waves only change how
+# output tiles share a block.
+MUSE_GLIMMER_DECODE_GEMV_WAVES = {
+    "attn_group": 2,
+    "attn_output": 8,
+    "ffn_group": 2,
+    "ffn_down": 8,
+}
+
 # Clean W7900 context/category gates retain the exact token4 score-parallel SWA
 # decode default. The wider token8 screen failed the every-category h16 gate and
 # was removed; other backends retain the separately registered baseline.
@@ -407,6 +417,50 @@ GGUF_Q4_T16_PHYSICAL_SINGLE_WAVE_MAX_ROWS_BY_SHAPE = {(5_120, 12_288): 112}
 # row 193 adds a fourth row group and falls to 0.90x, setting the boundary.
 GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_SHAPES = frozenset({(17_408, 5_120)})
 GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_ROWS = range(33, 193)
+# Measured F16-staged Q4 T16 dense prefill owners for gfx1100. Rows cover
+# the staged prefill band 17..1024; each entry is
+# (in_features, out_features, min_rows, max_rows, owner). All owners are
+# bit-identical to the single-wave F16 sibling; they differ only in block
+# shape, wave count, row-tile count, and inactive-wave elision. Shapes and
+# rows not listed fall back to the router's row ladder.
+GGUF_Q4_T16_F16_MEASURED_OWNERS = frozenset(
+    {
+        # Muse Glimmer 30B Q4 shapes.
+        (6_656, 4_096, 17, 128, "b3w8r1s"),
+        (6_656, 4_096, 129, 256, "b3w8r2s"),
+        (6_656, 4_096, 257, 384, "b3w8r3s"),
+        (6_656, 4_096, 385, 512, "b6w8r2s"),
+        (6_656, 4_096, 513, 1024, "b4w8r2s"),
+        (6_656, 256, 17, 1024, "b3w8r1s"),
+        (4_096, 6_656, 17, 128, "b5w8r1s"),
+        (4_096, 6_656, 129, 512, "b5w8r2s"),
+        (4_096, 6_656, 513, 1024, "b6w8r2s"),
+        (6_656, 19_968, 17, 128, "b5w8r1s"),
+        (6_656, 19_968, 129, 256, "b5w8r2s"),
+        (6_656, 19_968, 257, 384, "b3w8r3s"),
+        (6_656, 19_968, 385, 1024, "b4w8r2s"),
+        (19_968, 6_656, 17, 128, "b5w8r1s"),
+        (19_968, 6_656, 129, 512, "b5w8r2s"),
+        (19_968, 6_656, 513, 1024, "b6w8r2s"),
+        # Standard Q4 shapes measured on the same gfx1100 tile geometry.
+        (5_120, 1_024, 17, 512, "b3w8r1s"),
+        (5_120, 1_024, 513, 1024, "b3w8r2s"),
+        (5_120, 6_144, 17, 128, "b4w8r1s"),
+        (5_120, 6_144, 129, 1024, "b4w8r2s"),
+        (5_120, 10_240, 17, 128, "b4w8r1s"),
+        (5_120, 10_240, 129, 1024, "b4w8r2s"),
+        (5_120, 12_288, 17, 128, "b4w8r1s"),
+        (5_120, 12_288, 129, 1024, "b4w8r2s"),
+        (5_120, 17_408, 17, 128, "b4w8r1s"),
+        (5_120, 17_408, 129, 1024, "b4w8r2s"),
+        (17_408, 5_120, 17, 128, "b4w8r1s"),
+        (17_408, 5_120, 129, 512, "b4w8r2s"),
+        (17_408, 5_120, 513, 1024, "b5w8r2s"),
+        (6_144, 5_120, 17, 128, "b4w8r1s"),
+        (6_144, 5_120, 129, 512, "b4w8r2s"),
+        (6_144, 5_120, 513, 1024, "b5w8r2s"),
+    }
+)
 # Production C2 reuses C1-equivalent rows6 rowtiles for the remaining Q4
 # gate/up and full-attention output shapes. Complete strict-teacher, repeat,
 # permutation-isolation, task, and lifecycle packets qualify this arithmetic
@@ -1538,6 +1592,8 @@ __all__ = [
     "GGUF_Q4_T16_PHYSICAL_SINGLE_WAVE_MAX_ROWS_BY_SHAPE",
     "GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_SHAPES",
     "GGUF_Q4_T16_PHYSICAL_SHARED_B_ROW64_ROWS",
+    "GGUF_Q4_T16_F16_MEASURED_OWNERS",
+    "MUSE_GLIMMER_DECODE_GEMV_WAVES",
     "GGUF_SPECDEC2_PRODUCTION_PHYSICAL_PROMPT_STREAMING",
     "GGUF_SPECDEC2_PRODUCTION_PHYSICAL_EXTRA_ROWTILE_SHAPES",
     "GGUF_SPECDEC2_PRODUCTION_PHYSICAL_Q5_ROWTILE_ROWS",

@@ -110,3 +110,47 @@ def test_resident_binds_iq_staging_without_enabling_t16(monkeypatch, backend, qu
             assert workspace is None
     assert created == ([True] if enabled else [])
     assert gl.prefill_f16_staging_workspace() is None
+
+
+def test_prefill_f16_staged_group_reuses_cast_for_shared_activation(monkeypatch):
+    import hipengine.kernels.hip_gfx1100.fused.gguf_ops as gguf_ops
+
+    quant = "gguf_test_staged_group"
+    casts = []
+    launches = []
+
+    def fake_cast(src, dst, count, **kwargs):
+        casts.append((src, dst, count, kwargs))
+
+    def staged(x, weight_ptr, out, rows, in_features, out_features, **kwargs):
+        launches.append((x, out, rows, in_features, out_features, kwargs))
+
+    register(
+        KernelKey(_BACKEND, "linear", quant, gl.PREFILL_F16_STAGING_VARIANT),
+        staged,
+        replace=True,
+    )
+    monkeypatch.setattr(gguf_ops, "gguf_cast_bf16_to_f16", fake_cast)
+    runtime = object()
+    kwargs = {"stream": 7}
+    allocation = SimpleNamespace(tensor=SimpleNamespace(ptr=2))
+    weight = SimpleNamespace(allocation=lambda name: allocation)
+
+    def launch(x_ptr, out_ptr):
+        assert gl._launch_prefill_f16_staged(
+            None, weight, x_ptr, out_ptr, 64, 128, 256, kwargs,
+            backend=_BACKEND, quant=quant, layer="linear", runtime=runtime,
+        )
+
+    with gl.prefill_f16_staging_session(
+        workspace_ptr=5000, workspace_nbytes=64 * 128 * 2,
+        cast_library="cast-dso", enable_t16=True,
+    ):
+        with gl.prefill_f16_staged_group():
+            launch(11, 101)
+            launch(11, 102)
+            launch(12, 103)
+        launch(11, 104)
+    assert [c[0] for c in casts] == [11, 12, 11]
+    assert [entry[0] for entry in launches] == [5000, 5000, 5000, 5000]
+    assert [entry[1] for entry in launches] == [101, 102, 103, 104]

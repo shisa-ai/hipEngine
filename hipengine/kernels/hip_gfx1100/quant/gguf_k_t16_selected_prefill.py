@@ -18,6 +18,7 @@ from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.hip_gfx1100 import (
+    GGUF_Q4_T16_F16_MEASURED_OWNERS,
     GGUF_Q4_T16_GROUPED_ROWS8_C5C6_POLICY,
     GGUF_SPECDEC2_EXACT_C7_TARGET_ROWS_POLICY,
     GGUF_SPECDEC2_EXACT_C8_TARGET_ROWS_POLICY,
@@ -126,6 +127,30 @@ _Q4_DENSE_WMMA_SHARED_B_ROW64_BF16 = (
 )
 _Q4_DENSE_WMMA_SHARED_B_FP16_IN = (
     "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B3W8R1S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B4W8R1S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B5W8R1S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B3W8R2S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r2s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B4W8R2S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B5W8R2S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B6W8R2S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out"
+)
+_Q4_DENSE_WMMA_SHARED_B3W8R3S_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r3s_fp16_in_bf16_out"
 )
 _Q4_DENSE_WMMA_SHARED_B2T2_FP16_IN = (
     "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out"
@@ -690,6 +715,48 @@ def gguf_q4_k_t16_physical_c1_rowtile_gfx1100_bf16_bf16_out(
         fn = gguf_q4_k_t16_wmma_prefill_bf16_bf16_out
     else:
         fn = gguf_q4_k_t16_wmma_prefill_shared_b_bf16_bf16_out
+    return fn(
+        x_ptr,
+        tiles_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        **kwargs,
+    )
+
+
+def gguf_q4_k_t16_wmma_prefill_gfx1100_fp16_in_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    **kwargs,
+) -> None:
+    """Route F16-staged Q4T16 prefill to its measured gfx1100 owner.
+
+    Every owner keeps the single-wave sibling's per-output K16 WMMA
+    association, so outputs are bit-identical; selection only chooses block
+    columns, waves, row tiles, and inactive-wave elision for the shape and
+    row count. Unknown shapes take a row ladder whose owners stay inside the
+    same arithmetic class.
+    """
+
+    row_count = int(rows)
+    shape = (int(in_features), int(out_features))
+    owner = None
+    for in_f, out_f, min_rows, max_rows, key in GGUF_Q4_T16_F16_MEASURED_OWNERS:
+        if shape == (in_f, out_f) and min_rows <= row_count <= max_rows:
+            owner = key
+            break
+    if owner is None:
+        if row_count <= 128:
+            owner = "b3w8r1s" if int(out_features) <= 1024 else "b4w8r1s"
+        else:
+            owner = "b4w8r2s"
+    fn = _Q4_F16_OWNERS[owner]
     return fn(
         x_ptr,
         tiles_ptr,
@@ -2286,7 +2353,10 @@ def register_gguf_k_t16_selected_prefill_kernels(*, replace: bool = True) -> Non
     # BF16 owners above remain the selected strict fallback; selection
     # happens only after the B2 item-3 profile and complete-wall gates.
     for quant_key, fn in (
-        ("gguf_q4_k_t16_v1", gguf_q4_k_t16_wmma_prefill_fp16_in_bf16_out),
+        (
+            "gguf_q4_k_t16_v1",
+            gguf_q4_k_t16_wmma_prefill_gfx1100_fp16_in_bf16_out,
+        ),
         ("gguf_q5_k_t16_v1", gguf_q5_k_t16_wmma_prefill_fp16_in_bf16_out),
     ):
         register(
@@ -2327,7 +2397,7 @@ def register_gguf_k_t16_selected_prefill_kernels(*, replace: bool = True) -> Non
         ),
         (
             "t16_wmma_prefill_fp16_in_bf16_out",
-            gguf_q4_k_t16_wmma_prefill_fp16_in_bf16_out,
+            gguf_q4_k_t16_wmma_prefill_gfx1100_fp16_in_bf16_out,
         ),
         (
             "t16_wmma_prefill_shared_b_fp16_in_bf16_out",
@@ -2605,6 +2675,15 @@ __all__ = [
     "gguf_q4_k_t16_physical_c1_rowtile_gfx1100_bf16_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_bf16_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_gfx1100_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b3w8r2s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b3w8r3s_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out",
@@ -2715,6 +2794,40 @@ gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out = _f16_in_wrapper(
 gguf_q4_k_t16_wmma_prefill_shared_b3w8r3_fp16_in_bf16_out = _f16_in_wrapper(
     _Q4_DENSE_WMMA_SHARED_B3W8R3_FP16_IN
 )
+gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B3W8R1S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B4W8R1S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B5W8R1S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b3w8r2s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B3W8R2S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B4W8R2S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B5W8R2S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B6W8R2S_FP16_IN
+)
+gguf_q4_k_t16_wmma_prefill_shared_b3w8r3s_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B3W8R3S_FP16_IN
+)
+_Q4_F16_OWNERS = {
+    "b3w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out,
+    "b4w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out,
+    "b5w8r1s": gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out,
+    "b3w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b3w8r2s_fp16_in_bf16_out,
+    "b4w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out,
+    "b5w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out,
+    "b6w8r2s": gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out,
+    "b3w8r3s": gguf_q4_k_t16_wmma_prefill_shared_b3w8r3s_fp16_in_bf16_out,
+}
 
 
 gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out = _f16_in_wrapper(

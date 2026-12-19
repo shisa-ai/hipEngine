@@ -36,13 +36,10 @@ from hipengine.core.memory import (
     free,
     malloc,
 )
-from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_f16_rocblas_prefill import Q6FullGemmWorkspace
-from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
     gguf_bf16_add,
     gguf_gate_mul_bf16,
-    gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight,
 )
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import (
@@ -55,11 +52,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_grouped_gemv import (
     Q6_HOISTED_VARIANT,
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.kernels.backends import backend_package_capability
 from hipengine.loading.muse_glimmer_gguf import MuseGlimmerLoadedWeights
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
     launch_gguf_linear_exact_rows,
+    prefill_f16_staged_group,
     prefill_f16_staging_session,
 )
 
@@ -122,6 +121,22 @@ class MuseGlimmerResidentSession:
         self.loaded = loaded
         self.config = loaded.config
         self.backend = loaded.backend
+        waves = backend_package_capability(
+            self.backend, "MUSE_GLIMMER_DECODE_GEMV_WAVES", None
+        )
+        if isinstance(waves, dict):
+            self._ATTN_GROUP_WAVES = int(
+                waves.get("attn_group", self._ATTN_GROUP_WAVES)
+            )
+            self._ATTN_OUTPUT_WAVES = int(
+                waves.get("attn_output", self._ATTN_OUTPUT_WAVES)
+            )
+            self._FFN_GROUP_WAVES = int(
+                waves.get("ffn_group", self._FFN_GROUP_WAVES)
+            )
+            self._FFN_DOWN_WAVES = int(
+                waves.get("ffn_down", self._FFN_DOWN_WAVES)
+            )
         self.max_context = int(max_context)
         self.prefill_chunk = int(prefill_chunk)
         if self.max_context <= 0 or self.prefill_chunk <= 0:
@@ -154,17 +169,13 @@ class MuseGlimmerResidentSession:
             self.hidden_a = scratch.alloc(t_max * hidden * bf16, rt)
             self.hidden_b = scratch.alloc(t_max * hidden * bf16, rt)
             self.normed = scratch.alloc(t_max * hidden * bf16, rt)
-            self.q_f32 = scratch.alloc(t_max * q_dim * f32, rt)
-            self.k_f32 = scratch.alloc(t_max * kv_dim * f32, rt)
             self.q_rot_f32 = scratch.alloc(t_max * q_dim * f32, rt)
-            self.k_rot_f32 = scratch.alloc(t_max * kv_dim * f32, rt)
             self.q_bf16 = scratch.alloc(t_max * q_dim * bf16, rt)
             self.k_bf16 = scratch.alloc(t_max * kv_dim * bf16, rt)
             self.v_bf16 = scratch.alloc(t_max * kv_dim * bf16, rt)
             self.gate_bf16 = scratch.alloc(t_max * q_dim * bf16, rt)
             self.attn_out = scratch.alloc(t_max * q_dim * bf16, rt)
             self.attn_proj = scratch.alloc(t_max * hidden * bf16, rt)
-            self.post_normed = scratch.alloc(t_max * hidden * bf16, rt)
             self.ff_gate = scratch.alloc(t_max * cfg.n_ff * bf16, rt)
             self.ff_up = scratch.alloc(t_max * cfg.n_ff * bf16, rt)
             self.ff_act = scratch.alloc(t_max * cfg.n_ff * bf16, rt)
@@ -1052,77 +1063,47 @@ class MuseGlimmerResidentSession:
                     src.ptr, self.loaded.ptr(p + "attn_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            self._linear(
-                self.loaded.weight(p + "attn_q.weight"), self.normed.ptr,
-                self.q_bf16.ptr, tokens, hidden, q_dim,
-                output_dtype="bf16", backend=self.backend, runtime=rt,
-            )
-            self._linear(
-                self.loaded.weight(p + "attn_k.weight"), self.normed.ptr,
-                self.k_bf16.ptr, tokens, hidden, kv_dim,
-                output_dtype="bf16", backend=self.backend, runtime=rt,
-            )
-            self._linear(
-                self.loaded.weight(p + "attn_v.weight"), self.normed.ptr,
-                self.v_bf16.ptr, tokens, hidden, kv_dim,
-                backend=self.backend, runtime=rt,
-            )
-            self._linear(
-                self.loaded.weight(p + "attn_gate.weight"), self.normed.ptr,
-                self.gate_bf16.ptr, tokens, hidden, q_dim,
-                backend=self.backend, runtime=rt,
-            )
+            with prefill_f16_staged_group():
+                self._linear(
+                    self.loaded.weight(p + "attn_q.weight"), self.normed.ptr,
+                    self.q_bf16.ptr, tokens, hidden, q_dim,
+                    output_dtype="bf16", backend=self.backend, runtime=rt,
+                )
+                self._linear(
+                    self.loaded.weight(p + "attn_k.weight"), self.normed.ptr,
+                    self.k_bf16.ptr, tokens, hidden, kv_dim,
+                    output_dtype="bf16", backend=self.backend, runtime=rt,
+                )
+                self._linear(
+                    self.loaded.weight(p + "attn_v.weight"), self.normed.ptr,
+                    self.v_bf16.ptr, tokens, hidden, kv_dim,
+                    backend=self.backend, runtime=rt,
+                )
+                self._linear(
+                    self.loaded.weight(p + "attn_gate.weight"), self.normed.ptr,
+                    self.gate_bf16.ptr, tokens, hidden, q_dim,
+                    backend=self.backend, runtime=rt,
+                )
             k_cache, v_cache = self._kv[layer]
-            if self._exact_multirow:
-                # Fused decode glue: Q/K head-norm + rotary + K/V append in one
-                # launch, bit-identical per row to the seven-launch chain in the
-                # else branch. Rotated Q lands in the decode-idle q_rot_f32
-                # scratch (BF16); K/V go straight to the cache rows.
-                from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
-                    muse_glimmer_qk_norm_rope_kv_append,
-                )
-                muse_glimmer_qk_norm_rope_kv_append(
-                    self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
-                    self.loaded.ptr(p + "attn_q_norm.weight"),
-                    self.loaded.ptr(p + "attn_k_norm.weight"),
-                    (self.cos_table if is_swa else self.identity_cos).ptr,
-                    (self.sin_table if is_swa else self.identity_sin).ptr,
-                    self.positions.ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
-                    eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
-                    head_dim=d, max_positions=self.max_context, tokens=tokens,
-                    runtime=rt,
-                )
-                q_attn_ptr = self.q_rot_f32.ptr
-            else:
-                from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
-
-                bf16_to_f32(self.q_bf16.ptr, self.q_f32.ptr, tokens * q_dim, runtime=rt)
-                bf16_to_f32(self.k_bf16.ptr, self.k_f32.ptr, tokens * kv_dim, runtime=rt)
-                # QK-norm always; rotation only on SWA layers. Full (NoPE) layers
-                # take identity tables: cos=1/sin=0 leaves every element exact.
-                gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-                    self.q_f32.ptr, self.k_f32.ptr,
-                    self.loaded.ptr(p + "attn_q_norm.weight"),
-                    self.loaded.ptr(p + "attn_k_norm.weight"),
-                    (self.cos_table if is_swa else self.identity_cos).ptr,
-                    (self.sin_table if is_swa else self.identity_sin).ptr,
-                    self.positions.ptr,
-                    self.q_rot_f32.ptr, self.k_rot_f32.ptr,
-                    cfg.rms_eps, tokens, cfg.n_heads, cfg.n_kv_heads, d, d,
-                    self.max_context, runtime=rt,
-                )
-                f32_to_bf16(self.q_rot_f32.ptr, self.q_bf16.ptr, tokens * q_dim, runtime=rt)
-                f32_to_bf16(self.k_rot_f32.ptr, self.k_bf16.ptr, tokens * kv_dim, runtime=rt)
-                row_bytes = kv_dim * 2
-                rt.memcpy(
-                    k_cache.ptr + position_offset * row_bytes, self.k_bf16.ptr,
-                    tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE,
-                )
-                rt.memcpy(
-                    v_cache.ptr + position_offset * row_bytes, self.v_bf16.ptr,
-                    tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE,
-                )
-                q_attn_ptr = self.q_bf16.ptr
+            # Fused decode glue: Q/K head-norm + rotary + K/V append in one
+            # launch, bit-identical per row to the unfused chain. Rotated Q
+            # lands in the decode-idle q_rot_f32 scratch (BF16); K/V go
+            # straight to the cache rows.
+            from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
+                muse_glimmer_qk_norm_rope_kv_append,
+            )
+            muse_glimmer_qk_norm_rope_kv_append(
+                self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
+                self.loaded.ptr(p + "attn_q_norm.weight"),
+                self.loaded.ptr(p + "attn_k_norm.weight"),
+                (self.cos_table if is_swa else self.identity_cos).ptr,
+                (self.sin_table if is_swa else self.identity_sin).ptr,
+                self.positions.ptr, self.q_rot_f32.ptr, k_cache.ptr, v_cache.ptr,
+                eps=cfg.rms_eps, n_q_heads=cfg.n_heads, n_kv_heads=cfg.n_kv_heads,
+                head_dim=d, max_positions=self.max_context, tokens=tokens,
+                runtime=rt,
+            )
+            q_attn_ptr = self.q_rot_f32.ptr
             from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_decode_attention import (
                 muse_glimmer_decode_attention_shared,
             )
@@ -1197,16 +1178,17 @@ class MuseGlimmerResidentSession:
                     src.ptr, self.loaded.ptr(p + "ffn_norm.weight"), self.normed.ptr,
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
-            self._linear(
-                self.loaded.weight(p + "ffn_gate.weight"), self.normed.ptr,
-                self.ff_gate.ptr, tokens, hidden, cfg.n_ff,
-                backend=self.backend, runtime=rt,
-            )
-            self._linear(
-                self.loaded.weight(p + "ffn_up.weight"), self.normed.ptr,
-                self.ff_up.ptr, tokens, hidden, cfg.n_ff,
-                backend=self.backend, runtime=rt,
-            )
+            with prefill_f16_staged_group():
+                self._linear(
+                    self.loaded.weight(p + "ffn_gate.weight"), self.normed.ptr,
+                    self.ff_gate.ptr, tokens, hidden, cfg.n_ff,
+                    backend=self.backend, runtime=rt,
+                )
+                self._linear(
+                    self.loaded.weight(p + "ffn_up.weight"), self.normed.ptr,
+                    self.ff_up.ptr, tokens, hidden, cfg.n_ff,
+                    backend=self.backend, runtime=rt,
+                )
             silu_mul_separate_out_bf16(
                 self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr,
                 tokens, cfg.n_ff, runtime=rt,
@@ -1241,9 +1223,9 @@ class MuseGlimmerResidentSession:
         from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         if all_logits:
-            # Verification head: every block row (bounded by the draft block).
-            # Fused verify already produced output_norm into ``normed`` at the
-            # last layer's residual boundary; prefill computes it here.
+            # Every block row feeds the verification head. Fused verify already
+            # produced output_norm into ``normed`` at the last residual
+            # boundary; prefill computes it here.
             if not self._exact_multirow:
                 gemma4_rmsnorm_f32w_bf16(
                     src.ptr, self.loaded.ptr("output_norm.weight"), self.normed.ptr,
@@ -1301,10 +1283,10 @@ class MuseGlimmerResidentSession:
     # Rows-1 decode projection owners. Both are bit-identical to the
     # launch_gguf_linear decode owners they replace (dense_single_local32 Q4,
     # qmicro-planar Q6), so the exact-rows verify owners that match those
-    # parents still match the AR decode KV. Wave counts are the per-launch
-    # optimum measured on gfx1151 at the Glimmer shapes: grouped Q/K/V/gate
-    # 1.19x at 2 waves, gate/up 1.04x at 1, attn_output 1.06x at 4, Q4 down
-    # 1.02x at 1; the hoisted planar Q6 is 1.09x on down and 1.7x on narrow V.
+    # parents still match the AR decode KV. Wave counts come from the backend
+    # capability MUSE_GLIMMER_DECODE_GEMV_WAVES (gfx1100: 2/8/2/8 swept on the
+    # W7900; gfx1151 retains 2/4/1/1); each choice keeps decode logits
+    # bit-identical while cutting ~5% of W7900 step time over (2,4,1,1).
     # Shared-row decode attention geometry, identical for AR decode and the
     # decode-equivalent verify (exactness depends on it): absolute key splits
     # of 64 keys owned round-robin by 64 blocks per KV head. On gfx1151 this
@@ -1325,9 +1307,9 @@ class MuseGlimmerResidentSession:
     _ATTN_SHORT_MIN_BLOCKS = 16
     _MAX_VERIFY_ROWS = 32
     _ATTN_GROUP_WAVES = 2
-    _ATTN_OUTPUT_WAVES = 4
-    _FFN_GROUP_WAVES = 1
-    _FFN_DOWN_WAVES = 1
+    _ATTN_OUTPUT_WAVES = 8
+    _FFN_GROUP_WAVES = 2
+    _FFN_DOWN_WAVES = 8
 
     def _decode_linears(self, x_ptr, in_features, items, *, waves, kw):
         """Launch rows-1 projections that share ``x_ptr``.

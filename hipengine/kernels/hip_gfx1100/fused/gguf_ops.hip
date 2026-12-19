@@ -1551,13 +1551,50 @@ hipengine_gguf_qwen35_head_rmsnorm_partial_rotary_positions_packed_query_f32_wei
 // B2 P1: stage-owned BF16 -> IEEE-half activation cast for the F16-input
 // dense T16 siblings. Round-to-nearest via the F32 intermediate, matching
 // the host-side staging used by the sibling numerics contract.
+__device__ inline uint32_t gguf_bf16_pair_to_f16_pair(uint32_t pair) {
+  uint32_t res, hi;
+  asm(
+      "v_lshlrev_b32 %0, 16, %2\n\t"
+      "v_and_b32 %1, 0xffff0000, %2\n\t"
+      "v_cvt_f16_f32_e64 %0.l, %0\n\t"
+      "v_cvt_f16_f32_e64 %0.h, %1"
+      : "=&v"(res), "=&v"(hi)
+      : "v"(pair));
+  return res;
+}
+
+__device__ inline uint4 gguf_bf16x8_to_f16x8(uint4 in) {
+  uint4 out;
+  out.x = gguf_bf16_pair_to_f16_pair(in.x);
+  out.y = gguf_bf16_pair_to_f16_pair(in.y);
+  out.z = gguf_bf16_pair_to_f16_pair(in.z);
+  out.w = gguf_bf16_pair_to_f16_pair(in.w);
+  return out;
+}
+
 __global__ void gguf_cast_bf16_to_f16_kernel(
     const uint16_t* __restrict__ x,
     half_t* __restrict__ out,
     int64_t n) {
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
-    out[idx] = static_cast<half_t>(bf16_bits_to_float(x[idx]));
+  const int64_t vec_n = n & ~int64_t(7);
+  const bool aligned =
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+  if (aligned) {
+    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+    uint4* __restrict__ ov = reinterpret_cast<uint4*>(out);
+    for (int64_t i = tid; i < (vec_n >> 3); i += stride) {
+      ov[i] = gguf_bf16x8_to_f16x8(xv[i]);
+    }
+  } else {
+    for (int64_t i = tid; i < vec_n; i += stride) {
+      out[i] = static_cast<half_t>(bf16_bits_to_float(x[i]));
+    }
+  }
+  if (tid < (n - vec_n)) {
+    const int64_t i = vec_n + tid;
+    out[i] = static_cast<half_t>(bf16_bits_to_float(x[i]));
   }
 }
 
@@ -1573,7 +1610,8 @@ extern "C" int hipengine_gguf_cast_bf16_to_f16(
   if (threads <= 0) {
     threads = 256;
   }
-  const int64_t blocks = (n + threads - 1) / threads;
+  const int64_t vectors = (n + 7) / 8;
+  const int64_t blocks = (vectors + threads - 1) / threads;
   gguf_cast_bf16_to_f16_kernel<<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), 0, stream>>>(
       x, out, n);
   return hipGetLastError();

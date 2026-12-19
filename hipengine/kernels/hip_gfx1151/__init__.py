@@ -2743,11 +2743,21 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         )
 
 
+# Muse Glimmer decode grouped-GEMV wave counts per launch group, retaining
+# the Strix Halo tuning. Each choice keeps decode logits bit-identical.
+MUSE_GLIMMER_DECODE_GEMV_WAVES = {
+    "attn_group": 2,
+    "attn_output": 4,
+    "ffn_group": 1,
+    "ffn_down": 1,
+}
+
 register_gfx1151_kernels()
 register_backend_kernels = register_gfx1151_kernels
 
 __all__ = [
     "TARGET_ARCH",
+    "MUSE_GLIMMER_DECODE_GEMV_WAVES",
     "register_backend_kernels",
     "register_gfx1151_kernels",
 ]

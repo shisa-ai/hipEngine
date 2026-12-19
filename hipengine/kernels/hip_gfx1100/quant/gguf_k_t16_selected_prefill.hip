@@ -4031,6 +4031,46 @@ extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out
       stream);
 }
 
+// F16-staged shared-B prefill owners selected by shape and row band.
+// Every tile geometry keeps the same per-output K16 WMMA association, so
+// their BF16 outputs are bit-identical; the owner only changes block shape,
+// wave count, row-tile count, and inactive-wave elision.
+#define HIPENGINE_Q4_F16_SHARED_OWNER(NAME, OUT_TILES, WAVES, ROW_TILES) \
+  extern "C" int NAME( \
+      const uint16_t* x, const uint8_t* tiles, uint16_t* out, \
+      int64_t rows, int64_t in_features, int64_t out_features, \
+      hipStream_t stream) { \
+    return launch_q4_t16_dense_wmma_prefill_shared_b_impl< \
+        OUT_TILES, WAVES, ROW_TILES, half_t, true>( \
+        reinterpret_cast<const half_t*>(x), tiles, out, rows, in_features, \
+        out_features, stream); \
+  }
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r1s_fp16_in_bf16_out,
+    3, 8, 1)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b4w8r1s_fp16_in_bf16_out,
+    4, 8, 1)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b5w8r1s_fp16_in_bf16_out,
+    5, 8, 1)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r2s_fp16_in_bf16_out,
+    3, 8, 2)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b4w8r2s_fp16_in_bf16_out,
+    4, 8, 2)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b5w8r2s_fp16_in_bf16_out,
+    5, 8, 2)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b6w8r2s_fp16_in_bf16_out,
+    6, 8, 2)
+HIPENGINE_Q4_F16_SHARED_OWNER(
+    hipengine_gguf_q4_k_t16_wmma_prefill_shared_b3w8r3s_fp16_in_bf16_out,
+    3, 8, 3)
+#undef HIPENGINE_Q4_F16_SHARED_OWNER
+
 extern "C" int hipengine_gguf_q4_k_t16_dense_dual_wmma_smallm_silu_bf16_bf16_out(
     const uint16_t* x,
     const uint8_t* tiles_a,

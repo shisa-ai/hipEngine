@@ -410,6 +410,9 @@ class PrefillF16StagingWorkspace:
 _prefill_f16_staging_workspace: ContextVar[
     PrefillF16StagingWorkspace | None
 ] = ContextVar("gguf_prefill_f16_staging_workspace", default=None)
+_prefill_f16_staged_group_cache: ContextVar[
+    dict[tuple[int, int, int], int] | None
+] = ContextVar("gguf_prefill_f16_staged_group_cache", default=None)
 
 
 @contextlib.contextmanager
@@ -441,6 +444,23 @@ def prefill_f16_staging_session(
     finally:
         _prefill_f16_staging_workspace.reset(workspace_token)
         _prefill_f16_staging_session_enabled.reset(enabled_token)
+
+
+@contextlib.contextmanager
+def prefill_f16_staged_group() -> Iterator[dict[tuple[int, int, int], int]]:
+    """Reuse one BF16->F16 cast across calls sharing the same activation.
+
+    The caller must not overwrite the shared activation while the group is
+    active. A call with a different pointer, row count, or input width casts
+    its own activation and leaves the shared entry untouched.
+    """
+
+    cache: dict[tuple[int, int, int], int] = {}
+    token = _prefill_f16_staged_group_cache.set(cache)
+    try:
+        yield cache
+    finally:
+        _prefill_f16_staged_group_cache.reset(token)
 
 
 def _t16_f16_staging_excluded(
@@ -600,13 +620,18 @@ def _launch_prefill_f16_staged(
     stage_ptr = _prefill_f16_stage_ptr(count)
     if stage_ptr <= 0:
         return False
-    gguf_cast_bf16_to_f16(
-        x_ptr,
-        stage_ptr,
-        count,
-        stream=kwargs.get("stream", 0),
-        runtime=runtime,
-    )
+    cache = _prefill_f16_staged_group_cache.get()
+    cache_key = (int(x_ptr), int(rows), int(in_features))
+    if cache is None or cache.get(cache_key) != stage_ptr:
+        gguf_cast_bf16_to_f16(
+            x_ptr,
+            stage_ptr,
+            count,
+            stream=kwargs.get("stream", 0),
+            runtime=runtime,
+        )
+        if cache is not None:
+            cache[cache_key] = stage_ptr
     stage_kwargs = dict(kwargs)
     stage_kwargs.pop("library", None)
     owner_type = getattr(sibling, "workspace_owner_type", None)
@@ -14028,6 +14053,7 @@ __all__ = [
     "native_batch_decode_session",
     "prefill_f16_staging_enabled",
     "prefill_f16_staging_for",
+    "prefill_f16_staged_group",
     "prefill_f16_staging_session",
     "prefill_f16_staging_workspace",
     "q6_integer_mmq_for",

@@ -215,12 +215,13 @@ void muse_glimmer_decode_attn_shared_kernel(
   const int64_t union_end = last_pos + 1;
 
   const int q_head_base = kv_head * GQA;
-  half16_t q_frag[HEAD_DIM / 16];
+  constexpr int Q_REG_FRAGS = 5;
+  half16_t q_frag_reg[Q_REG_FRAGS];
 #pragma unroll
-  for (int dt = 0; dt < HEAD_DIM / 16; ++dt) {
+  for (int dt = 0; dt < Q_REG_FRAGS; ++dt) {
     const uint16_t* qrow = q + (own * n_q_heads + q_head_base + lane16) * HEAD_DIM + dt * 16;
 #pragma unroll
-    for (int k = 0; k < 16; ++k) q_frag[dt][k] = static_cast<half_t>(bf16_to_f32(qrow[k]));
+    for (int k = 0; k < 16; ++k) q_frag_reg[dt][k] = static_cast<half_t>(bf16_to_f32(qrow[k]));
   }
 
   float running_max = -INFINITY;
@@ -231,6 +232,22 @@ void muse_glimmer_decode_attn_shared_kernel(
 
   __shared__ __align__(1024) half_t k_tile[K_TILE * KV_STRIDE];
   __shared__ __align__(1024) half_t v_tile[K_TILE * KV_STRIDE];
+  // Only the tail Q fragments live in shared memory ([wave][dim][head]); this
+  // drops the 21 spilled VGPRs without paying per-tile loads for all eight.
+  constexpr int Q_LDS_DIMS = (HEAD_DIM / 16 - Q_REG_FRAGS) * 16;
+  __shared__ __align__(1024) half_t q_tile[MAX_TOKENS * Q_LDS_DIMS * GQA];
+  const int n_waves = nthreads >> 5;
+  const int total_q = n_waves * GQA * Q_LDS_DIMS;
+  for (int idx = threadIdx.x; idx < total_q; idx += nthreads) {
+    const int w = idx / (GQA * Q_LDS_DIMS);
+    const int rem = idx - w * GQA * Q_LDS_DIMS;
+    const int head = rem / Q_LDS_DIMS;
+    const int dim = rem - head * Q_LDS_DIMS;
+    const int64_t tok = min<int64_t>(first_token + w, last_token);
+    const uint16_t raw = q[(tok * n_q_heads + q_head_base + head) * HEAD_DIM + Q_REG_FRAGS * 16 + dim];
+    q_tile[(w * Q_LDS_DIMS + dim) * GQA + head] = static_cast<half_t>(bf16_to_f32(raw));
+  }
+  __syncthreads();
 
   const int64_t kv_stride = n_kv_heads * HEAD_DIM;
   const int64_t first_split = union_begin / split_keys;
@@ -283,10 +300,18 @@ void muse_glimmer_decode_attn_shared_kernel(
 #pragma unroll
         for (int dt = 0; dt < HEAD_DIM / 16; ++dt) {
           half16_t k_frag;
+          half16_t q_frag;
 #pragma unroll
           for (int k = 0; k < 16; ++k) k_frag[k] = k_tile[lane16 * KV_STRIDE + dt * 16 + k];
+          if (dt < Q_REG_FRAGS) {
+            q_frag = q_frag_reg[dt];
+          } else {
+#pragma unroll
+            for (int k = 0; k < 16; ++k)
+              q_frag[k] = q_tile[(wave * Q_LDS_DIMS + (dt - Q_REG_FRAGS) * 16 + k) * GQA + lane16];
+          }
           if (partial && !lane_key_visible) k_frag = half16_t{};
-          scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag[dt], scores);
+          scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
         }
 
         float local_max = -INFINITY;
