@@ -434,33 +434,48 @@ GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES = {
         },
     },
 }
-# The exact same-input F32 alpha/beta pair is qualified for scalar recurrent
-# layers at the H2048/N32 and H5120/N48 decode shapes. Native rows and every
-# other shape retain two singleton dense-F32 projections.
-GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES = frozenset(
-    {(1, 2_048, 32, 32), (1, 5_120, 48, 48)}
-)
+# The same-input F32 alpha/beta pair is bit-exact to the two singleton dense-F32
+# projections and its wrapper supports rows 1-4 with arbitrary positive widths
+# (the pair requires equal output widths). Production profile owners admit it
+# by capability; strict profile owners keep the singletons, while unbound direct
+# launches retain the backend-qualified route.
+GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY = {
+    "rows_min": 1,
+    "rows_max": 4,
+    "out_features_equal": True,
+}
 # Qwen3.8's 24 standard-Q6 recurrent QKV owners and Q4 gates consume the same
 # BF16 norm row. One local128 mixed grid preserves both singleton arithmetic
 # trees while removing their serial launch boundary. Shape/backend misses and
 # native rows retain the two registered primitive projections.
-# Bit-exact raw-Q5/Q6 rows==1 decode siblings replace the pack8 decode owner
-# after the generic raw-row rewrite. The dispatcher resolves the key through
-# the registry and falls back to the pack8 owner on any miss.
-# Production selected-expert Q4T16 dual gate/up fused-SiLU owner for the
-# 2048->512 expert shape. The chunk8 kernel is bit-exact to the tile8 owner.
-GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE = {
-    "gguf_q4_k_t16_v1": {
-        (2_048, 512): "selected_dual_silu_chunk8_gemv_bf16_bf16_out",
+# Raw-Q5/Q6 rows==1 fixed-meta decode siblings replace the pack8 decode owner
+# after the generic raw-row rewrite when the caller keeps the default/32-thread
+# launch; explicit 64/128/256-thread callers and registry misses retain the
+# registered pack8 owner.
+# Production-only changed-arithmetic chunk8 owners. Each entry declares the
+# kernel's alignment capability, so any aligned shape in a supported family
+# inherits the owner; strict profile owners retain the exact tile8/direct
+# kernels. The Q4 dual-SiLU and Q6 down kernels regroup each eight-k chunk and
+# change the reduction order relative to their exact tile8/direct owners.
+GGUF_T16_DENSE_C1_PRODUCTION_POLICIES = {
+    "gguf_q6_k_t16_v1": {
+        "variant": "t16_gemv_chunk8_decode_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
     },
 }
-
-# Production selected-expert Q6T16 down owner for the 512->2048 expert shape.
-# The chunk8 kernel regroups (d*scale)*q and decodes each sub-block's column
-# scales once per eight k values; strict retains the exact direct owner.
-GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE = {
+GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES = {
     "gguf_q6_k_t16_v1": {
-        (512, 2_048): "selected_chunk8_gemv_bf16_bf16_out",
+        "variant": "selected_chunk8_gemv_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
+    },
+}
+GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES = {
+    "gguf_q4_k_t16_v1": {
+        "variant": "selected_dual_silu_chunk8_gemv_bf16_bf16_out",
+        "in_features_align": 256,
+        "out_features_align": 16,
     },
 }
 
@@ -1169,9 +1184,6 @@ GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE = {
         (6_144, 5_120): "t16_gemv_decode_tile8_bf16_bf16_out",
         (17_408, 5_120): "t16_gemv_decode_tile8_bf16_bf16_out",
     },
-    "gguf_q6_k_t16_v1": {
-        (2_048, 8_192): "t16_gemv_chunk8_decode_bf16_bf16_out",
-    },
 }
 # Qwen3.8-27B P2: use byte-neutral planar-qmicro Q6 where architecture-local
 # exactness and speed gates retain it; slot exclusions below keep one alternate
@@ -1592,7 +1604,7 @@ __all__ = [
     "GGUF_DENSE_BF16_WMMA_BULK_PREFILL_SHAPES",
     "GGUF_DENSE_DOWN_RESIDUAL_DECODE_POLICIES",
     "GGUF_DENSE_F32_ALPHA_BETA_CONV_DECODE_SHAPES",
-    "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
+    "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY",
     "GGUF_DENSE_PAIR_SILU_DECODE_POLICIES",
     "GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES",
     "GGUF_DENSE_PREFILL_SCRATCH_ROW_CAP_POLICIES",
@@ -1760,8 +1772,9 @@ __all__ = [
     "GGUF_Q6_PLANAR_SHARED4_144_SHAPES",
     "GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS",
     "GGUF_Q6_PREFILL_SHARED3R1_MIN_ROWS",
-    "GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE",
-    "GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE",
+    "GGUF_T16_DENSE_C1_PRODUCTION_POLICIES",
+    "GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES",
+    "GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES",
     "GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES",
     "GGUF_Q6_Q4_T16_MIXED_GRID_DECODE_SHAPES",
     "GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES",

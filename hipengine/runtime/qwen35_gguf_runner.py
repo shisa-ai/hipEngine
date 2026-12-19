@@ -467,7 +467,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_launch_policy import (
     LaunchDecisionOwner,
+    capability_variant,
     launch_decision_session,
+    production_profile_enabled,
     selected_moe_down_variant,
 )
 from hipengine.runtime.gguf_linear import (
@@ -11025,6 +11027,22 @@ def _gguf_q5_t16_selected_qwen_tile8_enabled(backend: str | None) -> bool:
     )
 
 
+def _gguf_t16_selected_q6_down_pairreuse_applies(
+    quant_key: str,
+    *,
+    x_rows: int,
+    rows: int,
+) -> bool:
+    """Whether the physical C8 Q6 pairreuse owner must take this down launch."""
+
+    return (
+        str(quant_key) == "gguf_q6_k_t16_v1"
+        and _gguf_t16_selected_q6_down_pairreuse_enabled()
+        and int(x_rows) == 64
+        and int(rows) == 64
+    )
+
+
 def _gguf_t16_selected_c1_variant(
     backend: str | None,
     quant_key: str,
@@ -11034,18 +11052,25 @@ def _gguf_t16_selected_c1_variant(
     in_features: int,
     out_features: int,
 ) -> str | None:
-    """Resolve a backend-qualified selected-expert single-token owner by shape.
+    """Resolve a backend-qualified selected-expert single-token owner.
 
     In the selected-expert path ``x_rows == rows == selected_rows`` (top_k) for a
     single token, and ``x_rows`` counts tokens only when a caller batches several
-    of them. The shape policy is the admission, not ``x_rows``: the row-to-x
-    mapping is the same one the direct selected owner uses, so this resolver only
-    requires the geometry the kernel supports.
+    of them. The row-to-x mapping is the same one the direct selected owner
+    uses, so this resolver only requires the geometry the kernel supports.
+
+    Production-only chunk8 owners are gated by the active profile owner and the
+    backend alignment capability; strict keeps the exact direct owner. The
+    physical C8 Q6 pairreuse owner takes precedence over the chunk8 policy.
     """
 
     if backend is None or int(rows) <= 0 or int(x_rows) <= 0:
         return None
     if int(rows) % int(x_rows) != 0:
+        return None
+    if _gguf_t16_selected_q6_down_pairreuse_applies(
+        str(quant_key), x_rows=x_rows, rows=rows
+    ):
         return None
     bound = selected_moe_down_variant(
         backend,
@@ -11060,13 +11085,25 @@ def _gguf_t16_selected_c1_variant(
         "GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE",
         {},
     )
-    if not isinstance(policies, Mapping):
+    if isinstance(policies, Mapping):
+        quant_policies = policies.get(str(quant_key), {})
+        if isinstance(quant_policies, Mapping):
+            variant = quant_policies.get((int(in_features), int(out_features)))
+            if isinstance(variant, str) and variant:
+                return variant
+    if not production_profile_enabled():
         return None
-    quant_policies = policies.get(str(quant_key), {})
-    if not isinstance(quant_policies, Mapping):
-        return None
-    variant = quant_policies.get((int(in_features), int(out_features)))
-    return variant if isinstance(variant, str) and variant else None
+    production_policies = backend_package_capability(
+        backend,
+        "GGUF_T16_SELECTED_DOWN_PRODUCTION_POLICIES",
+        {},
+    )
+    return capability_variant(
+        production_policies,
+        str(quant_key),
+        in_features=int(in_features),
+        out_features=int(out_features),
+    )
 
 
 @contextmanager
@@ -35523,18 +35560,24 @@ def _launch_selected_raw_gguf_moe_pair_silu(
         # ~57 to ~51 us (21.1 -> 23.6 GB/s) on gfx1151.
         variant = None
         backend = getattr(weight_a, "backend", None)
-        if backend is not None:
+        if (
+            backend is not None
+            and production_profile_enabled()
+            and int(rows) > 0
+            and int(x_rows) > 0
+            and int(rows) % int(x_rows) == 0
+        ):
             policies = backend_package_capability(
                 backend,
-                "GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE",
+                "GGUF_T16_SELECTED_DUAL_SILU_PRODUCTION_POLICIES",
                 {},
             )
-            if isinstance(policies, Mapping):
-                quant_policies = policies.get(str(weight_a.spec.quant_key), {})
-                if isinstance(quant_policies, Mapping):
-                    variant = quant_policies.get(
-                        (int(in_features), int(out_features))
-                    )
+            variant = capability_variant(
+                policies,
+                str(weight_a.spec.quant_key),
+                in_features=int(in_features),
+                out_features=int(out_features),
+            )
         if isinstance(variant, str) and variant:
             fn = _resolve_exact_selected_moe_kernel(
                 weight_a.spec.quant_key, variant
@@ -35812,13 +35855,19 @@ def _launch_selected_raw_gguf_moe_linear(
     use_q8_1_input = False
     sync_stages = bool(sync_stage_timings and stage_timings is not None and stage_prefix)
     t_stage = time.perf_counter() if sync_stages else 0.0
-    selected_c1_variant = _gguf_t16_selected_c1_variant(
-        backend,
-        quant_key,
-        x_rows=x_rows,
-        rows=rows,
-        in_features=in_features,
-        out_features=out_features,
+    selected_c1_variant = (
+        None
+        if _gguf_t16_selected_q6_down_pairreuse_applies(
+            quant_key, x_rows=x_rows, rows=rows
+        )
+        else _gguf_t16_selected_c1_variant(
+            backend,
+            quant_key,
+            x_rows=x_rows,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+        )
     )
     if selected_c1_variant is not None:
         fn = _resolve_exact_selected_moe_kernel(quant_key, selected_c1_variant)
@@ -36021,9 +36070,9 @@ def _launch_selected_raw_gguf_moe_linear(
     elif quant_key == "gguf_q6_k_t16_v1":
         fn = (
             gguf_q6_k_t16_selected_pairreuse_gemv_bf16_bf16_out
-            if _gguf_t16_selected_q6_down_pairreuse_enabled()
-            and x_rows == 64
-            and rows == 64
+            if _gguf_t16_selected_q6_down_pairreuse_applies(
+                quant_key, x_rows=x_rows, rows=rows
+            )
             else gguf_q6_k_t16_selected_gemv_bf16_bf16_out
         )
     else:

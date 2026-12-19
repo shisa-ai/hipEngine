@@ -3140,6 +3140,17 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
             (17_408, 5_120): "t16_gemv_decode_tile8_bf16_bf16_out",
         },
     }
+    # Production-only chunk8 owners are declared by alignment capability, not
+    # as exact-shape entries in the strict/exact c1 table.
+    assert backend_package_capability(
+        "hip_gfx1151", "GGUF_T16_DENSE_C1_PRODUCTION_POLICIES", None
+    ) == {
+        "gguf_q6_k_t16_v1": {
+            "variant": "t16_gemv_chunk8_decode_bf16_bf16_out",
+            "in_features_align": 256,
+            "out_features_align": 16,
+        },
+    }
     assert GFX1100_GGUF_Q6_T16_SELECTED_PAIRREUSE_MIN_ROWS == 0
     assert _capability("GGUF_Q6_T16_SELECTED_PAIRREUSE_MIN_ROWS") == 8
     assert GFX1100_GGUF_Q6_LM_HEAD_MAX_CHUNK == 8

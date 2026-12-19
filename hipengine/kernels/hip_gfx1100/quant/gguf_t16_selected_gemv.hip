@@ -5965,8 +5965,9 @@ __global__ __launch_bounds__(32) void q4_t16_selected_chunk8_gemv_bf16_bf16_kern
 // Production selected Q4T16 dual-SiLU GEMV: eight-k runs per thread, one
 // wave per eight-column half tile. Each thread decodes its sub-block's column
 // scales and mins once per eight k values and regroups the weight as
-// (d*scale)*q - (dmin*min); per-output accumulation and fused SiLU match the
-// tile8 owner exactly.
+// (d*scale)*q - (dmin*min). The 32-lane eight-k ownership changes the
+// reduction tree, so this is a production variant, not bit-identical to the
+// exact tile8 owner.
 __global__ __launch_bounds__(32) void q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_kernel(
     const uint16_t* __restrict__ x,
     const int64_t* __restrict__ selected,
@@ -6099,6 +6100,7 @@ __global__ __launch_bounds__(32) void q4_k_t16_selected_dual_silu_chunk8_gemv_bf
 // Production selected Q6T16 GEMV: eight-k runs per thread, one wave per tile.
 // Regroups each weight as (d*scale)*q and decodes each sub-block's column
 // scales once per eight k values, matching the Q4 chunk8 production owner.
+// Its K ownership and reduction order differ from the exact direct owner.
 __global__ __launch_bounds__(32) void q6_k_t16_selected_chunk8_gemv_bf16_bf16_kernel(
     const uint16_t* __restrict__ x,
     const int64_t* __restrict__ selected,

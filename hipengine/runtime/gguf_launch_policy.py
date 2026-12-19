@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import RLock
@@ -22,9 +23,11 @@ class LaunchDecisionOwner:
         self,
         *,
         capacity: int = 256,
+        production: bool = False,
         pack8_c1: tuple[str, str] | None = None,
         selected_moe_down: tuple[str, str, str, int, int] | None = None,
     ) -> None:
+        self.production = bool(production)
         self.pack8_c1 = pack8_c1
         self.selected_moe_down = selected_moe_down
         if capacity <= 0:
@@ -106,3 +109,76 @@ def own_launch_decision(decision: _Decision) -> _Decision:
     """Reuse equal immutable decisions, never launch-local resident bindings."""
     owner = _owner.get()
     return decision if owner is None else owner.intern(decision)
+
+
+def production_profile_enabled() -> bool:
+    """Whether the active profile owner admits production-only arithmetic."""
+
+    owner = _owner.get()
+    return owner is not None and bool(owner.production)
+
+
+def production_or_unprofiled_enabled() -> bool:
+    """Allow production routes for production owners and unbound direct calls.
+
+    Strict profile owners bind ``production=False`` and keep exact owners;
+    direct callers without a profile owner retain the backend-qualified
+    behavior that predates profile binding.
+    """
+
+    owner = _owner.get()
+    return owner is None or bool(owner.production)
+
+
+def capability_variant(
+    policies: object,
+    quant_key: str,
+    *,
+    in_features: int,
+    out_features: int,
+) -> str | None:
+    """Resolve an aligned capability variant, failing closed on any miss."""
+
+    if not isinstance(policies, Mapping):
+        return None
+    policy = policies.get(str(quant_key))
+    if not isinstance(policy, Mapping):
+        return None
+    variant = policy.get("variant")
+    if not isinstance(variant, str) or not variant:
+        return None
+    in_f = int(in_features)
+    out_f = int(out_features)
+    if in_f <= 0 or out_f <= 0:
+        return None
+    in_align = int(policy.get("in_features_align", 0) or 0)
+    out_align = int(policy.get("out_features_align", 0) or 0)
+    if in_align > 0 and in_f % in_align:
+        return None
+    if out_align > 0 and out_f % out_align:
+        return None
+    return variant
+
+
+def capability_allows_dense_f32_pair(
+    capability: object,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    out_features_b: int,
+) -> bool:
+    """Admit the dense F32 alpha/beta pair by its kernel capability."""
+
+    if not isinstance(capability, Mapping) or not capability:
+        return False
+    row_count = int(rows)
+    rows_min = int(capability.get("rows_min", 0) or 0)
+    rows_max = int(capability.get("rows_max", 0) or 0)
+    if rows_min <= 0 or row_count < rows_min or (rows_max > 0 and row_count > rows_max):
+        return False
+    if int(in_features) <= 0 or int(out_features) <= 0 or int(out_features_b) <= 0:
+        return False
+    if bool(capability.get("out_features_equal", False)) and int(out_features) != int(out_features_b):
+        return False
+    return True

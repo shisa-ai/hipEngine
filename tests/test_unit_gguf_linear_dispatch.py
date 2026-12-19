@@ -2523,6 +2523,255 @@ def test_gfx1151_q5_t16_ssm_out_c1_uses_exact_tile8_shape_owner() -> None:
     ]
 
 
+def test_t16_c1_policy_rewrites_only_bf16_output_variant() -> None:
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.gguf_launch_policy import (
+        LaunchDecisionOwner,
+        launch_decision_session,
+    )
+    from hipengine.runtime.gguf_linear import (
+        GGUFLinearDispatch,
+        _t16_c1_variant_dispatch,
+    )
+
+    register_gfx1151_kernels(replace=True)
+    q6_bf16 = GGUFLinearDispatch(
+        KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "t16_gemv_decode_bf16_bf16_out",
+        ),
+        "t16",
+    )
+    q6_f32 = GGUFLinearDispatch(
+        KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "t16_gemv_decode_bf16_f32_out",
+        ),
+        "t16",
+    )
+    with launch_decision_session(LaunchDecisionOwner(production=True)):
+        rewritten = _t16_c1_variant_dispatch(
+            q6_bf16,
+            rows=1,
+            in_features=2_048,
+            out_features=8_192,
+        )
+        assert rewritten.key.variant == "t16_gemv_chunk8_decode_bf16_bf16_out"
+        assert _t16_c1_variant_dispatch(
+            q6_f32,
+            rows=1,
+            in_features=2_048,
+            out_features=8_192,
+        ) is q6_f32
+    with launch_decision_session(LaunchDecisionOwner(production=False)):
+        assert _t16_c1_variant_dispatch(
+            q6_bf16,
+            rows=1,
+            in_features=2_048,
+            out_features=8_192,
+        ) is q6_bf16
+    assert _t16_c1_variant_dispatch(
+        q6_bf16,
+        rows=1,
+        in_features=2_048,
+        out_features=8_192,
+    ) is q6_bf16
+
+    # Existing exact tables keep their BF16-output routes in every profile.
+    q4_bf16 = GGUFLinearDispatch(
+        KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q4_k_t16_v1",
+            "dense_single_local32_bf16_bf16_out",
+        ),
+        "t16",
+    )
+    q5_bf16 = GGUFLinearDispatch(
+        KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q5_k_t16_v1",
+            "t16_gemv_decode_bf16_bf16_out",
+        ),
+        "t16",
+    )
+    assert _t16_c1_variant_dispatch(
+        q4_bf16,
+        rows=1,
+        in_features=5_120,
+        out_features=1_024,
+    ).key.variant == "dense_single_col4_bf16_bf16_out"
+    assert _t16_c1_variant_dispatch(
+        q5_bf16,
+        rows=1,
+        in_features=5_120,
+        out_features=6_144,
+    ).key.variant == "t16_gemv_decode_tile8_bf16_bf16_out"
+
+
+def test_gfx1151_q6_t16_chunk8_dispatch_is_production_capability_scoped() -> None:
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.gguf_launch_policy import (
+        LaunchDecisionOwner,
+        launch_decision_session,
+    )
+
+    register_gfx1151_kernels(replace=True)
+    weight = _fake_weight(
+        layout=LAYOUT_GGUF_Q6_K_T16,
+        quant_key="gguf_q6_k_t16_v1",
+    )
+    keys = {
+        "base": KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "t16_gemv_decode_bf16_bf16_out",
+        ),
+        "f32": KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "t16_gemv_decode_bf16_f32_out",
+        ),
+        "chunk8": KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "t16_gemv_chunk8_decode_bf16_bf16_out",
+        ),
+    }
+    originals = {
+        label: resolve(
+            backend=key.backend,
+            layer=key.layer,
+            quant=key.quant,
+            variant=key.variant,
+            missing="none",
+        )
+        for label, key in keys.items()
+    }
+    calls: list[str] = []
+
+    def capture(label: str):
+        def fake_kernel(*args, **_kwargs):
+            calls.append(label)
+
+        return fake_kernel
+
+    for label, key in keys.items():
+        register(key, capture(label), replace=True)
+    try:
+        def launch(in_features: int, out_features: int, *, output_dtype: str = GGUF_OUTPUT_BF16) -> None:
+            launch_gguf_linear(
+                weight,
+                x_ptr=100,
+                out_ptr=200,
+                rows=1,
+                in_features=in_features,
+                out_features=out_features,
+                output_dtype=output_dtype,
+                backend="hip_gfx1151",
+                runtime="runtime-sentinel",
+            )
+
+        with launch_decision_session(LaunchDecisionOwner(production=True)):
+            launch(2_048, 8_192)
+            launch(1_024, 4_096)
+            launch(512, 2_040)
+            launch(2_048, 8_192, output_dtype=GGUF_OUTPUT_F32)
+        with launch_decision_session(LaunchDecisionOwner(production=False)):
+            launch(2_048, 8_192)
+        launch(2_048, 8_192)
+    finally:
+        for label, key in keys.items():
+            original = originals[label]
+            if original is None:
+                unregister(key)
+            else:
+                register(key, original, replace=True)
+        gguf_linear_module.clear_gguf_linear_dispatch_cache()
+
+    assert calls == [
+        "chunk8",
+        "chunk8",
+        "base",
+        "f32",
+        "base",
+        "base",
+    ]
+
+
+def test_gfx1151_raw_fixed_meta_override_respects_explicit_threads() -> None:
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+
+    register_gfx1151_kernels(replace=True)
+    weight = _fake_weight(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q5_k")
+    keys = {
+        "fixed": KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q5_k",
+            "wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
+        ),
+        "pack8": KernelKey(
+            "hip_gfx1151",
+            "linear",
+            "gguf_q5_k",
+            "pack8_gemv_decode_bf16_bf16_out",
+        ),
+    }
+    originals = {
+        label: resolve(
+            backend=key.backend,
+            layer=key.layer,
+            quant=key.quant,
+            variant=key.variant,
+            missing="none",
+        )
+        for label, key in keys.items()
+    }
+    calls: list[str] = []
+
+    def capture(label: str):
+        def fake_kernel(*args, **_kwargs):
+            calls.append(label)
+
+        return fake_kernel
+
+    for label, key in keys.items():
+        register(key, capture(label), replace=True)
+    try:
+        for threads, expected in ((0, "fixed"), (32, "fixed"), (128, "pack8"), (64, "pack8")):
+            calls.clear()
+            launch_gguf_linear(
+                weight,
+                x_ptr=100,
+                out_ptr=200,
+                rows=1,
+                in_features=3_072,
+                out_features=1_024,
+                backend="hip_gfx1151",
+                threads=threads,
+                use_gemv_decode=True,
+                runtime="runtime-sentinel",
+            )
+            assert calls == [expected], (threads, calls)
+    finally:
+        for label, key in keys.items():
+            original = originals[label]
+            if original is None:
+                unregister(key)
+            else:
+                register(key, original, replace=True)
+        gguf_linear_module.clear_gguf_linear_dispatch_cache()
+
+
 def test_gfx1151_q5_t16_ssm_out_uses_direct_through_c8_and_wmma_for_bulk() -> None:
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 
@@ -6740,6 +6989,19 @@ def test_registered_q5_decode_pair_is_exact_scope_and_falls_back() -> None:
             out_b_ptr=300,
             rows=1,
             in_features=3072,
+            out_features=1023,
+            use_wmma_prefill=False,
+            use_gemv_decode=True,
+            registered_decode_only=True,
+        )
+        assert not launch_gguf_linear_pair(
+            weight_a,
+            weight_b,
+            x_ptr=100,
+            out_a_ptr=200,
+            out_b_ptr=300,
+            rows=1,
+            in_features=3072,
             out_features=1024,
             use_wmma_prefill=False,
             use_gemv_decode=False,
@@ -7095,6 +7357,63 @@ def test_registered_q5_fixed_meta_bf16_pair_is_c1_only_with_pack8_fallback() -> 
 
     assert [name for name, _ in calls] == ["candidate", "fallback"]
     assert calls[0][1] == (100, 10, 10, 200, 300, 1, 3072, 1024, 1024)
+
+
+def test_registered_q6_bf16_decode_pair_requires_pack8_width() -> None:
+    weight_a = _fake_weight(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q6_k")
+    weight_b = _fake_weight(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q6_k")
+    pair_key = KernelKey(
+        "hip_gfx1100",
+        "linear_pair",
+        "gguf_q6_k",
+        "pack8_gemv_decode_bf16_bf16_out",
+    )
+    original = resolve(
+        backend=pair_key.backend,
+        layer=pair_key.layer,
+        quant=pair_key.quant,
+        variant=pair_key.variant,
+    )
+    calls: list[tuple[tuple, dict]] = []
+
+    def fake_pair(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    register(pair_key, fake_pair, replace=True)
+    try:
+        assert launch_gguf_linear_pair(
+            weight_a,
+            weight_b,
+            x_ptr=100,
+            out_a_ptr=200,
+            out_b_ptr=300,
+            rows=1,
+            in_features=3072,
+            out_features=1024,
+            use_wmma_prefill=False,
+            use_gemv_decode=True,
+            registered_decode_only=True,
+        )
+        assert not launch_gguf_linear_pair(
+            weight_a,
+            weight_b,
+            x_ptr=101,
+            out_a_ptr=201,
+            out_b_ptr=301,
+            rows=1,
+            in_features=3072,
+            out_features=100,
+            use_wmma_prefill=False,
+            use_gemv_decode=True,
+            registered_decode_only=True,
+        )
+    finally:
+        register(pair_key, original, replace=True)
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == (100, 10, 10, 200, 300, 1, 3072, 1024)
+    assert kwargs["stream"] == 0
 
 
 def test_registered_q6_f32_decode_pair_is_c1_only_and_fail_closed() -> None:

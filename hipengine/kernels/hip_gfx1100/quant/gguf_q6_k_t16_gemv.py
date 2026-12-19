@@ -336,7 +336,11 @@ def gguf_q6_k_t16_gemv_chunk8_decode_bf16_bf16_out(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Production dense Q6T16 c1 GEMV: 8-k chunk owner."""
+    """Production dense Q6T16 c1 GEMV: 8-k chunk owner.
+
+    Production-only changed arithmetic: the scale/q regrouping and K reduction
+    order are not bit-identical to the strict direct decode owner.
+    """
 
     _launch(
         _Q6_T16_CHUNK8_BF16_BF16,

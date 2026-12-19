@@ -60,7 +60,11 @@ def _binder(
         generator, str(resolved.manifest["backend"]), resolved.profile.value,
         arithmetic=PhysicalTargetArithmeticPlan(),
     )
-    generator.launch_decision_owner = LaunchDecisionOwner()
+    production = (
+        getattr(resolved.profile, "value", resolved.profile) == "production"
+        and not bool(getattr(resolved, "fell_back_to_strict", False))
+    )
+    generator.launch_decision_owner = LaunchDecisionOwner(production=production)
     # Rowtile and recurrent-state decisions are frozen on the generator before
     # any resident session exists. The environment remains the unbound/direct
     # diagnostic input, but it is no longer the carrier between profile owners.

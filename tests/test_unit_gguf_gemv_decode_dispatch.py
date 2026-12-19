@@ -934,6 +934,23 @@ def test_gfx1151_raw_q5_q6_decode_uses_fixed_meta_siblings() -> None:
             )
             assert routed.key.variant == variant
             assert is_registered(routed.key)
+            # Explicit 64/128/256-thread callers keep the pack8 owner; the
+            # fixed-meta siblings only accept the default/32-thread launch.
+            for threads in (64, 128, 256):
+                fallback = _gemv_decode_dispatch(
+                    dispatch,
+                    rows=1,
+                    use_gemv_decode=True,
+                    threads=threads,
+                )
+                assert fallback.key.variant == "pack8_gemv_decode_bf16_bf16_out"
+                assert is_registered(fallback.key)
+            assert _gemv_decode_dispatch(
+                dispatch,
+                rows=1,
+                use_gemv_decode=True,
+                threads=32,
+            ).key.variant == variant
     finally:
         for key in set(registered_keys()) - keys_before:
             unregister(key)

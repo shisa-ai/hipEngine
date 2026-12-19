@@ -2806,7 +2806,11 @@ def gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Production selected Q4T16 dual-SiLU GEMV: eight-k chunk owner."""
+    """Production selected Q4T16 dual-SiLU GEMV: eight-k chunk owner.
+
+    Production-only changed arithmetic: the eight-k ownership changes the
+    reduction tree relative to the exact tile8 owner.
+    """
 
     _launch_dual_silu_direct(
         _Q4_DUAL_SILU_CHUNK8_DIRECT_BF16,
@@ -3579,7 +3583,11 @@ def gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Production selected Q6T16 GEMV: eight-k runs per thread, one wave per tile."""
+    """Production selected Q6T16 GEMV: eight-k runs per thread, one wave per tile.
+
+    Production-only changed arithmetic: scale regrouping and the eight-k
+    reduction tree are not bit-identical to the exact direct owner.
+    """
 
     _launch_single_direct(
         _Q6_SINGLE_CHUNK8_BF16,

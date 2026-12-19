@@ -11,7 +11,14 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
-from hipengine.runtime.gguf_launch_policy import own_launch_decision, pack8_c1_variant
+from hipengine.runtime.gguf_launch_policy import (
+    capability_allows_dense_f32_pair,
+    capability_variant,
+    own_launch_decision,
+    pack8_c1_variant,
+    production_or_unprofiled_enabled,
+    production_profile_enabled,
+)
 from hipengine.core.dtype import DType
 from hipengine.core.hip import get_hip_runtime
 from hipengine.core.specdec2_scope import (
@@ -5967,6 +5974,8 @@ def _launch_gguf_linear_impl(
         f16w_sidecar,
         _dense_f16_gemm_variants.get(),
         threads not in (None, 0, 256),
+        production_profile_enabled(),
+        threads is None or int(threads) in (0, 32),
     )
     cached = _DISPATCH_RESOLVE_CACHE.get(cache_key)
     if cached is None:
@@ -5989,7 +5998,12 @@ def _launch_gguf_linear_impl(
                 weight=weight,
             )
         dispatch = _pack8_decode_dispatch(dispatch, rows=rows, out_features=out_features)
-        dispatch = _gemv_decode_dispatch(dispatch, rows=rows, use_gemv_decode=f_gemv)
+        dispatch = _gemv_decode_dispatch(
+            dispatch,
+            rows=rows,
+            use_gemv_decode=f_gemv,
+            threads=threads,
+        )
         dispatch = _registered_variant_dispatch(
             dispatch,
             rows=rows,
@@ -7697,6 +7711,7 @@ def launch_gguf_linear_moe_tail_host_batch(
         dispatch,
         rows=rows,
         use_gemv_decode=_resolve_use_gemv_decode(use_gemv_decode),
+        threads=0,
     )
     _ensure_linear_kernel_registered(dispatch.key)
     batch_key = KernelKey(
@@ -10013,10 +10028,10 @@ def _resolve_gguf_linear_pair_kind(
         "f32",
         "bf16_hidden_bf16_out",
     )
-    dense_f32_pair_shapes = backend_package_capability(
+    dense_f32_pair_capability = backend_package_capability(
         backend,
-        "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
-        (),
+        "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY",
+        {},
     )
     dense_f32_single_key = KernelKey(
         backend,
@@ -10025,8 +10040,14 @@ def _resolve_gguf_linear_pair_kind(
         "bf16_hidden_bf16_out",
     )
     if (
-        (rows, in_features, out_features, out_features_b)
-        in dense_f32_pair_shapes
+        production_or_unprofiled_enabled()
+        and capability_allows_dense_f32_pair(
+            dense_f32_pair_capability,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            out_features_b=out_features_b,
+        )
         and activation_dtype == GGUF_ACTIVATION_BF16
         and output_dtype == GGUF_OUTPUT_BF16
         and dispatch_a.abi == dispatch_b.abi == "dense_bf16"
@@ -10165,12 +10186,14 @@ def _resolve_gguf_linear_pair_kind(
         dispatch_a.key.quant,
         f"pack8_gemv_decode_{activation_dtype}_{output_dtype}_out",
     )
+    pack8_decode_variant = f"pack8_gemv_{activation_dtype}_{output_dtype}_out"
     if (
         use_gemv
         and rows == 1
         and dispatch_a.abi == "raw"
         and dispatch_b.abi == "raw"
         and dispatch_a.key == dispatch_b.key
+        and dispatch_a.key.variant == pack8_decode_variant
         and is_registered(registered_pair_key)
     ):
         if output_dtype == GGUF_OUTPUT_F32:
@@ -10342,6 +10365,7 @@ def _resolve_gguf_linear_pair_plan(
         bool(_native_batch_decode_session_enabled),
         bool(registered_decode_only),
         registered_decode_variant,
+        production_or_unprofiled_enabled(),
     )
     pair_kind = _PAIR_DISPATCH_RESOLVE_CACHE.get(cache_key)
     if pair_kind is None:
@@ -12991,6 +13015,7 @@ def _gemv_decode_dispatch(
     *,
     rows: int,
     use_gemv_decode: bool,
+    threads: int = 0,
 ) -> GGUFLinearDispatch:
     """Rewrite ``pack8_gemv_*`` -> ``pack8_gemv_decode_*`` for supported quants.
 
@@ -13008,6 +13033,9 @@ def _gemv_decode_dispatch(
     * The rewritten registry key is actually registered. If not, the
       function returns the original ``dispatch`` unchanged so the runtime
       transparently falls back to the legacy decoder.
+
+    Backend fixed-meta siblings only accept the default/32-thread launch;
+    explicit 64/128/256-thread callers keep the pack8 decode owner instead.
     """
 
     if not use_gemv_decode or rows != 1:
@@ -13046,7 +13074,9 @@ def _gemv_decode_dispatch(
         if isinstance(overrides, Mapping)
         else None
     )
-    if isinstance(override, str) and override:
+    if isinstance(override, str) and override and (
+        threads is None or int(threads) in (0, 32)
+    ):
         override_key = KernelKey(
             dispatch.key.backend,
             dispatch.key.layer,
@@ -13086,14 +13116,47 @@ def _t16_c1_variant_dispatch(
     in_features: int,
     out_features: int,
 ) -> GGUFLinearDispatch:
-    """Select an architecture-qualified exact serial-c1 sibling by shape."""
+    """Select an architecture-qualified BF16 serial-c1 sibling by capability.
+
+    The policy tables name BF16-input/BF16-output c1 owners.  Preserve the
+    dispatch output dtype so a BF16->F32 request cannot be rewritten to a
+    BF16-only kernel whose store would write half-width elements into the F32
+    buffer.  Production-only chunk8 owners are additionally gated by the active
+    profile owner and their backend alignment capability; strict keeps the
+    exact direct owner.
+    """
 
     if (
         rows != 1
         or dispatch.abi != "t16"
+        or not dispatch.key.variant.endswith("_bf16_bf16_out")
         or _native_batch_decode_session_enabled
     ):
         return dispatch
+    if production_profile_enabled():
+        production_policies = backend_package_capability(
+            dispatch.key.backend,
+            "GGUF_T16_DENSE_C1_PRODUCTION_POLICIES",
+            {},
+        )
+        production_variant = capability_variant(
+            production_policies,
+            dispatch.key.quant,
+            in_features=in_features,
+            out_features=out_features,
+        )
+        if production_variant is not None and production_variant.endswith(
+            "_bf16_bf16_out"
+        ):
+            key = KernelKey(
+                dispatch.key.backend,
+                dispatch.key.layer,
+                dispatch.key.quant,
+                production_variant,
+            )
+            _ensure_linear_kernel_registered(key)
+            if is_registered(key):
+                return GGUFLinearDispatch(key, dispatch.abi)
     policies = backend_package_capability(
         dispatch.key.backend,
         "GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE",
@@ -13107,7 +13170,11 @@ def _t16_c1_variant_dispatch(
     if not isinstance(quant_policies, Mapping):
         return dispatch
     variant = quant_policies.get((int(in_features), int(out_features)))
-    if not isinstance(variant, str) or not variant:
+    if (
+        not isinstance(variant, str)
+        or not variant
+        or not variant.endswith("_bf16_bf16_out")
+    ):
         return dispatch
     key = KernelKey(
         dispatch.key.backend,

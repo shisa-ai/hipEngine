@@ -416,8 +416,9 @@ def test_laguna_pack8_dual_silu_preserves_the_unfused_bf16_boundaries() -> None:
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_q4_k_pack8_preload_rows1_is_bit_exact_to_t128_gemv() -> None:
-    in_features, out_features = 512, 16
+@pytest.mark.parametrize("in_features", (512, 2048, 5120))
+def test_q4_k_pack8_preload_rows1_is_bit_exact_to_t128_gemv(in_features: int) -> None:
+    out_features = 16
     qweight = make_q4_k_weight(out_features, in_features)
     packed = repack_gguf_q4_k_pack8(qweight)
     x = ((np.arange(in_features, dtype=np.float32) % 11) - 5) / 8.0

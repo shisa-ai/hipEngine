@@ -74,9 +74,13 @@ def test_dense_f32_pair_registers_on_independently_screened_backends() -> None:
         ) is _pair_wrapper()
     assert backend_package_capability(
         "hip_gfx1151",
-        "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
-        (),
-    ) == frozenset({(1, 2_048, 32, 32), (1, 5_120, 48, 48)})
+        "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_CAPABILITY",
+        None,
+    ) == {
+        "rows_min": 1,
+        "rows_max": 4,
+        "out_features_equal": True,
+    }
     assert backend_package_capability(
         "hip_gfx1100",
         "GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES",
@@ -158,8 +162,13 @@ def test_dense_f32_pair_stays_primitive_only_after_runtime_wall_rejection() -> N
     assert not calls
 
 
-def test_dense_f32_pair_routes_only_qualified_gfx1151_c1_shape() -> None:
+def test_dense_f32_pair_routes_by_gfx1151_capability_and_profile() -> None:
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.gguf_launch_policy import (
+        LaunchDecisionOwner,
+        launch_decision_session,
+    )
+    from hipengine.runtime.gguf_linear import clear_gguf_linear_dispatch_cache
 
     register_gfx1151_kernels(replace=True)
     original = resolve(
@@ -187,17 +196,38 @@ def test_dense_f32_pair_routes_only_qualified_gfx1151_c1_shape() -> None:
             stream=7,
             runtime="runtime-sentinel",
         )
-        assert launch_gguf_linear_pair(rows=1, **common)
-        assert not launch_gguf_linear_pair(rows=2, **common)
+        for rows in (1, 2, 3, 4):
+            assert launch_gguf_linear_pair(rows=rows, **common)
+        # Arbitrary positive widths are supported by the wrapper; only equal
+        # output widths and the row capability bound admission.
+        assert launch_gguf_linear_pair(
+            rows=1, **{**common, "in_features": 513, "out_features": 33}
+        )
+        assert not launch_gguf_linear_pair(rows=5, **common)
         assert not launch_gguf_linear_pair(rows=1, out_features_b=47, **common)
+        with launch_decision_session(LaunchDecisionOwner(production=False)):
+            assert not launch_gguf_linear_pair(rows=1, **common)
+        with launch_decision_session(LaunchDecisionOwner(production=True)):
+            assert launch_gguf_linear_pair(rows=1, **common)
     finally:
         register(_GFX1151_PAIR_KEY, original, replace=True)
+        clear_gguf_linear_dispatch_cache()
 
     assert calls == [
         (
-            (10, 20, 30, 40, 50, 1, 5_120, 48),
+            (10, 20, 30, 40, 50, rows, 5_120, 48),
             {"stream": 7, "runtime": "runtime-sentinel"},
         )
+        for rows in (1, 2, 3, 4)
+    ] + [
+        (
+            (10, 20, 30, 40, 50, 1, 513, 33),
+            {"stream": 7, "runtime": "runtime-sentinel"},
+        ),
+        (
+            (10, 20, 30, 40, 50, 1, 5_120, 48),
+            {"stream": 7, "runtime": "runtime-sentinel"},
+        ),
     ]
 
 

@@ -3006,7 +3006,8 @@ int launch_q6_t16_qmicro_planar_q8_1_dp4a(
 
 // Production gfx1151 dense Q6 T16 c1 owner: 32-lane blocks own 8-k chunks so
 // per-column d/dmin and superblock scales decode once per chunk instead of per
-// K step. Same tile layout and arithmetic as the strict GEMV.
+// K step. It keeps the strict T16 tile layout but regroups scale*q and changes
+// the K ownership/reduction order, so it is not bit-identical to the strict GEMV.
 __launch_bounds__(32)
 __global__ void q6_t16_gemv_chunk8_kernel(
     const uint16_t* __restrict__ x,
