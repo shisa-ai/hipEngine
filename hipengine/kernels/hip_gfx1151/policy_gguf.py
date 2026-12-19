@@ -444,6 +444,34 @@ GGUF_DENSE_F32_ALPHA_BETA_PAIR_DECODE_SHAPES = frozenset(
 # BF16 norm row. One local128 mixed grid preserves both singleton arithmetic
 # trees while removing their serial launch boundary. Shape/backend misses and
 # native rows retain the two registered primitive projections.
+# Bit-exact raw-Q5/Q6 rows==1 decode siblings replace the pack8 decode owner
+# after the generic raw-row rewrite. The dispatcher resolves the key through
+# the registry and falls back to the pack8 owner on any miss.
+# Production selected-expert Q4T16 dual gate/up fused-SiLU owner for the
+# 2048->512 expert shape. The chunk8 kernel is bit-exact to the tile8 owner.
+GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE = {
+    "gguf_q4_k_t16_v1": {
+        (2_048, 512): "selected_dual_silu_chunk8_gemv_bf16_bf16_out",
+    },
+}
+
+# Production selected-expert Q6T16 down owner for the 512->2048 expert shape.
+# The chunk8 kernel regroups (d*scale)*q and decodes each sub-block's column
+# scales once per eight k values; strict retains the exact direct owner.
+GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE = {
+    "gguf_q6_k_t16_v1": {
+        (512, 2_048): "selected_chunk8_gemv_bf16_bf16_out",
+    },
+}
+
+GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES = {
+    ("gguf_q5_k", "pack8_gemv_decode_bf16_bf16_out"): (
+        "wave32x2_fixed_meta_gemv_decode_bf16_bf16_out"
+    ),
+    ("gguf_q6_k", "pack8_gemv_decode_bf16_bf16_out"): (
+        "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out"
+    ),
+}
 GGUF_Q6_Q4_T16_MIXED_GRID_DECODE_SHAPES = frozenset(
     {(1, 5_120, 10_240, 6_144)}
 )
@@ -1141,6 +1169,9 @@ GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE = {
         (6_144, 5_120): "t16_gemv_decode_tile8_bf16_bf16_out",
         (17_408, 5_120): "t16_gemv_decode_tile8_bf16_bf16_out",
     },
+    "gguf_q6_k_t16_v1": {
+        (2_048, 8_192): "t16_gemv_chunk8_decode_bf16_bf16_out",
+    },
 }
 # Qwen3.8-27B P2: use byte-neutral planar-qmicro Q6 where architecture-local
 # exactness and speed gates retain it; slot exclusions below keep one alternate
@@ -1732,6 +1763,9 @@ __all__ = [
     "GGUF_Q6_PLANAR_SHARED4_144_SHAPES",
     "GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS",
     "GGUF_Q6_PREFILL_SHARED3R1_MIN_ROWS",
+    "GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE",
+    "GGUF_T16_SELECTED_C1_VARIANTS_BY_QUANT_SHAPE",
+    "GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES",
     "GGUF_Q6_Q4_T16_MIXED_GRID_DECODE_SHAPES",
     "GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES",
     "GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS",

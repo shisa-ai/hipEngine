@@ -143,7 +143,7 @@ def _f32_to_bf16(values: np.ndarray) -> np.ndarray:
     return rounded.reshape(f32.shape)
 
 
-def test_q6_local32_standalone_registry_is_gfx1100_only() -> None:
+def test_q6_local32_standalone_registry_is_available_on_both_backends() -> None:
     register_gguf_k_gemv_kernels()
     assert resolve(
         backend="hip_gfx1100",
@@ -165,9 +165,12 @@ def test_q6_local32_standalone_registry_is_gfx1100_only() -> None:
         from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 
         register_gfx1151_kernels()
-        assert not is_registered(
-            KernelKey("hip_gfx1151", "linear", "gguf_q6_k", _VARIANT)
-        )
+        assert resolve(
+            backend="hip_gfx1151",
+            layer="linear",
+            quant="gguf_q6_k",
+            variant=_VARIANT,
+        ) is gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out
     finally:
         for key in set(registered_keys()) - keys_before:
             unregister(key)

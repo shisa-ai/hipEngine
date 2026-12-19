@@ -137,6 +137,9 @@ _Q4_DUAL_SILU_DIRECT_BF16 = "hipengine_gguf_q4_k_t16_selected_dual_silu_gemv_bf1
 _Q4_DUAL_SILU_TILE8_DIRECT_BF16 = (
     "hipengine_gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out"
 )
+_Q4_DUAL_SILU_CHUNK8_DIRECT_BF16 = (
+    "hipengine_gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out"
+)
 _Q4_QMICRO_DUAL_DIRECT_BF16 = (
     "hipengine_gguf_q4_k_qmicro_t16_selected_dual_gemv_bf16_bf16_out"
 )
@@ -216,6 +219,9 @@ _Q5_SINGLE_PAIRREUSE_DIRECT_BF16 = "hipengine_gguf_q5_k_t16_selected_pairreuse_g
 _Q5_SINGLE_DIRECT_Q8_DP4A_BF16 = "hipengine_gguf_q5_k_t16_selected_gemv_q8_1_dp4a_bf16_bf16_out"
 _Q5_SINGLE_DIRECT_FP16 = "hipengine_gguf_q5_k_t16_selected_gemv_fp16_fp16_out"
 _Q6_SINGLE_DIRECT_BF16 = "hipengine_gguf_q6_k_t16_selected_gemv_bf16_bf16_out"
+_Q6_SINGLE_CHUNK8_BF16 = (
+    "hipengine_gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out"
+)
 _Q6_QMICRO_SINGLE_DIRECT_BF16 = (
     "hipengine_gguf_q6_k_t16_qmicro_selected_gemv_bf16_bf16_out"
 )
@@ -2784,6 +2790,42 @@ def gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out(
     )
 
 
+def gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out(
+    x_ptr: int,
+    selected_ptr: int,
+    tiles_a_ptr: int,
+    tiles_b_ptr: int,
+    out_ptr: int,
+    x_rows: int,
+    rows: int,
+    num_experts: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Production selected Q4T16 dual-SiLU GEMV: eight-k chunk owner."""
+
+    _launch_dual_silu_direct(
+        _Q4_DUAL_SILU_CHUNK8_DIRECT_BF16,
+        x_ptr,
+        selected_ptr,
+        tiles_a_ptr,
+        tiles_b_ptr,
+        out_ptr,
+        x_rows,
+        rows,
+        num_experts,
+        in_features,
+        out_features,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
 def gguf_q4_k_t16_selected_dual_q8_1_dp4a_gemv_bf16_bf16_out(
     xq_ptr: int,
     selected_ptr: int,
@@ -3507,6 +3549,40 @@ def gguf_q6_k_t16_selected_gemv_bf16_bf16_out(
             if qmicro
             else _Q6_SINGLE_DIRECT_BF16
         ),
+        x_ptr,
+        selected_ptr,
+        tiles_ptr,
+        out_ptr,
+        x_rows,
+        rows,
+        num_experts,
+        in_features,
+        out_features,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out(
+    x_ptr: int,
+    selected_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    x_rows: int,
+    rows: int,
+    num_experts: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Production selected Q6T16 GEMV: eight-k runs per thread, one wave per tile."""
+
+    _launch_single_direct(
+        _Q6_SINGLE_CHUNK8_BF16,
         x_ptr,
         selected_ptr,
         tiles_ptr,
@@ -4807,6 +4883,16 @@ def register_gguf_t16_selected_gemv_kernels(*, replace: bool = True) -> None:
         gguf_q4_k_t16_selected_chunk8_gemv_bf16_bf16_out,
         replace=replace,
     )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "linear",
+            "gguf_q6_k_t16_v1",
+            "selected_chunk8_gemv_bf16_bf16_out",
+        ),
+        gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out,
+        replace=replace,
+    )
 
     # D11: the Q5_K gate_up expert stack plans raw plus its Q5T16 tiles side
     # copy, and its decode rewrite resolves this key when the weight ships
@@ -5225,6 +5311,26 @@ def register_gguf_t16_selected_gemv_kernels(*, replace: bool = True) -> None:
         gguf_q4_k_t16_selected_chunk8_gemv_bf16_bf16_out,
         replace=replace,
     )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q6_k_t16_v1",
+            "selected_chunk8_gemv_bf16_bf16_out",
+        ),
+        gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out,
+        replace=replace,
+    )
+    register(
+        KernelKey(
+            "hip_gfx1100",
+            "moe_linear",
+            "gguf_q4_k_t16_v1",
+            "selected_dual_silu_chunk8_gemv_bf16_bf16_out",
+        ),
+        gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out,
+        replace=replace,
+    )
 
     for variant, fn in (
         (
@@ -5565,6 +5671,7 @@ __all__ = [
     "gguf_q4_k_t16_selected_dual_pairreuse_gemv_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_gemv_fp16_fp16_out",
     "gguf_q4_k_t16_selected_dual_q8_1_dp4a_gemv_bf16_bf16_out",
+    "gguf_q4_k_t16_selected_dual_silu_chunk8_gemv_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_silu_q8_1_dp4a_gemv_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_silu_q8_1x2_dp4a_gemv_bf16_bf16_out",
     "gguf_q4_k_t16_selected_dual_gemv_decode_compact_bf16_bf16_out",
@@ -5603,6 +5710,7 @@ __all__ = [
     "gguf_q5_k_t16_selected_gemv_decode_compact_bf16_bf16_out",
     "gguf_q5_k_t16_selected_gemv_decode_compact_fp16_fp16_out",
     "gguf_q5_k_t16_selected_pairreuse_gemv_decode_compact_bf16_bf16_out",
+    "gguf_q6_k_t16_selected_chunk8_gemv_bf16_bf16_out",
     "gguf_q6_k_t16_selected_gemv_bf16_bf16_out",
     "gguf_q6_k_t16_qmicro_planar_selected_natural_gemv_bf16_bf16_out",
     "gguf_q6_k_t16_qmicro_planar_selected_natural_parallel_gemv_bf16_bf16_out",

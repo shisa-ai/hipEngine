@@ -35507,6 +35507,45 @@ def _launch_selected_raw_gguf_moe_pair_silu(
         # grid: rocprofv3 measures VGPR 200 -> 88 and LDS 1024 -> 512 at the
         # production 2048x512x8 shape, which raises the isolated leaf from
         # ~57 to ~51 us (21.1 -> 23.6 GB/s) on gfx1151.
+        variant = None
+        backend = getattr(weight_a, "backend", None)
+        if backend is not None:
+            policies = backend_package_capability(
+                backend,
+                "GGUF_T16_SELECTED_DUAL_SILU_VARIANTS_BY_QUANT_SHAPE",
+                {},
+            )
+            if isinstance(policies, Mapping):
+                quant_policies = policies.get(str(weight_a.spec.quant_key), {})
+                if isinstance(quant_policies, Mapping):
+                    variant = quant_policies.get(
+                        (int(in_features), int(out_features))
+                    )
+        if isinstance(variant, str) and variant:
+            fn = _resolve_exact_selected_moe_kernel(
+                weight_a.spec.quant_key, variant
+            )
+            if fn is not None:
+                _validate_raw_rank3_expert_weight(
+                    weight_a,
+                    num_experts=num_experts,
+                    in_features=in_features,
+                    out_features=out_features,
+                )
+                _validate_raw_rank3_expert_weight(
+                    weight_b,
+                    num_experts=num_experts,
+                    in_features=in_features,
+                    out_features=out_features,
+                )
+                selected_abi("dual_silu").call(
+                    fn,
+                    (x_ptr, selected_ptr, weight_a.allocation("tiles").tensor.ptr,
+                     weight_b.allocation("tiles").tensor.ptr, out_ptr),
+                    locals(), positional_dimensions=True,
+                    stream=stream, runtime=runtime,
+                )
+                return True
         selected_abi("dual_silu").call(
             gguf_q4_k_t16_selected_dual_silu_tile8_gemv_bf16_bf16_out,
             (x_ptr, selected_ptr, weight_a.allocation("tiles").tensor.ptr,

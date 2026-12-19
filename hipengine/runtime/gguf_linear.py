@@ -13036,6 +13036,25 @@ def _gemv_decode_dispatch(
         # ``linear`` catch-all does not silently route to a kernel whose
         # ABI does not match the GGUF launcher.
         return dispatch
+    overrides = backend_package_capability(
+        dispatch.key.backend,
+        "GGUF_RAW_GEMV_DECODE_VARIANT_OVERRIDES",
+        {},
+    )
+    override = (
+        overrides.get((dispatch.key.quant, rewritten_variant))
+        if isinstance(overrides, Mapping)
+        else None
+    )
+    if isinstance(override, str) and override:
+        override_key = KernelKey(
+            dispatch.key.backend,
+            dispatch.key.layer,
+            dispatch.key.quant,
+            override,
+        )
+        if is_registered(override_key):
+            return GGUFLinearDispatch(override_key, dispatch.abi)
     return GGUFLinearDispatch(rewritten_key, dispatch.abi)
 
 
