@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import types
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -71,6 +72,45 @@ def test_qwen35_geometry_keys_describe_architecture_not_model_names() -> None:
     assert replace(geometry, hidden_size=geometry.hidden_size + 1) != geometry
     assert "Qwen3.6" not in repr(geometry)
     assert "Qwen3.8" not in repr(geometry)
+
+
+@pytest.mark.parametrize(
+    ("geometry", "expected"),
+    [
+        (QWEN35_DENSE_H5120_GEOMETRY, 256),
+        (replace(QWEN35_DENSE_H5120_GEOMETRY, ssm_inner_size=4096), 1024),
+        (QWEN35_DENSE_H1024_GEOMETRY, 1024),
+        (QWEN35_MOE_H2048_E256_GEOMETRY, 1024),
+    ],
+)
+def test_gfx1151_q4_k_m_single_request_chunk_tracks_geometry(
+    monkeypatch, geometry: GGUFModelGeometry, expected: int,
+) -> None:
+    from hipengine.generation import EngineLoopConfig
+    from hipengine.generation import qwen35_gguf as generation
+    from hipengine.llm import (
+        _apply_single_request_prefill_chunk_default,
+        _engine_loop_config_with_generator_defaults,
+    )
+
+    info = generation.GGUFModelInfo(Path("renamed-finetune.gguf"), 3, 32, {}, (), 0)
+    monkeypatch.setattr(generation.Qwen35GGUFTokenizer, "from_gguf_info", lambda _: object())
+    monkeypatch.setattr(generation, "qwen35_gguf_config_from_metadata", lambda _: geometry)
+    generator = generation.make_qwen35_gguf_q4_k_m_generator_gfx1151(
+        model_path=info.path, weight_index=info, model_plugin=object(),
+    )
+    base = _engine_loop_config_with_generator_defaults(EngineLoopConfig(), generator, environ={})
+    assert base.max_prefill_chunk_tokens == 256
+    for capacity, size in ((1, expected), (2, 256), (8, 256)):
+        resolved = _apply_single_request_prefill_chunk_default(
+            base, generator, resident_capacity=capacity, environ={},
+        )
+        assert resolved.max_prefill_chunk_tokens == size
+    pinned = replace(base, max_prefill_chunk_tokens=768)
+    assert _apply_single_request_prefill_chunk_default(
+        pinned, generator, resident_capacity=1,
+        environ={"HIPENGINE_MAX_PREFILL_CHUNK_TOKENS": "768"},
+    ) == pinned
 
 
 def test_dense_backend_policies_are_geometry_keyed() -> None:

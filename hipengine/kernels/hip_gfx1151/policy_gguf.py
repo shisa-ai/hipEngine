@@ -1450,6 +1450,12 @@ GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS = 256
 # amortize expert grouping and matrix-core launches. Keep the concurrent fair
 # path on 256 tokens; LLM applies this only when resident capacity is one.
 GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS = 1024
+# Dense H5120 has no expert grouping to amortize. Four 256-row visits
+# beat a single 1024-row visit even with the costly Q5 source-F16 path
+# disabled. Keep the measured serving tiles for this geometry.
+GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY = {
+    QWEN35_DENSE_H5120_GEOMETRY: 256,
+}
 # Bound fair scheduling to two consecutive 256-token chunks so one p512 row
 # becomes decode-ready per interruption instead of paying two partial-width
 # decode ticks. The package selector keeps other quants/backends at one chunk.
@@ -1692,6 +1698,7 @@ __all__ = [
     "GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS",
     "GGUF_Q4_K_M_FAIR_PREFILL_BURST_CHUNKS",
     "GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS",
+    "GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY",
     "GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS",
     "GGUF_Q4_K_M_PREFILL_DECODE_POLICY",
     "GGUF_Q4_K_M_SERVER_PLAIN_AR_MAX_ACTIVE_REQUESTS",
