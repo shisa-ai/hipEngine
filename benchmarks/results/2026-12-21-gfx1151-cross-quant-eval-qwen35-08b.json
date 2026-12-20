@@ -1,0 +1,639 @@
+{
+  "schema": 1,
+  "kind": "hipengine_cross_quant_eval",
+  "created_at": "2026-12-20T19:59:16.480339+00:00",
+  "fixture": {
+    "path": "benchmarks/fixtures/teacher_logits/qwen35-08b-q8-ref-smoke-v1.json",
+    "file_sha256": "88156dcefa1a3a17b5b2b763b88d0bcd20a171d2e603ea60babc4cc6d0d224a9",
+    "fixture_id": "qwen35-08b-q8-ref-smoke-v1",
+    "eval_set_sha256": "58dabe2205c74ee3abf885f449a29c5804a5e58e46fcf8e5d69e10f4fdd8aa0b",
+    "eval_set": {
+      "name": "cross-quant-eval:cross-quant-eval-smoke-v1",
+      "prompt_source": "benchmarks/prompts/cross-quant-eval-smoke-v1.jsonl",
+      "prompt_source_sha256": "9d74b59ddd46ec09f481ab08c72e92c10b07c952dc44e9670282bace4f22b632",
+      "prompt_count": 3,
+      "rendering": "raw text tokenized by the reference model tokenizer",
+      "target_rule": "greedy argmax teacher continuation",
+      "scoring_positions": {
+        "from_position": 0,
+        "rule": "row i predicts target_ids[i]; positions i >= from_position are scored"
+      }
+    },
+    "reference_model": {
+      "path": "/home/lhl/gfx1151-models/gguf/qwen35-08b/Qwen3.5-0.8B-Q8_0.gguf",
+      "path_type": "file",
+      "size_bytes": 811843840,
+      "sha256": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c",
+      "quant": "gguf_q8_0",
+      "model": "qwen3_5_gguf",
+      "architecture": "qwen35",
+      "file_type_name": "MOSTLY_Q8_0",
+      "vocab_size": null,
+      "resolved_quant": "gguf_q4_k_m"
+    },
+    "reference_runtime": {
+      "requested_profile": "production",
+      "profile": "production",
+      "source_profile": "production",
+      "fell_back_to_strict": false,
+      "manifest_sha256": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+      "strict_manifest_sha256": "a6375549d26250815bbd494e34c467b0f3b4a2194e5ba1a3ceaf96c3caf5a7cf",
+      "model": "qwen3_5_gguf",
+      "backend": "hip_gfx1151",
+      "quant": "gguf_q4_k_m",
+      "surface": "qwen35_resident_session_scope",
+      "engine_build": {
+        "repo_root": "/home/lhl/hipEngine-main",
+        "head": "e727103edf35e1717a98d44b6abeaca5c0972857",
+        "branch": "main",
+        "tracked_clean": true,
+        "untracked_count": 5443
+      }
+    },
+    "top_k": 16,
+    "kl_estimator": "truncated_topk_teacher_logprobs",
+    "vocab_size": 248320,
+    "sequences": [
+      {
+        "id": "smoke_math_01",
+        "category": "math",
+        "prompt_tokens": 11,
+        "target_tokens": 8
+      },
+      {
+        "id": "smoke_code_01",
+        "category": "code",
+        "prompt_tokens": 9,
+        "target_tokens": 8
+      },
+      {
+        "id": "smoke_general_01",
+        "category": "general_en",
+        "prompt_tokens": 10,
+        "target_tokens": 8
+      }
+    ]
+  },
+  "engine_build": {
+    "repo_root": "/home/lhl/hipEngine-main",
+    "head": "e727103edf35e1717a98d44b6abeaca5c0972857",
+    "branch": "main",
+    "tracked_clean": true,
+    "untracked_count": 5444
+  },
+  "scored_positions": {
+    "from_position": 0,
+    "rule": "row i predicts target_ids[i]; positions i >= from_position are scored"
+  },
+  "common_options": {
+    "backend": "auto",
+    "quant": "auto",
+    "execution_profile": "production",
+    "max_sequence_length": 512
+  },
+  "same_fixture_build": true,
+  "comparison_scope": "Every file was re-scored on this exact fixture with this engine build; do not compare these values directly with publisher-printed numbers from another eval set or engine build.",
+  "run_note": "Q8_0 self-check was scored in a separate invocation with the same fixture, eval-set hash and engine build; Q4_1, Q4_K_M and UD-Q4_K_XL were scored together in one multi-file invocation.",
+  "models": [
+    {
+      "model_file": {
+        "path": "/home/lhl/gfx1151-models/gguf/qwen35-08b/Qwen3.5-0.8B-Q8_0.gguf",
+        "path_type": "file",
+        "size_bytes": 811843840,
+        "sha256": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c"
+      },
+      "quant": "gguf_q8_0",
+      "resolved": {
+        "requested_profile": "production",
+        "profile": "production",
+        "source_profile": "production",
+        "fell_back_to_strict": false,
+        "manifest_sha256": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+        "strict_manifest_sha256": "a6375549d26250815bbd494e34c467b0f3b4a2194e5ba1a3ceaf96c3caf5a7cf",
+        "model": "qwen3_5_gguf",
+        "backend": "hip_gfx1151",
+        "quant": "gguf_q4_k_m"
+      },
+      "surface": "qwen35_resident_session_scope",
+      "file_metadata": {
+        "architecture": "qwen35",
+        "file_type_name": "MOSTLY_Q8_0",
+        "vocab_size": null
+      },
+      "metrics": {
+        "rows": 24,
+        "mean_kl_topk_nats": 0.0,
+        "max_kl_topk_nats": 0.0,
+        "kl_percentiles": {
+          "p50": 0.0,
+          "p90": 0.0,
+          "p99": 0.0
+        },
+        "top1_agreement_pct": 100.0,
+        "top1_mismatch_count": 0,
+        "mean_nll_nats": 0.4158951355005717,
+        "ppl": 1.5157269145922154,
+        "reference_mean_nll_nats": 0.4158951355005717,
+        "reference_ppl": 1.5157269145922154,
+        "ppl_ratio": 1.0,
+        "teacher_mass": {
+          "mean": 0.9305502478568632,
+          "min": 0.5231619670022624,
+          "max": 0.9999936142010769
+        },
+        "candidate_mass_on_teacher_topk_mean": 0.9305502478568632,
+        "kl_bucketed_lower_bound_nats": 0.0,
+        "kl_bucketed_rows": 24,
+        "sequences": 3,
+        "top_k": 16,
+        "kl_estimator": "truncated_topk_teacher_logprobs",
+        "from_position": 0,
+        "scored_positions_rule": "row i predicts target_ids[i]; positions i >= from_position are scored",
+        "finite": true,
+        "by_sequence": {
+          "smoke_math_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.0,
+            "max_kl_topk_nats": 0.0,
+            "kl_percentiles": {
+              "p50": 0.0,
+              "p90": 0.0,
+              "p99": 0.0
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.7019795612410703,
+            "ppl": 2.0177430024929173,
+            "reference_mean_nll_nats": 0.7019795612410703,
+            "reference_ppl": 2.0177430024929173,
+            "ppl_ratio": 1.0,
+            "teacher_mass": {
+              "mean": 0.8704731354640086,
+              "min": 0.5231619670022624,
+              "max": 0.9996509926766481
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.8704731354640086,
+            "kl_bucketed_lower_bound_nats": 0.0,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_code_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.0,
+            "max_kl_topk_nats": 0.0,
+            "kl_percentiles": {
+              "p50": 0.0,
+              "p90": 0.0,
+              "p99": 0.0
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.2564335183157716,
+            "ppl": 1.2923128478090526,
+            "reference_mean_nll_nats": 0.2564335183157716,
+            "reference_ppl": 1.2923128478090526,
+            "ppl_ratio": 1.0,
+            "teacher_mass": {
+              "mean": 0.9724299879648458,
+              "min": 0.840529163770745,
+              "max": 0.9999647643687061
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9724299879648458,
+            "kl_bucketed_lower_bound_nats": 0.0,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_general_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.0,
+            "max_kl_topk_nats": 0.0,
+            "kl_percentiles": {
+              "p50": 0.0,
+              "p90": 0.0,
+              "p99": 0.0
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.28927232694487337,
+            "ppl": 1.3354553594910716,
+            "reference_mean_nll_nats": 0.28927232694487337,
+            "reference_ppl": 1.3354553594910716,
+            "ppl_ratio": 1.0,
+            "teacher_mass": {
+              "mean": 0.9487476201417354,
+              "min": 0.7584543235086894,
+              "max": 0.9999936142010769
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9487476201417354,
+            "kl_bucketed_lower_bound_nats": 0.0,
+            "kl_bucketed_rows": 8
+          }
+        }
+      },
+      "elapsed_seconds": 177.41
+    },
+    {
+      "model_file": {
+        "path": "/home/lhl/gfx1151-models/gguf/qwen35-08b/Qwen3.5-0.8B-Q4_1.gguf",
+        "path_type": "file",
+        "size_bytes": 535171328,
+        "sha256": "e5926ccfef0c54aebf5d8bda01b2fb6c12ceff4f02a490bc108c5fabf60b334e"
+      },
+      "quant": "gguf_q4_1",
+      "resolved": {
+        "requested_profile": "production",
+        "profile": "production",
+        "source_profile": "production",
+        "fell_back_to_strict": false,
+        "manifest_sha256": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+        "strict_manifest_sha256": "a6375549d26250815bbd494e34c467b0f3b4a2194e5ba1a3ceaf96c3caf5a7cf",
+        "model": "qwen3_5_gguf",
+        "backend": "hip_gfx1151",
+        "quant": "gguf_q4_k_m"
+      },
+      "surface": "qwen35_resident_session_scope",
+      "file_metadata": {
+        "architecture": "qwen35",
+        "file_type_name": "MOSTLY_Q4_1",
+        "vocab_size": null
+      },
+      "metrics": {
+        "rows": 24,
+        "mean_kl_topk_nats": 0.013498618956697074,
+        "max_kl_topk_nats": 0.07067862665593974,
+        "kl_percentiles": {
+          "p50": 0.009361177701623202,
+          "p90": 0.035941223428922434,
+          "p99": 0.06608918868390852
+        },
+        "top1_agreement_pct": 95.83333333333334,
+        "top1_mismatch_count": 1,
+        "mean_nll_nats": 0.4070456133546507,
+        "ppl": 1.5023726323547695,
+        "reference_mean_nll_nats": 0.4158951355005717,
+        "reference_ppl": 1.5157269145922154,
+        "ppl_ratio": 0.9911895196233032,
+        "teacher_mass": {
+          "mean": 0.9305502478568632,
+          "min": 0.5231619670022624,
+          "max": 0.9999936142010769
+        },
+        "candidate_mass_on_teacher_topk_mean": 0.9313667193843518,
+        "kl_bucketed_lower_bound_nats": 0.014866249080493964,
+        "kl_bucketed_rows": 24,
+        "sequences": 3,
+        "top_k": 16,
+        "kl_estimator": "truncated_topk_teacher_logprobs",
+        "from_position": 0,
+        "scored_positions_rule": "row i predicts target_ids[i]; positions i >= from_position are scored",
+        "finite": true,
+        "by_sequence": {
+          "smoke_math_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.008381945857922303,
+            "max_kl_topk_nats": 0.021065429518978728,
+            "kl_percentiles": {
+              "p50": 0.007871384784923037,
+              "p90": 0.013402357389267065,
+              "p99": 0.02029912230600756
+            },
+            "top1_agreement_pct": 87.5,
+            "top1_mismatch_count": 1,
+            "mean_nll_nats": 0.7039569278657781,
+            "ppl": 2.0217367674307374,
+            "reference_mean_nll_nats": 0.7019795612410703,
+            "reference_ppl": 2.0177430024929173,
+            "ppl_ratio": 1.0019793229033063,
+            "teacher_mass": {
+              "mean": 0.8704731354640086,
+              "min": 0.5231619670022624,
+              "max": 0.9996509926766481
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.8722354521241253,
+            "kl_bucketed_lower_bound_nats": 0.010273941361603051,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_code_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.015121604291883257,
+            "max_kl_topk_nats": 0.07067862665593974,
+            "kl_percentiles": {
+              "p50": 0.008809557512402996,
+              "p90": 0.031268563454198116,
+              "p99": 0.06673762033576557
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.25769427204176887,
+            "ppl": 1.293943163544452,
+            "reference_mean_nll_nats": 0.2564335183157716,
+            "reference_ppl": 1.2923128478090526,
+            "ppl_ratio": 1.001261548810076,
+            "teacher_mass": {
+              "mean": 0.9724299879648458,
+              "min": 0.840529163770745,
+              "max": 0.9999647643687061
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.973343352592434,
+            "kl_bucketed_lower_bound_nats": 0.01669083512978564,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_general_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.01699230672028567,
+            "max_kl_topk_nats": 0.050724548516673594,
+            "kl_percentiles": {
+              "p50": 0.010876502429398626,
+              "p90": 0.0448389591282309,
+              "p99": 0.050135989577829325
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.2594856401564052,
+            "ppl": 1.2962631694416642,
+            "reference_mean_nll_nats": 0.28927232694487337,
+            "reference_ppl": 1.3354553594910716,
+            "ppl_ratio": 0.9706525644823177,
+            "teacher_mass": {
+              "mean": 0.9487476201417354,
+              "min": 0.7584543235086894,
+              "max": 0.9999936142010769
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9485213534364964,
+            "kl_bucketed_lower_bound_nats": 0.0176339707500932,
+            "kl_bucketed_rows": 8
+          }
+        }
+      },
+      "elapsed_seconds": 212.638
+    },
+    {
+      "model_file": {
+        "path": "/home/lhl/gfx1151-models/gguf/qwen35-08b/Qwen3.5-0.8B-Q4_K_M.gguf",
+        "path_type": "file",
+        "size_bytes": 532517120,
+        "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
+      },
+      "quant": "gguf_q4_k_m",
+      "resolved": {
+        "requested_profile": "production",
+        "profile": "production",
+        "source_profile": "production",
+        "fell_back_to_strict": false,
+        "manifest_sha256": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+        "strict_manifest_sha256": "a6375549d26250815bbd494e34c467b0f3b4a2194e5ba1a3ceaf96c3caf5a7cf",
+        "model": "qwen3_5_gguf",
+        "backend": "hip_gfx1151",
+        "quant": "gguf_q4_k_m"
+      },
+      "surface": "qwen35_resident_session_scope",
+      "file_metadata": {
+        "architecture": "qwen35",
+        "file_type_name": "MOSTLY_Q4_K_M",
+        "vocab_size": null
+      },
+      "metrics": {
+        "rows": 24,
+        "mean_kl_topk_nats": 0.008670029447241222,
+        "max_kl_topk_nats": 0.034361318532908754,
+        "kl_percentiles": {
+          "p50": 0.00656900855253293,
+          "p90": 0.01986005108848282,
+          "p99": 0.0330746787631
+        },
+        "top1_agreement_pct": 91.66666666666666,
+        "top1_mismatch_count": 2,
+        "mean_nll_nats": 0.4213012186093991,
+        "ppl": 1.5239432493463612,
+        "reference_mean_nll_nats": 0.4158951355005717,
+        "reference_ppl": 1.5157269145922154,
+        "ppl_ratio": 1.0054207223445366,
+        "teacher_mass": {
+          "mean": 0.9305502478568632,
+          "min": 0.5231619670022624,
+          "max": 0.9999936142010769
+        },
+        "candidate_mass_on_teacher_topk_mean": 0.9326854204254197,
+        "kl_bucketed_lower_bound_nats": 0.01152883418470059,
+        "kl_bucketed_rows": 24,
+        "sequences": 3,
+        "top_k": 16,
+        "kl_estimator": "truncated_topk_teacher_logprobs",
+        "from_position": 0,
+        "scored_positions_rule": "row i predicts target_ids[i]; positions i >= from_position are scored",
+        "finite": true,
+        "by_sequence": {
+          "smoke_math_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.009959353073113974,
+            "max_kl_topk_nats": 0.020097298442699935,
+            "kl_percentiles": {
+              "p50": 0.009566093431158464,
+              "p90": 0.019543721282859992,
+              "p99": 0.020041940726715942
+            },
+            "top1_agreement_pct": 87.5,
+            "top1_mismatch_count": 1,
+            "mean_nll_nats": 0.7240769989826432,
+            "ppl": 2.0628262302942066,
+            "reference_mean_nll_nats": 0.7019795612410703,
+            "reference_ppl": 2.0177430024929173,
+            "ppl_ratio": 1.0223433944489408,
+            "teacher_mass": {
+              "mean": 0.8704731354640086,
+              "min": 0.5231619670022624,
+              "max": 0.9996509926766481
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.8706188094397509,
+            "kl_bucketed_lower_bound_nats": 0.010149304427597573,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_code_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.008715656274041026,
+            "max_kl_topk_nats": 0.034361318532908754,
+            "kl_percentiles": {
+              "p50": 0.004794257405281878,
+              "p90": 0.022978067228723507,
+              "p99": 0.03322299340249023
+            },
+            "top1_agreement_pct": 87.5,
+            "top1_mismatch_count": 1,
+            "mean_nll_nats": 0.27714863693045455,
+            "ppl": 1.3193624624479603,
+            "reference_mean_nll_nats": 0.2564335183157716,
+            "reference_ppl": 1.2923128478090526,
+            "ppl_ratio": 1.0209311659206721,
+            "teacher_mass": {
+              "mean": 0.9724299879648458,
+              "min": 0.840529163770745,
+              "max": 0.9999647643687061
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9742040499065683,
+            "kl_bucketed_lower_bound_nats": 0.011539820826006313,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_general_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.007335078994568668,
+            "max_kl_topk_nats": 0.028767232577218547,
+            "kl_percentiles": {
+              "p50": 0.0045019360576013445,
+              "p90": 0.016259639012861843,
+              "p99": 0.02751647322078287
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.2626780199150994,
+            "ppl": 1.3004079460761961,
+            "reference_mean_nll_nats": 0.28927232694487337,
+            "reference_ppl": 1.3354553594910716,
+            "ppl_ratio": 0.9737562074495462,
+            "teacher_mass": {
+              "mean": 0.9487476201417354,
+              "min": 0.7584543235086894,
+              "max": 0.9999936142010769
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9532334019299402,
+            "kl_bucketed_lower_bound_nats": 0.012897377300497882,
+            "kl_bucketed_rows": 8
+          }
+        }
+      },
+      "elapsed_seconds": 145.04
+    },
+    {
+      "model_file": {
+        "path": "/home/lhl/gfx1151-models/gguf/qwen35-08b/Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+        "path_type": "file",
+        "size_bytes": 558772480,
+        "sha256": "3177ebd67afe4438374da19e690bc1b98756f7e0fea9240e1be404336156a7b5"
+      },
+      "quant": "gguf_q4_k_m",
+      "resolved": {
+        "requested_profile": "production",
+        "profile": "production",
+        "source_profile": "production",
+        "fell_back_to_strict": false,
+        "manifest_sha256": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+        "strict_manifest_sha256": "a6375549d26250815bbd494e34c467b0f3b4a2194e5ba1a3ceaf96c3caf5a7cf",
+        "model": "qwen3_5_gguf",
+        "backend": "hip_gfx1151",
+        "quant": "gguf_q4_k_m"
+      },
+      "surface": "qwen35_resident_session_scope",
+      "file_metadata": {
+        "architecture": "qwen35",
+        "file_type_name": "MOSTLY_Q4_K_M",
+        "vocab_size": null
+      },
+      "metrics": {
+        "rows": 24,
+        "mean_kl_topk_nats": 0.006841637798943357,
+        "max_kl_topk_nats": 0.028335925252443456,
+        "kl_percentiles": {
+          "p50": 0.002771193065741216,
+          "p90": 0.020254682515895545,
+          "p99": 0.02773359142987808
+        },
+        "top1_agreement_pct": 95.83333333333334,
+        "top1_mismatch_count": 1,
+        "mean_nll_nats": 0.41864044567507525,
+        "ppl": 1.519893772153805,
+        "reference_mean_nll_nats": 0.4158951355005717,
+        "reference_ppl": 1.5157269145922154,
+        "ppl_ratio": 1.0027490819892912,
+        "teacher_mass": {
+          "mean": 0.9305502478568632,
+          "min": 0.5231619670022624,
+          "max": 0.9999936142010769
+        },
+        "candidate_mass_on_teacher_topk_mean": 0.9311225779016725,
+        "kl_bucketed_lower_bound_nats": 0.007571461291921259,
+        "kl_bucketed_rows": 24,
+        "sequences": 3,
+        "top_k": 16,
+        "kl_estimator": "truncated_topk_teacher_logprobs",
+        "from_position": 0,
+        "scored_positions_rule": "row i predicts target_ids[i]; positions i >= from_position are scored",
+        "finite": true,
+        "by_sequence": {
+          "smoke_math_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.004842586467815379,
+            "max_kl_topk_nats": 0.01664648127744492,
+            "kl_percentiles": {
+              "p50": 0.003522079385487575,
+              "p90": 0.011102463498332662,
+              "p99": 0.01609207949953369
+            },
+            "top1_agreement_pct": 87.5,
+            "top1_mismatch_count": 1,
+            "mean_nll_nats": 0.7162117100966129,
+            "ppl": 2.04666514518684,
+            "reference_mean_nll_nats": 0.7019795612410703,
+            "reference_ppl": 2.0177430024929173,
+            "ppl_ratio": 1.0143339080637075,
+            "teacher_mass": {
+              "mean": 0.8704731354640086,
+              "min": 0.5231619670022624,
+              "max": 0.9996509926766481
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.8726447095129499,
+            "kl_bucketed_lower_bound_nats": 0.007055515106820972,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_code_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.004020589100473413,
+            "max_kl_topk_nats": 0.021702466791895976,
+            "kl_percentiles": {
+              "p50": 0.0012293090156792214,
+              "p90": 0.009664975858312835,
+              "p99": 0.020498717698537658
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.2676923812410642,
+            "ppl": 1.3069450373605571,
+            "reference_mean_nll_nats": 0.2564335183157716,
+            "reference_ppl": 1.2923128478090526,
+            "ppl_ratio": 1.0113224824595,
+            "teacher_mass": {
+              "mean": 0.9724299879648458,
+              "min": 0.840529163770745,
+              "max": 0.9999647643687061
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9729826893186874,
+            "kl_bucketed_lower_bound_nats": 0.004687248063510228,
+            "kl_bucketed_rows": 8
+          },
+          "smoke_general_01": {
+            "rows": 8,
+            "mean_kl_topk_nats": 0.01166173782854128,
+            "max_kl_topk_nats": 0.028335925252443456,
+            "kl_percentiles": {
+              "p50": 0.010428079153897558,
+              "p90": 0.026502735357679264,
+              "p99": 0.028152606262967037
+            },
+            "top1_agreement_pct": 100.0,
+            "top1_mismatch_count": 0,
+            "mean_nll_nats": 0.27201724568754837,
+            "ppl": 1.3126096379716048,
+            "reference_mean_nll_nats": 0.28927232694487337,
+            "reference_ppl": 1.3354553594910716,
+            "ppl_ratio": 0.982892935089816,
+            "teacher_mass": {
+              "mean": 0.9487476201417354,
+              "min": 0.7584543235086894,
+              "max": 0.9999936142010769
+            },
+            "candidate_mass_on_teacher_topk_mean": 0.9477403348733802,
+            "kl_bucketed_lower_bound_nats": 0.010971620705432575,
+            "kl_bucketed_rows": 8
+          }
+        }
+      },
+      "elapsed_seconds": 149.988
+    }
+  ]
+}

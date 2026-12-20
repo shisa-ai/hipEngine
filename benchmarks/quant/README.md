@@ -172,6 +172,49 @@ uv run python scripts/quant_quality/qwen36_teacher.py compare \
   --output benchmarks/results/DATE-zbook-qwen36-CANDIDATE-teacher-quality.json
 ```
 
+## Cross-publisher normalization on one compact fixture
+
+Published quant KL/top-1/PPL numbers use different eval sets and token
+positions, so a local number and a publisher-printed number are not comparable
+without re-scoring. `scripts/quant_quality/cross_quant_eval.py` adds the
+multi-file workflow on top of the torch-free scoring core in
+`hipengine.benchmark.cross_quant_eval`:
+
+- `capture` writes a compact teacher-logit fixture JSON with full-vocabulary
+  top-k log-probabilities, target tokens, per-position teacher mass, reference
+  file SHA-256, eval-set identity and engine build.
+- `score` teacher-forces every listed `--model` file through the same fixture
+  and one engine build, then reports top-k truncated KL, top-1 agreement, PPL
+  and teacher mass for each file. Each report records the file's full SHA-256,
+  size, resolved backend/quant/profile, fixture SHA-256, eval-set SHA-256 and
+  engine build. `--from-position` matches alternate scored-position rules such
+  as llama.cpp second-half scoring; use the same estimator and top-k for every
+  file.
+
+The committed smoke fixture is
+`benchmarks/fixtures/teacher_logits/qwen35-08b-q8-ref-smoke-v1.json` (3 prompts
+x 8 greedy positions, `top_k=16`, captured from Qwen3.5-0.8B Q8_0 as the
+highest-precision local reference; it is tooling smoke provenance, not a BF16
+teacher). Example:
+
+```bash
+uv run python scripts/quant_quality/cross_quant_eval.py capture \
+  --model /models/gguf/qwen35-08b/Qwen3.5-0.8B-Q8_0.gguf \
+  --prompts benchmarks/prompts/cross-quant-eval-smoke-v1.jsonl \
+  --steps 8 --top-k 16 --max-sequence-length 512 \
+  --output benchmarks/fixtures/teacher_logits/qwen35-08b-q8-ref-smoke-v1.json
+
+uv run python scripts/quant_quality/cross_quant_eval.py score \
+  --fixture benchmarks/fixtures/teacher_logits/qwen35-08b-q8-ref-smoke-v1.json \
+  --model /models/gguf/qwen35-08b/Qwen3.5-0.8B-Q8_0.gguf \
+  --model /models/gguf/qwen35-08b/Qwen3.5-0.8B-UD-Q4_K_XL.gguf \
+  --output /tmp/cross-quant-eval.json
+```
+
+The full-vocabulary `qwen36_teacher.py` protocol above remains the
+exact-artifact BF16-teacher path. Do not mix its full-vocabulary KL with this
+fixture's top-k truncated KL or compare different `top_k` values.
+
 ## Acceptance and reporting
 
 - Require exact fixture and row-manifest hashes before comparing logits.

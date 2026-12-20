@@ -159,6 +159,16 @@ under `not_covered`.
 uv run python scripts/quality_gate.py --model <gguf path> --output <report.json>
 ```
 
+**Cross-quant normalization.** Before setting a target against an external
+quant file or a publisher's headline, re-score every candidate file on one
+fixed teacher-logit fixture with one engine build using
+[`scripts/quant_quality/cross_quant_eval.py`](../scripts/quant_quality/cross_quant_eval.py)
+(scoring core: `hipengine.benchmark.cross_quant_eval`). The report records each
+file's full SHA-256, eval-set identity, engine build and top-k KL/top-1/PPL plus
+teacher mass; it is diagnostic comparison evidence, not a replacement for the
+model-quality gate above. Never compare a local number with a publisher-printed
+number from a different eval set, scored-position rule, top-k or engine build.
+
 **Output identity.** In every arithmetic-changing experiment, including
 screens, staged runs and held-out comparisons, do not reject a candidate on
 cross-arm differences in text, token IDs, logits or state values. Record them

@@ -1,0 +1,3 @@
+{"id":"smoke_math_01","category":"math","text":"The sum of 17 and 25 is"}
+{"id":"smoke_code_01","category":"code","text":"def add(a, b):\n    return"}
+{"id":"smoke_general_01","category":"general_en","text":"A short explanation of why the sky is blue:"}

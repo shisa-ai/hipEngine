@@ -49,6 +49,21 @@ from hipengine.benchmark.agentic_quality import (
 )
 from hipengine.benchmark.agentic_quality_oracle import evaluate_quality_oracle
 from hipengine.benchmark.correctness import LogitCorrectness, evaluate_logits
+from hipengine.benchmark.cross_quant_eval import (
+    DEFAULT_TOP_K as CROSS_QUANT_DEFAULT_TOP_K,
+    FIXTURE_KIND as TEACHER_LOGIT_FIXTURE_KIND,
+    KL_ESTIMATOR as TEACHER_LOGIT_KL_ESTIMATOR,
+    RESULT_KIND as CROSS_QUANT_EVAL_RESULT_KIND,
+    build_teacher_fixture,
+    file_sha256 as cross_quant_file_sha256,
+    load_teacher_fixture,
+    model_file_identity,
+    repo_build_identity,
+    score_teacher_fixture_logits,
+    teacher_fixture_eval_set_sha256,
+    topk_teacher_row,
+    validate_teacher_fixture,
+)
 from hipengine.benchmark.exact_tokens import (
     DEFAULT_EXACT_TOKEN_FIXTURE,
     EXACT_TOKEN_ORACLE_KIND,
@@ -178,6 +193,19 @@ __all__ = [
     "validate_artifact_provenance",
     "validate_benchmark_matrix",
     "validate_prompt_records",
+    "CROSS_QUANT_DEFAULT_TOP_K",
+    "CROSS_QUANT_EVAL_RESULT_KIND",
+    "TEACHER_LOGIT_FIXTURE_KIND",
+    "TEACHER_LOGIT_KL_ESTIMATOR",
+    "build_teacher_fixture",
+    "cross_quant_file_sha256",
+    "load_teacher_fixture",
+    "model_file_identity",
+    "repo_build_identity",
+    "score_teacher_fixture_logits",
+    "teacher_fixture_eval_set_sha256",
+    "topk_teacher_row",
+    "validate_teacher_fixture",
     "SOAK_DEFAULT_BOOTSTRAP_SAMPLES",
     "SOAK_DEFAULT_BOOTSTRAP_SEED",
     "SOAK_DEFAULT_CONFIDENCE",
