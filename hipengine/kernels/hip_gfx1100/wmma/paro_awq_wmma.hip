@@ -55,6 +55,24 @@ __device__ inline int awq_shift_for_pack_lane(int lane) {
   return packed_pos * 4;
 }
 
+// Traverse complete four-tile bands by column, then consult the original
+// expert map. Partial bands retain their original block coordinates.
+template <typename scalar_t>
+__device__ inline void compact_tile(int& col, int& row) {
+  col = blockIdx.x;
+  row = blockIdx.y;
+#if defined(__gfx1151__)
+  if constexpr (__is_same(scalar_t, half_t)) {
+    const unsigned first = blockIdx.y & ~3u;
+    if (first + 4 <= gridDim.y) {
+      const unsigned index = (blockIdx.y - first) * gridDim.x + blockIdx.x;
+      col = index >> 2;
+      row = first + (index & 3);
+    }
+  }
+#endif
+}
+
 template <typename scalar_t>
 __launch_bounds__(32, 2)
 __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
@@ -75,8 +93,8 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     int64_t out_packed_b,
     int64_t num_experts,
     int group_size) {
-  const int col_tile = blockIdx.x;
-  const int row_tile = blockIdx.y;
+  int col_tile, row_tile;
+  compact_tile<scalar_t>(col_tile, row_tile);
   const int tid = threadIdx.x;
 
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
@@ -213,8 +231,8 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
     int64_t out_packed,
     int64_t num_experts,
     int group_size) {
-  const int col_tile = blockIdx.x;
-  const int row_tile = blockIdx.y;
+  int col_tile, row_tile;
+  compact_tile<scalar_t>(col_tile, row_tile);
   const int tid = threadIdx.x;
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
   const int64_t out_features = out_packed * 8;
