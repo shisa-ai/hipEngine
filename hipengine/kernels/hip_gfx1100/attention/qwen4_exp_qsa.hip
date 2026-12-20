@@ -8,6 +8,29 @@
 
 namespace {
 
+// QSA rotary inverse frequencies for theta=1e7 and 64-dim rotary (the
+// Qwen4Exp checkpoint convention): 1e7^(-2*pair/64). Other thetas/dims keep
+// the libm fallback.
+__constant__ float kQsaInvFreq1e7[32] = {
+    1.0f, 0.604296386f, 0.365174115f, 0.220673412f,
+    0.133352146f, 0.0805842206f, 0.0486967526f, 0.0294272713f,
+    0.0177827943f, 0.0107460786f, 0.00649381615f, 0.0039241896f,
+    0.00237137382f, 0.00143301254f, 0.000865964335f, 0.000523299095f,
+    0.000316227757f, 0.0001910953f, 0.0001154782f, 6.97830619e-05f,
+    4.21696495e-05f, 2.54829683e-05f, 1.5399266e-05f, 9.3057206e-06f,
+    5.62341347e-06f, 3.39820826e-06f, 2.05352512e-06f, 1.24093776e-06f,
+    7.49894184e-07f, 4.5315835e-07f, 2.73841977e-07f, 1.65481708e-07f,
+};
+
+__device__ inline float qsa_inv_freq(float theta, int64_t pair, int64_t rotary_dim) {
+  if (theta == 10000000.0f && rotary_dim == 64 && pair < 32) {
+    return kQsaInvFreq1e7[pair];
+  }
+  const float exponent =
+      -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
+  return powf(theta, exponent);
+}
+
 __device__ inline int64_t qwen4_exp_mrope_position(
     const int64_t* positions,
     int64_t rows,
@@ -123,12 +146,11 @@ __global__ void qsa_split_norm_rope_f32_kernel(
       const int64_t pair = dimension % half;
       const float x = values[pair] * inv_rms * weight[pair];
       const float y = values[pair + half] * inv_rms * weight[pair + half];
-      const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
       const float angle = static_cast<float>(
           qwen4_exp_mrope_position(position, 1, 0, pair, MROPE))
-          * powf(theta, exponent);
-      const float c = cosf(angle);
-      const float s = sinf(angle);
+          * qsa_inv_freq(theta, pair, rotary_dim);
+      float s, c;
+      sincosf(angle, &s, &c);
       result = dimension < half ? x * c - y * s : x * s + y * c;
     }
     output[dimension] = result;
@@ -170,12 +192,11 @@ __global__ void qsa_norm_rope_f32_kernel(
       const int64_t pair = dimension % half;
       const float x = values[pair] * inv_rms * weight[pair];
       const float y = values[pair + half] * inv_rms * weight[pair + half];
-      const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
       const float angle = static_cast<float>(
           qwen4_exp_mrope_position(position, 1, 0, pair, MROPE))
-          * powf(theta, exponent);
-      const float cosine = cosf(angle);
-      const float sine = sinf(angle);
+          * qsa_inv_freq(theta, pair, rotary_dim);
+      float sine, cosine;
+      sincosf(angle, &sine, &cosine);
       result = dimension < half ? x * cosine - y * sine : x * sine + y * cosine;
     }
     output[offset + dimension] = result;
@@ -239,12 +260,11 @@ __global__ void qsa_split_norm_rope_rows_f32_kernel(
       const int64_t pair = dimension % half;
       const float x = values[pair] * inv_rms * weight[pair];
       const float y = values[pair + half] * inv_rms * weight[pair + half];
-      const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
       const float angle = static_cast<float>(
           qwen4_exp_mrope_position(positions, rows, row, pair, MROPE))
-          * powf(theta, exponent);
-      const float c = cosf(angle);
-      const float s = sinf(angle);
+          * qsa_inv_freq(theta, pair, rotary_dim);
+      float s, c;
+      sincosf(angle, &s, &c);
       result = dimension < half ? x * c - y * s : x * s + y * c;
     }
     output[dimension] = result;
@@ -290,12 +310,11 @@ __global__ void qsa_norm_rope_rows_f32_kernel(
       const int64_t pair = dimension % half;
       const float x = values[pair] * inv_rms * weight[pair];
       const float y = values[pair + half] * inv_rms * weight[pair + half];
-      const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
       const float angle = static_cast<float>(
           qwen4_exp_mrope_position(positions, rows, row, pair, MROPE))
-          * powf(theta, exponent);
-      const float cosine = cosf(angle);
-      const float sine = sinf(angle);
+          * qsa_inv_freq(theta, pair, rotary_dim);
+      float sine, cosine;
+      sincosf(angle, &sine, &cosine);
       result = dimension < half ? x * cosine - y * sine : x * sine + y * cosine;
     }
     output[offset + dimension] = result;
@@ -309,7 +328,7 @@ __global__ void qsa_gate_context_f32_kernel(
     int64_t elements) {
   const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index < elements) {
-    output[index] = context[index] / (1.0f + expf(-gate[index]));
+    output[index] = context[index] / (1.0f + __expf(-gate[index]));
   }
 }
 
@@ -330,7 +349,7 @@ __global__ void qsa_gate_context_strided_f32_kernel(
     const int64_t head_row = index / head_dim;
     const int64_t dimension = index - head_row * head_dim;
     const float gate = q_projected[head_row * 2 * head_dim + head_dim + dimension];
-    const float value = context[index] / (1.0f + expf(-gate));
+    const float value = context[index] / (1.0f + __expf(-gate));
     output[index] = value;
     if (output_f16 != nullptr) output_f16[index] = static_cast<_Float16>(value);
   }
@@ -345,11 +364,11 @@ __device__ inline float bf16_bits_to_float(uint16_t value) {
 // Exact sigmoid gate epilogue shared by the QSA decode kernels. ``gate`` is
 // null on the unfused path, where the caller runs qsa_gate_context_f32 next.
 // When present, the expression and rounding point are identical to that
-// kernel: context / (1.0f + expf(-gate[index])).
+// kernel: context / (1.0f + __expf(-gate[index])).
 __device__ __forceinline__ float qsa_gate_context_epilogue(
     float context, const float* __restrict__ gate, int64_t index) {
   if (gate == nullptr) return context;
-  return context / (1.0f + expf(-gate[index]));
+  return context / (1.0f + __expf(-gate[index]));
 }
 
 __global__ void qsa_sparse_attention_paged_bf16_f32_kernel(
@@ -1305,10 +1324,10 @@ __global__ void qsa_pool_norm_rope_f32_kernel(
       const int64_t pair = dimension % half;
       const float x = pooled[pair] * inv_rms * weight[pair];
       const float y = pooled[pair + half] * inv_rms * weight[pair + half];
-      const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(rotary_dim);
-      const float angle = static_cast<float>(block_starts[block]) * powf(theta, exponent);
-      const float cosine = cosf(angle);
-      const float sine = sinf(angle);
+      const float angle = static_cast<float>(block_starts[block])
+          * qsa_inv_freq(theta, pair, rotary_dim);
+      float sine, cosine;
+      sincosf(angle, &sine, &cosine);
       value = dimension < half ? x * cosine - y * sine : x * sine + y * cosine;
     }
     output[block * index_dim + dimension] = value;

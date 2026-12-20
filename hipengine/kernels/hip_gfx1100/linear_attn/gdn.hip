@@ -32,11 +32,11 @@ __device__ inline uint16_t float_to_bf16_bits(float value) {
 }
 
 __device__ inline float silu_f32(float value) {
-  return value / (1.0f + expf(-value));
+  return value / (1.0f + __expf(-value));
 }
 
 __device__ inline float sigmoid_f32(float value) {
-  return 1.0f / (1.0f + expf(-value));
+  return 1.0f / (1.0f + __expf(-value));
 }
 
 // Qwen3.5/Qwen3.6 family uses SiLU on the GDN output gate. The sibling
@@ -53,7 +53,9 @@ __device__ inline float gdn_output_gate_f32(float value) {
 #endif
 
 __device__ inline float softplus_f32(float value) {
-  return value > 20.0f ? value : log1pf(expf(value));
+  if (value > 20.0f) return value;
+  const float ex = __expf(value);
+  return ex < 1.0e-3f ? ex * (1.0f - 0.5f * ex) : __logf(1.0f + ex);
 }
 
 // Block-wide sum via warp shuffles, with a tiny LDS combine only when the block
@@ -234,7 +236,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel(
   const float q_scale = (1.0f / fmaxf(sqrtf(q_partial[0]), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
   const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
   const float beta = sigmoid_f32(scalar_to_float_qwen35(b[v_head]));
-  const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[v_head]) + dt_bias[v_head]));
+  const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[v_head]) + dt_bias[v_head]));
 
   const int64_t value_idx = threadIdx.x;
   float out_acc = 0.0f;
@@ -443,7 +445,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_indexed_lowp_kernel(
   const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
   const int64_t scalar_idx = row * num_v_heads + v_head;
   const float beta = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-  const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+  const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
 
   const int64_t value_idx = threadIdx.x;
   float out_acc = 0.0f;
@@ -738,7 +740,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_lowp_c1_exact_tloop_kernel(
     const float q_scale = (1.0f / fmaxf(sqrtf(q_partial[0]), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[t * num_v_heads + v_head]));
-    const float decay = expf(-expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
+    const float decay = __expf(-__expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
 
     const int64_t value_idx = threadIdx.x;
     float out_acc = 0.0f;
@@ -1088,7 +1090,7 @@ __global__ void qwen35_linear_attn_alpha_beta_gdn_chain_snapshot_f32_bf16_out_ke
     const float q_scale = (1.0f / fmaxf(sqrtf(q_partial[0]), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const float beta = sigmoid_f32(bf16_bits_to_float(beta_shared[t]));
-    const float decay = expf(-expf(a_log_v) *
+    const float decay = __expf(-__expf(a_log_v) *
         softplus_f32(bf16_bits_to_float(alpha_shared[t]) + dt_bias_v));
 
     const int64_t value_idx = threadIdx.x;
@@ -1728,8 +1730,8 @@ __global__ void qwen35_linear_attn_prefill_prepare_kernel(
   if (threadIdx.x == 0) {
     const int64_t scalar_idx = token * num_v_heads + v_head;
     beta[scalar_idx] = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    decay[scalar_idx] = expf(
-        -expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    decay[scalar_idx] = __expf(
+        -__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
   }
 }
 
@@ -1807,8 +1809,8 @@ __global__ void qwen35_linear_attn_prefill_prepare_compact_peer_normalized_kerne
     if (threadIdx.x == 0) {
       const int64_t scalar_idx = token * num_v_heads + head;
       beta[scalar_idx] = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-      decay[scalar_idx] = expf(
-          -expf(a_log[head]) *
+      decay[scalar_idx] = __expf(
+          -__expf(a_log[head]) *
           softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[head]));
     }
   }
@@ -1909,8 +1911,8 @@ __global__ void qwen35_linear_attn_prefill_prepare_raw_scales_kernel(
         (1.0f / fmaxf(sqrtf(q_partial[0]), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
     key_scale[scalar_idx] = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     beta[scalar_idx] = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    decay[scalar_idx] = expf(
-        -expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    decay[scalar_idx] = __expf(
+        -__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
   }
 }
 
@@ -1949,8 +1951,8 @@ __global__ void qwen35_linear_attn_prefill_prepare_compact_scales_kernel(
     if (head < num_v_heads && threadIdx.x == 0) {
       const int64_t scalar_idx = token * num_v_heads + head;
       beta[scalar_idx] = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-      decay[scalar_idx] = expf(
-          -expf(a_log[head]) *
+      decay[scalar_idx] = __expf(
+          -__expf(a_log[head]) *
           softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[head]));
     }
     return;
@@ -2014,8 +2016,8 @@ __global__ void qwen35_linear_attn_prefill_prepare_compact_scales_kernel(
     if (head < num_v_heads) {
       const int64_t scalar_idx = token * num_v_heads + head;
       beta[scalar_idx] = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-      decay[scalar_idx] = expf(
-          -expf(a_log[head]) *
+      decay[scalar_idx] = __expf(
+          -__expf(a_log[head]) *
           softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[head]));
     }
   }
@@ -4065,7 +4067,7 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const float q_scale = (1.0f / fmaxf(sqrtf(q_sum), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = 1.0f / fmaxf(sqrtf(k_sum), 1.0e-6f);
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[t * num_v_heads + v_head]));
-    const float decay = expf(-expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
+    const float decay = __expf(-__expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
 
     float kv_local = 0.0f;
     #pragma unroll
@@ -4193,7 +4195,7 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const float q_scale = (1.0f / fmaxf(sqrtf(q_sum), 1.0e-6f)) * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = 1.0f / fmaxf(sqrtf(k_sum), 1.0e-6f);
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[t * num_v_heads + v_head]));
-    const float decay = expf(-expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
+    const float decay = __expf(-__expf(a_log_v) * softplus_f32(scalar_to_float_qwen35(a[t * num_v_heads + v_head]) + dt_bias_v));
 
     #pragma unroll
     for (int j = 0; j < VTILE; ++j) {
@@ -4384,7 +4386,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_kernel(
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const int64_t scalar_idx = token * num_v_heads + v_head;
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
 
     float out_acc = 0.0f;
     if (value_idx < head_v_dim) {
@@ -4622,7 +4624,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_segments_lowp_kernel(
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const int64_t scalar_idx = token * num_v_heads + v_head;
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
 
     float out_acc = 0.0f;
     if (value_idx < head_v_dim) {
@@ -4879,7 +4881,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_segments_
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const int64_t scalar_idx = token * num_v_heads + v_head;
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
 
     float out_acc = 0.0f;
     if (value_idx < head_v_dim) {
@@ -5121,7 +5123,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_segments_
     const float k_scale = 1.0f / fmaxf(sqrtf(k_partial[0]), 1.0e-6f);
     const int64_t scalar_idx = token * num_v_heads + v_head;
     const float beta = sigmoid_f32(scalar_to_float_qwen35(b[scalar_idx]));
-    const float decay = expf(-expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
+    const float decay = __expf(-__expf(a_log[v_head]) * softplus_f32(scalar_to_float_qwen35(a[scalar_idx]) + dt_bias[v_head]));
 
     float out_acc = 0.0f;
     if (value_idx < head_v_dim) {

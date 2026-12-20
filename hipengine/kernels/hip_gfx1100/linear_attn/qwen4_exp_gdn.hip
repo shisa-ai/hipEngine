@@ -8,11 +8,11 @@
 namespace {
 
 __device__ inline float sigmoid_f32(float value) {
-  return 1.0f / (1.0f + expf(-value));
+  return 1.0f / (1.0f + __expf(-value));
 }
 
 __device__ inline float silu_f32(float value) {
-  return value / (1.0f + expf(-value));
+  return value / (1.0f + __expf(-value));
 }
 
 // Qwen4-Exp uses a sigmoid GDN output gate. A sibling checkpoint declaring the
@@ -28,7 +28,9 @@ __device__ inline float qwen4_exp_output_gate_f32(float value) {
 #endif
 
 __device__ inline float softplus_f32(float value) {
-  return value > 20.0f ? value : log1pf(expf(value));
+  if (value > 20.0f) return value;
+  const float ex = __expf(value);
+  return ex < 1.0e-3f ? ex * (1.0f - 0.5f * ex) : __logf(1.0f + ex);
 }
 
 __global__ void qwen4_exp_gdn_decode_f32_kernel(
@@ -85,7 +87,7 @@ __global__ void qwen4_exp_gdn_decode_f32_kernel(
       * rsqrtf(static_cast<float>(head_k_dim));
   const float k_scale = rsqrtf(norm_reductions[0] + 1.0e-6f);
   const float beta = sigmoid_f32(beta_logits[v_head]);
-  const float decay = expf(a[v_head] * softplus_f32(alpha[v_head] + dt_bias[v_head]));
+  const float decay = __expf(a[v_head] * softplus_f32(alpha[v_head] + dt_bias[v_head]));
   const int64_t value_index = threadIdx.x;
   float core_value = 0.0f;
   if (value_index < head_v_dim) {
@@ -189,7 +191,7 @@ __global__ void qwen4_exp_gdn_prefill_prepare_f32_kernel(
     if (threadIdx.x == 0) {
       const int64_t scalar = token * num_v_heads + head;
       beta[scalar] = sigmoid_f32(beta_logits[scalar]);
-      decay[scalar] = expf(
+      decay[scalar] = __expf(
           a[head] * softplus_f32(alpha[scalar] + dt_bias[head]));
     }
   }
@@ -334,7 +336,7 @@ qwen4_exp_gdn_prefill_f32_kernel(
       __syncthreads();
     }
     const float beta = sigmoid_f32(beta_logits[token * num_v_heads + v_head]);
-    const float decay = expf(
+    const float decay = __expf(
         a[v_head] * softplus_f32(alpha[token * num_v_heads + v_head] + dt_bias[v_head]));
     float core_value = 0.0f;
     if (value_index < head_v_dim) {
@@ -494,7 +496,7 @@ qwen4_exp_gdn_prefill_columnwarps_f32_kernel(
         * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = rsqrtf(warp_sum_f32(k_partial) + 1.0e-6f);
     const float beta = sigmoid_f32(beta_logits[token * num_v_heads + v_head]);
-    const float decay = expf(
+    const float decay = __expf(
         a[v_head] * softplus_f32(alpha[token * num_v_heads + v_head] + dt_bias[v_head]));
 
     float kv_partial = 0.0f;
@@ -609,7 +611,7 @@ qwen4_exp_gdn_prefill_tiled_f32_kernel(
         k_scale_shared[norm_token] = k_scale;
         beta_shared[norm_token] = sigmoid_f32(
             beta_logits[token * num_v_heads + v_head]);
-        decay_shared[norm_token] = expf(
+        decay_shared[norm_token] = __expf(
             a[v_head] * softplus_f32(
                 alpha[token * num_v_heads + v_head] + dt_bias[v_head]));
       }
@@ -822,7 +824,7 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
             rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(d));
         s_misc[lds][qk_tok][2] = kq;
         s_misc[lds][qk_tok][3] =
-            expf(a[h] * softplus_f32(r.alpha + dt_bias[h]));
+            __expf(a[h] * softplus_f32(r.alpha + dt_bias[h]));
       } else if (lane == 1) {
         s_misc[lds][qk_tok][4] = sigmoid_f32(r.beta_logit);
       }
@@ -1095,7 +1097,7 @@ qwen4_exp_gdn_decode_rowsplit_f32_kernel(
       s_misc[0] = rsqrtf(ks + 1.0e-6f);
       s_misc[1] = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(d));
       s_misc[2] = kq;
-      s_misc[3] = expf(a[h] * softplus_f32(alpha[h] + dt_bias[h]));
+      s_misc[3] = __expf(a[h] * softplus_f32(alpha[h] + dt_bias[h]));
     } else if (lane == 1) {
       s_misc[4] = sigmoid_f32(beta_logits[h]);
     }
@@ -1295,7 +1297,7 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
       s_misc[0] = rsqrtf(ks + 1.0e-6f);
       s_misc[1] = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(d));
       s_misc[2] = kq;
-      s_misc[3] = expf(
+      s_misc[3] = __expf(
           a[h] * softplus_f32(alpha[scalar_base + h] + dt_bias[h]));
     } else if (lane == 1) {
       s_misc[4] = sigmoid_f32(beta_logits[scalar_base + h]);
@@ -2399,7 +2401,7 @@ qwen4_exp_gdn_prefill_wy_f32_kernel(
           s_kscale[warp] = rsqrtf(k_sumsq + 1.0e-6f);
           const int64_t scalar = (chunk_start + warp) * num_v_heads + v_head;
           s_beta[warp] = sigmoid_f32(beta_logits[scalar]);
-          s_decay[warp] = expf(
+          s_decay[warp] = __expf(
               a[v_head] * softplus_f32(alpha[scalar] + dt_bias[v_head]));
         }
       } else {
