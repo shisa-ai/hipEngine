@@ -54,6 +54,13 @@ def test_paro_awq_wmma_build_plan_is_dry_run_safe(tmp_path) -> None:
     assert not artifact.cache_dir.exists()
 
 
+@pytest.mark.parametrize('arch', ['gfx1100', 'gfx1151'])
+def test_shared_activation_build(monkeypatch, tmp_path, arch):
+    monkeypatch.setenv('HIPENGINE_HIP_ARCH', arch)
+    plan = plan_paro_awq_wmma_build(cache_root=tmp_path, compiler_version='test')
+    assert ('-DPARO_SHARED_X' in plan.flags) == (arch == 'gfx1151')
+
+
 def test_paro_awq_wmma_wrappers_validate_before_gpu_load() -> None:
     with pytest.raises(ValueError, match="compact_rows"):
         gemm_awq_selected_dual_pack8_wmma_compact_bf16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 2, 2, 1, 16, 16)

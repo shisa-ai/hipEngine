@@ -73,8 +73,8 @@ __device__ inline void compact_tile(int& col, int& row) {
 #endif
 }
 
-template <typename scalar_t>
-__launch_bounds__(32, 2)
+template <typename scalar_t, int waves = 1>
+__launch_bounds__(32 * waves, 2)
 __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     const scalar_t* __restrict__ x,
     const int64_t* __restrict__ expert_start_compact,
@@ -95,7 +95,9 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     int group_size) {
   int col_tile, row_tile;
   compact_tile<scalar_t>(col_tile, row_tile);
-  const int tid = threadIdx.x;
+  const int tid = threadIdx.x & 31;
+  col_tile = col_tile * waves + (threadIdx.x >> 5);
+  __shared__ half16_t staged[waves == 4 ? 128 : 1];
 
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
   const int64_t out_features_a = out_packed_a * 8;
@@ -162,7 +164,22 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
       const int64_t k_base = g * group_size + kt * 16;
       half16_t a_reg;
-      if (valid_row) {
+      if constexpr (waves == 4) {
+        // One 32x64 slab feeds all four waves, as in GGUF pair32_nwave.
+        if ((kt & 3) == 0) {
+          const int r = threadIdx.x >> 2;
+          const int k = threadIdx.x & 3;
+          const int64_t row = tile_row_in_expert + r;
+          half16_t frag = {};
+          if (row < expert_count) {
+            const auto* src = x + (compact_base + row) * in_features + k_base + k * 16;
+            __builtin_memcpy(&frag, src, sizeof(frag));
+          }
+          staged[k * 32 + r] = frag;
+          __syncthreads();
+        }
+        a_reg = staged[(kt & 3) * 32 + t_row_in_tile];
+      } else if (valid_row) {
         const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
 #pragma unroll
         for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
@@ -186,12 +203,17 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
       if (second) {
         half16_t next = {};
-        if (local_row + 16 < expert_count) {
+        if constexpr (waves == 4) {
+          next = staged[(kt & 3) * 32 + 16 + t_row_in_tile];
+        } else if (local_row + 16 < expert_count) {
           const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
 #pragma unroll
           for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
         }
         acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
+      }
+      if constexpr (waves == 4) {
+        if ((kt & 3) == 3) __syncthreads();
       }
     }
   }
@@ -358,6 +380,21 @@ int launch_dual(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int64_t out_features_total = (out_packed_a + out_packed_b) * 8;
+#ifdef PARO_SHARED_X
+  // Full blocks only: all waves must reach the slab barriers.
+  if constexpr (__is_same(scalar_t, half_t)) {
+    if (!(out_packed_a % 8) && !(out_packed_b % 8) && !(group_size % 64)) {
+      hipLaunchKernelGGL(
+          (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t, 4>),
+          dim3(out_features_total / 64, wmma_total_rows / 16), dim3(128), 0, stream,
+          x, expert_start_compact, expert_start_wmma, tile_expert,
+          qweight_a_t, qzeros_a, scales_a, qweight_b_t, qzeros_b, scales_b,
+          out, compact_rows, in_features, out_packed_a, out_packed_b, num_experts,
+          static_cast<int>(group_size));
+      return static_cast<int>(hipGetLastError());
+    }
+  }
+#endif
   hipLaunchKernelGGL(
       (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t>),
       dim3(static_cast<unsigned int>((out_features_total + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),

@@ -35,7 +35,7 @@ def test_compact_projection(hip_test_target_arch, width, group, dual, equal):
 
     try:
         args = [upload(a) for a in (x, starts, padded, tiles)]
-        packs = [4, 4 if equal else 6] if dual else [5]
+        packs = [8, 8 if equal else 6] if dual else [5]
         refs = []
         for pack in packs:
             w = rng.integers(2**32, size=(4, pack, width), dtype=np.uint32)
