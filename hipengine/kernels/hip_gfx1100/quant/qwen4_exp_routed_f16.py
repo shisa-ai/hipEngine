@@ -145,6 +145,8 @@ def qwen4_exp_routed_f16_tile_map(
     *,
     tile_rows: int,
     tile_capacity: int,
+    min_rows: int = 0,
+    max_rows: int = 1 << 30,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -153,17 +155,23 @@ def qwen4_exp_routed_f16_tile_map(
 
     ``tiles_ptr`` holds ``tile_capacity`` int32 entries and ``tile_count_ptr``
     one int32. A prefix that needs more than ``tile_capacity`` entries
-    publishes a zero count, so the GEMMs launch no tile.
+    publishes a zero count, so the GEMMs launch no tile. ``min_rows``
+    (inclusive) and ``max_rows`` (exclusive) restrict the map to a row-count
+    cohort so one compacted prefix can be split into mixed-width launches.
     """
 
     if not 0 < num_experts <= 1024:
         raise ValueError("routed F16 tile map supports 1..1024 experts")
     if tile_rows < 16 or tile_rows % 16 or tile_capacity <= 0:
         raise ValueError("routed F16 tile map needs 16-multiple tile rows")
+    if min_rows < 0 or max_rows <= min_rows or max_rows > 0x7FFFFFFF:
+        raise ValueError("routed F16 tile map needs valid min_rows/max_rows")
     library = library or build_qwen4_exp_routed_f16(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_TILE_MAP)
-    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+    fn.argtypes = (
+        [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 5 + [ctypes.c_void_p]
+    )
     fn.restype = ctypes.c_int
     _check(
         fn(
@@ -173,6 +181,8 @@ def qwen4_exp_routed_f16_tile_map(
             ctypes.c_int64(num_experts),
             ctypes.c_int64(tile_rows),
             ctypes.c_int64(tile_capacity),
+            ctypes.c_int64(min_rows),
+            ctypes.c_int64(max_rows),
             ctypes.c_void_p(stream),
         ),
         runtime,
@@ -188,6 +198,8 @@ def qwen4_exp_routed_f16_tile_map_ordered(
     *,
     tile_rows: int,
     tile_capacity: int,
+    min_rows: int = 0,
+    max_rows: int = 1 << 30,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -199,16 +211,21 @@ def qwen4_exp_routed_f16_tile_map_ordered(
     ``tile_count_ptr`` must hold two int32 entries: ``[0]`` receives the live
     tile count and ``[1]`` is reset to zero for the persistent GEMM's atomic
     work queue. A prefix past ``tile_capacity`` publishes a zero count.
+    ``min_rows``/``max_rows`` restrict the map to a row-count cohort.
     """
 
     if not 0 < num_experts <= 1024:
         raise ValueError("routed F16 ordered tile map supports 1..1024 experts")
     if tile_rows < 16 or tile_rows % 16 or tile_capacity <= 0:
         raise ValueError("routed F16 ordered tile map needs 16-multiple tile rows")
+    if min_rows < 0 or max_rows <= min_rows or max_rows > 0x7FFFFFFF:
+        raise ValueError("routed F16 ordered tile map needs valid min_rows/max_rows")
     library = library or build_qwen4_exp_routed_f16(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_TILE_MAP_ORDERED)
-    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+    fn.argtypes = (
+        [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 5 + [ctypes.c_void_p]
+    )
     fn.restype = ctypes.c_int
     _check(
         fn(
@@ -218,6 +235,8 @@ def qwen4_exp_routed_f16_tile_map_ordered(
             ctypes.c_int64(num_experts),
             ctypes.c_int64(tile_rows),
             ctypes.c_int64(tile_capacity),
+            ctypes.c_int64(min_rows),
+            ctypes.c_int64(max_rows),
             ctypes.c_void_p(stream),
         ),
         runtime,

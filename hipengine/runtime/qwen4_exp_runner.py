@@ -7410,6 +7410,9 @@ def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
+_ROUTED_F16_ANY_ROWS = 1 << 30
+
+
 def _routed_f16_gate_up_tile_rows(compact_rows: int, experts: int) -> int:
     """Macro tile for the paired gate/up GEMM from the mean expert bucket."""
 
@@ -7424,6 +7427,80 @@ def _routed_f16_down_tile_rows(compact_rows: int, experts: int) -> int:
     return 48 if compact_rows >= 12 * experts else 16
 
 
+_ROUTED_F16_COHORT_MIN_EXPERTS = 16
+_ROUTED_F16_COHORT_MIN_RATIO = 6
+_ROUTED_F16_GATE_WIDE_MIN_ROWS = 65
+_ROUTED_F16_DOWN_WIDE_MIN_ROWS = 49
+
+
+def _routed_f16_gate_up_cohorts(compact_rows: int, experts: int) -> tuple[tuple[int, int, int], ...]:
+    """Row-count cohorts ``(min_rows, max_rows, tile_rows)`` for gate/up.
+
+    Above a mean bucket of six rows, small experts stay on a 64-row tile and
+    hot experts (>=65 rows) move to the 128-row tile, cutting weight decode on
+    hot experts without padding the long tail. Smaller batches keep the
+    uniform single-cohort launch.
+    """
+
+    if (
+        experts >= _ROUTED_F16_COHORT_MIN_EXPERTS
+        and compact_rows >= _ROUTED_F16_COHORT_MIN_RATIO * experts
+    ):
+        return (
+            (0, _ROUTED_F16_GATE_WIDE_MIN_ROWS, 64),
+            (_ROUTED_F16_GATE_WIDE_MIN_ROWS, _ROUTED_F16_ANY_ROWS, 128),
+        )
+    return ((0, _ROUTED_F16_ANY_ROWS, _routed_f16_gate_up_tile_rows(compact_rows, experts)),)
+
+
+def _routed_f16_down_cohorts(
+    compact_rows: int, experts: int, max_tile_rows: int
+) -> tuple[tuple[int, int, int], ...]:
+    """Row-count cohorts ``(min_rows, max_rows, tile_rows)`` for down.
+
+    Quants with a 64-row down tile use 48 rows for small experts and 64 for
+    hot experts (>=49 rows) once the mean bucket reaches six rows. Quants
+    capped at 48 rows, and smaller batches, keep the uniform launch.
+    """
+
+    if (
+        experts >= _ROUTED_F16_COHORT_MIN_EXPERTS
+        and max_tile_rows >= 64
+        and compact_rows >= _ROUTED_F16_COHORT_MIN_RATIO * experts
+    ):
+        return (
+            (0, _ROUTED_F16_DOWN_WIDE_MIN_ROWS, 48),
+            (_ROUTED_F16_DOWN_WIDE_MIN_ROWS, _ROUTED_F16_ANY_ROWS, 64),
+        )
+    return (
+        (
+            0,
+            _ROUTED_F16_ANY_ROWS,
+            min(max_tile_rows, _routed_f16_down_tile_rows(compact_rows, experts)),
+        ),
+    )
+
+
+def _routed_f16_cohort_capacity(
+    compact: int,
+    experts: int,
+    tile_rows: int,
+    min_rows: int,
+    max_rows: int,
+) -> int:
+    """Safe tile capacity for one row-count cohort of a grouped prefix."""
+
+    full = routed_f16_tile_capacity(compact, experts, tile_rows)
+    if min_rows <= 0 and max_rows > compact:
+        return full
+    max_included = min(experts, compact // max(1, min_rows))
+    if max_rows - 1 <= tile_rows:
+        bound = max_included
+    else:
+        bound = compact // tile_rows + max_included
+    return max(1, min(full, bound))
+
+
 def _routed_f16_tile_map(
     scratch: "Qwen4ExpMoEScratch",
     *,
@@ -7433,16 +7510,21 @@ def _routed_f16_tile_map(
     stream: int,
     runtime: HipRuntime,
     ordered: bool = False,
+    min_rows: int = 0,
+    max_rows: int = _ROUTED_F16_ANY_ROWS,
 ) -> int:
     """Build the routed tile map in the grouped scratch; returns its capacity.
 
     The int32 entries and count reuse the grouped 16-row tile buffers, which
     are sized for at least as many int64 entries. ``ordered`` publishes the
     heaviest-first tile order and resets the persistent queue counter in the
-    second int32 slot of ``group_wmma_total``.
+    second int32 slot of ``group_wmma_total``. ``min_rows`` (inclusive) and
+    ``max_rows`` (exclusive) select a row-count cohort.
     """
 
-    capacity = routed_f16_tile_capacity(compact, experts, tile_rows)
+    capacity = _routed_f16_cohort_capacity(
+        compact, experts, tile_rows, min_rows, max_rows
+    )
     if capacity * DType.INT32.itemsize > scratch.group_tile_expert.nbytes:
         raise RuntimeError("Qwen4Exp routed F16 tile capacity is invalid")
     if ordered:
@@ -7453,6 +7535,8 @@ def _routed_f16_tile_map(
             experts,
             tile_rows=tile_rows,
             tile_capacity=capacity,
+            min_rows=min_rows,
+            max_rows=max_rows,
             stream=stream,
             runtime=runtime,
         )
@@ -7464,6 +7548,8 @@ def _routed_f16_tile_map(
             experts,
             tile_rows=tile_rows,
             tile_capacity=capacity,
+            min_rows=min_rows,
+            max_rows=max_rows,
             stream=stream,
             runtime=runtime,
         )
@@ -8527,40 +8613,75 @@ def run_qwen4_exp_moe(
                     stream=stream,
                 )
             else:
-                if verify_map is not None and rows <= 4:
-                    gate_up_tile_rows = 4
+                if verify_map is not None or verify_gate:
+                    if verify_map is not None and rows <= 4:
+                        gate_up_tile_rows = 4
+                    else:
+                        gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
+                    gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
+                        scratch,
+                        compact=compact,
+                        experts=experts,
+                        tile_rows=gate_up_tile_rows,
+                        stream=stream,
+                        runtime=active_runtime,
+                    )
+                    resolve(
+                        backend=backend,
+                        layer="moe_linear",
+                        quant=gate_quant,
+                        variant=Q5K_VERIFY_GATE_VARIANT if verify_gate else ROUTED_F16_GATE_UP_VARIANT,
+                    )(
+                        scratch.hidden_bf16.ptr,
+                        scratch.group_expert_start.ptr,
+                        scratch.group_tile_expert.ptr,
+                        scratch.group_wmma_total.ptr,
+                        weights["expert_gate"].allocation("raw").tensor.ptr,
+                        weights["expert_up"].allocation("raw").tensor.ptr,
+                        scratch.expert_intermediate.ptr,
+                        hidden,
+                        ffn,
+                        tile_rows=gate_up_tile_rows,
+                        tile_capacity=gate_up_capacity,
+                        row_lanes_ptr=scratch.group_sorted_lanes.ptr,
+                        top_k=top_k,
+                        stream=stream,
+                        runtime=active_runtime,
+                    )
                 else:
-                    gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
-                gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
-                    scratch,
-                    compact=compact,
-                    experts=experts,
-                    tile_rows=gate_up_tile_rows,
-                    stream=stream,
-                    runtime=active_runtime,
-                )
-                resolve(
-                    backend=backend,
-                    layer="moe_linear",
-                    quant=gate_quant,
-                    variant=Q5K_VERIFY_GATE_VARIANT if verify_gate else ROUTED_F16_GATE_UP_VARIANT,
-                )(
-                    scratch.hidden_bf16.ptr,
-                    scratch.group_expert_start.ptr,
-                    scratch.group_tile_expert.ptr,
-                    scratch.group_wmma_total.ptr,
-                    weights["expert_gate"].allocation("raw").tensor.ptr,
-                    weights["expert_up"].allocation("raw").tensor.ptr,
-                    scratch.expert_intermediate.ptr,
-                    hidden,
-                    ffn,
-                    tile_rows=gate_up_tile_rows,
-                    tile_capacity=gate_up_capacity,
-                    row_lanes_ptr=scratch.group_sorted_lanes.ptr,
-                    top_k=top_k,
-                    stream=stream,
-                    runtime=active_runtime,
-                )
+                    for cohort_min, cohort_max, gate_up_tile_rows in _routed_f16_gate_up_cohorts(compact, experts):
+                        gate_up_capacity = _routed_f16_tile_map(
+                            scratch,
+                            compact=compact,
+                            experts=experts,
+                            tile_rows=gate_up_tile_rows,
+                            min_rows=cohort_min,
+                            max_rows=cohort_max,
+                            stream=stream,
+                            runtime=active_runtime,
+                        )
+                        resolve(
+                            backend=backend,
+                            layer="moe_linear",
+                            quant=gate_quant,
+                            variant=ROUTED_F16_GATE_UP_VARIANT,
+                        )(
+                            scratch.hidden_bf16.ptr,
+                            scratch.group_expert_start.ptr,
+                            scratch.group_tile_expert.ptr,
+                            scratch.group_wmma_total.ptr,
+                            weights["expert_gate"].allocation("raw").tensor.ptr,
+                            weights["expert_up"].allocation("raw").tensor.ptr,
+                            scratch.expert_intermediate.ptr,
+                            hidden,
+                            ffn,
+                            tile_rows=gate_up_tile_rows,
+                            tile_capacity=gate_up_capacity,
+                            row_lanes_ptr=scratch.group_sorted_lanes.ptr,
+                            top_k=top_k,
+                            stream=stream,
+                            runtime=active_runtime,
+                        )
         elif exact_grouped_q4_gate:
             q4_iu8_exact = (
                 _qwen4_exp_q4_iu8_exact_enabled(q4_iu8_exact_enabled)
@@ -8946,42 +9067,52 @@ def run_qwen4_exp_moe(
                 stream=stream,
             )
         elif routed_f16 and not verify_gate:
-            down_tile_rows = min(
-                down_tile_max, _routed_f16_down_tile_rows(compact, experts)
-            )
             down_work_queue = bool(routed_f16_work_queue and verify_map is None)
-            down_capacity = compact if verify_map is not None else _routed_f16_tile_map(
-                scratch,
-                compact=compact,
-                experts=experts,
-                tile_rows=down_tile_rows,
-                stream=stream,
-                runtime=active_runtime,
-                ordered=down_work_queue,
-            )
-            resolve(
-                backend=backend,
-                layer="moe_linear",
-                quant=weights["expert_down"].spec.quant_key,
-                variant=(
-                    ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT
-                    if down_work_queue
-                    else ROUTED_F16_LINEAR_VARIANT
-                ),
-            )(
-                scratch.expert_intermediate.ptr,
-                scratch.group_expert_start.ptr,
-                scratch.group_tile_expert.ptr,
-                scratch.group_wmma_total.ptr,
-                weights["expert_down"].allocation("raw").tensor.ptr,
-                scratch.expert_down.ptr,
-                ffn,
-                hidden,
-                tile_rows=down_tile_rows,
-                tile_capacity=down_capacity,
-                stream=stream,
-                runtime=active_runtime,
-            )
+            if verify_map is not None:
+                down_cohorts = (
+                    (
+                        0,
+                        _ROUTED_F16_ANY_ROWS,
+                        min(down_tile_max, _routed_f16_down_tile_rows(compact, experts)),
+                    ),
+                )
+            else:
+                down_cohorts = _routed_f16_down_cohorts(compact, experts, down_tile_max)
+            for cohort_min, cohort_max, down_tile_rows in down_cohorts:
+                down_capacity = compact if verify_map is not None else _routed_f16_tile_map(
+                    scratch,
+                    compact=compact,
+                    experts=experts,
+                    tile_rows=down_tile_rows,
+                    min_rows=cohort_min,
+                    max_rows=cohort_max,
+                    stream=stream,
+                    runtime=active_runtime,
+                    ordered=down_work_queue,
+                )
+                resolve(
+                    backend=backend,
+                    layer="moe_linear",
+                    quant=weights["expert_down"].spec.quant_key,
+                    variant=(
+                        ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT
+                        if down_work_queue
+                        else ROUTED_F16_LINEAR_VARIANT
+                    ),
+                )(
+                    scratch.expert_intermediate.ptr,
+                    scratch.group_expert_start.ptr,
+                    scratch.group_tile_expert.ptr,
+                    scratch.group_wmma_total.ptr,
+                    weights["expert_down"].allocation("raw").tensor.ptr,
+                    scratch.expert_down.ptr,
+                    ffn,
+                    hidden,
+                    tile_rows=down_tile_rows,
+                    tile_capacity=down_capacity,
+                    stream=stream,
+                    runtime=active_runtime,
+                )
         elif weights["expert_down"].spec.quant_key == "gguf_q5_1":
             q5_wmma = _qwen4_exp_q51_wmma_down_enabled(
                 production_grouped_moe, q51_wmma_down

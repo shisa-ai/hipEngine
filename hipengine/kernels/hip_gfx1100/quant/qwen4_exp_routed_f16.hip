@@ -877,12 +877,15 @@ __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
                                     std::int32_t* __restrict__ n_tiles,
                                     std::int32_t n_experts,
                                     std::int32_t tile_rows,
-                                    std::int32_t capacity) {
+                                    std::int32_t capacity,
+                                    std::int32_t min_rows,
+                                    std::int32_t max_rows) {
   __shared__ std::int32_t first[1025];
   for (std::int32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     const std::int32_t rows =
         static_cast<std::int32_t>(bounds[e + 1] - bounds[e]);
-    first[e + 1] = (rows + tile_rows - 1) / tile_rows;
+    const bool include = rows > 0 && rows >= min_rows && rows < max_rows;
+    first[e + 1] = include ? (rows + tile_rows - 1) / tile_rows : 0;
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -918,13 +921,16 @@ __global__ void RoutedTileMapOrderedKernel(const std::int64_t* __restrict__ boun
                                            std::int32_t* __restrict__ n_tiles,
                                            std::int32_t n_experts,
                                            std::int32_t tile_rows,
-                                           std::int32_t capacity) {
+                                           std::int32_t capacity,
+                                           std::int32_t min_rows,
+                                           std::int32_t max_rows) {
   __shared__ std::int32_t counts[1024];
   __shared__ std::int32_t order[1024];
   __shared__ std::int32_t first[1025];
   const int tid = static_cast<int>(threadIdx.x);
   if (tid < n_experts) {
-    counts[tid] = static_cast<std::int32_t>(bounds[tid + 1] - bounds[tid]);
+    const int rows = static_cast<int>(bounds[tid + 1] - bounds[tid]);
+    counts[tid] = (rows > 0 && rows >= min_rows && rows < max_rows) ? rows : 0;
   }
   __syncthreads();
   // Rank sort by descending row count, tie expert id ascending. Every active
@@ -1022,16 +1028,19 @@ extern "C" int hipengine_qwen4_exp_routed_f16_verify_map(
 extern "C" int hipengine_qwen4_exp_routed_f16_tile_map(
     const std::int64_t* bounds, std::int32_t* tiles, std::int32_t* n_tiles,
     std::int64_t n_experts, std::int64_t tile_rows, std::int64_t capacity,
-    hipStream_t stream) {
+    std::int64_t min_rows, std::int64_t max_rows, hipStream_t stream) {
   if (!bounds || !tiles || !n_tiles || n_experts <= 0 || n_experts > 1024 ||
-      tile_rows < 16 || tile_rows % 16 != 0 || capacity <= 0) {
+      tile_rows < 16 || tile_rows % 16 != 0 || capacity <= 0 ||
+      min_rows < 0 || max_rows <= min_rows || max_rows > 0x7fffffffLL) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(RoutedTileMapKernel, dim3(1), dim3(1024), 0, stream,
                      bounds, tiles, n_tiles,
                      static_cast<std::int32_t>(n_experts),
                      static_cast<std::int32_t>(tile_rows),
-                     static_cast<std::int32_t>(capacity));
+                     static_cast<std::int32_t>(capacity),
+                     static_cast<std::int32_t>(min_rows),
+                     static_cast<std::int32_t>(max_rows));
   return static_cast<int>(hipGetLastError());
 }
 
@@ -1039,16 +1048,19 @@ extern "C" int hipengine_qwen4_exp_routed_f16_tile_map_ordered(
     const std::int64_t* bounds, std::int32_t* tiles,
     std::int32_t* n_tiles, std::int64_t n_experts,
     std::int64_t tile_rows, std::int64_t capacity,
-    hipStream_t stream) {
+    std::int64_t min_rows, std::int64_t max_rows, hipStream_t stream) {
   if (!bounds || !tiles || !n_tiles || n_experts <= 0 || n_experts > 1024 ||
-      tile_rows < 16 || tile_rows % 16 != 0 || capacity <= 0) {
+      tile_rows < 16 || tile_rows % 16 != 0 || capacity <= 0 ||
+      min_rows < 0 || max_rows <= min_rows || max_rows > 0x7fffffffLL) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(RoutedTileMapOrderedKernel, dim3(1), dim3(1024), 0, stream,
                      bounds, tiles, n_tiles,
                      static_cast<std::int32_t>(n_experts),
                      static_cast<std::int32_t>(tile_rows),
-                     static_cast<std::int32_t>(capacity));
+                     static_cast<std::int32_t>(capacity),
+                     static_cast<std::int32_t>(min_rows),
+                     static_cast<std::int32_t>(max_rows));
   return static_cast<int>(hipGetLastError());
 }
 

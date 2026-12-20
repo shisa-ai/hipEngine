@@ -140,17 +140,33 @@ def device():
         dev.close()
 
 
-def _tile_map(device: _Device, bounds: np.ndarray, tile_rows: int):
+def _tile_map(
+    device: _Device,
+    bounds: np.ndarray,
+    tile_rows: int,
+    *,
+    min_rows: int = 0,
+    max_rows: int = 1 << 30,
+    ordered: bool = False,
+):
     experts = bounds.size - 1
     capacity = routed_f16_tile_capacity(int(bounds[-1]), experts, tile_rows)
     tiles_host = np.full(capacity + 4, -1, dtype=np.int32)
-    count_host = np.full(1, -1, dtype=np.int32)
+    count_host = np.full(2 if ordered else 1, -1, dtype=np.int32)
+    if ordered:
+        count_host[1] = 123
     bounds_dev = device.upload(bounds)
     tiles_dev = device.upload(tiles_host)
     count_dev = device.upload(count_host)
-    qwen4_exp_routed_f16_tile_map(
+    build = (
+        qwen4_exp_routed_f16_tile_map_ordered
+        if ordered
+        else qwen4_exp_routed_f16_tile_map
+    )
+    build(
         bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr, experts,
         tile_rows=tile_rows, tile_capacity=capacity,
+        min_rows=min_rows, max_rows=max_rows,
         library=device.library, runtime=device.runtime,
     )
     return bounds_dev, tiles_dev, count_dev, capacity, tiles_host, count_host
@@ -528,3 +544,167 @@ def test_linear_work_queue_matches_static_bit_exact(
             queue_out = device.download(queue_dev, queue_host)
             np.testing.assert_array_equal(queue_out, static_out)
         assert (queue_out[rows:] == _SENTINEL).all()
+
+
+@pytest.mark.parametrize("tile_rows", [16, 48, 64, 128])
+@pytest.mark.parametrize("min_rows,max_rows", [
+    (0, 49),
+    (49, 65),
+    (65, 1 << 30),
+    (17, 65),
+    (1000, 1 << 30),
+])
+def test_tile_map_filters_row_count_cohorts(
+    device, tile_rows, min_rows, max_rows
+) -> None:
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    experts = len(_COUNTS)
+    _, tiles_dev, count_dev, capacity, tiles_host, count_host = _tile_map(
+        device, bounds, tile_rows, min_rows=min_rows, max_rows=max_rows
+    )
+    included = [
+        expert for expert, rows in enumerate(_COUNTS)
+        if rows > 0 and min_rows <= rows < max_rows
+    ]
+    expected = [
+        expert | (tile << 16)
+        for expert in included
+        for tile in range((_COUNTS[expert] + tile_rows - 1) // tile_rows)
+    ]
+    count = device.download(count_dev, count_host)
+    tiles = device.download(tiles_dev, tiles_host)
+    assert int(count[0]) == len(expected)
+    assert tiles[: len(expected)].tolist() == expected
+    assert (tiles[len(expected):capacity] == -1).all()
+    assert (tiles[capacity:] == -1).all()
+    del experts
+
+
+@pytest.mark.parametrize("tile_rows", [48, 64])
+def test_ordered_tile_map_filters_row_count_cohorts(device, tile_rows) -> None:
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    experts = len(_COUNTS)
+    min_rows, max_rows = 49, 1 << 30
+    _, tiles_dev, count_dev, capacity, tiles_host, count_host = _tile_map(
+        device, bounds, tile_rows, min_rows=min_rows, max_rows=max_rows, ordered=True
+    )
+    included = [
+        expert for expert, rows in enumerate(_COUNTS)
+        if min_rows <= rows < max_rows
+    ]
+    order = sorted(included, key=lambda e: (-_COUNTS[e], e))
+    expected = [
+        expert | (tile << 16)
+        for expert in order
+        for tile in range((_COUNTS[expert] + tile_rows - 1) // tile_rows)
+    ]
+    count = device.download(count_dev, count_host)
+    tiles = device.download(tiles_dev, tiles_host)
+    assert int(count[0]) == len(expected)
+    assert int(count[1]) == 0
+    assert tiles[: len(expected)].tolist() == expected
+    assert (tiles[len(expected):capacity] == -1).all()
+    del experts
+
+
+@pytest.mark.parametrize(
+    "make,gate_up,qtype",
+    [
+        (make_q4_k_weight, qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out,
+         GGMLQuantizationType.Q4_K),
+        (make_q5_k_weight, qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out,
+         GGMLQuantizationType.Q5_K),
+    ],
+)
+def test_gate_up_mixed_cohorts_match_uniform_bit_exact(
+    device, make, gate_up, qtype
+) -> None:
+    del qtype
+    in_features, out_features = 512, 160
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    rows = int(bounds[-1])
+    experts = len(_COUNTS)
+    x_bits, _ = _inputs(rows, in_features, seed=99)
+    gate = _expert_weights(make, experts, out_features, in_features)
+    up = np.ascontiguousarray(gate[::-1])
+    x_dev = device.upload(x_bits)
+    gate_dev = device.upload(gate)
+    up_dev = device.upload(up)
+
+    def launch(cohorts):
+        out_host = np.full((rows + 2, out_features), _SENTINEL, dtype=np.uint16)
+        out_dev = device.upload(out_host)
+        for min_rows, max_rows, tile_rows in cohorts:
+            bounds_dev, tiles_dev, count_dev, capacity, _, _ = _tile_map(
+                device, bounds, tile_rows, min_rows=min_rows, max_rows=max_rows
+            )
+            gate_up(
+                x_dev.ptr, bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr,
+                gate_dev.ptr, up_dev.ptr, out_dev.ptr, in_features, out_features,
+                tile_rows=tile_rows, tile_capacity=capacity,
+                library=device.library, runtime=device.runtime,
+            )
+        out = device.download(out_dev, out_host)
+        assert (out[rows:] == _SENTINEL).all()
+        return out[:rows]
+
+    uniform = launch(((0, 1 << 30, 64),))
+    mixed = launch(((0, 65, 64), (65, 1 << 30, 128)))
+    np.testing.assert_array_equal(mixed, uniform)
+
+
+@pytest.mark.parametrize(
+    "make,linear,work_queue,in_features",
+    [
+        (make_q5_1_weight, qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out, 640),
+        (make_q8_0_weight, qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out, 640),
+        (make_q6_k_weight, qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out, 512),
+    ],
+)
+def test_linear_mixed_cohorts_match_uniform_bit_exact(
+    device, make, linear, work_queue, in_features
+) -> None:
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    rows = int(bounds[-1])
+    experts = len(_COUNTS)
+    out_features = 257
+    x_bits, _ = _inputs(rows, in_features, seed=77)
+    weights = _expert_weights(make, experts, out_features, in_features)
+    x_dev = device.upload(x_bits)
+    w_dev = device.upload(weights)
+
+    def launch(cohorts, persistent):
+        out_host = np.full((rows + 2, out_features), _SENTINEL, dtype=np.uint16)
+        out_dev = device.upload(out_host)
+        for min_rows, max_rows, tile_rows in cohorts:
+            bounds_dev, tiles_dev, count_dev, capacity, _, _ = _tile_map(
+                device, bounds, tile_rows, min_rows=min_rows, max_rows=max_rows,
+                ordered=persistent,
+            )
+            if persistent:
+                work_queue(
+                    x_dev.ptr, bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr,
+                    w_dev.ptr, out_dev.ptr, in_features, out_features,
+                    tile_rows=tile_rows, tile_capacity=capacity,
+                    persistent_ctas=16,
+                    library=device.library, runtime=device.runtime,
+                )
+            else:
+                linear(
+                    x_dev.ptr, bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr,
+                    w_dev.ptr, out_dev.ptr, in_features, out_features,
+                    tile_rows=tile_rows, tile_capacity=capacity,
+                    library=device.library, runtime=device.runtime,
+                )
+        out = device.download(out_dev, out_host)
+        assert (out[rows:] == _SENTINEL).all()
+        return out[:rows]
+
+    uniform = launch(((0, 1 << 30, 64),), False)
+    static_mixed = launch(((0, 49, 48), (49, 1 << 30, 64)), False)
+    queue_mixed = launch(((0, 49, 48), (49, 1 << 30, 64)), True)
+    np.testing.assert_array_equal(static_mixed, uniform)
+    np.testing.assert_array_equal(queue_mixed, uniform)
