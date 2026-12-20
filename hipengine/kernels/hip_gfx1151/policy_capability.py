@@ -73,15 +73,12 @@ PARO_SPECDEC2_MTP2_C1 = True
 # engine code; the legacy env flags remain explicit rollback opt-outs.
 PARO_RETAINED_BATCH_DEFAULTS = True
 PARO_NATIVE_BATCH_DECODE_DEFAULT = True
-# Amortize single-slot HIP graph capture over greedy decode transitions.
-PARO_GREEDY_GRAPH_MIN_STEPS = 64
 
 
 __all__ = [
     "BACKEND",
     "GGUF_CONSUMER_LAYERS",
     "PARO_FULL_ATTN_NATIVE_EXACT_WIDTHS",
-    "PARO_GREEDY_GRAPH_MIN_STEPS",
     "PARO_NATIVE_BATCH_DECODE_DEFAULT",
     "PARO_RETAINED_BATCH_DEFAULTS",
     "PARO_SPECDEC2_MTP2_C1",
