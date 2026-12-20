@@ -1602,6 +1602,38 @@ such as XDNA and is not a universal recommendation. TuneD, host governor, and
 GPU `high` performance level were neutral or noisy in retained application
 tests. Treat all system settings as same-host experimental variables.
 
+#### Host-memory reclaim, cgroup, and queue pitfalls
+
+- ROCm 7.x on consumer Radeons has known host-reclaim pitfalls: KFD userptr
+  reclaim timeouts during long mapped-weight runs, page-cache pressure under a
+  cgroup `MemoryHigh` limit, and desktop VRAM/GTT reservations that shrink the
+  memory available to a large unified-memory model. Check the process cgroup's
+  `memory.max`/`memory.high`, page-cache behavior, and the desktop compositor's
+  GTT/VRAM use before blaming the kernel.
+- hipEngine's sparse PLE path reads the file-backed PLE table on the CPU and
+  stages bounded host buffers; it does not register the PLE mmap as a GPU
+  userptr allocation. The registered surfaces to inspect are the bounded
+  staging/transfer buffers and the mapped host token embedding: gfx1100
+  registers the raw Q4_K GGUF mmap range with `HIP_HOST_REGISTER_MAPPED`, while
+  gfx1151 registers an anonymous byte-for-byte copy. The latter is a long-lived
+  userptr allocation of hundreds of MiB for large vocabularies, so test a
+  long-running mapped/GTT-resident workload before changing host-reclaim knobs.
+- `HIPENGINE_ROCM_HOST_RECLAIM_POLICY` provides two opt-in, reversible pre-load
+  policies: `paged_userptr_off` (`HSA_USERPTR_FOR_PAGED_MEM=0`) and
+  `pinned_min_xfer_1m` (`GPU_PINNED_MIN_XFER_SIZE=1048576`). Explicit user
+  values for those ROCm variables win. These knobs are runtime-version-specific,
+  so keep the default `off` unless an observed failure or a controlled soak
+  justifies them, and re-check after a ROCm upgrade.
+- Do not add two-queue startup priming on gfx1151 by default. hipEngine already
+  defaults `GPU_MAX_HW_QUEUES=2` there, and the upstream priming workaround is
+  for RDNA4 (`gfx1200`/`gfx1201`) and is skipped when the queue limit is `1` or
+  `2`. If a gfx1200/gfx1201 backend is added later, evaluate priming in that
+  backend's pre-load policy rather than globally.
+- A cgroup `MemoryHigh` limit can throttle page cache while a mapped model is
+  being faulted in; prefer headroom for the model plus KV/workspace and measure
+  host pressure during a long soak. Do not silently gate admission on model
+  identity or set host-memory overrides globally.
+
 ### 9.4 `gfx1151` cautions
 
 - A 20-"multiprocessor" report is WGP-like; do not stop at 20 workgroups when

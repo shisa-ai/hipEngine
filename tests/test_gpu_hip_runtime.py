@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 
 import pytest
 
@@ -189,6 +190,27 @@ def test_get_runtime_configures_process_environment_before_loading_library(monke
 
     assert get_hip_runtime() is fake_runtime
     assert events == ["configure", "load"]
+
+
+def test_get_runtime_applies_rocm_host_reclaim_policy_before_loading_library(monkeypatch) -> None:
+    import hipengine.kernels.backends as backends
+
+    monkeypatch.setenv("HIPENGINE_ROCM_HOST_RECLAIM_POLICY", "paged_userptr_off")
+    monkeypatch.delenv("HSA_USERPTR_FOR_PAGED_MEM", raising=False)
+    monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+    monkeypatch.setattr(backends, "detect_hip_target_arches", lambda: ("gfx1151",))
+    seen: dict[str, str | None] = {}
+
+    def load(cls, path: str):
+        del cls, path
+        seen["hsa_userptr"] = os.environ.get("HSA_USERPTR_FOR_PAGED_MEM")
+        seen["queues"] = os.environ.get("GPU_MAX_HW_QUEUES")
+        return object()
+
+    monkeypatch.setattr(HipRuntime, "load", classmethod(load))
+
+    assert get_hip_runtime() is not None
+    assert seen == {"hsa_userptr": "0", "queues": "2"}
 
 
 def test_pinned_host_allocation_and_release() -> None:

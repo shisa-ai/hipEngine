@@ -261,6 +261,104 @@ def test_explicit_gfx1100_backend_hint_applies_when_arch_detection_is_empty() ->
     assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
 
 
+def test_rocm_host_reclaim_policy_is_off_by_default() -> None:
+    env: dict[str, str] = {}
+
+    applied = configure_hip_process_environment(detected_arches=["gfx1151"], env=env)
+
+    assert applied == {"GPU_MAX_HW_QUEUES": "2"}
+    assert "HSA_USERPTR_FOR_PAGED_MEM" not in env
+    assert "GPU_PINNED_MIN_XFER_SIZE" not in env
+
+
+def test_rocm_host_reclaim_policy_applies_paged_userptr_off() -> None:
+    env = {"HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "paged_userptr_off"}
+
+    applied = configure_hip_process_environment(detected_arches=["gfx1151"], env=env)
+
+    assert applied == {"GPU_MAX_HW_QUEUES": "2", "HSA_USERPTR_FOR_PAGED_MEM": "0"}
+    assert env["HSA_USERPTR_FOR_PAGED_MEM"] == "0"
+
+
+def test_rocm_host_reclaim_policy_applies_pinned_min_xfer_on_gfx1100() -> None:
+    env = {"HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "pinned_min_xfer_1m"}
+
+    applied = configure_hip_process_environment(detected_arches=["gfx1100"], env=env)
+
+    assert applied == {
+        "HSA_SCRATCH_SINGLE_LIMIT": "8388608",
+        "GPU_PINNED_MIN_XFER_SIZE": "1048576",
+    }
+    assert env["GPU_PINNED_MIN_XFER_SIZE"] == "1048576"
+
+
+def test_rocm_host_reclaim_policy_preserves_explicit_rocm_override() -> None:
+    env = {
+        "HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "paged_userptr_off",
+        "HSA_USERPTR_FOR_PAGED_MEM": "1",
+    }
+
+    applied = configure_hip_process_environment(detected_arches=["gfx1151"], env=env)
+
+    assert applied == {"GPU_MAX_HW_QUEUES": "2"}
+    assert env["HSA_USERPTR_FOR_PAGED_MEM"] == "1"
+
+
+def test_rocm_host_reclaim_policy_preserves_explicit_pinned_override() -> None:
+    env = {
+        "HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "pinned_min_xfer_1m",
+        "GPU_PINNED_MIN_XFER_SIZE": "2097152",
+    }
+
+    applied = configure_hip_process_environment(detected_arches=["gfx1100"], env=env)
+
+    assert applied == {"HSA_SCRATCH_SINGLE_LIMIT": "8388608"}
+    assert env["GPU_PINNED_MIN_XFER_SIZE"] == "2097152"
+
+
+def test_rocm_host_reclaim_policy_applies_on_mixed_recognized_arches() -> None:
+    env = {"HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "paged_userptr_off"}
+
+    applied = configure_hip_process_environment(
+        detected_arches=["gfx1151", "gfx1100"],
+        env=env,
+    )
+
+    assert applied == {"HSA_USERPTR_FOR_PAGED_MEM": "0"}
+    assert "GPU_MAX_HW_QUEUES" not in env
+    assert "HSA_SCRATCH_SINGLE_LIMIT" not in env
+
+
+def test_rocm_host_reclaim_policy_applies_with_explicit_backend_hint() -> None:
+    env = {
+        "HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "pinned_min_xfer_1m",
+        "HIPENGINE_BACKEND": "hip_gfx1151",
+    }
+
+    applied = configure_hip_process_environment(detected_arches=[], env=env)
+
+    assert applied == {
+        "GPU_MAX_HW_QUEUES": "2",
+        "GPU_PINNED_MIN_XFER_SIZE": "1048576",
+    }
+
+
+def test_rocm_host_reclaim_policy_requires_a_hip_context() -> None:
+    env = {"HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "paged_userptr_off"}
+
+    applied = configure_hip_process_environment(detected_arches=[], env=env)
+
+    assert applied == {}
+    assert "HSA_USERPTR_FOR_PAGED_MEM" not in env
+
+
+def test_rocm_host_reclaim_policy_rejects_invalid_value() -> None:
+    env = {"HIPENGINE_ROCM_HOST_RECLAIM_POLICY": "both"}
+
+    with pytest.raises(ValueError, match="HIPENGINE_ROCM_HOST_RECLAIM_POLICY must be one of"):
+        configure_hip_process_environment(detected_arches=["gfx1151"], env=env)
+
+
 def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

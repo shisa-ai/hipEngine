@@ -25,6 +25,14 @@ _ENV_BACKEND = "HIPENGINE_BACKEND"
 _ENV_HIP_ARCH = "HIPENGINE_HIP_ARCH"
 _ENV_GPU_MAX_HW_QUEUES = "GPU_MAX_HW_QUEUES"
 _ENV_HSA_SCRATCH_SINGLE_LIMIT = "HSA_SCRATCH_SINGLE_LIMIT"
+_ENV_HSA_USERPTR_FOR_PAGED_MEM = "HSA_USERPTR_FOR_PAGED_MEM"
+_ENV_GPU_PINNED_MIN_XFER_SIZE = "GPU_PINNED_MIN_XFER_SIZE"
+_ENV_ROCM_HOST_RECLAIM_POLICY = "HIPENGINE_ROCM_HOST_RECLAIM_POLICY"
+_ROCM_HOST_RECLAIM_POLICIES = {
+    "off": (),
+    "paged_userptr_off": ((_ENV_HSA_USERPTR_FOR_PAGED_MEM, "0"),),
+    "pinned_min_xfer_1m": ((_ENV_GPU_PINNED_MIN_XFER_SIZE, "1048576"),),
+}
 # Applied in this order: ROCR filters the physical device list, then HIP indexes
 # the ROCR-visible result. They compose; one does not override the other.
 _ENV_ROCR_VISIBLE_DEVICES = "ROCR_VISIBLE_DEVICES"
@@ -198,9 +206,12 @@ def configure_hip_process_environment(
     gfx1100 caps reclaimable single-dispatch scratch at 8 MiB instead of
     ROCr's much larger default threshold; gfx1151 uses two hardware queues after
     complete same-host queue-policy validation while remaining below ROCm's
-    documented default of four. The policy is applied only when all recognized
-    visible HIP architectures map to the same backend. Existing environment
-    values are never overwritten, so users retain explicit rollback/control.
+    documented default of four. The default policy is applied only when all
+    recognized visible HIP architectures map to the same backend. An explicit
+    ``HIPENGINE_ROCM_HOST_RECLAIM_POLICY`` can opt into the ROCm 7.x paged
+    userptr or pinned-transfer workarounds on any recognized HIP process.
+    Existing environment values are never overwritten, so users retain explicit
+    rollback/control.
     """
 
     env_map = os.environ if env is None else env
@@ -231,10 +242,35 @@ def configure_hip_process_environment(
                 f"{_ENV_GPU_MAX_HW_QUEUES} must be a positive integer"
             ) from exc
 
+    reclaim_policy = (
+        env_map.get(_ENV_ROCM_HOST_RECLAIM_POLICY) or "off"
+    ).strip().lower()
+    if reclaim_policy not in _ROCM_HOST_RECLAIM_POLICIES:
+        valid = ", ".join(sorted(_ROCM_HOST_RECLAIM_POLICIES))
+        raise ValueError(
+            f"{_ENV_ROCM_HOST_RECLAIM_POLICY} must be one of {valid}; "
+            f"got {reclaim_policy!r}"
+        )
+
     applied: dict[str, str] = {}
     backend = next(iter(backends)) if len(backends) == 1 else None
     if backend is not None:
         for name, value in HIP_BACKEND_PROCESS_ENV_DEFAULTS.get(backend, {}).items():
+            if name in env_map:
+                continue
+            env_map[name] = value
+            applied[name] = value
+
+    # Explicit host-reclaim workarounds for ROCm 7.x consumer Radeons. They
+    # are opt-in because they are runtime-version-specific and change host
+    # memory pinning behavior; an explicit user value for the ROCm variable
+    # always wins. Mixed recognized HIP arches still receive the explicit
+    # process-wide policy.
+    hip_context = bool(backends) or (
+        (env_map.get(_ENV_BACKEND) or "").strip() in HIP_BACKEND_TARGET_ARCH
+    )
+    if hip_context:
+        for name, value in _ROCM_HOST_RECLAIM_POLICIES[reclaim_policy]:
             if name in env_map:
                 continue
             env_map[name] = value
