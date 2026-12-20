@@ -3181,7 +3181,7 @@ def _launch_fusedw4_prefill_dual_fp16(
     if tile_m is None:
         tile_m = _default_fusedw4_tile_m(rows, max(out_packed_a, out_packed_b))
     if tile_n is None:
-        tile_n = 32 if rows >= 32 else 16
+        tile_n = _default_fusedw4_tile_n(rows, tile_m)
     library = library or build_paro_awq_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(library, symbol, _ARGTYPES_FUSEDW4_PREFILL_DUAL, ctypes.c_int)
@@ -3216,7 +3216,7 @@ def _launch_fusedw4_prefill_fp16(
     if tile_m is None:
         tile_m = _default_fusedw4_tile_m(rows, out_packed)
     if tile_n is None:
-        tile_n = 32 if rows >= 32 else 16
+        tile_n = _default_fusedw4_tile_n(rows, tile_m)
     library = library or build_paro_awq_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(library, symbol, _ARGTYPES_FUSEDW4_PREFILL_SINGLE, ctypes.c_int)
@@ -3224,6 +3224,12 @@ def _launch_fusedw4_prefill_fp16(
              rows, in_features, out_packed, group_size, tile_m, tile_n,
              stream)
     _check_launch(runtime, err)
+
+
+def _default_fusedw4_tile_n(rows: int, tile_m: int) -> int:
+    if rows >= 128 and tile_m == 32 and os.environ.get("HIPENGINE_HIP_ARCH") == "gfx1151":
+        return 64
+    return 32 if rows >= 32 else 16
 
 
 def _default_fusedw4_tile_m(rows: int, out_packed: int) -> int:
