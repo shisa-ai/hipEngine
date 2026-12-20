@@ -116,10 +116,10 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
 #else
   constexpr bool pair_tiles = false;
 #endif
-  // Group relative to this expert, not the grid: experts can start on odd tiles.
-  constexpr int tiles = pair_tiles ? 4 : 1;
-  if (tile_row_in_expert % (16 * tiles)) return;
-  float8_t extra[3] = {};
+  // Pair relative to this expert, not the grid: an expert can start on an odd tile.
+  if (pair_tiles && (tile_row_in_expert & 16)) return;
+  const bool second = pair_tiles && tile_row_in_expert + 16 < expert_count;
+  float8_t acc_next = {};
 
   const bool use_b = col_start >= out_features_a;
   const int64_t local_col_start = use_b ? (col_start - out_features_a) : col_start;
@@ -184,16 +184,14 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
       }
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
-#pragma unroll
-      for (int t = 1; t < tiles; ++t) {
-        if (tile_row_in_expert + 16 * t >= expert_count) break;
+      if (second) {
         half16_t next = {};
-        if (local_row + 16 * t < expert_count) {
-          const scalar_t* src = x + (compact_row + 16 * t) * in_features + k_base;
+        if (local_row + 16 < expert_count) {
+          const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
 #pragma unroll
           for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
         }
-        extra[t - 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, extra[t - 1]);
+        acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
       }
     }
   }
@@ -208,12 +206,8 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         const int64_t compact_out_row = compact_base + local_out_row;
         if (compact_out_row < compact_rows) {
           out[compact_out_row * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc[j]);
-#pragma unroll
-          for (int t = 1; t < tiles; ++t) {
-            if (local_out_row + 16 * t < expert_count && compact_out_row + 16 * t < compact_rows) {
-              out[(compact_out_row + 16 * t) * out_features_total + global_out_col] =
-                  float_to_scalar<scalar_t>(extra[t - 1][j]);
-            }
+          if (second && local_out_row + 16 < expert_count && compact_out_row + 16 < compact_rows) {
+            out[(compact_out_row + 16) * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc_next[j]);
           }
         }
       }
