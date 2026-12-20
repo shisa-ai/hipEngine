@@ -1205,6 +1205,20 @@ serving. Evidence: `2026-09-10-r7-wrapper-host-screen.json`
 (ple_page_cache_promotion, ple_resource_qualification),
 `2026-09-10-r7-baseline-retention-v8.md`, `2026-09-10-r7-combined-tg-attribution.json`.
 
+2026-12-21 background PLE pre-warm: `HIPENGINE_QWEN4_EXP_PLE_WARM` now
+defaults to `bg`. `Qwen4ExpPLEMMapTable.start_background_warm_page_cache`
+starts a cancellable daemon worker after load, walks the PLE mapping in
+bounded 262,144-row explicit-read chunks (temporarily `MADV_SEQUENTIAL`, then
+restores the profile's random/normal mapping mode), and skips the sweep when
+`MemAvailable` is below the table bytes plus 4 GiB. `1`/`sync` retains the
+blocking sweep and `0`/`off` disables warming. On gfx1151 with Qwen3.8-Flash-
+Next UD-Q4_K_XL (28.8 GB PLE, btrfs-compressed NVMe): start returns in 0.4 ms
+and the table warms in 17.4 s; 16-step decode PLE gather `15.8-16.0 ms`
+(41 major faults) -> `2.04 ms` (0 major faults), decode wall
+`1.019-1.033 -> 0.9785 s` (-4.0 to -5.3%) after graph warmup; model prepare
+remained about 24.5 s and short 512+8 `LLM.generate()` output/timing was unchanged
+while the worker ran. Bit-exact cache population; no arithmetic change.
+
 R7 wrapper-host promote (2026-09-10): `HIPENGINE_QWEN4_EXP_BATCHED_POSITION`
 default ON replaces 24 per-layer 8B blocking `set_position` H2D copies per
 decode step (12 QSA layers x position+context, unique states) with one shared

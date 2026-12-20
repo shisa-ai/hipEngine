@@ -21,6 +21,7 @@ from hipengine.loading.materialize import (
     DeviceTensorAllocation,
     load_host_array_to_device_as_dtype,
 )
+from hipengine.loading.page_cache_prewarm import BackgroundPageCacheWarmer
 from hipengine.loading.qwen35_gguf_materialize import (
     LAYOUT_DENSE_BF16,
     LAYOUT_DENSE_F32,
@@ -520,6 +521,8 @@ class Qwen4ExpPLEMMapTable:
         self._mapping_access_mode: str | None = None
         self._mapping_access_applied = False
         self._mapping_access_effective: str | None = None
+        self._page_cache_warmer: BackgroundPageCacheWarmer | None = None
+        self._warm_sequential_active = False
 
     def configure_mapping_access(self, mode: str) -> bool:
         """Select an instance-owned mapping hint, without per-gather prefetch."""
@@ -534,11 +537,24 @@ class Qwen4ExpPLEMMapTable:
         mapping = getattr(self._raw, "_mmap", None)
         self._mapping_access_applied = False
         if self._mapping_access_mode is not None and mapping is not None and hasattr(mapping, "madvise"):
-            advice = mmap.MADV_RANDOM if self._mapping_access_mode == "random" else mmap.MADV_NORMAL
+            # A profile bind can run after the runner starts the background
+            # warm; keep sequential readahead active until the worker exits.
+            advice = (
+                mmap.MADV_SEQUENTIAL
+                if self._warm_sequential_active
+                else (
+                    mmap.MADV_RANDOM
+                    if self._mapping_access_mode == "random"
+                    else mmap.MADV_NORMAL
+                )
+            )
             try:
                 mapping.madvise(advice)
                 self._mapping_access_applied = True
-                self._mapping_access_effective = self._mapping_access_mode
+                self._mapping_access_effective = (
+                    "sequential" if self._warm_sequential_active
+                    else self._mapping_access_mode
+                )
             except OSError:
                 # Advice is optional: unsupported hints leave reads unchanged.
                 pass
@@ -589,6 +605,7 @@ class Qwen4ExpPLEMMapTable:
             "adjacent_page_pairs": sum(item["page_count"] - 1 for item in ranges),
             "page_range_count": len(ranges),
             "page_ranges_sample": ranges[:32],
+            "page_cache_warm": self.page_cache_warm_status(),
         }
 
     def _record_stage_copy(self, wall_ns: int) -> None:
@@ -671,6 +688,7 @@ class Qwen4ExpPLEMMapTable:
         """
         if self._raw is None:
             raise RuntimeError("PLE mmap table is closed")
+        self._stop_background_warm_page_cache()
         started = time.perf_counter()
         total = int(self._raw.shape[0])
         offset = 0
@@ -689,6 +707,138 @@ class Qwen4ExpPLEMMapTable:
             if restore_random:
                 self._apply_mapping_access()
         return time.perf_counter() - started
+
+    def page_cache_warm_status(self) -> dict[str, Any]:
+        """Return background page-cache warm telemetry without blocking."""
+
+        if self._page_cache_warmer is None:
+            shape = getattr(self._raw, "shape", None)
+            total = int(shape[0]) if shape is not None else 0
+            return {
+                "total_rows": total,
+                "chunk_rows": 0,
+                "min_available_bytes": 0,
+                "available_memory_at_start": None,
+                "rows_done": 0,
+                "chunks": 0,
+                "elapsed_s": 0.0,
+                "running": False,
+                "complete": False,
+                "stopped_reason": "not_started",
+                "error": None,
+                "cancelled": False,
+                "table_nbytes": int(self.tensor.nbytes),
+            }
+        return {
+            **self._page_cache_warmer.telemetry(),
+            "table_nbytes": int(self.tensor.nbytes),
+        }
+
+    def start_background_warm_page_cache(
+        self,
+        *,
+        chunk_rows: int = 262_144,
+        min_available_bytes: int | None = None,
+        available_memory: Any | None = None,
+        name: str = "qwen4exp-ple-prewarm",
+    ) -> dict[str, Any]:
+        """Start a bounded explicit-read page-cache warm on a daemon thread.
+
+        ``min_available_bytes`` defaults to the mapped table size plus 4 GiB
+        headroom, so a constrained host skips the sweep instead of evicting
+        other resident consumers.  The worker reads through the mapping in
+        bounded chunks; cancellation and memory checks run between chunks.
+        """
+
+        if self._raw is None:
+            raise RuntimeError("PLE mmap table is closed")
+        shape = getattr(self._raw, "shape", None)
+        if shape is None:
+            return self.page_cache_warm_status()
+        existing = self._page_cache_warmer
+        if existing is not None:
+            status = existing.telemetry()
+            if status["running"] or status["complete"]:
+                return self.page_cache_warm_status()
+            existing.close()
+        minimum = (
+            int(self.tensor.nbytes) + 4 * 1024**3
+            if min_available_bytes is None
+            else int(min_available_bytes)
+        )
+        if minimum < 0:
+            raise ValueError("min_available_bytes must be non-negative")
+        if int(chunk_rows) <= 0:
+            raise ValueError("chunk_rows must be positive")
+
+        def touch_chunk(offset: int, count: int) -> None:
+            raw = self._raw
+            if raw is None:
+                raise RuntimeError("PLE mmap table is closed")
+            _ = raw[offset : offset + count].sum(dtype=np.uint64)
+
+        mapping = getattr(self._raw, "_mmap", None)
+        sequential_applied = False
+        if mapping is not None and hasattr(mapping, "madvise"):
+            try:
+                mapping.madvise(mmap.MADV_SEQUENTIAL)
+                sequential_applied = True
+            except OSError:
+                sequential_applied = False
+
+        def restore_mapping_access() -> None:
+            self._warm_sequential_active = False
+            if sequential_applied:
+                if self._mapping_access_mode is not None:
+                    self._apply_mapping_access()
+                else:
+                    try:
+                        mapping.madvise(mmap.MADV_NORMAL)
+                    except OSError:
+                        pass
+
+        if sequential_applied:
+            self._warm_sequential_active = True
+            if self._mapping_access_mode is not None:
+                self._mapping_access_effective = "sequential"
+        warmer = BackgroundPageCacheWarmer(
+            touch_chunk,
+            int(shape[0]),
+            chunk_rows=int(chunk_rows),
+            min_available_bytes=minimum,
+            available_memory=available_memory,
+            on_finish=restore_mapping_access if sequential_applied else None,
+            name=name,
+        )
+        self._page_cache_warmer = warmer
+        try:
+            warmer.start()
+        except BaseException:
+            restore_mapping_access()
+            raise
+        return self.page_cache_warm_status()
+
+    def cancel_background_warm_page_cache(self) -> None:
+        """Request cancellation of the background warmer without joining."""
+
+        warmer = self._page_cache_warmer
+        if warmer is not None:
+            warmer.cancel()
+
+    def wait_for_background_warm_page_cache(
+        self, timeout: float | None = None
+    ) -> bool:
+        """Join the background warmer and return whether it finished."""
+
+        warmer = self._page_cache_warmer
+        if warmer is None:
+            return False
+        return warmer.wait(timeout)
+
+    def _stop_background_warm_page_cache(self) -> None:
+        warmer = self._page_cache_warmer
+        if warmer is not None:
+            warmer.close()
 
     def configure_random_access(self, mode: str) -> None:
         """Configure default-off per-gather sparse prefetch advice."""
@@ -788,6 +938,7 @@ class Qwen4ExpPLEMMapTable:
         selected = str(mode)
         if selected not in {"warm", "cold"}:
             raise ValueError("PLE cache mode must be warm or cold")
+        self._stop_background_warm_page_cache()
         mmap_advice = (
             mmap.MADV_WILLNEED if selected == "warm" else mmap.MADV_DONTNEED
         )
@@ -844,6 +995,7 @@ class Qwen4ExpPLEMMapTable:
         }
 
     def close(self) -> None:
+        self._stop_background_warm_page_cache()
         if self._raw is None:
             return
         mapping = getattr(self._raw, "_mmap", None)

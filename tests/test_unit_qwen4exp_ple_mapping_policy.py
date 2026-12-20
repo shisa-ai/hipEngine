@@ -84,6 +84,22 @@ def test_long_unique_cold_remap_and_full_warm_preserve_rows():
         other.close()
 
 
+def test_background_warm_temporarily_uses_sequential_mapping_advice():
+    table, mappings = make_table(8)
+    assert table.configure_mapping_access("random")
+    table.start_background_warm_page_cache(
+        chunk_rows=2,
+        min_available_bytes=0,
+        available_memory=lambda: 1 << 40,
+    )
+    assert table.wait_for_background_warm_page_cache(timeout=2.0)
+    assert mappings[0].advice == [
+        mmap.MADV_RANDOM, mmap.MADV_SEQUENTIAL, mmap.MADV_RANDOM
+    ]
+    assert table.page_cache_warm_status()["complete"] is True
+    table.close()
+
+
 def test_missing_mapping_capability_is_a_safe_fallback():
     values = _iq4_nl_rows((1., 2., 3.))
     table = Qwen4ExpPLEMMapTable(

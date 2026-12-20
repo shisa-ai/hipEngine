@@ -1252,6 +1252,21 @@ class Qwen4ExpDenseAttentionState:
         self.closed = True
 
 
+def qwen4_exp_ple_warm_mode() -> str:
+    """Resolve the PLE page-cache warm mode: off, sync, or background."""
+
+    raw = os.environ.get("HIPENGINE_QWEN4_EXP_PLE_WARM", "bg").strip().lower()
+    if raw in {"", "0", "off", "false", "no"}:
+        return "off"
+    if raw in {"1", "sync", "true", "yes"}:
+        return "sync"
+    if raw in {"bg", "background"}:
+        return "bg"
+    raise ValueError(
+        "HIPENGINE_QWEN4_EXP_PLE_WARM must be 0/off, 1/sync, or bg/background"
+    )
+
+
 def _qwen4_exp_bounded_kv_reset_enabled() -> bool:
     # RT-4: clear only the K/V bytes this request could have written instead of the
     # full allocated capacity.  Sound by the invariant on
@@ -11982,20 +11997,27 @@ class Qwen4ExpGGUFResidentModelRunner:
         self.runtime = runtime or get_hip_runtime()
         # R7 wrapper-host route: populate the PLE table into page cache so
         # decode-step row gathers hit warm pages instead of storage faults
-        # (measured 1.4-27.7 ms/step cold, case-dependent). Pure cache hint;
-        # opt-in via env until gated.
-        # OPT-IN (R7 wrapper-host route, demoted from default per resource
-        # qualification 2026-09-10): one mmap-touch sweep (~28.8 GB, +15.4 s
-        # and ~6,015 major faults per runner construction) removes the
-        # cold-cache PLE gather fault cost (measured 1.4-27.7 ms/step,
-        # case-dependent; TG median -4.8 ms/token). Bit-exact. Amortization
-        # is 577-15,400 generated tokens (median ~2,050) - short-lived
-        # runners never amortize, and the 28.8 GB page-cache residency is
-        # unqualified on memory-constrained shared hosts (capture windows
-        # showed reclaim pressure). Enable via HIPENGINE_QWEN4_EXP_PLE_WARM=1
-        # for long-lived serving.
-        if os.environ.get("HIPENGINE_QWEN4_EXP_PLE_WARM", "0") == "1":
-            self.resident.ple_table.warm_page_cache()
+        # (measured 1.4-27.7 ms/step cold, case-dependent). Pure cache hint.
+        # ``sync`` keeps the historical opt-in blocking sweep; ``bg`` starts
+        # a bounded explicit-read worker after load and gates on available
+        # memory (table bytes + 8 GiB headroom) so constrained hosts skip it.
+        # The 28.8 GB page-cache residency still requires the memory gate on
+        # shared hosts; short-lived runners cancel/join the worker on close.
+        self.ple_page_cache_warm_mode = qwen4_exp_ple_warm_mode()
+        ple_table = self.resident.ple_table
+        if self.ple_page_cache_warm_mode == "sync" and hasattr(ple_table, "warm_page_cache"):
+            ple_table.warm_page_cache()
+            self.ple_page_cache_warm = (
+                ple_table.page_cache_warm_status()
+                if hasattr(ple_table, "page_cache_warm_status") else {}
+            )
+        elif self.ple_page_cache_warm_mode == "bg" and hasattr(
+            ple_table, "start_background_warm_page_cache"
+        ):
+            self.ple_page_cache_warm = ple_table.start_background_warm_page_cache()
+        else:
+            status = getattr(ple_table, "page_cache_warm_status", None)
+            self.ple_page_cache_warm = status() if callable(status) else {}
         self.max_sequence_length = int(max_sequence_length)
         self.prefill_chunk_size = int(prefill_chunk_size)
         if self.prefill_chunk_size <= 0:
