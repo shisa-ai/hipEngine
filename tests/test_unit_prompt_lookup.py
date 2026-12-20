@@ -63,6 +63,28 @@ def _resumed_request(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize('sampled', [False, True])
+def test_incremental_commits_match_full_history(sampled):
+    full = PromptLookup(sampled=sampled)
+    incremental = PromptLookup(sampled=sampled)
+    history = _prompt(128)
+    assert full.propose(history, 7) == incremental.propose(history, 7) == ()
+    hits = 0
+    for start in range(0, 80, 4):
+        delta = history[start:start + 4]
+        history += delta
+        proposal = incremental.propose_extension(delta, 7, require_full=True)
+        assert proposal == full.propose(history, 7, require_full=True)
+        hits += bool(proposal)
+        for lookup in (full, incremental):
+            lookup.observe(min(len(proposal), 4))
+        assert incremental.diagnostics() == full.diagnostics()
+    assert hits
+    with pytest.raises(ValueError):
+        incremental.propose_extension([-1], 7)
+    assert incremental.propose(history, 7) == full.propose(history, 7)
+
+
 def test_prompt_lookup_first_step_copies_nothing() -> None:
     source = _span(1000, 40)
     prompt = _prompt()

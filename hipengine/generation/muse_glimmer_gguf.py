@@ -253,6 +253,7 @@ class MuseGlimmerGGUFGenerator:
                 "tokens": int(tokens.size),
                 "target": session.kv_geometry,
                 "drafter_tokens": drafter_rows,
+                "drafter_kv_start": getattr(self._speculative_provider, "draft_kv_start", 0) if drafter_rows else 0,
                 "model": {"name": model.name, "bytes": model.stat().st_size},
             }, tokens)
             return int(tokens.size)
@@ -287,7 +288,9 @@ class MuseGlimmerGGUFGenerator:
             drafter_rows = int(meta.get("drafter_tokens") or 0)
             loader = getattr(self._speculative_provider, "load_draft_context", None)
             if callable(loader):
-                loader(src / "drafter.kv", tokens[:drafter_rows] if drafter_rows else tokens[:0])
+                if not 0 <= drafter_rows <= tokens.size:
+                    raise ValueError('draft snapshot exceeds target tokens')
+                loader(src / "drafter.kv", tokens[:drafter_rows], start=int(meta.get('drafter_kv_start', 0)))
             return int(tokens.size)
 
     def render_chat_prompt(

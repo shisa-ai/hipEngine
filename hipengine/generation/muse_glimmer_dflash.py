@@ -17,7 +17,7 @@ gate lands.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -32,6 +32,7 @@ from hipengine.generation.registry import (
     GenerationStreamChunk,
 )
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
+from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -45,6 +46,8 @@ MUSE_GLIMMER_DFLASH_EXECUTION_PATH = "muse_glimmer_dflash_block16_greedy"
 class _CycleCounters:
     target_forwards: int = 0
     draft_forwards: int = 0
+    lookup_forwards: int = 0
+    lookup_accepted: int = 0
     proposed: int = 0
     accepted: int = 0
     committed: int = 0
@@ -149,7 +152,12 @@ class MuseGlimmerDFlashTextProvider:
         reused = self.target.prefix_reuse_start(session, prompt_ids)
         held = self._drafter_tokens[:min(reused, drafter.context_length)]
         mismatch = np.flatnonzero(held != np.asarray(prompt_ids[:held.size], dtype=np.int64))
-        return session.align_resume(int(mismatch[0]) if mismatch.size else int(held.size))
+        start = session.align_resume(int(mismatch[0]) if mismatch.size else int(held.size))
+        return start if drafter.can_resume(start) else 0
+
+    @property
+    def draft_kv_start(self) -> int:
+        return self._drafter.kv_start if self._drafter is not None else 0
 
     def save_draft_context(self, path: Path, tokens: np.ndarray) -> int:
         """Write the drafter rows that match the target snapshot's ``tokens``."""
@@ -160,14 +168,16 @@ class MuseGlimmerDFlashTextProvider:
         held = self._drafter_tokens[:min(drafter.context_length, tokens.size)]
         mismatch = np.flatnonzero(held != tokens[:held.size])
         rows = int(mismatch[0]) if mismatch.size else int(held.size)
+        if not drafter.can_resume(rows):
+            return 0
         if rows:
             drafter.save_kv(path, rows)
         return rows
 
-    def load_draft_context(self, path: Path, tokens: np.ndarray) -> None:
+    def load_draft_context(self, path: Path, tokens: np.ndarray, *, start: int = 0) -> None:
         drafter = self._ensure_drafter()
         if tokens.size:
-            drafter.load_kv(path, int(tokens.size))
+            drafter.load_kv(path, int(tokens.size), start=start)
         else:
             drafter.reset()
         self._drafter_tokens = np.asarray(tokens, dtype=np.int64).copy()
@@ -263,6 +273,8 @@ class MuseGlimmerDFlashTextProvider:
         pending_root: int | None = None
 
         generated: list[int] = []
+        lookup = PromptLookup()
+        indexed = 0
         finish_reason = "length"
         eos_token_id: int | None = None
 
@@ -279,20 +291,40 @@ class MuseGlimmerDFlashTextProvider:
         while len(generated) < request.max_tokens:
             raise_if_generation_deadline_expired(request)
             cycle_start = time.perf_counter()
-            n_draft = depth_controller.begin_cycle()
             root_rows = 1 if pending_root is not None else 0
-            if length + root_rows + n_draft + 1 > session.max_context:
-                finish_reason = "length"
+            # Reserve one slot for the correction/bonus. A full draft may no
+            # longer fit even though the request fits the target context.
+            room = session.max_context - length - root_rows
+            if room == 1:
+                if pending_root is not None:
+                    picks, taps = session.verify_greedy_with_taps([pending_root], tap_layers)
+                    self.counters.target_forwards += 1
+                    drafter.inject(taps, length)
+                    prev_argmax = int(picks[0])
+                generated.append(prev_argmax)
+                self.counters.committed += 1
+                _stop_check(prev_argmax)
                 break
-            # Draft only the rows we will verify (anchor + n_draft masks): the
-            # draft FFN/head are full-width, so unused mask rows cost projection
-            # time for no acceptance.
-            block = np.asarray(
-                [last_committed] + [dcfg.mask_token_id] * n_draft,
-                dtype=np.int64,
-            )
-            draft_ids = drafter.draft_block_ids(block)
-            self.counters.draft_forwards += 1
+            n_draft = min(depth_controller.begin_cycle(), room - 1)
+            # Index only committed text, never speculative KV. Defer the prompt
+            # scan until the answer is long enough to match a copy source.
+            copied = ()
+            if len(generated) >= MIN_MATCH:
+                if not indexed:
+                    lookup.propose(prompt_ids + (generated[0],), n_draft)
+                    indexed = 1
+                copied = lookup.propose_extension(generated[indexed:], n_draft, require_full=True)
+                indexed = len(generated)
+            if copied:
+                draft_ids = list(copied)
+                self.counters.lookup_forwards += 1
+            else:
+                block = np.asarray(
+                    [last_committed] + [dcfg.mask_token_id] * n_draft,
+                    dtype=np.int64,
+                )
+                draft_ids = drafter.draft_block_ids(block)
+                self.counters.draft_forwards += 1
             if len(draft_ids) != n_draft:
                 raise RuntimeError(
                     f"drafter returned {len(draft_ids)} ids for a {n_draft}-row draft"
@@ -303,9 +335,10 @@ class MuseGlimmerDFlashTextProvider:
             # forward. Row 0 of a pending-root verify writes the root's KV and
             # yields its argmax (the prediction that accepts draft_ids[0]).
             verify_ids = ([pending_root] + draft_ids) if pending_root is not None else draft_ids
-            vlogits, vtaps = session.verify_with_taps(verify_ids, tap_layers)
+            vargmax, vtaps = session.verify_greedy_with_taps(
+                verify_ids, tap_layers, tap_destination=drafter.tap_destination,
+            )
             self.counters.target_forwards += 1
-            vargmax = np.argmax(vlogits, axis=1)
             if pending_root is None:
                 predictors = [prev_argmax] + [int(v) for v in vargmax[:-1]]
                 draft_base = length
@@ -316,9 +349,16 @@ class MuseGlimmerDFlashTextProvider:
             while accepted < len(draft_ids) and draft_ids[accepted] == predictors[accepted]:
                 accepted += 1
             self.counters.accepted += accepted
-            # Inject the deferred root's taps first (contiguous draft context).
-            if pending_root is not None:
-                drafter.inject(vtaps[0:1], length)
+            if copied:
+                lookup.observe(accepted)
+                self.counters.lookup_accepted += accepted
+            # The pending root and accepted candidates form a contiguous
+            # prefix. Neither rejected rows nor the next root have valid taps.
+            kept = root_rows + accepted
+            if vtaps is None:
+                drafter.inject_staged(kept, length)
+            else:
+                drafter.inject(vtaps[:kept], length)
             if accepted < len(draft_ids):
                 corrected = predictors[accepted]
                 commit = draft_ids[:accepted] + [corrected]
@@ -326,14 +366,12 @@ class MuseGlimmerDFlashTextProvider:
                 # token; roll back to the accepted prefix and defer the
                 # corrected token to the next verify.
                 session.truncate(draft_base + accepted)
-                drafter.inject(vtaps[root_rows:root_rows + accepted], draft_base)
                 length = draft_base + accepted
                 pending_root = corrected
                 last_committed = corrected
             else:
                 bonus = int(vargmax[-1])
                 commit = draft_ids + [bonus]
-                drafter.inject(vtaps[root_rows:root_rows + len(draft_ids)], draft_base)
                 length = draft_base + len(draft_ids)
                 pending_root = bonus
                 last_committed = bonus
@@ -355,7 +393,10 @@ class MuseGlimmerDFlashTextProvider:
             if finish_reason == "stop":
                 break
 
-        rows = min(drafter.context_length, session.history.size)
+        # A block can verify past EOS or max_tokens. Do not expose those
+        # accepted but unreturned rows to prefix reuse or snapshots.
+        rows = min(drafter.context_length, session.history.size, len(prompt_ids) + len(generated))
+        session.truncate(rows)
         drafter.truncate(rows)
         self._drafter_tokens = session.history[:rows].copy()
         text = self.target.tokenizer.decode(generated, skip_special=False)
@@ -390,6 +431,7 @@ class MuseGlimmerDFlashTextProvider:
             )]
         with self.target._lock:
             self.target._require_open()
+            self.target._validate_prompt_length(len(prompt_ids), request.max_tokens)
             return [self._generate_row(request, prompt_ids)]
 
     def stream_detailed(self, request: GenerationRequest) -> Iterator[GenerationStreamChunk]:

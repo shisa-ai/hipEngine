@@ -22,7 +22,6 @@ from pathlib import Path
 
 import numpy as np
 
-from hipengine.core.dtype import DType
 from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -49,16 +48,10 @@ from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_draft_attention import
 )
 from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import gemma4_rmsnorm_f32w_bf16
 from hipengine.loading.gguf import GGUFReader
-from hipengine.loading.materialize import (
-    DeviceTensorAllocation,
-    DeviceWeightMap,
-    load_host_array_to_device,
-    load_host_array_to_device_as_dtype,
-)
+from hipengine.loading.materialize import DeviceTensorAllocation, DeviceWeightMap
 from hipengine.loading.muse_glimmer_gguf import (
     RAW_QUANT_KEYS,
     MuseGlimmerDeviceWeight,
-    MuseGlimmerWeightSpec,
 )
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_exact_rows
@@ -95,7 +88,10 @@ class MuseGlimmerDFlashDrafter:
         self.target_weights = target_weights
         self.vocab_size = int(target_weights.config.vocab_size)
         self._closed = False
-        self._ctx_len = 0
+        self._ctx_len = self._kv_start = 0
+        self._kv_capacity = self.kv_capacity(
+            self.max_context, config.sliding_window, self._INJECT_CHUNK, config.block_size,
+        )
         self._owned: list[DeviceBuffer] = []
         self._weights: dict[str, MuseGlimmerDeviceWeight] = {}
         self._kv: list[tuple[DeviceBuffer, DeviceBuffer]] = []
@@ -103,16 +99,7 @@ class MuseGlimmerDFlashDrafter:
         self._map = DeviceWeightMap(tensors=allocations)
         rt = self.runtime
         try:
-            from hipengine.loading.muse_glimmer_gguf import upload_glimmer_tensor
-
-            for tensor in reader.info.tensors:
-                name = tensor.name
-                raw = np.ascontiguousarray(reader.tensor_data(name))
-                weight, allocs = upload_glimmer_tensor(
-                    name, raw, tensor.ggml_type_name, backend=backend, runtime=rt,
-                )
-                self._weights[name] = weight
-                allocations.update((allocation.name, allocation) for allocation in allocs.values())
+            self._load_weights(reader, allocations)
 
             cfg = config
             h, q_dim, kv_dim, d = cfg.n_embd, cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
@@ -124,7 +111,6 @@ class MuseGlimmerDFlashDrafter:
             self.k_f32 = self._alloc(b * kv_dim * 4)
             self.q_rot_f32 = self._alloc(b * q_dim * 4)
             self.k_rot_f32 = self._alloc(b * kv_dim * 4)
-            self.dummy_q = self._alloc(b * q_dim * 4)
             self.q_bf16 = self._alloc(b * q_dim * 2)
             self.k_bf16 = self._alloc(b * kv_dim * 2)
             self.v_bf16 = self._alloc(b * kv_dim * 2)
@@ -134,13 +120,10 @@ class MuseGlimmerDFlashDrafter:
             self.ff_up = self._alloc(b * cfg.n_ff * 2)
             self.ff_act = self._alloc(b * cfg.n_ff * 2)
             self.ff_out = self._alloc(b * h * 2)
-            self.feat_buf = self._alloc(b * len(cfg.target_layers) * h * 2)
-            self.fused = self._alloc(b * h * 4)
             self.logits_f32 = self._alloc(b * self.vocab_size * 4)
             self.logits_bf16 = self._alloc(b * self.vocab_size * 2)
             self.token_ids = self._alloc(b * 8)
             self.positions = self._alloc(b * 8)
-            self.keep_mask = self._alloc(b * self.max_context)
             cos, sin = _rope_tables_neox(self.max_context, d, cfg.rope_freq_base)
             self.cos_table = self._alloc(self.max_context * d * 4)
             self.sin_table = self._alloc(self.max_context * d * 4)
@@ -148,7 +131,6 @@ class MuseGlimmerDFlashDrafter:
             copy_host_array_to_device(self.sin_table, sin, runtime=rt)
             self._ids_host = np.empty(b, dtype=np.int64)
             self._pos_host = np.empty(b, dtype=np.int64)
-            self._mask_host = np.empty((b, self.max_context), dtype=np.uint8)
             self._logits_host = np.empty((b, self.vocab_size), dtype=np.float32)
             # DFlash2 (1.5): grouped dynamic conv coefficients/output and the
             # candidate-selector buffers. DFlash1 configs leave these unset.
@@ -181,7 +163,7 @@ class MuseGlimmerDFlashDrafter:
                 self.topk_ids = self.topk_vals = self.selector_h = None
                 self.selector_path = self.selector_scores = self.anchor_id = None
             # Dedicated large-chunk injection scratch (see _INJECT_CHUNK).
-            ic = self._INJECT_CHUNK
+            ic = min(self._INJECT_CHUNK, self.max_context)
             self._inj_feat = self._alloc(ic * len(cfg.target_layers) * h * 2)
             self._inj_hidden = self._alloc(ic * h * 2)
             self._inj_normed = self._alloc(ic * h * 2)
@@ -189,17 +171,32 @@ class MuseGlimmerDFlashDrafter:
             self._inj_v_bf16 = self._alloc(ic * kv_dim * 2)
             self._inj_k_f32 = self._alloc(ic * kv_dim * 4)
             self._inj_k_rot = self._alloc(ic * kv_dim * 4)
-            self._inj_dummy_q = self._alloc(ic * q_dim * 4)
+            # Injection passes n_kv_heads as both query and key head counts.
+            self._inj_dummy_q = self._alloc(ic * kv_dim * 4)
             self._inj_positions = self._alloc(ic * 8)
             self._inj_pos_host = np.empty(ic, dtype=np.int64)
             for _ in range(cfg.n_layers):
                 self._kv.append((
-                    self._alloc(self.max_context * kv_dim * 2),
-                    self._alloc(self.max_context * kv_dim * 2),
+                    self._alloc(self._kv_capacity * kv_dim * 2),
+                    self._alloc(self._kv_capacity * kv_dim * 2),
                 ))
         except BaseException:
             self.close()
             raise
+
+    _embedding = staticmethod(launch_gguf_embedding)
+
+    def _load_weights(self, reader, allocations) -> None:
+        from hipengine.loading.muse_glimmer_gguf import upload_glimmer_tensor
+
+        for tensor in reader.info.tensors:
+            name = tensor.name
+            raw = np.ascontiguousarray(reader.tensor_data(name))
+            weight, allocs = upload_glimmer_tensor(
+                name, raw, tensor.ggml_type_name, backend=self.backend, runtime=self.runtime,
+            )
+            self._weights[name] = weight
+            allocations.update((a.name, a) for a in allocs.values())
 
     def _alloc(self, nbytes: int) -> DeviceBuffer:
         buf = malloc(nbytes, runtime=self.runtime)
@@ -243,34 +240,73 @@ class MuseGlimmerDFlashDrafter:
     def context_length(self) -> int:
         return self._ctx_len
 
+    @staticmethod
+    def kv_capacity(context: int, window: int, chunk: int, block: int) -> int:
+        # Two disjoint spans permit compaction by device memcpy. Keep an extra
+        # chunk so the target can rewind to a prefill boundary after eviction.
+        return min(context, 2 * (window + chunk) + max(chunk, block)) if window > 0 else context
+
+    @property
+    def kv_start(self) -> int:
+        return self._kv_start
+
+    def can_resume(self, length: int) -> bool:
+        return 0 <= length <= self._ctx_len and (
+            not length or not self._kv_start or length >= self._kv_start + self.config.sliding_window
+        )
+
+    def _reserve(self, tokens: int) -> int:
+        """Return physical append offset. Position and RoPE stay absolute."""
+        held = self._ctx_len - self._kv_start
+        if held + tokens <= self._kv_capacity:
+            return held
+        keep = self.config.sliding_window + self._INJECT_CHUNK
+        if held < 2 * keep or keep + tokens > self._kv_capacity:
+            raise ValueError('draft KV compaction would overlap live rows')
+        stride = self.config.n_kv_heads * self.config.head_dim * 2
+        for pair in self._kv:
+            for buf in pair:
+                self.runtime.memcpy(buf.ptr, buf.ptr + (held - keep) * stride,
+                                    keep * stride, MemcpyKind.DEVICE_TO_DEVICE)
+        self._kv_start = self._ctx_len - keep
+        return keep
+
     def reset(self) -> None:
-        self._ctx_len = 0
+        self._ctx_len = self._kv_start = 0
 
     def truncate(self, length: int) -> None:
         if not 0 <= length <= self._ctx_len:
             raise ValueError("draft truncate must move backward")
+        if not self.can_resume(length):
+            raise ValueError('draft prefix needs evicted KV rows')
+        if not length:
+            self._kv_start = 0
         self._ctx_len = int(length)
 
     def save_kv(self, path, rows: int) -> None:
-        """Write the first ``rows`` draft-context rows (``muse_glimmer_context``)."""
+        """Write resident rows [kv_start, rows); metadata retains the absolute start."""
 
         from hipengine.runtime.muse_glimmer_context import write_kv
 
-        if not 0 <= rows <= self._ctx_len:
-            raise ValueError("draft snapshot rows exceed the draft context")
+        if not self.can_resume(rows) or rows < self._kv_start:
+            raise ValueError("draft snapshot rows outside the resident context")
         cfg = self.config
-        write_kv(Path(path), self._kv, rows, cfg.n_kv_heads * cfg.head_dim * 2,
+        write_kv(Path(path), self._kv, rows - self._kv_start, cfg.n_kv_heads * cfg.head_dim * 2,
                  runtime=self.runtime)
 
-    def load_kv(self, path, rows: int) -> None:
+    def load_kv(self, path, rows: int, *, start: int = 0) -> None:
         from hipengine.runtime.muse_glimmer_context import read_kv
 
-        if not 0 <= rows <= self.max_context:
-            raise ValueError("draft snapshot exceeds the draft KV")
         cfg = self.config
-        self._ctx_len = 0
-        read_kv(Path(path), self._kv, rows, cfg.n_kv_heads * cfg.head_dim * 2,
-                runtime=self.runtime)
+        if not 0 <= start <= rows <= self.max_context or (
+            start and (not cfg.sliding_window or rows - start < cfg.sliding_window)
+        ):
+            raise ValueError("draft snapshot does not cover the live window")
+        self.reset()
+        skip = max(0, rows - start - self._kv_capacity)
+        read_kv(Path(path), self._kv, rows - start, cfg.n_kv_heads * cfg.head_dim * 2,
+                runtime=self.runtime, skip_rows=skip)
+        self._kv_start = start + skip
         self._ctx_len = int(rows)
 
     def close(self) -> None:
@@ -308,7 +344,6 @@ class MuseGlimmerDFlashDrafter:
             for begin in range(0, tokens, self._INJECT_CHUNK):
                 self.inject(features[begin:begin + self._INJECT_CHUNK], position_offset + begin)
             return
-        h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
         # Taps are BF16-origin (target hidden states captured bf16->f32), so
         # the round trip back to BF16 bits is lossless and matches the pack8
         # activation contract.
@@ -317,6 +352,23 @@ class MuseGlimmerDFlashDrafter:
         bits = float_array_to_bf16_bits(features)
         copy_host_array_to_device(DeviceBuffer(self._inj_feat.ptr, bits.nbytes),
                                   bits, runtime=rt)
+        self.inject_staged(tokens, position_offset)
+
+    @property
+    def tap_destination(self) -> DeviceBuffer:
+        """Scratch borrowed by one target verify; only its committed prefix is injected."""
+        return self._inj_feat
+
+    def inject_staged(self, tokens: int, position_offset: int) -> None:
+        if position_offset != self._ctx_len:
+            raise ValueError("injection must be contiguous with the draft context")
+        if not 0 <= tokens <= min(self._INJECT_CHUNK, self.max_context - position_offset):
+            raise ValueError("draft injection overflow")
+        if not tokens:
+            return
+        cfg, rt = self.config, self.runtime
+        h, kv_dim, d = cfg.n_embd, cfg.n_kv_heads * cfg.head_dim, cfg.head_dim
+        physical = self._reserve(tokens)
         self._inject_linear(self._inj_feat.ptr, "fc.weight", self._inj_hidden.ptr, tokens,
                             len(cfg.target_layers) * h, h)
         gemma4_rmsnorm_f32w_bf16(
@@ -350,9 +402,9 @@ class MuseGlimmerDFlashDrafter:
             f32_to_bf16(self._inj_k_rot.ptr, self._inj_k_bf16.ptr, tokens * kv_dim, runtime=rt)
             k_cache, v_cache = self._kv[il]
             row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + position_offset * row_bytes, self._inj_k_bf16.ptr,
+            rt.memcpy(k_cache.ptr + physical * row_bytes, self._inj_k_bf16.ptr,
                       tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + position_offset * row_bytes, self._inj_v_bf16.ptr,
+            rt.memcpy(v_cache.ptr + physical * row_bytes, self._inj_v_bf16.ptr,
                       tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
         self._ctx_len += tokens
 
@@ -400,11 +452,13 @@ class MuseGlimmerDFlashDrafter:
         window = int(cfg.sliding_window)
         key_start = max(0, position_offset - window + 1) if window > 0 else 0
         span = keys - key_start
+        physical = self._reserve(tokens)
+        key_start -= self._kv_start
         # The non-causal WMMA block-flash derives the window mask on-device
         # (key > position - window, no causal upper bound), so no host keep-mask
         # upload is needed.
 
-        launch_gguf_embedding(
+        self._embedding(
             self.target_weights.weight("token_embd.weight"),
             self.token_ids.ptr, self.hidden_a.ptr, tokens, h,
             self.target_weights.config.vocab_size,
@@ -452,9 +506,9 @@ class MuseGlimmerDFlashDrafter:
             f32_to_bf16(self.k_rot_f32.ptr, self.k_bf16.ptr, tokens * kv_dim, runtime=rt)
             k_cache, v_cache = self._kv[il]
             row_bytes = kv_dim * 2
-            rt.memcpy(k_cache.ptr + position_offset * row_bytes, self.k_bf16.ptr,
+            rt.memcpy(k_cache.ptr + physical * row_bytes, self.k_bf16.ptr,
                       tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
-            rt.memcpy(v_cache.ptr + position_offset * row_bytes, self.v_bf16.ptr,
+            rt.memcpy(v_cache.ptr + physical * row_bytes, self.v_bf16.ptr,
                       tokens * row_bytes, MemcpyKind.DEVICE_TO_DEVICE)
             muse_glimmer_draft_flash_attention(
                 self.q_bf16.ptr, k_cache.ptr + key_start * row_bytes,
@@ -523,6 +577,21 @@ class MuseGlimmerDFlashDrafter:
             src.ptr, self._ptr("output_norm.weight"), self.normed.ptr,
             tokens, h, cfg.rms_eps, runtime=rt,
         )
+        self._project_head(tokens)
+        logit_scale = float(cfg.logit_scale) if cfg.logit_scale != 0.0 else 1.0
+        logit_cap = float(cfg.final_logit_softcapping)
+        if logit_scale != 1.0 or logit_cap != 0.0:
+            bf16_to_f32_logits(
+                self.logits_bf16.ptr, self.logits_f32.ptr,
+                tokens * self.vocab_size, logit_scale, logit_cap, runtime=rt,
+            )
+        else:
+            bf16_to_f32(self.logits_bf16.ptr, self.logits_f32.ptr,
+                        tokens * self.vocab_size, runtime=rt)
+        return tokens
+
+    def _project_head(self, tokens: int) -> None:
+        rt, h = self.runtime, self.config.n_embd
         head_weight = self.target_weights.weight("output.weight")
         # The draft head only proposes tokens; it owes no bit-exactness to the
         # target decode. Prefer the faster single-wave production rowtile when
@@ -550,17 +619,6 @@ class MuseGlimmerDFlashDrafter:
                 self.logits_bf16.ptr, tokens, h, self.vocab_size,
                 output_dtype="bf16", backend=self.backend, runtime=rt,
             )
-        logit_scale = float(cfg.logit_scale) if cfg.logit_scale != 0.0 else 1.0
-        logit_cap = float(cfg.final_logit_softcapping)
-        if logit_scale != 1.0 or logit_cap != 0.0:
-            bf16_to_f32_logits(
-                self.logits_bf16.ptr, self.logits_f32.ptr,
-                tokens * self.vocab_size, logit_scale, logit_cap, runtime=rt,
-            )
-        else:
-            bf16_to_f32(self.logits_bf16.ptr, self.logits_f32.ptr,
-                        tokens * self.vocab_size, runtime=rt)
-        return tokens
 
     def _copy_logits(self, tokens: int) -> np.ndarray:
         copy_device_to_host(

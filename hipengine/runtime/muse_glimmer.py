@@ -38,10 +38,7 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_f16_rocblas_prefill import Q6FullGemmWorkspace
-from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
-    gguf_bf16_add,
-    gguf_gate_mul_bf16,
-)
+from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_gate_mul_bf16
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import (
     gemma4_add_rmsnorm_scale_bf16,
@@ -109,6 +106,8 @@ class _SessionScratch:
 
 class MuseGlimmerResidentSession:
     """One resident Glimmer text model with a single-request KV cache."""
+
+    _embedding = staticmethod(launch_gguf_embedding)
 
     def __init__(
         self,
@@ -598,14 +597,13 @@ class MuseGlimmerResidentSession:
             muse_glimmer_decode_attention_shared,
             muse_glimmer_qk_norm_rope_kv_append,
         )
-        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
         cfg, rt = self.config, self.runtime
         hidden = cfg.n_embd
         q_dim, kv_dim, d = cfg.qkv_dim, cfg.kv_dim, cfg.head_dim
         kw = {"stream": stream, "runtime": rt}
 
-        launch_gguf_embedding(
+        self._embedding(
             self.loaded.weight("token_embd.weight"), self._g_token.ptr,
             self.hidden_a.ptr, rows=1, hidden_size=hidden,
             vocab_size=cfg.vocab_size, backend=self.backend, **kw,
@@ -728,7 +726,7 @@ class MuseGlimmerResidentSession:
         the shared attention reads the live key end from a device buffer.
         """
 
-        key = (int(tokens), tuple(int(l) for l in tap_layers))
+        key = (int(tokens), tuple(map(int, tap_layers)))
         cache = getattr(self, "_verify_graph_exec", None)
         if cache is None:
             cache = self._verify_graph_exec = {}
@@ -815,11 +813,11 @@ class MuseGlimmerResidentSession:
 
         cfg, rt = self.config, self.runtime
         hidden = cfg.n_embd
-        q_dim, kv_dim, d = cfg.qkv_dim, cfg.kv_dim, cfg.head_dim
+        q_dim, d = cfg.qkv_dim, cfg.head_dim
         kw = {"stream": stream, "runtime": rt}
-        tap_index = {int(l): i for i, l in enumerate(tap_layers)}
+        tap_index = {int(layer): i for i, layer in enumerate(tap_layers)}
 
-        launch_gguf_embedding(
+        self._embedding(
             self.loaded.weight("token_embd.weight"), self.token_ids.ptr,
             self.hidden_a.ptr, rows=tokens, hidden_size=hidden,
             vocab_size=cfg.vocab_size, backend=self.backend, **kw,
@@ -838,18 +836,7 @@ class MuseGlimmerResidentSession:
                 bf16_to_f32(
                     src.ptr, self._vg_tap_buf.ptr + slot * tokens * hidden * 4,
                     tokens * hidden, **kw)
-            self._linear(self.loaded.weight(p + "attn_q.weight"), self.normed.ptr,
-                         self.q_bf16.ptr, tokens, hidden, q_dim,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            self._linear(self.loaded.weight(p + "attn_k.weight"), self.normed.ptr,
-                         self.k_bf16.ptr, tokens, hidden, kv_dim,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            self._linear(self.loaded.weight(p + "attn_v.weight"), self.normed.ptr,
-                         self.v_bf16.ptr, tokens, hidden, kv_dim,
-                         backend=self.backend, **kw)
-            self._linear(self.loaded.weight(p + "attn_gate.weight"), self.normed.ptr,
-                         self.gate_bf16.ptr, tokens, hidden, q_dim,
-                         backend=self.backend, **kw)
+            self._attention_linears(p, tokens, kw)
             k_cache, v_cache = self._kv[layer]
             muse_glimmer_qk_norm_rope_kv_append(
                 self.q_bf16.ptr, self.k_bf16.ptr, self.v_bf16.ptr,
@@ -879,12 +866,7 @@ class MuseGlimmerResidentSession:
                 rows=tokens, hidden_size=hidden, post_eps=cfg.post_norm_eps,
                 pre_eps=cfg.rms_eps, **kw)
             src, dst = dst, src
-            self._linear(self.loaded.weight(p + "ffn_gate.weight"), self.normed.ptr,
-                         self.ff_gate.ptr, tokens, hidden, cfg.n_ff,
-                         output_dtype="bf16", backend=self.backend, **kw)
-            self._linear(self.loaded.weight(p + "ffn_up.weight"), self.normed.ptr,
-                         self.ff_up.ptr, tokens, hidden, cfg.n_ff,
-                         output_dtype="bf16", backend=self.backend, **kw)
+            self._ffn_linears(p, tokens, kw)
             silu_mul_separate_out_bf16(
                 self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr, tokens, cfg.n_ff, **kw)
             self._linear(self.loaded.weight(p + "ffn_down.weight"), self.ff_act.ptr,
@@ -915,26 +897,50 @@ class MuseGlimmerResidentSession:
         )
 
     def _verify_with_taps_graph(self, graph_exec: int, ids: np.ndarray,
-                                tap_layers: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+                                tap_layers: Sequence[int], *, greedy: bool = False,
+                                tap_destination: DeviceBuffer | None = None,
+                                ) -> tuple[np.ndarray, np.ndarray | None]:
         rt = self.runtime
         cfg = self.config
         tokens = int(ids.size)
         pos = self._length
-        self._vg_stage_inputs(ids, pos, tokens)
-        rt.graph_launch(graph_exec, self._vg_stream)
-        rt.stream_synchronize(self._vg_stream)
         hidden = cfg.n_embd
         n_taps = len(tap_layers)
-        logits_host = np.empty((tokens, cfg.vocab_size), dtype=np.float32)
-        copy_device_to_host(
-            logits_host.ctypes.data,
-            DeviceBuffer(self._vg_logits_buf.ptr, tokens * cfg.vocab_size * 4), runtime=rt)
-        logits = np.ascontiguousarray(logits_host, dtype=np.float32)
-        staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
-        copy_device_to_host(
-            staging.ctypes.data,
-            DeviceBuffer(self._vg_tap_buf.ptr, n_taps * tokens * hidden * 4), runtime=rt)
-        tap_host = np.ascontiguousarray(staging.transpose(1, 0, 2))
+        if tap_destination is not None and tap_destination.nbytes < n_taps * tokens * hidden * 2:
+            raise ValueError("draft tap destination is too small")
+        self._vg_stage_inputs(ids, pos, tokens)
+        rt.graph_launch(graph_exec, self._vg_stream)
+        result = self._vg_logits_buf
+        if greedy:
+            from hipengine.kernels.hip_gfx1100.linear.lm_head import (
+                argmax_f32_rows_i32, lm_head_argmax_stage1_blocks,
+            )
+            if not hasattr(self, "_vg_argmax"):
+                size = self._MAX_VERIFY_ROWS * lm_head_argmax_stage1_blocks(cfg.vocab_size) * 4
+                self._vg_argmax = tuple(self._scratch.alloc(n, rt) for n in (
+                    size, size, self._MAX_VERIFY_ROWS * 4,
+                ))
+            values, indices, result = self._vg_argmax
+            argmax_f32_rows_i32(
+                self._vg_logits_buf.ptr, values.ptr, indices.ptr, result.ptr, None,
+                tokens, cfg.vocab_size, stream=self._vg_stream, runtime=rt,
+            )
+        if tap_destination is not None:
+            from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
+
+            dspine_concat_taps(
+                [self._vg_tap_buf.ptr + i * tokens * hidden * 4 for i in range(n_taps)],
+                tap_destination.ptr, tokens, hidden, stream=self._vg_stream, runtime=rt,
+            )
+        rt.stream_synchronize(self._vg_stream)
+        logits = (np.empty(tokens, dtype=np.int32) if greedy else
+                  np.empty((tokens, cfg.vocab_size), dtype=np.float32))
+        copy_device_to_host(logits.ctypes.data, DeviceBuffer(result.ptr, logits.nbytes), runtime=rt)
+        tap_host = None
+        if tap_destination is None:
+            staging = np.empty((n_taps, tokens, hidden), dtype=np.float32)
+            copy_device_to_host(staging.ctypes.data, DeviceBuffer(self._vg_tap_buf.ptr, staging.nbytes), runtime=rt)
+            tap_host = np.ascontiguousarray(staging.transpose(1, 0, 2))
         self._record_history(ids, pos)
         self._length = pos + tokens
         return logits, tap_host
@@ -995,9 +1001,24 @@ class MuseGlimmerResidentSession:
             position_offset=self._length, tap_layers=tap_layers,
         )
 
+    def verify_greedy_with_taps(
+        self, token_ids: Sequence[int], tap_layers: Sequence[int], *,
+        tap_destination: DeviceBuffer | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Return picks and host taps, or None for taps staged directly on device."""
+        return self._verify(token_ids, tap_layers, greedy=True, tap_destination=tap_destination)
+
     def verify_with_taps(
         self, token_ids: Sequence[int], tap_layers: Sequence[int]
     ) -> tuple[np.ndarray, np.ndarray]:
+        logits, taps = self._verify(token_ids, tap_layers, greedy=False)
+        assert taps is not None
+        return logits, taps
+
+    def _verify(
+        self, token_ids: Sequence[int], tap_layers: Sequence[int], *, greedy: bool,
+        tap_destination: DeviceBuffer | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         """Append a draft block; return (logits for every row, taps).
 
         Exactness contract: the whole block runs in one forward whose
@@ -1018,13 +1039,18 @@ class MuseGlimmerResidentSession:
         if self._length + ids.size > self.max_context:
             raise ValueError("verify block overruns the KV cache")
         if self._image_overrides is None:
-            graph = self._ensure_verify_graph(int(ids.size), tuple(int(l) for l in tap_layers))
+            graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
             if graph is not None:
-                return self._verify_with_taps_graph(graph, ids, tap_layers)
+                return self._verify_with_taps_graph(
+                    graph, ids, tap_layers, greedy=greedy,
+                    tap_destination=tap_destination if 1 <= len(tap_layers) <= 5 else None,
+                )
         logits, taps = self._forward_block(
             ids, position_offset=self._length, tap_layers=tap_layers,
             all_logits=True, exact_multirow=True,
         )
+        if greedy:
+            logits = np.argmax(logits, axis=1).astype(np.int32)
         return np.asarray(logits), np.asarray(taps)
 
     def truncate(self, length: int) -> None:
@@ -1084,7 +1110,7 @@ class MuseGlimmerResidentSession:
         if keys > self.max_context:
             raise ValueError("block overruns the KV cache")
         hidden = cfg.n_embd
-        q_dim, kv_dim, d = cfg.qkv_dim, cfg.kv_dim, cfg.head_dim
+        q_dim, d = cfg.qkv_dim, cfg.head_dim
 
         self._ids_host[:tokens] = ids
         copy_host_array_to_device(self.token_ids, self._ids_host[:tokens], runtime=rt)
@@ -1093,7 +1119,7 @@ class MuseGlimmerResidentSession:
         )
         copy_host_array_to_device(self.positions, self._pos_host[:tokens], runtime=rt)
 
-        launch_gguf_embedding(
+        self._embedding(
             self.loaded.weight("token_embd.weight"),
             self.token_ids.ptr,
             self.hidden_a.ptr,
@@ -1121,14 +1147,13 @@ class MuseGlimmerResidentSession:
         )
         src, dst = self.hidden_b, self.hidden_a
 
-        tap_set = set(int(l) for l in tap_layers) if tap_layers is not None else set()
+        tap_index = {int(layer): i for i, layer in enumerate(tap_layers or ())}
         tap_buf = None
-        if tap_set:
+        if tap_index:
             from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_f32
 
             n_taps = len(tap_layers)
             tap_buf = malloc(tokens * n_taps * hidden * 4, runtime=rt)
-        tap_index = {int(l): i for i, l in enumerate(tap_layers or ())}
 
         if self._exact_multirow:
             # Fused verify: the first attn pre-norm is standalone; every later
@@ -1141,7 +1166,7 @@ class MuseGlimmerResidentSession:
         for layer in range(cfg.n_layers):
             p = f"blk.{layer}."
             is_swa = cfg.swa_pattern[layer]
-            if layer in tap_set:
+            if layer in tap_index:
                 slot = tap_index[layer]
                 bf16_to_f32(
                     src.ptr, tap_buf.ptr + slot * tokens * hidden * 4,
@@ -1153,26 +1178,7 @@ class MuseGlimmerResidentSession:
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
             with prefill_f16_staged_group():
-                self._linear(
-                    self.loaded.weight(p + "attn_q.weight"), self.normed.ptr,
-                    self.q_bf16.ptr, tokens, hidden, q_dim,
-                    output_dtype="bf16", backend=self.backend, runtime=rt,
-                )
-                self._linear(
-                    self.loaded.weight(p + "attn_k.weight"), self.normed.ptr,
-                    self.k_bf16.ptr, tokens, hidden, kv_dim,
-                    output_dtype="bf16", backend=self.backend, runtime=rt,
-                )
-                self._linear(
-                    self.loaded.weight(p + "attn_v.weight"), self.normed.ptr,
-                    self.v_bf16.ptr, tokens, hidden, kv_dim,
-                    backend=self.backend, runtime=rt,
-                )
-                self._linear(
-                    self.loaded.weight(p + "attn_gate.weight"), self.normed.ptr,
-                    self.gate_bf16.ptr, tokens, hidden, q_dim,
-                    backend=self.backend, runtime=rt,
-                )
+                self._attention_linears(p, tokens, {"runtime": rt})
             k_cache, v_cache = self._kv[layer]
             # Fused decode glue: Q/K head-norm + rotary + K/V append in one
             # launch, bit-identical per row to the unfused chain. Rotated Q
@@ -1268,16 +1274,7 @@ class MuseGlimmerResidentSession:
                     tokens, hidden, cfg.rms_eps, runtime=rt,
                 )
             with prefill_f16_staged_group():
-                self._linear(
-                    self.loaded.weight(p + "ffn_gate.weight"), self.normed.ptr,
-                    self.ff_gate.ptr, tokens, hidden, cfg.n_ff,
-                    backend=self.backend, runtime=rt,
-                )
-                self._linear(
-                    self.loaded.weight(p + "ffn_up.weight"), self.normed.ptr,
-                    self.ff_up.ptr, tokens, hidden, cfg.n_ff,
-                    backend=self.backend, runtime=rt,
-                )
+                self._ffn_linears(p, tokens, {"runtime": rt})
             silu_mul_separate_out_bf16(
                 self.ff_gate.ptr, self.ff_up.ptr, self.ff_act.ptr,
                 tokens, cfg.n_ff, runtime=rt,
@@ -1408,6 +1405,26 @@ class MuseGlimmerResidentSession:
     _ATTN_OUTPUT_WAVES = 8
     _FFN_GROUP_WAVES = 2
     _FFN_DOWN_WAVES = 8
+
+    def _attention_linears(self, prefix, rows, kw):
+        cfg = self.config
+        self._block_linears(self.normed.ptr, cfg.n_embd, (
+            (self.loaded.weight(prefix + "attn_q.weight"), self.q_bf16.ptr, cfg.qkv_dim),
+            (self.loaded.weight(prefix + "attn_k.weight"), self.k_bf16.ptr, cfg.kv_dim),
+            (self.loaded.weight(prefix + "attn_v.weight"), self.v_bf16.ptr, cfg.kv_dim),
+            (self.loaded.weight(prefix + "attn_gate.weight"), self.gate_bf16.ptr, cfg.qkv_dim),
+        ), rows=rows, kw=kw)
+
+    def _ffn_linears(self, prefix, rows, kw):
+        cfg = self.config
+        self._block_linears(self.normed.ptr, cfg.n_embd, (
+            (self.loaded.weight(prefix + "ffn_gate.weight"), self.ff_gate.ptr, cfg.n_ff),
+            (self.loaded.weight(prefix + "ffn_up.weight"), self.ff_up.ptr, cfg.n_ff),
+        ), rows=rows, kw=kw)
+
+    def _block_linears(self, x_ptr, in_features, items, *, rows, kw):
+        for weight, out_ptr, n in items:
+            self._linear(weight, x_ptr, out_ptr, rows, in_features, n, backend=self.backend, **kw)
 
     def _decode_linears(self, x_ptr, in_features, items, *, waves, kw):
         """Launch rows-1 projections that share ``x_ptr``.

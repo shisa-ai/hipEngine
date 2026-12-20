@@ -380,6 +380,12 @@ def test_dflash2_drafter_init_allocates_and_releases() -> None:
         target_weights=SimpleNamespace(config=SimpleNamespace(vocab_size=20)),
         backend="hip_gfx1151", max_context=8, runtime=runtime,
     )
+    assert drafter._inj_feat.nbytes == 8 * len(cfg.target_layers) * cfg.n_embd * 2
+    assert drafter._inj_dummy_q.nbytes == 8 * cfg.n_kv_heads * cfg.head_dim * 4
+    with pytest.raises(ValueError, match='contiguous'):
+        drafter.inject_staged(1, 1)
+    with pytest.raises(ValueError, match='overflow'):
+        drafter.inject_staged(9, 0)
     assert drafter._conv_features == 16
     assert drafter.conv_dyn is not None and drafter.conv_out is not None
     assert drafter.topk_ids is not None and drafter.selector_path is not None

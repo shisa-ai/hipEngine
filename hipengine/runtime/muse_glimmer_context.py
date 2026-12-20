@@ -7,8 +7,9 @@ A snapshot is a directory:
 * ``tokens.npy`` -- the token id at every cached position.
 * ``target.kv`` -- for each target layer, its K rows then its V rows
   (``tokens * kv_dim`` BF16 values each).
-* ``drafter.kv`` -- the same for the DFlash drafter, present when the drafter
-  held the same prefix when the snapshot was taken.
+* ``drafter.kv`` -- the drafter's matching resident suffix, in the same
+  layer order. Rows cover ``[drafter_kv_start, drafter_tokens)``. Older
+  snapshots omit the start and store the whole matching prefix.
 
 Loading restores the KV and the token history, so the next request whose
 prompt starts with those tokens reuses them through the prefix cache and
@@ -50,12 +51,14 @@ def write_kv(
 
 def read_kv(
     path: Path, kv: Sequence[tuple[DeviceBuffer, DeviceBuffer]], rows: int,
-    row_bytes: int, *, runtime: Any,
+    row_bytes: int, *, runtime: Any, skip_rows: int = 0,
 ) -> None:
-    """Fill the first ``rows`` rows of every K and V buffer from ``write_kv`` output."""
+    """Read the resident suffix of each array, including older dense snapshots."""
 
-    nbytes = int(rows) * int(row_bytes)
-    expected = nbytes * 2 * len(kv)
+    if not 0 <= skip_rows <= rows:
+        raise ValueError('invalid KV snapshot row skip')
+    nbytes = (int(rows) - skip_rows) * int(row_bytes)
+    expected = int(rows) * int(row_bytes) * 2 * len(kv)
     actual = path.stat().st_size
     if actual != expected:
         raise ValueError(f"{path} holds {actual} bytes; this geometry needs {expected}")
@@ -63,6 +66,10 @@ def read_kv(
     with open(path, "rb") as fh:
         for pair in kv:
             for buf in pair:
+                if nbytes > buf.nbytes:
+                    raise ValueError('KV snapshot exceeds the destination buffer')
+                if skip_rows:
+                    fh.seek(skip_rows * row_bytes, 1)
                 if fh.readinto(memoryview(host)) != nbytes:
                     raise ValueError(f"{path} ended early")
                 if nbytes:

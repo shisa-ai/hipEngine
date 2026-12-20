@@ -136,7 +136,7 @@ class PromptLookup:
         # earlier occurrences of the same key, newest first.
         self._heads: dict[tuple[int, ...], int] = {}
         self._previous: list[int] = []
-        self._committed: tuple[int, ...] = ()
+        self._committed: tuple[int, ...] | list[int] = ()
         self._request_start: int | None = None
         self._resume: int | None = None
         self._pending: tuple[int, int] | None = None
@@ -251,7 +251,7 @@ class PromptLookup:
                     "the first propose() call needs the prompt plus the current "
                     "root token"
                 )
-            if self._committed and tokens != self._committed:
+            if self._committed and tokens != tuple(self._committed):
                 # Only a replayed first step reaches here with an index already
                 # built: keep it exact rather than splicing a second request.
                 raise ValueError(
@@ -268,6 +268,26 @@ class PromptLookup:
             return ()
 
         self._require_append_only(tokens)
+        return self._propose_indexed(tokens, budget, require_full)
+
+    def propose_extension(
+        self, committed_delta: Sequence[int], max_tokens: int, *, require_full: bool = False,
+    ) -> tuple[int, ...]:
+        """Append only newly committed IDs after the initial full-history proposal."""
+        if self._request_start is None:
+            raise ValueError('propose the initial committed history first')
+        budget = _as_int(max_tokens, 'max_tokens')
+        if budget <= 0:
+            raise ValueError('max_tokens must be positive')
+        delta = _as_tokens(committed_delta)
+        if not isinstance(self._committed, list):
+            self._committed = list(self._committed)
+        self._committed.extend(delta)
+        return self._propose_indexed(self._committed, budget, require_full)
+
+    def _propose_indexed(
+        self, tokens: Sequence[int], budget: int, require_full: bool,
+    ) -> tuple[int, ...]:
         self._index(tokens, self._source_limit())
         self._calls += 1
 
@@ -284,7 +304,7 @@ class PromptLookup:
         self._pending = (match.start, count)
         self._hit_cycles += 1
         self._proposed_tokens += count
-        return tokens[match.start : match.start + count]
+        return tuple(tokens[match.start : match.start + count])
 
     def observe(self, accepted: int) -> None:
         """Attribute ``accepted`` verified tokens to the pending proposal.
@@ -327,25 +347,25 @@ class PromptLookup:
             raise ValueError(
                 "committed history shrank; a new request needs a new PromptLookup"
             )
-        if previous and tokens[:len(previous)] != previous:
+        if previous and tokens[:len(previous)] != tuple(previous):
             raise ValueError(
                 "committed history was rewritten in place; a new request needs a "
                 "new PromptLookup"
             )
         self._committed = tokens
 
-    def _index(self, tokens: tuple[int, ...], stop: int) -> None:
+    def _index(self, tokens: Sequence[int], stop: int) -> None:
         """Index keys for every end index below ``stop``, append-only."""
 
         for end in range(len(self._previous), stop):
             previous = -1
             if end >= KEY_TOKENS:
-                key = tokens[end - KEY_TOKENS : end]
+                key = tuple(tokens[end - KEY_TOKENS : end])
                 previous = self._heads.get(key, -1)
                 self._heads[key] = end
             self._previous.append(previous)
 
-    def _find(self, tokens: tuple[int, ...]) -> PromptLookupMatch | None:
+    def _find(self, tokens: Sequence[int]) -> PromptLookupMatch | None:
         request_start = self._request_start
         if request_start is None:  # pragma: no cover - propose() sets it first
             return None
@@ -359,7 +379,7 @@ class PromptLookup:
         minimum = SAMPLED_MIN_MATCH if self._sampled else MIN_MATCH
         indexed = len(self._previous)
         best: PromptLookupMatch | None = None
-        end = self._heads.get(tokens[context - KEY_TOKENS : context])
+        end = self._heads.get(tuple(tokens[context - KEY_TOKENS : context]))
         for _ in range(MAX_CANDIDATES):
             if end is None or end < 0:
                 break

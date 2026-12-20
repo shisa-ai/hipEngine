@@ -37,16 +37,21 @@ def generator():
     from hipengine.generation.muse_glimmer_dflash import (
         make_muse_glimmer_dflash_text_provider,
     )
-    from hipengine.generation.muse_glimmer_gguf import (
-        make_muse_glimmer_gguf_generator_gfx1151,
-    )
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.registry import resolve_text_generator
+    from hipengine.kernels.backends import resolve_backend
     from hipengine.loading.gguf import scan_gguf
     from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF
     from hipengine.speculative.registry import SpeculativeProviderConfig
 
-    gen = make_muse_glimmer_gguf_generator_gfx1151(
+    register_builtin_generators()
+    factory = resolve_text_generator(
+        model="muse_glimmer_gguf", backend=resolve_backend(execution_device=True),
+        quant="gguf_q4_k_m",
+    )
+    gen = factory(
         model_path=TARGET, weight_index=scan_gguf(TARGET),
-        model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=2048,
+        model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=9216,
     )
     provider = make_muse_glimmer_dflash_text_provider(
         target_generator=gen,
@@ -59,7 +64,7 @@ def generator():
     gen.close()
 
 
-def _request(prompt: str, max_tokens: int = MAX_TOKENS):
+def _request(prompt: str | tuple[int, ...], max_tokens: int = MAX_TOKENS):
     from hipengine.generation.registry import GenerationRequest
 
     return GenerationRequest(
@@ -83,6 +88,96 @@ def test_dflash2_ids_equal_true_ar_and_accept(generator) -> None:
         f"({counters.accepted / counters.proposed:.1%}), committed {counters.committed}, "
         f"target forwards {counters.target_forwards}, draft forwards {counters.draft_forwards}"
     )
+
+
+@pytest.mark.parametrize("width", [1, 2, 5, 8, 16])
+def test_greedy_verify_matches_logits_after_rejected_suffix(generator, width):
+    import numpy as np
+
+    gen, provider = generator
+    session = gen._ensure_session()
+    layers = provider._ensure_drafter().config.target_layers
+    session.reset()
+    session.prefill(gen.tokenize(PROMPT))
+    start = session.length
+    ids = list(range(100, 100 + width))
+    logits, taps = session.verify_with_taps(ids, layers)
+    session.truncate(start)
+    session.verify_with_taps([42] * 16, layers)
+    session.truncate(start)
+    picks, actual_taps = session.verify_greedy_with_taps(ids, layers)
+    np.testing.assert_array_equal(picks, logits.argmax(axis=1))
+    np.testing.assert_array_equal(actual_taps, taps)
+    assert session.length == start + width
+    if width > 1:
+        assert (width, tuple(layers)) in session._verify_graph_exec
+        from hipengine.core.memory import DeviceBuffer, copy_device_to_host
+        from hipengine.loading.materialize import float_array_to_bf16_bits
+
+        session.truncate(start)
+        draft = provider._ensure_drafter()
+        picked, host = session.verify_greedy_with_taps(ids, layers, tap_destination=draft._inj_feat)
+        assert host is None
+        np.testing.assert_array_equal(picked, picks)
+        bits = np.empty(taps.shape, np.uint16)
+        copy_device_to_host(bits.ctypes.data, DeviceBuffer(draft._inj_feat.ptr, bits.nbytes), runtime=session.runtime)
+        np.testing.assert_array_equal(bits, float_array_to_bf16_bits(taps))
+
+
+def test_copy_lookup_is_verified_and_request_local(generator):
+    gen, provider = generator
+    source = " ".join(f"item_{i:03d}" for i in range(40))
+    request = _request(f"Repeat the following sequence verbatim:\n{source}\n\nSequence:\n", 96)
+    ar = gen.generate_detailed(request)[0]
+    before = provider.counters.lookup_forwards
+    spec = gen.generate_speculative_detailed(request)[0]
+    assert spec.generated_token_ids == ar.generated_token_ids
+    assert provider.counters.lookup_forwards > before
+    assert provider.counters.lookup_accepted > 0
+    held = provider.counters.lookup_forwards
+    gen.generate_speculative_detailed(_request(PROMPT, 8))
+    assert provider.counters.lookup_forwards == held
+
+
+def test_long_draft_cache_compaction_and_resume(generator, tmp_path):
+    gen, provider = generator
+    draft = provider._ensure_drafter()
+    request = _request('The capital of France is Paris. ' * 1100, 12)
+    size = len(gen.tokenize(request.prompts[0]))
+    assert draft._kv_capacity < size < draft.max_context - 32
+    ar = gen.generate_detailed(request)[0]
+    spec = gen.generate_speculative_detailed(request)[0]
+    assert spec.generated_token_ids == ar.generated_token_ids
+    assert draft.kv_start > 0
+    import numpy as np
+
+    block = np.array([spec.generated_token_ids[-1]] + [draft.config.mask_token_id] * 4)
+    expected = draft.draft_block(block).copy()
+    gen.save_context(tmp_path)
+    old_start = draft.kv_start
+    draft.reset()
+    # Overwrite live rows before restoring to detect missing snapshot reads.
+    for pair in draft._kv:
+        for buf in pair:
+            draft.runtime.memset(buf.ptr, 0, buf.nbytes)
+    gen.load_context(tmp_path)
+    assert draft.kv_start == old_start
+    np.testing.assert_array_equal(draft.draft_block(block), expected)
+    assert gen.generate_speculative_detailed(request)[0].generated_token_ids == ar.generated_token_ids
+
+
+@pytest.mark.parametrize('room', [1, 3, 5, 11])
+def test_speculation_uses_last_context_slots(generator, room):
+    gen, provider = generator
+    session = gen._ensure_session()
+    head = gen.tokenize(PROMPT)
+    ids = (head * (session.max_context // len(head) + 1))[:session.max_context - room]
+    req = _request(ids, room)
+    ar = gen.generate_detailed(req)[0]
+    spec = gen.generate_speculative_detailed(req)[0]
+    assert ar.generated_token_ids == spec.generated_token_ids
+    assert session.history.size <= len(ids) + len(spec.generated_token_ids)
+    assert provider._ensure_drafter().context_length == session.history.size
 
 
 def test_public_llm_surface_uses_dflash2_provider() -> None:
