@@ -1,3 +1,4 @@
+- **2026-12-20** — Inkling 2 Mini `UD-Q4_K_M` on W7900, 512 inputs and 128 decode steps: [DSpark `Q8_0`](results/2026-12-20-gfx1100-release/inkling-dspark.json) adds a previously unmeasured row at 46.5 tok/s decode versus 53.2 without drafting (−12.6% using unrounded medians).
 - **2026-12-20** — [W7900 single-request refresh](results/2026-12-20-gfx1100-release/README.md), 512 inputs and 128 decode steps. Displayed prefill / decode tok/s, not paired speedups:
   - Qwen3.6-35B-A3B `UD-Q4_K_M`: 2924.5 / 95.0 → 2004.7 / 90.0 (−31.5% / −5.3%). The local GGUF lacks the draft block for the older 122.7 MTP result.
   - Qwen3.8-27B `Q4_K_M`: 898.6 / 30.8 → 528.6 / 29.1 (−41.2% / −5.5%); MTP 39.7 → 51.2 (+29.0%). Added `UD-Q4_K_M`.

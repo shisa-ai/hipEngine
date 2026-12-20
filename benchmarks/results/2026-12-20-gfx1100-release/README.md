@@ -38,6 +38,27 @@ available for the refresh. The 8K Inkling HTTP comparison remains separate.
 | `UD-Q4_K_XL` | 2936.7 | 192.1 |
 | `Q8_0` | 10228.5 | 201.6 |
 
+## Inkling 2 Mini with DSpark
+
+[DSpark timings and counters](inkling-dspark.json) · [Ordinary generation (`packed`)](rates.json)
+
+| Mode | Prefill (tok/s) | Decode (tok/s) | Median request (s) |
+| --- | ---: | ---: | ---: |
+| Ordinary | 1502.9 | 53.2 | 2.744 |
+| DSpark `Q8_0` | 1402.4 | 46.5 | 3.124 |
+
+The default DSpark route proposed one token at a time. The target accepted
+1,488 of 1,536 proposals (96.9%) but still ran a serial target step for each
+token. Ordinary generation was faster on these prompts. The runs used the same
+prompt IDs, not alternating pairs. DSpark timing splits at the first target
+token selection; ordinary timing splits at the end of resident prefill.
+
+The recorded `dspark_speed.py` is the updated `w7900.py`. To reproduce:
+
+```bash
+PYTHONPATH=. python3 /tmp/w7900.py packed /models/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf /tmp/inkling-dspark.json --dspark /models/gguf/dspark-Inkling-2-Mini-Q8_0.gguf
+```
+
 ## Inkling HTTP decode
 
 In the [December 14 comparison](../2026-12-14-w7900-inkling2-long-decode.json)

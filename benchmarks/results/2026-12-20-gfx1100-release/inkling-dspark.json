@@ -1,0 +1,296 @@
+{
+ "model_path": "/models/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf",
+ "host": {
+  "hostname": "epyc",
+  "kernel": "7.3.0-4-cachyos",
+  "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: throughput-performance",
+  "cpu_governors": {
+   "powersave": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "7.15.0a20260711",
+  "hipcc_version": "HIP version: 7.2.53211-3d9ef42\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin"
+ },
+ "command": [
+  "/tmp/gfx1100-ornith/dspark_speed.py",
+  "packed",
+  "/models/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf",
+  "/tmp/gfx1100-ornith/final/release/packed-dspark.json",
+  "--dspark",
+  "/models/gguf/dspark-Inkling-2-Mini-Q8_0.gguf"
+ ],
+ "commit": "23025b2fadc7fc1460131e2add9a5f7f6a16ad23",
+ "dirty": false,
+ "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+ "rows": [
+  {
+   "category": "code",
+   "visit": -1,
+   "prompt": "0aada68396f19b54e061d52aaf817f0b5ca22595e9b68bb97f07c9535a43abc0",
+   "output": "16fec7b1379a9dee38ce4be4c94fb3c065c767ac7de3a8ac4907c21b8714cfa8",
+   "unique": 79,
+   "prefill_s": 8.87194709200412,
+   "decode_s": 2.937983898911625,
+   "wall_s": 11.809930990915745,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_en",
+   "visit": -1,
+   "prompt": "2a0d2542a66afb68354ec3cf754c4dd1d2a39595b972214b05b7708dd7ab61f9",
+   "output": "98e6202cfad1f80b5c2ad77523b11d73109d1f117e34a1f7d7f7dbaa2a081139",
+   "unique": 63,
+   "prefill_s": 0.3829943872988224,
+   "decode_s": 2.7232938557863235,
+   "wall_s": 3.106288243085146,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_ja",
+   "visit": -1,
+   "prompt": "ef8ea18bd3bc8b63bbefd86ca2ba2dacd62884c23f9b956921b2b290f4c8f549",
+   "output": "e4bda5e4ec140a6b23a247fee5e3a35679b238937cbd816e980076b2397a8749",
+   "unique": 82,
+   "prefill_s": 0.38690153369680047,
+   "decode_s": 2.743717173114419,
+   "wall_s": 3.1306187068112195,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 118
+  },
+  {
+   "category": "mixed_ja_en",
+   "visit": -1,
+   "prompt": "b5036fec60817078ccf235a6f6f795ca7cfb0e9d73249f73256f8bd76d90803a",
+   "output": "077213a3243d37391c62470f2b5ec05643e76408095ea626378fdd88a6d871e5",
+   "unique": 97,
+   "prefill_s": 0.4058755789883435,
+   "decode_s": 2.746921580750495,
+   "wall_s": 3.1527971597388387,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 122
+  },
+  {
+   "category": "code",
+   "visit": 0,
+   "prompt": "0aada68396f19b54e061d52aaf817f0b5ca22595e9b68bb97f07c9535a43abc0",
+   "output": "16fec7b1379a9dee38ce4be4c94fb3c065c767ac7de3a8ac4907c21b8714cfa8",
+   "unique": 79,
+   "prefill_s": 0.4053404019214213,
+   "decode_s": 2.7274639001116157,
+   "wall_s": 3.132804302033037,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_en",
+   "visit": 0,
+   "prompt": "2a0d2542a66afb68354ec3cf754c4dd1d2a39595b972214b05b7708dd7ab61f9",
+   "output": "98e6202cfad1f80b5c2ad77523b11d73109d1f117e34a1f7d7f7dbaa2a081139",
+   "unique": 63,
+   "prefill_s": 0.3593403650447726,
+   "decode_s": 2.7303122421726584,
+   "wall_s": 3.089652607217431,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_ja",
+   "visit": 0,
+   "prompt": "ef8ea18bd3bc8b63bbefd86ca2ba2dacd62884c23f9b956921b2b290f4c8f549",
+   "output": "e4bda5e4ec140a6b23a247fee5e3a35679b238937cbd816e980076b2397a8749",
+   "unique": 82,
+   "prefill_s": 0.3584919120185077,
+   "decode_s": 2.7443830077536404,
+   "wall_s": 3.102874919772148,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 118
+  },
+  {
+   "category": "mixed_ja_en",
+   "visit": 0,
+   "prompt": "b5036fec60817078ccf235a6f6f795ca7cfb0e9d73249f73256f8bd76d90803a",
+   "output": "077213a3243d37391c62470f2b5ec05643e76408095ea626378fdd88a6d871e5",
+   "unique": 97,
+   "prefill_s": 0.36373106809332967,
+   "decode_s": 2.7425656928680837,
+   "wall_s": 3.1062967609614134,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 122
+  },
+  {
+   "category": "code",
+   "visit": 1,
+   "prompt": "0aada68396f19b54e061d52aaf817f0b5ca22595e9b68bb97f07c9535a43abc0",
+   "output": "16fec7b1379a9dee38ce4be4c94fb3c065c767ac7de3a8ac4907c21b8714cfa8",
+   "unique": 79,
+   "prefill_s": 0.3629648080095649,
+   "decode_s": 2.7502522352151573,
+   "wall_s": 3.113217043224722,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_en",
+   "visit": 1,
+   "prompt": "2a0d2542a66afb68354ec3cf754c4dd1d2a39595b972214b05b7708dd7ab61f9",
+   "output": "98e6202cfad1f80b5c2ad77523b11d73109d1f117e34a1f7d7f7dbaa2a081139",
+   "unique": 63,
+   "prefill_s": 0.36369358794763684,
+   "decode_s": 2.7488406859338284,
+   "wall_s": 3.112534273881465,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_ja",
+   "visit": 1,
+   "prompt": "ef8ea18bd3bc8b63bbefd86ca2ba2dacd62884c23f9b956921b2b290f4c8f549",
+   "output": "e4bda5e4ec140a6b23a247fee5e3a35679b238937cbd816e980076b2397a8749",
+   "unique": 82,
+   "prefill_s": 0.3614012850448489,
+   "decode_s": 2.7535244249738753,
+   "wall_s": 3.114925710018724,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 118
+  },
+  {
+   "category": "mixed_ja_en",
+   "visit": 1,
+   "prompt": "b5036fec60817078ccf235a6f6f795ca7cfb0e9d73249f73256f8bd76d90803a",
+   "output": "077213a3243d37391c62470f2b5ec05643e76408095ea626378fdd88a6d871e5",
+   "unique": 97,
+   "prefill_s": 0.36942808236926794,
+   "decode_s": 2.769189013633877,
+   "wall_s": 3.138617096003145,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 122
+  },
+  {
+   "category": "code",
+   "visit": 2,
+   "prompt": "0aada68396f19b54e061d52aaf817f0b5ca22595e9b68bb97f07c9535a43abc0",
+   "output": "16fec7b1379a9dee38ce4be4c94fb3c065c767ac7de3a8ac4907c21b8714cfa8",
+   "unique": 79,
+   "prefill_s": 0.380455682054162,
+   "decode_s": 2.7713136761449277,
+   "wall_s": 3.1517693581990898,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_en",
+   "visit": 2,
+   "prompt": "2a0d2542a66afb68354ec3cf754c4dd1d2a39595b972214b05b7708dd7ab61f9",
+   "output": "98e6202cfad1f80b5c2ad77523b11d73109d1f117e34a1f7d7f7dbaa2a081139",
+   "unique": 63,
+   "prefill_s": 0.3794696480035782,
+   "decode_s": 2.7667476912029088,
+   "wall_s": 3.146217339206487,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 128
+  },
+  {
+   "category": "general_ja",
+   "visit": 2,
+   "prompt": "ef8ea18bd3bc8b63bbefd86ca2ba2dacd62884c23f9b956921b2b290f4c8f549",
+   "output": "e4bda5e4ec140a6b23a247fee5e3a35679b238937cbd816e980076b2397a8749",
+   "unique": 82,
+   "prefill_s": 0.3667720351368189,
+   "decode_s": 2.7660239497199655,
+   "wall_s": 3.1327959848567843,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 118
+  },
+  {
+   "category": "mixed_ja_en",
+   "visit": 2,
+   "prompt": "b5036fec60817078ccf235a6f6f795ca7cfb0e9d73249f73256f8bd76d90803a",
+   "output": "077213a3243d37391c62470f2b5ec05643e76408095ea626378fdd88a6d871e5",
+   "unique": 97,
+   "prefill_s": 0.3664740100502968,
+   "decode_s": 2.7738962057046592,
+   "wall_s": 3.140370215754956,
+   "provider": "dspark",
+   "verification": "serial_target",
+   "proposed_tokens": 128,
+   "accepted_tokens": 122
+  }
+ ],
+ "execution_profile": "production",
+ "manifest": "e456ace12eaaeda87c7a0a2a870cd125296ed693018522ac540d01daf7890462",
+ "peak_allocated_bytes": 17159185228,
+ "weights": [
+  [
+   "Inkling-2-Mini-UD-Q4_K_M.gguf",
+   16610544608,
+   "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+  ],
+  [
+   "dspark-Inkling-2-Mini-Q8_0.gguf",
+   402278560,
+   "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+  ]
+ ],
+ "quant": "GGUF `UD-Q4_K_M`",
+ "model": "Inkling 2 Mini",
+ "draft_quant": "Q8_0",
+ "candidate_budget": 1,
+ "summary": {
+  "peak_allocator_gib": 15.980736564844847,
+  "prefill_tok_s": {
+   "min": 1263.1358669725096,
+   "max": 1428.2051640081831,
+   "median": 1402.3655546150771,
+   "relative_stdev": 0.03335514156719273
+  },
+  "decode_tok_s": {
+   "min": 46.144480725977225,
+   "max": 46.930043691783375,
+   "median": 46.51353176096036,
+   "relative_stdev": 0.005759621204897867
+  },
+  "wall_s": {
+   "min": 3.089652607217431,
+   "max": 3.1517693581990898,
+   "median": 3.1238608474377543,
+   "relative_stdev": 0.0062311442655138905
+  },
+  "proposed_tokens": 1536,
+  "accepted_tokens": 1488,
+  "acceptance": 0.96875
+ }
+}

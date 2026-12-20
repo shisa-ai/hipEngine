@@ -723,7 +723,7 @@ decode steps.
 | Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1125.3** | **35.5** | — |
 | Muse Glimmer 1.5 30B | Native INT4 | **996.5** | **31.8** | — |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1091.6** | **88.8** | 105.8 |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1502.9** | **53.2** | — |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1502.9** | **53.2** | 46.5 (DSpark) |
 | Maple-Preview | 2-bit MLX | **1374.7** | **57.2** | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 

@@ -28,8 +28,10 @@ def stamp_first(owner, method, split):
 
 def main():
     family, model, dest, *options = sys.argv[1:]
-    assert options in ([], ['--mtp'])
-    mtp = bool(options)
+    dspark = family == 'packed' and len(options) == 2 and options[0] == '--dspark'
+    assert dspark or options in ([], ['--mtp'])
+    mtp = options == ['--mtp']
+    provider = dict(speculative_provider='dspark', draft_model=options[1]) if dspark else {}
     assert not Path(dest).exists()
     assert not subprocess.check_output(['git', 'status', '--porcelain'])
     split = []
@@ -39,6 +41,9 @@ def main():
     elif family == 'maple':
         from hipengine.generation.maple import MapleResidentModelRunner
         stamp_first(MapleResidentModelRunner, 'prefill_batch', split)
+    elif dspark:
+        from hipengine.generation import inkling2_mini
+        stamp_first(inkling2_mini, 'select_token', split)
     elif family == 'packed':
         from hipengine.generation.inkling2_gguf_resident import Inkling2ResidentRunner
         stamp_first(Inkling2ResidentRunner, 'prefill_batch', split)
@@ -60,7 +65,7 @@ def main():
     report['host'].pop('machine_id', None)
     with closing(LLM(model, backend='hip_gfx1100', max_sequence_length=4096,
                      max_active_requests=1, prefix_cache='off',
-                     speculative_mtp_serving='opt_in' if mtp else 'off')) as llm:
+                     speculative_mtp_serving='opt_in' if mtp or dspark else 'off', **provider)) as llm:
         g = llm._get_text_generator()
         if family in ('nemo', 'muse', 'maple'):
             assert llm.resolved_execution_profile is None and llm.execution_profile_manifest_sha256 is None
@@ -79,12 +84,13 @@ def main():
                 ids = (ids * (512 // len(ids) + 1))[:512]
             cases[category] = tuple(ids)
         params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True, speculative_mtp=mtp)
+        generate = llm.generate_speculative_mtp_detailed if dspark else llm.generate_detailed
         refs = {}
         for visit in range(-1, 3):
             for category, ids in cases.items():
                 split.clear()
                 start = time.perf_counter()
-                out, = llm.generate_detailed([ids], params)
+                out, = generate([ids], params)
                 end = time.perf_counter()
                 diag = getattr(out.telemetry, 'diagnostics', None) or {}
                 spec = diag.get('specdec2_mtp2') or {}
@@ -92,6 +98,9 @@ def main():
                     assert spec.get('cycles', 0) > 0 and spec['generated_draft_tokens'] > 0, spec
                 else:
                     assert not spec.get('cycles'), spec
+                draft = diag['speculative_mtp'] if dspark else {}
+                if dspark:
+                    assert draft['provider'] == 'dspark' and draft['proposed_tokens'] > 0
                 cache = diag.get('prefix_cache', {})
                 assert not cache.get('reused_tokens')
                 if family in ('q4', 'flash'):
@@ -112,7 +121,7 @@ def main():
                 assert refs.setdefault(category, seq) == seq and 0 < pp < end-start and 0 < tg < end-start
                 report['rows'].append(dict(category=category, visit=visit, prompt=canon.token_ids_sha256(ids),
                                            output=canon.token_ids_sha256(seq), unique=len(set(seq)),
-                                           prefill_s=pp, decode_s=tg, wall_s=end-start,
+                                           prefill_s=pp, decode_s=tg, wall_s=end-start, **draft,
                                            **{k: spec[k] for k in ('cycles', 'generated_draft_tokens',
                                               'accepted_draft_tokens') if mtp}))
         report['peak_allocated_bytes'] = memory_stats()['peak_allocated_bytes']
