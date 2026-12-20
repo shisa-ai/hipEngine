@@ -14,6 +14,7 @@ not output identity. Exact rewrites still have to meet their declared contract.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Load a full 16-word fragment per lane | `halo.py` 512+129 control/candidate/control 2180.65/2179.93/2180.01 ms. `rocprofv3` gate/up 90.56 → 90.23 ms. | pass (12 exact FP64-checked projections, 20 exact public states) | rejected (6/12 wins against second control, slower than retained median) | `3609c0ae7` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Reuse gate/up weights across 64 rows instead of 32 | `halo.py` 512+129 control/candidate/control 2182.67/2183.33/2184.96 ms. `rocprofv3` gate/up 95.31 → 92.89 ms. | pass (12 exact FP64-checked projections, 20 exact public states) | rejected (wall time between controls) | `8acbd83e4` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Assign one wave per expert and column tile | `halo.py` 512+129 control/candidate/control 2195.04/2207.20/2202.52 ms. `rocprofv3` gate/up 96.94 → 104.56 ms. | pass (12 exact FP64-checked projections, 20 exact public states) | rejected (speed) | `d10c8da14` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Share activations across gate and up in one wave | `halo.py` 512+129 control/candidate/control 2196.57/2226.21/2203.29 ms. `rocprofv3` gate/up 96.94 → 120.13 ms. | pass (12 exact FP64-checked projections, 20 exact public states) | rejected (speed) | `5795340bf` |
