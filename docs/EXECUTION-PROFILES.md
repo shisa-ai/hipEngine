@@ -169,6 +169,19 @@ teacher mass; it is diagnostic comparison evidence, not a replacement for the
 model-quality gate above. Never compare a local number with a publisher-printed
 number from a different eval set, scored-position rule, top-k or engine build.
 
+**Position-bucketed diagnostics.** Teacher-forced evaluators report per-position
+KL, NLL and top-1 agreement in the shared half-open buckets `0-16`, `16-64`,
+`64-256`, `256-512` and `512+`, with per-category/domain summaries and
+deterministic 95% percentile bootstrap intervals
+(`hipengine.benchmark.position_buckets`). The same helper aligns a long window
+with a fresh short cut of the same last-N target tokens and reports window, cut
+and delta buckets; matching target token IDs are checked when present. The
+teacher-fixture CLI exposes `--include-per-position`, `--window-sequence` and
+`--cut-sequence`; top-k teacher truncation is reported explicitly and
+free-running decode is not used for the comparison. These buckets are
+diagnostic localization evidence beside the aggregate model-quality gate, not
+a replacement for its binding limits.
+
 **Output identity.** In every arithmetic-changing experiment, including
 screens, staged runs and held-out comparisons, do not reject a candidate on
 cross-arm differences in text, token IDs, logits or state values. Record them
