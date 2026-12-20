@@ -1984,6 +1984,11 @@ def _bind(
         row["selected_variant"] == _ROUTED_F16_GATE_UP
         for row in resolved.manifest["selections"]
     )
+    # Production runs the routed F16 down owner through the ordered tile map
+    # and persistent atomic work queue; strict and fast keep the static grid.
+    generator.routed_f16_work_queue = (
+        production and resolved.profile == ExecutionProfile.PRODUCTION
+    )
     # The chain's non-expertgrid fallback rung: every plan keeps the out8
     # owner, and a diagnostic arm pins the output1 base on its own runner.
     generator.q51_out8 = True
@@ -2087,6 +2092,7 @@ def _bind(
         runner.loom_q8_enabled = generator.loom_q8_enabled
         runner.loom_gdn_enabled = generator.loom_gdn_enabled
         runner.routed_f16_enabled = generator.routed_f16_enabled
+        runner.routed_f16_work_queue = generator.routed_f16_work_queue
         runner.q51_wmma_down = False
         runner.q51_out8 = True
         runner.q4_exact_grouped_gate = True

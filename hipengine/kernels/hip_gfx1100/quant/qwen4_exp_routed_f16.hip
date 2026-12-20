@@ -173,22 +173,13 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
 
 template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
          bool kRoundPair = false>
-__launch_bounds__(256) __global__
-    void RoutedF16GEMMKernel(const void* __restrict__ w,
-                             const std::uint16_t* __restrict__ x,
-                             const std::int32_t* __restrict__ tiles,
-                             const std::int32_t* __restrict__ n_tiles,
-                             const std::int64_t* __restrict__ pad_bounds,
-                             std::uint16_t* __restrict__ out_bf16,
-                             std::size_t m, std::size_t k,
-                             const void* __restrict__ w_up,
-                             const std::int64_t* __restrict__ row_lanes,
-                             std::int32_t top_k) {
-  // The grid is sized to a static tile bound; the map kernel publishes the
-  // live count.
-  if (static_cast<std::int32_t>(blockIdx.y) >= n_tiles[0]) {
-    return;
-  }
+__device__ __forceinline__ void RoutedF16GEMMItem(
+    const void* __restrict__ w, const std::uint16_t* __restrict__ x,
+    const std::int32_t* __restrict__ tiles, std::int32_t tile_index,
+    int row_block, const std::int64_t* __restrict__ pad_bounds,
+    std::uint16_t* __restrict__ out_bf16, std::size_t m, std::size_t k,
+    const void* __restrict__ w_up,
+    const std::int64_t* __restrict__ row_lanes, std::int32_t top_k) {
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
   constexpr bool kShortPair = kPair && BN == 4;
@@ -230,7 +221,7 @@ __launch_bounds__(256) __global__
   auto* s_act =
       reinterpret_cast<uint4*>(lds + kCodeBytes + kHighBytes + kScaleBytes);
 
-  const std::int32_t tile = tiles[blockIdx.y];
+    const std::int32_t tile = tiles[tile_index];
   const int expert = tile & 0xFFFF;
   const int t_local = (tile >> 16) * BN;
   const int bucket_begin = static_cast<int>(pad_bounds[expert]);
@@ -250,7 +241,7 @@ __launch_bounds__(256) __global__
   const int sub_lane = lane_id & 15;
   const int half_id = lane_id >> 4;
   constexpr int kRows = kPair ? BM / 2 : BM;
-  const int r_block = static_cast<int>(blockIdx.x) * kRows;
+  const int r_block = row_block * kRows;
 
   // Weight fetch: unit u of a thread is (row = tid / 2 + 128 u, chunk c =
   // tid % 2). Q4_K: the two 16-byte halves of one 32-byte nibble group (two
@@ -794,6 +785,54 @@ __launch_bounds__(256) __global__
   }
 }
 
+template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
+         bool kRoundPair = false, bool kPersistent = false>
+__launch_bounds__(256) __global__
+    void RoutedF16GEMMKernel(const void* __restrict__ w,
+                             const std::uint16_t* __restrict__ x,
+                             const std::int32_t* __restrict__ tiles,
+                             const std::int32_t* __restrict__ n_tiles,
+                             const std::int64_t* __restrict__ pad_bounds,
+                             std::uint16_t* __restrict__ out_bf16,
+                             std::size_t m, std::size_t k,
+                             const void* __restrict__ w_up,
+                             const std::int64_t* __restrict__ row_lanes,
+                             std::int32_t top_k) {
+  if constexpr (!kPersistent) {
+    if (static_cast<std::int32_t>(blockIdx.y) >= n_tiles[0]) return;
+    RoutedF16GEMMItem<kType, BM, BN, BK, kPair, kRoundPair>(
+        w, x, tiles, static_cast<std::int32_t>(blockIdx.y),
+        static_cast<int>(blockIdx.x), pad_bounds, out_bf16, m, k, w_up,
+        row_lanes, top_k);
+    return;
+  } else {
+    __shared__ std::int32_t persistent_tile_index;
+    __shared__ std::int32_t persistent_row_block;
+    const int row_blocks =
+        kPair ? (static_cast<int>(m) + 63) / 64
+              : (static_cast<int>(m) + 127) / 128;
+    const int total = n_tiles[0] * row_blocks;
+    for (;;) {
+      if (threadIdx.x == 0) {
+        const int item = atomicAdd(const_cast<std::int32_t*>(n_tiles) + 1, 1);
+        if (item < total) {
+          persistent_tile_index = item / row_blocks;
+          persistent_row_block = item - persistent_tile_index * row_blocks;
+        } else {
+          persistent_tile_index = -1;
+        }
+      }
+      __syncthreads();
+      const int tile_index = __builtin_amdgcn_readfirstlane(persistent_tile_index);
+      if (tile_index < 0) break;
+      const int row_block = __builtin_amdgcn_readfirstlane(persistent_row_block);
+      RoutedF16GEMMItem<kType, BM, BN, BK, kPair, kRoundPair>(
+          w, x, tiles, tile_index, row_block, pad_bounds, out_bf16, m, k,
+          w_up, row_lanes, top_k);
+    }
+  }
+}
+
 // One thread per expert computes its exclusive prefix. The first wave also
 // ranks lanes stably and elects one tile writer per distinct expert. Tile
 // order is independent of the sorted row order; consumers use bounds[e].
@@ -871,6 +910,61 @@ __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
   }
 }
 
+/// Ordered tile map for the persistent work queue: experts sorted by
+/// descending grouped row count, then expert id; resets the claim counter at
+/// n_tiles[1] and publishes the live tile count at n_tiles[0].
+__global__ void RoutedTileMapOrderedKernel(const std::int64_t* __restrict__ bounds,
+                                           std::int32_t* __restrict__ tiles,
+                                           std::int32_t* __restrict__ n_tiles,
+                                           std::int32_t n_experts,
+                                           std::int32_t tile_rows,
+                                           std::int32_t capacity) {
+  __shared__ std::int32_t counts[1024];
+  __shared__ std::int32_t order[1024];
+  __shared__ std::int32_t first[1025];
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < n_experts) {
+    counts[tid] = static_cast<std::int32_t>(bounds[tid + 1] - bounds[tid]);
+  }
+  __syncthreads();
+  // Rank sort by descending row count, tie expert id ascending. Every active
+  // thread scans the shared counts once; all threads read the same address per
+  // step so the loop is a shared-memory broadcast.
+  if (tid < n_experts) {
+    const int mine = counts[tid];
+    int rank = 0;
+    for (int e = 0; e < n_experts; ++e) {
+      const int other = counts[e];
+      if (other > mine || (other == mine && e < tid)) ++rank;
+    }
+    order[rank] = tid;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    std::int32_t running = 0;
+    for (std::int32_t r = 0; r < n_experts; ++r) {
+      const int expert = order[r];
+      const int rows = counts[expert];
+      const int count = (rows + tile_rows - 1) / tile_rows;
+      first[r] = running;
+      running += count;
+    }
+    first[n_experts] = running;
+    n_tiles[0] = running <= capacity ? running : 0;
+    n_tiles[1] = 0;
+  }
+  __syncthreads();
+  if (first[n_experts] > capacity) return;
+  for (std::int32_t r = tid; r < n_experts; r += static_cast<std::int32_t>(blockDim.x)) {
+    const int expert = order[r];
+    const std::int32_t begin = first[r];
+    const std::int32_t end = first[r + 1];
+    for (std::int32_t j = begin; j < end; ++j) {
+      tiles[j] = expert | ((j - begin) << 16);
+    }
+  }
+}
+
 template<WeightType kType, int BN, bool kRoundPair = false>
 int LaunchPair(const void* gate, const void* up, const std::uint16_t* x,
                const std::int32_t* tiles, const std::int32_t* n_tiles,
@@ -898,6 +992,21 @@ int LaunchSingle(const void* w, const std::uint16_t* x,
   return static_cast<int>(hipGetLastError());
 }
 
+template<WeightType kType, int BN>
+int LaunchSinglePersistent(const void* w, const std::uint16_t* x,
+                           const std::int32_t* tiles,
+                           const std::int32_t* n_tiles,
+                           const std::int64_t* bounds, std::uint16_t* out,
+                           std::size_t m, std::size_t k,
+                           std::uint32_t persistent_ctas, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>(persistent_ctas));
+  hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, BN, 2, false, false, true>),
+                     grid, dim3(kThreads), 0, stream, w, x, tiles, n_tiles,
+                     bounds, out, m, k, nullptr,
+                     static_cast<const std::int64_t*>(nullptr), 1);
+  return static_cast<int>(hipGetLastError());
+}
+
 }  // namespace
 
 extern "C" int hipengine_qwen4_exp_routed_f16_verify_map(
@@ -919,6 +1028,23 @@ extern "C" int hipengine_qwen4_exp_routed_f16_tile_map(
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(RoutedTileMapKernel, dim3(1), dim3(1024), 0, stream,
+                     bounds, tiles, n_tiles,
+                     static_cast<std::int32_t>(n_experts),
+                     static_cast<std::int32_t>(tile_rows),
+                     static_cast<std::int32_t>(capacity));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_routed_f16_tile_map_ordered(
+    const std::int64_t* bounds, std::int32_t* tiles,
+    std::int32_t* n_tiles, std::int64_t n_experts,
+    std::int64_t tile_rows, std::int64_t capacity,
+    hipStream_t stream) {
+  if (!bounds || !tiles || !n_tiles || n_experts <= 0 || n_experts > 1024 ||
+      tile_rows < 16 || tile_rows % 16 != 0 || capacity <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(RoutedTileMapOrderedKernel, dim3(1), dim3(1024), 0, stream,
                      bounds, tiles, n_tiles,
                      static_cast<std::int32_t>(n_experts),
                      static_cast<std::int32_t>(tile_rows),
@@ -1077,6 +1203,70 @@ extern "C" int hipengine_qwen4_exp_routed_f16_linear_bf16(
                 : LaunchSingle<WeightType::kQ5_K, 48>(w, x, tiles, n_tiles,
                                                       bounds, out, um, uk, cap,
                                                       stream);
+  }
+  return static_cast<int>(hipErrorInvalidValue);
+}
+
+extern "C" int hipengine_qwen4_exp_routed_f16_linear_bf16_persistent(
+    const void* w, std::int64_t ggml_type, const std::uint16_t* x,
+    const std::int32_t* tiles, const std::int32_t* n_tiles,
+    const std::int64_t* bounds, std::uint16_t* out, std::int64_t m,
+    std::int64_t k, std::int64_t tile_rows, std::int64_t capacity,
+    std::int64_t persistent_ctas, hipStream_t stream) {
+  if (!w || !x || !tiles || !n_tiles || !bounds || !out || m <= 0 || k <= 0 ||
+      capacity <= 0 || persistent_ctas <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const auto type = static_cast<WeightType>(ggml_type);
+  const auto ctas = static_cast<std::uint32_t>(persistent_ctas);
+  const auto um = static_cast<std::size_t>(m);
+  const auto uk = static_cast<std::size_t>(k);
+  if (type == WeightType::kQ5_1 && k % 64 == 0) {
+    if (tile_rows == 16)
+      return LaunchSinglePersistent<WeightType::kQ5_1, 16>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 48)
+      return LaunchSinglePersistent<WeightType::kQ5_1, 48>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 64)
+      return LaunchSinglePersistent<WeightType::kQ5_1, 64>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+  }
+  if (type == WeightType::kQ8_0 && k % 64 == 0) {
+    if (tile_rows == 16)
+      return LaunchSinglePersistent<WeightType::kQ8_0, 16>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 48)
+      return LaunchSinglePersistent<WeightType::kQ8_0, 48>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 64)
+      return LaunchSinglePersistent<WeightType::kQ8_0, 64>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+  }
+  if (type == WeightType::kQ6_K && k % 256 == 0) {
+    if (tile_rows == 16)
+      return LaunchSinglePersistent<WeightType::kQ6_K, 16>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 48)
+      return LaunchSinglePersistent<WeightType::kQ6_K, 48>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 64)
+      return LaunchSinglePersistent<WeightType::kQ6_K, 64>(
+          w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+  }
+  if ((type == WeightType::kQ4_K || type == WeightType::kQ5_K) &&
+      k % 256 == 0) {
+    const bool q4 = type == WeightType::kQ4_K;
+    if (tile_rows == 16)
+      return q4 ? LaunchSinglePersistent<WeightType::kQ4_K, 16>(
+                      w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream)
+                : LaunchSinglePersistent<WeightType::kQ5_K, 16>(
+                      w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
+    if (tile_rows == 48)
+      return q4 ? LaunchSinglePersistent<WeightType::kQ4_K, 48>(
+                      w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream)
+                : LaunchSinglePersistent<WeightType::kQ5_K, 48>(
+                      w, x, tiles, n_tiles, bounds, out, um, uk, ctas, stream);
   }
   return static_cast<int>(hipErrorInvalidValue);
 }

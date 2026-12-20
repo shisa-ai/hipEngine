@@ -15,18 +15,25 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import (
+    HIP_SUCCESS,
+    HipRuntime,
+    device_compute_units,
+    get_hip_runtime,
+)
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_routed_f16.hip")
 _FAMILY = "qwen4_exp_routed_f16"
 _OUTPUT_NAME = "qwen4_exp_routed_f16.so"
 _SYMBOL_TILE_MAP = "hipengine_qwen4_exp_routed_f16_tile_map"
+_SYMBOL_TILE_MAP_ORDERED = "hipengine_qwen4_exp_routed_f16_tile_map_ordered"
 _SYMBOL_GATE_UP = "hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16"
 _SYMBOL_GATE_UP_INDEXED = _SYMBOL_GATE_UP + "_indexed"
 _SYMBOL_VERIFY_GATE = "hipengine_qwen4_exp_q5_k_verify_gate_up"
 Q5K_VERIFY_GATE_VARIANT = "selected_routed_f16_bf16_pair_verify_gate_up"
 _SYMBOL_LINEAR = "hipengine_qwen4_exp_routed_f16_linear_bf16"
+_SYMBOL_LINEAR_WORK_QUEUE = "hipengine_qwen4_exp_routed_f16_linear_bf16_persistent"
 
 # GGUF type ids the kernels accept, by registry quant.
 ROUTED_F16_GGML_TYPES = {
@@ -38,6 +45,9 @@ ROUTED_F16_GGML_TYPES = {
 }
 ROUTED_F16_GATE_UP_VARIANT = "selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out"
 ROUTED_F16_LINEAR_VARIANT = "selected_routed_f16_wmma_prefill_bf16_bf16_out"
+ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT = (
+    "selected_routed_f16_wmma_prefill_work_queue_bf16_bf16_out"
+)
 _GATE_UP_TILE_ROWS = (4, 64, 128)
 _LINEAR_TILE_ROWS = {
     "gguf_q5_1": (16, 48, 64),
@@ -170,6 +180,51 @@ def qwen4_exp_routed_f16_tile_map(
     )
 
 
+def qwen4_exp_routed_f16_tile_map_ordered(
+    expert_start_ptr: int,
+    tiles_ptr: int,
+    tile_count_ptr: int,
+    num_experts: int,
+    *,
+    tile_rows: int,
+    tile_capacity: int,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Build the heaviest-first tile map and reset the persistent claim counter.
+
+    Experts are sorted by descending grouped row count (tie expert id
+    ascending). ``tiles_ptr`` holds ``tile_capacity`` int32 entries;
+    ``tile_count_ptr`` must hold two int32 entries: ``[0]`` receives the live
+    tile count and ``[1]`` is reset to zero for the persistent GEMM's atomic
+    work queue. A prefix past ``tile_capacity`` publishes a zero count.
+    """
+
+    if not 0 < num_experts <= 1024:
+        raise ValueError("routed F16 ordered tile map supports 1..1024 experts")
+    if tile_rows < 16 or tile_rows % 16 or tile_capacity <= 0:
+        raise ValueError("routed F16 ordered tile map needs 16-multiple tile rows")
+    library = library or build_qwen4_exp_routed_f16(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_TILE_MAP_ORDERED)
+    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    _check(
+        fn(
+            ctypes.c_void_p(expert_start_ptr),
+            ctypes.c_void_p(tiles_ptr),
+            ctypes.c_void_p(tile_count_ptr),
+            ctypes.c_int64(num_experts),
+            ctypes.c_int64(tile_rows),
+            ctypes.c_int64(tile_capacity),
+            ctypes.c_void_p(stream),
+        ),
+        runtime,
+        _SYMBOL_TILE_MAP_ORDERED,
+    )
+
+
 def _make_gate_up(quant: str, symbol: str = _SYMBOL_GATE_UP_INDEXED):
     ggml_type = ROUTED_F16_GGML_TYPES[quant]
 
@@ -240,8 +295,9 @@ def _make_gate_up(quant: str, symbol: str = _SYMBOL_GATE_UP_INDEXED):
     return gate_up
 
 
-def _make_linear(quant: str):
+def _make_linear(quant: str, symbol: str = _SYMBOL_LINEAR):
     ggml_type = ROUTED_F16_GGML_TYPES[quant]
+    persistent = symbol == _SYMBOL_LINEAR_WORK_QUEUE
 
     def linear(
         x_ptr: int,
@@ -256,10 +312,16 @@ def _make_linear(quant: str):
         tile_rows: int,
         tile_capacity: int,
         stream: int = 0,
+        persistent_ctas: int | None = None,
         library: ctypes.CDLL | None = None,
         runtime: HipRuntime | None = None,
     ) -> None:
-        """out[row] = w[e] x[row] over grouped rows."""
+        """out[row] = w[e] x[row] over grouped rows.
+
+        The work-queue variant claims ``(tile, row_block)`` items from the
+        ordered map's counter at ``tile_count_ptr[1]`` and sizes its persistent
+        grid to two CTAs per compute unit unless ``persistent_ctas`` is given.
+        """
 
         if tile_rows not in _LINEAR_TILE_ROWS[quant]:
             raise ValueError(
@@ -276,14 +338,40 @@ def _make_linear(quant: str):
             )
         lib = library or build_qwen4_exp_routed_f16(load=True)
         active = runtime or get_hip_runtime()
-        fn = getattr(lib, _SYMBOL_LINEAR)
-        fn.argtypes = (
-            [ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 5
-            + [ctypes.c_int64] * 4 + [ctypes.c_void_p]
-        )
-        fn.restype = ctypes.c_int
-        _check(
-            fn(
+        fn = getattr(lib, symbol)
+        if persistent:
+            if persistent_ctas is None or persistent_ctas <= 0:
+                units = device_compute_units(active.current_device()) or 40
+                persistent_ctas = 2 * units
+            if persistent_ctas <= 0:
+                raise ValueError("routed F16 work queue needs a positive CTA count")
+            fn.argtypes = (
+                [ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 5
+                + [ctypes.c_int64] * 5 + [ctypes.c_void_p]
+            )
+            args = (
+                ctypes.c_void_p(weights_ptr),
+                ctypes.c_int64(ggml_type),
+                ctypes.c_void_p(x_ptr),
+                ctypes.c_void_p(tiles_ptr),
+                ctypes.c_void_p(tile_count_ptr),
+                ctypes.c_void_p(expert_start_ptr),
+                ctypes.c_void_p(out_ptr),
+                ctypes.c_int64(out_features),
+                ctypes.c_int64(in_features),
+                ctypes.c_int64(tile_rows),
+                ctypes.c_int64(tile_capacity),
+                ctypes.c_int64(persistent_ctas),
+                ctypes.c_void_p(stream),
+            )
+        else:
+            if persistent_ctas is not None:
+                raise ValueError("persistent_ctas requires the work-queue route")
+            fn.argtypes = (
+                [ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 5
+                + [ctypes.c_int64] * 4 + [ctypes.c_void_p]
+            )
+            args = (
                 ctypes.c_void_p(weights_ptr),
                 ctypes.c_int64(ggml_type),
                 ctypes.c_void_p(x_ptr),
@@ -296,12 +384,15 @@ def _make_linear(quant: str):
                 ctypes.c_int64(tile_rows),
                 ctypes.c_int64(tile_capacity),
                 ctypes.c_void_p(stream),
-            ),
-            active,
-            _SYMBOL_LINEAR,
-        )
+            )
+        fn.restype = ctypes.c_int
+        _check(fn(*args), active, symbol)
 
-    linear.__name__ = f"qwen4_exp_{quant}_routed_f16_linear_bf16_bf16_out"
+    linear.__name__ = (
+        f"qwen4_exp_{quant}_routed_f16_linear_work_queue_bf16_bf16_out"
+        if persistent
+        else f"qwen4_exp_{quant}_routed_f16_linear_bf16_bf16_out"
+    )
     return linear
 
 
@@ -313,6 +404,16 @@ qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q8_0")
 qwen4_exp_q4_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q4_k")
 qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q5_k")
 qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q6_k")
+qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out = _make_linear(
+    "gguf_q5_1", _SYMBOL_LINEAR_WORK_QUEUE)
+qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out = _make_linear(
+    "gguf_q8_0", _SYMBOL_LINEAR_WORK_QUEUE)
+qwen4_exp_q4_k_routed_f16_linear_work_queue_bf16_bf16_out = _make_linear(
+    "gguf_q4_k", _SYMBOL_LINEAR_WORK_QUEUE)
+qwen4_exp_q5_k_routed_f16_linear_work_queue_bf16_bf16_out = _make_linear(
+    "gguf_q5_k", _SYMBOL_LINEAR_WORK_QUEUE)
+qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out = _make_linear(
+    "gguf_q6_k", _SYMBOL_LINEAR_WORK_QUEUE)
 
 
 def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
@@ -347,6 +448,21 @@ def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
             fn,
             replace=replace,
         )
+    for quant, fn in (
+        ("gguf_q5_1", qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out),
+        ("gguf_q8_0", qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out),
+        ("gguf_q4_k", qwen4_exp_q4_k_routed_f16_linear_work_queue_bf16_bf16_out),
+        ("gguf_q5_k", qwen4_exp_q5_k_routed_f16_linear_work_queue_bf16_bf16_out),
+        ("gguf_q6_k", qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out),
+    ):
+        register(
+            KernelKey(
+                "hip_gfx1100", "moe_linear", quant,
+                ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT,
+            ),
+            fn,
+            replace=replace,
+        )
     # The Q5_K gate/up and Q8_0 expert-down scopes are declared under the
     # ``linear`` layer in the Qwen4Exp plans, so the same routes are keyed
     # there for manifest resolution.
@@ -367,6 +483,8 @@ register_qwen4_exp_routed_f16_kernels()
 __all__ = [
     "VERIFY_MAP_VARIANT",
     "qwen4_exp_routed_f16_verify_map",
+    "qwen4_exp_routed_f16_tile_map_ordered",
+    "ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT",
     "Q5K_VERIFY_GATE_VARIANT",
     "qwen4_exp_q5_k_verify_gate_up",
     "ROUTED_F16_GATE_UP_VARIANT",
@@ -381,6 +499,11 @@ __all__ = [
     "qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out",
     "qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out",
     "qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out",
+    "qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out",
+    "qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out",
+    "qwen4_exp_q4_k_routed_f16_linear_work_queue_bf16_bf16_out",
+    "qwen4_exp_q5_k_routed_f16_linear_work_queue_bf16_bf16_out",
+    "qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out",
     "qwen4_exp_routed_f16_tile_map",
     "register_qwen4_exp_routed_f16_kernels",
     "routed_f16_tile_capacity",

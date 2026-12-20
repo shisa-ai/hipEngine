@@ -1348,6 +1348,26 @@ def test_gfx1151_profile_publishes_verify_decode_rows(profile, enabled):
     assert runner.verify_gr_decode_rows is enabled
 
 
+
+@pytest.mark.parametrize(
+    ("profile", "enabled"),
+    (
+        (ExecutionProfile.STRICT, False),
+        (ExecutionProfile.PRODUCTION, True),
+        (ExecutionProfile.FAST, False),
+    ),
+)
+def test_gfx1151_profile_publishes_routed_f16_work_queue(profile, enabled):
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(profile, quant="gguf_ud_q4_k_xl")
+    runner = SimpleNamespace()
+    generator = SimpleNamespace(runner=runner)
+    resolved.binder(generator, resolved)
+    assert generator.routed_f16_work_queue is enabled
+    assert runner.routed_f16_work_queue is enabled
+
+
 def test_non_ud_production_bind_keeps_the_original_publication():
     """The retired switch published quad for every production bind.
 

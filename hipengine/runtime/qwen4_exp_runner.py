@@ -131,7 +131,9 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     VERIFY_MAP_VARIANT,
     ROUTED_F16_GATE_UP_VARIANT,
     ROUTED_F16_LINEAR_VARIANT,
+    ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT,
     qwen4_exp_routed_f16_tile_map,
+    qwen4_exp_routed_f16_tile_map_ordered,
     routed_f16_tile_capacity,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
@@ -7430,26 +7432,41 @@ def _routed_f16_tile_map(
     tile_rows: int,
     stream: int,
     runtime: HipRuntime,
+    ordered: bool = False,
 ) -> int:
     """Build the routed tile map in the grouped scratch; returns its capacity.
 
     The int32 entries and count reuse the grouped 16-row tile buffers, which
-    are sized for at least as many int64 entries.
+    are sized for at least as many int64 entries. ``ordered`` publishes the
+    heaviest-first tile order and resets the persistent queue counter in the
+    second int32 slot of ``group_wmma_total``.
     """
 
     capacity = routed_f16_tile_capacity(compact, experts, tile_rows)
     if capacity * DType.INT32.itemsize > scratch.group_tile_expert.nbytes:
         raise RuntimeError("Qwen4Exp routed F16 tile capacity is invalid")
-    qwen4_exp_routed_f16_tile_map(
-        scratch.group_expert_start.ptr,
-        scratch.group_tile_expert.ptr,
-        scratch.group_wmma_total.ptr,
-        experts,
-        tile_rows=tile_rows,
-        tile_capacity=capacity,
-        stream=stream,
-        runtime=runtime,
-    )
+    if ordered:
+        qwen4_exp_routed_f16_tile_map_ordered(
+            scratch.group_expert_start.ptr,
+            scratch.group_tile_expert.ptr,
+            scratch.group_wmma_total.ptr,
+            experts,
+            tile_rows=tile_rows,
+            tile_capacity=capacity,
+            stream=stream,
+            runtime=runtime,
+        )
+    else:
+        qwen4_exp_routed_f16_tile_map(
+            scratch.group_expert_start.ptr,
+            scratch.group_tile_expert.ptr,
+            scratch.group_wmma_total.ptr,
+            experts,
+            tile_rows=tile_rows,
+            tile_capacity=capacity,
+            stream=stream,
+            runtime=runtime,
+        )
     return capacity
 
 
@@ -7990,6 +8007,7 @@ def run_qwen4_exp_moe(
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
+    routed_f16_work_queue: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
@@ -8169,6 +8187,7 @@ def run_qwen4_exp_moe(
                 expert_grid_policy=expert_grid_policy,
                 moe_decode_warp=moe_decode_warp,
                 routed_f16_enabled=routed_f16_enabled,
+                routed_f16_work_queue=routed_f16_work_queue,
                 q4_pair_prefill=q4_pair_prefill,
                 q4_bundle_prefill=q4_bundle_prefill,
                 q5k_row4_prefill=q5k_row4_prefill,
@@ -8930,6 +8949,7 @@ def run_qwen4_exp_moe(
             down_tile_rows = min(
                 down_tile_max, _routed_f16_down_tile_rows(compact, experts)
             )
+            down_work_queue = bool(routed_f16_work_queue and verify_map is None)
             down_capacity = compact if verify_map is not None else _routed_f16_tile_map(
                 scratch,
                 compact=compact,
@@ -8937,12 +8957,17 @@ def run_qwen4_exp_moe(
                 tile_rows=down_tile_rows,
                 stream=stream,
                 runtime=active_runtime,
+                ordered=down_work_queue,
             )
             resolve(
                 backend=backend,
                 layer="moe_linear",
                 quant=weights["expert_down"].spec.quant_key,
-                variant=ROUTED_F16_LINEAR_VARIANT,
+                variant=(
+                    ROUTED_F16_LINEAR_WORK_QUEUE_VARIANT
+                    if down_work_queue
+                    else ROUTED_F16_LINEAR_VARIANT
+                ),
             )(
                 scratch.expert_intermediate.ptr,
                 scratch.group_expert_start.ptr,
@@ -9602,6 +9627,7 @@ def run_qwen4_exp_dense_qsa_layer(
     gr_iu8_policy: GRIU8Policy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
+    routed_f16_work_queue: bool = False,
     gr_wave_scale: bool = False,
     gr_wide: bool = False,
     gr_dpp_reduction: bool = False,
@@ -9776,6 +9802,7 @@ def run_qwen4_exp_dense_qsa_layer(
         expert_grid_policy=expert_grid_policy,
         moe_decode_warp=moe_decode_warp,
         routed_f16_enabled=routed_f16_enabled,
+        routed_f16_work_queue=routed_f16_work_queue,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
@@ -9835,6 +9862,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     gr_iu8_policy: GRIU8Policy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
+    routed_f16_work_queue: bool = False,
     gr_wave_scale: bool = False,
     gr_wide: bool = False,
     gr_dpp_reduction: bool = False,
@@ -10063,6 +10091,7 @@ def run_qwen4_exp_qsa_prefill_layer(
         expert_grid_policy=expert_grid_policy,
         moe_decode_warp=moe_decode_warp,
         routed_f16_enabled=routed_f16_enabled,
+        routed_f16_work_queue=routed_f16_work_queue,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
@@ -10135,6 +10164,7 @@ def run_qwen4_exp_gdn_layer(
     gr_iu8_policy: GRIU8Policy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
+    routed_f16_work_queue: bool = False,
     gr_wave_scale: bool = False,
     gr_wide: bool = False,
     gr_dpp_reduction: bool = False,
@@ -10440,6 +10470,7 @@ def run_qwen4_exp_gdn_layer(
         expert_grid_policy=expert_grid_policy,
         moe_decode_warp=moe_decode_warp,
         routed_f16_enabled=routed_f16_enabled,
+        routed_f16_work_queue=routed_f16_work_queue,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
@@ -11601,6 +11632,9 @@ class Qwen4ExpGGUFResidentModelRunner:
     q51_wmma_down: bool = False
     # Manifest-derived routed-expert selection; unbound runners keep the parent.
     routed_f16_enabled: bool = False
+    # Production-only persistent work queue for the routed F16 down owner;
+    # strict/fast keep the static tile grid.
+    routed_f16_work_queue: bool = False
     moe_decode_warp: frozenset[str] = frozenset()
     # Q4_K exact grouped gate/up gate and its `_ALL` joint term, published by the
     # profile binder for every plan: the chain runs on every Q4_K/Q4_K multi-row
@@ -13227,6 +13261,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gdn_decode_rowsplit=self.gdn_decode_rowsplit,
                     output_gate_type=getattr(cfg, "output_gate_type", "sigmoid"),
                     routed_f16_enabled=self.routed_f16_enabled,
+                    routed_f16_work_queue=self.routed_f16_work_queue,
                     gr_wave_scale=self.gr_wave_scale,
                     gr_wide=self.gr_wide,
                     gr_dpp_reduction=self.gr_dpp_reduction,
@@ -13295,6 +13330,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_iu8_policy=self.gr_iu8_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,
+                    routed_f16_work_queue=self.routed_f16_work_queue,
                     gr_wave_scale=self.gr_wave_scale,
                     gr_wide=self.gr_wide,
                     gr_dpp_reduction=self.gr_dpp_reduction,
@@ -13730,6 +13766,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,
+                    routed_f16_work_queue=self.routed_f16_work_queue,
                     gr_wave_scale=self.gr_wave_scale,
                     gr_wide=self.gr_wide,
                     gr_dpp_reduction=self.gr_dpp_reduction,
@@ -13805,6 +13842,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_iu8_policy=self.gr_iu8_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,
+                    routed_f16_work_queue=self.routed_f16_work_queue,
                     gr_wave_scale=self.gr_wave_scale,
                     gr_wide=self.gr_wide,
                     gr_dpp_reduction=self.gr_dpp_reduction,

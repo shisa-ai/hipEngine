@@ -29,9 +29,15 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out,
     qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q5_k_verify_gate_up,
+    qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out,
+    qwen4_exp_q5_k_routed_f16_linear_work_queue_bf16_bf16_out,
     qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
+    qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out,
     qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
+    qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out,
+    qwen4_exp_q4_k_routed_f16_linear_work_queue_bf16_bf16_out,
     qwen4_exp_routed_f16_tile_map,
+    qwen4_exp_routed_f16_tile_map_ordered,
     qwen4_exp_routed_f16_verify_map,
     routed_f16_tile_capacity,
 )
@@ -416,3 +422,109 @@ def test_linear_matches_cpu_reference(
         out = device.download(out_dev, out_host)
         assert (out[rows:] == _SENTINEL).all(), tile_rows
         _assert_close(_from_bf16(out[:rows]), reference)
+
+
+@pytest.mark.parametrize("tile_rows", [16, 48, 64, 128])
+def test_ordered_tile_map_sorts_heaviest_first_and_resets_counter(
+    device, tile_rows
+) -> None:
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    experts = len(_COUNTS)
+    capacity = routed_f16_tile_capacity(int(bounds[-1]), experts, tile_rows)
+    tiles_host = np.full(capacity + 4, -1, dtype=np.int32)
+    count_host = np.array([-1, 123], dtype=np.int32)
+    bounds_dev = device.upload(bounds)
+    tiles_dev = device.upload(tiles_host)
+    count_dev = device.upload(count_host)
+    qwen4_exp_routed_f16_tile_map_ordered(
+        bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr, experts,
+        tile_rows=tile_rows, tile_capacity=capacity,
+        library=device.library, runtime=device.runtime,
+    )
+    order = sorted(range(experts), key=lambda e: (-_COUNTS[e], e))
+    expected = [
+        expert | (tile << 16)
+        for expert in order
+        for tile in range((_COUNTS[expert] + tile_rows - 1) // tile_rows)
+    ]
+    count = device.download(count_dev, count_host)
+    tiles = device.download(tiles_dev, tiles_host)
+    assert int(count[0]) == len(expected)
+    assert int(count[1]) == 0
+    assert tiles[: len(expected)].tolist() == expected
+    assert (tiles[capacity:] == -1).all()
+
+
+@pytest.mark.parametrize(
+    "make,linear,work_queue,qtype,in_features,tile_rows_set",
+    [
+        (make_q5_1_weight, qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q5_1_routed_f16_linear_work_queue_bf16_bf16_out,
+         GGMLQuantizationType.Q5_1, 640, (16, 48, 64)),
+        (make_q8_0_weight, qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q8_0_routed_f16_linear_work_queue_bf16_bf16_out,
+         GGMLQuantizationType.Q8_0, 640, (16, 48, 64)),
+        (make_q4_k_weight, qwen4_exp_q4_k_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q4_k_routed_f16_linear_work_queue_bf16_bf16_out,
+         GGMLQuantizationType.Q4_K, 512, (16, 48)),
+        (make_q5_k_weight, qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q5_k_routed_f16_linear_work_queue_bf16_bf16_out,
+         GGMLQuantizationType.Q5_K, 512, (16, 48)),
+        (make_q6_k_weight, qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
+         qwen4_exp_q6_k_routed_f16_linear_work_queue_bf16_bf16_out,
+         GGMLQuantizationType.Q6_K, 512, (16, 48, 64)),
+    ],
+)
+def test_linear_work_queue_matches_static_bit_exact(
+    device, make, linear, work_queue, qtype, in_features, tile_rows_set
+) -> None:
+    del qtype
+    bounds = np.concatenate([[0], np.cumsum(_COUNTS)]).astype(np.int64)
+    rows = int(bounds[-1])
+    experts = len(_COUNTS)
+    out_features = 257
+    x_bits, _ = _inputs(rows, in_features, seed=out_features)
+    weights = _expert_weights(make, experts, out_features, in_features)
+    x_dev = device.upload(x_bits)
+    w_dev = device.upload(weights)
+    for tile_rows in tile_rows_set:
+        bounds_dev, tiles_dev, count_dev, capacity, _, _ = _tile_map(
+            device, bounds, tile_rows
+        )
+        out_host = np.full((rows + 2, out_features), _SENTINEL, dtype=np.uint16)
+        out_dev = device.upload(out_host)
+        linear(
+            x_dev.ptr, bounds_dev.ptr, tiles_dev.ptr, count_dev.ptr,
+            w_dev.ptr, out_dev.ptr, in_features, out_features,
+            tile_rows=tile_rows, tile_capacity=capacity,
+            library=device.library, runtime=device.runtime,
+        )
+        static_out = device.download(out_dev, out_host)
+
+        ordered_tiles = np.full(capacity + 4, -1, dtype=np.int32)
+        ordered_count = np.array([-1, 123], dtype=np.int32)
+        ordered_tiles_dev = device.upload(ordered_tiles)
+        ordered_count_dev = device.upload(ordered_count)
+        queue_host = np.full((rows + 2, out_features), _SENTINEL, dtype=np.uint16)
+        queue_dev = device.upload(queue_host)
+        for _ in range(2):
+            # The ordered map resets the claim counter on every call, matching
+            # the runner's per-launch tile-map build and graph replay.
+            qwen4_exp_routed_f16_tile_map_ordered(
+                bounds_dev.ptr, ordered_tiles_dev.ptr, ordered_count_dev.ptr,
+                experts, tile_rows=tile_rows, tile_capacity=capacity,
+                library=device.library, runtime=device.runtime,
+            )
+            count = device.download(ordered_count_dev, ordered_count)
+            assert int(count[1]) == 0
+            work_queue(
+                x_dev.ptr, bounds_dev.ptr, ordered_tiles_dev.ptr,
+                ordered_count_dev.ptr, w_dev.ptr, queue_dev.ptr,
+                in_features, out_features,
+                tile_rows=tile_rows, tile_capacity=capacity,
+                persistent_ctas=16,
+                library=device.library, runtime=device.runtime,
+            )
+            queue_out = device.download(queue_dev, queue_host)
+            np.testing.assert_array_equal(queue_out, static_out)
+        assert (queue_out[rows:] == _SENTINEL).all()
