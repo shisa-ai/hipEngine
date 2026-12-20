@@ -97,7 +97,7 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   compact_tile<scalar_t>(col_tile, row_tile);
   const int tid = threadIdx.x & 31;
   col_tile = col_tile * waves + (threadIdx.x >> 5);
-  __shared__ half16_t staged[waves == 4 ? 128 : 1];
+  __shared__ half16_t buffers[waves == 4 ? 2 : 1][waves == 4 ? 128 : 1];
 
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
   const int64_t out_features_a = out_packed_a * 8;
@@ -164,6 +164,9 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     constexpr int fragments = waves == 4 ? 4 : 1;
     for (int64_t slab = 0; slab < k_tiles_per_group; slab += fragments) {
       const int64_t slab_base = g * group_size + slab * 16;
+      // Alternate across group boundaries too. Publishing the other buffer
+      // synchronizes all readers before this buffer is reused two slabs later.
+      auto* staged = buffers[waves == 4 ? (slab_base >> 6) & 1 : 0];
       if constexpr (waves == 4) {
         // One 32x64 slab feeds all four waves, as in GGUF pair32_nwave.
         const int r = threadIdx.x >> 2;
@@ -217,7 +220,6 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
           acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
         }
       }
-      if constexpr (waves == 4) __syncthreads();
     }
   }
 
