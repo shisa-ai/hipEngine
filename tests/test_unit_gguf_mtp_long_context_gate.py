@@ -261,3 +261,18 @@ def test_logit_diagnostics_measure_a_reassociated_candidate() -> None:
         ]
         is False
     )
+
+
+def test_logit_diagnostics_report_position_buckets_for_long_captures() -> None:
+    import numpy as np
+
+    from scripts.gguf_mtp_long_context_gate import _logit_diagnostics
+
+    teacher = np.tile(np.array([3.0, 1.0, 0.0], dtype=np.float32), (20, 1))
+    candidate = teacher.copy()
+    candidate[17] = np.array([0.0, 1.0, 3.0], dtype=np.float32)
+    diagnostics = _logit_diagnostics(candidate, teacher)
+    assert diagnostics["target_position_buckets"]["0-16"]["rows"] == 16
+    assert diagnostics["target_position_buckets"]["16-64"]["rows"] == 4
+    assert diagnostics["target_position_buckets"]["16-64"]["mean_kl"] > 0.0
+    assert diagnostics["target_position_buckets_definition"][-1]["label"] == "512+"

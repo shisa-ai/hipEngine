@@ -18,6 +18,8 @@ import json
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import bucketize_position_rows
+
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits.astype(np.float64) - float(logits.max())
@@ -47,6 +49,16 @@ def main() -> int:
         kl[row] = float(np.sum(np.exp(base_lp) * (base_lp - cand_lp)))
         flipped[row] = int(base_logits[row].argmax()) != int(cand_logits[row].argmax())
 
+    position_summary = bucketize_position_rows(
+        [
+            {
+                "position": index,
+                "kl": float(kl[index]),
+                "top1_equal": not bool(flipped[index]),
+            }
+            for index in range(rows)
+        ]
+    )
     order = np.argsort(kl)[::-1]
     print(
         json.dumps(
@@ -61,6 +73,10 @@ def main() -> int:
                 "rows_above_1e-3": int((kl > 1e-3).sum()),
                 "rows_above_1e-2": int((kl > 1e-2).sum()),
                 "rows_above_5e-2": int((kl > 5e-2).sum()),
+                "position_buckets": position_summary["buckets"],
+                "position_buckets_overall": position_summary["overall"],
+                "position_buckets_definition": position_summary["buckets_definition"],
+                "position_buckets_bootstrap": position_summary["bootstrap"],
             },
             indent=1,
         )

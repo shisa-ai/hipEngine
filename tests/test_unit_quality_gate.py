@@ -239,3 +239,28 @@ def test_muse_gate_feeds_gold_with_remaining_step_budget():
 def test_a_generator_without_a_forcing_runner_is_refused_by_name() -> None:
     with pytest.raises(gate.GateError, match="reset, prefill, step"):
         gate.forcing_runner(SimpleNamespace(runner=None))
+
+
+def test_position_buckets_split_delta_nll_and_top1_by_position_and_category() -> None:
+    deltas = {
+        "code": [0.01] * 20,
+        "general": [0.02] * 20,
+    }
+    categories = {"code": "code", "general": "general"}
+    verdict = _evaluate(
+        deltas,
+        categories=categories,
+        reference_argmax={"code": [0] * 20, "general": [0] * 20},
+        candidate_argmax={"code": [1] * 20, "general": [0] * 20},
+    )
+    buckets = verdict["position_buckets"]
+    assert buckets["0-16"]["rows"] == 32
+    assert buckets["16-64"]["rows"] == 8
+    assert buckets["64-256"]["rows"] == 0
+    assert buckets["0-16"]["mean_nll_delta"] == pytest.approx(0.015)
+    assert buckets["16-64"]["mean_nll_delta"] == pytest.approx(0.015)
+    assert buckets["0-16"]["top1_agreement_pct"] == pytest.approx(50.0)
+    assert verdict["position_buckets_by_category"]["code"]["buckets"]["0-16"]["rows"] == 16
+    assert verdict["position_buckets_by_category"]["general"]["buckets"]["16-64"]["rows"] == 4
+    assert verdict["position_buckets_definition"][-1]["label"] == "512+"
+    assert verdict["position_buckets_bootstrap"]["method"] == "percentile_bootstrap"

@@ -65,6 +65,7 @@ from hipengine.benchmark.cross_quant_eval import (  # noqa: E402
     RESULT_SCHEMA_VERSION,
     SCORED_POSITION_RULE,
     build_teacher_fixture,
+    compare_window_and_cut_logits,
     file_sha256,
     load_teacher_fixture,
     model_file_identity,
@@ -406,16 +407,37 @@ def capture(args: argparse.Namespace) -> int:
     ) as handle:
         sequences = []
         vocab_size: int | None = None
+        target_rules: set[str] = set()
         for row in prompt_rows:
             prompt_ids = _encode_capture_prompt(handle, row)
-            length = len(prompt_ids) + int(args.steps)
-            if length > int(args.max_sequence_length):
-                raise GateError(
-                    f"prompt {row['id']!r} plus {args.steps} steps needs {length} tokens, "
-                    f"exceeding max_sequence_length {args.max_sequence_length}"
-                )
             started = time.perf_counter()
-            target_ids, logits = handle.backend.greedy_logits(prompt_ids, int(args.steps))
+            if "target_ids" in row:
+                raw_targets = row["target_ids"]
+                if (
+                    not isinstance(raw_targets, list)
+                    or not raw_targets
+                    or any(type(token) is not int or token < 0 for token in raw_targets)
+                ):
+                    raise GateError(f"prompt {row['id']!r} has invalid target_ids")
+                target_ids = [int(token) for token in raw_targets]
+                length = len(prompt_ids) + len(target_ids)
+                if length > int(args.max_sequence_length):
+                    raise GateError(
+                        f"prompt {row['id']!r} plus {len(target_ids)} target tokens needs "
+                        f"{length} tokens, exceeding max_sequence_length "
+                        f"{args.max_sequence_length}"
+                    )
+                logits = handle.backend.logits_for_sequence(prompt_ids, target_ids)
+                target_rules.add("explicit target_ids teacher-forced")
+            else:
+                length = len(prompt_ids) + int(args.steps)
+                if length > int(args.max_sequence_length):
+                    raise GateError(
+                        f"prompt {row['id']!r} plus {args.steps} steps needs {length} tokens, "
+                        f"exceeding max_sequence_length {args.max_sequence_length}"
+                    )
+                target_ids, logits = handle.backend.greedy_logits(prompt_ids, int(args.steps))
+                target_rules.add("greedy argmax teacher continuation")
             if vocab_size is None:
                 vocab_size = int(logits.shape[1])
             elif int(logits.shape[1]) != vocab_size:
@@ -430,7 +452,7 @@ def capture(args: argparse.Namespace) -> int:
                 }
             )
             print(
-                f"[capture] {row['id']}: {len(prompt_ids)} prompt + {len(target_ids)} steps, "
+                f"[capture] {row['id']}: {len(prompt_ids)} prompt + {len(target_ids)} targets, "
                 f"vocab {logits.shape[1]} ({time.perf_counter() - started:.1f}s)",
                 flush=True,
             )
@@ -444,7 +466,11 @@ def capture(args: argparse.Namespace) -> int:
             "prompt_source_sha256": file_sha256(prompts_path),
             "prompt_count": len(prompt_rows),
             "rendering": args.rendering or "raw text tokenized by the reference model tokenizer",
-            "target_rule": "greedy argmax teacher continuation",
+            "target_rule": (
+                next(iter(target_rules))
+                if len(target_rules) == 1
+                else "mixed: " + ", ".join(sorted(target_rules))
+            ),
             "scoring_positions": {
                 "from_position": int(args.from_position),
                 "rule": SCORED_POSITION_RULE,
@@ -538,9 +564,27 @@ def score(args: argparse.Namespace) -> int:
                         f"fixture vocabulary {fixture['vocab_size']}"
                     )
                 candidate_logits[sequence["id"]] = logits
-            metrics = score_teacher_fixture_logits(
-                fixture, candidate_logits, from_position=effective_from
-            )
+            if bool(args.window_sequence) != bool(args.cut_sequence):
+                raise GateError(
+                    "--window-sequence and --cut-sequence must be supplied together"
+                )
+            if args.window_sequence and args.cut_sequence:
+                combined = compare_window_and_cut_logits(
+                    fixture,
+                    candidate_logits,
+                    window_sequence_id=str(args.window_sequence),
+                    cut_sequence_id=str(args.cut_sequence),
+                    from_position=effective_from,
+                )
+                metrics = combined["metrics"]
+                metrics["window_cut"] = combined["window_cut"]
+            else:
+                metrics = score_teacher_fixture_logits(
+                    fixture,
+                    candidate_logits,
+                    from_position=effective_from,
+                    include_position_rows=bool(args.include_per_position),
+                )
             entry = {
                 "model_file": model_identity,
                 "quant": _quant_label(handle.identity, handle.file_metadata),
@@ -558,6 +602,30 @@ def score(args: argparse.Namespace) -> int:
             f"rows={metrics['rows']} ({entry['elapsed_seconds']:.1f}s)",
             flush=True,
         )
+        for label, bucket in metrics["position_buckets"].items():
+            if bucket["rows"]:
+                print(
+                    f"  bucket {label:>7}: rows={bucket['rows']} "
+                    f"KL@topk={bucket['mean_kl']:.6f} "
+                    f"top1={bucket['top1_agreement_pct']:.2f}% "
+                    f"NLL={bucket['mean_nll']:.4f}",
+                    flush=True,
+                )
+        if "window_cut" in metrics:
+            comparison = metrics["window_cut"]
+            print(
+                f"  window-vs-cut: matched={comparison['matched_tokens']} "
+                f"offset={comparison['cut_offset']}",
+                flush=True,
+            )
+            for label, bucket in comparison["delta"]["buckets"].items():
+                if bucket["rows"]:
+                    print(
+                        f"    delta {label:>7}: rows={bucket['rows']} "
+                        f"dKL={bucket['mean_kl_delta']:+.6f} "
+                        f"dNLL={bucket['mean_nll_delta']:+.4f}",
+                        flush=True,
+                    )
 
     report = {
         "schema": RESULT_SCHEMA_VERSION,
@@ -656,6 +724,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="override fixture scoring_positions.from_position",
+    )
+    score_parser.add_argument(
+        "--include-per-position",
+        action="store_true",
+        help="include per-position rows in the metrics JSON",
+    )
+    score_parser.add_argument(
+        "--window-sequence",
+        default=None,
+        help="window sequence id for window-vs-cut comparison (requires --cut-sequence)",
+    )
+    score_parser.add_argument(
+        "--cut-sequence",
+        default=None,
+        help="fresh cut sequence id for window-vs-cut comparison (requires --window-sequence)",
     )
     _add_common_engine_args(score_parser)
     score_parser.set_defaults(func=score)

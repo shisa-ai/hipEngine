@@ -208,7 +208,17 @@ def _summary(strict: Mapping[str, Sequence[Mapping[str, Any]]],
             left.append(s_row["logits"])
             right.append(c_row["logits"])
     result = compare_profile_logits(np.stack(left), np.stack(right), rows)
-    return dict(result["summary"])
+    summary = dict(result["summary"])
+    for key in (
+        "position_buckets",
+        "position_buckets_by_domain",
+        "position_buckets_overall",
+        "position_buckets_definition",
+        "position_buckets_bootstrap",
+    ):
+        if key in result:
+            summary[key] = result[key]
+    return summary
 
 
 def decide(candidate: Mapping[str, Any], controls: Sequence[Mapping[str, Any]],

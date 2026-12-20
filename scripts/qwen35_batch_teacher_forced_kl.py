@@ -38,6 +38,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import bucketize_position_rows
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -117,6 +119,16 @@ def summarize_metrics(
         }
     kl_ok = mean_kl <= kl_threshold
     top1_ok = top1_fraction >= top1_threshold
+    position_summary = bucketize_position_rows(
+        [
+            {
+                "position": int(record["step"]),
+                "kl": float(record["kl"]),
+                "top1_equal": bool(record["top1_match"]),
+            }
+            for record in records
+        ]
+    )
     return {
         "passed": bool(kl_ok and top1_ok),
         "kl_passed": bool(kl_ok),
@@ -129,6 +141,10 @@ def summarize_metrics(
         "kl_threshold": float(kl_threshold),
         "top1_threshold": float(top1_threshold),
         "per_row": per_row,
+        "position_buckets": position_summary["buckets"],
+        "position_buckets_overall": position_summary["overall"],
+        "position_buckets_definition": position_summary["buckets_definition"],
+        "position_buckets_bootstrap": position_summary["bootstrap"],
     }
 
 

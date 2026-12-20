@@ -52,6 +52,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import bucketize_position_rows
+
 # Binding production limits, docs/EXECUTION-PROFILES.md "Metric over
 # full-vocabulary teacher-forced rows". These are admission limits, not
 # tuning targets: every limit binds together.
@@ -251,6 +253,20 @@ def evaluate(baseline_logits: np.ndarray, candidate_logits: np.ndarray) -> dict[
     ]
     verdict["margin_report"] = margin_report(baseline, candidate, kl, flips)
     verdict["top1_flips_close_margin"] = verdict["margin_report"]["close_margin_flips"]
+    position_summary = bucketize_position_rows(
+        [
+            {
+                "position": index,
+                "kl": float(kl[index]),
+                "top1_equal": bool(base_top1[index] == cand_top1[index]),
+            }
+            for index in range(rows)
+        ]
+    )
+    verdict["position_buckets"] = position_summary["buckets"]
+    verdict["position_buckets_overall"] = position_summary["overall"]
+    verdict["position_buckets_definition"] = position_summary["buckets_definition"]
+    verdict["position_buckets_bootstrap"] = position_summary["bootstrap"]
     verdict["evidence_level"] = "screen" if rows < 500 else "numerical_rows"
     verdict["promotion_qualified"] = False  # Category/task/isolation gates are separate.
     if rows < 500 and flips:

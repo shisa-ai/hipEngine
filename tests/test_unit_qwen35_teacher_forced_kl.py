@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
 from scripts.qwen35_batch_teacher_forced_kl import (
     kl_divergence_from_logits,
@@ -84,3 +85,17 @@ def test_summary_empty_records():
     summary = summarize_metrics([], kl_threshold=0.05, top1_threshold=0.90)
     assert summary["passed"] is False
     assert summary["n"] == 0
+
+
+def test_summary_reports_position_buckets_by_decode_step():
+    records = [
+        {"row": 0, "step": step, "kl": 0.01 if step < 16 else 0.2,
+         "top1_match": True}
+        for step in range(20)
+    ]
+    summary = summarize_metrics(records, kl_threshold=0.05, top1_threshold=0.90)
+    assert summary["position_buckets"]["0-16"]["rows"] == 16
+    assert summary["position_buckets"]["16-64"]["rows"] == 4
+    assert summary["position_buckets"]["0-16"]["mean_kl"] == pytest.approx(0.01)
+    assert summary["position_buckets"]["16-64"]["mean_kl"] == pytest.approx(0.2)
+    assert summary["position_buckets_definition"][-1]["label"] == "512+"

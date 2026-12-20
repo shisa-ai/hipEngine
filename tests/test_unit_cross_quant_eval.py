@@ -271,3 +271,88 @@ def test_topk_teacher_row_is_deterministic_for_ties_and_repo_identity_has_head()
     assert len(build["head"]) == 40
     assert isinstance(build["tracked_clean"], bool)
     assert isinstance(build["untracked_count"], int)
+
+
+def test_position_buckets_and_truncation_are_reported_with_optional_rows():
+    fixture, logits_a, logits_b = _fixture()
+    result = cqe.score_teacher_fixture_logits(
+        fixture, {"seq_a": logits_a, "seq_b": logits_b}
+    )
+    assert result["teacher_topk_truncated"] is True
+    assert "top-k" in result["kl_truncation_note"]
+    assert result["position_buckets"]["0-16"]["rows"] == 6
+    assert result["position_buckets"]["16-64"]["rows"] == 0
+    assert result["position_buckets_by_domain"]["code"]["overall"]["rows"] == 3
+    assert result["position_buckets_by_domain"]["general"]["buckets"]["0-16"]["rows"] == 3
+    assert result["position_buckets_definition"][0]["label"] == "0-16"
+    assert "per_position" not in result
+
+    with_rows = cqe.score_teacher_fixture_logits(
+        fixture,
+        {"seq_a": logits_a, "seq_b": logits_b},
+        include_position_rows=True,
+    )
+    rows = with_rows["per_position"]
+    assert len(rows) == 6
+    assert {row["category"] for row in rows} == {"code", "general"}
+    assert [row["position"] for row in rows if row["sequence_id"] == "seq_a"] == [0, 1, 2]
+    assert all("kl_topk_nats" in row and "candidate_nll_nats" in row for row in rows)
+
+
+def test_window_vs_cut_compares_same_last_tokens():
+    vocab = 8
+    rng = np.random.default_rng(17)
+    window_logits = rng.normal(0.0, 1.0, size=(8, vocab)).astype(np.float32)
+    cut_logits = window_logits[4:].copy()
+    fixture = cqe.build_teacher_fixture(
+        [
+            {
+                "id": "window",
+                "category": "code",
+                "prompt_ids": [1, 2],
+                "target_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+                "logits": window_logits,
+            },
+            {
+                "id": "cut",
+                "category": "code",
+                "prompt_ids": [3, 4],
+                "target_ids": [4, 5, 6, 7],
+                "logits": cut_logits,
+            },
+        ],
+        fixture_id="window-cut-fixture",
+        description="synthetic window-vs-cut fixture",
+        eval_set={
+            "name": "unit-eval",
+            "scoring_positions": {
+                "from_position": 0,
+                "rule": cqe.SCORED_POSITION_RULE,
+            },
+        },
+        reference_model={"path": "synthetic", "sha256": "def"},
+        reference_runtime={"backend": "cpu_reference"},
+        vocab_size=vocab,
+        top_k=3,
+        created_at="2026-12-21T00:00:00+00:00",
+    )
+    candidate_window = window_logits.copy()
+    candidate_cut = cut_logits.copy()
+    candidate_window[5, 0] = 12.0
+    candidate_cut[1, 0] = 12.0  # same token position (window position 5)
+    combined = cqe.compare_window_and_cut_logits(
+        fixture,
+        {"window": candidate_window, "cut": candidate_cut},
+        window_sequence_id="window",
+        cut_sequence_id="cut",
+    )
+    assert combined["metrics"]["rows"] == 12
+    assert "per_position" in combined["metrics"]
+    comparison = combined["window_cut"]
+    assert comparison["matched_tokens"] == 4
+    assert comparison["cut_offset"] == 4
+    assert comparison["window_position_range"] == [0, 7]
+    assert comparison["matched_window_position_range"] == [4, 7]
+    assert comparison["delta"]["overall"]["mean_kl_delta"] == pytest.approx(0.0, abs=1e-12)
+    assert comparison["window"]["overall"]["mean_kl"] > 0.0
+    assert comparison["cut"]["overall"]["mean_kl"] > 0.0

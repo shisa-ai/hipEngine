@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from types import SimpleNamespace
 
 from scripts.qwen4exp_long_context_gate import (
@@ -133,3 +134,28 @@ def test_retrieval_scores_each_answer_by_its_number_tokens():
     wrong_digit = list(perfect)
     wrong_digit[spans[0][1]] = row(ord("3"))
     assert score_retrieval(wrong_digit, gold, spans)["correct"] == [False, True]
+
+
+def test_summary_emits_position_buckets_for_long_context_rows():
+    teacher = {}
+    candidate = {}
+    for step in range(20):
+        base = np.zeros(8, dtype=np.float32)
+        base[step % 8] = 4.0
+        teacher_row = {"token_id": step % 8, "logits": base}
+        if step < 16:
+            candidate_row = {"token_id": step % 8, "logits": base.copy()}
+        else:
+            changed = base.copy()
+            changed[(step + 1) % 8] = 6.0
+            candidate_row = {"token_id": step % 8, "logits": changed}
+        teacher.setdefault("prompt", ())
+        candidate.setdefault("prompt", ())
+        teacher["prompt"] = (*teacher["prompt"], teacher_row)
+        candidate["prompt"] = (*candidate["prompt"], candidate_row)
+    summary = _summary(teacher, candidate, {"prompt": "code"}, "candidate")
+    assert summary["position_buckets"]["0-16"]["rows"] == 16
+    assert summary["position_buckets"]["16-64"]["rows"] == 4
+    assert summary["position_buckets"]["0-16"]["mean_kl"] == pytest.approx(0.0, abs=1e-12)
+    assert summary["position_buckets"]["16-64"]["mean_kl"] > 0.0
+    assert summary["position_buckets_by_domain"]["code"]["buckets"]["16-64"]["rows"] == 4

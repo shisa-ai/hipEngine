@@ -28,6 +28,11 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import (
+    bucketize_position_rows,
+    compare_window_and_cut,
+)
+
 FIXTURE_KIND = "hipengine_teacher_logit_fixture"
 FIXTURE_SCHEMA_VERSION = 1
 RESULT_KIND = "hipengine_cross_quant_eval"
@@ -364,8 +369,16 @@ def score_teacher_fixture_logits(
     candidate_logits: Mapping[str, np.ndarray],
     *,
     from_position: int | None = None,
+    include_position_rows: bool = False,
 ) -> dict[str, Any]:
-    """Score candidate full-vocabulary logits against a teacher fixture."""
+    """Score candidate full-vocabulary logits against a teacher fixture.
+
+    In addition to the aggregate metrics, the result carries position-bucketed
+    KL/top-1/NLL summaries overall and per category.  ``include_position_rows``
+    also returns the raw per-position rows for window-vs-cut diagnostics; keep
+    it off for large long-context fixtures where the JSON would be dominated by
+    row data.
+    """
 
     validate_teacher_fixture(fixture)
     start = _fixture_from_position(fixture, from_position)
@@ -378,6 +391,7 @@ def score_teacher_fixture_logits(
         raise ValueError(f"candidate logits contain unexpected sequences: {unexpected}")
     vocab_size = int(fixture["vocab_size"])
     all_rows: list[dict[str, Any]] = []
+    rows_by_sequence: dict[str, list[dict[str, Any]]] = {}
     by_sequence: dict[str, Any] = {}
     for sequence in fixture["sequences"]:
         sequence_id = sequence["id"]
@@ -426,7 +440,9 @@ def score_teacher_fixture_logits(
                 kl_bucketed = None
             row = {
                 "sequence_id": sequence_id,
+                "category": str(sequence.get("category", "uncategorized")),
                 "position": row_index,
+                "target_id": target_id,
                 "kl_topk_nats": kl_topk,
                 "candidate_nll_nats": candidate_nll,
                 "reference_nll_nats": reference_nll,
@@ -437,20 +453,85 @@ def score_teacher_fixture_logits(
             }
             sequence_rows.append(row)
             all_rows.append(row)
-        by_sequence[sequence_id] = _summarize_rows(sequence_rows)
+        rows_by_sequence[sequence_id] = sequence_rows
+        sequence_summary = _summarize_rows(sequence_rows)
+        sequence_buckets = bucketize_position_rows(sequence_rows)
+        sequence_summary["position_buckets"] = sequence_buckets["buckets"]
+        sequence_summary["position_buckets_by_domain"] = sequence_buckets["by_domain"]
+        by_sequence[sequence_id] = sequence_summary
     summary = _summarize_rows(all_rows)
+    position_summary = bucketize_position_rows(all_rows)
     summary.update(
         {
             "sequences": len(by_sequence),
             "top_k": int(fixture["top_k"]),
             "kl_estimator": fixture["kl_estimator"],
+            "teacher_topk_truncated": True,
+            "kl_truncation_note": (
+                "KL is computed over the teacher's top-k support only "
+                "(teacher log-probabilities normalized over the full vocabulary); "
+                "rows outside that support contribute zero to kl_topk_nats. "
+                "kl_bucketed_lower_bound_nats adds the single tail bucket when finite."
+            ),
             "from_position": start,
             "scored_positions_rule": SCORED_POSITION_RULE,
             "finite": True,
+            "position_buckets": position_summary["buckets"],
+            "position_buckets_by_domain": position_summary["by_domain"],
+            "position_buckets_overall": position_summary["overall"],
+            "position_buckets_definition": position_summary["buckets_definition"],
+            "position_buckets_bootstrap": position_summary["bootstrap"],
             "by_sequence": by_sequence,
         }
     )
+    if include_position_rows:
+        summary["per_position"] = all_rows
     return summary
+
+
+def compare_window_and_cut_logits(
+    fixture: Mapping[str, Any],
+    candidate_logits: Mapping[str, np.ndarray],
+    *,
+    window_sequence_id: str,
+    cut_sequence_id: str,
+    from_position: int | None = None,
+    cut_offset: int | None = None,
+) -> dict[str, Any]:
+    """Score one candidate and compare a long window with a fresh short cut.
+
+    The fixture must contain both sequences (for example a long window sequence
+    and a fresh cut containing the same last-N tokens).  The candidate is
+    scored on the full fixture, then the two sequences' per-position rows are
+    aligned and compared with :func:`compare_window_and_cut`.
+    """
+
+    metrics = score_teacher_fixture_logits(
+        fixture,
+        candidate_logits,
+        from_position=from_position,
+        include_position_rows=True,
+    )
+    rows = metrics["per_position"]
+    window_rows = [row for row in rows if row["sequence_id"] == str(window_sequence_id)]
+    cut_rows = [row for row in rows if row["sequence_id"] == str(cut_sequence_id)]
+    if not window_rows:
+        raise ValueError(f"window sequence {window_sequence_id!r} has no scored rows")
+    if not cut_rows:
+        raise ValueError(f"cut sequence {cut_sequence_id!r} has no scored rows")
+    comparison = compare_window_and_cut(
+        window_rows,
+        cut_rows,
+        window_sequence_id=str(window_sequence_id),
+        cut_sequence_id=str(cut_sequence_id),
+        cut_offset=cut_offset,
+    )
+    return {
+        "window_sequence_id": str(window_sequence_id),
+        "cut_sequence_id": str(cut_sequence_id),
+        "metrics": metrics,
+        "window_cut": comparison,
+    }
 
 
 def file_sha256(path: str | Path, *, chunk_size: int = 8 << 20) -> str:
@@ -551,6 +632,7 @@ __all__ = [
     "RESULT_SCHEMA_VERSION",
     "SCORED_POSITION_RULE",
     "build_teacher_fixture",
+    "compare_window_and_cut_logits",
     "file_sha256",
     "load_teacher_fixture",
     "model_file_identity",

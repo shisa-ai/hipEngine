@@ -30,6 +30,8 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import bucketize_position_rows
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -519,6 +521,16 @@ def _logit_diagnostics(
     teacher_top1 = np.argmax(teacher, axis=1)
     candidate_top1 = np.argmax(candidate, axis=1)
     matches = int(np.count_nonzero(teacher_top1 == candidate_top1))
+    position_summary = bucketize_position_rows(
+        [
+            {
+                "position": index,
+                "kl": float(row_kl[index]),
+                "top1_equal": bool(teacher_top1[index] == candidate_top1[index]),
+            }
+            for index in range(candidate.shape[0])
+        ]
+    )
     return {
         "target_logits_compared": True,
         "target_rows": int(candidate.shape[0]),
@@ -528,6 +540,10 @@ def _logit_diagnostics(
         "target_row_kl": [float(value) for value in row_kl],
         "target_row_kl_mean": float(np.mean(row_kl)),
         "target_row_kl_max": float(np.max(row_kl)),
+        "target_position_buckets": position_summary["buckets"],
+        "target_position_buckets_overall": position_summary["overall"],
+        "target_position_buckets_definition": position_summary["buckets_definition"],
+        "target_position_buckets_bootstrap": position_summary["bootstrap"],
     }
 
 

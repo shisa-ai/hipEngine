@@ -94,3 +94,21 @@ def test_prefix_reuse_report_inherits_shared_diagnostics():
     assert result["hard_gates_passed"]
     assert result["summary"]["diagnostics"]["sequence_count"] == 1
     assert result["summary"]["diagnostics"]["total_variation"]["max"] == 0
+
+
+def test_profile_position_buckets_are_scoped_by_domain_and_serializable():
+    reference = np.tile([3., 1., 0.], (4, 1))
+    candidate = reference.copy()
+    rows = [
+        RowDescriptor(scenario_id="s", scenario_step=i, request_id=str(i // 2),
+                      teacher_step=i % 2, category="a" if i < 2 else "b",
+                      shape="c1", transition="steady", teacher_token_id=0)
+        for i in range(4)
+    ]
+    result = compare_profile_logits(reference, candidate, rows)
+    assert result["position_buckets"]["0-16"]["rows"] == 4
+    assert result["position_buckets"]["16-64"]["rows"] == 0
+    assert result["position_buckets_by_domain"]["a"]["buckets"]["0-16"]["rows"] == 2
+    assert result["position_buckets_by_domain"]["b"]["buckets"]["0-16"]["rows"] == 2
+    assert result["position_buckets_overall"]["mean_kl"] == pytest.approx(0.0)
+    json.dumps(result, allow_nan=False)

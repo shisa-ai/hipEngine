@@ -243,6 +243,26 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
             retrieval["items"].append(pid)
         per_item.append(entry)
 
+    from hipengine.benchmark.position_buckets import bucketize_position_rows
+
+    position_rows = []
+    for item in items:
+        pid = str(item["id"])
+        ref, cand = reference[pid], candidate[pid]
+        delta = [c - r for c, r in zip(cand.nll, ref.nll)]
+        for index, value in enumerate(delta):
+            position_rows.append(
+                {
+                    "sequence_id": pid,
+                    "category": str(item["category"]),
+                    "position": index,
+                    "nll": cand.nll[index],
+                    "reference_nll": ref.nll[index],
+                    "nll_delta": value,
+                    "top1_equal": ref.argmax[index] == cand.argmax[index],
+                }
+            )
+    position_summary = bucketize_position_rows(position_rows)
     mismatched = []
     for index, repeat in enumerate(candidate_repeats[1:], start=1):
         for pid, trajectory in repeat.items():
@@ -274,6 +294,11 @@ def evaluate(items: Sequence[Mapping[str, Any]], *, retrieval_spans: Mapping[str
         "determinism": {"repeats": len(candidate_repeats), "mismatches": mismatched},
         "gold_tokens": rows,
         "diagnostics": {"top1_agreement": agree / rows if rows else None},
+        "position_buckets": position_summary["buckets"],
+        "position_buckets_by_category": position_summary["by_domain"],
+        "position_buckets_overall": position_summary["overall"],
+        "position_buckets_definition": position_summary["buckets_definition"],
+        "position_buckets_bootstrap": position_summary["bootstrap"],
         "items": per_item,
         "not_covered": list(NOT_COVERED),
     }
@@ -560,6 +585,13 @@ def main(argv: Sequence[str] | None = None) -> int:
           f"(ppl x{report['perplexity_ratio']:.4f}); {checks}")
     for name, value in report["delta_nll_by_category"].items():
         print(f"  {name:>16}: ΔNLL {value:+.5f}")
+    for label, bucket in report.get("position_buckets", {}).items():
+        if bucket.get("rows"):
+            print(
+                f"  bucket {label:>7}: rows={bucket['rows']} "
+                f"ΔNLL {bucket['mean_nll_delta']:+.5f} "
+                f"top1 {bucket['top1_agreement_pct']:.4f}"
+            )
     print(f"  retrieval correct: reference {report['retrieval']['reference_correct']}, "
           f"candidate {report['retrieval']['candidate_correct']}; "
           f"top-1 agreement {report['diagnostics']['top1_agreement']:.4f} (diagnostic)")

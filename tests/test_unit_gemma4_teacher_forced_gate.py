@@ -355,3 +355,15 @@ def test_a_reachable_walk_is_still_required():
     verdict = {"failed": []}
     require_wmma_full_split(verdict, _NO_PLANS, None, reachable=True)
     assert verdict["failed"] == ["no_wmma_full_launches_observed"]
+
+
+def test_verdict_reports_position_buckets_for_long_captures():
+    base = np.tile([2.0, 1.0, 0.0], (20, 1)).astype(np.float32)
+    candidate = base.copy()
+    candidate[17] = [0.0, 1.0, 2.0]
+    verdict = evaluate(base, candidate)
+    assert verdict["position_buckets"]["0-16"]["rows"] == 16
+    assert verdict["position_buckets"]["16-64"]["rows"] == 4
+    assert verdict["position_buckets"]["0-16"]["mean_kl"] == pytest.approx(0.0, abs=1e-12)
+    assert verdict["position_buckets"]["16-64"]["mean_kl"] > 0.0
+    assert verdict["position_buckets_definition"][-1]["label"] == "512+"

@@ -17,6 +17,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from hipengine.benchmark.position_buckets import bucketize_position_rows
+
 from hipengine.execution_profiles import (
     EXECUTION_PROFILE_SCHEMA_VERSION,
     ExecutionProfile,
@@ -873,6 +875,11 @@ def compare_profile_logits(
             "top_k": min(top_k, int(strict_array.shape[1])),
             "thresholds": threshold.to_dict(),
             "summary": {"rows": len(row_tuple), "vocab_size": int(strict_array.shape[1])},
+            "position_buckets": {},
+            "position_buckets_by_domain": {},
+            "position_buckets_overall": None,
+            "position_buckets_definition": [],
+            "position_buckets_bootstrap": None,
             "by_scope": {},
             "scope_failures": [
                 {"dimension": "global", "value": "non_finite_logits"}
@@ -894,6 +901,19 @@ def compare_profile_logits(
     )
     all_indices = np.arange(len(row_tuple), dtype=np.int64)
     overall = _summary(vectors, all_indices, row_tuple)
+    position_rows = [
+        {
+            "sequence_id": row.request_id,
+            "category": row.category,
+            "position": int(row.teacher_step),
+            "kl": float(vectors["kl"][index]),
+            "nll": float(vectors["candidate_teacher_nll"][index]),
+            "reference_nll": float(vectors["reference_teacher_nll"][index]),
+            "top1_equal": bool(vectors["top1_equal"][index]),
+        }
+        for index, row in enumerate(row_tuple)
+    ]
+    position_summary = bucketize_position_rows(position_rows)
     by_scope: dict[str, dict[str, Any]] = {}
     scope_failures: list[dict[str, str]] = []
     scope_kl_advisories: list[dict[str, str]] = []
@@ -942,6 +962,11 @@ def compare_profile_logits(
         "top_k": effective_top_k,
         "thresholds": threshold.to_dict(),
         "summary": overall,
+        "position_buckets": position_summary["buckets"],
+        "position_buckets_by_domain": position_summary["by_domain"],
+        "position_buckets_overall": position_summary["overall"],
+        "position_buckets_definition": position_summary["buckets_definition"],
+        "position_buckets_bootstrap": position_summary["bootstrap"],
         "by_scope": by_scope,
         "scope_failures": scope_failures,
         "scope_kl_advisories": scope_kl_advisories,
