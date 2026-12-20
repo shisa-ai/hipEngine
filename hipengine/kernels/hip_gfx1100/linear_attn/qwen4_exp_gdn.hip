@@ -696,7 +696,8 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     int n_tokens,
     int k_heads,
     int v_heads,
-    float* __restrict__ state_rows, int snapshot_count) {
+    float* __restrict__ state_rows, int snapshot_count,
+    float* __restrict__ replay_records) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;  // float4 per lane
@@ -716,6 +717,7 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
   const int row = blockIdx.y * kRowsPerBlock + row_local;
   const int kh = h % k_heads;
   const int channels = 2 * k_heads * d + v_heads * d;
+  const int replay_stride = (k_heads + v_heads) * d + 3 * v_heads;
 
   // Two window slots: q and k rows, the block's v columns, and five scalars
   // per token (inv_k, q_scale, k.q, decay, beta).
@@ -825,6 +827,28 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     if (w >= n_windows) return;
     const int lds = w & 1;
     if (w + kGdnRsAhead < n_windows) load_window(w + kGdnRsAhead, cur);
+    if (replay_records != nullptr && blockIdx.y == 0) {
+      if (qk_owner) {
+        const int tok = w * kW + qk_tok;
+        if (tok < n_tokens) {
+          float* rec = replay_records +
+              static_cast<size_t>(tok) * replay_stride;
+          *reinterpret_cast<float4*>(rec + kh * d + qk_vec * 4) =
+              s_qk[lds][1][qk_tok][qk_slot];
+        }
+      }
+      if (tid < kW) {
+        const int tok = w * kW + tid;
+        if (tok < n_tokens) {
+          float* rec = replay_records +
+              static_cast<size_t>(tok) * replay_stride;
+          float* misc = rec + (k_heads + v_heads) * d + h * 3;
+          misc[0] = s_misc[lds][tid][0];
+          misc[1] = s_misc[lds][tid][3];
+          misc[2] = s_misc[lds][tid][4];
+        }
+      }
+    }
     const int t_end = min(kW, n_tokens - w * kW);
     for (int tl = 0; tl < t_end; ++tl) {
       const float4* q4 = s_qk[lds][0][tl];
@@ -867,7 +891,15 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
         s[i].z += update * kc[i].z;
         s[i].w += update * kc[i].w;
       }
-      if (w * kW + tl < snapshot_count) {
+      if (replay_records != nullptr && segment == 0) {
+        const int tok = w * kW + tl;
+        if (tok < n_tokens) {
+          float* rec = replay_records +
+              static_cast<size_t>(tok) * replay_stride;
+          rec[(k_heads + h) * d + row] = s_v[lds][tl][row_local];
+        }
+      }
+      if (state_rows != nullptr && w * kW + tl < snapshot_count) {
         // The state after this token, in the recurrent state's layout, so a
         // speculative verifier can commit any row without a replay.
         float* row_state = state_rows +
@@ -893,6 +925,94 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     window(w, r0, r1);
     window(w + 1, r1, r2);
     window(w + 2, r2, r0);
+  }
+  if (replay_records == nullptr) {
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int j = segment * kKeysPerLane + i * 4;
+      state_col[static_cast<size_t>(j) * d] = s[i].x;
+      state_col[static_cast<size_t>(j + 1) * d] = s[i].y;
+      state_col[static_cast<size_t>(j + 2) * d] = s[i].z;
+      state_col[static_cast<size_t>(j + 3) * d] = s[i].w;
+    }
+  }
+}
+
+// ReplaySSM commit: replay the accepted tokens' compact FP32 records into a
+// layer's committed recurrent state. Same row-split geometry and update order
+// as the verify producer, so the resulting state is byte-identical to the
+// state the recurrence wrote after the last accepted token.
+template <int kLanesPerRow, int kWaves>
+__global__ void __launch_bounds__(kWaves * 32)
+qwen4_exp_gdn_replay_rowsplit_f32_kernel(
+    float* __restrict__ recurrent_state,
+    const float* __restrict__ replay_records,
+    int n_tokens,
+    int accepted,
+    int k_heads,
+    int v_heads) {
+  constexpr int d = 128;
+  constexpr int kKeysPerLane = d / kLanesPerRow;
+  constexpr int kVec = kKeysPerLane / 4;
+  constexpr int kRowsPerWave = 32 / kLanesPerRow;
+  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;
+  const int h = blockIdx.x;
+  const int layer = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int segment = lane % kLanesPerRow;
+  const int row_local = (tid >> 5) * kRowsPerWave + lane / kLanesPerRow;
+  const int row = blockIdx.y * kRowsPerBlock + row_local;
+  const int kh = h % k_heads;
+  const int replay_stride = (k_heads + v_heads) * d + 3 * v_heads;
+  float* state_col = recurrent_state +
+      (static_cast<size_t>(layer) * v_heads + h) * d * d + row;
+  float4 s[kVec];
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    const int j = segment * kKeysPerLane + i * 4;
+    s[i] = make_float4(state_col[static_cast<size_t>(j) * d],
+                       state_col[static_cast<size_t>(j + 1) * d],
+                       state_col[static_cast<size_t>(j + 2) * d],
+                       state_col[static_cast<size_t>(j + 3) * d]);
+  }
+  for (int t = 0; t < accepted; ++t) {
+    const float* rec = replay_records +
+        (static_cast<size_t>(layer) * n_tokens + t) * replay_stride;
+    const float4* k4 = reinterpret_cast<const float4*>(rec + kh * d);
+    float4 kc[kVec];
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      kc[i] = k4[segment * kVec + i];
+    }
+    const float* misc = rec + (k_heads + v_heads) * d + h * 3;
+    const float inv_k = misc[0];
+    const float decay = misc[1];
+    const float beta = misc[2];
+    const float v = rec[(k_heads + h) * d + row];
+    float u = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      s[i].x *= decay;
+      s[i].y *= decay;
+      s[i].z *= decay;
+      s[i].w *= decay;
+      u += s[i].x * kc[i].x + s[i].y * kc[i].y + s[i].z * kc[i].z +
+           s[i].w * kc[i].w;
+    }
+    u = gdn_rs_xor_add<1>(u);
+    if constexpr (kLanesPerRow == 4) {
+      u = gdn_rs_xor_add<2>(u);
+    }
+    const float delta = (v - u * inv_k) * beta;
+    const float update = delta * inv_k;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      s[i].x += update * kc[i].x;
+      s[i].y += update * kc[i].y;
+      s[i].z += update * kc[i].z;
+      s[i].w += update * kc[i].w;
+    }
   }
 #pragma unroll
   for (int i = 0; i < kVec; ++i) {
@@ -1875,7 +1995,8 @@ static int gdn_prefill_rowsplit_launch(
     int64_t head_v_dim,
     hipStream_t stream,
     void* core_f16,
-    void* state_rows = nullptr, int64_t snapshot_count = 0) {
+    void* state_rows = nullptr, int64_t snapshot_count = 0,
+    void* replay_records = nullptr) {
   if (!conv || !output_gate || !alpha || !beta_logits || !dt_bias || !a ||
       !norm_weight || !recurrent_state || !core || tokens <= 0 ||
       tokens > INT32_MAX / 64 || num_k_heads <= 0 || num_k_heads > 64 ||
@@ -1909,7 +2030,8 @@ static int gdn_prefill_rowsplit_launch(
       static_cast<float*>(core),
       static_cast<int>(tokens), static_cast<int>(num_k_heads),
       static_cast<int>(num_v_heads), static_cast<float*>(state_rows),
-      static_cast<int>(snapshot_count));
+      static_cast<int>(snapshot_count),
+      static_cast<float*>(replay_records));
   const int err = static_cast<int>(hipGetLastError());
   if (err != 0) return err;
   return launch_core_norm_gate_waves(
@@ -1974,6 +2096,30 @@ extern "C" int hipengine_qwen4_exp_gdn_restore_row(
   return hipGetLastError();
 }
 
+// Conv-only row restore for ReplaySSM commits: the recurrent matrix is rebuilt
+// by the replay kernel, so only the small convolution history is copied.
+__global__ void qwen4_exp_gdn_restore_conv_row_kernel(
+    uint4* conv, const uint4* conv_rows, int64_t c, int64_t rows, int64_t row) {
+  const int64_t layer = blockIdx.y;
+  const int64_t source = layer * rows + row;
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < c) conv[layer * c + i] = conv_rows[source * c + i];
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_restore_conv_row(
+    uint4* conv, const uint4* conv_rows, int64_t conv_bytes, int64_t rows,
+    int64_t row, int64_t layers, hipStream_t stream) {
+  if (!conv || !conv_rows || row < 0 || row >= rows || layers < 1 ||
+      layers > 65535 || conv_bytes <= 0 || conv_bytes % 16) {
+    return hipErrorInvalidValue;
+  }
+  const int64_t c = conv_bytes / 16;
+  const dim3 grid((c + 255) / 256, layers);
+  qwen4_exp_gdn_restore_conv_row_kernel<<<grid, 256, 0, stream>>>(
+      conv, conv_rows, c, rows, row);
+  return hipGetLastError();
+}
+
 // As hipengine_qwen4_exp_gdn_prefill_rowsplit_f32_f16 (``core_f16`` may be
 // null), also writing the first snapshot_count states to
 // ``state_rows[snapshot_count][v_heads][128][128]``; the final state still goes to
@@ -1993,6 +2139,60 @@ extern "C" int hipengine_qwen4_exp_gdn_prefill_rowsplit_state_rows_f32(
       conv, output_gate, alpha, beta_logits, dt_bias, a, norm_weight,
       recurrent_state, core, tokens, num_k_heads, num_v_heads, head_k_dim,
       head_v_dim, stream, core_f16, state_rows, snapshot_count);
+}
+
+// ReplaySSM verify producer: same outputs as the row-split prefill, but the
+// committed recurrent state is left read-only and each token's compact FP32
+// update record is written instead of full state rows. Records are
+// [token][k_heads*128 keys | v_heads*128 values | v_heads*3 (inv_k, decay,
+// beta)] floats.
+extern "C" int hipengine_qwen4_exp_gdn_prefill_rowsplit_replay_f32(
+    const void* conv, const void* output_gate, const void* alpha,
+    const void* beta_logits, const void* dt_bias, const void* a,
+    const void* norm_weight, void* recurrent_state, void* core,
+    void* core_f16, void* replay_records, int64_t tokens,
+    int64_t num_k_heads, int64_t num_v_heads, int64_t head_k_dim,
+    int64_t head_v_dim, hipStream_t stream) {
+  if (!replay_records || (core_f16 != nullptr && core_f16 == core)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  return gdn_prefill_rowsplit_launch(
+      conv, output_gate, alpha, beta_logits, dt_bias, a, norm_weight,
+      recurrent_state, core, tokens, num_k_heads, num_v_heads, head_k_dim,
+      head_v_dim, stream, core_f16, nullptr, 0, replay_records);
+}
+
+// ReplaySSM commit across all layers in one launch: replay the accepted
+// tokens' records into each layer's committed recurrent state.
+extern "C" int hipengine_qwen4_exp_gdn_replay_rowsplit_f32(
+    void* recurrent_state, const void* replay_records, int64_t layers,
+    int64_t tokens, int64_t accepted, int64_t num_k_heads,
+    int64_t num_v_heads, hipStream_t stream) {
+  if (!recurrent_state || !replay_records || layers <= 0 || layers > 65535 ||
+      tokens <= 0 || tokens > INT32_MAX / 64 || accepted < 0 ||
+      accepted > tokens || num_k_heads <= 0 || num_k_heads > 64 ||
+      num_v_heads <= 0 || num_v_heads > 256) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+#ifndef HIPENGINE_QWEN4_GDN_RS_LANES
+#define HIPENGINE_QWEN4_GDN_RS_LANES 4
+#endif
+#ifndef HIPENGINE_QWEN4_GDN_RS_WAVES
+#define HIPENGINE_QWEN4_GDN_RS_WAVES 4
+#endif
+  constexpr int rs_lanes = HIPENGINE_QWEN4_GDN_RS_LANES;
+  constexpr int rs_waves = HIPENGINE_QWEN4_GDN_RS_WAVES;
+  constexpr int rs_rows_per_block = (32 / rs_lanes) * rs_waves;
+  hipLaunchKernelGGL(
+      (qwen4_exp_gdn_replay_rowsplit_f32_kernel<rs_lanes, rs_waves>),
+      dim3(static_cast<uint32_t>(num_v_heads), 128 / rs_rows_per_block,
+           static_cast<uint32_t>(layers)),
+      dim3(rs_waves * 32), 0, stream,
+      static_cast<float*>(recurrent_state),
+      static_cast<const float*>(replay_records),
+      static_cast<int>(tokens), static_cast<int>(accepted),
+      static_cast<int>(num_k_heads), static_cast<int>(num_v_heads));
+  return static_cast<int>(hipGetLastError());
 }
 
 // 32-warp/block GDN prefill (PF-5 M6 port, lever 1; halo-box PR11

@@ -685,6 +685,7 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     *,
     core_f16_ptr: int = 0,
     state_rows_ptr: int = 0,
+    replay_records_ptr: int = 0,
     prefixes_only: bool = False,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
@@ -697,7 +698,9 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     ``state_rows_ptr`` receives the state after every token
     (``[tokens][num_v_heads][128][128]`` FP32, the recurrent state's layout);
     ``prefixes_only`` omits the last snapshot. The final state always goes
-    to ``recurrent_state_ptr``.
+    to ``recurrent_state_ptr``. ``replay_records_ptr`` instead selects the
+    ReplaySSM producer: the committed state is left untouched and compact
+    FP32 records are written for replay at commit.
 
     Same operands and outputs as :func:`qwen4_exp_gdn_prefill_tiled16_f32`.
     The recurrence decays the state first and applies the key and query
@@ -709,6 +712,10 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
         raise ValueError("row-split GDN prefill requires at least one token")
     if head_k_dim != 128 or head_v_dim != 128:
         raise ValueError("row-split GDN prefill requires 128x128 heads")
+    if state_rows_ptr and replay_records_ptr:
+        raise ValueError(
+            "state_rows_ptr and replay_records_ptr are mutually exclusive"
+        )
     library = library or build_qwen4_exp_gdn_dpp(multi_column=True)
     runtime = runtime or get_hip_runtime()
     pointers = [
@@ -717,7 +724,10 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     ]
     dimensions = [tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim]
     symbol = "hipengine_qwen4_exp_gdn_prefill_rowsplit_f32"
-    if state_rows_ptr:
+    if replay_records_ptr:
+        pointers += [core_f16_ptr or None, replay_records_ptr]
+        symbol = "hipengine_qwen4_exp_gdn_prefill_rowsplit_replay_f32"
+    elif state_rows_ptr:
         pointers += [core_f16_ptr or None, state_rows_ptr]
         dimensions.append(tokens - int(bool(prefixes_only)))
         symbol = "hipengine_qwen4_exp_gdn_prefill_rowsplit_state_rows_f32"
@@ -743,6 +753,9 @@ qwen4_exp_gdn_prefill_rowsplit_f32.publishes_f16_image = True
 qwen4_exp_gdn_prefill_rowsplit_f32.supports_any_rows = True
 # It can also write the state after every token (``state_rows_ptr``).
 qwen4_exp_gdn_prefill_rowsplit_f32.supports_state_rows = True
+# It can also leave the committed state read-only and write ReplaySSM records
+# (``replay_records_ptr``).
+qwen4_exp_gdn_prefill_rowsplit_f32.supports_replay_records = True
 
 
 def qwen4_exp_gdn_prefill_tiled16_f32(
@@ -1040,10 +1053,74 @@ def qwen4_exp_gdn_restore_row(
         (runtime or get_hip_runtime()).check(int(error))
 
 
+def qwen4_exp_gdn_restore_conv_row(
+    conv_ptr: int, conv_rows_ptr: int, conv_bytes: int, rows: int, row: int,
+    layers: int, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Restore one verified convolution snapshot per layer."""
+    if not 0 <= row < rows or not 1 <= layers <= 65535:
+        raise ValueError('invalid verified conv row or layer count')
+    if not conv_ptr or not conv_rows_ptr:
+        raise ValueError('conv buffers must be non-null')
+    if conv_ptr % 16 or conv_rows_ptr % 16 or conv_bytes <= 0 or conv_bytes % 16:
+        raise ValueError('conv buffers and layer stride must be 16-byte aligned')
+    library = library or build_qwen4_exp_gdn_dpp(multi_column=True)
+    fn = signed_kernel_fn(
+        library, 'hipengine_qwen4_exp_gdn_restore_conv_row',
+        (ctypes.c_void_p,) * 2 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,),
+        ctypes.c_int,
+    )
+    error = fn(conv_ptr, conv_rows_ptr, conv_bytes, rows, row, layers, stream)
+    if int(error) != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(int(error))
+
+
+def qwen4_exp_gdn_replay_rowsplit_f32(
+    recurrent_state_ptr: int, replay_records_ptr: int, layers: int,
+    tokens: int, accepted: int, num_k_heads: int, num_v_heads: int, *,
+    stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Replay accepted compact FP32 records into every GDN layer's state."""
+    if not 1 <= layers <= 65535:
+        raise ValueError('replay layers must be in 1..65535')
+    if tokens <= 0 or not 0 <= accepted <= tokens:
+        raise ValueError('replay accepted tokens must be in 0..tokens')
+    if num_k_heads <= 0 or num_k_heads > 64 or num_v_heads <= 0 or num_v_heads > 256:
+        raise ValueError('replay head counts exceed kernel bounds')
+    if num_v_heads % 4:
+        raise ValueError('replay value heads must be a multiple of 4')
+    if not recurrent_state_ptr or not replay_records_ptr:
+        raise ValueError('replay buffers must be non-null')
+    if recurrent_state_ptr % 16 or replay_records_ptr % 16:
+        raise ValueError('replay buffers must be 16-byte aligned')
+    library = library or build_qwen4_exp_gdn_dpp(multi_column=True)
+    fn = signed_kernel_fn(
+        library, 'hipengine_qwen4_exp_gdn_replay_rowsplit_f32',
+        (ctypes.c_void_p,) * 2 + (ctypes.c_int64,) * 5 + (ctypes.c_void_p,),
+        ctypes.c_int,
+    )
+    error = fn(
+        recurrent_state_ptr, replay_records_ptr, layers, tokens, accepted,
+        num_k_heads, num_v_heads, stream,
+    )
+    if int(error) != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(int(error))
+
+
 def register_qwen4_exp_gdn_kernels(*, replace: bool = True) -> None:
     register(
         KernelKey('hip_gfx1100', 'gdn_state_layout', 'f32_state', 'restore_row'),
         qwen4_exp_gdn_restore_row, replace=replace,
+    )
+    register(
+        KernelKey('hip_gfx1100', 'gdn_state_layout', 'f32_state', 'restore_conv_row'),
+        qwen4_exp_gdn_restore_conv_row, replace=replace,
+    )
+    register(
+        KernelKey('hip_gfx1100', 'gdn_state_layout', 'f32_state', 'replay_rowsplit'),
+        qwen4_exp_gdn_replay_rowsplit_f32, replace=replace,
     )
     registrations = {
         "qwen4exp_sigmoid_strict": qwen4_exp_gdn_decode_f32,
@@ -1098,6 +1175,8 @@ register_qwen4_exp_gdn_kernels()
 
 __all__ = [
     "qwen4_exp_gdn_restore_row",
+    "qwen4_exp_gdn_restore_conv_row",
+    "qwen4_exp_gdn_replay_rowsplit_f32",
     "qwen4_exp_gdn_prefill_columnwarps_f32",
     "qwen4_exp_gdn_prefill_tiled16_f32",
     "qwen4_exp_gdn_prefill_w32_f32",

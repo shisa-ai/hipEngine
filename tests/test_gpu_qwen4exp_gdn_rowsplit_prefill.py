@@ -265,3 +265,107 @@ def test_rowsplit_state_rows_are_each_prefix_final_state(rows, prefixes_only):
             library, runtime)
         np.testing.assert_array_equal(
             per_row[t].view(np.uint32), prefix_state.view(np.uint32))
+
+
+@pytest.mark.parametrize("v_heads", [32, 48])
+@pytest.mark.parametrize("rows", [2, 5])
+def test_rowsplit_replay_records_rebuild_every_accepted_state_byte_exact(
+    v_heads, rows
+):
+    """ReplaySSM records + one batched replay match snapshot rows bit for bit."""
+
+    from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
+        qwen4_exp_gdn_replay_rowsplit_f32,
+    )
+
+    runtime = get_hip_runtime()
+    library = build_qwen4_exp_gdn_dpp(multi_column=True)
+    layers, k_heads, dim = 2, 16, 128
+    qkv_width = 2 * k_heads * dim + v_heads * dim
+    record_stride = (k_heads + v_heads) * dim + 3 * v_heads
+    rng = np.random.default_rng(701 + rows)
+    layer_host = []
+    layer_state0 = []
+    for _ in range(layers):
+        layer_host.append([
+            rng.normal(0.0, 0.05, (rows, qkv_width)).astype(np.float32),
+            rng.normal(0.0, 0.5, (rows, v_heads * dim)).astype(np.float32),
+            rng.normal(-0.2, 0.1, (rows, v_heads)).astype(np.float32),
+            rng.normal(0.0, 0.2, (rows, v_heads)).astype(np.float32),
+            rng.normal(-1.0, 0.1, v_heads).astype(np.float32),
+            (-np.exp(rng.normal(-0.5, 0.1, v_heads))).astype(np.float32),
+            rng.normal(1.0, 0.05, dim).astype(np.float32),
+        ])
+        layer_state0.append(
+            rng.normal(0.0, 0.01, (v_heads, dim, dim)).astype(np.float32)
+        )
+    state0 = np.stack(layer_state0)
+    state_nbytes = state0[0].nbytes
+    core_nbytes = rows * v_heads * dim * 4
+    state = malloc(layers * state_nbytes, runtime=runtime)
+    core = malloc(layers * core_nbytes, runtime=runtime)
+    rows_buf = malloc(layers * rows * state_nbytes, runtime=runtime)
+    records = malloc(layers * rows * record_stride * 4, runtime=runtime)
+    dev_layers = []
+    try:
+        for host in layer_host:
+            dev = [malloc(a.nbytes, runtime=runtime) for a in host]
+            for d, a in zip(dev, host, strict=True):
+                copy_host_to_device(d, host_array_ptr(a), runtime=runtime)
+            dev_layers.append(dev)
+        # Snapshot producer: per-token state rows for every layer.
+        copy_host_to_device(state, host_array_ptr(state0), runtime=runtime)
+        for layer, dev in enumerate(dev_layers):
+            qwen4_exp_gdn_prefill_rowsplit_f32(
+                *[d.ptr for d in dev], state.ptr + layer * state_nbytes,
+                core.ptr + layer * core_nbytes, rows, k_heads, v_heads, dim,
+                dim, state_rows_ptr=rows_buf.ptr + layer * rows * state_nbytes,
+                library=library, runtime=runtime)
+        runtime.device_synchronize()
+        snapshot_core = np.empty((layers, rows, v_heads * dim), np.float32)
+        snapshot_rows = np.empty((layers, rows, v_heads, dim, dim), np.float32)
+        snapshot_final = np.empty_like(state0)
+        copy_device_to_host(host_array_ptr(snapshot_core), core, runtime=runtime)
+        copy_device_to_host(host_array_ptr(snapshot_rows), rows_buf, runtime=runtime)
+        copy_device_to_host(host_array_ptr(snapshot_final), state, runtime=runtime)
+        # Replay producer: same outputs, live state untouched, compact records.
+        copy_host_to_device(state, host_array_ptr(state0), runtime=runtime)
+        for layer, dev in enumerate(dev_layers):
+            qwen4_exp_gdn_prefill_rowsplit_f32(
+                *[d.ptr for d in dev], state.ptr + layer * state_nbytes,
+                core.ptr + layer * core_nbytes, rows, k_heads, v_heads, dim,
+                dim,
+                replay_records_ptr=records.ptr
+                + layer * rows * record_stride * 4,
+                library=library, runtime=runtime)
+        runtime.device_synchronize()
+        replay_core = np.empty_like(snapshot_core)
+        after_verify = np.empty_like(state0)
+        copy_device_to_host(host_array_ptr(replay_core), core, runtime=runtime)
+        copy_device_to_host(host_array_ptr(after_verify), state, runtime=runtime)
+        np.testing.assert_array_equal(
+            replay_core.view(np.uint32), snapshot_core.view(np.uint32))
+        np.testing.assert_array_equal(
+            after_verify.view(np.uint32), state0.view(np.uint32))
+        for accepted in range(rows + 1):
+            copy_host_to_device(state, host_array_ptr(state0), runtime=runtime)
+            qwen4_exp_gdn_replay_rowsplit_f32(
+                state.ptr, records.ptr, layers, rows, accepted, k_heads,
+                v_heads, library=library, runtime=runtime)
+            runtime.device_synchronize()
+            got = np.empty_like(state0)
+            copy_device_to_host(host_array_ptr(got), state, runtime=runtime)
+            expected = (
+                state0 if accepted == 0 else snapshot_rows[:, accepted - 1]
+            )
+            np.testing.assert_array_equal(
+                got.view(np.uint32), expected.view(np.uint32))
+        np.testing.assert_array_equal(
+            snapshot_rows[:, -1].view(np.uint32),
+            snapshot_final.view(np.uint32))
+    finally:
+        for dev in dev_layers:
+            for buf in dev:
+                free(buf, runtime=runtime)
+        for buf in (state, core, rows_buf, records):
+            free(buf, runtime=runtime)

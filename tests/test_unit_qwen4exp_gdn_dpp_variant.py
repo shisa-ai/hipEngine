@@ -1,5 +1,7 @@
 """The DPP experiment is separately built and never replaces its fallback."""
 
+import pytest
+
 from hipengine.kernels.hip_gfx1100.linear_attn import qwen4_exp_gdn as gdn
 
 
@@ -38,3 +40,27 @@ def test_dpp_wrapper_preserves_explicit_parent_library_boundary(monkeypatch):
                         lambda *a, **kw: calls.append((a, kw)))
     gdn.qwen4_exp_gdn_prefill_tiled16_dpp_f32(1, 2, stream=3)
     assert calls == [((1, 2), {"stream": 3, "library": "dpp-library"})]
+
+
+def test_rowsplit_replay_wrappers_validate_before_building(monkeypatch):
+    built = []
+    monkeypatch.setattr(
+        gdn, "build_qwen4_exp_gdn_dpp",
+        lambda **kw: built.append(kw) or pytest.fail("must validate before build"),
+    )
+    args = (16,) * 9 + (2, 16, 48, 128, 128)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        gdn.qwen4_exp_gdn_prefill_rowsplit_f32(
+            *args, state_rows_ptr=32, replay_records_ptr=64,
+        )
+    with pytest.raises(ValueError, match="accepted tokens"):
+        gdn.qwen4_exp_gdn_replay_rowsplit_f32(16, 32, 2, 4, 5, 16, 48)
+    with pytest.raises(ValueError, match="multiple of 4"):
+        gdn.qwen4_exp_gdn_replay_rowsplit_f32(16, 32, 2, 4, 2, 16, 46)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        gdn.qwen4_exp_gdn_replay_rowsplit_f32(17, 32, 2, 4, 2, 16, 48)
+    with pytest.raises(ValueError, match="conv buffers"):
+        gdn.qwen4_exp_gdn_restore_conv_row(0, 32, 16, 4, 1, 2)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        gdn.qwen4_exp_gdn_restore_conv_row(16, 32, 15, 4, 1, 2)
+    assert built == []
