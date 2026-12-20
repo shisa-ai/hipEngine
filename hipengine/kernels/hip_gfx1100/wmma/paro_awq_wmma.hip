@@ -50,6 +50,35 @@ __device__ inline uint16_t float_to_scalar<uint16_t>(float v) {
   return float_to_bf16_bits(v);
 }
 
+template <typename scalar_t>
+__device__ inline half16_t unpack_fragment(
+    const int32_t* weights, int shift, half_t scale, half_t bias) {
+  half16_t fragment;
+#if defined(__gfx1151__)
+  if constexpr (__is_same(scalar_t, half_t)) {
+    // As in Qwen4 routed F16: 1024 + q is exact for every W4 code.
+    using pair_t = half_t __attribute__((ext_vector_type(2)));
+#pragma unroll
+    for (int i = 0; i < 16; i += 2) {
+      const uint32_t lo = static_cast<uint32_t>(weights[i]) >> shift;
+      const uint32_t hi = static_cast<uint32_t>(weights[i + 1]) >> shift;
+      const uint32_t bits = 0x64006400u | (lo & 15u) | ((hi & 15u) << 16);
+      const pair_t codes = __builtin_bit_cast(pair_t, bits) - pair_t{1024, 1024};
+      const pair_t result = codes * pair_t{scale, scale} + pair_t{bias, bias};
+      fragment[i] = result[0];
+      fragment[i + 1] = result[1];
+    }
+    return fragment;
+  }
+#endif
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    const auto code = (static_cast<uint32_t>(weights[i]) >> shift) & 15u;
+    fragment[i] = scale * static_cast<half_t>(code) + bias;
+  }
+  return fragment;
+}
+
 __device__ inline int awq_shift_for_pack_lane(int lane) {
   const int packed_pos = (lane & 1) ? (4 + (lane >> 1)) : (lane >> 1);
   return packed_pos * 4;
@@ -145,13 +174,7 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
       }
       half16_t b_reg;
       if (out_col < local_out_features) {
-        const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
-#pragma unroll
-        for (int i = 0; i < 16; i++) {
-          const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
-          const int w_int = static_cast<int>((pw >> shift) & 0xF);
-          b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
-        }
+        b_reg = unpack_fragment<scalar_t>(expert_qw + out_pack * in_features + k_base, shift, sc_h, zp_h);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
@@ -250,13 +273,7 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
       }
       half16_t b_reg;
       if (out_col < out_features) {
-        const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
-#pragma unroll
-        for (int i = 0; i < 16; i++) {
-          const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
-          const int w_int = static_cast<int>((pw >> shift) & 0xF);
-          b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
-        }
+        b_reg = unpack_fragment<scalar_t>(expert_qw + out_pack * in_features + k_base, shift, sc_h, zp_h);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
