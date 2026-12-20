@@ -16,10 +16,11 @@ def test_compact_projection(hip_test_target_arch, width, group, dual):
         library = wmma.build_paro_awq_wmma(load=True)
     rt = get_hip_runtime()
     rng = np.random.default_rng(211 + width)
-    starts = np.array([0, 1, 1, 18, 50], np.int64)
-    padded = np.array([0, 16, 16, 48, 80], np.int64)
-    tiles = np.array([0, 2, 2, 3, 3, -1], np.int64)
-    x = rng.normal(0, .3, (50, width)).astype(np.float16)
+    # An odd starting tile, empty expert, partial pair and unpaired tail.
+    starts = np.array([0, 1, 1, 18, 83], np.int64)
+    padded = np.array([0, 16, 16, 48, 128], np.int64)
+    tiles = np.array([0, 2, 2, 3, 3, 3, 3, 3, -1], np.int64)
+    x = rng.normal(0, .3, (starts[-1], width)).astype(np.float16)
     buffers = []
 
     def upload(a):
