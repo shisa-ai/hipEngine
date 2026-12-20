@@ -2187,7 +2187,7 @@ Complete index of all 894 techniques. Full descriptions, pointers, and revisit p
 | `explicit-fma-chains-rounding-match` | `numerics` | implemented | none | high | `techniques/numerics/explicit-fma-chains-rounding-match.md` |
 | `fast-math-intrinsics-activations` | `numerics` | candidate | P3 | medium | `techniques/numerics/fast-math-intrinsics-activations.md` |
 | `fast-rope-sincos-range-reduction` | `numerics` | candidate | P3 | medium | `techniques/numerics/fast-rope-sincos-range-reduction.md` |
-| `fold-softmax-scale-log2e-into-scores` | `numerics` | candidate | P2 | high | `techniques/numerics/fold-softmax-scale-log2e-into-scores.md` |
+| `fold-softmax-scale-log2e-into-scores` | `numerics` | rejected | none | high | `techniques/numerics/fold-softmax-scale-log2e-into-scores.md` |
 | `fp32-precision-sensitive-intermediates` | `numerics` | implemented | none | high | `techniques/numerics/fp32-precision-sensitive-intermediates.md` |
 | `fp8-ocp-e4m3-vs-fnuz-on-amd` | `numerics` | not-applicable | none | high | `techniques/numerics/fp8-ocp-e4m3-vs-fnuz-on-amd.md` |
 | `fp8-softmax-probabilities-for-pv-mma` | `numerics` | not-applicable | none | high | `techniques/numerics/fp8-softmax-probabilities-for-pv-mma.md` |
