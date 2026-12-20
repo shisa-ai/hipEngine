@@ -15,10 +15,9 @@ HIPBLASLT_MATMUL_DESC_TRANSA = 0
 HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1
 HIPBLAS_STATUS_SUCCESS = 0
 
-#: Position in the zero-workspace heuristic list that `scripts/hipblaslt_algo_scan.py`
-#: measured fastest on this host for the shapes the YuE2 runtimes issue. See
-#: ``HipblasLtProblem.fast_algorithm`` for the measured spread and the reason this is
-#: a fixed index rather than a runtime autotune.
+#: Fallback position in the zero-workspace heuristic list when no versioned
+#: per-shape tuning entry matches the current device/library. See
+#: ``HipblasLtProblem.fast_algorithm``.
 FAST_ALGORITHM_INDEX = 4
 
 
@@ -53,6 +52,8 @@ class HipblasLt:
         )
         self.handle = int(handle.value or 0)
         self._problems: list[HipblasLtProblem] = []
+        self._version: int | None = None
+        self._tuning_identity: tuple[str, int, int] | None | bool = False
 
     def problem(
         self,
@@ -91,6 +92,42 @@ class HipblasLt:
     def _check(code: int, label: str) -> None:
         if int(code) != HIPBLAS_STATUS_SUCCESS:
             raise RuntimeError(f"{label} failed with hipBLAS status {int(code)}")
+
+    def version(self) -> int | None:
+        """Return the loaded hipBLASLt library version (for example 100500)."""
+
+        if self._version is None:
+            function = getattr(self.library, "hipblasLtGetVersion", None)
+            if function is None:
+                self._version = 0
+            else:
+                function.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+                function.restype = ctypes.c_int
+                value = ctypes.c_int()
+                code = function(ctypes.c_void_p(self.handle), ctypes.byref(value))
+                self._version = int(value.value) if int(code) == HIPBLAS_STATUS_SUCCESS else 0
+        return self._version
+
+    def tuning_identity(self) -> tuple[str, int, int] | None:
+        """Return ``(gfx_arch, compute_units, hipblaslt_version)`` or ``None``."""
+
+        if self._tuning_identity is not False:
+            return self._tuning_identity  # type: ignore[return-value]
+        identity: tuple[str, int, int] | None = None
+        version = self.version()
+        if version:
+            try:
+                from hipengine.core.hip import get_hip_runtime
+                from hipengine.core.hipblaslt_tuning import default_host_identity
+
+                runtime = get_hip_runtime()
+                host = default_host_identity(runtime.current_device())
+                if host is not None:
+                    identity = (host[0], host[1], int(version))
+            except Exception:
+                identity = None
+        self._tuning_identity = identity
+        return identity
 
     def _configure(self) -> None:
         specs = {
@@ -294,25 +331,33 @@ class HipblasLtProblem:
         algorithms = self.algorithms()
         return algorithms[min(max(int(preferred_index), 0), len(algorithms) - 1)]
 
+    def tuned_algorithm(self, maximum: int = 256) -> HipblasLtHeuristicResult | None:
+        """Return the versioned per-shape tuned candidate, if one matches."""
+
+        from hipengine.core.hipblaslt_tuning import lookup_tuned_algorithm
+
+        return lookup_tuned_algorithm(self, maximum=maximum)
+
     def zero_workspace_algorithms(self, maximum: int = 16) -> tuple[HipblasLtHeuristicResult, ...]:
         """The candidates that need no workspace, in hipBLASLt's own order."""
 
         return tuple(a for a in self.algorithms(maximum) if a.workspace_size == 0)
 
     def fast_algorithm(self, maximum: int = 16) -> HipblasLtHeuristicResult:
-        """The zero-workspace candidate that measured fastest on this host.
+        """Select a deterministic, measured candidate for this problem.
 
-        hipBLASLt returns its candidates in its own heuristic order and does not
-        sort them by measured time, so taking the first one is a guess.
-        ``scripts/hipblaslt_algo_scan.py`` times all of them on the device; for
-        the 16 shapes it covers at rows 1, 64, 512, 1299 and 2048,
-        ``FAST_ALGORITHM_INDEX`` is fastest in 11 and within 15% of fastest in
-        the rest (the rows=1 cases, where every candidate is under 0.5 ms), and
-        the first entry is 1.4-5.7x slower on the large-row shapes. The choice is
-        a fixed index rather than a runtime autotune so that two runs of the same
-        input select the same algorithm and stay reproducible.
+        A matching entry in the versioned per-shape override table
+        (``hipblaslt_tuning.json``, keyed by gfx arch, CU count, hipBLASLt
+        version, shape, dtypes and workspace ceiling) wins when present.  Shapes
+        without an entry fall back to ``FAST_ALGORITHM_INDEX`` among the
+        zero-workspace heuristics, preserving the previous reproducible choice.
+        No runtime timing is performed here; offline tuning uses rotating
+        buffers and writes only a validated candidate's algorithm data.
         """
 
+        tuned = self.tuned_algorithm(maximum=max(int(maximum), 256))
+        if tuned is not None:
+            return tuned
         usable = self.zero_workspace_algorithms(maximum)
         if not usable:
             raise RuntimeError(

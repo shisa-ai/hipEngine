@@ -67,7 +67,7 @@ artifact is not counted as an integration.
 | --- | --- | --- |
 | HIP runtime, ROCr-facing APIs, native `hipcc`, and HIP graphs | **Actively used.** The torch-free runtime owns raw pointers, streams, events, graph capture/replay, native gfx1100/gfx1151 builds, and cached shared-object loading. | Continue version-pinned upgrade tests; do not replace native code objects with the currently problematic generic SPIR-V path. |
 | TheRock / ROCm SDK wheel layout | **Partially used.** Scripts resolve TheRock roots and architecture-specific libraries, including the SDK ROCTx library. | There is no single normalized benchmark manifest capturing SDK version, targets, package lock, driver, compiler, profiler, SMI, and memory policy together. |
-| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings and shape-qualified hipBLASLt heuristic schedules exist; some workloads exhaustively screen returned zero-workspace heuristics. | The official offline tuner and version/target-qualified tuning override files are not used. The generic convenience selector still defaults to a fixed preferred position where a more specific route does not override it. |
+| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings, shape-qualified heuristic schedules, and a versioned per-shape override table (`hipengine/core/hipblaslt_tuning.py`, `scripts/hipblaslt_tune.py`) exist; the table is keyed by gfx arch, CU count, hipBLASLt version, shape, dtypes and workspace ceiling and falls back to the measured heuristic position. | The official `hipblaslt-bench` client and global `HIPBLASLT_TUNING_*` files are not used; retune and extend the table with the in-tree tuner after ROCm/library upgrades, and qualify new architectures/routes before adding entries. |
 | `rocprofv3`, HIP traces, and ROCTx selected regions | **Actively used.** Cached final-child kernel/HIP traces, selected regions, resource rows, and compact summaries are established evidence paths. | Counter discovery with `rocprofv3-avail`, a standard architecture-qualified counter set, and repeatable counter-to-bottleneck reports are absent. |
 | AOTriton | **Selectively used.** A versioned runtime is retained for separately gated prefill attention paths. | This does not provide AITER, CK, rocWMMA, `KVLiveSpans` compatibility, or general framework integration. Each target/shape remains separately gated. |
 | AMD matrix instructions | **Actively used through handwritten HIP/compiler builtins.** hipEngine has in-tree gfx11 WMMA kernels. | This is not an integration of the rocWMMA header library; there are no rocWMMA includes or calls in the production tree. |
@@ -82,7 +82,7 @@ should remain deferred under the current architecture and hardware.
 | Surface not currently integrated | Evidence of current state | Disposition / next gate |
 | --- | --- | --- |
 | Reproducible ROCm platform manifest | TheRock paths are resolved in several scripts, but no helper captures `rocm_sdk version`, `rocm_sdk targets`, package set, driver/compiler/profiler versions, AMD SMI state, and GTT policy as one normalized record. | **P0 adopt.** Add a read-only helper or common artifact section with negligible benchmark overhead. |
-| hipBLASLt offline tuner | No `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. Current screens enumerate the algorithms returned through the C API. | **P0 bounded pilot.** Tune only real production descriptors; key results by library build, gfx target, shape/layout/types, epilogue, and workspace ceiling. Compare against the strong existing manual screens rather than assuming a win. |
+| hipBLASLt offline tuner | The in-tree `scripts/hipblaslt_tune.py` enumerates C-API candidates, times them with rotating/flushed buffers and writes a validated per-shape table consumed by `HipblasLtProblem.fast_algorithm()`/`tuned_algorithm()`; no `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. | Keep the table qualified by gfx target, CU count, hipBLASLt version, shape, dtypes and workspace ceiling; retune on ROCm/library upgrades and add entries only for measured production descriptors. |
 | `rocprofv3-avail` and standardized hardware counters | No scripted counter-availability query or retained common counter bundle exists. Existing profiling is predominantly kernel/HIP/marker tracing. | **P0 adopt/pilot.** Enumerate on each exact agent, collect the smallest question-specific set, and never use profiler-perturbed throughput as a performance claim. |
 | TraceLens | No code, script, dependency, or report artifact uses it. | **P0 isolated offline pilot.** Run it in a disposable environment against a copy of an existing gfx11 ROCprof JSON/PFTrace; retain only if it preserves kernel identity and adds actionable attribution. |
 | Automated AMD SMI provenance | No production or benchmark script invokes `amd-smi`; current hardware metadata is assembled through other/manual paths. | **P0 adopt for read-only metadata.** Capture clocks, power, temperature, throttling, memory, and `node --gtt` where available. Keep privileged mutations separate. |
@@ -801,8 +801,19 @@ supported algorithm than the current fixed heuristic position.
 - Gate exact outputs and model correctness.
 - Reject any global override not qualified by library build and target.
 
-Success is an exact, same-suite non-regressive improvement or a durable
-negative result showing the current heuristic is sufficient.
+**Status (2026-12-20):** implemented for gfx1151 / 40 CUs / hipBLASLt 1.5.0
+(`100500`) with `scripts/hipblaslt_tune.py` and the checked-in
+`hipengine/core/hipblaslt_tuning.json` table (65 entries across VibeVoice, YuE2
+and Laguna F16 production shapes; Q6 planar production shapes fell back to the
+measured index-4 heuristic). Entries store the 16-byte
+`hipblasLtMatmulAlgo_t` data and are accepted only when the running library
+returns the same algorithm; a missing/mismatched table falls back to
+`FAST_ALGORITHM_INDEX`. No global `HIPBLASLT_TUNING_*` override is set.
+Measured on gfx1151: VibeVoice Qwen2 batched prefill 316.8 -> 116.0 ms
+(2.73x); Q6 planar full-GEMM 512x17408x5120 21.2 -> 6.5 ms (3.26x); YuE2 AR
+64-row prefill 162.9 -> 151.0 ms (-7.3%); the Qwen3.8-27B Q4_K_M route does
+not call hipBLASLt and was unchanged. Add gfx1100 entries only by running the
+tuner on that device.
 
 ### P0: standardized counter trace plus TraceLens pilot
 

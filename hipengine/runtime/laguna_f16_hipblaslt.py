@@ -230,12 +230,18 @@ class LagunaF16HipblasLt:
                 (shape[1], shape[2])
             )
             algorithm_index = self.preferred_algorithm_index
+            algorithm = None
             if (
                 quality_schedule is not None
                 and shape[0] <= quality_schedule[0]
             ):
                 algorithm_index = quality_schedule[1]
-            algorithm = problem.algorithm(algorithm_index)
+            else:
+                tuned = getattr(problem, "tuned_algorithm", None)
+                if callable(tuned):
+                    algorithm = tuned()
+            if algorithm is None:
+                algorithm = problem.algorithm(algorithm_index)
             if int(algorithm.workspace_size) != 0:
                 raise RuntimeError("Laguna hipBLASLt route requires a zero-workspace algorithm")
             cached = _CachedProblem(problem=problem, algorithm=algorithm)

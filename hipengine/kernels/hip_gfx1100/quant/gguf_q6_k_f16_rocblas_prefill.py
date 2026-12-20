@@ -893,12 +893,36 @@ def _launch_q6_fullgemm(
             )
             dequant_weight()
             runtime.stream_synchronize(stream)
-            # A timing winner can change reduction order across fresh owners.
-            # Keep the library's heuristic order and select the first executable
-            # candidate, rather than making arithmetic depend on wall time.
+            # Prefer the deterministic versioned per-shape tuning entry (or the
+            # measured fast heuristic fallback), then retain the library's
+            # heuristic order as the executable fallback.  No wall-clock timing
+            # runs here, so arithmetic is reproducible across fresh owners.
+            candidates = []
+            try:
+                preferred = prob.fast_algorithm()
+            except Exception:
+                preferred = None
+            if preferred is not None:
+                candidates.append(preferred)
+            def _candidate_key(algo):
+                algo_data = getattr(getattr(algo, "algo", None), "data", None)
+                if algo_data is None:
+                    return ("object", id(algo))
+                return ("algo", bytes(algo_data), int(getattr(algo, "workspace_size", 0)))
+
+            preferred_key = None if preferred is None else _candidate_key(preferred)
+            seen_candidates = set()
+            if preferred_key is not None:
+                seen_candidates.add(preferred_key)
+            for algo in prob.algorithms(16):
+                identity = _candidate_key(algo)
+                if identity == preferred_key or identity in seen_candidates:
+                    continue
+                seen_candidates.add(identity)
+                candidates.append(algo)
             best = None
             last_error = None
-            for algo in prob.algorithms(16):
+            for algo in candidates:
                 try:
                     prob.launch(algo, x_ptr, int(weight_f16.ptr), int(out_f32.ptr),
                                 int(workspace.ptr), stream=stream)
