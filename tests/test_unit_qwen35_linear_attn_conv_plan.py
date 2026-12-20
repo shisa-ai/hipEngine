@@ -109,6 +109,13 @@ def test_qwen35_linear_attn_conv_registers_decode_and_prefill_variants() -> None
         )
 
 
+@pytest.mark.parametrize('arch', ['gfx1100', 'gfx1151'])
+def test_segment_tile_build(monkeypatch, tmp_path, arch):
+    monkeypatch.setenv('HIPENGINE_HIP_ARCH', arch)
+    plan = plan_qwen35_linear_attn_conv_build(cache_root=tmp_path, compiler_version='test')
+    assert ('-DQWEN35_SEGMENT_TILE' in plan.flags) == (arch == 'gfx1151')
+
+
 def test_qwen35_linear_attn_conv_build_plan_is_dry_run_safe(tmp_path) -> None:
     artifact = plan_qwen35_linear_attn_conv_build(
         cache_root=tmp_path / "cache",

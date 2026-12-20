@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from hipengine.kernels.indexed_state import indexed_state_indices
 from pathlib import Path
 
@@ -98,6 +99,10 @@ _ARGTYPES_ALPHA_BETA_CONV_DECODE = (
 )
 
 
+def _segment_flags() -> tuple[str, ...]:
+    return ('-DQWEN35_SEGMENT_TILE',) if os.environ.get('HIPENGINE_HIP_ARCH') == 'gfx1151' else ()
+
+
 def plan_qwen35_linear_attn_conv_build(
     *,
     cache_root: str | Path | None = None,
@@ -111,6 +116,7 @@ def plan_qwen35_linear_attn_conv_build(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_segment_flags(),
     )
 
 
@@ -130,6 +136,7 @@ def build_qwen35_linear_attn_conv(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_segment_flags(),
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
