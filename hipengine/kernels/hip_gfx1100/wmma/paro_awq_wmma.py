@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
@@ -17,6 +18,12 @@ _SYMBOL_SINGLE_BF16 = "hipengine_gemm_awq_selected_pack8_wmma_compact_bf16"
 _SYMBOL_SINGLE_FP16 = "hipengine_gemm_awq_selected_pack8_wmma_compact_fp16"
 
 
+def _build_flags() -> tuple[str, ...]:
+    if os.environ.get('HIPENGINE_HIP_ARCH') == 'gfx1151':
+        return ('-mcumode', '-DPARO_EXPERT_GRID')
+    return ('-mcumode',)
+
+
 def plan_paro_awq_wmma_build(
     *,
     cache_root: str | Path | None = None,
@@ -29,7 +36,7 @@ def plan_paro_awq_wmma_build(
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        extra_flags=("-mcumode",),
+        extra_flags=_build_flags(),
         output_name=_OUTPUT_NAME,
     )
 
@@ -49,7 +56,7 @@ def build_paro_awq_wmma(
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        extra_flags=("-mcumode",),
+        extra_flags=_build_flags(),
         output_name=_OUTPUT_NAME,
         dry_run=dry_run,
         load=load,
