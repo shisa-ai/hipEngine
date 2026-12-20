@@ -2182,6 +2182,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     from hipengine.kernels.hip_gfx1100.linear_attn.gdn import paro_gdn_prefill_rowsplit_segments_fp16
 
+    from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+        qwen35_flash_prefill_wmma_bf16_token_major,
+    )
+
+    flash_key = KernelKey(_capability("BACKEND"), "full_attn_prefill", "w4_paro", "flash_bf16_token_major")
+    if replace or not is_registered(flash_key):
+        register(flash_key, qwen35_flash_prefill_wmma_bf16_token_major, replace=replace)
+
     paro_key = KernelKey(_capability("BACKEND"), "gdn_prefill_recurrent", "w4_paro", "fp16_rowsplit_segments")
     if replace or not is_registered(paro_key):
         register(paro_key, paro_gdn_prefill_rowsplit_segments_fp16, replace=replace)

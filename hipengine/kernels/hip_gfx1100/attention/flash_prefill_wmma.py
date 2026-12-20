@@ -83,7 +83,18 @@ def flash_prefill_wmma_admits(
     return None
 
 
-def qwen35_flash_prefill_wmma_bf16_head_major(
+def qwen35_flash_prefill_wmma_bf16_token_major(*args, **kwargs) -> None:
+    """Attend an identity-mapped [token, kv_head, dim] BF16 slot."""
+    _launch("hipengine_flash_prefill_wmma_bf16_token_major", *args, **kwargs)
+
+
+def qwen35_flash_prefill_wmma_bf16_head_major(*args, **kwargs) -> None:
+    """Attend contiguous head-major BF16 scratch."""
+    _launch(_SYMBOL, *args, **kwargs)
+
+
+def _launch(
+    symbol: str,
     q_ptr: int,
     key_cache_ptr: int,
     value_cache_ptr: int,
@@ -100,7 +111,7 @@ def qwen35_flash_prefill_wmma_bf16_head_major(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Run causal WMMA flash prefill over head-major BF16 K/V scratch."""
+    """Validate geometry before launching either cache layout."""
 
     miss = flash_prefill_wmma_admits(
         rows=rows,
@@ -122,7 +133,7 @@ def qwen35_flash_prefill_wmma_bf16_head_major(
             raise ValueError(RETURN_CODES[1])
     library = library or build_flash_prefill_wmma(load=True)
     runtime = runtime or get_hip_runtime()
-    fn = getattr(library, _SYMBOL)
+    fn = getattr(library, symbol)
     fn.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,

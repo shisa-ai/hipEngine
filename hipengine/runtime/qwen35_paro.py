@@ -3892,6 +3892,7 @@ class Qwen35ParoDecodeState:
         key_cache: Tensor | None = None,
         value_cache: Tensor | None = None,
         attn_bf16_out: Tensor | None = None,
+        token_major_flash=None,
         max_seqlen_q: int | None = None,
         max_seqlen_k: int | None = None,
         scale: float | None = None,
@@ -3985,6 +3986,18 @@ class Qwen35ParoDecodeState:
             cache_rows = int(key_cache.shape[0]) * int(key_cache.shape[1])
             if key_rows > cache_rows:
                 raise ValueError("AOTriton KV cache is too small for prefill rows")
+            if token_major_flash is not None:
+                if segments != 1:
+                    raise ValueError("token-major flash requires a single contiguous slot")
+                launch, flash_library = token_major_flash
+                launch(
+                    q_bf16.ptr, key_cache.ptr, value_cache.ptr, attn_bf16.ptr,
+                    rows=rows, start=key_rows - rows, capacity=cache_rows,
+                    num_q_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim,
+                    scale=head_dim ** -0.5 if scale is None else scale,
+                    stream=stream, runtime=self.runtime, library=flash_library,
+                )
+                return attn_bf16
             # The single-request prompt path appends K/V into an identity block table before
             # AOTriton runs.  That BF16 cache image is bit-identical to the prior
             # scratch-to-BF16 casts, so reuse it and skip two full-row cast kernels.
@@ -6176,6 +6189,7 @@ class Qwen35ParoDecodeState:
         aotriton_bridge: AotritonPrefillStreamBridge | None = None,
         aotriton_max_seqlen_q: int | None = None,
         aotriton_max_seqlen_k: int | None = None,
+        flash_cache: tuple[Tensor, Tensor] | None = None,
         library=None,
         stream: int = 0,
     ) -> Tensor:
@@ -6249,6 +6263,10 @@ class Qwen35ParoDecodeState:
                 rows=tokens,
                 segments=segments,
                 query_bf16=aotriton_query_bf16,
+                kv_rows=aotriton_max_seqlen_k if flash_cache else None,
+                key_cache=flash_cache[0] if flash_cache else None,
+                value_cache=flash_cache[1] if flash_cache else None,
+                token_major_flash=library["paro_flash"] if flash_cache else None,
                 max_seqlen_q=aotriton_max_seqlen_q,
                 max_seqlen_k=aotriton_max_seqlen_k,
                 library=library,

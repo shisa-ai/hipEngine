@@ -5754,6 +5754,26 @@ class Qwen35ParoResidentSession:
         )
         self._last_packed_prefill_blockers = blockers
         max_segment_rows = max(segment_rows)
+        # Compact Q/K lengths describe the new slab, not previously appended KV.
+        # Token-major flash reads the full prefix from one contiguous slot.
+        cache_slot = None
+        continuation = False
+        kv_rows = max_segment_rows
+        if not use_per_segment_full_attention and "full_attention" in active_layer_types:
+            continuation = any(slab.positions[i] for i in slab.cu_seqlens_q[:-1])
+            if slab.request_count == 1 and "paro_flash" in self.libraries and (
+                self._prefill_use_aotriton_attention_resolved(rows) or continuation
+            ):
+                identity = tuple(range(slab.block_count))
+                end = slab.positions[0] + rows
+                if (
+                    end <= self.max_sequence_length and end <= slab.block_count * self.block_size
+                    and slab.positions == tuple(range(end - rows, end))
+                    and all(table == identity for table in slab.block_tables)
+                ):
+                    cache_slot = slab.physical_slot_ids[0]
+                    kv_rows = end
+                    self._last_packed_prefill_full_attention_path = "packed_flash_token_major"
         for layer_id, state in enumerate(self.states):
             layer_type = self.config.layer_types[layer_id]
             copied_layer_output = False
@@ -5924,8 +5944,10 @@ class Qwen35ParoResidentSession:
                     copied_layer_output = True
                 else:
                     key_cache, value_cache = self._full_cache_all_slots(layer_id)
-                    use_aotriton_attention = self._prefill_use_aotriton_attention_resolved(rows)
-                    if use_aotriton_attention:
+                    use_aotriton_attention = cache_slot is not None or (
+                        not continuation and self._prefill_use_aotriton_attention_resolved(rows)
+                    )
+                    if use_aotriton_attention and cache_slot is None:
                         self._last_packed_prefill_full_attention_path = "packed_varlen_aotriton"
                     attention_scratch = self._ensure_full_prefill_scratch(
                         tokens=rows,
@@ -5956,7 +5978,8 @@ class Qwen35ParoResidentSession:
                             else None
                         ),
                         aotriton_max_seqlen_q=max_segment_rows,
-                        aotriton_max_seqlen_k=max_segment_rows,
+                        aotriton_max_seqlen_k=kv_rows,
+                        flash_cache=self._slot_full_cache(layer_id, cache_slot) if cache_slot is not None else None,
                         library=self.libraries,
                         stream=stream,
                     )
@@ -8359,6 +8382,14 @@ class Qwen35ParoResidentSession:
             }
             if self.prefill_config.attn_aotriton_min_tokens > 0:
                 self.libraries["aotriton"] = build_aotriton_wrap(**build_kwargs)
+                from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+                    SUPPORTED_GEOMETRY, build_flash_prefill_wmma,
+                )
+                flash = resolve(backend=self.backend, layer="full_attn_prefill", quant="w4_paro",
+                                variant="flash_bf16_token_major", missing="none")
+                geometry = (self.config.num_attention_heads, self.config.num_key_value_heads, self.config.head_dim)
+                if flash is not None and geometry == SUPPORTED_GEOMETRY:
+                    self.libraries["paro_flash"] = (flash, build_flash_prefill_wmma(**build_kwargs))
             # M14.dispatch.1-beta prewarm: if the optional C-side MoE C1
             # dispatcher is enabled, resolve its process-global .so handle and
             # function-pointer table during resident build.  Leaving this lazy

@@ -1810,7 +1810,10 @@ def test_qwen35_resident_run_native_prefill_packed_layers_uses_aotriton_varlen_w
     state = FakeState()
     session.runtime = FakeRuntime()
     session.states = [state]
-    slab = SimpleNamespace(rows=4, request_count=2, cu_seqlens_q=(0, 2, 4), physical_slot_ids=(0, 1))
+    slab = CompactPromptSlab.from_token_rows(
+        request_ids=(0, 1), token_rows=((1, 2), (3, 4)), start_positions=(0, 0),
+        slot_ids=(0, 1), block_count=1,
+    )
     metadata = SimpleNamespace(
         append_spans="append",
         prefill_spans="prefill",
@@ -1832,6 +1835,20 @@ def test_qwen35_resident_run_native_prefill_packed_layers_uses_aotriton_varlen_w
     assert state.calls[0][1]["attention_scratch"].aotriton_attention is True
     assert state.calls[0][1]["tokens"] == 4
     assert copies == [(0x1000, 0x9000, 4 * session.hidden_nbytes, 3)]
+
+    # Appends use physical tables, but attention must read just this slot's
+    # prefix, not the current slab or a neighbor's cache.
+    slab = CompactPromptSlab.from_token_rows(
+        request_ids=(7,), token_rows=((1, 2, 3, 4),), start_positions=(3,),
+        slot_ids=(1,), block_count=1,
+    )
+    session._slot_full_cache = lambda layer, slot: (layer, slot)
+    session.libraries["paro_flash"] = object()
+    session._run_native_prefill_packed_layers(slab, metadata, stream=3)
+    call = state.calls[-1][1]
+    assert call["flash_cache"] == (0, 1)
+    assert call["aotriton_max_seqlen_k"] == 7
+    assert call["aotriton_max_seqlen_q"] == 4
 
 
 @pytest.mark.parametrize(
