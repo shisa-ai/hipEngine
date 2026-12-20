@@ -8,10 +8,12 @@ transitions counted. Reports exact greedy ID equality (DFlash == AR) per prompt
 as the anti-gaming correctness gate, plus acceptance economics. The Gate B
 target is the llama.cpp draft-dflash rate recorded in
 benchmarks/results/2026-11-06-gfx1151-muse-glimmer-llamacpp-dflash-mtpbench-baseline.json
-(21.30 tok/s). Diagnostic until a retained rollup attaches the gate.
+(21.30 tok/s). This historical comparison only applies to the original
+8060S run, not other models or hosts. Pass --model and --draft as either
+GGUF files or packed INT4 checkpoint directories.
 
 Timing: the provider/generator record last_prefill_seconds and
-last_decode_seconds (synchronized by the per-cycle logits readback). Decode
+last_decode_seconds (synchronized by the per-cycle result readback). Decode
 tok/s = sum(generated tokens) / sum(decode wall). A transition-normalized
 variant subtracts one prompt-produced first output per request to mirror the
 llama.cpp (predicted_n - 1) / predicted_ms boundary exactly.
@@ -48,60 +50,47 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-context", type=int, default=2048)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-prompts", type=int, default=0, help="0 = all")
-    parser.add_argument("--candidate-budget", type=int, default=4)
+    parser.add_argument("--candidate-budget", type=int, help="default: registered provider depth")
     parser.add_argument("--no-adaptive-depth", action="store_true",
                         help="disable acceptance-triggered depth adaptation (static budget arm)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    from hipengine.generation.muse_glimmer_dflash import make_muse_glimmer_dflash_text_provider
-    from hipengine.generation.muse_glimmer_gguf import make_muse_glimmer_gguf_generator_gfx1151
-    from hipengine.generation.registry import GenerationRequest
-    from hipengine.loading.gguf import scan_gguf
-    from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF
-    from hipengine.speculative.registry import SpeculativeProviderConfig
+    from hipengine import LLM, SamplingParams
     from hipengine.benchmark.provenance import collect_artifact_provenance
 
     prompts = _load_suite(args.suite)
     if args.max_prompts > 0:
         prompts = prompts[:args.max_prompts]
 
-    gen = make_muse_glimmer_gguf_generator_gfx1151(
-        model_path=args.model, weight_index=scan_gguf(args.model),
-        model_plugin=MUSE_GLIMMER_GGUF, max_sequence_length=args.max_context,
+    if not prompts or args.repeats <= 0 or args.max_tokens <= 0:
+        parser.error('need prompts, positive repeats and a positive token budget')
+    params = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0, ignore_eos=False)
+    llm = LLM(
+        model=str(args.model), draft_model=str(args.draft), max_sequence_length=args.max_context,
+        speculative_provider='dflash', speculative_candidate_budget=args.candidate_budget,
+        speculative_adaptive_depth=not args.no_adaptive_depth, prefix_cache='off',
     )
-    provider = make_muse_glimmer_dflash_text_provider(
-        target_generator=gen,
-        config=SpeculativeProviderConfig(
-            provider="dflash", draft_model=args.draft, candidate_budget=args.candidate_budget,
-            adaptive_depth=not args.no_adaptive_depth,
-        ),
-    )
-    gen.attach_speculative_provider(provider)
-
-    def request(content: str) -> GenerationRequest:
-        return GenerationRequest(
-            prompts=(content,), max_tokens=args.max_tokens, temperature=0.0,
-            top_p=1.0, ignore_eos=False,
-        )
-
-    # Warmup: prebuild kernels on both paths (never timed).
-    warm = prompts[0]["messages"][0]["content"]
-    gen.generate_detailed(request(warm))
-    gen.generate_speculative_detailed(request(warm))
-
     rows: list[dict[str, Any]] = []
     try:
+        # Warm both public routes before reading the attached provider's counters.
+        warm = [prompts[0]['messages'][0]['content']]
+        llm.generate_detailed(warm, params)
+        llm.generate_speculative_detailed(warm, params)
+        provider = llm._text_generator._speculative_provider
+        gen = provider.target
+        backend, quant = llm.resolved_backend, llm.resolved_quant
+        profile = llm.resolved_execution_profile
         for rep in range(args.repeats):
             for prompt in prompts:
                 content = prompt["messages"][0]["content"]
-                ar = gen.generate_detailed(request(content))[0]
+                ar = llm.generate_detailed([content], params)[0]
                 ar_decode = gen.last_decode_seconds
                 ar_prefill = gen.last_prefill_seconds
                 ar_ids = tuple(ar.generated_token_ids)
 
                 provider.counters.__init__()
-                spec = gen.generate_speculative_detailed(request(content))[0]
+                spec = llm.generate_speculative_detailed([content], params)[0]
                 spec_decode = provider.last_decode_seconds
                 spec_prefill = provider.last_prefill_seconds
                 spec_ids = tuple(spec.generated_token_ids)
@@ -124,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                     "committed": c.committed,
                     "target_forwards": c.target_forwards,
                     "draft_forwards": c.draft_forwards,
+                    "lookup_forwards": c.lookup_forwards,
+                    "lookup_accepted": c.lookup_accepted,
                     "acceptance": (c.accepted / c.proposed) if c.proposed else None,
                     "depth_summary": getattr(provider, "last_depth_summary", None),
                 })
@@ -134,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not exact:
                     print(f"  DIVERGENCE ar={ar_ids[:16]} spec={spec_ids[:16]}", flush=True)
     finally:
-        gen.close()
+        llm.close()
 
     def agg(gen_key: str, decode_key: str) -> dict[str, Any]:
         n = sum(r[gen_key] for r in rows)
@@ -159,34 +150,41 @@ def main(argv: list[str] | None = None) -> int:
     committed = sum(r["committed"] for r in rows)
 
     prov = collect_artifact_provenance(
-        repo_root=REPO_ROOT, configured_backend="hip_gfx1151", resolved_backend="hip_gfx1151",
-        target_arch="gfx1151", model_path=str(args.model), quant="gguf_q4_k_m", kv_dtype="f16/f16",
-        command=[str(Path(__file__).relative_to(REPO_ROOT)), *sys.argv[1:]],
-        timing_protocol="post-prefill decode wall; output transitions; per-cycle logits readback sync",
-        repetitions=args.repeats,
+        repo_root=REPO_ROOT, resolved_backend=backend,
+        model_path=str(args.model), quant=quant, kv_dtype="bf16",
+        command=[str(Path(__file__).relative_to(REPO_ROOT)), *(sys.argv[1:] if argv is None else argv)],
+        timing_protocol="post-prefill decode wall; output transitions; per-cycle result readback sync",
+        warmups=1, repetitions=args.repeats,
     )
+    # Scope the historical comparison, never the engine's dispatch.
+    comparable = (backend == 'hip_gfx1151' and args.model == parser.get_default('model')
+                  and args.draft == parser.get_default('draft') and args.suite == DEFAULT_SUITE
+                  and not args.max_prompts and args.max_tokens == 512)
     artifact = {
         "schema": 1,
         "kind": "muse_glimmer_hipengine_dflash_mtpbench",
         "status": "diagnostic",
         "performance_claim": False,
         "date": time.strftime("%Y-%m-%d"),
-        "hardware": "Radeon 8060S / gfx1151 (Ryzen AI MAX+ PRO 395, 128 GiB unified)",
+        "hardware": f"{prov['device_name']} / {backend}",
+        "execution_profile": profile,
+        "max_context": args.max_context,
         "model_path": str(args.model),
         "draft_path": str(args.draft),
         "suite": str(args.suite),
         "max_tokens": args.max_tokens,
-        "candidate_budget": args.candidate_budget,
+        "candidate_budget": provider.candidate_budget,
         "adaptive_depth": not args.no_adaptive_depth,
         "repeats": args.repeats,
         "provenance": prov,
-        "gate_b_target_tok_s": 21.300,
+        "gate_b_target_tok_s": 21.300 if comparable else None,
         "exactness_all": exact_all,
         "ar_summary": ar_summary,
         "dflash_summary": spec_summary,
         "speedup_vs_ar": (spec_summary["decode_tok_s"] / ar_summary["decode_tok_s"])
             if ar_summary["decode_tok_s"] else None,
-        "beats_gate_b": (spec_summary["transition_normalized_tok_s"] or 0) > 21.300,
+        "beats_gate_b": (exact_all and (spec_summary["transition_normalized_tok_s"] or 0) > 21.300)
+            if comparable else None,
         "economics": {
             "proposed": proposed, "accepted": accepted,
             "acceptance": (accepted / proposed) if proposed else None,
@@ -197,11 +195,10 @@ def main(argv: list[str] | None = None) -> int:
         "timing_boundary": {
             "decode_tok_s": "sum(generated tokens) / sum(post-prefill decode wall)",
             "transition_normalized_tok_s": "(sum(generated) - requests) / sum(decode wall); mirrors llama.cpp (predicted_n-1)/predicted_ms",
-            "sync": "each verify/decode cycle ends in a device-to-host logits readback",
+            "sync": "each verify/decode cycle ends in a device-to-host result readback",
         },
         "notes": [
-            "Gate B: hipEngine DFlash must beat llama.cpp draft-dflash 21.300 tok/s "
-            "(transition-normalized) with exact greedy ID equality vs true AR.",
+            "The historical Gate B baseline is not a comparator for other devices or checkpoints.",
             "Diagnostic until a retained rollup attaches the correctness gate + provenance.",
         ],
     }
