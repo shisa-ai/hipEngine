@@ -23,7 +23,13 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
   up experts, Q6_K / Q5_K down experts, Q8_0 dense weights, IQ4_NL token
   embedding, Q6_K output head
 - shard 2: the n-gram table only (`per_layer_token_embd.weight`, IQ4_NL)
-- optional: a Q8 MTP head and a BF16 vision encoder
+- optional: a Q8 MTP head or, on `gfx1100`, a matching DFlash2 GGUF
+- optional: a BF16 vision encoder (untested for this model)
+
+For DFlash2 on `gfx1100`, pass `speculative_provider="qwen4_exp_dflash2"`
+and `draft_model` pointing to the draft GGUF when creating `LLM`. Use
+`--speculative-provider qwen4_exp_dflash2 --draft-model /path/to/draft.gguf`
+with `hipengine serve`. Muse Glimmer uses a different provider (`dflash`).
 
 Auto selection resolves this artifact to the plan key
 `gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of

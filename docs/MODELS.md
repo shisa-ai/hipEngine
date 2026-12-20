@@ -34,9 +34,9 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | --- | --- | :---: | :---: | :---: | --- |
 | Qwen3.x Dense | 0.8B: GGUF `Q4_K_M`, `Q8_0`, `Q4_1`, `UD-Q4_K_XL`<br>27B (Qwen3.6 / Qwen3.8): GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/65ca473/Qwen3.8-27B-Q4_K_M.gguf); Qwen3.8-27B `Q4_K_S` on `gfx1151` | Yes | Yes | — | [GGUF](reference/GGUF.md) |
 | Qwen3.8 Dense, dynamic GGUF | 27B: `UD-Q4_K_M`, `UD-Q4_K_S` | RX 7900 XTX tested; W7900 refresh pending | Not covered by the integration packet | — | [Dynamic-GGUF integration](campaigns/UD-MAIN-INTEGRATION.md) |
-| Qwen3.x MoE | 35B-A3B: GGUF `Q4_K_M`, `Q4_K_S`, `UD-Q3_K_M`, `UD-Q4_K_M`<br>35B-A3B: [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | Yes | Yes | — | [GGUF](reference/GGUF.md) |
+| Qwen3.6 MoE | 35B-A3B: GGUF `Q4_K_M`, `Q4_K_S`, `UD-Q3_K_M`, `UD-Q4_K_M`<br>35B-A3B: [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | Yes | Yes | — | [GGUF](reference/GGUF.md) |
 | Qwen3.8 Flash-Next | 125B-A6B + sparse per-layer embeddings: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Text, sparse attention, opt-in MTP, 32K served context, four-request serving; image/video up to 1K | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
-| Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head | Text, chat and explicit MTP on W7900 | Text, chat and explicit MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
+| Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head or DFlash2 GGUF | Text, chat and explicit MTP on W7900; DFlash2 registered | Text, chat and explicit MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
 | Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
 | Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |

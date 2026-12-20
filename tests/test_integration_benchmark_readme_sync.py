@@ -188,7 +188,13 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     models = (repo_root / "docs/MODELS.md").read_text(encoding="utf-8")
     assert "[model support reference](docs/MODELS.md)" in readme
     model_section = readme.split("## Supported models", 1)[1].split("## Performance highlights", 1)[0]
-    assert not any(line.startswith("|") for line in model_section.splitlines())
+    assert [line for line in model_section.splitlines() if line.startswith("| Model |")] == [
+        "| Model | Weight formats | Hardware |",
+        "| Model | Task | Weight formats | Hardware |",
+    ]
+    _assert_markdown_tables_are_rectangular(model_section)
+    for arch in ("gfx1100", "gfx1151", "sm_120a"):
+        assert f"- `{arch}`:" in model_section
     assert readme.count("| KV configuration |") == 1
     for model_url in (
         "https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed",
@@ -220,7 +226,7 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
         assert retired_phrase not in readme
     project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     assert f"**Current release: v{project['project']['version']}.**" in readme
-    assert "NVIDIA Blackwell (`sm_120a`)" in readme
+    assert "`sm_120a`: NVIDIA Blackwell" in model_section
     assert "[GGUF](docs/reference/GGUF.md) for the\nbroader model and quantization ecosystem" in readme
     for internal_phrase in ("source-pinned", "physical c8", "packet reaches"):
         assert internal_phrase not in readme

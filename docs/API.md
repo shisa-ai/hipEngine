@@ -498,7 +498,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 
 | Target | What to pass | Request limits |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards, optional Q8 MTP head | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2` on `gfx1100` only) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |

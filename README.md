@@ -4,7 +4,7 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.10.0.** Run NemoChonk with images and tools on Strix Halo,
+**Current release: v0.10.0.** Run Mistral 5 Nano (NemoChonk) with images and tools on Strix Halo,
 use Muse Glimmer 1.5, and process long prompts faster on selected Qwen and Gemma models.
 See the [release notes](CHANGELOG.md#v0100---2026-12-20) for scope and limitations.
 
@@ -23,39 +23,60 @@ See the [release notes](CHANGELOG.md#v0100---2026-12-20) for scope and limitatio
   request diagnostics. There is also a simple built-in `chat` interface.
 - **Correct output first, then speed.** hipEngine checks optimized kernels
   against reference results and tests model quality when arithmetic changes.
+  We keep [unfused kernels](docs/KERNELS.md) as fallbacks and publish
+  [experiment results](benchmarks/EXPERIMENTS.md) and [full worklogs](worklog/entries/)
+  for our optimizations.
 
 ## Supported models
 
-- **Language models:** [Qwen4-35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md),
-  Qwen3.5/3.6/3.8 dense and mixture-of-experts models, Qwen3.8 Flash-Next,
-  [Hy4 Flash](docs/API.md#hy4-flash-text-inference) with SSD-backed lookup,
-  [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md), dense Llama
-  safetensors, [Muse Glimmer 30B and 1.5](docs/API.md#muse-glimmer-15),
-  [NemoChonk Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md), Ornith 1.5,
-  [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md),
-  [Laguna S 2.1](docs/campaigns/LAGUNA.md), and
-  [Maple-Preview](docs/campaigns/MAPLE.md).
-- **Image input:** [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer
-  use separate vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo)
-  includes vision weights. Flash-Next also accepts short video inputs.
-- **Document understanding:** [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) for full-page
-  OCR and [EVIE 4.5B / 8B](docs/model-cards/MODEL-EVIE.md) for visual document retrieval.
-- **Speech:** [VibeVoice ASR](docs/model-cards/MODEL-VIBEVOICE-ASR.md) for transcription
-  (early support) and [VibeVoice TTS](docs/model-cards/MODEL-VIBEVOICE-TTS.md) for synthesis
-  (experimental). [Moonshine ASR](docs/model-cards/MOONSHINE.md) has an internal runtime;
-  public audio API support is planned.
-- **Music generation:** [YuE2](docs/model-cards/MODEL-YUE2.md) for songs from lyrics
-  and a style prompt, through `LLM.generate_song()` or `POST /v1/audio/songs`
-  (early support).
-- **Time-series forecasting:** [TimesFM 2.5](docs/model-cards/MODEL-TIMESFM.md) and
-  [TimesFM 3.0](docs/model-cards/MODEL-TIMESFM3.md).
+These tables show representative weight formats. See the [model support reference](docs/MODELS.md)
+for exact checkpoints, additional quantizations and GPU-specific feature limits.
 
-See the [model support reference](docs/MODELS.md) for exact checkpoints,
-GGUF quantizations, ParoQuant, MLX, and safetensors formats, plus hardware
-and API limits. Qwen3.8-27B GGUF `Q4_K_M` is the dense model to start with
-on either AMD backend. Most other modalities are tested on Strix Halo.
-NVIDIA Blackwell (`sm_120a`) support is limited to Maple's Python API, which
-you load explicitly with `backend="cuda_sm120a"`.
+### Language models
+
+| Model | Weight formats | Hardware |
+| --- | --- | --- |
+| [Qwen4 35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
+| Qwen3.8 Flash-Next 125B-A6B | GGUF `UD-Q4_K_XL` | `gfx1151` |
+| Qwen3.6 35B-A3B | GGUF `Q4_K_M`, `UD-Q4_K_M`; ParoQuant W4 | `gfx1100`, `gfx1151` |
+| Qwen3.6 / 3.8 27B | GGUF `Q4_K_M` | `gfx1100`, `gfx1151` |
+| Qwen3.5 0.8B | GGUF `Q4_K_M`, `Q8_0` | `gfx1100`, `gfx1151` |
+| [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
+| [Hy4 Flash](docs/API.md#hy4-flash-text-inference) (requires SSD) | GGUF `Q4_K_M` | `gfx1151` |
+| [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF `UD-Q4_K_M` with NVFP4 experts | `gfx1100`, `gfx1151` |
+| [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF `Q4_K_M` | `gfx1151` |
+| [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | BF16 safetensors | `gfx1100`, `gfx1151` (untested) |
+| [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | 2-bit MLX | `gfx1100`, `gfx1151`, `sm_120a` |
+| [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
+| [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF `Q4_K_M` | `gfx1151` |
+| [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | BF16 + MXFP4 safetensors | `gfx1151` |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | `gfx1151` |
+
+For images, [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer need separate
+vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
+[Flash-Next](docs/API.md#qwen4exp-bounded-multimodal-chat) also accepts short videos.
+
+### Other models
+
+| Model | Task | Weight formats | Hardware |
+| --- | --- | --- | --- |
+| [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) | Page OCR | BF16 safetensors | `gfx1100`, `gfx1151` |
+| [EVIE 4.5B / 8B](docs/model-cards/MODEL-EVIE.md) | Document retrieval | FP32, FP16 safetensors | `gfx1151` |
+| [VibeVoice ASR](docs/model-cards/MODEL-VIBEVOICE-ASR.md) | Transcription (early support) | BF16 safetensors, GGUF `Q4_K_M` | `gfx1151` |
+| [VibeVoice TTS](docs/model-cards/MODEL-VIBEVOICE-TTS.md) | Speech synthesis (experimental) | BF16 safetensors | `gfx1151` |
+| [YuE2](docs/model-cards/MODEL-YUE2.md) | Music generation (early support) | BF16 safetensors | `gfx1100`, `gfx1151` |
+| [TimesFM 2.5 200M](docs/model-cards/MODEL-TIMESFM.md) | Forecasting | FP32 safetensors | `gfx1151` |
+| [TimesFM 3.0 500M](docs/model-cards/MODEL-TIMESFM3.md) | Forecasting | FP16, FP32 safetensors | `gfx1151` |
+
+### Hardware key
+
+- `gfx1100`: AMD Radeon Pro W7900 and RX 7900 XTX.
+- `gfx1151`: AMD Strix Halo (Radeon 8060S).
+- `sm_120a`: NVIDIA Blackwell, Maple only. Use the Python API with `backend="cuda_sm120a"`.
+
+### Choosing a checkpoint
+
+For a dense model on either AMD backend, start with Qwen3.8-27B GGUF `Q4_K_M`.
 
 An independent [survey of Qwen3.8-27B implementations on Strix Halo](docs/campaigns/QWEN38-STRIX-HALO-EXTERNAL-SURVEY.md)
 compares hipEngine against other engines on a single [Framework Desktop](https://frame.work/desktop) host.
