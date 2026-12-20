@@ -3631,17 +3631,21 @@ __device__ __forceinline__ void gr_fused_grid_barrier(
     const unsigned int prior = __hip_atomic_fetch_add(
         &barrier[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     if (prior + 1u == gridDim.x) {
+      (void)__hip_atomic_load(&barrier[0], __ATOMIC_ACQUIRE,
+                              __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(&barrier[0], 0u, __ATOMIC_RELAXED,
                          __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(&barrier[16], gen + 1u, __ATOMIC_RELEASE,
                          __HIP_MEMORY_SCOPE_AGENT);
     } else {
-      while (__hip_atomic_load(&barrier[16], __ATOMIC_ACQUIRE,
+      while (__hip_atomic_load(&barrier[16], __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT) == gen) {
 #if defined(__gfx1100__) || defined(__gfx1151__)
         __builtin_amdgcn_s_sleep(1);
 #endif
       }
+      (void)__hip_atomic_load(&barrier[16], __ATOMIC_ACQUIRE,
+                              __HIP_MEMORY_SCOPE_AGENT);
     }
     gen += 1u;
   }
@@ -3660,7 +3664,7 @@ void qwen4_exp_gr_decode_fused_kernel(
     float* __restrict__ mixed_out, unsigned int* __restrict__ barrier) {
   const int tid = threadIdx.x;
   unsigned int gen = 0;
-  if (tid == 0) gen = atomicAdd(&barrier[16], 0u);
+  if (tid == 0) gen = __hip_atomic_load(&barrier[16], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   for (int group = blockIdx.x; group < 4 * ROWS; group += gridDim.x) {
     gr_fused_write_norm_group<BlockT>(
         residual, block, logits, next, norm_weight, normalized, eps, group, tid);

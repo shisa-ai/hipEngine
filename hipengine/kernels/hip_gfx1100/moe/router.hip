@@ -154,9 +154,12 @@ void qwen35_router_logits_bf16_f32w_wave0_tree_anyorder_kernel(
     int64_t hidden_size,
     int64_t num_experts) {
   if (threadIdx.x == 0) {
-    while (atomicAdd(completion_counter + 1, 0) == 0) {
+    while (__hip_atomic_load(completion_counter + 1, __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) == 0) {
       __builtin_amdgcn_s_sleep(1);
     }
+    (void)__hip_atomic_load(completion_counter + 1, __ATOMIC_ACQUIRE,
+                            __HIP_MEMORY_SCOPE_AGENT);
     const int prior = atomicAdd(completion_counter + 2, 1);
     if (prior + 1 == num_experts) {
       atomicExch(completion_counter + 2, 0);

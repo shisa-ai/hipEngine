@@ -1145,11 +1145,13 @@ __global__ void gemv_awq_dual_pack8_transposed_rotate_staged_kernel(
   }
 
   if (tid == 0) {
-    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    while (__hip_atomic_load(&barrier[1], __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) < barrier_ready_value) {
     }
+    (void)__hip_atomic_load(&barrier[1], __ATOMIC_ACQUIRE,
+                            __HIP_MEMORY_SCOPE_AGENT);
   }
   __syncthreads();
-  __threadfence();
 
   const bool use_b = global_pack >= out_packed_a;
   const int64_t local_pack = use_b ? (global_pack - out_packed_a) : global_pack;
@@ -1455,11 +1457,13 @@ __global__ void gemv_awq_selected_dual_pack8_strided_rotate_staged_kernel(
   }
 
   if (tid == 0) {
-    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    while (__hip_atomic_load(&barrier[1], __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) < barrier_ready_value) {
     }
+    (void)__hip_atomic_load(&barrier[1], __ATOMIC_ACQUIRE,
+                            __HIP_MEMORY_SCOPE_AGENT);
   }
   __syncthreads();
-  __threadfence();
 
   const int64_t gemv_bid = bid - rotate_blocks;
   const int64_t row = gemv_bid / out_packed_total;
@@ -1764,11 +1768,13 @@ __global__ void gemv_awq_selected_pack8_silu_rotate_staged_kernel(
   }
 
   if (tid == 0) {
-    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    while (__hip_atomic_load(&barrier[1], __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) < barrier_ready_value) {
     }
+    (void)__hip_atomic_load(&barrier[1], __ATOMIC_ACQUIRE,
+                            __HIP_MEMORY_SCOPE_AGENT);
   }
   __syncthreads();
-  __threadfence();
 
   if (pack_or_group >= out_packed) return;
   const int64_t out_pack = pack_or_group;
