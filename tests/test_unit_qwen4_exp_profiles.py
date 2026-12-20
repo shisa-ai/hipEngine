@@ -454,6 +454,8 @@ def test_historical_q4km_binder_structure_not_qualification(
     assert os.environ["HIPENGINE_QWEN4_EXP_GROUPED_ROW4_PREFILL"] == "stale"
     assert production_generator.q4_bundle_prefill is True
     assert fake_runner.q4_bundle_prefill is True
+    assert production_generator.iq_grouped_prefill_enabled is True
+    assert fake_runner.iq_grouped_prefill_enabled is True
     assert "HIPENGINE_QWEN4_EXP_Q4_BUNDLE_PREFILL" not in os.environ
     assert production_generator.q4_pair_prefill is True
     assert fake_runner.q4_pair_prefill is True
@@ -665,6 +667,7 @@ def test_historical_q4km_binder_structure_not_qualification(
     assert strict_generator.q5k_row4_prefill is False
     assert os.environ["HIPENGINE_QWEN4_EXP_GROUPED_ROW4_PREFILL"] == "stale"
     assert strict_generator.q4_bundle_prefill is False
+    assert strict_generator.iq_grouped_prefill_enabled is False
     assert "HIPENGINE_QWEN4_EXP_Q4_BUNDLE_PREFILL" not in os.environ
     assert strict_generator.q4_pair_prefill is False
     assert "HIPENGINE_QWEN4_EXP_Q4_PAIR_PREFILL" not in os.environ
@@ -1962,3 +1965,56 @@ def test_strict_binder_clears_caller_set_composition_selectors(
     assert owner.qsa_wmma_enabled is False
     assert owner.runner.qsa_wmma_enabled is False
     assert os.environ["HIPENGINE_QWEN4_EXP_QSA_WMMA"] == "1"
+
+def test_iq_grouped_gate_up_key_is_registry_driven_and_production_only() -> None:
+    from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_iq_grouped_gate_up_key
+
+    register_gfx1151_kernels(replace=True)
+    key = _qwen4_exp_iq_grouped_gate_up_key(
+        backend="hip_gfx1151",
+        gate_quant="gguf_iq4_xs",
+        up_quant="gguf_iq4_xs",
+        rows=16,
+        in_features=2048,
+        out_features=512,
+        experts=256,
+        published=True,
+    )
+    assert key is not None
+    assert (key.backend, key.layer, key.quant, key.variant) == (
+        "hip_gfx1151",
+        "moe_linear",
+        "gguf_iq4_xs",
+        "selected_dual_grouped_prefill_compact_bf16_bf16_out",
+    )
+    assert _qwen4_exp_iq_grouped_gate_up_key(
+        backend="hip_gfx1151",
+        gate_quant="gguf_iq4_xs",
+        up_quant="gguf_iq4_xs",
+        rows=16,
+        in_features=2048,
+        out_features=512,
+        experts=256,
+        published=False,
+    ) is None
+    assert _qwen4_exp_iq_grouped_gate_up_key(
+        backend="hip_gfx1151",
+        gate_quant="gguf_q4_k",
+        up_quant="gguf_q4_k",
+        rows=16,
+        in_features=2048,
+        out_features=512,
+        experts=256,
+        published=True,
+    ) is None
+    assert _qwen4_exp_iq_grouped_gate_up_key(
+        backend="hip_gfx1151",
+        gate_quant="gguf_iq4_xs",
+        up_quant="gguf_iq4_xs",
+        rows=15,
+        in_features=2048,
+        out_features=512,
+        experts=256,
+        published=True,
+    ) is None
+

@@ -1995,6 +1995,7 @@ def _bind(
     # out4 owner, and a diagnostic arm pins the strict base on its own runner.
     generator.q4_out4 = True
     generator.q4_bundle_prefill = production
+    generator.iq_grouped_prefill_enabled = production
     generator.q4_pair_prefill = production
     from hipengine.runtime.qwen4_exp_runner import ExpertGridPolicy, RawPrefillPolicy
     checked_q8 = any(
@@ -2091,6 +2092,7 @@ def _bind(
         runner.q4_exact_grouped_all = True
         runner.q4_out4 = True
         runner.q4_bundle_prefill = production
+        runner.iq_grouped_prefill_enabled = production
         runner.q4_pair_prefill = production
         runner.raw_prefill_policy = generator.raw_prefill_policy
         runner.expert_grid_policy = generator.expert_grid_policy

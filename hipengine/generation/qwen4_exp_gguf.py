@@ -253,6 +253,7 @@ class Qwen4ExpGGUFTextGenerator:
         self.q4_exact_grouped_all = True
         self.q4_out4 = True
         self.q4_bundle_prefill = False
+        self.iq_grouped_prefill_enabled = False
         self.q4_pair_prefill = False
         self.q8_wave_scale_prefill = False
         self.gr_wave_scale = False
@@ -1103,6 +1104,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.q8_dense_wide_policy = getattr(
         generator, "q8_dense_wide_policy", None)
     runner.q4_bundle_prefill = bool(getattr(generator, "q4_bundle_prefill", False))
+    runner.iq_grouped_prefill_enabled = bool(getattr(generator, "iq_grouped_prefill_enabled", False))
     runner.q4_pair_prefill = bool(getattr(generator, "q4_pair_prefill", False))
     runner.q8_wave_scale_prefill = bool(getattr(generator, "q8_wave_scale_prefill", False))
     runner.verify_gr_decode_rows = bool(getattr(generator, "verify_gr_decode_rows", False))

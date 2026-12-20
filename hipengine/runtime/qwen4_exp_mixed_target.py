@@ -389,6 +389,7 @@ class Qwen4ExpMixedTargetPass:
                         batch, "q4_exact_grouped_all", True),
                     q4_out4=getattr(batch, "q4_out4", True),
                     q4_bundle_prefill=getattr(batch, "q4_bundle_prefill", False),
+                    iq_grouped_prefill_enabled=getattr(batch, "iq_grouped_prefill_enabled", False),
                     q4_pair_prefill=getattr(batch, "q4_pair_prefill", False),
                     q4_dp4a_decode_enabled=getattr(
                         batch, "q4_dp4a_decode_enabled", None),
