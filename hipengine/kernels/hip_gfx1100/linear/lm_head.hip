@@ -20,6 +20,32 @@ __device__ inline bool better_pair(float value, int64_t index, float best_value,
   return value > best_value || (value == best_value && index < best_index);
 }
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax tie-breaking and
+// top-k ordering; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 __global__ void lm_head_fp16_logits_kernel(
     const uint16_t* __restrict__ hidden_bf16,
     const uint16_t* __restrict__ weight_fp16,
@@ -126,13 +152,13 @@ __global__ void argmax_stage1_kernel(
 
   float best_value = -3.4028234663852886e+38F;
   int64_t best_index = INT64_MAX;
-  for (int64_t i = begin + tid; i < end; i += blockDim.x) {
-    const float value = logits[i];
+  auto consume_argmax = [&](int64_t i, float value) {
     if (better_pair(value, i, best_value, best_index)) {
       best_value = value;
       best_index = i;
     }
-  }
+  };
+  scan_strided4(logits, begin + tid, end, blockDim.x, consume_argmax);
   values[tid] = best_value;
   indices[tid] = best_index;
   __syncthreads();
@@ -305,14 +331,14 @@ __global__ void argmax_rows_stage1_i32_kernel(
 
   float best_value = -3.4028234663852886e+38F;
   int32_t best_index = INT32_MAX;
-  for (int64_t i = begin + tid; i < end; i += blockDim.x) {
-    const float value = logits[logits_base + i];
+  auto consume_argmax = [&](int64_t i, float value) {
     const int32_t index = static_cast<int32_t>(i);
     if (better_pair_i32(value, index, best_value, best_index)) {
       best_value = value;
       best_index = index;
     }
-  }
+  };
+  scan_strided4(logits + logits_base, begin + tid, end, blockDim.x, consume_argmax);
   values[tid] = best_value;
   indices[tid] = best_index;
   __syncthreads();
@@ -417,9 +443,10 @@ __global__ void topk_rows_i32_kernel(
     local_indices[pos] = INT32_MAX;
   }
   const int64_t base = row * vocab_size;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    insert_topk_pair(logits[base + i], static_cast<int32_t>(i), local_values, local_indices, top_k);
-  }
+  auto consume_topk = [&](int64_t i, float value) {
+    insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_k);
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_topk);
   for (int pos = 0; pos < top_k; ++pos) {
     const int64_t off = static_cast<int64_t>(tid) * top_k + pos;
     shared_values[off] = local_values[pos];
@@ -944,13 +971,13 @@ __global__ void batch_argmax_stage1_kernel(
 
   float best_value = -3.4028234663852886e+38F;
   int64_t best_index = INT64_MAX;
-  for (int64_t i = begin + tid; i < end; i += blockDim.x) {
-    const float value = row_logits[i];
+  auto consume_argmax = [&](int64_t i, float value) {
     if (better_pair(value, i, best_value, best_index)) {
       best_value = value;
       best_index = i;
     }
-  }
+  };
+  scan_strided4(row_logits, begin + tid, end, blockDim.x, consume_argmax);
   values[tid] = best_value;
   indices[tid] = best_index;
   __syncthreads();

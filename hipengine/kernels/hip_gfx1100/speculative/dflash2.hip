@@ -12,6 +12,32 @@
 
 namespace {
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax/top-k tie-breaking
+// and per-thread FP accumulation; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 __device__ inline float bf16_bits_to_float(uint16_t value) {
   union {
     uint32_t u32;
@@ -161,9 +187,8 @@ __global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
     values[j] = empty;
     ids[j] = INT32_MAX;
   }
-  for (int64_t i = tid; i < vocab_size; i += 256) {
-    const float v = logits[row * vocab_size + i];
-    if (!(v > values[15])) continue;
+  auto consume_top16 = [&](int64_t i, float v) {
+    if (!(v > values[15])) return;
 #pragma unroll
     for (int j = 15; j > 0; --j) {
       if (v > values[j]) {
@@ -176,7 +201,8 @@ __global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
       values[0] = v;
       ids[0] = static_cast<int>(i);
     }
-  }
+  };
+  scan_strided4(logits + row * vocab_size, tid, vocab_size, 256, consume_top16);
   __shared__ float wave_values[16][8];
   __shared__ int wave_ids[16][8];
   for (int rank = 0; rank < 16; ++rank) {
@@ -224,9 +250,10 @@ __global__ void dflash2_top16_rows_kernel(
     local_indices[pos] = INT32_MAX;
   }
   const int64_t base = row * vocab_size;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    dflash2_insert_topk_pair(logits[base + i], static_cast<int32_t>(i), local_values, local_indices, top_k);
-  }
+  auto consume_topk = [&](int64_t i, float value) {
+    dflash2_insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_k);
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_topk);
   for (int pos = 0; pos < top_k; ++pos) {
     const int64_t off = static_cast<int64_t>(tid) * top_k + pos;
     shared_values[off] = local_values[pos];

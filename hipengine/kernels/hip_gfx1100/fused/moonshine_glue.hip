@@ -7,6 +7,32 @@ namespace {
 
 using half_t = _Float16;
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax/top-k tie-breaking
+// and per-thread FP accumulation; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 __device__ inline half_t moonshine_rotate_value(
     const half_t* source,
     int64_t head_offset,
@@ -37,13 +63,14 @@ __global__ void moonshine_argmax_fp16_kernel(
   __shared__ int64_t indices[256];
   float best_value = -3.4028234663852886e38f;
   int64_t best_index = vocab_size;
-  for (int64_t index = threadIdx.x; index < vocab_size; index += blockDim.x) {
-    const float value = static_cast<float>(logits[index]);
+  auto consume_argmax = [&](int64_t index, half_t raw_value) {
+    const float value = static_cast<float>(raw_value);
     if (value > best_value || (value == best_value && index < best_index)) {
       best_value = value;
       best_index = index;
     }
-  }
+  };
+  scan_strided4(logits, threadIdx.x, vocab_size, blockDim.x, consume_argmax);
   values[threadIdx.x] = best_value;
   indices[threadIdx.x] = best_index;
   __syncthreads();

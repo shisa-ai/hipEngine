@@ -31,6 +31,32 @@ namespace {
 
 constexpr float kNegInf = -3.4028234663852886e+38F;
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax/top-k tie-breaking
+// and per-thread FP accumulation; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 // Draws are supplied by the caller as a per-request block of ``rows + 1``
 // uniforms and consumed in walk order: one per acceptance test, then one for
 // the residual or bonus sample. The request's own sampler stream produces them
@@ -77,15 +103,16 @@ __global__ void sampled_accept_row_stats_kernel(
   const int64_t base = row * vocab_size;
 
   float local_max = kNegInf;
-  for (int64_t index = threadIdx.x; index < vocab_size; index += blockDim.x) {
-    const float value = processed_logits[base + index];
+  auto consume_max = [&](int64_t index, float value) {
+    (void)index;
     if (isfinite(value)) {
       const float scaled = value * inv_temperature;
       if (scaled > local_max) {
         local_max = scaled;
       }
     }
-  }
+  };
+  scan_strided4(processed_logits + base, threadIdx.x, vocab_size, blockDim.x, consume_max);
   __shared__ float shared_max[256];
   shared_max[threadIdx.x] = local_max;
   __syncthreads();
@@ -101,12 +128,13 @@ __global__ void sampled_accept_row_stats_kernel(
   const float maximum = shared_max[0];
 
   float local_sum = 0.0f;
-  for (int64_t index = threadIdx.x; index < vocab_size; index += blockDim.x) {
-    const float value = processed_logits[base + index];
+  auto consume_sum = [&](int64_t index, float value) {
+    (void)index;
     if (isfinite(value)) {
       local_sum += expf(value * inv_temperature - maximum);
     }
-  }
+  };
+  scan_strided4(processed_logits + base, threadIdx.x, vocab_size, blockDim.x, consume_sum);
   __shared__ float shared_sum[256];
   shared_sum[threadIdx.x] = local_sum;
   __syncthreads();

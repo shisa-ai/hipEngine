@@ -21,6 +21,32 @@
 
 namespace {
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax/top-k tie-breaking
+// and per-thread FP accumulation; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 __device__ inline float bf16_to_f32(uint16_t value) {
   union {
     uint32_t u32;
@@ -1276,13 +1302,14 @@ __global__ void nemochonk_argmax_f32_kernel(const float* logits, int32_t* out,
   const float* src = logits + static_cast<int64_t>(row) * vocab_size;
   float best = -INFINITY;
   int best_idx = 0;
-  for (int i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = src[i];
-    if (value > best || (value == best && i < best_idx)) {
+  auto consume_argmax = [&](int64_t i, float value) {
+    const int index = static_cast<int>(i);
+    if (value > best || (value == best && index < best_idx)) {
       best = value;
-      best_idx = i;
+      best_idx = index;
     }
-  }
+  };
+  scan_strided4(src, tid, vocab_size, blockDim.x, consume_argmax);
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
     const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
     const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
@@ -1328,13 +1355,14 @@ __global__ void nemochonk_argmax_partial_f32_kernel(
   const float* src = logits + static_cast<int64_t>(row) * vocab_size;
   float best = -INFINITY;
   int best_idx = 0;
-  for (int i = begin + tid; i < end; i += blockDim.x) {
-    const float value = src[i];
-    if (value > best || (value == best && i < best_idx)) {
+  auto consume_argmax = [&](int64_t i, float value) {
+    const int index = static_cast<int>(i);
+    if (value > best || (value == best && index < best_idx)) {
       best = value;
-      best_idx = i;
+      best_idx = index;
     }
-  }
+  };
+  scan_strided4(src, begin + tid, end, blockDim.x, consume_argmax);
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
     const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
     const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
@@ -4056,13 +4084,15 @@ __global__ void nemochonk_screen_seed_kernel(
   __shared__ int32_t sid[256];
   float best = -INFINITY;
   int32_t best_id = INT32_MAX;
-  for (int i = begin + tid; i < end; i += 256) {
-    const float value = coarse[static_cast<size_t>(row) * vocab + i];
-    if (value > best || (value == best && i < best_id)) {
+  auto consume_seed = [&](int64_t i, float value) {
+    const int32_t index = static_cast<int32_t>(i);
+    if (value > best || (value == best && index < best_id)) {
       best = value;
-      best_id = i;
+      best_id = index;
     }
-  }
+  };
+  scan_strided4(
+      coarse + static_cast<size_t>(row) * vocab, begin + tid, end, 256, consume_seed);
   sval[tid] = best;
   sid[tid] = best_id;
   __syncthreads();

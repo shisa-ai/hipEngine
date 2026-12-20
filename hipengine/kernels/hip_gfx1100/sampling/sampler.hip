@@ -12,6 +12,32 @@ namespace {
 constexpr int kMaxSamplerTopK = 64;
 constexpr float kNegInf = -3.4028234663852886e+38F;
 
+// Issue four independent block-strided loads before running the body in the
+// original index order.  The ordered body preserves argmax tie-breaking and
+// per-thread FP accumulation; only the loads are batched.
+template <typename Value, typename Body>
+__device__ inline void scan_strided4(
+    const Value* __restrict__ row,
+    int64_t begin,
+    int64_t end,
+    int64_t stride,
+    Body&& body) {
+  int64_t i = begin;
+  for (; i + 3 * stride < end; i += 4 * stride) {
+    const Value x0 = row[i];
+    const Value x1 = row[i + stride];
+    const Value x2 = row[i + 2 * stride];
+    const Value x3 = row[i + 3 * stride];
+    body(i, x0);
+    body(i + stride, x1);
+    body(i + 2 * stride, x2);
+    body(i + 3 * stride, x3);
+  }
+  for (; i < end; i += stride) {
+    body(i, row[i]);
+  }
+}
+
 __device__ inline bool better_pair_i32(float value, int32_t index, float best_value, int32_t best_index) {
   return value > best_value || (value == best_value && index < best_index);
 }
@@ -128,12 +154,12 @@ __global__ void sampler_topk_temperature_rows_i32_kernel(
     local_indices[pos] = INT32_MAX;
   }
 
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[logits_base + i];
+  auto consume_topk = [&](int64_t i, float value) {
     if (isfinite(value)) {
       insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_count);
     }
-  }
+  };
+  scan_strided4(logits + logits_base, tid, vocab_size, blockDim.x, consume_topk);
 
   for (int pos = 0; pos < top_count; ++pos) {
     const int64_t off = static_cast<int64_t>(tid) * top_k + pos;
@@ -335,13 +361,13 @@ __global__ void sampler_temperature_rows_i32_kernel(
 
   float local_max = kNegInf;
   int32_t local_index = INT32_MAX;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[logits_base + i];
+  auto consume_argmax = [&](int64_t i, float value) {
     if (isfinite(value) && better_pair_i32(value, static_cast<int32_t>(i), local_max, local_index)) {
       local_max = value;
       local_index = static_cast<int32_t>(i);
     }
-  }
+  };
+  scan_strided4(logits + logits_base, tid, vocab_size, blockDim.x, consume_argmax);
   shared_values[tid] = local_max;
   shared_indices[tid] = local_index;
   __syncthreads();
@@ -379,12 +405,13 @@ __global__ void sampler_temperature_rows_i32_kernel(
   }
 
   float local_sum = 0.0f;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[logits_base + i];
+  auto consume_sum = [&](int64_t i, float value) {
+    (void)i;
     if (isfinite(value)) {
       local_sum += expf(value / temperature - row_max / temperature);
     }
-  }
+  };
+  scan_strided4(logits + logits_base, tid, vocab_size, blockDim.x, consume_sum);
   shared_values[tid] = local_sum;
   __syncthreads();
   for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -460,12 +487,12 @@ __global__ void sampler_temperature_top_logprobs_rows_i32_kernel(
     local_values[pos] = kNegInf;
     local_indices[pos] = INT32_MAX;
   }
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[base + i];
+  auto consume_topk = [&](int64_t i, float value) {
     if (isfinite(value)) {
       insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_count);
     }
-  }
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_topk);
   for (int pos = 0; pos < top_count; ++pos) {
     const int64_t off = static_cast<int64_t>(tid) * top_count + pos;
     shared_values[off] = local_values[pos];
@@ -517,12 +544,13 @@ __global__ void sampler_temperature_top_logprobs_rows_i32_kernel(
 
   const float max_scaled = shared_values[0] / temperature;
   float local_sum = 0.0f;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[base + i];
+  auto consume_sum = [&](int64_t i, float value) {
+    (void)i;
     if (isfinite(value)) {
       local_sum += expf(value / temperature - max_scaled);
     }
-  }
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_sum);
   shared_sums[tid] = local_sum;
   __syncthreads();
   for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -566,15 +594,15 @@ __device__ inline bool find_next_sorted_token(
     int32_t* out_index) {
   float best_value = kNegInf;
   int32_t best_index = INT32_MAX;
-  for (int64_t i = 0; i < vocab_size; ++i) {
-    const float value = logits[base + i];
+  auto consume_next = [&](int64_t i, float value) {
     const int32_t index = static_cast<int32_t>(i);
     if (isfinite(value) && sorted_after_previous(value, index, has_previous, prev_value, prev_index) &&
         better_pair_i32(value, index, best_value, best_index)) {
       best_value = value;
       best_index = index;
     }
-  }
+  };
+  scan_strided4(logits + base, 0, vocab_size, 1, consume_next);
   if (best_index == INT32_MAX) {
     return false;
   }
@@ -614,13 +642,13 @@ __global__ void sampler_top_p_temperature_rows_i32_kernel(
 
   float local_max = kNegInf;
   int32_t local_index = INT32_MAX;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[base + i];
+  auto consume_argmax = [&](int64_t i, float value) {
     if (isfinite(value) && better_pair_i32(value, static_cast<int32_t>(i), local_max, local_index)) {
       local_max = value;
       local_index = static_cast<int32_t>(i);
     }
-  }
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_argmax);
   shared_values[tid] = local_max;
   shared_indices[tid] = local_index;
   __syncthreads();
@@ -667,12 +695,13 @@ __global__ void sampler_top_p_temperature_rows_i32_kernel(
 
   const float max_scaled = row_max / temperature;
   float local_sum = 0.0f;
-  for (int64_t i = tid; i < vocab_size; i += blockDim.x) {
-    const float value = logits[base + i];
+  auto consume_sum = [&](int64_t i, float value) {
+    (void)i;
     if (isfinite(value)) {
       local_sum += expf(value / temperature - max_scaled);
     }
-  }
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_sum);
   shared_values[tid] = local_sum;
   __syncthreads();
   for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -845,10 +874,10 @@ __global__ void sampler_apply_processors_rows_kernel(
     return;
   }
   const int64_t base = row * vocab_size;
-  for (int64_t token = tid; token < vocab_size; token += blockDim.x) {
-    const float value = logits[base + token];
+  auto consume_copy = [&](int64_t token, float value) {
     processed[base + token] = isfinite(value) ? value : -INFINITY;
-  }
+  };
+  scan_strided4(logits + base, tid, vocab_size, blockDim.x, consume_copy);
   __syncthreads();
 
   const int32_t bias_begin = bias_offsets[row];
