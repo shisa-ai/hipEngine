@@ -250,7 +250,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     GDN_VERIFY_INPUTS_VARIANT,
     GR_DECODE_FUSED_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
+    GR_DOWN_WMMA_SMALL_M_VARIANT,
     GR_UP_K256_DPP_VARIANT,
+    GR_UP_WMMA_SMALL_M_VARIANT,
     SHARED_DOWN_COMBINE_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
@@ -2470,6 +2472,7 @@ class Qwen4ExpGRScratch:
     runtime: HipRuntime
     closed: bool = False
     barrier: DeviceBuffer | None = None
+    wmma_partial: DeviceBuffer | None = None
 
     @classmethod
     def allocate(
@@ -2486,6 +2489,7 @@ class Qwen4ExpGRScratch:
         active_runtime = runtime or get_hip_runtime()
         buffers: list[DeviceBuffer] = []
         barrier = None
+        wmma_partial = None
         try:
             for elements in (
                 rows * branches * hidden,
@@ -2499,13 +2503,22 @@ class Qwen4ExpGRScratch:
             # word 64 bytes away, zeroed once per scratch lifetime.
             barrier = malloc(256, runtime=active_runtime)
             active_runtime.memset(barrier.ptr, 0, 256)
+            wmma_partial = malloc(
+                GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low_rank * 4,
+                runtime=active_runtime,
+            )
         except Exception:
+            if wmma_partial is not None:
+                free(wmma_partial, runtime=active_runtime)
             if barrier is not None:
                 free(barrier, runtime=active_runtime)
             for buffer in reversed(buffers):
                 free(buffer, runtime=active_runtime)
             raise
-        return cls(*buffers, runtime=active_runtime, barrier=barrier)
+        return cls(
+            *buffers, runtime=active_runtime, barrier=barrier,
+            wmma_partial=wmma_partial,
+        )
 
     def _borrow(self, owner: DeviceBuffer, rows: int, width: int, itemsize: int) -> DeviceBuffer:
         if self.closed:
@@ -2534,6 +2547,7 @@ class Qwen4ExpGRScratch:
                 self.inject_logits,
                 self.mixed,
                 self.barrier,
+                self.wmma_partial,
             )
         ):
             if buffer is not None:
@@ -4076,6 +4090,76 @@ def _run_qwen4_exp_gr_norm_down(
 
 _VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
 _VERIFY_Q5K_GATE = contextvars.ContextVar('verify_q5k_gate', default=False)
+GR_SMALL_M_MAX_ROWS = 8
+GR_SMALL_M_SPLIT_K = 8
+
+
+def _qwen4_exp_gr_small_m_wmma_route(
+    *,
+    rows: int,
+    branches: int,
+    hidden: int,
+    low_rank: int,
+    backend: str,
+    down_quant: str,
+    up_quant: str,
+    inject_quant: str | None,
+    verify_scope: bool,
+    partial_bytes: int,
+) -> tuple[KernelKey | None, KernelKey | None, int]:
+    """Select registered small-M WMMA GR leaves for verify rows 2..8.
+
+    Geometry and row thresholds come from measured gfx1151 operator timings:
+    K256 keeps the exact shared-row DPP up at rows 2 and DPP down through row 4,
+    K320 keeps the pack8 down through row 3, and every other covered shape uses
+    WMMA from row 4 down / row 3 up. Strict verification does not set
+    ``verify_scope`` and therefore keeps its existing fallback path.
+    """
+    if (
+        not verify_scope
+        or not 2 <= rows <= GR_SMALL_M_MAX_ROWS
+        or branches != 4
+        or hidden <= 0
+        or hidden % 16 != 0
+        or low_rank <= 0
+        or low_rank % 32 != 0
+        or down_quant != "gguf_q8_0"
+        or up_quant != "gguf_q8_0"
+        or inject_quant not in (None, "f32")
+    ):
+        return None, None, 0
+    width = branches * hidden
+    if width % 32 != 0:
+        return None, None, 0
+    split_k = GR_SMALL_M_SPLIT_K
+    geometry = (branches, hidden, low_rank)
+    if geometry == (4, 2048, 256):
+        down_min_rows, up_min_rows = 5, 3
+    elif geometry == (4, 2560, 320):
+        down_min_rows, up_min_rows = 4, 2
+    else:
+        down_min_rows, up_min_rows = 4, 3
+    down_key = KernelKey(
+        str(backend), "gr_decode", "gguf_q8_0", GR_DOWN_WMMA_SMALL_M_VARIANT,
+    )
+    up_key = KernelKey(
+        str(backend), "gr_decode", "gguf_q8_0", GR_UP_WMMA_SMALL_M_VARIANT,
+    )
+    selected_down = (
+        down_key
+        if rows >= down_min_rows
+        and partial_bytes >= split_k * rows * low_rank * 4
+        and is_registered(down_key)
+        else None
+    )
+    selected_up = (
+        up_key
+        if rows >= up_min_rows and is_registered(up_key)
+        else None
+    )
+    if selected_down is None and selected_up is None:
+        return None, None, 0
+    return selected_down, selected_up, split_k
 
 
 def run_qwen4_exp_gr_read(
@@ -4189,43 +4273,94 @@ def run_qwen4_exp_gr_read(
                 residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
                 hidden, eps, stream=stream, runtime=active_runtime,
             )
-        down = qwen4_exp_gr_down_pack8_decode
-        if grid_k256:
-            key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
-                            GR_DOWN_K256_COL2_DPP_VARIANT)
-            if is_registered(key):
-                down = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
-        down(
-            scratch.normalized.ptr,
-            down_weight.allocation("raw").tensor.ptr,
-            0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
-            scratch.low_rank.ptr,
-            scratch.inject_logits.ptr,
-            rows,
-            residual_width,
-            low_rank,
-            1.0 / branches,
-            stream=stream,
-            runtime=active_runtime,
+        small_down_key, small_up_key, small_split_k = _qwen4_exp_gr_small_m_wmma_route(
+            rows=rows, branches=branches, hidden=hidden, low_rank=low_rank,
+            backend=str(down_weight.backend),
+            down_quant=down_weight.spec.quant_key,
+            up_quant=up_weight.spec.quant_key,
+            inject_quant=(
+                None if inject_weight is None else inject_weight.spec.quant_key
+            ),
+            verify_scope=bool(_VERIFY_GR_DECODE_ROWS.get()),
+            partial_bytes=(
+                scratch.wmma_partial.nbytes if scratch.wmma_partial is not None else 0
+            ),
         )
-        up = qwen4_exp_gr_up_mean_pack8_decode
-        if grid_k256:
-            key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
-                            GR_UP_K256_DPP_VARIANT)
-            if is_registered(key):
-                up = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
-        up(
-            scratch.low_rank.ptr,
-            up_weight.allocation("raw").tensor.ptr,
-            scratch.normalized.ptr,
-            scratch.mixed.ptr,
-            rows,
-            branches,
-            hidden,
-            low_rank,
-            stream=stream,
-            runtime=active_runtime,
-        )
+        if small_down_key is not None:
+            resolve(
+                backend=small_down_key.backend, layer=small_down_key.layer,
+                quant=small_down_key.quant, variant=small_down_key.variant,
+            )(
+                scratch.normalized.ptr,
+                down_weight.allocation("raw").tensor.ptr,
+                0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
+                scratch.low_rank.ptr,
+                scratch.inject_logits.ptr,
+                scratch.wmma_partial.ptr,
+                rows,
+                residual_width,
+                low_rank,
+                small_split_k,
+                1.0 / branches,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        else:
+            down = qwen4_exp_gr_down_pack8_decode
+            if grid_k256:
+                key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
+                                GR_DOWN_K256_COL2_DPP_VARIANT)
+                if is_registered(key):
+                    down = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+            down(
+                scratch.normalized.ptr,
+                down_weight.allocation("raw").tensor.ptr,
+                0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
+                scratch.low_rank.ptr,
+                scratch.inject_logits.ptr,
+                rows,
+                residual_width,
+                low_rank,
+                1.0 / branches,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        if small_up_key is not None:
+            resolve(
+                backend=small_up_key.backend, layer=small_up_key.layer,
+                quant=small_up_key.quant, variant=small_up_key.variant,
+            )(
+                scratch.low_rank.ptr,
+                up_weight.allocation("raw").tensor.ptr,
+                scratch.normalized.ptr,
+                scratch.gate.ptr,
+                scratch.mixed.ptr,
+                rows,
+                branches,
+                hidden,
+                low_rank,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        else:
+            up = qwen4_exp_gr_up_mean_pack8_decode
+            if grid_k256:
+                key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
+                                GR_UP_K256_DPP_VARIANT)
+                if is_registered(key):
+                    up = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+            up(
+                scratch.low_rank.ptr,
+                up_weight.allocation("raw").tensor.ptr,
+                scratch.normalized.ptr,
+                scratch.mixed.ptr,
+                rows,
+                branches,
+                hidden,
+                low_rank,
+                stream=stream,
+                runtime=active_runtime,
+            )
         return Qwen4ExpGRReadDeviceResult(
             normalized=scratch.normalized,
             gate=scratch.gate,

@@ -1329,6 +1329,25 @@ def test_raw_prefill_profile_policy_ignores_ambient_and_reaches_late_runner(monk
     assert os.environ['HIPENGINE_QWEN4_EXP_RAW_VARIANT'] == 'invalid'
 
 
+@pytest.mark.parametrize(
+    "profile,enabled",
+    [
+        (ExecutionProfile.STRICT, False),
+        (ExecutionProfile.PRODUCTION, True),
+        (ExecutionProfile.FAST, False),
+    ],
+)
+def test_gfx1151_profile_publishes_verify_decode_rows(profile, enabled):
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(profile, quant="gguf_ud_q4_k_xl")
+    runner = SimpleNamespace()
+    generator = SimpleNamespace(runner=runner)
+    resolved.binder(generator, resolved)
+    assert generator.verify_gr_decode_rows is enabled
+    assert runner.verify_gr_decode_rows is enabled
+
+
 def test_non_ud_production_bind_keeps_the_original_publication():
     """The retired switch published quad for every production bind.
 

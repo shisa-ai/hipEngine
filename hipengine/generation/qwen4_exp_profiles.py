@@ -2237,7 +2237,14 @@ def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
 
 
 def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
-    _bind(generator, resolved, production=True)
+    # Production verification uses the decode-shaped small-M GR route for
+    # rows 2..8; the opt-in fast plan keeps the prefill-shaped fallback.
+    _bind(
+        generator,
+        resolved,
+        production=True,
+        verify_gr_decode_rows=resolved.profile == ExecutionProfile.PRODUCTION,
+    )
 
 
 def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:

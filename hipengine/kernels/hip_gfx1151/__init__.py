@@ -2208,6 +2208,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         GR_DOWN_K256_COL2_DPP_VARIANT,
         GR_UP_K256_DPP_VARIANT,
         GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+        GR_DOWN_WMMA_SMALL_M_VARIANT,
+        GR_UP_WMMA_SMALL_M_VARIANT,
+        qwen4_exp_gr_down_inject_wmma_small_m,
+        qwen4_exp_gr_up_mean_wmma_small_m,
         Q5_GATE_DECODE_BLOCK_VARIANT,
         Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
         Q6_GROUPED_K512_COL8_DPP_VARIANT,
@@ -2318,6 +2322,8 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     for variant, launch in (
         (GR_DOWN_K256_COL2_DPP_VARIANT, qwen4_exp_gr_down_k256_col2_dpp_decode),
         (GR_UP_K256_DPP_VARIANT, qwen4_exp_gr_up_mean_k256_dpp_decode),
+        (GR_DOWN_WMMA_SMALL_M_VARIANT, qwen4_exp_gr_down_inject_wmma_small_m),
+        (GR_UP_WMMA_SMALL_M_VARIANT, qwen4_exp_gr_up_mean_wmma_small_m),
     ):
         key = KernelKey(_capability("BACKEND"), "gr_decode", "gguf_q8_0", variant)
         if replace or not is_registered(key):

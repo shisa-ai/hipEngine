@@ -2055,6 +2055,8 @@ def qwen4_exp_shared_verify_gate(
 GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
 GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
 GR_DECODE_FUSED_VARIANT = "gr_decode_fused_write_norm_down_up"
+GR_DOWN_WMMA_SMALL_M_VARIANT = "gr_down_inject_wmma_small_m"
+GR_UP_WMMA_SMALL_M_VARIANT = "gr_up_mean_wmma_small_m"
 
 
 def qwen4_exp_gr_decode_fused(
@@ -2117,6 +2119,74 @@ def qwen4_exp_gr_up_mean_k256_dpp_decode(
         low_rank_ptr, up_q8_ptr, normalized_ptr, mixed_ptr, rows, branches,
         hidden, low_rank, stream,
     ))
+
+
+def qwen4_exp_gr_down_inject_wmma_small_m(
+    normalized_ptr: int, down_q8_ptr: int, inject_weight_ptr: int,
+    low_rank_ptr: int, inject_ptr: int, partial_ptr: int, rows: int,
+    width: int, low_rank: int, split_k: int, silu_scale: float, *,
+    stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Small-M GR down+inject: WMMA split-K down plus shared FP32 inject GEMV."""
+    if not 2 <= rows <= 8 or width <= 0 or width % 32 or low_rank <= 0 or low_rank % 16:
+        raise ValueError("small-M GR down WMMA requires rows 2..8, width % 32, low_rank % 16")
+    if not 1 <= split_k <= 32 or split_k > width // 32:
+        raise ValueError("small-M GR down WMMA split_k is outside the K block range")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(
+        library, "hipengine_qwen4_exp_gr_down_wmma_small_m",
+        [_VOID] * 4 + [_I64] * 4 + [_F32, _VOID],
+    )
+    launch_census.record_launch("gguf_q8_0", "gr_down_wmma_small_m",
+                                rows, width, low_rank)
+    _check_launch(runtime, fn(
+        normalized_ptr, down_q8_ptr, low_rank_ptr, partial_ptr, rows, width,
+        low_rank, split_k, float(silu_scale), _ambient(stream),
+    ))
+    if inject_weight_ptr:
+        from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
+
+        dense_gemv_out_f32(
+            normalized_ptr, inject_weight_ptr, inject_ptr, rows, width, 4,
+            threads=256, stream=stream, runtime=runtime,
+        )
+    elif stream:
+        runtime.memset_async(inject_ptr, 0, rows * 4 * 4, stream)
+    else:
+        runtime.memset(inject_ptr, 0, rows * 4 * 4)
+
+
+def qwen4_exp_gr_up_mean_wmma_small_m(
+    low_rank_ptr: int, up_q8_ptr: int, normalized_ptr: int, gate_ptr: int,
+    mixed_ptr: int, rows: int, branches: int, hidden: int, low_rank: int, *,
+    stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Small-M GR up+mix: WMMA up projection followed by the exact gated-mean epilogue."""
+    if not 2 <= rows <= 8 or branches != 4 or hidden <= 0 or hidden % 16:
+        raise ValueError("small-M GR up WMMA requires rows 2..8, four branches, hidden % 16")
+    if low_rank <= 0 or low_rank % 32:
+        raise ValueError("small-M GR up WMMA requires low_rank % 32 == 0")
+    runtime = runtime or get_hip_runtime()
+    from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
+        qwen4_exp_gated_mean_sigmoid_f32,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
+        gguf_q8_0_wmma_prefill_f32_f32_out,
+    )
+
+    launch_census.record_launch("gguf_q8_0", "gr_up_wmma_small_m",
+                                rows, low_rank, hidden * branches)
+    gguf_q8_0_wmma_prefill_f32_f32_out(
+        low_rank_ptr, up_q8_ptr, gate_ptr, rows, low_rank, hidden * branches,
+        tile_m=16, tile_n=16, stream=stream, runtime=runtime,
+    )
+    qwen4_exp_gated_mean_sigmoid_f32(
+        normalized_ptr, gate_ptr, mixed_ptr, rows, branches, hidden,
+        stream=stream, runtime=runtime,
+    )
 
 
 def qwen4_exp_gr_up_mean_pack8_decode(

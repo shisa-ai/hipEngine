@@ -7292,6 +7292,117 @@ __global__ void q5_k_wmma128_kernel(const uint16_t* x, const uint8_t* w,
   }
 }
 
+
+// Small-M hyper-connection verify kernels: rows 2..8 share one Q8_0 weight
+// stream across the token rows with wave32 WMMA, while T=1 keeps the exact
+// decode owner. Down splits K into deterministic partial buffers (no atomics)
+// and reduces them in fixed split order; up computes all four branches for a
+// hidden-column tile so the sigmoid-gated mean stays in registers.
+using gr_half16_t = half_t __attribute__((ext_vector_type(16)));
+using gr_float8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ gr_half16_t gr_load_act_half16(const float* p) {
+  gr_half16_t out;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) out[i] = static_cast<half_t>(p[i]);
+  return out;
+}
+
+__device__ __forceinline__ gr_half16_t gr_dequant_q8_half16(
+    const uint8_t* block, int k_off) {
+  gr_half16_t out;
+  const half_t d = static_cast<half_t>(fp16_bytes_to_float(block));
+  const int8_t* qs = reinterpret_cast<const int8_t*>(block + 2);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    out[i] = static_cast<half_t>(d * static_cast<half_t>(
+        static_cast<float>(qs[k_off + i])));
+  }
+  return out;
+}
+
+__device__ __forceinline__ float gr_wmma_finite_or_repair_q8(
+    float value, const float* x, const uint8_t* qweight,
+    int row, int col, int in_features) {
+  if ((__float_as_uint(value) & 0x7f800000U) != 0x7f800000U) return value;
+  const int blocks = in_features / Q8_0_BLOCK;
+  const uint8_t* weight_row = qweight +
+      static_cast<int64_t>(col) * blocks * Q8_0_BLOCK_BYTES;
+  const float* input = x + static_cast<int64_t>(row) * in_features;
+  float sum = 0.0f;
+  for (int block = 0; block < blocks; ++block) {
+    const uint8_t* raw = weight_row + block * Q8_0_BLOCK_BYTES;
+    const float scale = fp16_bytes_to_float(raw);
+    const int8_t* quants = reinterpret_cast<const int8_t*>(raw + 2);
+    for (int k = 0; k < Q8_0_BLOCK; ++k) {
+      sum = fmaf(input[block * Q8_0_BLOCK + k],
+                 scale * static_cast<float>(quants[k]), sum);
+    }
+  }
+  return sum;
+}
+
+__global__ __launch_bounds__(32, 8)
+void qwen4_exp_gr_down_wmma_partial_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ qweight,
+    float* __restrict__ partial, int rows, int in_features, int low_rank,
+    int split_k) {
+  const int tid = threadIdx.x;
+  const int out_start = blockIdx.x * 16;
+  const int split = blockIdx.y;
+  const int row = tid & 15;
+  const int half = tid >> 4;
+  const int blocks_per_row = in_features / Q8_0_BLOCK;
+  const int64_t row_bytes =
+      static_cast<int64_t>(blocks_per_row) * Q8_0_BLOCK_BYTES;
+  const int b0 = (split * blocks_per_row) / split_k;
+  const int b1 = ((split + 1) * blocks_per_row) / split_k;
+  const int safe_row = row < rows ? row : 0;
+  const int safe_col = out_start + (tid & 15);
+  const uint8_t* w_base = qweight + static_cast<int64_t>(safe_col) * row_bytes;
+  const float* x_row = x + static_cast<int64_t>(safe_row) * in_features;
+  gr_float8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int blk = b0; blk < b1; ++blk) {
+    const uint8_t* block_ptr =
+        w_base + static_cast<int64_t>(blk) * Q8_0_BLOCK_BYTES;
+    const int g_k_base = blk * Q8_0_BLOCK;
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+      const int k_off = kt * 16;
+      const gr_half16_t b_reg = gr_load_act_half16(x_row + g_k_base + k_off);
+      const gr_half16_t a_reg = gr_dequant_q8_half16(block_ptr, k_off);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
+    }
+  }
+  if (row < rows) {
+    const int64_t base =
+        (static_cast<int64_t>(split) * rows + row) * low_rank + out_start;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = 2 * j + half;
+      if (out_start + col < low_rank) partial[base + col] = acc[j];
+    }
+  }
+}
+
+__global__ __launch_bounds__(128, 4)
+void qwen4_exp_gr_down_wmma_reduce_silu_kernel(
+    const float* __restrict__ partial, const float* __restrict__ x,
+    const uint8_t* __restrict__ qweight, float* __restrict__ low_rank_out,
+    int rows, int in_features, int low_rank, int split_k, float scale) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * low_rank) return;
+  const int row = idx / low_rank;
+  const int col = idx - row * low_rank;
+  float sum = 0.0f;
+  for (int split = 0; split < split_k; ++split) {
+    sum += partial[(static_cast<int64_t>(split) * rows + row) * low_rank + col];
+  }
+  sum = gr_wmma_finite_or_repair_q8(sum, x, qweight, row, col, in_features);
+  const float value = sum * scale;
+  low_rank_out[idx] = value / (1.0f + expf(-value));
+}
+
 }  // namespace
 
 extern "C" int hipengine_gguf_q5_k_wmma128_bf16_bf16_out(
@@ -8803,5 +8914,37 @@ extern "C" int hipengine_qwen4_exp_gr_up_mean_pack8_decode(
       static_cast<const float*>(low_rank_in), static_cast<const uint8_t*>(qweight),
       static_cast<const float*>(normalized), static_cast<float*>(mixed),
       static_cast<int>(hidden), static_cast<int>(low_rank));
+  return static_cast<int>(hipGetLastError());
+}
+
+
+
+// Small-M WMMA GR down (rows 2..8): deterministic split-K partials reduced in
+// fixed split order, then scaled SiLU. Inject logits use the shared FP32 GEMV
+// launcher in the Python wrapper so the weight is streamed with 256 threads.
+extern "C" int hipengine_qwen4_exp_gr_down_wmma_small_m(
+    const float* normalized, const uint8_t* qweight, float* low_rank_out,
+    float* partial, int64_t rows, int64_t in_features, int64_t low_rank,
+    int64_t split_k, float scale, hipStream_t stream) {
+  if (!normalized || !qweight || !low_rank_out || !partial ||
+      rows < 2 || rows > 8 || in_features <= 0 || (in_features % Q8_0_BLOCK) != 0 ||
+      low_rank <= 0 || (low_rank % 16) != 0 || low_rank > INT32_MAX ||
+      in_features > INT32_MAX || split_k <= 0 || split_k > 32) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int blocks_per_row = static_cast<int>(in_features / Q8_0_BLOCK);
+  if (split_k > blocks_per_row) return static_cast<int>(hipErrorInvalidValue);
+  const dim3 grid(static_cast<unsigned int>(low_rank / 16),
+                  static_cast<unsigned int>(split_k));
+  qwen4_exp_gr_down_wmma_partial_kernel<<<grid, dim3(32), 0, stream>>>(
+      normalized, qweight, partial, static_cast<int>(rows),
+      static_cast<int>(in_features), static_cast<int>(low_rank),
+      static_cast<int>(split_k));
+  const int64_t count = rows * low_rank;
+  qwen4_exp_gr_down_wmma_reduce_silu_kernel<<<
+      static_cast<unsigned int>((count + 127) / 128), dim3(128), 0, stream>>>(
+      partial, normalized, qweight, low_rank_out, static_cast<int>(rows),
+      static_cast<int>(in_features), static_cast<int>(low_rank),
+      static_cast<int>(split_k), scale);
   return static_cast<int>(hipGetLastError());
 }
