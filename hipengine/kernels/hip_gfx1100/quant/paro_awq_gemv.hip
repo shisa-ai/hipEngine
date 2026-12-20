@@ -469,8 +469,14 @@ int launch_awq_fusedw4_prefill_dual_fp16(
   if (rows <= 0 || in_features <= 0 || out_packed_a <= 0 || out_packed_b <= 0 || group_size <= 0 ||
       (in_features % group_size) != 0 || (group_size % 16) != 0 ||
       (tile_m != 16 && tile_m != 32 && tile_m != 64) ||
-      (tile_n != 16 && tile_n != 32)) {
+      (tile_n != 0 && tile_n != 16 && tile_n != 32)) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (tile_n == 0) {
+    tile_n = rows >= 32 ? 32 : 16;
+#if HIPENGINE_PARO_DUAL_TOKEN_TILE == 64
+    if (tile_m == 32 && rows >= 128) tile_n = 64;
+#endif
   }
   const int64_t out_features_a = out_packed_a * 8;
   const int64_t out_features_b = out_packed_b * 8;
@@ -513,6 +519,9 @@ int launch_awq_fusedw4_prefill_dual_fp16(
   if (tile_m == 16 && tile_n == 32) { HIPENGINE_LAUNCH_DUAL_FUSEDW4(16, 32); }
   if (tile_m == 32 && tile_n == 32) { HIPENGINE_LAUNCH_DUAL_FUSEDW4(32, 32); }
   if (tile_m == 64 && tile_n == 16) { HIPENGINE_LAUNCH_DUAL_FUSEDW4(64, 16); }
+#if HIPENGINE_PARO_DUAL_TOKEN_TILE == 64
+  if (tile_n == 64) { HIPENGINE_LAUNCH_DUAL_FUSEDW4(32, 64); }
+#endif
   HIPENGINE_LAUNCH_DUAL_FUSEDW4(64, 32);
 #undef HIPENGINE_LAUNCH_DUAL_FUSEDW4
 }
