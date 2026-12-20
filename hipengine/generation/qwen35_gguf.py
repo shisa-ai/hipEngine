@@ -741,6 +741,8 @@ from hipengine.runtime.gguf_linear import (
 def _prefill_f16_staging_for(generator: object) -> bool:
     """Profile-scoped B2 prefill activation staging for one generator."""
 
+    if not getattr(generator, "allow_prefill_f16_staging", True):
+        return False
     return _prefill_f16_staging_for_profile(
         getattr(generator, "execution_profile", None),
         profile_fell_back_to_strict=bool(

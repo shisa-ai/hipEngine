@@ -149,9 +149,13 @@ def test_qwen36_moe_gfx1100_production_matches_decode_precision_at_every_depth(
     strict_generator = strict.construct_generator(lambda: SimpleNamespace())
     generator = production.construct_generator(lambda: SimpleNamespace())
     assert production.manifest["graph_policy"] == (
-        "specdec2_moe_decode_precision_all_depths"
+        "specdec2_moe_bf16_prefill_decode_precision_all_depths"
     )
     assert generator.execution_profile == "production"
+    from hipengine.generation.qwen35_gguf import _prefill_f16_staging_for
+
+    assert not _prefill_f16_staging_for(generator)
+    assert not _prefill_f16_staging_for(strict_generator)
     assert strict_generator.target_fp16_recurrent_state is False
     assert generator.target_fp16_recurrent_state is False
     assert __import__("os").environ[FP16_RECURRENT_STATE_ENV] == "1"

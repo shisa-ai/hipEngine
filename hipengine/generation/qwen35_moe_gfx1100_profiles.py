@@ -23,6 +23,7 @@ from hipengine.generation.qwen35_dense_gfx1100_profiles import (
     VERIFY_F32_RESIDUAL_ENV,
     _key,
     _register_profile,
+    _strict_binder,
 )
 
 QWEN36_MOE_GGUF_MODEL = "qwen3_5_moe_gguf"
@@ -30,6 +31,13 @@ QWEN36_MOE_GGUF_MODEL = "qwen3_5_moe_gguf"
 _MOE_STRICT_EVIDENCE = (
     "benchmarks/results/2026-08-27-w7900-dual-concurrency2-mtp-current-state-audit.json"
 )
+
+
+def _production_binder(generator, resolved) -> None:
+    _strict_binder(generator, resolved)
+    # FP16 activation staging exceeded the MoE gold-text loss bound on W7900.
+    # Keep the BF16 prefill input path independently of the verifier schedule.
+    generator.allow_prefill_f16_staging = False
 
 
 def register_qwen36_moe_gguf_gfx1100_profiles() -> bool:
@@ -45,7 +53,8 @@ def register_qwen36_moe_gguf_gfx1100_profiles() -> bool:
         model=QWEN36_MOE_GGUF_MODEL,
         profile=ExecutionProfile.PRODUCTION,
         evidence=_MOE_STRICT_EVIDENCE,
-        graph_policy="specdec2_moe_decode_precision_all_depths",
+        graph_policy="specdec2_moe_bf16_prefill_decode_precision_all_depths",
+        binder=_production_binder,
     )
     return bool(strict or production)
 
