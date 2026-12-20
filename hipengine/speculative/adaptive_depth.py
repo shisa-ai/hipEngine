@@ -84,9 +84,16 @@ class AdaptiveDepthController:
         cap = self.config.max_budget
         if max_budget_cap is not None:
             cap = min(cap, int(max_budget_cap))
-        self.min_budget = min(self.config.min_budget, max(1, cap))
-        self.max_budget = max(self.min_budget, cap)
         self.enabled = bool(enabled)
+        if self.enabled:
+            self.min_budget = min(self.config.min_budget, max(1, cap))
+            self.max_budget = max(self.min_budget, cap)
+        else:
+            # A fixed width is limited by the draft block, not the search policy.
+            fixed = int(initial_budget)
+            if fixed < 1 or (max_budget_cap is not None and fixed > max_budget_cap):
+                raise ValueError(f"invalid fixed candidate budget {fixed} for capacity {max_budget_cap}")
+            self.min_budget = self.max_budget = fixed
         self.initial_budget = max(self.min_budget, min(int(initial_budget), self.max_budget))
         self.current_budget = self.initial_budget
         self._stats: dict[int, _DepthStats] = {}

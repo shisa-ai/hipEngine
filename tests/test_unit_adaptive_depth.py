@@ -32,6 +32,19 @@ def test_disabled_is_static():
     assert c.summary()["decisions"] == []
 
 
+@pytest.mark.parametrize('budget', [1, 4, 7, 8, 15])
+def test_fixed_depth_is_not_clamped_to_adaptive_search_range(budget):
+    c = AdaptiveDepthController(enabled=False, initial_budget=budget, max_budget_cap=15)
+    assert c.begin_cycle() == budget
+    assert c.summary()['bounds'] == [budget, budget]
+
+
+@pytest.mark.parametrize('budget', [0, 16])
+def test_invalid_fixed_depth_fails_instead_of_silently_changing(budget):
+    with pytest.raises(ValueError, match='budget'):
+        AdaptiveDepthController(enabled=False, initial_budget=budget, max_budget_cap=15)
+
+
 def test_high_acceptance_climbs_when_deeper_is_faster():
     # Deeper budgets commit more tokens per cycle at sub-linear cost:
     # tokens/ms rises with budget; acceptance stays high.
