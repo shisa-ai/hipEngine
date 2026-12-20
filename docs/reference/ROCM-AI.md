@@ -67,7 +67,7 @@ artifact is not counted as an integration.
 | --- | --- | --- |
 | HIP runtime, ROCr-facing APIs, native `hipcc`, and HIP graphs | **Actively used.** The torch-free runtime owns raw pointers, streams, events, graph capture/replay, native gfx1100/gfx1151 builds, and cached shared-object loading. | Continue version-pinned upgrade tests; do not replace native code objects with the currently problematic generic SPIR-V path. |
 | TheRock / ROCm SDK wheel layout | **Partially used.** Scripts resolve TheRock roots and architecture-specific libraries, including the SDK ROCTx library. | There is no single normalized benchmark manifest capturing SDK version, targets, package lock, driver, compiler, profiler, SMI, and memory policy together. |
-| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings, shape-qualified heuristic schedules, and a versioned per-shape override table (`hipengine/core/hipblaslt_tuning.py`, `scripts/hipblaslt_tune.py`) exist; the table is keyed by gfx arch, CU count, hipBLASLt version, shape, dtypes and workspace ceiling and falls back to the measured heuristic position. | The official `hipblaslt-bench` client and global `HIPBLASLT_TUNING_*` files are not used; retune and extend the table with the in-tree tuner after ROCm/library upgrades, and qualify new architectures/routes before adding entries. |
+| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings, shape-qualified heuristic schedules, and versioned per-shape override tables exist (`hipengine/core/hipblaslt_tuning.py` + `.json`, `hipengine/core/rocblas_tuning.py` + `.json`, `scripts/hipblaslt_tune.py`, `scripts/rocblas_tune.py`). hipBLASLt entries store 16-byte algorithm data; rocBLAS entries store solution indices validated against `rocblas_gemm_ex_get_solutions`. Both are keyed by gfx arch, CU count, library version, shape and dtypes (hipBLASLt also workspace ceiling) and fall back to normal dispatch. | The official `hipblaslt-bench` client and global `HIPBLASLT_TUNING_*` files are not used; retune and extend both tables with the in-tree tuners after ROCm/library upgrades, and qualify new architectures/routes before adding entries. |
 | `rocprofv3`, HIP traces, and ROCTx selected regions | **Actively used.** Cached final-child kernel/HIP traces, selected regions, resource rows, and compact summaries are established evidence paths. | Counter discovery with `rocprofv3-avail`, a standard architecture-qualified counter set, and repeatable counter-to-bottleneck reports are absent. |
 | AOTriton | **Selectively used.** A versioned runtime is retained for separately gated prefill attention paths. | This does not provide AITER, CK, rocWMMA, `KVLiveSpans` compatibility, or general framework integration. Each target/shape remains separately gated. |
 | AMD matrix instructions | **Actively used through handwritten HIP/compiler builtins.** hipEngine has in-tree gfx11 WMMA kernels. | This is not an integration of the rocWMMA header library; there are no rocWMMA includes or calls in the production tree. |
@@ -82,7 +82,7 @@ should remain deferred under the current architecture and hardware.
 | Surface not currently integrated | Evidence of current state | Disposition / next gate |
 | --- | --- | --- |
 | Reproducible ROCm platform manifest | TheRock paths are resolved in several scripts, but no helper captures `rocm_sdk version`, `rocm_sdk targets`, package set, driver/compiler/profiler versions, AMD SMI state, and GTT policy as one normalized record. | **P0 adopt.** Add a read-only helper or common artifact section with negligible benchmark overhead. |
-| hipBLASLt offline tuner | The in-tree `scripts/hipblaslt_tune.py` enumerates C-API candidates, times them with rotating/flushed buffers and writes a validated per-shape table consumed by `HipblasLtProblem.fast_algorithm()`/`tuned_algorithm()`; no `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. | Keep the table qualified by gfx target, CU count, hipBLASLt version, shape, dtypes and workspace ceiling; retune on ROCm/library upgrades and add entries only for measured production descriptors. |
+| Offline GEMM library tuners | The in-tree `scripts/hipblaslt_tune.py` and `scripts/rocblas_tune.py` enumerate accepted candidates, time them with rotating/flushed buffers and write validated per-shape tables consumed by `HipblasLtProblem.fast_algorithm()`/`tuned_algorithm()` and `Rocblas._gemm_ex_rowmajor_nt_fp16()`; no `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. | Keep tables qualified by gfx target, CU count, library version, shape and dtypes; retune on ROCm/library upgrades and add entries only for measured production descriptors. |
 | `rocprofv3-avail` and standardized hardware counters | No scripted counter-availability query or retained common counter bundle exists. Existing profiling is predominantly kernel/HIP/marker tracing. | **P0 adopt/pilot.** Enumerate on each exact agent, collect the smallest question-specific set, and never use profiler-perturbed throughput as a performance claim. |
 | TraceLens | No code, script, dependency, or report artifact uses it. | **P0 isolated offline pilot.** Run it in a disposable environment against a copy of an existing gfx11 ROCprof JSON/PFTrace; retain only if it preserves kernel identity and adds actionable attribution. |
 | Automated AMD SMI provenance | No production or benchmark script invokes `amd-smi`; current hardware metadata is assembled through other/manual paths. | **P0 adopt for read-only metadata.** Capture clocks, power, temperature, throttling, memory, and `node --gtt` where available. Keep privileged mutations separate. |
@@ -814,6 +814,23 @@ Measured on gfx1151: VibeVoice Qwen2 batched prefill 316.8 -> 116.0 ms
 64-row prefill 162.9 -> 151.0 ms (-7.3%); the Qwen3.8-27B Q4_K_M route does
 not call hipBLASLt and was unchanged. Add gfx1100 entries only by running the
 tuner on that device.
+
+The same mechanism is extended to rocBLAS row-major NT FP16 projections with
+`scripts/rocblas_tune.py` and `hipengine/core/rocblas_tuning.json` (215
+gfx1151 / 40-CU / rocBLAS `5.8.0.8faffed0f` entries across TimesFM 2.5,
+TimesFM 3.0, EVIE 4.5B, EVIE 8B and Q6 source-F16 production buckets). The
+tuner interleaves standard dispatch and candidates in rotating cold-L2 rounds
+after a GPU clock warmup, avoiding the false gains a baseline-first timing
+block produced on this APU, and validates winners under the EVIE/Surya null
+zero-sized workspace contract. Runtime lookup checks
+`rocblas_gemm_ex_get_solutions` once per shape and falls back to standard
+dispatch on any mismatch. Measured on gfx1151: EVIE 4.5B fp16 sequential
+8-page doc 1473.3 -> 1404.5 ms (-4.7%, total -3.6%); EVIE 8B fp16 batched doc
+1798.6 -> 1762.2 ms (-2.0%) and query 204.3 -> 190.8 ms (-6.6%); TimesFM 2.5
+metric decode ~0.5% faster within noise, TimesFM 3.0 neutral. All 215 entries
+pass the GPU operator gate, EVIE 4.5B fp16 parity/repeatability tests pass,
+EVIE 8B fp16 quality tier passes, and TimesFM 2.5/3.0 fp32+fp16 guards pass.
+Add gfx1100 entries only by running both tuners on that device.
 
 ### P0: standardized counter trace plus TraceLens pilot
 
