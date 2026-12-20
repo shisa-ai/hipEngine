@@ -139,6 +139,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_gemv import (
     gguf_q8_0_t16_triple_gemv_decode_bf16_bf16_out,
     register_gguf_q8_0_t16_gemv_kernels,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_small_batch import (
+    gguf_q8_0_t16_small_batch_iu8_wmma_w8_bf16_bf16_out,
+    gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_bf16_bf16_out,
+    gguf_q8_0_t16_small_batch_iu8_wmma_w8_triple_bf16_bf16_out,
+    gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out,
+    register_gguf_q8_0_t16_small_batch_kernels,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     register_gguf_q8_0_t16_prefill_kernels,
 )
@@ -1470,11 +1477,16 @@ class GGUFLinearDispatch:
 
 GGUF_TRIPLE_OPERATION_EXACT = "q8_t16_triple_exact"
 GGUF_TRIPLE_OPERATION_ROWTILE4 = "q8_t16_triple_rowtile4"
+GGUF_TRIPLE_OPERATION_SMALL_BATCH = "q8_t16_triple_small_batch"
 GGUF_TRIPLE_FALLBACK_WMMA_PREFILL_DECLINED = "wmma_prefill_declined"
 GGUF_TRIPLE_FALLBACK_UNSUPPORTED_OPERANDS = "unsupported_operands"
 GGUF_TRIPLE_FALLBACK_TRIPLE_OWNER_UNREGISTERED = "triple_owner_unregistered"
 _GGUF_TRIPLE_OPERATIONS = frozenset(
-    {GGUF_TRIPLE_OPERATION_EXACT, GGUF_TRIPLE_OPERATION_ROWTILE4}
+    {
+        GGUF_TRIPLE_OPERATION_EXACT,
+        GGUF_TRIPLE_OPERATION_ROWTILE4,
+        GGUF_TRIPLE_OPERATION_SMALL_BATCH,
+    }
 )
 _GGUF_TRIPLE_FALLBACK_REASONS = frozenset(
     {
@@ -1566,6 +1578,8 @@ class _GGUFTripleDecision:
                 raise ValueError("GGUF triple plan with an operation cannot have a fallback")
             if operation == GGUF_TRIPLE_OPERATION_ROWTILE4 and threads != _Q8_T16_ROWTILE_THREADS:
                 raise ValueError("GGUF triple rowtile plan must bind the rowtile thread width")
+            if operation == GGUF_TRIPLE_OPERATION_SMALL_BATCH and threads != 0:
+                raise ValueError("GGUF triple small-batch plan must leave threads at 0")
         registry_generation = int(self.registry_generation)
         if registry_generation < 0:
             raise ValueError("GGUF triple plan registry_generation must be non-negative")
@@ -6386,6 +6400,7 @@ def _launch_gguf_linear_impl(
             out_features=out_features, threads=threads,
         )
         if abi == "t16" and quant == "gguf_q8_0_t16_v1"
+        and variant != _Q8_T16_SMALL_BATCH_VARIANT
         and activation_dtype == GGUF_ACTIVATION_BF16
         and output_dtype == GGUF_OUTPUT_BF16
         else None
@@ -6411,6 +6426,7 @@ def _launch_gguf_linear_impl(
     if (
         abi == "t16"
         and quant == "gguf_q8_0_t16_v1"
+        and variant != _Q8_T16_SMALL_BATCH_VARIANT
         and activation_dtype == GGUF_ACTIVATION_BF16
         and output_dtype == GGUF_OUTPUT_BF16
         and _use_q8_t16_all_rowtile(
@@ -10581,6 +10597,19 @@ def _resolve_gguf_linear_pair_plan(
         return _plan(pair_kind)
 
     if pair_kind == "q8_t16_dual_split":
+        if (
+            activation_dtype == GGUF_ACTIVATION_BF16
+            and output_dtype == GGUF_OUTPUT_BF16
+            and _q8_t16_small_batch_eligible(
+                resolved_backend,
+                rows=rows,
+                in_features=in_features,
+                out_features=(out_features, out_features_b),
+                variant=_Q8_T16_SMALL_BATCH_DUAL_VARIANT,
+                threads=threads,
+            )
+        ):
+            return _plan(pair_kind, q8_split_mode="small_batch")
         if _use_q8_t16_pair_rowtile(
             rows=rows,
             in_features=in_features,
@@ -10871,6 +10900,21 @@ def _execute_gguf_linear_pair_plan(
         return True
 
     if operation == "q8_t16_dual_split":
+        if plan.q8_split_mode == "small_batch":
+            gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_bf16_bf16_out(
+                x_ptr,
+                weight_a.allocation("tiles").tensor.ptr,
+                weight_b.allocation("tiles").tensor.ptr,
+                out_a_ptr,
+                out_b_ptr,
+                rows,
+                in_features,
+                out_features,
+                out_features_b,
+                stream=stream,
+                runtime=runtime,
+            )
+            return True
         if plan.q8_split_mode in {"rowtile_col8", "rowtile"}:
             pair_rowtile_fn = (
                 gguf_q8_0_t16_dual_gemv_decode_rowtile4_col8_bf16_bf16_out
@@ -11299,6 +11343,29 @@ def _resolve_gguf_linear_triple_plan(
             )
         _validate_triple_plan_source_geometry(index, weight, operand, in_features)
 
+    if (
+        _q8_t16_small_batch_eligible(
+            resolved_backend,
+            rows=rows,
+            in_features=in_features,
+            out_features=(out_features, out_features_b, out_features_c),
+            variant=_Q8_T16_SMALL_BATCH_TRIPLE_VARIANT,
+            threads=threads,
+        )
+    ):
+        small_batch_key = KernelKey(
+            resolved_backend,
+            "linear",
+            _Q8_T16_TILES_QUANT,
+            _Q8_T16_SMALL_BATCH_TRIPLE_VARIANT,
+        )
+        return _plan(
+            GGUF_TRIPLE_OPERATION_SMALL_BATCH,
+            small_batch_key,
+            0,
+            None,
+        )
+
     if rowtile_all is None:
         use_rowtile = _use_q8_t16_all_rowtile(
             rows=rows,
@@ -11425,6 +11492,10 @@ def _execute_gguf_linear_triple_plan(
     if plan.operation == GGUF_TRIPLE_OPERATION_ROWTILE4:
         gguf_q8_0_t16_triple_gemv_decode_rowtile4_bf16_bf16_out(
             *launch_args, **launch_kwargs
+        )
+    elif plan.operation == GGUF_TRIPLE_OPERATION_SMALL_BATCH:
+        gguf_q8_0_t16_small_batch_iu8_wmma_w8_triple_bf16_bf16_out(
+            *launch_args, stream=stream, runtime=runtime
         )
     else:
         gguf_q8_0_t16_triple_gemv_decode_bf16_bf16_out(
@@ -11566,6 +11637,20 @@ def _resolve_gguf_linear_pair_concat_plan(
             )
         ):
             return _plan(None, fallback_reason="wmma_prefill_declined")
+        if (
+            _q8_t16_small_batch_eligible(
+                resolved_backend,
+                rows=rows,
+                in_features=in_features,
+                out_features=(out_features, out_features),
+                variant=_Q8_T16_SMALL_BATCH_DUAL_CONCAT_VARIANT,
+                threads=threads,
+            )
+        ):
+            return _plan(
+                "q8_t16_dual_concat_small_batch",
+                resolved_threads=0,
+            )
         resolved_threads = _resolve_q8_t16_threads(threads)
         if rows == 1:
             return _plan(
@@ -11638,6 +11723,21 @@ def _execute_gguf_linear_pair_concat_plan(
             out_features,
             out_features,
             threads=plan.threads,
+            stream=stream,
+            runtime=runtime,
+        )
+        return True
+
+    if operation == "q8_t16_dual_concat_small_batch":
+        gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out(
+            x_ptr,
+            weight_a.allocation("tiles").tensor.ptr,
+            weight_b.allocation("tiles").tensor.ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            out_features,
             stream=stream,
             runtime=runtime,
         )
@@ -12536,6 +12636,33 @@ _Q8_T16_F16W_VARIANT = "t16_wmma_prefill_f16w_bf16_bf16_out"
 # asked for WMMA prefill keeps it instead of the per-row T16 GEMV.
 _Q8_T16_SMALL_ROWS_WIDE_MAX_ROWS = 4
 _Q8_T16_SMALL_ROWS_WIDE_OUT_FEATURES = 4608
+_Q8_T16_SMALL_BATCH_VARIANT = "small_batch_iu8_wmma_w8_bf16_bf16_out"
+_Q8_T16_SMALL_BATCH_DUAL_VARIANT = "small_batch_iu8_wmma_w8_dual_bf16_bf16_out"
+_Q8_T16_SMALL_BATCH_TRIPLE_VARIANT = "small_batch_iu8_wmma_w8_triple_bf16_bf16_out"
+_Q8_T16_SMALL_BATCH_DUAL_CONCAT_VARIANT = "small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out"
+_Q8_T16_SMALL_BATCH_MIN_ROWS = 4
+_Q8_T16_SMALL_BATCH_MAX_ROWS = 8
+
+
+def _q8_t16_small_batch_eligible(
+    backend: str,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int | tuple[int, ...],
+    variant: str,
+    threads: int = 0,
+) -> bool:
+    if (
+        not _Q8_T16_SMALL_BATCH_MIN_ROWS <= rows <= _Q8_T16_SMALL_BATCH_MAX_ROWS
+        or threads != 0
+        or in_features % 32 != 0
+    ):
+        return False
+    outputs = (out_features,) if isinstance(out_features, int) else tuple(out_features)
+    if any(out <= 0 or out % 16 != 0 for out in outputs):
+        return False
+    return is_registered(KernelKey(backend, "linear", _Q8_T16_TILES_QUANT, variant))
 
 
 def _weight_has_tiles_allocation(weight) -> bool:
@@ -12645,23 +12772,42 @@ def _q8_t16_tiles_small_rows_dispatch(
     ``gguf_q8_0`` weights that ship the tiles allocation are routed.
     """
 
+    spec_quant = getattr(getattr(weight, "spec", None), "quant_key", None)
     if (
         not 2 <= rows <= _ROWTILE_MAX_ROWS
         or in_features % 16
         or out_features % 16
-        or getattr(getattr(weight, "spec", None), "quant_key", None) != "gguf_q8_0"
         or not _weight_has_tiles_allocation(weight)
+        or (spec_quant != "gguf_q8_0" and spec_quant != _Q8_T16_TILES_QUANT)
     ):
         return dispatch
     from_wmma = (
         dispatch.abi == "t16" and dispatch.key.quant == _Q8_T16_TILES_QUANT
         and dispatch.key.variant == "t16_wmma_prefill_bf16_bf16_out"
     )
-    if not from_wmma and not (
+    from_decode = (
+        dispatch.abi == "t16" and dispatch.key.quant == _Q8_T16_TILES_QUANT
+        and dispatch.key.variant == "t16_gemv_decode_bf16_bf16_out"
+    )
+    if not from_wmma and not from_decode and not (
         dispatch.abi == "raw" and dispatch.key.quant == "gguf_q8_0"
         and dispatch.key.variant == "prefill_bf16_bf16_out"
     ):
         return dispatch
+    if _q8_t16_small_batch_eligible(
+        dispatch.key.backend,
+        rows=rows,
+        in_features=in_features,
+        out_features=out_features,
+        variant=_Q8_T16_SMALL_BATCH_VARIANT,
+    ):
+        candidate = KernelKey(
+            dispatch.key.backend,
+            dispatch.key.layer,
+            _Q8_T16_TILES_QUANT,
+            _Q8_T16_SMALL_BATCH_VARIANT,
+        )
+        return GGUFLinearDispatch(candidate, "t16")
     if (
         from_wmma
         and rows > _Q8_T16_SMALL_ROWS_WIDE_MAX_ROWS
@@ -14051,6 +14197,7 @@ def _ensure_linear_kernel_registered(key: KernelKey) -> None:
     register_gguf_q8_0_dense_wide_kernels()
     register_gguf_q8_0_prefill_kernels()
     register_gguf_q8_0_t16_gemv_kernels()
+    register_gguf_q8_0_t16_small_batch_kernels()
     register_gguf_q8_0_t16_prefill_kernels()
     register_gguf_t16_selected_gemv_kernels()
     register_laguna_launch_batch_kernels()

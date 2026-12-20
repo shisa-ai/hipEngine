@@ -4292,6 +4292,7 @@ def test_t16_pair_concat_fuses_q8_shared_gate_up() -> None:
 
     split_calls: list[tuple] = []
     concat_calls: list[tuple] = []
+    small_batch_calls: list[tuple] = []
 
     def fake_split(*args, **kwargs):
         split_calls.append((args, kwargs))
@@ -4299,10 +4300,15 @@ def test_t16_pair_concat_fuses_q8_shared_gate_up() -> None:
     def fake_concat(*args, **kwargs):
         concat_calls.append((args, kwargs))
 
+    def fake_small_batch(*args, **kwargs):
+        small_batch_calls.append((args, kwargs))
+
     original_split = gl.gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out
     original_concat = gl.gguf_q8_0_t16_dual_gate_up_gemv_decode_bf16_bf16_out
+    original_small_batch = gl.gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out
     gl.gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out = fake_split  # type: ignore[assignment]
     gl.gguf_q8_0_t16_dual_gate_up_gemv_decode_bf16_bf16_out = fake_concat  # type: ignore[assignment]
+    gl.gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out = fake_small_batch  # type: ignore[assignment]
     try:
         fused = launch_gguf_linear_pair_concat(
             weight_a,
@@ -4330,6 +4336,7 @@ def test_t16_pair_concat_fuses_q8_shared_gate_up() -> None:
     finally:
         gl.gguf_q8_0_t16_dual_gemv_decode_bf16_bf16_out = original_split  # type: ignore[assignment]
         gl.gguf_q8_0_t16_dual_gate_up_gemv_decode_bf16_bf16_out = original_concat  # type: ignore[assignment]
+        gl.gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out = original_small_batch  # type: ignore[assignment]
 
     assert fused is True
     assert fused_rows4 is True
@@ -4339,8 +4346,9 @@ def test_t16_pair_concat_fuses_q8_shared_gate_up() -> None:
             {"threads": 0, "stream": 7, "runtime": "runtime-sentinel"},
         )
     ]
-    assert concat_calls == [
-        ((100, 14, 14, 200, 4, 2048, 512, 512), {"threads": 0, "stream": 7, "runtime": "runtime-sentinel"})
+    assert concat_calls == []
+    assert small_batch_calls == [
+        ((100, 14, 14, 200, 4, 2048, 512, 512), {"stream": 7, "runtime": "runtime-sentinel"})
     ]
 
 
@@ -4451,6 +4459,7 @@ def test_t16_pair_rowtile_session_scopes_exact_c8_width(monkeypatch) -> None:
     weight_b = _fake_weight(layout=LAYOUT_GGUF_Q8_0_T16, quant_key="gguf_q8_0_t16_v1")
     import hipengine.runtime.gguf_linear as gl
 
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_PAIR_ROWTILE", raising=False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_ROWTILE_ALL", raising=False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_PAIR_COL8", raising=False)
@@ -4532,6 +4541,8 @@ def test_t16_pair_package_policy_selects_actual_launch(monkeypatch, backend, row
     from hipengine.runtime.qwen35_gguf_runner import _gguf_q8_t16_decode_rowtile_all_for_rows
 
     gl = gguf_linear_module
+
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     for key in (
         "HIPENGINE_GGUF_Q8_T16_PAIR_ROWTILE",
         "HIPENGINE_GGUF_Q8_T16_PAIR_COL8",
@@ -4591,6 +4602,8 @@ def test_t16_pair_controls_preserve_precedence_and_shape_contract(
     monkeypatch, rows, pair, col8, broad, threads, in_features, out_a, out_b, expected,
 ) -> None:
     gl = gguf_linear_module
+
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     for key, value in (
         ("HIPENGINE_GGUF_Q8_T16_PAIR_ROWTILE", pair),
         ("HIPENGINE_GGUF_Q8_T16_PAIR_COL8", col8),
@@ -4737,6 +4750,7 @@ def test_t16_rowtile_all_uses_packed_session_with_explicit_opt_out(monkeypatch) 
     weight = _fake_weight(layout=LAYOUT_GGUF_Q8_0_T16, quant_key="gguf_q8_0_t16_v1")
     import hipengine.runtime.gguf_linear as gl
 
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_THREADS", raising=False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_ROWTILE_ALL", raising=False)
     gl.clear_gguf_linear_dispatch_cache()
@@ -4799,6 +4813,8 @@ def test_t16_broad_package_policy_selects_single_and_triple_launch(monkeypatch, 
     from hipengine.runtime.qwen35_gguf_runner import _gguf_q8_t16_decode_rowtile_all_for_rows
 
     gl = gguf_linear_module
+
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     monkeypatch.delenv("HIPENGINE_GGUF_Q8_T16_ROWTILE_ALL", raising=False)
     weight = _fake_weight(
         layout=LAYOUT_GGUF_Q8_0_T16,
@@ -4861,6 +4877,8 @@ def test_q8_shape_rowtile_uses_package_variant(monkeypatch, backend, rows):
         from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
         register_gfx1151_kernels(replace=True)
     gl = gguf_linear_module
+
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     monkeypatch.setenv("HIPENGINE_GGUF_Q8_T16_ROWTILE_SHAPES", "0")
     variant = gl._q8_t16_shape_rowtile_variant(
         backend, rows=rows, in_features=5120, out_features=1024, threads=0,

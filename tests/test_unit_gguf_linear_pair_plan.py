@@ -532,6 +532,7 @@ def test_pair_plan_wmma_bulk_library_variant_precedes_quant(monkeypatch) -> None
 @pytest.mark.parametrize('policies', [(False, True), (True, False)])
 def test_pair_plans_interleave_explicit_owners_without_cache_reset(monkeypatch, rows, policies):
     """Reusable dispatch-kind memo must not capture owner-specific split policy."""
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     weight_a = _fake_weight(layout=LAYOUT_GGUF_Q8_0_T16, quant_key='gguf_q8_0_t16_v1')
     weight_b = _fake_weight(layout=LAYOUT_GGUF_Q8_0_T16, quant_key='gguf_q8_0_t16_v1')
     shapes = dict(rows=rows, in_features=2048, out_features=8192,
@@ -601,6 +602,7 @@ def test_pair_decision_excludes_resident_operands_and_rebinds_per_launch():
 
 def test_pair_plan_explicit_rowtile_policy_beats_ambient(monkeypatch) -> None:
     """An owner's explicit input wins over the other owner's ambient value."""
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
 
     weight_a = _fake_weight(
         layout=LAYOUT_GGUF_Q8_0_T16, quant_key="gguf_q8_0_t16_v1"

@@ -244,6 +244,7 @@ def test_triple_plan_above_rowtile_threshold_selects_rowtile4(monkeypatch) -> No
 
 
 def test_triple_plan_unrelated_rows_keep_exact_owner(monkeypatch) -> None:
+    monkeypatch.setattr(gl, "_q8_t16_small_batch_eligible", lambda *a, **kw: False)
     weights = _q8_weights(
         source_shapes=((1024, 5120), (512, 5120), (512, 5120)),
     )
