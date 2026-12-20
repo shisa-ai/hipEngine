@@ -8184,6 +8184,7 @@ class Qwen35ParoResidentSession:
                     recurrent_state=recurrent_state,
                     linear_scratch=self._linear_decode_scratch(layer_id, state),
                     moe_scratch=self._mlp_decode_scratch(layer_id, state),
+                    out=next_hidden,
                     library=self.libraries,
                     stream=stream,
                 )
@@ -8268,6 +8269,7 @@ class Qwen35ParoResidentSession:
                     max_positions=self.max_sequence_length,
                     attention_scratch=attention_scratch,
                     moe_scratch=self._mlp_decode_scratch(layer_id, state),
+                    out=next_hidden,
                     chunk_size=self.decode_chunk_size,
                     num_splits=num_splits,
                     post_input_rmsnorm_trace=post_input_rmsnorm_trace,
@@ -8298,7 +8300,8 @@ class Qwen35ParoResidentSession:
                 )
             else:
                 raise ValueError(f"unsupported layer type {layer_type!r} at layer {layer_id}")
-            self.runtime.memcpy_async(next_hidden.ptr, out.ptr, self.hidden_nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+            if out.ptr != next_hidden.ptr:
+                self.runtime.memcpy_async(next_hidden.ptr, out.ptr, self.hidden_nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
             hidden, next_hidden = next_hidden, hidden
             capture_offset = capture_offsets.get(layer_id)
             if capture_offset is not None and capture_hidden_concat is not None:

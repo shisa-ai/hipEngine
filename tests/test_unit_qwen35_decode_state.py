@@ -3388,6 +3388,23 @@ def test_qwen35_decode_state_reserves_parent_mixed_fp16_scratch() -> None:
     assert moe.moe_out.dtype is DType.FP16
 
 
+def test_linear_decode_writes_directly_to_next_hidden(monkeypatch) -> None:
+    state = _state(FakeRuntime(), _linear_weights())
+    hidden = _tensor(0xC000, (1, 4096), "fp16")
+    target = _tensor(0xE000, (1, 4096), "fp16")
+    linear = state.reserve_linear_attention_scratch(tokens=1, activation_dtype="fp16")
+    moe = state.reserve_moe_c1_scratch(tokens=1, activation_dtype="fp16")
+    monkeypatch.setattr(state, "input_rmsnorm_fp16", lambda *a, **kw: linear.attn_input)
+    monkeypatch.setattr(state, "run_linear_attention_out_proj_fp16", lambda *a, **kw: linear.out_proj)
+    monkeypatch.setattr(state, "post_attention_add_rmsnorm_fp16", lambda *a, **kw: (moe.normed, moe.residual))
+    monkeypatch.setattr(state, "run_moe_c1_fp16", lambda *a, **kw: kw.get("out") or moe.moe_out)
+    assert state.run_linear_attention_moe_c1_layer_fp16(
+        hidden, conv_state=_tensor(0x10000, (8192, 4), "fp32"),
+        recurrent_state=_tensor(0x40000, (32, 128, 128), "fp32"),
+        linear_scratch=linear, moe_scratch=moe, out=target,
+    ) is target
+
+
 def test_qwen35_decode_state_runs_linear_attention_fp16_out_proj_chain(monkeypatch) -> None:
     runtime = FakeRuntime()
     state = _state(runtime, _linear_weights())

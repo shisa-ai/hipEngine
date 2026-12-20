@@ -7604,6 +7604,7 @@ class Qwen35ParoDecodeState:
         self,
         hidden: Tensor,
         *,
+        out: Tensor | None = None,
         conv_state: Tensor,
         recurrent_state: Tensor,
         linear_scratch: Qwen35ParoLinearAttentionScratch | None = None,
@@ -7613,6 +7614,8 @@ class Qwen35ParoDecodeState:
         library=None,
         stream: int = 0,
     ) -> Tensor:
+        if out is not None and tokens != 1:
+            raise ValueError("direct linear layer output requires tokens=1")
         linear_scratch = linear_scratch or self.reserve_linear_attention_scratch(tokens=tokens, activation_dtype=DType.FP16)
         dense_mlp = int(getattr(self.config, "num_experts", 1) or 0) <= 0
         use_grouped_moe = False if dense_mlp else _use_moe_grouped_compact_prefill(tokens)
@@ -7660,6 +7663,7 @@ class Qwen35ParoDecodeState:
                 mlp_input,
                 residual,
                 scratch=moe_scratch,
+                out=out,
                 tokens=tokens,
                 group_size=group_size,
                 library=library,
@@ -7670,6 +7674,7 @@ class Qwen35ParoDecodeState:
                 mlp_input,
                 residual,
                 scratch=moe_scratch,
+                out=out,
                 tokens=tokens,
                 group_size=group_size,
                 library=library,
