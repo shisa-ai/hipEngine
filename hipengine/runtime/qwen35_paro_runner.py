@@ -2084,7 +2084,6 @@ class Qwen35ParoResidentSession:
         self._native_sampler_cached_uploads: dict[tuple[Any, ...], DeviceBuffer] = {}
         self.tokenizer = _load_tokenizer(self.model)
         self.closed = False
-        self._decode_submission_context = None
         try:
             self._build()
         except Exception:
@@ -2139,7 +2138,6 @@ class Qwen35ParoResidentSession:
         failures: list[BaseException] = []
         for step in (
             self._invalidate_verify_graph_cache,
-            self._close_decode_submission_context,
             self._release_prefill_aotriton_bridge,
             self._free_prefill_workspace,
             self._release_prefill_hidden_buffer,
@@ -3345,17 +3343,10 @@ class Qwen35ParoResidentSession:
             return PrefillConfig().require_full_native
         return bool(config.require_full_native)
 
-    def _close_decode_submission_context(self) -> None:
-        context = getattr(self, "_decode_submission_context", None)
-        if context is not None:
-            context.close()
-            self._decode_submission_context = None
-
     def capture_decode_graph(
         self,
         *,
         position: int,
-        submission_transport: str | None = None,
         steps_per_replay: int = 1,
         max_replay_steps: int | None = None,
         record_steps: int = 0,
@@ -3421,20 +3412,7 @@ class Qwen35ParoResidentSession:
                 raise
             finally:
                 self._decode_graph_context_limit = previous_context_limit
-            submission = None
-            if submission_transport is None:
-                graph_exec = self.runtime.graph_instantiate(graph)
-            else:
-                from hipengine.core.pm4 import create_graph_submission, create_graph_submission_context
-
-                options = dict(backend=self.backend, gfx_arch=self.target_arch,
-                               runtime=self.runtime, transport=submission_transport)
-                if self._decode_submission_context is None:
-                    self._decode_submission_context = create_graph_submission_context(**options)
-                submission = create_graph_submission(
-                    **options, graph=graph, stream=stream, submission_context=self._decode_submission_context,
-                )
-                graph_exec = submission.graph_exec
+            graph_exec = self.runtime.graph_instantiate(graph)
         except Exception:
             if graph:
                 try:
@@ -3449,7 +3427,6 @@ class Qwen35ParoResidentSession:
             raise
         return Qwen35ParoDecodeGraph(
             session=self,
-            submission=submission,
             graph=graph,
             graph_exec=graph_exec,
             stream=stream,
@@ -15210,7 +15187,6 @@ class Qwen35ParoDecodeGraph:
     generated_index: DeviceBuffer | None = None
     record_steps: int = 0
     closed: bool = False
-    submission: Any | None = None
 
     def replay(self, steps: int) -> None:
         if self.closed:
@@ -15227,10 +15203,7 @@ class Qwen35ParoDecodeGraph:
             raise ValueError("steps must be divisible by steps_per_replay")
         launches = steps // self.steps_per_replay
         for _ in range(launches):
-            if self.submission is not None:
-                self.submission.launch(self.stream)
-            else:
-                self.session.runtime.graph_launch(self.graph_exec, self.stream)
+            self.session.runtime.graph_launch(self.graph_exec, self.stream)
         self.session.runtime.stream_synchronize(self.stream)
 
     def read_sample(self) -> Qwen35ParoAutoregressiveStepResult:
@@ -15258,10 +15231,7 @@ class Qwen35ParoDecodeGraph:
         if self.closed:
             return
         self.closed = True
-        if self.submission is not None:
-            self.submission.close()
-        else:
-            self.session.runtime.graph_exec_destroy(self.graph_exec)
+        self.session.runtime.graph_exec_destroy(self.graph_exec)
         self.session.runtime.graph_destroy(self.graph)
         if self.stream:
             self.session.runtime.stream_destroy(self.stream)

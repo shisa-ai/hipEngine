@@ -61,7 +61,6 @@ from hipengine.loading import WeightIndex
 from hipengine.runtime.qwen35_paro_decode_groups import execute_paro_decode_groups
 from hipengine.runtime.qwen35_paro_runner import (
     Qwen35ParoAutoregressiveStepResult,
-    Qwen35ParoDecodeGraph,
     Qwen35ParoNextTokenRunner,
     Qwen35ParoResidentSession,
     _automatic_full_attention_row_chunk_size,
@@ -2286,7 +2285,6 @@ class _ParoResidentLoopRow:
     native_decode_steps: int = 0
     serial_decode_steps: int = 0
     last_execution_path: str = "paro_resident_model_loop"
-    decode_graph: Qwen35ParoDecodeGraph | None = None
     mtp2_candidate_budget: int = 0
     mtp2_prompt_hidden_buffer: DeviceBuffer | None = None
     mtp2_cycles: int = 0
@@ -2913,7 +2911,6 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
                     "native_group_calls": int(self._route_counts["native_group_calls"]),
                     "native_rows": int(self._route_counts["native_rows"]),
                     "serial_row_calls": int(self._route_counts["serial_row_calls"]),
-                    "graph_steps": int(self._route_counts["graph_steps"]),
                     "scheduler_compactions": int(
                         self._route_counts["scheduler_compactions"]
                     ),
@@ -3213,32 +3210,6 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
                 final_result = result
         return (final_result,)
 
-    def _try_greedy_graph(self, row: _ParoResidentLoopRow, position: int) -> bool:
-        # Only a dedicated slot can retain the device argmax between ticks.
-        # A verifier or another request can overwrite it and the captured scratch.
-        session = self._session
-        assert session is not None
-        if row.decode_graph is None:
-            if (self.capacity != 1 or row.model_slot != 0 or not row.native_prefill
-                    or row.mtp2_requested_budget or row.mtp2_candidate_budget
-                    or len(row.generated_steps) != 1):
-                return False
-            backend = getattr(session, 'backend', None)
-            floor = backend and backend_package_capability(backend, 'PARO_GREEDY_GRAPH_MIN_STEPS')
-            remaining = int(row.request.max_tokens) - 1
-            if (not floor or remaining < floor or session.kv_storage_dtype != DType.BF16
-                    or session.kv_storage_layout != 'uniform'):
-                return False
-            row.decode_graph = session.capture_decode_graph(
-                position=position, max_replay_steps=remaining, submission_transport="pm4"
-            )
-        # Return control to the scheduler for stop checks and cancellation.
-        row.decode_graph.replay(1)
-        self._record_step(row, row.decode_graph.read_sample())
-        row.last_execution_path = 'paro_resident_greedy_graph'
-        self._route_counts['graph_steps'] += 1
-        return True
-
     def _step_greedy_rows(self, rows: Sequence[_ParoResidentLoopRow]) -> None:
         assert self._session is not None
         ordered = sorted(rows, key=lambda row: int(row.model_slot))
@@ -3257,8 +3228,6 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
             for blocker in width_plan.blockers:
                 self._fallback_reasons[str(blocker)] += len(ordered)
         self._clear_session_sampler()
-        if len(ordered) == 1 and self._try_greedy_graph(ordered[0], positions[0]):
-            return
         execution = execute_paro_decode_groups(
             self._session,
             [int(row.generated_steps[-1].token_id) for row in ordered],
@@ -3644,9 +3613,6 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         slot = row.model_slot
         if slot is None:
             return
-        if row.decode_graph is not None:
-            row.decode_graph.close()
-            row.decode_graph = None
         self._reset_session_slots((int(slot),))
         if int(slot) in self._available_model_slots:
             raise RuntimeError(f"PARO model slot {slot} was released twice")
