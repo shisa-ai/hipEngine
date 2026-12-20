@@ -3311,6 +3311,20 @@ def dense_f16_gemm_session(variants: tuple[tuple[str, str], ...]):
     finally:
         _dense_f16_gemm_variants.reset(token)
 
+_dense_small_n_session_enabled: ContextVar[bool | None] = ContextVar(
+    "dense_small_n_session_enabled", default=None,
+)
+
+
+@contextlib.contextmanager
+def dense_small_n_session(enabled: bool | None):
+    """Bind the owning profile's small-N BF16 WMMA admission decision."""
+    token = _dense_small_n_session_enabled.set(enabled)
+    try:
+        yield
+    finally:
+        _dense_small_n_session_enabled.reset(token)
+
 _DENSE_F16_GEMM_MIN_ROWS = 64
 # A 4-column matrix stays on the scalar GEMV: its cost is the activation
 # read, which the F32-input tile does not reduce (4096 rows, K=10240: 1.95 ms
@@ -3355,6 +3369,67 @@ def _dense_f16_gemm_dispatch(
     key = KernelKey(dispatch.key.backend, dispatch.key.layer, dispatch.key.quant, variant)
     if variant == _DENSE_F16_GEMM_VARIANT and not is_registered(key):
         _ensure_linear_kernel_registered(key)
+    if not is_registered(key):
+        return dispatch
+    return GGUFLinearDispatch(key, dispatch.abi)
+
+
+def _dense_small_n_dispatch(
+    dispatch: GGUFLinearDispatch,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    threads: int | None = None,
+) -> GGUFLinearDispatch:
+    """Route 2-8 row BF16 projections through the small-N WMMA tile.
+
+    Measured on gfx1151, the 8-warp K-split tile wins on output tiles of at
+    least 128 columns once rows reach three, and on 256+ columns at two rows
+    for K <= 4096 (plus 512-column tiles at any K). Smaller 32-column
+    projections and the 2-row 128-column tile stay on the scalar GEMV.
+    """
+
+    small_n_enabled = _dense_small_n_session_enabled.get()
+    if small_n_enabled is None:
+        small_n_enabled = production_or_unprofiled_enabled()
+    if (
+        not small_n_enabled
+        or dispatch.abi != "dense_bf16"
+        or dispatch.key.layer != "dense_gemv"
+        or dispatch.key.quant != "bf16"
+    ):
+        return dispatch
+    from hipengine.kernels.hip_gfx1100.linear.dense_small_n import (
+        SMALL_N_VARIANT_BF16_BF16,
+        SMALL_N_VARIANT_BF16_F32,
+        SMALL_N_VARIANT_F32_BF16W_F32,
+        small_n_eligible,
+    )
+
+    variant = {
+        "out": SMALL_N_VARIANT_BF16_BF16,
+        "f32_out": SMALL_N_VARIANT_BF16_F32,
+        "f32_hidden_f32_out": SMALL_N_VARIANT_F32_BF16W_F32,
+    }.get(dispatch.key.variant)
+    if variant is None or not small_n_eligible(
+        rows=rows,
+        in_features=in_features,
+        out_features=out_features,
+        threads=threads,
+    ):
+        return dispatch
+    if rows < 3:
+        if out_features < 256 or (in_features > 4096 and out_features < 512):
+            return dispatch
+    elif out_features < 128:
+        return dispatch
+    key = KernelKey(
+        dispatch.key.backend,
+        dispatch.key.layer,
+        dispatch.key.quant,
+        variant,
+    )
     if not is_registered(key):
         return dispatch
     return GGUFLinearDispatch(key, dispatch.abi)
@@ -6014,6 +6089,8 @@ def _launch_gguf_linear_impl(
         _dense_f16_gemm_variants.get(),
         threads not in (None, 0, 256),
         production_profile_enabled(),
+        production_or_unprofiled_enabled(),
+        _dense_small_n_session_enabled.get(),
         threads is None or int(threads) in (0, 32),
     )
     cached = _DISPATCH_RESOLVE_CACHE.get(cache_key)
@@ -6136,6 +6213,13 @@ def _launch_gguf_linear_impl(
             native_batch=_native_batch_decode_session_enabled,
         )
         dispatch = _dense_f16_gemm_dispatch(
+            dispatch,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            threads=threads,
+        )
+        dispatch = _dense_small_n_dispatch(
             dispatch,
             rows=rows,
             in_features=in_features,

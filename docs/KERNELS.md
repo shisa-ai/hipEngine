@@ -146,7 +146,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | Cast and gather | `convert/cast.{hip,py}`, `convert/gather.{hip,py}` | `cast_*` (`bf16`, `fp16`, `fp32`, scaled rows); `gather_f32_rows_by_i32id` | Explicit low-precision boundaries and row gathers; no framework tensors in device ABI. `bf16_copy_strided_rows` interleaves row blocks for NextN embedding/hidden fusion. |
 | RMSNorm | `norm/rmsnorm.{hip,py}`, `fused/gguf_ops.{hip,py}` | `rmsnorm`, `add_rmsnorm`, `add_rmsnorm_f32`, `head_rmsnorm` (`bf16`, `w4_paro`, `gguf_f32_weight`) | Qwen weights use delta semantics; PARO out variants use direct norm weights; GGUF F32-weight variants retain exact generic fallbacks. |
 | Rotary/prelude | `rotary/paro_rotate.{hip,py}`, `rotary/qwen35_rotary.{hip,py}` | `paro_rotate1/2/3`, `paro_rmsnorm_rotate2`, `partial_rotary`, `head_rmsnorm+partial_rotary`, `split_qgate` | BF16/FP16 PARO rotation and Qwen partial-RoPE/head-normalization families. |
-| Dense projection and head | `linear/dense_gemv.{hip,py}`, `linear/lm_head.{hip,py}` | `dense_gemv`, `dense_dual_gemv`, `linear_pair`, `linear+residual`; `lm_head`, `lm_head_argmax`, `argmax`, `topk` | Dense fallback/auxiliary projection plus deterministic final reductions. BF16 hidden/weight GEMV has both BF16 and unrounded F32 outputs, including the strict full-logit BF16-GGUF head route. |
+| Dense projection and head | `linear/dense_gemv.{hip,py}`, `linear/dense_small_n.{hip,py}`, `linear/lm_head.{hip,py}` | `dense_gemv`, `dense_dual_gemv`, `linear_pair`, `linear+residual`; `router_logits`; `lm_head`, `lm_head_argmax`, `argmax`, `topk` | Dense fallback/auxiliary projection plus deterministic final reductions. BF16 hidden/weight GEMV has both BF16 and unrounded F32 outputs, including the strict full-logit BF16-GGUF head route. The 2-8 row BF16 WMMA owner splits K across eight warps for `out`, `f32_out`, and `f32_hidden_f32_out` projections and the BF16-weight router adapter. |
 | PARO AWQ projection | `quant/paro_awq_gemv.{hip,py}` | `pack8_gemv`, `dual_pack8_gemv`, `selected_*pack8_gemv`, `pack8_gemm`, rotate/SiLU composites (`w4_paro`) | Strided/transposed, BF16/FP16, selected-expert, fused-W4 prefill, and small-row routes. |
 | PARO Marlin-K | `quant/paro_marlin_k.{hip,py}` | `marlin_k_gemv` (`w4_paro`) | c=1 replacement layout; pack8 alias remains available to prefill/fused projections. |
 | PARO compact WMMA | `wmma/paro_awq_wmma.{hip,py}` | `awq_wmma` (`w4_paro`, `bf16`) | Compact/non-compact selected gate/up and down prefill; exact GEMV routes remain fallback. |
@@ -207,6 +207,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | Source | Purpose |
 | --- | --- |
 | `linear/dense_gemv.hip` | Dense matrix-vector projections and paired/residual variants. On gfx1151, `dense_gemv / bf16 / k2048_rowtile8_col2_f32_hidden_f32_out` reuses weights across eight prompt rows and FP32 activations across two output columns. It loads eight BF16 weights at a time when aligned to 16 bytes and uses scalar loads otherwise. Both cases preserve the logical 256-thread reduction. The fallback is `k2048_rowtile8_f32_hidden_f32_out` when the two-column variant is unavailable. |
+| `linear/dense_small_n.hip` | 2-8 row BF16 projections through RDNA3.5 BF16 WMMA. Each 256-thread CTA owns a 16-column output tile; eight warps split K in coalesced 128-byte weight chunks, stage the activation tile once per chunk in shared memory, and reduce their WMMA partial tiles in shared memory without atomics. Registers `small_n_w8_bf16_bf16_out`, `small_n_w8_bf16_f32_out`, and `small_n_w8_f32_bf16w_f32_out` under `dense_gemv/bf16`, plus `small_n_w8_bf16_hidden` under `router_logits/bf16`. |
 | `linear/lm_head.hip` | Vocabulary projection, argmax, and top-k reductions. |
 | `quant/paro_awq_gemv.hip` | PARO packed 4-bit projections and selected-expert variants. |
 | `quant/paro_marlin_k.hip` | PARO decode projection using the Marlin-K layout. |
@@ -500,6 +501,7 @@ hipengine/kernels/hip_gfx1100/
 ├── linear/
 │   ├── dense_f16_gemm.hip
 │   ├── dense_gemv.hip
+│   ├── dense_small_n.hip
 │   ├── laguna_f16_projection.hip
 │   ├── lm_head.hip
 │   ├── moonshine_projection.hip
@@ -986,6 +988,34 @@ Correctness test: `tests/test_gpu_qwen4exp_qsa_wmma.py` (float64 reference,
 dense windows with and without prior context, masked sparse windows with
 shuffled selection lists, a permuted block table). Evidence:
 `benchmarks/results/2026-10-14-qwen4exp-fast-qsa-wmma/README.md`.
+
+## Small-N BF16 WMMA projections
+
+`linear/dense_small_n.{hip,py}` registers the 2-8 row BF16 WMMA owner under
+`dense_gemv/bf16` (`small_n_w8_bf16_bf16_out`, `small_n_w8_bf16_f32_out`, and
+`small_n_w8_f32_bf16w_f32_out`) and `router_logits/bf16`
+(`small_n_w8_bf16_hidden`) for gfx1100 and gfx1151. A 256-thread CTA owns a
+16-column output tile; its eight warps split K in 64-element chunks, stage
+each 16x64 BF16 weight chunk with coalesced 128-byte row loads, stage the
+activation chunk once per warp, multiply through BF16 WMMA with FP32
+accumulation, and reduce the eight partial tiles in shared memory with no
+atomics. FP32 activations are rounded to BF16 in registers before WMMA.
+
+`_dense_small_n_dispatch` routes only `production` profile owners and
+unprofiled direct calls (`dense_small_n_session` binds the owning profile's
+decision for Qwen4Exp; `LaunchDecisionOwner.production` covers Qwen35-family
+profiles). It requires rows 2-8, `in_features % 64 == 0`,
+`out_features % 16 == 0`, no explicit thread override, and a registered
+variant. Measured on gfx1151, output tiles of at least 128 columns switch from
+three rows up; two-row calls switch at 256+ columns when K <= 4096 or at
+512+ columns for any K. Narrow 32-column projections (GDN a/b), the 2-row
+128-column QSA key projection, and the 2-row K=5120/N=256 shape stay on the
+scalar parent. The Qwen35 BF16-weight router adapter selects
+`small_n_w8_bf16_hidden` for eligible shapes; the FP32-weight router keeps its
+existing scalar/hi-lo owners because a measured small-N hi/lo BF16 WMMA
+variant was slower at rows 2 and 4. Correctness tests:
+`tests/test_gpu_dense_small_n.py` and
+`tests/test_unit_dense_small_n_dispatch.py`.
 
 ## Small-matrix F16 WMMA GEMM
 

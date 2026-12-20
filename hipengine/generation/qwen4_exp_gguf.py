@@ -196,6 +196,7 @@ class Qwen4ExpGGUFTextGenerator:
         # from it inherits the published decisions.
         self.dense_f16_pair_enabled = False
         self.dense_f16_gemm_variants = ()
+        self.dense_small_n_enabled = None
         self.dense_wide_tail_variant = None
         self.dense_mmq_token64_enabled = False
         self.dense_mmq_raw_vector_enabled = False
@@ -1030,6 +1031,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner._profile_ignored_overrides = dict(
         getattr(generator, '_profile_ignored_overrides', {}))
     runner.dense_f16_gemm_variants = getattr(generator, "dense_f16_gemm_variants", ())
+    runner.dense_small_n_enabled = getattr(generator, "dense_small_n_enabled", None)
     runner.dense_wide_tail_variant = getattr(generator, "dense_wide_tail_variant", None)
     runner.dense_f16_pair_enabled = bool(
         getattr(generator, "dense_f16_pair_enabled", False))

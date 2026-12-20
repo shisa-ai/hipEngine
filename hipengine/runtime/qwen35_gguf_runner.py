@@ -448,6 +448,7 @@ from hipengine.loading.qwen35_gguf_expert_sidecar import (
 )
 from hipengine.loading.qwen35_gguf_materialize import (
     GGUF_SELECTIVE_WEIGHT_ARENA_MAX_ALLOCATION_BYTES,
+    LAYOUT_DENSE_BF16,
     LAYOUT_DENSE_F32,
     Qwen35GGUFDeviceWeight,
     Qwen35GGUFResidentWeights,
@@ -474,6 +475,7 @@ from hipengine.runtime.gguf_launch_policy import (
     LaunchDecisionOwner,
     capability_variant,
     launch_decision_session,
+    production_or_unprofiled_enabled,
     production_profile_enabled,
     selected_moe_down_variant,
 )
@@ -3033,6 +3035,37 @@ def _launch_qwen35_router_logits_bf16_hidden(
                 runtime=runtime,
             )
             return
+    if weight.spec.layout == LAYOUT_DENSE_BF16 and production_or_unprofiled_enabled():
+        from hipengine.kernels.hip_gfx1100.linear.dense_small_n import (
+            small_n_eligible,
+        )
+        if small_n_eligible(
+            rows=tokens,
+            in_features=hidden_size,
+            out_features=num_rows,
+        ):
+            key = KernelKey(
+                weight.backend, "router_logits", "bf16", "small_n_w8_bf16_hidden"
+            )
+            if is_registered(key):
+                fn = resolve(
+                    backend=key.backend,
+                    layer=key.layer,
+                    quant=key.quant,
+                    variant=key.variant,
+                )
+                weight_ptr = weight.allocation().tensor.ptr
+                fn(
+                    hidden_ptr,
+                    weight_ptr,
+                    logits_ptr,
+                    tokens,
+                    hidden_size,
+                    num_rows,
+                    stream=stream,
+                    runtime=runtime,
+                )
+                return
     from hipengine.loading.qwen35_gguf_consumer_surface import resolve_router_consumer_contract
     contract = resolve_router_consumer_contract(weight.spec.layout, weight.spec.quant_key, "bf16")
     key = contract.key(weight.backend)

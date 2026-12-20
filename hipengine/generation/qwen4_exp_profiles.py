@@ -1923,6 +1923,7 @@ def _bind(
     # One general reroute per registry quant; the dispatcher reads the last. A row
     # that selects the scalar parent reroutes nothing, so it is not published:
     # it cannot shadow another scope's route for the same quant.
+    generator.dense_small_n_enabled = bool(production)
     generator.dense_f16_gemm_variants = tuple(
         (row["registry_quant"], row["selected_variant"])
         for row in resolved.manifest["selections"]
@@ -2060,6 +2061,7 @@ def _bind(
     runner = getattr(generator, "runner", None)
     if runner is not None:
         runner.dense_f16_gemm_variants = generator.dense_f16_gemm_variants
+        runner.dense_small_n_enabled = generator.dense_small_n_enabled
         runner.dense_wide_tail_variant = generator.dense_wide_tail_variant
         runner.dense_f16_pair_enabled = dp2_pair_enabled
         runner.dense_mmq_token64_enabled = dense_mmq_token64_enabled

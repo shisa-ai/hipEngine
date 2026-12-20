@@ -199,6 +199,7 @@ from hipengine.runtime.gguf_linear import (
     _wide_f16_consumer_key,
     _wide_packed_key,
     dense_f16_gemm_session,
+    dense_small_n_session,
     dense_wide_tail_session,
     wide_f16_activation_pair,
     wide_f16_activation_enabled,
@@ -11230,6 +11231,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     mixed_taps = None
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
+    dense_small_n_enabled: bool | None = None
     dense_wide_tail_variant: str | None = None
     # Same shape for the Q8 MMQ lane: the profile publishes which variant
     # siblings this runner's prefill may select. Publication is independent of
@@ -11832,6 +11834,7 @@ class Qwen4ExpGGUFResidentModelRunner:
 
         with (workspace_scope, wide_f16_pair_session(enabled),
               dense_f16_gemm_session(self.dense_f16_gemm_variants),
+              dense_small_n_session(self.dense_small_n_enabled),
               dense_wide_tail_session(self.dense_wide_tail_variant)):
             yield
 
