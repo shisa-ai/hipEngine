@@ -3317,6 +3317,11 @@ extern "C" int hipengine_gguf_iq4_xs_selected_dual_grouped_prefill_compact_bf16_
     int64_t out_features,
     int64_t num_experts,
     hipStream_t stream) {
+  // One thread owns one 32-weight subblock; launch only the waves that
+  // hold subblocks so the common K=2048 shape does not run two idle waves.
+  const int threads = (in_features > 0 && in_features <= 3072
+                       && (in_features % QK_K) == 0)
+      ? ((static_cast<int>(in_features) / 32 + 31) / 32) * 32 : 128;
   return launch_grouped_dual(
       gguf_iq4_xs_selected_dual_grouped_prefill_compact_kernel,
       x,
@@ -3328,7 +3333,7 @@ extern "C" int hipengine_gguf_iq4_xs_selected_dual_grouped_prefill_compact_bf16_
       in_features,
       out_features,
       num_experts,
-      128,
+      threads,
       stream);
 }
 
