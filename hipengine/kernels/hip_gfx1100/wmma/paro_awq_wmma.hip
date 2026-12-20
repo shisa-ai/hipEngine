@@ -445,6 +445,21 @@ int launch_single(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int64_t out_features = out_packed * 8;
+#ifdef PARO_SHARED_X
+  if constexpr (__is_same(scalar_t, half_t)) {
+    if (!(out_packed % 8) && !(group_size % 64)) {
+      // A zero-width second projection leaves every wave in projection A.
+      hipLaunchKernelGGL(
+          (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t, 4>),
+          dim3(out_features / 64, wmma_total_rows / 16), dim3(128), 0, stream,
+          x, expert_start_compact, expert_start_wmma, tile_expert,
+          qweight_t, qzeros, scales, nullptr, nullptr, nullptr,
+          out, compact_rows, in_features, out_packed, 0, num_experts,
+          static_cast<int>(group_size));
+      return static_cast<int>(hipGetLastError());
+    }
+  }
+#endif
   hipLaunchKernelGGL(
       (gemm_awq_selected_pack8_wmma_compact_kernel<scalar_t>),
       dim3(static_cast<unsigned int>((out_features + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),
