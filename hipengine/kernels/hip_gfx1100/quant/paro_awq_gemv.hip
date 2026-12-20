@@ -133,6 +133,21 @@ __device__ inline float awq_decode_dequant_weight(scalar_t scale, int q, int z) 
   }
 
 
+// Visit adjacent token tiles while their packed output weights are hot.
+// Leave any trailing group of fewer than four tiles in launch order.
+__device__ inline void awq_prefill_tile(int& col, int& row) {
+  col = blockIdx.x;
+  row = blockIdx.y;
+#if defined(__gfx1151__)
+  const unsigned first = blockIdx.y & ~3u;
+  if (first + 4 <= gridDim.y) {
+    const unsigned index = (blockIdx.y - first) * gridDim.x + blockIdx.x;
+    col = index >> 2;
+    row = first + (index & 3);
+  }
+#endif
+}
+
 template <int AWQ_TILE_M, int AWQ_TILE_N, bool qweight_transposed>
 __launch_bounds__(32, 8)
 __global__ void awq_fusedw4_prefill_fp16_kernel(
@@ -148,8 +163,8 @@ __global__ void awq_fusedw4_prefill_fp16_kernel(
     int group_size) {
   constexpr int TM = AWQ_TILE_M / 16;
   constexpr int TN = AWQ_TILE_N / 16;
-  const int out_tile = blockIdx.x;
-  const int row_tile = blockIdx.y;
+  int out_tile, row_tile;
+  awq_prefill_tile(out_tile, row_tile);
   const int tid = threadIdx.x;
   const int row_start = row_tile * AWQ_TILE_N;
   const int out_start = out_tile * AWQ_TILE_M;
@@ -336,9 +351,10 @@ __global__ void awq_fusedw4_prefill_dual_fp16_kernel(
     int out_tiles_a) {
   constexpr int TM = AWQ_TILE_M / 16;
   constexpr int TN = AWQ_TILE_N / 16;
-  const bool use_b = blockIdx.x >= out_tiles_a;
-  const int out_tile = use_b ? static_cast<int>(blockIdx.x) - out_tiles_a : static_cast<int>(blockIdx.x);
-  const int row_tile = blockIdx.y;
+  int col_tile, row_tile;
+  awq_prefill_tile(col_tile, row_tile);
+  const bool use_b = col_tile >= out_tiles_a;
+  const int out_tile = use_b ? col_tile - out_tiles_a : col_tile;
   const int tid = threadIdx.x;
   const half_t* __restrict__ x = use_b ? x_b : x_a;
   const int32_t* __restrict__ qweight_t = use_b ? qweight_b_t : qweight_a_t;
