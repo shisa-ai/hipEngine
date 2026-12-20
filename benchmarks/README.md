@@ -2,7 +2,7 @@
 
 Last updated: **2026-12-20 UTC**
 
-[W7900 release measurements, Qwen3.5 0.8B rates and reproduction steps](results/2026-12-20-gfx1100-release/README.md)
+[W7900 ROCm 10.2 rates and commands](results/2026-12-20-gfx1100-therock102/README.md)
 
 ## Strix Halo release measurements
 
@@ -713,18 +713,18 @@ decode steps.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2444.8** | **101.4** | 117.4 |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2831.9** | **98.2** | 124.7 |
-| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1086.3** | **88.5** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2004.7** | **90.0** | — |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **528.6** | **29.1** | 51.2 |
-| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **644.4** | **26.9** | 44.0 |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3803.3** | **55.2** | **120.2** |
-| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1125.3** | **35.5** | — |
-| Muse Glimmer 1.5 30B | Native INT4 | **996.5** | **31.8** | — |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1091.6** | **88.8** | 105.8 |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1502.9** | **53.2** | 46.5 (DSpark) |
-| Maple-Preview | 2-bit MLX | **1374.7** | **57.2** | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2461.7** | **100.5** | 115.2 |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2859.3** | **97.1** | 122.1 |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1140.3** | **88.7** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1990.2** | **90.5** | — |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **545.5** | **29.3** | 49.9 |
+| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **660.0** | **27.4** | 47.1 |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **4027.4** | **55.4** | **120.2** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1157.9** | **35.5** | — |
+| Muse Glimmer 1.5 30B | Native INT4 | **964.6** | **25.7** | — |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1128.4** | **88.4** | 103.8 |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1500.5** | **53.2** | 46.0 (DSpark) |
+| Maple-Preview | 2-bit MLX | **1307.7** | **56.2** | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
