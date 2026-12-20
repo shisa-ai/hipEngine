@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipRuntime, device_compute_units, get_hip_runtime
 from hipengine.core.runtime import MemcpyKind
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -40,8 +40,10 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.core.memory import free as hip_free
+from hipengine.core.projection_sizing import plan_fp16_projection
 from hipengine.core.rocblas import Rocblas
 from hipengine.kernels.hip_gfx1100.evie.evie_ops import build_evie_ops
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_fp16_wmma
 from hipengine.kernels.hip_gfx1100.linear_attn.conv import (
     qwen35_linear_attn_conv_prefill_segments_f32,
     build_qwen35_linear_attn_conv,
@@ -177,6 +179,11 @@ class EvieRunner:
             self.spec.vision_hidden_size // self.spec.vision_num_heads
         )
         self.runtime = runtime or get_hip_runtime()
+        try:
+            device = int(self.runtime.current_device())
+        except Exception:
+            device = 0
+        self._projection_compute_units = device_compute_units(device)
         self.rocblas = rocblas or Rocblas.load()
         # SGEMM needs no auxiliary workspace; release rocBLAS's lazy ~32-MiB
         # device reserve (mirrors the qwen35 GGUF runner) so everything stays
@@ -290,14 +297,32 @@ class EvieRunner:
         # f16 output runs on the matrix cores (~4-6x faster than the f32-out
         # gemm_ex variant on this APU); cast back to fp32 for downstream
         # kernels and the residual stream.
-        self.rocblas.gemm_ex_rowmajor_nt_fp16_compute_f32(
-            self._cast16_scratch.ptr,
-            w_ptr,
-            self._gemm16_out.ptr,
+        plan = plan_fp16_projection(
             rows=rows,
             in_features=fin,
             out_features=fout,
+            compute_units=getattr(self, "_projection_compute_units", None),
         )
+        if plan.use_dense_wmma:
+            dense_gemv_out_fp16_wmma(
+                self._cast16_scratch.ptr,
+                w_ptr,
+                self._gemm16_out.ptr,
+                rows,
+                fin,
+                fout,
+                stream=0,
+                runtime=self.runtime,
+            )
+        else:
+            self.rocblas.gemm_ex_rowmajor_nt_fp16_compute_f32(
+                self._cast16_scratch.ptr,
+                w_ptr,
+                self._gemm16_out.ptr,
+                rows=rows,
+                in_features=fin,
+                out_features=fout,
+            )
         if out_stride is None or out_stride == fout:
             err = self._k("hipengine_evie_cast_f16_to_f32", [_P, _P, _I, _S])(
                 _P(self._gemm16_out.ptr), _P(out_ptr), _I(n_out), _S(0)

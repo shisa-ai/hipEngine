@@ -118,6 +118,78 @@ def test_dense_gemv_out_fp16_wmma_matches_naive(_dense_lib, _runtime):
         _free_all(_runtime, bufs)
 
 
+def test_dense_gemv_out_fp16_wmma_is_bit_identical_to_rocblas_standard(
+    _dense_lib, _runtime
+):
+    from hipengine.core.memory import (
+        copy_device_to_host,
+        copy_host_to_device,
+        free,
+        host_array_ptr,
+        malloc,
+    )
+    from hipengine.core.rocblas import (
+        ROCBLAS_DATATYPE_F16_R,
+        ROCBLAS_DATATYPE_F32_R,
+        Rocblas,
+    )
+    from hipengine.kernels.hip_gfx1100.linear import dense_gemv_out_fp16_wmma
+
+    blas = Rocblas.load()
+    rng = np.random.default_rng(0xD3A60)
+    try:
+        for rows, k in ((17, 2560), (151, 2560), (17, 4096), (151, 4096)):
+            for out_features in (32, 48):
+                x = (
+                    rng.standard_normal((rows, k)).astype(np.float32) * 0.02
+                ).astype(np.float16)
+                w = (
+                    rng.standard_normal((out_features, k)).astype(np.float32) * 0.02
+                ).astype(np.float16)
+                x_dev = malloc(x.nbytes, runtime=_runtime)
+                w_dev = malloc(w.nbytes, runtime=_runtime)
+                out_roc = malloc(rows * out_features * 2, runtime=_runtime)
+                out_wmma = malloc(rows * out_features * 2, runtime=_runtime)
+                try:
+                    copy_host_to_device(x_dev, host_array_ptr(x), runtime=_runtime)
+                    copy_host_to_device(w_dev, host_array_ptr(w), runtime=_runtime)
+                    blas._gemm_ex_rowmajor_nt_fp16(
+                        x_dev.ptr,
+                        w_dev.ptr,
+                        out_roc.ptr,
+                        rows=rows,
+                        in_features=k,
+                        out_features=out_features,
+                        output_datatype=ROCBLAS_DATATYPE_F16_R,
+                        compute_datatype=ROCBLAS_DATATYPE_F32_R,
+                        stream=0,
+                        use_tuned=False,
+                    )
+                    dense_gemv_out_fp16_wmma(
+                        x_dev.ptr,
+                        w_dev.ptr,
+                        out_wmma.ptr,
+                        rows,
+                        k,
+                        out_features,
+                        library=_dense_lib,
+                        runtime=_runtime,
+                    )
+                    _runtime.device_synchronize()
+                    roc = np.empty((rows, out_features), np.float16)
+                    wmma = np.empty((rows, out_features), np.float16)
+                    copy_device_to_host(host_array_ptr(roc), out_roc, runtime=_runtime)
+                    copy_device_to_host(host_array_ptr(wmma), out_wmma, runtime=_runtime)
+                    np.testing.assert_array_equal(wmma, roc)
+                finally:
+                    free(out_wmma, runtime=_runtime)
+                    free(out_roc, runtime=_runtime)
+                    free(w_dev, runtime=_runtime)
+                    free(x_dev, runtime=_runtime)
+    finally:
+        blas.close()
+
+
 def test_dense_dual_gemv_out_fp16_wmma_matches_naive(_dense_lib, _runtime):
     from hipengine.kernels.hip_gfx1100.linear import dense_dual_gemv_out_fp16, dense_dual_gemv_out_fp16_wmma
 
