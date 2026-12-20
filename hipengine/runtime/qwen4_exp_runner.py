@@ -7234,6 +7234,22 @@ def _verify_restore_kernel(backend: str, layers: int, matrix: int, conv: int):
     return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
+def _verify_restore_conv_kernel(backend: str, layers: int, conv: int):
+    if not 1 <= layers <= 65535 or conv <= 0 or conv % 16:
+        return None
+    key = KernelKey(backend, 'gdn_state_layout', 'f32_state', 'restore_conv_row')
+    if not is_registered(key):
+        return None
+    return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
+def _verify_replay_kernel(backend: str):
+    key = KernelKey(backend, 'gdn_state_layout', 'f32_state', 'replay_rowsplit')
+    if not is_registered(key):
+        return None
+    return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
 def _verify_combine_kernel(backend: str, rows: int, top_k: int):
     if top_k != 8 or not 1 <= rows <= 4 or _GDN_STATE_ROWS_CAPTURE.get() is None:
         return None
@@ -10515,6 +10531,11 @@ def run_qwen4_exp_ple(
 _GDN_STATE_ROWS_CAPTURE: contextvars.ContextVar[Mapping[int, tuple[int, int]] | None] = (
     contextvars.ContextVar("qwen4_exp_gdn_state_rows_capture", default=None)
 )
+# ReplaySSM record capture for the same verify pass: maps a GDN layer's
+# recurrent-state pointer to its compact per-token FP32 record buffer.
+_GDN_REPLAY_RECORDS_CAPTURE: contextvars.ContextVar[Mapping[int, int] | None] = (
+    contextvars.ContextVar("qwen4_exp_gdn_replay_records_capture", default=None)
+)
 
 
 def _launch_qwen4_exp_gdn_coefficients_separately(
@@ -10599,6 +10620,14 @@ def run_qwen4_exp_gdn_token_mixer(
     state_rows_capture = (
         capture_map.get(int(recurrent_state_ptr)) if capture_map else None
     )
+    replay_map = _GDN_REPLAY_RECORDS_CAPTURE.get()
+    replay_records_ptr = (
+        replay_map.get(int(recurrent_state_ptr)) if replay_map else None
+    )
+    if replay_records_ptr and not state_rows_capture:
+        raise RuntimeError(
+            "GDN replay-record capture needs the conv state-row capture"
+        )
     if state_rows_capture and not gdn_exact_bulk_conv:
         # The per-row loop runs the decode owner once per row and has nowhere to
         # publish per-token state; only the bulk owner takes state_rows_ptr.
@@ -10770,14 +10799,21 @@ def run_qwen4_exp_gdn_token_mixer(
                     core_image_kwargs["core_f16_ptr"] = image_workspace.ptr
                 state_rows_kwargs = {}
                 if state_rows_capture:
-                    if not getattr(tile16, "supports_state_rows", False):
-                        raise RuntimeError(
-                            "GDN state-row capture needs the row-split recurrence")
-                    state_rows_kwargs["state_rows_ptr"] = state_rows_capture[0]
-                    # Full acceptance keeps the live matrix; only partial
-                    # commits read snapshots in commit_target_block_rows.
-                    state_rows_kwargs["prefixes_only"] = True
-                    captured.add("recurrence")
+                    if replay_records_ptr:
+                        if not getattr(tile16, "supports_replay_records", False):
+                            raise RuntimeError(
+                                "GDN replay-record capture needs the row-split recurrence")
+                        state_rows_kwargs["replay_records_ptr"] = replay_records_ptr
+                        captured.add("recurrence")
+                    else:
+                        if not getattr(tile16, "supports_state_rows", False):
+                            raise RuntimeError(
+                                "GDN state-row capture needs the row-split recurrence")
+                        state_rows_kwargs["state_rows_ptr"] = state_rows_capture[0]
+                        # Full acceptance keeps the live matrix; only partial
+                        # commits read snapshots in commit_target_block_rows.
+                        state_rows_kwargs["prefixes_only"] = True
+                        captured.add("recurrence")
                 owner = _LOOM_PREFILL.get()
                 if (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
                         and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
@@ -11635,7 +11671,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._verify_replay = None
         self._verify_rows_buffers: dict[str, DeviceBuffer] = {}
         self._verify_rows_capacity = 0
+        self._verify_rows_replay = False
         self._pending_verify_block: tuple[Any, ...] | None = None
+        self._pending_verify_replay = False
         self.gdn_prefill_scratch: Qwen4ExpGDNLayerScratch | None = None
         self.qsa_prefill_scratch: Qwen4ExpQSALayerScratch | None = None
         self.ple_prefill_scratch: Qwen4ExpPLEScratch | None = None
@@ -12229,30 +12267,66 @@ class Qwen4ExpGGUFResidentModelRunner:
         )
         return matrix, conv
 
-    def _verify_rows_workspace(self, rows: int) -> Mapping[str, DeviceBuffer]:
-        if rows <= self._verify_rows_capacity:
+    def _verify_replay_record_bytes(self) -> int:
+        cfg = self.config
+        d = int(cfg.gdn_state_size)
+        k_heads = int(cfg.gdn_group_count)
+        v_heads = int(cfg.gdn_time_step_rank)
+        return ((k_heads + v_heads) * d + 3 * v_heads) * DType.FP32.itemsize
+
+    def _verify_replay_records_available(self) -> bool:
+        cfg = self.config
+        if int(cfg.gdn_state_size) != 128:
+            return False
+        k_heads = int(cfg.gdn_group_count)
+        v_heads = int(cfg.gdn_time_step_rank)
+        if not (1 <= k_heads <= 64 and 4 <= v_heads <= 256 and v_heads % 4 == 0):
+            return False
+        if _verify_replay_kernel(self.backend) is None:
+            return False
+        variant = _qwen4_exp_gdn_tile16_variant(
+            getattr(self, "gdn_tile16_variant", None)
+        )
+        tile16 = (
+            qwen4_exp_gdn_prefill_tiled16_f32 if variant is None else
+            resolve(backend=self.backend, layer="gdn_recurrence_norm_gate",
+                    quant="f32_state", variant=variant, missing="none")
+        )
+        return bool(getattr(tile16, "supports_replay_records", False))
+
+    def _verify_rows_workspace(
+        self, rows: int, *, replay: bool = False
+    ) -> Mapping[str, DeviceBuffer]:
+        if (rows <= getattr(self, "_verify_rows_capacity", 0)
+                and getattr(self, "_verify_rows_replay", False) == replay):
             return self._verify_rows_buffers
         assert self.state is not None
         cfg = self.config
         matrix, conv = self._state_row_strides()
         gdn_layers = len(self.gdn_bindings)
         sizes = {
-            "gdn_matrix_rows": gdn_layers * rows * matrix,
             "gdn_conv_rows": gdn_layers * rows * conv,
             "ple_conv": self.state.ple_conv.nbytes,
             "ple_out": rows * cfg.residual_width * DType.FP32.itemsize,
             "argmax_ids": rows * DType.INT64.itemsize,
         }
+        if replay:
+            sizes["replay_records"] = (
+                gdn_layers * rows * self._verify_replay_record_bytes()
+            )
+        else:
+            sizes["gdn_matrix_rows"] = gdn_layers * rows * matrix
         if self._verify_replay is not None:
             self._verify_replay.close()
             self._verify_replay = None
-        for buffer in self._verify_rows_buffers.values():
+        for buffer in getattr(self, "_verify_rows_buffers", {}).values():
             free(buffer, runtime=self.runtime)
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
         for name, nbytes in sizes.items():
             self._verify_rows_buffers[name] = malloc(nbytes, runtime=self.runtime)
         self._verify_rows_capacity = rows
+        self._verify_rows_replay = replay
         return self._verify_rows_buffers
 
     def verify_target_block_state_rows(
@@ -12264,13 +12338,16 @@ class Qwen4ExpGGUFResidentModelRunner:
         """Verify 2..8 rows in one prefill-shaped pass, keeping each row's state.
 
         The pass advances the target by every input row, like
-        :meth:`verify_target_block_batched_body`, but the GDN recurrence and
-        conv also write the state after every row. :meth:`commit_target_block_rows`
-        must follow: it keeps the first ``consumed`` rows by copying that
-        row's GDN and conv states back and rewinding the attention, index,
-        PLE and position cursors, with no replay. Per-row logits come from
-        prefill-shaped kernels (production arithmetic), not from the serial
-        decode step.
+        :meth:`verify_target_block_batched_body`, and leaves the committed GDN
+        matrix untouched. When the row-split owner supports compact records,
+        the recurrence writes ReplaySSM's FP32 (k, v, inv_k, decay, beta)
+        records and :meth:`commit_target_block_rows` replays the first
+        ``consumed`` tokens into the live matrix; otherwise the recurrence
+        writes per-token state rows and the commit copies the selected row.
+        The conv state still captures rows and the PLE history is restored by
+        recompute, so the commit also rewinds the attention, index, PLE and
+        position cursors. Per-row logits come from prefill-shaped kernels
+        (production arithmetic), not from the serial decode step.
         """
 
         self._require_open()
@@ -12312,15 +12389,26 @@ class Qwen4ExpGGUFResidentModelRunner:
             raise ValueError("Qwen4Exp state-row verify needs 2..8 rows")
         assert self.state is not None
         cfg = self.config
-        buffers = self._verify_rows_workspace(count)
+        replay = self._verify_replay_records_available()
+        buffers = self._verify_rows_workspace(count, replay=replay)
         matrix, conv = self._state_row_strides()
+        record_bytes = self._verify_replay_record_bytes() if replay else 0
         capture: dict[int, tuple[int, int]] = {}
+        replay_capture: dict[int, int] = {}
         for binding in self.gdn_bindings.values():
             index = int(binding.gdn_state_index)
-            capture[self.state.gdn_matrix.ptr + index * matrix] = (
-                buffers["gdn_matrix_rows"].ptr + index * count * matrix,
-                buffers["gdn_conv_rows"].ptr + index * count * conv,
-            )
+            matrix_ptr = self.state.gdn_matrix.ptr + index * matrix
+            conv_ptr = buffers["gdn_conv_rows"].ptr + index * count * conv
+            if replay:
+                capture[matrix_ptr] = (0, conv_ptr)
+                replay_capture[matrix_ptr] = (
+                    buffers["replay_records"].ptr + index * count * record_bytes
+                )
+            else:
+                capture[matrix_ptr] = (
+                    buffers["gdn_matrix_rows"].ptr + index * count * matrix,
+                    conv_ptr,
+                )
         self.runtime.memcpy_async(
             buffers["ple_conv"].ptr, self.state.ple_conv.ptr,
             self.state.ple_conv.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
@@ -12333,15 +12421,22 @@ class Qwen4ExpGGUFResidentModelRunner:
         compact = (self._shared_position_context is not None
                    and self._shared_position_context_host is not None)
         token = _GDN_STATE_ROWS_CAPTURE.set(MappingProxyType(capture))
+        replay_token = (
+            _GDN_REPLAY_RECORDS_CAPTURE.set(MappingProxyType(replay_capture))
+            if replay else None
+        )
         try:
             last_residual_ptr, hidden_rows = self._prefill_chunk(
                 tokens, capture_hidden_seeds=True, defer_decode_position=compact
             )
         finally:
+            if replay_token is not None:
+                _GDN_REPLAY_RECORDS_CAPTURE.reset(replay_token)
             _GDN_STATE_ROWS_CAPTURE.reset(token)
         if compact:
             self._prepare_decode_positions(start + count - 1)
         self._pending_verify_block = (tokens, start, hash_states, count)
+        self._pending_verify_replay = replay
         row_bytes = cfg.residual_width * DType.BF16.itemsize
         head = run_qwen4_exp_gr_read(
             int(last_residual_ptr) - (count - 1) * row_bytes,
@@ -12415,39 +12510,76 @@ class Qwen4ExpGGUFResidentModelRunner:
         if self._pending_verify_block is None:
             raise RuntimeError("no Qwen4Exp verify block is pending")
         tokens, start, hash_states, count = self._pending_verify_block
+        replay = bool(getattr(self, "_pending_verify_replay", False))
+        self._pending_verify_replay = False
         consumed = int(consumed)
         if not 1 <= consumed <= count:
             raise ValueError("consumed rows must be in 1..block rows")
         self._pending_verify_block = None
-        if consumed == count:
+        if consumed == count and not replay:
             return
-        assert self.state is not None and self.ple_prefill_scratch is not None
+        assert self.state is not None
         cfg = self.config
         buffers = self._verify_rows_buffers
         matrix, conv = self._state_row_strides()
         last = consumed - 1
         layers = len(self.gdn_bindings)
-        restore = _verify_restore_kernel(self.backend, layers, matrix, conv) if layers else None
-        if restore is not None:
-            # State indices are dense by construction in bind_qwen4_exp_gdn_layer.
-            restore(
-                self.state.gdn_matrix.ptr, self.state.gdn_conv.ptr,
-                buffers['gdn_matrix_rows'].ptr, buffers['gdn_conv_rows'].ptr,
-                matrix, conv, count, last, layers, runtime=self.runtime,
+        if replay:
+            replay_kernel = _verify_replay_kernel(self.backend)
+            if replay_kernel is None:
+                raise RuntimeError("Qwen4Exp replay commit kernel is unavailable")
+            replay_kernel(
+                self.state.gdn_matrix.ptr, buffers["replay_records"].ptr,
+                layers, count, consumed, cfg.gdn_group_count,
+                cfg.gdn_time_step_rank, runtime=self.runtime,
             )
+            if consumed < count:
+                restore_conv = (
+                    _verify_restore_conv_kernel(self.backend, layers, conv)
+                    if layers else None
+                )
+                if restore_conv is not None:
+                    restore_conv(
+                        self.state.gdn_conv.ptr, buffers["gdn_conv_rows"].ptr,
+                        conv, count, last, layers, runtime=self.runtime,
+                    )
+                else:
+                    for binding in self.gdn_bindings.values():
+                        index = int(binding.gdn_state_index)
+                        self.runtime.memcpy_async(
+                            self.state.gdn_conv.ptr + index * conv,
+                            buffers["gdn_conv_rows"].ptr
+                            + (index * count + last) * conv,
+                            conv, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+                        )
+            if consumed == count:
+                return
         else:
-            for binding in self.gdn_bindings.values():
-                index = int(binding.gdn_state_index)
-                self.runtime.memcpy_async(
-                    self.state.gdn_matrix.ptr + index * matrix,
-                    buffers["gdn_matrix_rows"].ptr + (index * count + last) * matrix,
-                    matrix, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+            restore = (
+                _verify_restore_kernel(self.backend, layers, matrix, conv)
+                if layers else None
+            )
+            if restore is not None:
+                # State indices are dense by construction in bind_qwen4_exp_gdn_layer.
+                restore(
+                    self.state.gdn_matrix.ptr, self.state.gdn_conv.ptr,
+                    buffers['gdn_matrix_rows'].ptr, buffers['gdn_conv_rows'].ptr,
+                    matrix, conv, count, last, layers, runtime=self.runtime,
                 )
-                self.runtime.memcpy_async(
-                    self.state.gdn_conv.ptr + index * conv,
-                    buffers["gdn_conv_rows"].ptr + (index * count + last) * conv,
-                    conv, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
-                )
+            else:
+                for binding in self.gdn_bindings.values():
+                    index = int(binding.gdn_state_index)
+                    self.runtime.memcpy_async(
+                        self.state.gdn_matrix.ptr + index * matrix,
+                        buffers["gdn_matrix_rows"].ptr + (index * count + last) * matrix,
+                        matrix, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+                    )
+                    self.runtime.memcpy_async(
+                        self.state.gdn_conv.ptr + index * conv,
+                        buffers["gdn_conv_rows"].ptr + (index * count + last) * conv,
+                        conv, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+                    )
+        assert self.ple_prefill_scratch is not None
         # The PLE conv history a prefill of the consumed rows leaves: restore
         # the history from before the block and rerun the conv on those rows
         # (its history update only copies inputs).
@@ -13855,7 +13987,9 @@ class Qwen4ExpGGUFResidentModelRunner:
             free(buffer, runtime=self.runtime)
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
+        self._verify_rows_replay = False
         self._pending_verify_block = None
+        self._pending_verify_replay = False
         if getattr(self, '_loom_gdn', None) is not None:
             self._loom_gdn.close()
             self._loom_gdn = None

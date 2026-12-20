@@ -377,6 +377,182 @@ def test_restore_row_requires_vector_aligned_states(layers, matrix, conv, fast):
     assert select('unregistered_backend', layers, matrix, conv) is None
 
 
+@pytest.mark.parametrize('layers,conv,fast', [
+    (0, 16, False), (1, 16, True), (2, 12, False), (30, 8192, True),
+])
+def test_restore_conv_row_requires_vector_aligned_state(layers, conv, fast):
+    select = runner_module._verify_restore_conv_kernel
+    assert callable(select('hip_gfx1100', layers, conv)) is fast
+    assert select('unregistered_backend', layers, conv) is None
+
+
+def test_verify_replay_capability_gating():
+    runner = _runner()
+    runner.backend = 'hip_gfx1151'
+    runner.gdn_tile16_variant = 'rowsplit'
+    runner.config = SimpleNamespace(
+        gdn_state_size=128, gdn_group_count=16, gdn_time_step_rank=48,
+    )
+    replay = lambda **kwargs: None
+    tile16 = SimpleNamespace(supports_replay_records=True)
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(runner_module, '_verify_replay_kernel', lambda backend: replay)
+        monkeypatch.setattr(runner_module, 'resolve', lambda **kwargs: tile16)
+        assert runner._verify_replay_records_available()
+        assert runner._verify_replay_record_bytes() == (64 * 128 + 3 * 48) * 4
+
+        tile16.supports_replay_records = False
+        assert not runner._verify_replay_records_available()
+        tile16.supports_replay_records = True
+        monkeypatch.setattr(runner_module, '_verify_replay_kernel', lambda backend: None)
+        assert not runner._verify_replay_records_available()
+        monkeypatch.setattr(runner_module, '_verify_replay_kernel', lambda backend: replay)
+        runner.config.gdn_time_step_rank = 46
+        assert not runner._verify_replay_records_available()
+    finally:
+        monkeypatch.undo()
+
+
+def test_verify_rows_workspace_replay_omits_matrix_snapshot(monkeypatch):
+    runner = _runner()
+    runner.runtime = object()
+    runner.state = SimpleNamespace(ple_conv=SimpleNamespace(nbytes=32))
+    runner.gdn_bindings = {0: SimpleNamespace(gdn_state_index=0)}
+    runner._verify_replay = None
+    runner.config = SimpleNamespace(
+        gdn_time_step_rank=48, gdn_state_size=128, gdn_group_count=16,
+        gdn_inner_size=48 * 128, gdn_conv_kernel=4, residual_width=512,
+    )
+    allocations = []
+    next_ptr = 0x10000
+
+    def fake_malloc(nbytes, *, runtime):
+        nonlocal next_ptr
+        buffer = DeviceBuffer(next_ptr, nbytes)
+        next_ptr += ((nbytes + 255) // 256) * 256
+        allocations.append((buffer, nbytes))
+        return buffer
+
+    monkeypatch.setattr(runner_module, 'malloc', fake_malloc)
+    monkeypatch.setattr(runner_module, 'free', lambda buffer, *, runtime: None)
+
+    buffers = runner._verify_rows_workspace(4, replay=True)
+    assert set(buffers) == {
+        'replay_records', 'gdn_conv_rows', 'ple_conv', 'ple_out', 'argmax_ids',
+    }
+    matrix_bytes = 48 * 128 * 128 * 4
+    conv_bytes = (2 * 16 * 128 + 48 * 128) * 4 * 4
+    record_bytes = (64 * 128 + 3 * 48) * 4
+    assert buffers['replay_records'].nbytes == 4 * record_bytes
+    assert buffers['gdn_conv_rows'].nbytes == 4 * conv_bytes
+    assert 'gdn_matrix_rows' not in buffers
+    assert runner._verify_rows_replay is True
+
+    allocations.clear()
+    buffers = runner._verify_rows_workspace(4, replay=False)
+    assert 'gdn_matrix_rows' in buffers
+    assert buffers['gdn_matrix_rows'].nbytes == 4 * matrix_bytes
+    assert 'replay_records' not in buffers
+    assert runner._verify_rows_replay is False
+
+
+def test_replay_commit_replays_matrix_for_full_acceptance():
+    runner = _runner()
+    runner.state.gdn_matrix = DeviceBuffer(0x1000, 16)
+    runner.state.gdn_conv = DeviceBuffer(0x2000, 16)
+    runner.state.ple_conv = DeviceBuffer(0x3000, 32)
+    runner._pending_verify_block = ((10, 11, 12, 13), 7, {1: 'start'}, 4)
+    runner._pending_verify_replay = True
+    runner._verify_rows_buffers = {
+        'replay_records': DeviceBuffer(0x5000, 64),
+        'gdn_conv_rows': DeviceBuffer(0x6000, 64),
+        'ple_conv': DeviceBuffer(0x7000, 32),
+        'ple_out': DeviceBuffer(0x8000, 16),
+    }
+    runner._state_row_strides = lambda: (16, 8)
+    runner.gdn_bindings = {0: SimpleNamespace(gdn_state_index=0)}
+    runner.backend = 'hip_gfx1151'
+    runner.runtime = SimpleNamespace(memcpy_async=lambda *args: pytest.fail('unexpected copy'))
+    runner.config = SimpleNamespace(
+        gdn_group_count=16, gdn_time_step_rank=48, ple_layers=(),
+    )
+    calls = []
+    replay = lambda *args, **kwargs: calls.append((args, kwargs))
+    old = runner_module._verify_replay_kernel
+    runner_module._verify_replay_kernel = lambda backend: replay
+    try:
+        runner.commit_target_block_rows(4)
+    finally:
+        runner_module._verify_replay_kernel = old
+    assert calls == [((
+        0x1000, 0x5000, 1, 4, 4, 16, 48,
+    ), {'runtime': runner.runtime})]
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+
+
+@pytest.mark.parametrize('consumed', [1, 2, 3])
+def test_replay_commit_partial_restores_conv_and_rewinds_ple(
+    uploads, monkeypatch, consumed
+):
+    runner = _cursor_runner(states=2)
+    runner.state.gdn_matrix = DeviceBuffer(0x1000, 16)
+    runner.state.gdn_conv = DeviceBuffer(0x2000, 16)
+    runner.state.ple_conv = DeviceBuffer(0x3000, 32)
+    runner.ple_prefill_scratch = SimpleNamespace()
+    runner._pending_verify_block = ((10, 11, 12, 13), 7, {1: 'start'}, 4)
+    runner._pending_verify_replay = True
+    runner._verify_rows_buffers = {
+        'replay_records': DeviceBuffer(0x5000, 64),
+        'gdn_conv_rows': DeviceBuffer(0x6000, 64),
+        'ple_conv': DeviceBuffer(0x7000, 32),
+        'ple_out': DeviceBuffer(0x8000, 16),
+    }
+    runner._state_row_strides = lambda: (16, 8)
+    runner.gdn_bindings = {0: SimpleNamespace(gdn_state_index=0)}
+    runner.backend = 'hip_gfx1151'
+    runner.runtime = SimpleNamespace(memcpy_async=lambda *args: copies.append(args))
+    copies = []
+    runner.config = SimpleNamespace(
+        gdn_group_count=16, gdn_time_step_rank=48, ple_layers=(),
+        ple_eos_token_id=0, ple_layer_multipliers=(), ple_head_offsets=(),
+        ple_head_vocab_sizes=(), ple_heads_per_ngram=1, ple_ngram_size=3,
+    )
+    replay_calls = []
+    conv_calls = []
+    monkeypatch.setattr(
+        runner_module, '_verify_replay_kernel',
+        lambda backend: lambda *args, **kwargs: replay_calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        runner_module, '_verify_restore_conv_kernel',
+        lambda backend, layers, conv: lambda *args, **kwargs: conv_calls.append(
+            (args, kwargs)
+        ),
+    )
+    hashes = {2: 'accepted'}
+    monkeypatch.setattr(
+        runner_module, 'ple_hash_rows',
+        lambda tokens, **kwargs: (None, hashes),
+    )
+
+    runner.commit_target_block_rows(consumed)
+
+    assert replay_calls == [((
+        0x1000, 0x5000, 1, 4, consumed, 16, 48,
+    ), {'runtime': runner.runtime})]
+    assert conv_calls == [((
+        0x2000, 0x6000, 8, 4, consumed - 1, 1,
+    ), {'runtime': runner.runtime})]
+    assert len(copies) == 1
+    assert copies[0][0] == 0x3000 and copies[0][1] == 0x7000
+    assert runner.position == 7 + consumed
+    assert runner.ple_hash_states == hashes
+    assert runner._pending_verify_block is None
+    assert runner._pending_verify_replay is False
+
+
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("consumed", [1, 2, 3])
 def test_partial_verify_commit_publishes_cursors_through_shared_helper(
