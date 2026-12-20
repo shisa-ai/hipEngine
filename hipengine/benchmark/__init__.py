@@ -58,6 +58,15 @@ from hipengine.benchmark.exact_tokens import (
     load_exact_token_fixture,
     validate_exact_token_parity,
 )
+from hipengine.benchmark.operator_soak import (
+    DEFAULT_BOOTSTRAP_SAMPLES as SOAK_DEFAULT_BOOTSTRAP_SAMPLES,
+    DEFAULT_BOOTSTRAP_SEED as SOAK_DEFAULT_BOOTSTRAP_SEED,
+    DEFAULT_CONFIDENCE as SOAK_DEFAULT_CONFIDENCE,
+    DEFAULT_MIN_TAIL_EXCEEDANCES as SOAK_DEFAULT_MIN_TAIL_EXCEEDANCES,
+    DEFAULT_TAIL_QUANTILE as SOAK_DEFAULT_TAIL_QUANTILE,
+    margin_record as soak_margin_record,
+    summarize_margins as summarize_soak_margins,
+)
 from hipengine.benchmark.matrix import (
     BENCHMARK_MATRIX_KIND,
     BENCHMARK_MATRIX_MANIFEST_KIND,
@@ -169,4 +178,11 @@ __all__ = [
     "validate_artifact_provenance",
     "validate_benchmark_matrix",
     "validate_prompt_records",
+    "SOAK_DEFAULT_BOOTSTRAP_SAMPLES",
+    "SOAK_DEFAULT_BOOTSTRAP_SEED",
+    "SOAK_DEFAULT_CONFIDENCE",
+    "SOAK_DEFAULT_MIN_TAIL_EXCEEDANCES",
+    "SOAK_DEFAULT_TAIL_QUANTILE",
+    "soak_margin_record",
+    "summarize_soak_margins",
 ]

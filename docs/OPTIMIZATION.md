@@ -38,6 +38,9 @@ in every mode. A timing pass is not a quality certificate.
 5. **Operator gate.** Check the kernel against the float64 reference within its
    precision class
    ([`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.1). Seconds, not hours.
+   When a kernel's error sits near its class bound, run the fresh-input soak
+   (`scripts/operator_gate_soak.py`) and report the tightest margin and
+   per-run failure probability.
 6. **End-to-end A/B.** Baseline and candidate in one process or back-to-back
    on the same host, alternating order, at least three measured runs each,
    median reported. A microbenchmark gain must survive the full path. For

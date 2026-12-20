@@ -116,6 +116,17 @@ class. Fix it or declare it honestly; do not loosen the bound per kernel.
 The operator gate is cheap. It is the gate an optimization loop runs on every
 candidate, together with the end-to-end speed measurement.
 
+**Soak tooling for near-bound kernels.** A deterministic fixed-shape gate can
+pass while fresh inputs occasionally exceed the class bound.
+[`scripts/operator_gate_soak.py`](../scripts/operator_gate_soak.py) runs
+thousands of fresh seeded inputs through a representative quantized linear
+operator gate, records each check's normalized margin, and reports the tightest
+margin plus per-check and per-run failure probabilities with confidence
+intervals. The reusable margin recorder and exponential-tail estimator live in
+`hipengine.benchmark.operator_soak`. The soak is diagnostic evidence, not a
+replacement for the fixed-shape gate; report the kernel, shapes, fresh-input
+distribution, oracle and class bound with the result.
+
 ### 4.2 Model-quality gate (at promotion, not per iteration)
 
 Run once per model/quant/backend when a route is promoted to `production`
