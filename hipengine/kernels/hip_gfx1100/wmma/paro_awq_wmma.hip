@@ -56,14 +56,6 @@ __device__ inline int awq_shift_for_pack_lane(int lane) {
 }
 
 template <typename scalar_t>
-static constexpr bool expert_grid =
-#ifdef PARO_EXPERT_GRID
-    __is_same(scalar_t, half_t);
-#else
-    false;
-#endif
-
-template <typename scalar_t>
 __launch_bounds__(32, 2)
 __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     const scalar_t* __restrict__ x,
@@ -93,22 +85,21 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   const int64_t out_features_total = out_features_a + out_features_b;
   if (col_start >= out_features_total) return;
 
-  const int64_t expert_id = expert_grid<scalar_t> ? row_tile : tile_expert[row_tile];
+  const int64_t expert_id = tile_expert[row_tile];
   if (expert_id < 0 || expert_id >= num_experts) return;
 
   const int64_t compact_base = expert_start_compact[expert_id];
   const int64_t expert_count = expert_start_compact[expert_id + 1] - compact_base;
   const int64_t wmma_base = expert_start_wmma[expert_id];
   const int64_t row_start_in_wmma = static_cast<int64_t>(row_tile) * 16;
-  const int64_t first = expert_grid<scalar_t> ? 0 : row_start_in_wmma - wmma_base;
+  const int64_t tile_row_in_expert = row_start_in_wmma - wmma_base;
 #if defined(__gfx1151__)
   constexpr bool pair_tiles = __is_same(scalar_t, half_t);
 #else
   constexpr bool pair_tiles = false;
 #endif
   // Pair relative to this expert, not the grid: an expert can start on an odd tile.
-  if (pair_tiles && (first & 16)) return;
-  auto project = [&](int64_t tile_row_in_expert) {
+  if (pair_tiles && (tile_row_in_expert & 16)) return;
   const bool second = pair_tiles && tile_row_in_expert + 16 < expert_count;
   float8_t acc_next = {};
 
@@ -203,12 +194,6 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         }
       }
     }
-  }
-  };
-  if constexpr (expert_grid<scalar_t>) {
-    for (int64_t row = 0; row < expert_count; row += pair_tiles ? 32 : 16) project(row);
-  } else {
-    project(first);
   }
 }
 
@@ -357,8 +342,7 @@ int launch_dual(
   const int64_t out_features_total = (out_packed_a + out_packed_b) * 8;
   hipLaunchKernelGGL(
       (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t>),
-      dim3(static_cast<unsigned int>((out_features_total + 15) / 16),
-           static_cast<unsigned int>(expert_grid<scalar_t> ? num_experts : wmma_total_rows / 16)),
+      dim3(static_cast<unsigned int>((out_features_total + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),
       dim3(32),
       0,
       stream,
