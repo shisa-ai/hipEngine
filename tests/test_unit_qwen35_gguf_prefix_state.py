@@ -707,3 +707,158 @@ def test_unpooled_snapshot_close_frees_each_view_exactly_once() -> None:
 
     snapshot.close()
     assert runtime.freed == [recurrent.ptr, conv.ptr]
+
+
+def test_reserve_allocates_views_without_copying_and_finish_synchronizes() -> None:
+    runtime = _FakeRuntime()
+    pool = _RecordingPool(runtime)
+    conv_states, recurrent_states = _two_layer_state()
+
+    snapshot = Qwen35GGUFPrefixStateSnapshot.reserve(
+        runtime=runtime,
+        runner=object(),
+        kv_storage_dtype=DType.BF16,
+        kv_storage_layout="uniform",
+        position=768,
+        block_ids=(4, 9, 11),
+        backing=object(),
+        layer_conv_states=conv_states,
+        layer_recurrent_states=recurrent_states,
+        arena_pool=pool,
+    )
+
+    arena = pool.arenas[0]
+    assert snapshot.arena is arena
+    assert snapshot.closed is False
+    assert runtime.memcpy_async_calls == []
+    assert runtime.device_synchronize_calls == 0
+    for conv_state, recurrent_state, conv_view, recurrent_view in zip(
+        conv_states,
+        recurrent_states,
+        snapshot.layer_conv_states,
+        snapshot.layer_recurrent_states,
+    ):
+        assert conv_view is not None and recurrent_view is not None
+        assert arena.owns(conv_view) and arena.owns(recurrent_view)
+        assert conv_view.nbytes == conv_state.nbytes
+        assert recurrent_view.nbytes == recurrent_state.nbytes
+
+    committed = snapshot.finish(stream=0)
+    assert committed is snapshot
+    assert runtime.device_synchronize_calls == 1
+    assert runtime.stream_synchronize_calls == []
+    assert snapshot.closed is False
+
+    snapshot.close()
+    assert snapshot.closed is True
+    assert pool.releases == [arena]
+    pool.close()
+    assert runtime.freed == [arena.owner.ptr]
+
+
+def test_reserve_finish_on_stream_synchronizes_that_stream() -> None:
+    runtime = _FakeRuntime()
+    pool = _RecordingPool(runtime)
+    conv_states, recurrent_states = _two_layer_state()
+    snapshot = Qwen35GGUFPrefixStateSnapshot.reserve(
+        runtime=runtime,
+        runner=object(),
+        kv_storage_dtype=DType.BF16,
+        kv_storage_layout="uniform",
+        position=512,
+        block_ids=(4, 9),
+        backing=object(),
+        layer_conv_states=conv_states,
+        layer_recurrent_states=recurrent_states,
+        arena_pool=pool,
+    )
+    snapshot.finish(stream=7)
+    assert runtime.stream_synchronize_calls == [7]
+    assert runtime.device_synchronize_calls == 0
+    snapshot.close()
+    pool.close()
+
+
+def test_reserve_rejects_partial_state_before_acquiring_arena() -> None:
+    runtime = _FakeRuntime()
+    pool = _RecordingPool(runtime)
+    conv_states, recurrent_states = _two_layer_state()
+    with pytest.raises(ValueError, match="partial linear state at layer 0"):
+        Qwen35GGUFPrefixStateSnapshot.reserve(
+            runtime=runtime,
+            runner=object(),
+            kv_storage_dtype=DType.BF16,
+            kv_storage_layout="uniform",
+            position=512,
+            block_ids=(4, 9),
+            backing=object(),
+            layer_conv_states=(conv_states[0], None),
+            layer_recurrent_states=(None, recurrent_states[1]),
+            arena_pool=pool,
+        )
+    assert pool.arenas == []
+    assert pool.releases == []
+    pool.close()
+
+
+def test_abort_synchronizes_then_releases_reserved_arena() -> None:
+    runtime = _FakeRuntime()
+    pool = _RecordingPool(runtime)
+    conv_states, recurrent_states = _two_layer_state()
+    snapshot = Qwen35GGUFPrefixStateSnapshot.reserve(
+        runtime=runtime,
+        runner=object(),
+        kv_storage_dtype=DType.BF16,
+        kv_storage_layout="uniform",
+        position=512,
+        block_ids=(4, 9),
+        backing=object(),
+        layer_conv_states=conv_states,
+        layer_recurrent_states=recurrent_states,
+        arena_pool=pool,
+    )
+    arena = pool.arenas[0]
+    snapshot.abort(stream=3)
+    assert snapshot.closed is True
+    assert runtime.stream_synchronize_calls == [3]
+    assert runtime.log.index(("sync", "stream", 3)) < runtime.log.index(
+        ("pool.release", arena.owner.ptr)
+    )
+    assert pool.releases == [arena]
+    # Aborting an already-aborted snapshot is a no-op.
+    snapshot.abort(stream=3)
+    assert runtime.stream_synchronize_calls == [3]
+    pool.close()
+    assert runtime.freed == [arena.owner.ptr]
+
+
+def test_finish_synchronization_failure_quarantines_reserved_arena() -> None:
+    runtime = _FakeRuntime()
+    pool = _RecordingPool(runtime)
+    conv_states, recurrent_states = _two_layer_state()
+    snapshot = Qwen35GGUFPrefixStateSnapshot.reserve(
+        runtime=runtime,
+        runner=object(),
+        kv_storage_dtype=DType.BF16,
+        kv_storage_layout="uniform",
+        position=512,
+        block_ids=(4, 9),
+        backing=object(),
+        layer_conv_states=conv_states,
+        layer_recurrent_states=recurrent_states,
+        arena_pool=pool,
+    )
+    arena = pool.arenas[0]
+    runtime.fail_synchronize = True
+    with pytest.raises(RuntimeError, match="injected synchronize failure"):
+        snapshot.finish(stream=5)
+    assert snapshot.closed is True
+    assert snapshot.arena is None
+    assert pool.stats()["quarantined_arenas"] == 1
+    assert pool.releases == []
+    assert not arena.closed
+    # A later successful pool close retires the quarantine and frees the arena.
+    runtime.fail_synchronize = False
+    pool.close()
+    assert arena.closed is True
+    assert runtime.freed == [arena.owner.ptr]

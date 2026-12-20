@@ -515,6 +515,18 @@ def _prefill_reference_suffix(
             )
         return result
     segments = _gguf_prefix_suffix_segments(session.position, full_prompt_length, suffix)
+    eligible = getattr(session, "prefix_state_snapshot_in_kernel_eligible", None)
+    if callable(eligible):
+        boundary = (int(full_prompt_length) // 256) * 256
+        if eligible(
+            boundary=boundary,
+            chunk_start=int(session.position),
+            chunk_rows=len(suffix),
+        ):
+            # The served route writes the boundary checkpoint in-kernel and
+            # keeps the suffix as one slab, so the reference must consume the
+            # same slab shape rather than the legacy split at the boundary.
+            segments = (suffix,)
     with _temporary_env({_CAPTURE_PREFILL_GDN_ENV: "1"}):
         for index, segment in enumerate(segments):
             results = session.prefill_batch_native(

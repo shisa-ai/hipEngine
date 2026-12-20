@@ -26,6 +26,34 @@ _ARENA_ALIGNMENT_BYTES = 4096
 _MIN_ARENA_BYTES = 4096
 
 
+def _snapshot_arena_capacity(
+    conv_states: tuple[DeviceBuffer | None, ...],
+    recurrent_states: tuple[DeviceBuffer | None, ...],
+) -> int:
+    if len(conv_states) != len(recurrent_states):
+        raise ValueError(
+            "GGUF prefix snapshot requires one Conv and one GDN state per"
+            f" layer: got {len(conv_states)} Conv and"
+            f" {len(recurrent_states)} GDN states"
+        )
+    arena_capacity = 0
+    for layer_id, (conv_state, recurrent_state) in enumerate(
+        zip(conv_states, recurrent_states)
+    ):
+        if (conv_state is None) != (recurrent_state is None):
+            raise ValueError(
+                f"GGUF prefix snapshot partial linear state at layer {layer_id}"
+            )
+        if conv_state is None:
+            continue
+        assert recurrent_state is not None
+        for nbytes in (int(conv_state.nbytes), int(recurrent_state.nbytes)):
+            arena_capacity += (
+                (nbytes + _ARENA_ALIGNMENT_BYTES - 1) // _ARENA_ALIGNMENT_BYTES
+            ) * _ARENA_ALIGNMENT_BYTES
+    return arena_capacity
+
+
 def _pool_capacity(nbytes: int) -> int:
     """Free-list key: the owner size ``acquire`` will allocate for a request.
 
@@ -207,6 +235,102 @@ class Qwen35GGUFPrefixStateSnapshot:
     # the arena is returned to the pool on close instead of freed per buffer.
     arena: DeviceMemoryArena | None = None
     arena_pool: "_GGUFPrefixSnapshotArenaPool | None" = None
+
+    @classmethod
+    def reserve(
+        cls,
+        *,
+        runtime: HipRuntime,
+        runner: object,
+        kv_storage_dtype: DType,
+        kv_storage_layout: str,
+        position: int,
+        block_ids: tuple[int, ...],
+        backing: object,
+        layer_conv_states: tuple[DeviceBuffer | None, ...],
+        layer_recurrent_states: tuple[DeviceBuffer | None, ...],
+        arena_pool: _GGUFPrefixSnapshotArenaPool,
+    ) -> "Qwen35GGUFPrefixStateSnapshot":
+        """Allocate a pooled snapshot slot for in-kernel boundary capture.
+
+        No copies are issued: the caller's prefill kernels write directly into
+        the returned per-layer views at the boundary token. The snapshot must
+        be committed with :meth:`finish` or released with :meth:`abort` once
+        the prefill call returns or fails.
+        """
+
+        conv_states = tuple(layer_conv_states)
+        recurrent_states = tuple(layer_recurrent_states)
+        if arena_pool is None:
+            raise ValueError("GGUF prefix snapshot requires an arena pool")
+        arena_capacity = _snapshot_arena_capacity(conv_states, recurrent_states)
+        arena = arena_pool.acquire(max(_MIN_ARENA_BYTES, arena_capacity))
+        conv_backups: list[DeviceBuffer | None] = []
+        recurrent_backups: list[DeviceBuffer | None] = []
+        try:
+            for conv_state, recurrent_state in zip(conv_states, recurrent_states):
+                if conv_state is None:
+                    conv_backups.append(None)
+                    recurrent_backups.append(None)
+                    continue
+                assert recurrent_state is not None
+                conv_backups.append(arena.allocate(int(conv_state.nbytes)))
+                recurrent_backups.append(arena.allocate(int(recurrent_state.nbytes)))
+        except BaseException:
+            # No kernels or copies were submitted from reserve itself.
+            arena_pool.release(arena)
+            raise
+        return cls(
+            runtime=runtime,
+            runner=runner,
+            kv_storage_dtype=kv_storage_dtype,
+            kv_storage_layout=str(kv_storage_layout),
+            position=int(position),
+            block_ids=tuple(int(block_id) for block_id in block_ids),
+            backing=backing,
+            layer_conv_states=tuple(conv_backups),
+            layer_recurrent_states=tuple(recurrent_backups),
+            arena=arena,
+            arena_pool=arena_pool,
+        )
+
+    def finish(self, *, stream: int = 0) -> "Qwen35GGUFPrefixStateSnapshot":
+        """Retire the boundary writes and return this snapshot as committed.
+
+        The in-kernel writes are asynchronous, so the snapshot is only safe to
+        publish or recycle after the prefill stream retires. A failed retirement
+        quarantines the arena in the pool rather than freeing memory that may
+        still be written by queued kernels.
+        """
+
+        if self.closed:
+            raise RuntimeError("GGUF prefix snapshot is closed")
+        try:
+            _synchronize(self.runtime, stream)
+        except BaseException:
+            arena = self.arena
+            if arena is not None and self.arena_pool is not None:
+                self.arena_pool.quarantine(arena, stream=int(stream))
+                self.arena = None
+            self.closed = True
+            raise
+        return self
+
+    def abort(self, *, stream: int = 0) -> None:
+        """Retire any queued boundary writes and release the reserved arena."""
+
+        if self.closed:
+            return
+        try:
+            _synchronize(self.runtime, stream)
+        except BaseException:
+            arena = self.arena
+            if arena is not None and self.arena_pool is not None:
+                self.arena_pool.quarantine(arena, stream=int(stream))
+                self.arena = None
+            self.closed = True
+            raise
+        self.close()
 
     @classmethod
     def capture(

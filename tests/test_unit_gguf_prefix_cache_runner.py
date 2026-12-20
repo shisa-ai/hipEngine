@@ -212,6 +212,54 @@ class _FakePrefixOwner:
         del slots
 
 
+class _FakeInKernelPrefixSession(_FakePrefixSession):
+    """Prefix session that writes the boundary snapshot during suffix prefill."""
+
+    def __init__(self, slot_id: int) -> None:
+        super().__init__(slot_id)
+        self.in_kernel_begins: list[tuple[int, int, int]] = []
+        self.in_kernel_finishes: list[int] = []
+        self.in_kernel_aborts: list[int] = []
+        self._in_kernel_snapshot: _FakePrefixSnapshot | None = None
+
+    def begin_prefix_state_snapshot_in_kernel(
+        self, *, boundary: int, chunk_start: int, chunk_rows: int
+    ):
+        assert self._in_kernel_snapshot is None
+        assert int(self.position) == int(chunk_start)
+        assert int(chunk_start) < int(boundary) < int(chunk_start) + int(chunk_rows)
+        assert self.allocation is not None
+        snapshot = _FakePrefixSnapshot(
+            source_slot_id=self.slot_id,
+            position=int(boundary),
+            block_ids=tuple(self.allocation.block_ids[: int(boundary) // 256]),
+        )
+        self._in_kernel_snapshot = snapshot
+        self.in_kernel_begins.append((int(boundary), int(chunk_start), int(chunk_rows)))
+        return snapshot
+
+    def finish_prefix_state_snapshot_in_kernel(self, *, stream: int = 0):
+        assert stream == 0
+        snapshot = self._in_kernel_snapshot
+        assert snapshot is not None
+        self._in_kernel_snapshot = None
+        self.in_kernel_finishes.append(int(snapshot.position))
+        return snapshot
+
+    def abort_prefix_state_snapshot_in_kernel(self, *, stream: int = 0):
+        assert stream == 0
+        snapshot = self._in_kernel_snapshot
+        self._in_kernel_snapshot = None
+        if snapshot is not None:
+            snapshot.close()
+            self.in_kernel_aborts.append(int(snapshot.position))
+
+
+class _FakeInKernelPrefixOwner(_FakePrefixOwner):
+    def __init__(self) -> None:
+        self.sessions = [_FakeInKernelPrefixSession(index) for index in range(3)]
+
+
 def _request(
     prompt: tuple[int, ...],
     *,
@@ -2415,3 +2463,85 @@ def test_pressure_reclaims_an_idle_transient_capture_after_retained_entries() ->
 
     assert runner.evict_prefix_cache_for_pressure(2) == 2
     assert tokens not in runner._prefix_state_snapshots
+
+
+def test_in_kernel_snapshot_keeps_reused_suffix_one_slab_and_registers_boundary() -> None:
+    owner = _FakeInKernelPrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=3,
+            kv_pool_initial_pages=12,
+            kv_pool_low_water_pages=12,
+            kv_pool_high_water_pages=12,
+            kv_pool_chunk_pages=12,
+            prefix_cache="radix",
+        )
+    )
+    prefix = tuple(range(1, 513))
+    source_request = _request(prefix, max_tokens=3)
+    runner.register_batch((31,), source_request, prompt_rows=(prefix,))
+    runner.reserve_admission(SimpleNamespace(request_id=31))
+    source_row = runner._rows[31]
+    assert source_row.lease is not None
+    source_session = source_row.lease.session
+    assert isinstance(source_session, _FakeInKernelPrefixSession)
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(31,),
+            row_to_request=(31,),
+            token_rows=(prefix,),
+        ),
+        commit=True,
+    )
+    assert source_session.snapshot_capture_calls == [512]
+    assert tuple(runner._prefix_state_snapshots) == (prefix,)
+    runner._release_row_resources(source_row, retain_prefix_snapshots=True)
+    runner._rows.pop(31)
+
+    suffix = tuple(range(1001, 1345))
+    assert len(suffix) == 344
+    continued_prompt = (*prefix, *suffix)
+    continued_request = _request(continued_prompt, max_tokens=3)
+    runner.register_batch((32,), continued_request, prompt_rows=(continued_prompt,))
+    runner.reserve_admission(SimpleNamespace(request_id=32))
+    continued_row = runner._rows[32]
+    assert continued_row.lease is not None
+    continued_session = continued_row.lease.session
+    assert isinstance(continued_session, _FakeInKernelPrefixSession)
+    assert continued_row.prefix_reused_tokens == 512
+    assert continued_row.prefix_snapshot_hit is True
+
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(32,),
+            row_to_request=(32,),
+            token_rows=(prefix,),
+        ),
+        commit=True,
+    )
+    # Reusing the source session leaves the source prefill in its call log;
+    # prefilling the already-reused prefix must not add another call.
+    assert continued_session.prefill_calls == [(prefix, 0, 512)]
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(32,),
+            row_to_request=(32,),
+            token_rows=(suffix,),
+        ),
+        commit=True,
+    )
+    assert continued_session.prefill_calls == [(prefix, 0, 512), (suffix, 512, 856)]
+    assert continued_session.in_kernel_begins == [(768, 512, 344)]
+    assert continued_session.in_kernel_finishes == [768]
+    assert continued_session.in_kernel_aborts == []
+    assert continued_session.snapshot_capture_calls == [512]
+    assert tuple(runner._prefix_state_snapshots) == (prefix, continued_prompt[:768])
+    assert continued_row.slot is not None
+    assert continued_row.slot.generated_ids == [777]
+
+    runner.rollback_admission(SimpleNamespace(request_id=32))
+    runner.close()

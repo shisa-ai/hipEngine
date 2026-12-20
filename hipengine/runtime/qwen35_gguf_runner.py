@@ -4190,6 +4190,8 @@ class Qwen35GGUFFullStackRunner:
         stream: int,
         runtime: HipRuntime,
         packed_mode_override: str | None = None,
+        snapshot_state_ptr: int = 0,
+        snapshot_token: int = -1,
     ) -> None:
         """Dispatch the selected qwen35 GGUF GDN prefill implementation.
 
@@ -4209,6 +4211,11 @@ class Qwen35GGUFFullStackRunner:
         per-quant/per-backend branch.
         """
 
+        if snapshot_state_ptr:
+            if snapshot_token < 0 or snapshot_token >= int(rows):
+                raise ValueError(
+                    "in-kernel GDN prefix snapshot token must be inside the slab"
+                )
         plan = self._gdn_prefill_plan()
         frozen_mode = getattr(scratch, "gdn_effective_mode", None)
         scratch_diagnostic = bool(
@@ -4509,6 +4516,10 @@ class Qwen35GGUFFullStackRunner:
             "chain_wave32_tree",
         } or (plan.has_chain and not use_fused)
         if use_fused:
+            if snapshot_state_ptr:
+                raise RuntimeError(
+                    "fused GDN prefill does not support in-kernel prefix snapshots"
+                )
             from hipengine.loading.qwen35_gguf_consumer_surface import GDN_PREFILL
             GDN_PREFILL.call(plan.fused_decode_order, {
                 "conv_out_ptr": scratch.conv_out.ptr, "gate_ptr": scratch.linear_z.ptr,
@@ -4549,6 +4560,28 @@ class Qwen35GGUFFullStackRunner:
                     and getattr(scratch, "gdn_cu_seqlens", None) is not None
                     and getattr(scratch, "gdn_state_indices", None) is not None
                 )
+                direct_supports_snapshot = (
+                    mode == "chain_rowsplit"
+                    and direct_recurrent is plan.rowsplit_recurrent
+                    and (
+                        not use_direct_segments
+                        or direct_recurrent_segments
+                        is plan.rowsplit_recurrent_segments
+                    )
+                )
+                if snapshot_state_ptr and not direct_supports_snapshot:
+                    raise RuntimeError(
+                        f"GDN prefill route {mode!r} does not support in-kernel "
+                        "prefix snapshots"
+                    )
+                direct_kwargs = (
+                    {
+                        "snapshot_ptr": int(snapshot_state_ptr),
+                        "snapshot_token": int(snapshot_token),
+                    }
+                    if snapshot_state_ptr
+                    else {}
+                )
                 if use_direct_segments:
                     direct_recurrent_segments(
                         scratch.conv_out.ptr,
@@ -4566,6 +4599,7 @@ class Qwen35GGUFFullStackRunner:
                         cfg.ssm_time_step_rank,
                         cfg.ssm_state_size,
                         self.ssm_value_dim,
+                        **direct_kwargs,
                         stream=stream,
                         runtime=runtime,
                     )
@@ -4583,6 +4617,7 @@ class Qwen35GGUFFullStackRunner:
                         cfg.ssm_time_step_rank,
                         cfg.ssm_state_size,
                         self.ssm_value_dim,
+                        **direct_kwargs,
                         stream=stream,
                         runtime=runtime,
                     )
@@ -4605,6 +4640,10 @@ class Qwen35GGUFFullStackRunner:
                 and exact_recurrent is not None
                 and plan.rmsnorm_gate is not None
             ):
+                if snapshot_state_ptr:
+                    raise RuntimeError(
+                        "exact GDN prefill does not support in-kernel prefix snapshots"
+                    )
                 plan.exact_prepare(
                     scratch.conv_out.ptr,
                     scratch.linear_alpha.ptr,
@@ -4726,6 +4765,19 @@ class Qwen35GGUFFullStackRunner:
             )
             segment_threshold = _gguf_gdn_prefill_segment_threshold()
             active_segments = int(getattr(scratch, "gdn_active_segments", 1))
+            normalized_supports_snapshot = mode in {
+                "chain_peer_cluster8",
+                "chain_compact_peer_wave32",
+            }
+            if snapshot_state_ptr and not normalized_supports_snapshot:
+                raise RuntimeError(
+                    f"GDN prefill route {mode!r} does not support in-kernel "
+                    "prefix snapshots"
+                )
+            if snapshot_state_ptr and active_segments != 1:
+                raise RuntimeError(
+                    "in-kernel GDN prefix snapshots require a single active segment"
+                )
             use_segments = (
                 normalized_recurrent_segments is not None
                 and (active_segments > 1 or rows >= segment_threshold)
@@ -4737,6 +4789,14 @@ class Qwen35GGUFFullStackRunner:
                     (cfg.ssm_group_count, cfg.ssm_time_step_rank)
                     if mode == "chain_compact_peer_wave32"
                     else (cfg.ssm_time_step_rank,)
+                )
+                segment_snapshot_kwargs = (
+                    {
+                        "snapshot_ptr": int(snapshot_state_ptr),
+                        "snapshot_token": int(snapshot_token),
+                    }
+                    if snapshot_state_ptr
+                    else {}
                 )
                 normalized_recurrent_segments(
                     scratch.prefill_query.ptr,
@@ -4753,6 +4813,7 @@ class Qwen35GGUFFullStackRunner:
                     *recurrent_segment_shape,
                     cfg.ssm_state_size,
                     self.ssm_value_dim,
+                    **segment_snapshot_kwargs,
                     stream=stream,
                     runtime=runtime,
                 )
@@ -4786,6 +4847,18 @@ class Qwen35GGUFFullStackRunner:
                     qk_offset = start * qk_row_bytes
                     value_offset = start * value_row_bytes
                     scalar_offset = start * scalar_row_bytes
+                    chunk_snapshot_kwargs = {}
+                    if snapshot_state_ptr:
+                        if start <= snapshot_token < start + chunk:
+                            chunk_snapshot_kwargs = {
+                                "snapshot_ptr": int(snapshot_state_ptr),
+                                "snapshot_token": int(snapshot_token - start),
+                            }
+                        else:
+                            chunk_snapshot_kwargs = {
+                                "snapshot_ptr": 0,
+                                "snapshot_token": -1,
+                            }
                     normalized_recurrent(
                         scratch.prefill_query.ptr + qk_offset,
                         scratch.prefill_key.ptr + qk_offset,
@@ -4798,6 +4871,7 @@ class Qwen35GGUFFullStackRunner:
                         *recurrent_shape,
                         cfg.ssm_state_size,
                         self.ssm_value_dim,
+                        **chunk_snapshot_kwargs,
                         stream=stream,
                         runtime=runtime,
                     )
@@ -7717,6 +7791,8 @@ class Qwen35GGUFFullStackRunner:
         stage_prefix: str = "target_block_linear_attn",
         gpu_stage_recorder: _HipEventStageRecorder | None = None,
         verify_f32_post_norm: bool | None = None,
+        prefix_snapshot_target: object | None = None,
+        prefix_snapshot_row: int | None = None,
     ) -> None:
         assert self.weights is not None
         if rows <= 0:
@@ -8461,6 +8537,38 @@ class Qwen35GGUFFullStackRunner:
         )
         if gpu_stage_recorder is not None:
             gpu_stage_recorder.mark(f"{stage_prefix}_qkv_bf16_to_f32")
+        conv_snapshot = None
+        prefix_snapshot_state_ptr = 0
+        prefix_snapshot_token = -1
+        if prefix_snapshot_target is not None:
+            if active_segments != 1:
+                raise RuntimeError(
+                    "in-kernel prefix snapshot requires one active segment"
+                )
+            if (
+                prefix_snapshot_row is None
+                or int(prefix_snapshot_row) < 0
+                or int(prefix_snapshot_row) >= int(rows)
+            ):
+                raise RuntimeError(
+                    "in-kernel prefix snapshot row is outside the slab"
+                )
+            if bool(getattr(prefix_snapshot_target, "closed", False)):
+                raise RuntimeError("in-kernel prefix snapshot target is closed")
+            conv_snapshot = prefix_snapshot_target.layer_conv_states[layer_id]
+            recurrent_snapshot = prefix_snapshot_target.layer_recurrent_states[layer_id]
+            if conv_snapshot is None or recurrent_snapshot is None:
+                raise RuntimeError(
+                    f"layer {layer_id} prefix snapshot state is missing"
+                )
+            conv_prefill_mode = _gguf_linear_attn_conv_prefill_mode(self.backend)
+            if conv_prefill_mode not in {"baseline", "tile32x128"}:
+                raise RuntimeError(
+                    f"conv prefill mode {conv_prefill_mode!r} does not support "
+                    "in-kernel prefix snapshots"
+                )
+            prefix_snapshot_state_ptr = int(recurrent_snapshot.ptr)
+            prefix_snapshot_token = int(prefix_snapshot_row)
         if active_segments > 1:
             qwen35_linear_attn_conv_prefill_segments_f32(
                 scratch.linear_qkv_f32.ptr,
@@ -8477,6 +8585,14 @@ class Qwen35GGUFFullStackRunner:
                 runtime=runtime,
             )
         else:
+            conv_snapshot_kwargs = (
+                {
+                    "snapshot_ptr": int(conv_snapshot.ptr),
+                    "snapshot_row": int(prefix_snapshot_row),
+                }
+                if conv_snapshot is not None
+                else {}
+            )
             self._linear_attn_conv_prefill_kernel()(
                 scratch.linear_qkv_f32.ptr,
                 conv_state.ptr,
@@ -8485,6 +8601,7 @@ class Qwen35GGUFFullStackRunner:
                 rows,
                 self.linear_qkv_width,
                 cfg.ssm_conv_kernel,
+                **conv_snapshot_kwargs,
                 stream=stream,
                 runtime=runtime,
             )
@@ -8506,6 +8623,11 @@ class Qwen35GGUFFullStackRunner:
             active_segments,
         )
         if route == "exact_segments":
+            if prefix_snapshot_target is not None:
+                raise RuntimeError(
+                    "exact segmented GDN prefill does not support in-kernel "
+                    "prefix snapshots"
+                )
             _gdn_decode_order_segments_inplace_kernel(
                 self.fp16_recurrent_state
             )(
@@ -8543,6 +8665,8 @@ class Qwen35GGUFFullStackRunner:
                     "chain_compact_peer_wave32"
                     if route == "compact_override" else None
                 ),
+                snapshot_state_ptr=prefix_snapshot_state_ptr,
+                snapshot_token=prefix_snapshot_token,
             )
         t_stage = _mark_sync_stage(
             runtime,
@@ -15888,6 +16012,198 @@ class Qwen35GGUFResidentSession:
             arena_pool=self._prefix_snapshot_arena_pool(),
             stream=stream,
         )
+
+    def _prefix_snapshot_in_kernel_route_supported(self, *, rows: int) -> bool:
+        """Whether the selected GGUF prefill route can write a boundary snapshot."""
+
+        if self.scratch is None or self.runner is None:
+            return False
+        self._ensure_bulk_prefill_workspace()
+        bulk_scratch = self._bulk_prefill_scratch
+        if bulk_scratch is None:
+            return False
+        if bool(getattr(bulk_scratch, "gdn_mode_diagnostic", False)):
+            return False
+        effective_mode = str(getattr(bulk_scratch, "gdn_effective_mode", "auto"))
+        if getattr(bulk_scratch, "gdn_c1_prompt_rowsplit", False):
+            owner = getattr(self, "_resident_batch_owner", None) or self
+            if (
+                int(getattr(bulk_scratch, "gdn_active_segments", 1)) == 1
+                and int(getattr(owner, "max_batch_size", 1)) == 1
+                and self.kv_storage_dtype == DType.BF16
+                and bool(
+                    getattr(
+                        getattr(self, "launch_decision_owner", None),
+                        "production",
+                        False,
+                    )
+                )
+            ):
+                effective_mode = "chain_rowsplit"
+        if effective_mode == "auto":
+            return False
+        if (
+            bool(getattr(self.runner, "fp16_recurrent_state", False))
+            and effective_mode == "chain_peer_cluster8"
+        ):
+            effective_mode = "chain_compact_peer_wave32"
+        if effective_mode not in {
+            "chain_peer_cluster8",
+            "chain_compact_peer_wave32",
+            "chain_rowsplit",
+        }:
+            return False
+        if effective_mode == "chain_rowsplit":
+            rowsplit_max_rows = _gguf_gdn_prefill_backend_rowsplit_max_rows(
+                self.runner.backend
+            )
+            if rowsplit_max_rows > 0 and int(rows) > rowsplit_max_rows:
+                return False
+        try:
+            plan = self.runner._gdn_prefill_plan()
+        except Exception:
+            return False
+        if effective_mode == "chain_peer_cluster8":
+            return bool(plan.has_chain_peer_cluster8)
+        if effective_mode == "chain_compact_peer_wave32":
+            return bool(plan.has_chain_compact_peer_wave32)
+        if effective_mode == "chain_rowsplit":
+            return bool(plan.has_chain_rowsplit)
+        return False
+
+    def prefix_state_snapshot_in_kernel_eligible(
+        self,
+        *,
+        boundary: int,
+        chunk_start: int,
+        chunk_rows: int,
+    ) -> bool:
+        """Whether this session can capture *boundary* during one prefill slab."""
+
+        if self.scratch is None or self.runner is None:
+            return False
+        boundary = int(boundary)
+        chunk_start = int(chunk_start)
+        chunk_rows = int(chunk_rows)
+        if chunk_rows <= 0 or chunk_start < 0:
+            return False
+        if boundary <= chunk_start or boundary >= chunk_start + chunk_rows:
+            return False
+        if boundary <= 0 or boundary % 256 != 0:
+            return False
+        if boundary >= int(self.scratch.max_positions):
+            return False
+        if int(self.position) != chunk_start:
+            return False
+        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+            return False
+        allocation = self._device_kv_allocation
+        if allocation is None:
+            return False
+        prefix_pages = boundary // 256
+        block_ids = tuple(
+            int(block_id) for block_id in allocation.block_ids[:prefix_pages]
+        )
+        if len(block_ids) != prefix_pages:
+            return False
+        self._ensure_bulk_prefill_workspace()
+        if (
+            self._bulk_prefill_scratch is None
+            or chunk_rows > int(self._bulk_prefill_scratch.rows)
+        ):
+            return False
+        if int(getattr(self._bulk_prefill_scratch, "gdn_active_segments", 1)) != 1:
+            return False
+        if not self._prefix_snapshot_in_kernel_route_supported(rows=chunk_rows):
+            return False
+        conv_mode = _gguf_linear_attn_conv_prefill_mode(self.runner.backend)
+        if conv_mode not in {"baseline", "tile32x128"}:
+            return False
+        if chunk_start + chunk_rows > int(self.scratch.max_positions):
+            return False
+        return True
+
+    def begin_prefix_state_snapshot_in_kernel(
+        self,
+        *,
+        boundary: int,
+        chunk_start: int,
+        chunk_rows: int,
+    ) -> Qwen35GGUFPrefixStateSnapshot | None:
+        """Reserve a snapshot slot for boundary writes during one prefill slab.
+
+        The boundary must be a 256-token-aligned position strictly inside the
+        slab, and the slab must fit the single-slab packed prefill route. Returns
+        ``None`` when the current session or route cannot capture in-kernel, so
+        the caller keeps the existing split prefill plus D2D capture path.
+        """
+
+        if not self.prefix_state_snapshot_in_kernel_eligible(
+            boundary=boundary,
+            chunk_start=chunk_start,
+            chunk_rows=chunk_rows,
+        ):
+            return None
+        if getattr(self, "_prefix_snapshot_in_kernel_target", None) is not None:
+            raise RuntimeError("an in-kernel prefix snapshot is already active")
+        boundary = int(boundary)
+        chunk_start = int(chunk_start)
+        chunk_rows = int(chunk_rows)
+        allocation = self._device_kv_allocation
+        assert allocation is not None
+        prefix_pages = boundary // 256
+        block_ids = tuple(
+            int(block_id) for block_id in allocation.block_ids[:prefix_pages]
+        )
+        linear = self._state_storage().canonical.linear()
+        target = Qwen35GGUFPrefixStateSnapshot.reserve(
+            runtime=self.runtime or get_hip_runtime(),
+            runner=self.runner,
+            kv_storage_dtype=self.kv_storage_dtype,
+            kv_storage_layout=self.kv_storage_layout,
+            position=boundary,
+            block_ids=block_ids,
+            backing=allocation.backing,
+            layer_conv_states=linear.conv,
+            layer_recurrent_states=linear.recurrent,
+            arena_pool=self._prefix_snapshot_arena_pool(),
+        )
+        self._prefix_snapshot_in_kernel_target = target
+        self._prefix_snapshot_in_kernel_row = boundary - chunk_start - 1
+        self._prefix_snapshot_in_kernel_start = chunk_start
+        self._prefix_snapshot_in_kernel_rows = chunk_rows
+        return target
+
+    def _clear_prefix_snapshot_in_kernel_target(self) -> None:
+        for name in (
+            "_prefix_snapshot_in_kernel_target",
+            "_prefix_snapshot_in_kernel_row",
+            "_prefix_snapshot_in_kernel_start",
+            "_prefix_snapshot_in_kernel_rows",
+        ):
+            self.__dict__.pop(name, None)
+
+    def finish_prefix_state_snapshot_in_kernel(
+        self,
+        *,
+        stream: int = 0,
+    ) -> Qwen35GGUFPrefixStateSnapshot:
+        """Commit the active in-kernel snapshot after its prefill slab returns."""
+
+        target = getattr(self, "_prefix_snapshot_in_kernel_target", None)
+        if target is None:
+            raise RuntimeError("no active in-kernel prefix snapshot")
+        self._clear_prefix_snapshot_in_kernel_target()
+        return target.finish(stream=stream)
+
+    def abort_prefix_state_snapshot_in_kernel(self, *, stream: int = 0) -> None:
+        """Retire and release an active in-kernel snapshot after a failure."""
+
+        target = getattr(self, "_prefix_snapshot_in_kernel_target", None)
+        if target is None:
+            return
+        self._clear_prefix_snapshot_in_kernel_target()
+        target.abort(stream=stream)
 
     def _prefix_snapshot_arena_pool(self) -> "_GGUFPrefixSnapshotArenaPool":
         """Per-session arena pool, created on the first capture."""
@@ -24498,6 +24814,35 @@ class Qwen35GGUFResidentSession:
         if not return_hidden_seeds and not any(sink is not None for sink in sink_tuple):
             packed_scratch = self._packed_prompt_gdn_scratch(packed_scratch)
         linear_state_plan = _packed_ar_prefill_linear_state_plan(layout)
+        prefix_snapshot = None
+        if len(session_tuple) == 1 and int(layout.slot_count) == 1:
+            candidate = getattr(
+                session_tuple[0], "_prefix_snapshot_in_kernel_target", None
+            )
+            if candidate is not None:
+                if linear_state_plan.capture_token_state_rows:
+                    raise RuntimeError(
+                        "in-kernel prefix snapshots cannot run with token-state-row capture"
+                    )
+                expected_start = int(
+                    getattr(session_tuple[0], "_prefix_snapshot_in_kernel_start", -1)
+                )
+                expected_rows = int(
+                    getattr(session_tuple[0], "_prefix_snapshot_in_kernel_rows", -1)
+                )
+                snapshot_row = int(
+                    getattr(session_tuple[0], "_prefix_snapshot_in_kernel_row", -1)
+                )
+                if (
+                    int(layout.row_positions[0]) != expected_start
+                    or int(layout.rows) != expected_rows
+                    or snapshot_row < 0
+                    or snapshot_row >= int(layout.rows)
+                ):
+                    raise RuntimeError(
+                        "in-kernel prefix snapshot target does not match the packed slab"
+                    )
+                prefix_snapshot = (candidate, snapshot_row)
         if linear_state_plan.capture_token_state_rows:
             self._ensure_verify_linear_state_row_buffers(
                 int(linear_state_plan.transient_state_rows),
@@ -24550,6 +24895,16 @@ class Qwen35GGUFResidentSession:
                             stage_timings=None,
                             sync_stage_timings=False,
                             stage_prefix="ar_prefill_batch_linear_attn",
+                            prefix_snapshot_target=(
+                                prefix_snapshot[0]
+                                if prefix_snapshot is not None
+                                else None
+                            ),
+                            prefix_snapshot_row=(
+                                prefix_snapshot[1]
+                                if prefix_snapshot is not None
+                                else None
+                            ),
                         )
                 elif layer_type == FULL_ATTENTION:
                     if slot_local_full_prefill:

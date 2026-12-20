@@ -8838,32 +8838,39 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         *,
         tokens: tuple[int, ...],
         block_ids: tuple[int, ...],
+        snapshot=None,
     ) -> None:
+        def _close_snapshot() -> None:
+            if snapshot is not None:
+                close = getattr(snapshot, "close", None)
+                if callable(close):
+                    close()
+
         if not self._prefix_reuse_supported(row) or tokens in self._prefix_state_snapshots:
+            _close_snapshot()
             return
         lease = row.lease
         if lease is None:
+            _close_snapshot()
             return
         session = lease.session
         scratch = getattr(session, "scratch", None)
         if scratch is None or len(tokens) >= int(getattr(scratch, "max_positions", 0)):
-            return
-        capture = getattr(session, "capture_prefix_state_snapshot", None)
-        if not callable(capture):
+            _close_snapshot()
             return
         phase_start = time.perf_counter()
-        clone_start = time.perf_counter()
-        snapshot = capture(position=len(tokens))
-        self._prefix_phase_add("capture_clone_state", clone_start)
+        if snapshot is None:
+            capture = getattr(session, "capture_prefix_state_snapshot", None)
+            if not callable(capture):
+                return
+            clone_start = time.perf_counter()
+            snapshot = capture(position=len(tokens))
+            self._prefix_phase_add("capture_clone_state", clone_start)
         if int(getattr(snapshot, "position", -1)) != len(tokens):
-            close = getattr(snapshot, "close", None)
-            if callable(close):
-                close()
+            _close_snapshot()
             raise RuntimeError("GGUF prefix snapshot returned the wrong position")
         if tuple(int(block_id) for block_id in getattr(snapshot, "block_ids", ())) != block_ids:
-            close = getattr(snapshot, "close", None)
-            if callable(close):
-                close()
+            _close_snapshot()
             raise RuntimeError("GGUF prefix snapshot returned the wrong block ids")
         for prior_tokens, entry in tuple(self._prefix_state_snapshots.items()):
             if not entry.retained and entry.owner_request_id == row.request_id:
@@ -8893,6 +8900,97 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._trim_prefix_snapshots()
         self._prefix_phase_add("capture_evict", evict_start)
         self._prefix_phase_add("capture_total", phase_start)
+
+    def _begin_in_kernel_prefix_snapshot(
+        self,
+        row: _GGUFResidentLoopRow,
+        *,
+        chunk_abs_start: int,
+        chunk: tuple[int, ...],
+    ):
+        lease = row.lease
+        if lease is None:
+            return None, 0
+        session = lease.session
+        boundary = (len(row.prompt_ids) // 256) * 256
+        chunk_abs_start = int(chunk_abs_start)
+        if boundary <= chunk_abs_start or boundary >= chunk_abs_start + len(chunk):
+            return None, 0
+        if not _gguf_prefix_batched_suffix_chunk_eligible(chunk):
+            return None, 0
+        if not self._prefix_reuse_supported(row):
+            return None, 0
+        begin = getattr(session, "begin_prefix_state_snapshot_in_kernel", None)
+        if not callable(begin):
+            return None, 0
+        target = begin(
+            boundary=boundary,
+            chunk_start=chunk_abs_start,
+            chunk_rows=len(chunk),
+        )
+        if target is None:
+            return None, 0
+        return target, boundary
+
+    def _register_in_kernel_prefix_snapshot(
+        self,
+        row: _GGUFResidentLoopRow,
+        *,
+        boundary: int,
+        snapshot,
+    ) -> None:
+        try:
+            cache = getattr(self, "_prefix_cache", None)
+            lease = row.lease
+            if cache is None or lease is None or row.kv_allocation is None:
+                raise RuntimeError(
+                    "in-kernel prefix snapshot requires a live prefix cache and allocation"
+                )
+            if not self._prefix_reuse_supported(row):
+                snapshot.close()
+                return
+            boundary = int(boundary)
+            processed = self._processed_tokens(row)
+            if len(processed) < boundary:
+                raise RuntimeError(
+                    "in-kernel prefix snapshot boundary exceeds processed tokens"
+                )
+            tokens = tuple(processed[:boundary])
+            if tokens != tuple(int(token) for token in row.prompt_ids[:boundary]):
+                raise RuntimeError(
+                    "in-kernel prefix snapshot boundary does not match prompt prefix"
+                )
+            block_count = boundary // 256
+            block_ids = tuple(
+                int(block_id) for block_id in row.kv_allocation.block_ids[:block_count]
+            )
+            if len(block_ids) != block_count:
+                raise RuntimeError(
+                    "in-kernel prefix snapshot allocation does not cover its boundary"
+                )
+            cache.cancel(row.request_id)
+            try:
+                cache.insert(row.request_id, tokens, block_ids)
+            except ValueError as exc:
+                if "conflicting block ids" not in str(exc):
+                    raise
+                self._prefix_unusable_hits += 1
+                snapshot.close()
+                return
+            self._capture_prefix_snapshot(
+                row,
+                tokens=tokens,
+                block_ids=block_ids,
+                snapshot=snapshot,
+            )
+        except BaseException:
+            close = getattr(snapshot, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except BaseException:
+                    pass
+            raise
 
     def _retained_prefix_device_bytes(
         self, tokens: Sequence[tuple[int, ...]], *, all_provider: bool = False,
@@ -11454,9 +11552,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 self._packed_execution_owner(session), "prefill_batch_native", None
             )
             start = time.perf_counter()
-            chunk_start = int(session.position) - int(row.prefix_reused_tokens)
-            segments = _gguf_prefix_suffix_segments(
-                int(session.position), len(row.prompt_ids), chunk
+            session_abs_start = int(session.position)
+            chunk_start = session_abs_start - int(row.prefix_reused_tokens)
+            snapshot_target = None
+            snapshot_boundary = 0
+            if callable(prefill_batch):
+                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
+                    row, chunk_abs_start=session_abs_start, chunk=chunk
+                )
+            segments = (
+                (chunk,)
+                if snapshot_target is not None
+                else _gguf_prefix_suffix_segments(
+                    session_abs_start, len(row.prompt_ids), chunk
+                )
             )
             try:
                 if not callable(prefill_batch):
@@ -11474,15 +11583,30 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         finish_target_hidden_sinks=False,
                     )
                     chunk_start += len(segment)
-                    self._refresh_prefix_cache(row)
+                    if not (snapshot_target is not None and index == len(segments) - 1):
+                        self._refresh_prefix_cache(row)
                     if want_output:
                         result_list = [] if results is None else list(results)
                         if len(result_list) != 1 or getattr(result_list[0], "logits", None) is None:
                             raise RuntimeError("MTP processed prefill returned no logits")
                         result = result_list[0]
+                if snapshot_target is not None:
+                    snapshot = session.finish_prefix_state_snapshot_in_kernel()
+                    self._register_in_kernel_prefix_snapshot(
+                        row, boundary=snapshot_boundary, snapshot=snapshot
+                    )
                 if final_chunk:
                     self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
             except BaseException:
+                if snapshot_target is not None:
+                    abort = getattr(
+                        session, "abort_prefix_state_snapshot_in_kernel", None
+                    )
+                    if callable(abort):
+                        try:
+                            abort()
+                        except BaseException:
+                            pass
                 self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
                 raise
             row.prefill_ms += _timing_ms_since(start)
@@ -11516,34 +11640,59 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 else None
             )
             if callable(prefill_batch):
-                segments = _gguf_prefix_suffix_segments(
-                    int(getattr(session, "position", 0)),
-                    len(row.prompt_ids),
-                    chunk,
+                session_abs_start = int(getattr(session, "position", 0))
+                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
+                    row, chunk_abs_start=session_abs_start, chunk=chunk
+                )
+                segments = (
+                    (chunk,)
+                    if snapshot_target is not None
+                    else _gguf_prefix_suffix_segments(
+                        session_abs_start,
+                        len(row.prompt_ids),
+                        chunk,
+                    )
                 )
                 native_compact_prefill = True
-                for segment_index, segment in enumerate(segments):
-                    last_segment = segment_index == len(segments) - 1
-                    want_output = bool(final_chunk and last_segment)
-                    results = prefill_batch(
-                        [segment],
-                        sessions=[session],
-                        full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=want_output,
-                        return_hidden_seeds=False,
-                        sample_output=want_output,
-                    )
-                    if not last_segment:
-                        # The segment ended exactly on the deepest prompt-
-                        # aligned boundary; capture it before continuing.
-                        self._refresh_prefix_cache(row)
-                    elif final_chunk:
-                        result_list = [] if results is None else list(results)
-                        if len(result_list) != 1 or result_list[0] is None:
-                            raise RuntimeError(
-                                "GGUF batched reused-suffix prefill returned no result"
-                            )
-                        result = result_list[0]
+                try:
+                    for segment_index, segment in enumerate(segments):
+                        last_segment = segment_index == len(segments) - 1
+                        want_output = bool(final_chunk and last_segment)
+                        results = prefill_batch(
+                            [segment],
+                            sessions=[session],
+                            full_prompt_lengths=[len(row.prompt_ids)],
+                            return_logits=want_output,
+                            return_hidden_seeds=False,
+                            sample_output=want_output,
+                        )
+                        if not last_segment:
+                            # The segment ended exactly on the deepest prompt-
+                            # aligned boundary; capture it before continuing.
+                            self._refresh_prefix_cache(row)
+                        elif final_chunk:
+                            result_list = [] if results is None else list(results)
+                            if len(result_list) != 1 or result_list[0] is None:
+                                raise RuntimeError(
+                                    "GGUF batched reused-suffix prefill returned no result"
+                                )
+                            result = result_list[0]
+                    if snapshot_target is not None:
+                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
+                        self._register_in_kernel_prefix_snapshot(
+                            row, boundary=snapshot_boundary, snapshot=snapshot
+                        )
+                except BaseException:
+                    if snapshot_target is not None:
+                        abort = getattr(
+                            session, "abort_prefix_state_snapshot_in_kernel", None
+                        )
+                        if callable(abort):
+                            try:
+                                abort()
+                            except BaseException:
+                                pass
+                    raise
                 self._route_counts["prefix_batched_suffix_prefill_chunks"] += 1
                 self._route_counts["prefix_batched_suffix_prefill_tokens"] += len(chunk)
                 self._route_counts["processed_argmax_prefix_batched_suffix_chunks"] += 1
@@ -11688,53 +11837,77 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
             if callable(prefill_batch):
                 chunk_abs_start = int(getattr(session, "position", 0))
-                segments = _gguf_prefix_suffix_segments(
-                    chunk_abs_start,
-                    len(row.prompt_ids),
-                    chunk,
+                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
+                    row, chunk_abs_start=chunk_abs_start, chunk=chunk
+                )
+                segments = (
+                    (chunk,)
+                    if snapshot_target is not None
+                    else _gguf_prefix_suffix_segments(
+                        chunk_abs_start,
+                        len(row.prompt_ids),
+                        chunk,
+                    )
                 )
                 result = None
                 segment_offset = 0
-                for segment_index, segment in enumerate(segments):
-                    last_segment = segment_index == len(segments) - 1
-                    # The sink carries the suffix, so its chunk start is the
-                    # suffix-relative row index the engine reports as absolute.
-                    streaming_kwargs = (
-                        {
-                            "target_hidden_chunk_sinks": (sink,),
-                            "target_hidden_request_ids": (row.request_id,),
-                            "target_hidden_chunk_starts": (
-                                chunk_abs_start - reused_prefix + segment_offset,
-                            ),
-                            # A suffix is prefilled in chunks, so this call does
-                            # not own the sink's whole timeline: the adapter
-                            # closes it once the prompt is complete.
-                            "finish_target_hidden_sinks": False,
-                        }
-                        if sink is not None
-                        else {}
-                    )
-                    segment_offset += len(segment)
-                    results = prefill_batch(
-                        [segment],
-                        sessions=[session],
-                        full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=False,
-                        return_hidden_seeds=False,
-                        sample_output=bool(final_chunk and last_segment),
-                        **streaming_kwargs,
-                    )
-                    if not last_segment:
-                        # The segment ended exactly on the deepest prompt-
-                        # aligned boundary; capture it before continuing.
-                        self._refresh_prefix_cache(row)
-                    elif final_chunk:
-                        result_list = [] if results is None else list(results)
-                        if len(result_list) != 1 or result_list[0] is None:
-                            raise RuntimeError(
-                                "GGUF batched reused-suffix prefill returned no result"
-                            )
-                        result = result_list[0]
+                try:
+                    for segment_index, segment in enumerate(segments):
+                        last_segment = segment_index == len(segments) - 1
+                        # The sink carries the suffix, so its chunk start is the
+                        # suffix-relative row index the engine reports as absolute.
+                        streaming_kwargs = (
+                            {
+                                "target_hidden_chunk_sinks": (sink,),
+                                "target_hidden_request_ids": (row.request_id,),
+                                "target_hidden_chunk_starts": (
+                                    chunk_abs_start - reused_prefix + segment_offset,
+                                ),
+                                # A suffix is prefilled in chunks, so this call does
+                                # not own the sink's whole timeline: the adapter
+                                # closes it once the prompt is complete.
+                                "finish_target_hidden_sinks": False,
+                            }
+                            if sink is not None
+                            else {}
+                        )
+                        segment_offset += len(segment)
+                        results = prefill_batch(
+                            [segment],
+                            sessions=[session],
+                            full_prompt_lengths=[len(row.prompt_ids)],
+                            return_logits=False,
+                            return_hidden_seeds=False,
+                            sample_output=bool(final_chunk and last_segment),
+                            **streaming_kwargs,
+                        )
+                        if not last_segment:
+                            # The segment ended exactly on the deepest prompt-
+                            # aligned boundary; capture it before continuing.
+                            self._refresh_prefix_cache(row)
+                        elif final_chunk:
+                            result_list = [] if results is None else list(results)
+                            if len(result_list) != 1 or result_list[0] is None:
+                                raise RuntimeError(
+                                    "GGUF batched reused-suffix prefill returned no result"
+                                )
+                            result = result_list[0]
+                    if snapshot_target is not None:
+                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
+                        self._register_in_kernel_prefix_snapshot(
+                            row, boundary=snapshot_boundary, snapshot=snapshot
+                        )
+                except BaseException:
+                    if snapshot_target is not None:
+                        abort = getattr(
+                            session, "abort_prefix_state_snapshot_in_kernel", None
+                        )
+                        if callable(abort):
+                            try:
+                                abort()
+                            except BaseException:
+                                pass
+                    raise
                 self._route_counts["prefix_batched_suffix_prefill_chunks"] += 1
                 self._route_counts["prefix_batched_suffix_prefill_tokens"] += len(chunk)
                 row.prefill_ms += _timing_ms_since(start)
