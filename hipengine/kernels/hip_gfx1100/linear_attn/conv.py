@@ -31,10 +31,16 @@ _SYMBOL_ALPHA_BETA_CONV_DECODE_BF16_F32W = (
 _SYMBOL_CHAIN_F32_TLOOP = "hipengine_qwen35_linear_attn_chain_conv_decode_f32_tloop"
 _SYMBOL_CHAIN_FP16_TLOOP = "hipengine_qwen35_linear_attn_chain_conv_decode_fp16_tloop"
 _SYMBOL_PREFILL_F32 = "hipengine_qwen35_linear_attn_conv_prefill_f32"
+_SYMBOL_PREFILL_F32_SNAPSHOT = (
+    "hipengine_qwen35_linear_attn_conv_prefill_f32_snapshot"
+)
 _SYMBOL_QWEN4_EXP_PREFILL_EXACT_F32 = (
     "hipengine_qwen4_exp_linear_attn_conv_prefill_exact_f32"
 )
 _SYMBOL_PREFILL_F32_TILE32X128 = "hipengine_qwen35_linear_attn_conv_prefill_f32_tile32x128"
+_SYMBOL_PREFILL_F32_TILE32X128_SNAPSHOT = (
+    "hipengine_qwen35_linear_attn_conv_prefill_f32_tile32x128_snapshot"
+)
 _SYMBOL_PREFILL_F32_STATE_ROWS = "hipengine_qwen35_linear_attn_conv_prefill_f32_state_rows"
 _SYMBOL_PREFILL_FP16 = "hipengine_qwen35_linear_attn_conv_prefill_fp16"
 _SYMBOL_PREFILL_SEGMENTS_F32 = "hipengine_qwen35_linear_attn_conv_prefill_segments_f32"
@@ -614,6 +620,46 @@ def qwen35_linear_attn_chain_conv_decode_fp16_tloop(
     )
 
 
+def _launch_conv_prefill_snapshot(
+    symbol: str,
+    hidden_states_ptr: int,
+    conv_state_ptr: int,
+    conv_weight_ptr: int,
+    out_ptr: int,
+    tokens: int,
+    channels: int,
+    kernel_size: int,
+    snapshot_ptr: int,
+    snapshot_row: int,
+    *,
+    stream: int,
+    library: ctypes.CDLL | None,
+    runtime: HipRuntime | None,
+) -> None:
+    if snapshot_ptr == 0 or snapshot_row < 0 or snapshot_row >= tokens:
+        raise ValueError("conv prefill snapshot requires a pointer and row in range")
+    library = library or build_qwen35_linear_attn_conv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, symbol)
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(hidden_states_ptr),
+        ctypes.c_void_p(conv_state_ptr),
+        ctypes.c_void_p(conv_weight_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(tokens),
+        ctypes.c_int64(channels),
+        ctypes.c_int64(kernel_size),
+        ctypes.c_void_p(snapshot_ptr),
+        ctypes.c_int64(snapshot_row),
+        ctypes.c_void_p(stream),
+    )
+    _check_launch(runtime, err)
+
+
 def qwen35_linear_attn_conv_prefill_f32(
     hidden_states_ptr: int,
     conv_state_ptr: int,
@@ -623,6 +669,8 @@ def qwen35_linear_attn_conv_prefill_f32(
     channels: int,
     kernel_size: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_row: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -632,6 +680,23 @@ def qwen35_linear_attn_conv_prefill_f32(
     from hipengine.loading.qwen35_gguf_consumer_surface import CONV_PREFILL
     _check_positive(tokens, "tokens")
     _check_conv_shape(channels, kernel_size)
+    if snapshot_ptr:
+        _launch_conv_prefill_snapshot(
+            _SYMBOL_PREFILL_F32_SNAPSHOT,
+            hidden_states_ptr,
+            conv_state_ptr,
+            conv_weight_ptr,
+            out_ptr,
+            tokens,
+            channels,
+            kernel_size,
+            snapshot_ptr,
+            snapshot_row,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     library = library or build_qwen35_linear_attn_conv(load=True)
     runtime = runtime or get_hip_runtime()
     _check_launch(runtime, CONV_PREFILL.launch(library, locals()))
@@ -699,6 +764,8 @@ def qwen35_linear_attn_conv_prefill_f32_tile32x128(
     channels: int,
     kernel_size: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_row: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -709,6 +776,23 @@ def qwen35_linear_attn_conv_prefill_f32_tile32x128(
     _check_positive(tokens, "tokens")
     if kernel_size != 4:
         raise ValueError("tile32x128 prefill requires kernel_size == 4")
+    if snapshot_ptr:
+        _launch_conv_prefill_snapshot(
+            _SYMBOL_PREFILL_F32_TILE32X128_SNAPSHOT,
+            hidden_states_ptr,
+            conv_state_ptr,
+            conv_weight_ptr,
+            out_ptr,
+            tokens,
+            channels,
+            kernel_size,
+            snapshot_ptr,
+            snapshot_row,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     _launch_conv_prefill(
         _SYMBOL_PREFILL_F32_TILE32X128,
         hidden_states_ptr,

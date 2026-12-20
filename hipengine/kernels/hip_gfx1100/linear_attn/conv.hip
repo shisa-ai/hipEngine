@@ -157,7 +157,9 @@ __global__ void qwen35_linear_attn_conv_prefill_no_state_rows_kernel(
     float* __restrict__ out,
     int64_t tokens,
     int64_t channels,
-    int64_t kernel_size) {
+    int64_t kernel_size,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_row) {
   const int64_t size = tokens * channels;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < size;
@@ -178,6 +180,12 @@ __global__ void qwen35_linear_attn_conv_prefill_no_state_rows_kernel(
       const float value2 = (
           padded2 < 3 ? conv_state[offset + padded2 + 1] : hidden_states[(padded2 - 3) * channels + channel]);
       const float value3 = hidden_states[(padded3 - 3) * channels + channel];
+      if (snapshot_state != nullptr && token == snapshot_row) {
+        snapshot_state[offset + 0] = value0;
+        snapshot_state[offset + 1] = value1;
+        snapshot_state[offset + 2] = value2;
+        snapshot_state[offset + 3] = value3;
+      }
       acc = mul_add_decode_order_f32(acc, value0, conv_weight[offset]);
       acc = mul_add_decode_order_f32(acc, value1, conv_weight[offset + 1]);
       acc = mul_add_decode_order_f32(acc, value2, conv_weight[offset + 2]);
@@ -189,6 +197,9 @@ __global__ void qwen35_linear_attn_conv_prefill_no_state_rows_kernel(
             padded < kernel_size - 1
                 ? conv_state[offset + padded + 1]
                 : hidden_states[(padded - (kernel_size - 1)) * channels + channel]);
+        if (snapshot_state != nullptr && token == snapshot_row) {
+          snapshot_state[offset + k] = value;
+        }
         acc = mul_add_decode_order_f32(acc, value, conv_weight[offset + k]);
       }
     }
@@ -315,7 +326,9 @@ __global__ __launch_bounds__(128) void qwen35_linear_attn_conv_prefill_tile32x12
     const float* __restrict__ conv_weight,
     float* __restrict__ out,
     int64_t tokens,
-    int64_t channels) {
+    int64_t channels,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_row) {
   const int64_t lane = static_cast<int64_t>(threadIdx.x);
   const int64_t channel = static_cast<int64_t>(blockIdx.x) * QWEN35_CONV_CHANNEL_TILE + lane;
   const int64_t token_base = static_cast<int64_t>(blockIdx.y) * QWEN35_CONV_TOKEN_TILE;
@@ -355,6 +368,14 @@ __global__ __launch_bounds__(128) void qwen35_linear_attn_conv_prefill_tile32x12
     acc += product2;
     acc += product3;
     out[(token_base + token) * channels + channel] = silu_f32(acc);
+  }
+  if (snapshot_state != nullptr && snapshot_row >= token_base &&
+      snapshot_row < token_base + tile_tokens) {
+    const int64_t local = snapshot_row - token_base;
+    snapshot_state[state_offset + 0] = tile[local + 0][lane];
+    snapshot_state[state_offset + 1] = tile[local + 1][lane];
+    snapshot_state[state_offset + 2] = tile[local + 2][lane];
+    snapshot_state[state_offset + 3] = tile[local + 3][lane];
   }
 }
 
@@ -1525,7 +1546,64 @@ extern "C" int hipengine_qwen35_linear_attn_conv_prefill_f32(
       out,
       tokens,
       channels,
+      kernel_size,
+      nullptr,
+      -1);
+  int err = static_cast<int>(hipGetLastError());
+  if (err != static_cast<int>(hipSuccess)) {
+    return err;
+  }
+  const int64_t state_size = channels * kernel_size;
+  const int64_t state_blocks64 = (state_size + threads - 1) / threads;
+  const int state_blocks = static_cast<int>(state_blocks64 < 65535 ? state_blocks64 : 65535);
+  hipLaunchKernelGGL(
+      qwen35_linear_attn_conv_prefill_state_kernel,
+      dim3(static_cast<unsigned int>(state_blocks)),
+      dim3(threads),
+      0,
+      stream,
+      hidden_states,
+      conv_state,
+      tokens,
+      channels,
       kernel_size);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_linear_attn_conv_prefill_f32_snapshot(
+    const float* hidden_states,
+    float* conv_state,
+    const float* conv_weight,
+    float* out,
+    int64_t tokens,
+    int64_t channels,
+    int64_t kernel_size,
+    float* snapshot_state,
+    int64_t snapshot_row,
+    hipStream_t stream) {
+  if (tokens <= 0 || !valid_conv_shape(channels, kernel_size) ||
+      snapshot_state == nullptr || snapshot_row < 0 || snapshot_row >= tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int threads = 256;
+  const int64_t output_size = tokens * channels;
+  const int64_t output_blocks64 = (output_size + threads - 1) / threads;
+  const int output_blocks = static_cast<int>(output_blocks64 < 65535 ? output_blocks64 : 65535);
+  hipLaunchKernelGGL(
+      qwen35_linear_attn_conv_prefill_no_state_rows_kernel,
+      dim3(static_cast<unsigned int>(output_blocks)),
+      dim3(threads),
+      0,
+      stream,
+      hidden_states,
+      conv_state,
+      conv_weight,
+      out,
+      tokens,
+      channels,
+      kernel_size,
+      snapshot_state,
+      snapshot_row);
   int err = static_cast<int>(hipGetLastError());
   if (err != static_cast<int>(hipSuccess)) {
     return err;
@@ -1702,7 +1780,65 @@ extern "C" int hipengine_qwen35_linear_attn_conv_prefill_f32_tile32x128(
       conv_weight,
       out,
       tokens,
-      channels);
+      channels,
+      nullptr,
+      -1);
+  int err = static_cast<int>(hipGetLastError());
+  if (err != static_cast<int>(hipSuccess)) {
+    return err;
+  }
+  const int threads = 256;
+  const int64_t state_size = channels * kernel_size;
+  const int64_t state_blocks64 = (state_size + threads - 1) / threads;
+  const int state_blocks = static_cast<int>(state_blocks64 < 65535 ? state_blocks64 : 65535);
+  hipLaunchKernelGGL(
+      qwen35_linear_attn_conv_prefill_state_kernel,
+      dim3(static_cast<unsigned int>(state_blocks)),
+      dim3(threads),
+      0,
+      stream,
+      hidden_states,
+      conv_state,
+      tokens,
+      channels,
+      kernel_size);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_linear_attn_conv_prefill_f32_tile32x128_snapshot(
+    const float* hidden_states,
+    float* conv_state,
+    const float* conv_weight,
+    float* out,
+    int64_t tokens,
+    int64_t channels,
+    int64_t kernel_size,
+    float* snapshot_state,
+    int64_t snapshot_row,
+    hipStream_t stream) {
+  if (tokens <= 0 || !valid_conv_shape(channels, kernel_size) ||
+      kernel_size != QWEN35_CONV_KERNEL_SIZE || snapshot_state == nullptr ||
+      snapshot_row < 0 || snapshot_row >= tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t channel_blocks64 =
+      (channels + QWEN35_CONV_CHANNEL_TILE - 1) / QWEN35_CONV_CHANNEL_TILE;
+  const int64_t token_blocks64 =
+      (tokens + QWEN35_CONV_TOKEN_TILE - 1) / QWEN35_CONV_TOKEN_TILE;
+  hipLaunchKernelGGL(
+      qwen35_linear_attn_conv_prefill_tile32x128_kernel,
+      dim3(static_cast<unsigned int>(channel_blocks64), static_cast<unsigned int>(token_blocks64)),
+      dim3(static_cast<unsigned int>(QWEN35_CONV_CHANNEL_TILE)),
+      0,
+      stream,
+      hidden_states,
+      conv_state,
+      conv_weight,
+      out,
+      tokens,
+      channels,
+      snapshot_state,
+      snapshot_row);
   int err = static_cast<int>(hipGetLastError());
   if (err != static_cast<int>(hipSuccess)) {
     return err;

@@ -2597,7 +2597,9 @@ qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel(
     int64_t segments,
     int64_t num_k_heads,
     int64_t num_v_heads,
-    int64_t head_v_dim) {
+    int64_t head_v_dim,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;
@@ -2715,6 +2717,7 @@ qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel(
     const int t_end = min(kW, n_tokens - w * kW);
     for (int tl = 0; tl < t_end; ++tl) {
       if (row_valid) {
+        const int64_t token = start + w * kW + tl;
         const float q_scale = s_scalars[slot][tl][0];
         const float k_scale = s_scalars[slot][tl][1];
         const float beta_value = s_scalars[slot][tl][2];
@@ -2751,6 +2754,15 @@ qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel(
           state[i].y += delta * kn[i].y;
           state[i].z += delta * kn[i].z;
           state[i].w += delta * kn[i].w;
+          if (snapshot_state != nullptr && token == snapshot_token) {
+            const int j = segment_lane * kKeysPerLane + i * 4;
+            float* snapshot_col =
+                snapshot_state + (v_head * d + j) * head_v_dim + row;
+            snapshot_col[0 * head_v_dim] = state[i].x;
+            snapshot_col[1 * head_v_dim] = state[i].y;
+            snapshot_col[2 * head_v_dim] = state[i].z;
+            snapshot_col[3 * head_v_dim] = state[i].w;
+          }
           const float qx = qv.x * q_scale;
           const float qy = qv.y * q_scale;
           const float qz = qv.z * q_scale;
@@ -2763,7 +2775,6 @@ qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel(
           out_acc += __shfl_xor(out_acc, offset);
         }
         if (segment_lane == 0) {
-          const int64_t token = start + w * kW + tl;
           out[token * value_dim + v_head * head_v_dim + row] = out_acc;
         }
       }
@@ -3357,7 +3368,9 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kerne
     int64_t tokens,
     int64_t num_k_heads,
     int64_t num_v_heads,
-    int64_t head_v_dim) {
+    int64_t head_v_dim,
+    state_t* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int kWaveWidth = 32;
   constexpr int kHeadKDim = 128;
   constexpr int kRowsPerLane = kHeadKDim / kWaveWidth;
@@ -3408,6 +3421,18 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kerne
           decay_value * state_shard[row] + k_reg[row] * delta;
       attn_partial += state_shard[row] * q_reg[row];
     }
+    if (snapshot_state != nullptr && token == snapshot_token) {
+      const int64_t snapshot_col =
+          v_head * kHeadKDim * head_v_dim + value_idx;
+#pragma unroll
+      for (int row = 0; row < kRowsPerLane; ++row) {
+        const int idx = row * kWaveWidth + lane;
+        gdn_state_write_qwen35(
+            snapshot_state,
+            snapshot_col + static_cast<int64_t>(idx) * head_v_dim,
+            state_shard[row]);
+      }
+    }
 #pragma unroll
     for (int offset = kWaveWidth / 2; offset > 0; offset >>= 1) {
       attn_partial += __shfl_xor(attn_partial, offset, kWaveWidth);
@@ -3446,7 +3471,9 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_
     int64_t segments,
     int64_t num_k_heads,
     int64_t num_v_heads,
-    int64_t head_v_dim) {
+    int64_t head_v_dim,
+    state_t* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int kWaveWidth = 32;
   constexpr int kHeadKDim = 128;
   constexpr int kRowsPerLane = kHeadKDim / kWaveWidth;
@@ -3512,6 +3539,18 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_
       state_shard[row] =
           decay_value * state_shard[row] + k_reg[row] * delta;
       attn_partial += state_shard[row] * q_reg[row];
+    }
+    if (snapshot_state != nullptr && token == snapshot_token) {
+      const int64_t snapshot_col =
+          v_head * kHeadKDim * head_v_dim + value_idx;
+#pragma unroll
+      for (int row = 0; row < kRowsPerLane; ++row) {
+        const int idx = row * kWaveWidth + lane;
+        gdn_state_write_qwen35(
+            snapshot_state,
+            snapshot_col + static_cast<int64_t>(idx) * head_v_dim,
+            state_shard[row]);
+      }
     }
 #pragma unroll
     for (int offset = kWaveWidth / 2; offset > 0; offset >>= 1) {
@@ -3619,7 +3658,9 @@ __device__ __forceinline__ void qwen35_gdn_prefill_recurrent_normalized_cluster8
     int64_t state_col,
     int64_t num_v_heads,
     int64_t head_v_dim,
-    int cluster_lane) {
+    int cluster_lane,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int kLanesPerColumn = 8;
   constexpr int kHeadKDim = 128;
   constexpr int kRowsPerLane = kHeadKDim / kLanesPerColumn;
@@ -3660,6 +3701,15 @@ __device__ __forceinline__ void qwen35_gdn_prefill_recurrent_normalized_cluster8
           decay_value * state_shard[row] + k_reg[row] * delta;
       attn_partial += state_shard[row] * q_reg[row];
     }
+    if (snapshot_state != nullptr && token == snapshot_token) {
+      const int64_t snapshot_head = v_head * kHeadKDim * head_v_dim + value_idx;
+#pragma unroll
+      for (int row = 0; row < kRowsPerLane; ++row) {
+        const int idx = row * kLanesPerColumn + cluster_lane;
+        snapshot_state[snapshot_head + static_cast<int64_t>(idx) * head_v_dim] =
+            state_shard[row];
+      }
+    }
 #pragma unroll
     for (int offset = kLanesPerColumn / 2; offset > 0; offset >>= 1) {
       attn_partial += __shfl_xor(attn_partial, offset, kLanesPerColumn);
@@ -3688,7 +3738,9 @@ __global__ void qwen35_gdn_prefill_recurrent_normalized_cluster8_kernel(
     float* __restrict__ out,
     int64_t tokens,
     int64_t num_v_heads,
-    int64_t head_v_dim) {
+    int64_t head_v_dim,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int kLanesPerColumn = 8;
   const int cluster_lane = static_cast<int>(threadIdx.x) & (kLanesPerColumn - 1);
   const int columns_per_block = static_cast<int>(blockDim.x) / kLanesPerColumn;
@@ -3702,7 +3754,8 @@ __global__ void qwen35_gdn_prefill_recurrent_normalized_cluster8_kernel(
   const int64_t state_col = v_head * 128 * head_v_dim + value_idx;
   qwen35_gdn_prefill_recurrent_normalized_cluster8_body(
       query, key, value, beta, decay, recurrent_state, out, 0, tokens, v_head,
-      value_idx, state_col, num_v_heads, head_v_dim, cluster_lane);
+      value_idx, state_col, num_v_heads, head_v_dim, cluster_lane,
+      snapshot_state, snapshot_token);
 }
 
 __global__ void qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_kernel(
@@ -3717,7 +3770,9 @@ __global__ void qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_kernel
     const int64_t* __restrict__ state_indices,
     int64_t segments,
     int64_t num_v_heads,
-    int64_t head_v_dim) {
+    int64_t head_v_dim,
+    float* __restrict__ snapshot_state,
+    int64_t snapshot_token) {
   constexpr int kLanesPerColumn = 8;
   const int cluster_lane = static_cast<int>(threadIdx.x) & (kLanesPerColumn - 1);
   const int columns_per_block = static_cast<int>(blockDim.x) / kLanesPerColumn;
@@ -3740,7 +3795,8 @@ __global__ void qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_kernel
       state_slot * state_stride + v_head * 128 * head_v_dim + value_idx;
   qwen35_gdn_prefill_recurrent_normalized_cluster8_body(
       query, key, value, beta, decay, recurrent_state, out, start, end, v_head,
-      value_idx, state_col, num_v_heads, head_v_dim, cluster_lane);
+      value_idx, state_col, num_v_heads, head_v_dim, cluster_lane,
+      snapshot_state, snapshot_token);
 }
 
 __global__ void qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel(
@@ -7290,7 +7346,9 @@ hipengine_qwen35_gdn_prefill_recurrent_rowsplit_f32(
       1,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7342,7 +7400,9 @@ hipengine_qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
       segments,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7510,7 +7570,7 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_
   constexpr int kThreads = 128;
   constexpr int kWavesPerBlock = kThreads / 32;
   hipLaunchKernelGGL(
-      qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kernel,
+      qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kernel<float>,
       dim3(
           static_cast<unsigned int>(num_v_heads),
           static_cast<unsigned int>(
@@ -7528,7 +7588,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_
       tokens,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7571,7 +7633,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_
       tokens,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7630,7 +7694,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segment
       segments,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7676,7 +7742,9 @@ static int launch_gdn_prefill_compact_segments_waves_f32(
       segments,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7774,7 +7842,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segment
       segments,
       num_k_heads,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7862,7 +7932,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_normalized_cluster8_f32(
       out,
       tokens,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -7909,7 +7981,9 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_normalized_segments_cluste
       state_indices,
       segments,
       num_v_heads,
-      head_v_dim);
+      head_v_dim,
+      nullptr,
+      -1);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -8911,5 +8985,434 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_o
       num_v_heads,
       head_k_dim,
       head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+
+// Boundary-snapshot variants: same recurrence arithmetic, but when the token
+// index reaches snapshot_token the post-update state is also written to a
+// caller-reserved snapshot slot. The final state is still written to
+// recurrent_state, so these are drop-in replacements for the non-snapshot
+// launches when a prefix checkpoint is needed at an interior boundary.
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_rowsplit_f32_snapshot(
+    const float* conv_out,
+    const float* beta,
+    const float* decay,
+    const float* query_scale,
+    const float* key_scale,
+    float* recurrent_state,
+    float* out,
+    int64_t total_tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || num_k_heads <= 0 || num_v_heads <= 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= total_tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kLanesPerRow = 4;
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerBlock = (32 / kLanesPerRow) * kWaves;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel<kLanesPerRow, kWaves>),
+      dim3(
+          1u,
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>((head_v_dim + kRowsPerBlock - 1) / kRowsPerBlock)),
+      dim3(kWaves * 32),
+      0,
+      stream,
+      conv_out,
+      beta,
+      decay,
+      query_scale,
+      key_scale,
+      recurrent_state,
+      out,
+      nullptr,
+      nullptr,
+      total_tokens,
+      1,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_rowsplit_segments_f32_snapshot(
+    const float* conv_out,
+    const float* beta,
+    const float* decay,
+    const float* query_scale,
+    const float* key_scale,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || head_k_dim != 128 || head_v_dim <= 0 ||
+      head_v_dim > 128 || snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= total_tokens || cu_seqlens == nullptr ||
+      state_indices == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kLanesPerRow = 4;
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerBlock = (32 / kLanesPerRow) * kWaves;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel<kLanesPerRow, kWaves>),
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>((head_v_dim + kRowsPerBlock - 1) / kRowsPerBlock)),
+      dim3(kWaves * 32),
+      0,
+      stream,
+      conv_out,
+      beta,
+      decay,
+      query_scale,
+      key_scale,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      total_tokens,
+      segments,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    int64_t tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (tokens <= 0 || num_k_heads <= 0 || num_v_heads <= 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kThreads = 128;
+  constexpr int kWavesPerBlock = kThreads / 32;
+  hipLaunchKernelGGL(
+      qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kernel<float>,
+      dim3(
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kWavesPerBlock - 1) / kWavesPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      tokens,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_fp16state_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    half_t* recurrent_state,
+    float* out,
+    int64_t tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    half_t* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (tokens <= 0 || num_k_heads <= 0 || num_v_heads <= 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kThreads = 128;
+  constexpr int kWavesPerBlock = kThreads / 32;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kernel<half_t>),
+      dim3(
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kWavesPerBlock - 1) / kWavesPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      tokens,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_f32_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= total_tokens || cu_seqlens == nullptr ||
+      state_indices == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kWavesPerBlock = 8;
+  constexpr int kThreads = kWavesPerBlock * 32;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_kernel<
+          float, kWavesPerBlock>),
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kWavesPerBlock - 1) / kWavesPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      segments,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_fp16state_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    half_t* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    half_t* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= total_tokens || cu_seqlens == nullptr ||
+      state_indices == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kThreads = 128;
+  constexpr int kWavesPerBlock = kThreads / 32;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_kernel<
+          half_t, kWavesPerBlock>),
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kWavesPerBlock - 1) / kWavesPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      segments,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_normalized_cluster8_f32_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    int64_t tokens,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (tokens <= 0 || num_v_heads <= 0 || head_k_dim != 128 ||
+      head_v_dim <= 0 || head_v_dim > 128 || snapshot_state == nullptr ||
+      snapshot_token < 0 || snapshot_token >= tokens) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kThreads = 256;
+  constexpr int kColumnsPerBlock = kThreads / 8;
+  hipLaunchKernelGGL(
+      qwen35_gdn_prefill_recurrent_normalized_cluster8_kernel,
+      dim3(
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kColumnsPerBlock - 1) / kColumnsPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      tokens,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_f32_snapshot(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    float* snapshot_state,
+    int64_t snapshot_token,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_v_heads <= 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      snapshot_state == nullptr || snapshot_token < 0 ||
+      snapshot_token >= total_tokens || cu_seqlens == nullptr ||
+      state_indices == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kThreads = 256;
+  constexpr int kColumnsPerBlock = kThreads / 8;
+  hipLaunchKernelGGL(
+      qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_kernel,
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kColumnsPerBlock - 1) / kColumnsPerBlock)),
+      dim3(kThreads),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      segments,
+      num_v_heads,
+      head_v_dim,
+      snapshot_state,
+      snapshot_token);
   return static_cast<int>(hipGetLastError());
 }

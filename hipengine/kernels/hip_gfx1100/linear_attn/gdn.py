@@ -61,11 +61,20 @@ _SYMBOL_PREFILL_NORMALIZED_WAVE32_XOR = (
 _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR = (
     "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32"
 )
+_SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32_snapshot"
+)
 _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_FP16STATE = (
     "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_fp16state"
 )
+_SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_FP16STATE_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_fp16state_snapshot"
+)
 _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR = (
     "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_f32"
+)
+_SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_f32_snapshot"
 )
 _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_WAVES = (
     "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_waves_f32"
@@ -73,14 +82,23 @@ _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_WAVES = (
 _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_FP16STATE = (
     "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_fp16state"
 )
+_SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_FP16STATE_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_fp16state_snapshot"
+)
 _SYMBOL_PREFILL_NORMALIZED_SEGMENTS_WAVE32_XOR = (
     "hipengine_qwen35_gdn_prefill_recurrent_normalized_segments_wave32_xor_f32"
 )
 _SYMBOL_PREFILL_NORMALIZED_CLUSTER8 = (
     "hipengine_qwen35_gdn_prefill_recurrent_normalized_cluster8_f32"
 )
+_SYMBOL_PREFILL_NORMALIZED_CLUSTER8_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_normalized_cluster8_f32_snapshot"
+)
 _SYMBOL_PREFILL_NORMALIZED_SEGMENTS_CLUSTER8 = (
     "hipengine_qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_f32"
+)
+_SYMBOL_PREFILL_NORMALIZED_SEGMENTS_CLUSTER8_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_f32_snapshot"
 )
 _SYMBOL_PREFILL_PREPARE = "hipengine_qwen35_linear_attn_prefill_prepare_f32_bf16"
 _SYMBOL_PREFILL_PREPARE_DECODE_ORDER = (
@@ -150,8 +168,14 @@ _SYMBOL_PREFILL_DECODE_ORDER_EXACT_SEGMENTS_LDS32_DIRECT_NONVOLATILE = (
 _SYMBOL_PREFILL_ROWSPLIT = (
     "hipengine_qwen35_gdn_prefill_recurrent_rowsplit_f32"
 )
+_SYMBOL_PREFILL_ROWSPLIT_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_rowsplit_f32_snapshot"
+)
 _SYMBOL_PREFILL_ROWSPLIT_SEGMENTS = (
     "hipengine_qwen35_gdn_prefill_recurrent_rowsplit_segments_f32"
+)
+_SYMBOL_PREFILL_ROWSPLIT_SEGMENTS_SNAPSHOT = (
+    "hipengine_qwen35_gdn_prefill_recurrent_rowsplit_segments_f32_snapshot"
 )
 _SYMBOL_PREFILL_DECODE_ORDER_EXACT_SEGMENTS_WAVE32 = (
     "hipengine_qwen35_gdn_prefill_recurrent_decode_order_exact_segments_wave32_f32"
@@ -1260,6 +1284,8 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -1267,6 +1293,19 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32(
     """Launch peer-wave32 recurrence over compact per-K-head Q/K."""
 
     _check_prefill_shape(tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr),
+            (tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     library = library or build_qwen35_linear_attn_gdn(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR)
@@ -1304,6 +1343,8 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_fp16state(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -1317,6 +1358,19 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_fp16state(
     """
 
     _check_prefill_shape(tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_FP16STATE_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr),
+            (tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     library = library or build_qwen35_linear_attn_gdn(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_PREFILL_COMPACT_NORMALIZED_WAVE32_XOR_FP16STATE)
@@ -1418,12 +1472,33 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """Launch indexed compact peer-wave32 prefill with FP32 state."""
 
+    _check_prefill_shape(
+        total_tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim
+    )
+    if segments <= 0:
+        raise ValueError("segments must be positive")
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr, cu_seqlens_ptr, state_indices_ptr),
+            (total_tokens, segments, num_k_heads, num_v_heads, head_k_dim,
+             head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     _launch_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor(
         _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR,
         query_ptr,
@@ -1535,12 +1610,33 @@ def qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_fp16stat
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """Launch indexed compact peer-wave32 prefill with FP16 state storage."""
 
+    _check_prefill_shape(
+        total_tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim
+    )
+    if segments <= 0:
+        raise ValueError("segments must be positive")
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_FP16STATE_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr, cu_seqlens_ptr, state_indices_ptr),
+            (total_tokens, segments, num_k_heads, num_v_heads, head_k_dim,
+             head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     _launch_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor(
         _SYMBOL_PREFILL_COMPACT_NORMALIZED_SEGMENTS_WAVE32_XOR_FP16STATE,
         query_ptr,
@@ -1577,12 +1673,31 @@ def qwen35_gdn_prefill_recurrent_normalized_cluster8_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """Launch the Vulkan-shaped normalized-Q/K eight-lane recurrence."""
 
+    if snapshot_ptr:
+        _check_positive(tokens, "tokens")
+        _check_positive(num_v_heads, "num_v_heads")
+        if head_k_dim != 128:
+            raise ValueError("head_k_dim must be 128 for native prefill GDN")
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_NORMALIZED_CLUSTER8_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr),
+            (tokens, num_v_heads, head_k_dim, head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     _launch_prefill_recurrent(
         _SYMBOL_PREFILL_NORMALIZED_CLUSTER8,
         query_ptr,
@@ -1748,12 +1863,32 @@ def qwen35_gdn_prefill_recurrent_normalized_segments_cluster8_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """Launch the segment-aware normalized-Q/K eight-lane recurrence."""
 
+    if snapshot_ptr:
+        _check_positive(total_tokens, "total_tokens")
+        _check_positive(segments, "segments")
+        _check_positive(num_v_heads, "num_v_heads")
+        if head_k_dim != 128:
+            raise ValueError("head_k_dim must be 128 for native prefill GDN")
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_NORMALIZED_SEGMENTS_CLUSTER8_SNAPSHOT,
+            (query_ptr, key_ptr, value_ptr, beta_ptr, decay_ptr,
+             recurrent_state_ptr, out_ptr, cu_seqlens_ptr, state_indices_ptr),
+            (total_tokens, segments, num_v_heads, head_k_dim, head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     _launch_prefill_recurrent_segments(
         _SYMBOL_PREFILL_NORMALIZED_SEGMENTS_CLUSTER8,
         query_ptr,
@@ -2975,6 +3110,8 @@ def qwen35_gdn_prefill_recurrent_rowsplit_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -2984,6 +3121,19 @@ def qwen35_gdn_prefill_recurrent_rowsplit_f32(
     _check_exact_prefill_shape(
         total_tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim
     )
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_ROWSPLIT_SNAPSHOT,
+            (conv_out_ptr, beta_ptr, decay_ptr, query_scale_ptr, key_scale_ptr,
+             recurrent_state_ptr, out_ptr),
+            (total_tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     library = library or build_qwen35_linear_attn_gdn(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_PREFILL_ROWSPLIT)
@@ -3024,6 +3174,8 @@ def qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
     head_k_dim: int,
     head_v_dim: int,
     *,
+    snapshot_ptr: int = 0,
+    snapshot_token: int = -1,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -3035,6 +3187,20 @@ def qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
     )
     if segments <= 0:
         raise ValueError(f"segments must be positive, got {segments}")
+    if snapshot_ptr:
+        _launch_prefill_snapshot(
+            _SYMBOL_PREFILL_ROWSPLIT_SEGMENTS_SNAPSHOT,
+            (conv_out_ptr, beta_ptr, decay_ptr, query_scale_ptr, key_scale_ptr,
+             recurrent_state_ptr, out_ptr, cu_seqlens_ptr, state_indices_ptr),
+            (total_tokens, segments, num_k_heads, num_v_heads, head_k_dim,
+             head_v_dim),
+            snapshot_ptr,
+            snapshot_token,
+            stream=stream,
+            library=library,
+            runtime=runtime,
+        )
+        return
     library = library or build_qwen35_linear_attn_gdn(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_PREFILL_ROWSPLIT_SEGMENTS)
@@ -5397,6 +5563,38 @@ def _launch_gdn_chain_tloop(
         ctypes.c_int64(num_v_heads),
         ctypes.c_int64(head_k_dim),
         ctypes.c_int64(head_v_dim),
+        ctypes.c_void_p(stream),
+    )
+    _check_launch(runtime, err)
+
+
+def _launch_prefill_snapshot(
+    symbol: str,
+    pointer_args: tuple[int, ...],
+    int_args: tuple[int, ...],
+    snapshot_ptr: int,
+    snapshot_token: int,
+    *,
+    stream: int,
+    library: ctypes.CDLL | None,
+    runtime: HipRuntime | None,
+) -> None:
+    if snapshot_ptr == 0 or snapshot_token < 0:
+        raise ValueError("snapshot requires a pointer and non-negative token")
+    library = library or build_qwen35_linear_attn_gdn(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, symbol)
+    fn.argtypes = (
+        [ctypes.c_void_p] * len(pointer_args)
+        + [ctypes.c_int64] * len(int_args)
+        + [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    )
+    fn.restype = ctypes.c_int
+    err = fn(
+        *(ctypes.c_void_p(value) for value in pointer_args),
+        *(ctypes.c_int64(value) for value in int_args),
+        ctypes.c_void_p(snapshot_ptr),
+        ctypes.c_int64(snapshot_token),
         ctypes.c_void_p(stream),
     )
     _check_launch(runtime, err)
