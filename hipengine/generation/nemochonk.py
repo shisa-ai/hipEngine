@@ -3191,7 +3191,7 @@ class NemochonkResidentModelRunner:
             ):
                 decode_ids = row.generated_ids[:-1]
             full_text = self.generator.tokenizer.decode(
-                decode_ids, skip_special=False
+                decode_ids, skip_special=False, final=finish is not None
             )
             if not full_text.startswith(row.decoded_text):
                 raise RuntimeError(

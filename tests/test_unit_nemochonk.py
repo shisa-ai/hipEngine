@@ -152,6 +152,16 @@ def test_mxfp_decoders():
         decode_mxfp4_expert(np.zeros((2, 1), dtype=np.uint8), np.zeros((2, 2), dtype=np.uint8))
 
 
+def test_tekken_stream_keeps_only_complete_utf8_prefixes(tmp_path: Path):
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    ids = tokenizer.encode("a日🙂�")
+    expected = ["a", "a", "a", "a日", "a日", "a日", "a日", "a日🙂", "a日🙂", "a日🙂", "a日🙂�"]
+    assert [tokenizer.decode(ids[:i], final=False) for i in range(1, len(ids) + 1)] == expected
+    assert tokenizer.decode(ids[:3]) == "a�"
+    assert tokenizer.decode((*ids[:3], tokenizer.bos_id), final=False) == "a�<s>"
+    assert tokenizer.decode((*ids[:3], ids[0]), final=False) == "a�a"
+
+
 def test_tekken_tokenizer_roundtrip_and_chat(tmp_path: Path):
     path, params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
     tokenizer = TekkenTokenizer.from_model_path(path)

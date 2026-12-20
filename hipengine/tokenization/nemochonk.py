@@ -9,6 +9,7 @@ tokens first (``0..S-1``) and offset regular tokens by ``S``, matching
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -229,15 +230,19 @@ class TekkenTokenizer:
         return tuple(tokens)
 
     # -- decode ------------------------------------------------------------
-    def decode(self, token_ids: Sequence[int], *, skip_special: bool = False) -> str:
+    def decode(
+        self, token_ids: Sequence[int], *, skip_special: bool = False, final: bool = True
+    ) -> str:
+        """Decode a full prefix, withholding incomplete trailing UTF-8 until final."""
         pieces: list[str] = []
         regular: list[int] = []
 
-        def flush_regular() -> None:
+        def flush_regular(*, complete: bool = True) -> None:
             if not regular:
                 return
             payload = b"".join(self.token_bytes[rank] for rank in regular)
-            pieces.append(payload.decode("utf-8", errors="replace"))
+            text, _ = codecs.utf_8_decode(payload, "replace", complete)
+            pieces.append(text)
             regular.clear()
 
         for raw in token_ids:
@@ -250,7 +255,7 @@ class TekkenTokenizer:
                     pieces.append(self.special_tokens[token])
             else:
                 regular.append(token - self.num_special_tokens)
-        flush_regular()
+        flush_regular(complete=final)
         return "".join(pieces)
 
     def decode_token(self, token_id: int) -> str:
