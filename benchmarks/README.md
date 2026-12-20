@@ -711,19 +711,19 @@ decode steps.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **4027.4** | **55.4** | **120.2** |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1500.5** | **53.2** | 46.0 (DSpark) |
-| Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
-| Maple-Preview | 2-bit MLX | **1307.7** | **56.2** | — |
-| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1157.9** | **35.5** | — |
-| Muse Glimmer 1.5 30B | Native INT4 | **964.6** | **25.7** | — |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1128.4** | **88.4** | 103.8 |
-| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1140.3** | **88.7** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1990.2** | **90.5** | — |
-| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2461.7** | **100.5** | 115.2 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **545.5** | **29.3** | 49.9 |
-| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **660.0** | **27.4** | 47.1 |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2859.3** | **97.1** | 122.1 |
+| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **4027.4** | **55.4** | **120.2** |
+| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **1500.5** | **53.2** | 46.0 (DSpark) |
+| Laguna S 2.1 | GGUF [`UD-Q2_K_XL`](https://huggingface.co/unsloth/Laguna-S-2.1-GGUF?show_file_info=Laguna-S-2.1-UD-Q2_K_XL.gguf) | **440.9** | — | — |
+| Maple-Preview | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **1307.7** | **56.2** | — |
+| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **1157.9** | **35.5** | — |
+| Muse Glimmer 1.5 30B | [Native INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | **964.6** | **25.7** | — |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1128.4** | **88.4** | 103.8 |
+| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **1140.3** | **88.7** | — |
+| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1990.2** | **90.5** | — |
+| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) (per-segment attention) | **2461.7** | **100.5** | 115.2 |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **545.5** | **29.3** | 49.9 |
+| Qwen3.8-27B Dense | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF?show_file_info=Qwen3.8-27B-UD-Q4_K_M.gguf) | **660.0** | **27.4** | 47.1 |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2859.3** | **97.1** | 122.1 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
@@ -733,26 +733,26 @@ using matched runs in the benchmark report, not adjacent columns.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **68.7** |
-| Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | — | — | 34.8 (DSpark) |
-| Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
-| Maple-Preview | 2-bit | **754.5** | **153.2** | — |
-| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | 36.7 (DFlash2) |
-| NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | 32.9 |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | 61.6 |
-| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 68.3 |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
-| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **37.5** |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **27.0** |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | 57.4 |
+| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1884.1** | **43.0** | **68.7** |
+| Hy4 Flash (8K) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | 233.64 | 15.26 | — |
+| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | — | — | 34.8 (DSpark) |
+| Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
+| Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
+| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **613.5** | **13.9** | 36.7 (DFlash2) |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **897.2** | **27.8** | 32.9 |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1990.6** | **68.6** | 61.6 |
+| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2031.7** | **68.5** | — |
+| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1818.6** | **60.8** | 68.3 |
+| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1675.7** | **68.8** | **70.7** |
+| Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1016.4** | **18.9** | **37.5** |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **578.5** | **12.2** | **27.0** |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2043.4** | **55.4** | 57.4 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)
 
 | Model | Quant | Prompt processing | Text generation | With MTP | Max context |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Maple-Preview | 2-bit | **1917.5** | **402.4** | — | — |
+| Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **1917.5** | **402.4** | — | — |
 
 ### Long context on a 24 GB GPU
 

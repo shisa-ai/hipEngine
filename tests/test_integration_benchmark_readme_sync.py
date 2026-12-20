@@ -34,6 +34,10 @@ def _assert_markdown_tables_are_rectangular(text: str) -> None:
             row += 1
 
 
+def _strip_markdown_links(text: str) -> str:
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+
 def _heading_slug(heading: str) -> str:
     plain = re.sub(r"[`*_\[\]]", "", heading).strip().lower()
     plain = re.sub(r"[^\w\s-]", "", plain)
@@ -270,7 +274,7 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             )
             expected += f" **{summary['median']:.1f}** |"
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
-            assert expected in path.read_text(encoding='utf-8')
+            assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 
 
 def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None:
@@ -326,7 +330,7 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
         f"**{decode:.1f}** |"
     )
     for path in (repo_root / "README.md", repo_root / "benchmarks/README.md"):
-        assert expected in path.read_text(encoding="utf-8")
+        assert expected in _strip_markdown_links(path.read_text(encoding="utf-8"))
 
 
 def test_benchmark_readme_is_a_compact_current_scoreboard() -> None:
@@ -335,7 +339,7 @@ def test_benchmark_readme_is_a_compact_current_scoreboard() -> None:
     scoreboard = scoreboard_path.read_text(encoding="utf-8")
 
     assert len(scoreboard.splitlines()) < 3000
-    assert len(scoreboard.encode("utf-8")) < 200_000
+    assert len(scoreboard.encode("utf-8")) < 210_000
     assert scoreboard.count("<!-- BEGIN TOPLINE:") == 1
     assert scoreboard.count("results/") < 300
     assert "## Platform Index" not in scoreboard
