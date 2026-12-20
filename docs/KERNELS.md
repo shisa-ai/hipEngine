@@ -843,6 +843,14 @@ state is left read-only and each token writes a compact FP32 record
 `qwen4exp_sigmoid_strict_prefill`. The multi-column and row-split
 implementations remain separately registered.
 
+Both `linear_attn/qwen4_exp_gdn.hip` and `linear_attn/gdn.hip` evaluate
+softplus with the fast FP32 form (`__expf` plus small-argument series or
+`__logf`) and use `__expf` for decay and sigmoid gates; no global fast-math
+flag is enabled. `attention/qwen4_exp_qsa.hip` uses a 32-entry constant
+inverse-frequency table for 64-dim `theta=1e7` QSA RoPE and `sincosf`, with
+`powf`/`cosf`/`sinf` fallback for other thetas or rotary dimensions; the QSA
+context gate uses `__expf`. Router top-k selection and softmax keep libm.
+
 ## Qwen4Exp ReplaySSM verify and commit
 
 `linear_attn/qwen4_exp_gdn.hip` registers the verify producer and commit pair
