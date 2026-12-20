@@ -1,17 +1,18 @@
 ---
 status: current
-owns: Stable ROCm 10.1 gfx1151 setup, upgrade, and rollback procedure, plus the retained W7900 ROCm 7.13 benchmark environment.
+owns: TheRock setup for W7900 ROCm 10.2 release benchmarks, gfx1151 ROCm 10.1 and historical W7900 ROCm 7.13 runs.
 ---
 # TheRock ROCm Environment
 
-Last updated: 2026-10-19
+Last updated: 2026-12-20
 
 This page is the source of truth for hipEngine development and benchmark
-processes that use AMD TheRock Python packages. It covers two independent lanes:
+processes that use AMD TheRock Python packages. Keep the environments separate:
 
 | Lane | Package stack | Status |
 | --- | --- | --- |
 | Strix Halo `gfx1151` (Framework Desktop, HP ZBook Ultra G1a) | Stable TheRock ROCm `10.1.0` in `~/mambaforge/envs/therock` | Current local development stack; SDK, fresh HIP JIT, PyTorch, torchvision, graph replay, and profiler smoke validated |
+| Radeon Pro W7900 (`gfx1100`) | [Stable TheRock ROCm 10.2](#w7900-release-benchmarks-on-rocm-102) | Single-request release speed matrix |
 | Radeon Pro W7900 / RX 7900 XTX (`gfx1100`) | Legacy per-family TheRock ROCm `7.13.0a20260423` | Retained benchmark stack on a separate physical host; do not reinterpret old rates as ROCm 10 results |
 
 A setup being operational does not promote old performance rows to a new ROCm
@@ -555,6 +556,37 @@ Do not point the normal ROCm 10.1 shell at the backup's libraries. If ROCm 10.1
 must be removed from the default prefix entirely, recreate or clone a replacement
 prefix and switch shell configuration atomically; do not partially downgrade
 individual wheels in place.
+
+## W7900 release benchmarks on ROCm 10.2
+
+Use a separate Python 3.12 environment. The engine does not require PyTorch.
+From a clean checkout, with `uv` on `PATH`:
+
+```bash
+V=~/.venvs/hipengine-therock102
+uv venv --python 3.12 "$V"
+uv pip install --python "$V/bin/python" --index https://stable.repo.amd.com/rocm/whl-next/ 'rocm[libraries,devel,device-gfx1100]==10.2.0'
+uv pip install --python "$V/bin/python" -r pyproject.toml
+env -u LD_LIBRARY_PATH -u ROCM_PATH -u HIP_PATH "$V/bin/python" -m rocm_sdk init
+OUT=~/.local/state/hipengine/w7900-102
+"$V/bin/python" scripts/release_bench.py --output "$OUT" --list
+"$V/bin/python" scripts/release_bench.py --output "$OUT" --only dense dense-mtp
+"$V/bin/python" scripts/release_bench_report.py "$OUT" --only dense dense-mtp --output "$OUT/rates.json"
+```
+
+Omit `--only` on both commands for the full matrix. Set `--models-root` if
+checkpoints are not under `/models`, `--int4` for the native Muse snapshot,
+and `--paro-mtp` for the packed W4 trunk with the BF16 sidecar. Keep outputs
+outside the checkout. Use a fresh directory for a new run. `--resume` reuses
+completed rows after checking the source revision, device, compiler, request
+arguments and rates. Do not replace weights in place during a run.
+
+The runner starts a fresh process per configuration with an isolated search
+path, a run-specific compiler record and a separate build cache. It checks
+loaded HIP and BLAS paths in `/proc/self/maps` after timing. A Python package
+version alone cannot establish the compiler or shared libraries in use. The
+report command hashes the weights after timing, verifies the requests and
+prints a Markdown table. It does not run the model-quality suite.
 
 ## Retained W7900 / gfx1100 ROCm 7.13 Stack
 

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from scripts.release_bench import check_libraries, matrix, summarize
+from scripts.release_bench_report import verify_pair, check_rows
 
 
 def test_require_therock_runtime_and_reject_mixed_blas(tmp_path):
@@ -27,7 +28,15 @@ def test_release_summary_drops_warmup_and_rejects_incomplete_matrix():
     rows = [dict(category=cat, visit=i, prefill_s=1 if i == -1 else 2,
                  decode_s=4, wall_s=6, prompt=cat, output=cat)
             for i in range(-1, 3) for cat in ('code', 'general_en', 'general_ja', 'mixed_ja_en')]
+    check_rows('dense', rows)
     assert summarize(rows)['prefill_tok_s']['max'] == 256
     assert summarize(rows)['decode_tok_s']['median'] == 32
     with pytest.raises(ValueError):
         summarize(rows[:-1])
+    with pytest.raises(ValueError, match='draft'):
+        check_rows('dense-mtp', rows)
+    with pytest.raises(ValueError, match='prompt'):
+        verify_pair(rows, [dict(row, prompt='different') for row in rows])
+    rows[5]['output'] = 'different'
+    with pytest.raises(ValueError, match='repeat'):
+        check_rows('dense', rows)
