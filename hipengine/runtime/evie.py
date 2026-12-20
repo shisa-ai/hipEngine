@@ -189,9 +189,13 @@ class EvieRunner:
         # device reserve (mirrors the qwen35 GGUF runner) so everything stays
         # inside hipEngine's tracked allocations.
         self.rocblas.set_workspace(0, 0)
-        self.library = library or build_evie_ops(load=True)
+        self.library = library or build_evie_ops(
+            load=True, output_gate_type=self.spec.output_gate_type
+        )
         self.conv_library = conv_library or build_qwen35_linear_attn_conv(load=True)
-        self.gdn_library = gdn_library or build_qwen35_linear_attn_gdn(load=True)
+        self.gdn_library = gdn_library or build_qwen35_linear_attn_gdn(
+            load=True, output_gate_type=self.spec.output_gate_type
+        )
         self._w = {name: a.buffer.ptr for name, a in loaded.weights.tensors.items()}
         # fp16 GEMM path: activations are cast to a per-scratch fp16 staging
         # buffer; weights were uploaded as fp16 by the loader.

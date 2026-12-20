@@ -296,6 +296,7 @@ from hipengine.kernels.hip_gfx1100.linear_attn.conv import (
     qwen35_linear_attn_conv_prefill_segments_f32_state_rows,
 )
 from hipengine.kernels.hip_gfx1100.linear_attn.gdn import (
+    build_qwen35_linear_attn_gdn,
     qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_c1_exact_tloop_bf16,
     qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_c1_exact_tloop_bf16_fp16state,
     qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_bf16,
@@ -604,7 +605,9 @@ def _layer_attention_selectors(
         try_launch_dense_f32_alpha_beta_conv_decode=(
             _try_launch_dense_f32_alpha_beta_conv_decode
         ),
-        gdn_decode_gate_kernel=_gdn_decode_gate_kernel,
+        gdn_decode_gate_kernel=_gdn_selector_for_runner(
+            _gdn_decode_gate_kernel, runner
+        ),
         gdn_decode_output_fusion_for_weight=partial(
             _layer_runner_method, runner, "_gdn_decode_output_fusion_for_weight"
         ),
@@ -3833,7 +3836,9 @@ class Qwen35GGUFFullStackRunner:
                     "fp16 recurrent state requires a registered fused GDN+cast "
                     f"owner for quant {quant!r}"
                 )
-            cache[cache_key] = fn
+            cache[cache_key] = _bind_gdn_library(
+                fn, _runner_gdn_variant_library(self)
+            )
         return cache[cache_key]
 
     def _gdn_chain_output_fusion_for_weight(self, weight):
@@ -3851,12 +3856,15 @@ class Qwen35GGUFFullStackRunner:
         )
         cache_key = (str(self.backend), quant)
         if cache_key not in cache:
-            cache[cache_key] = resolve(
-                backend=self.backend,
-                layer="gdn_chain_recurrent_rmsnorm_gate+cast",
-                quant=quant,
-                variant="bf16_c1_exact_state_rows_tloop_f32_bf16_out",
-                missing="none",
+            cache[cache_key] = _bind_gdn_library(
+                resolve(
+                    backend=self.backend,
+                    layer="gdn_chain_recurrent_rmsnorm_gate+cast",
+                    quant=quant,
+                    variant="bf16_c1_exact_state_rows_tloop_f32_bf16_out",
+                    missing="none",
+                ),
+                _runner_gdn_variant_library(self),
             )
         return cache[cache_key]
 
@@ -3872,12 +3880,15 @@ class Qwen35GGUFFullStackRunner:
         )
         cache_key = (str(self.backend), quant)
         if cache_key not in cache:
-            cache[cache_key] = resolve(
-                backend=self.backend,
-                layer="gdn_chain_recurrent_rmsnorm_gate+cast+snapshot",
-                quant=quant,
-                variant="bf16_c1_exact_state_rows_tloop_f32_bf16_out",
-                missing="none",
+            cache[cache_key] = _bind_gdn_library(
+                resolve(
+                    backend=self.backend,
+                    layer="gdn_chain_recurrent_rmsnorm_gate+cast+snapshot",
+                    quant=quant,
+                    variant="bf16_c1_exact_state_rows_tloop_f32_bf16_out",
+                    missing="none",
+                ),
+                _runner_gdn_variant_library(self),
             )
         return cache[cache_key]
 
@@ -4099,6 +4110,25 @@ class Qwen35GGUFFullStackRunner:
             self._paged_kv_write_library_handle = library
         return library
 
+    def _gdn_variant_library(self):
+        """Build the sibling GDN library when the checkpoint selects sigmoid."""
+
+        cfg = getattr(getattr(self, "weights", None), "config", None)
+        gate_type = getattr(cfg, "output_gate_type", "silu")
+        if gate_type == "silu":
+            return None
+        library = getattr(self, "_gdn_variant_library_handle", None)
+        if library is None:
+            with hip_target_arch_environment(getattr(self, "target_arch", None)):
+                library = build_qwen35_linear_attn_gdn(
+                    load=True,
+                    compiler_version=getattr(self, "compiler_version", None),
+                    require_cached=getattr(self, "require_cached_build", False),
+                    output_gate_type=gate_type,
+                )
+            self._gdn_variant_library_handle = library
+        return library
+
     def _gdn_prefill_plan(self) -> _GGUFGDNPrefillPlan:
         """Return the cached qwen35 GGUF GDN prefill plan.
 
@@ -4110,6 +4140,16 @@ class Qwen35GGUFFullStackRunner:
         plan = getattr(self, "_gguf_gdn_prefill_plan_cache", None)
         if plan is None:
             plan = _resolve_gguf_gdn_prefill_plan(self.backend)
+            library = _runner_gdn_variant_library(self)
+            if library is not None:
+                plan = replace(
+                    plan,
+                    **{
+                        name: _bind_gdn_library(getattr(plan, name), library)
+                        for name, field in plan.__dataclass_fields__.items()
+                        if field.init and callable(getattr(plan, name, None))
+                    },
+                )
             self._gguf_gdn_prefill_plan_cache = plan
         return plan
 
@@ -4142,6 +4182,15 @@ class Qwen35GGUFFullStackRunner:
                 self.backend,
                 use_fp16_state=self.fp16_recurrent_state,
             )
+            library = _runner_gdn_variant_library(self)
+            if library is not None:
+                plan = replace(
+                    plan,
+                    gdn_segments=_bind_gdn_library(plan.gdn_segments, library),
+                    gdn_indexed_singleton=_bind_gdn_library(
+                        plan.gdn_indexed_singleton, library
+                    ),
+                )
             self._gguf_linear_attention_decode_batch_plan_cache = plan
         return plan
 
@@ -5668,6 +5717,13 @@ class Qwen35GGUFFullStackRunner:
             self.backend,
             use_fp16_state=self.fp16_recurrent_state,
         )
+        gdn_library = _runner_gdn_variant_library(self)
+        if gdn_library is not None:
+            plan = replace(
+                plan,
+                gdn=_bind_gdn_library(plan.gdn, gdn_library),
+                gdn_snapshot=_bind_gdn_library(plan.gdn_snapshot, gdn_library),
+            )
         if not plan.available:
             return False
         assert self.weights is not None
@@ -5936,7 +5992,9 @@ class Qwen35GGUFFullStackRunner:
                     stream=stream,
                     runtime=runtime,
                 )
-                _gdn_decode_gate_kernel(self.fp16_recurrent_state)(
+                _gdn_kernel_for_runner(
+                    _gdn_decode_gate_kernel, self, self.fp16_recurrent_state
+                )(
                     scratch.conv_out.ptr + row * conv_row_nbytes,
                     scratch.linear_z.ptr + row * z_row_nbytes,
                     scratch.linear_alpha.ptr + row * ab_row_nbytes,
@@ -7052,7 +7110,9 @@ class Qwen35GGUFFullStackRunner:
             stream=stream,
             runtime=runtime,
         )
-        _gdn_decode_segments_kernel(self.fp16_recurrent_state)(
+        _gdn_kernel_for_runner(
+            _gdn_decode_segments_kernel, self, self.fp16_recurrent_state
+        )(
             scratch.conv_out.ptr,
             scratch.linear_z.ptr,
             scratch.linear_alpha.ptr,
@@ -7747,6 +7807,7 @@ class Qwen35GGUFFullStackRunner:
             self.ssm_value_dim,
             stream=stream,
             runtime=runtime,
+            **_gdn_library_kwargs(_runner_gdn_variant_library(self)),
         )
         gguf_q8_0_t16_gemv_decode_rowtile4_f32_bf16_out(
             scratch.recurrent_out.ptr,
@@ -8181,8 +8242,10 @@ class Qwen35GGUFFullStackRunner:
                 gpu_stage_recorder.mark(chain_conv_stage_name)
             if use_prefill_gdn_capture:
                 if active_segments > 1:
-                    decode_order_segments_fn = _gdn_decode_order_segments_state_rows_kernel(
-                        self.fp16_recurrent_state
+                    decode_order_segments_fn = _gdn_kernel_for_runner(
+                        _gdn_decode_order_segments_state_rows_kernel,
+                        self,
+                        self.fp16_recurrent_state,
                     )
                     decode_order_segments_fn(
                         scratch.conv_out.ptr,
@@ -8208,8 +8271,10 @@ class Qwen35GGUFFullStackRunner:
                         runtime=runtime,
                     )
                 else:
-                    decode_order_fn = _gdn_decode_order_state_rows_kernel(
-                        self.fp16_recurrent_state
+                    decode_order_fn = _gdn_kernel_for_runner(
+                        _gdn_decode_order_state_rows_kernel,
+                        self,
+                        self.fp16_recurrent_state,
                     )
                     decode_order_fn(
                         scratch.conv_out.ptr,
@@ -8278,6 +8343,7 @@ class Qwen35GGUFFullStackRunner:
                     self.ssm_value_dim,
                     stream=stream,
                     runtime=runtime,
+                    **_gdn_library_kwargs(_runner_gdn_variant_library(self)),
                 )
                 chain_gdn_stage_name = (
                     f"{stage_prefix}_chain_gdn_regular"
@@ -8348,6 +8414,7 @@ class Qwen35GGUFFullStackRunner:
                     self.ssm_value_dim,
                     stream=stream,
                     runtime=runtime,
+                    **_gdn_library_kwargs(_runner_gdn_variant_library(self)),
                 )
                 prefill_score_ready = True
                 t_stage = _mark_sync_stage(
@@ -8628,8 +8695,10 @@ class Qwen35GGUFFullStackRunner:
                     "exact segmented GDN prefill does not support in-kernel "
                     "prefix snapshots"
                 )
-            _gdn_decode_order_segments_inplace_kernel(
-                self.fp16_recurrent_state
+            _gdn_kernel_for_runner(
+                _gdn_decode_order_segments_inplace_kernel,
+                self,
+                self.fp16_recurrent_state,
             )(
                 scratch.conv_out.ptr,
                 scratch.linear_z.ptr,
@@ -11589,21 +11658,67 @@ def _resolve_fp16_recurrent_state_flag(use_fp16_state: bool | None) -> bool:
     )
 
 
-def _gdn_decode_gate_kernel(use_fp16_state: bool | None = None):
+def _bind_gdn_library(fn, library):
+    """Bind a GDN wrapper to a gate-activation-specific build when needed."""
+
+    if fn is None or library is None:
+        return fn
+    return partial(fn, library=library)
+
+
+def _gdn_library_kwargs(library) -> dict[str, object]:
+    return {} if library is None else {"library": library}
+
+
+def _runner_gdn_variant_library(runner):
+    method = getattr(runner, "_gdn_variant_library", None)
+    if method is not None:
+        return method()
+    cfg = getattr(getattr(runner, "weights", None), "config", None)
+    if getattr(cfg, "output_gate_type", "silu") == "silu":
+        return None
+    raise RuntimeError("GDN output gate variant requires a bound runner")
+
+
+def _gdn_selector_for_runner(selector, runner):
+    library = _runner_gdn_variant_library(runner)
+    if library is None:
+        return selector
+    return partial(selector, library=library)
+
+
+def _gdn_kernel_for_runner(selector, runner, use_fp16_state=None):
+    library = _runner_gdn_variant_library(runner)
+    if library is None:
+        return selector(use_fp16_state)
+    return selector(use_fp16_state, library=library)
+
+
+def _gdn_decode_gate_kernel(
+    use_fp16_state: bool | None = None, *, library=None
+):
     from hipengine.loading.qwen35_gguf_consumer_surface import resolve_gdn_operation_contract
     contract = resolve_gdn_operation_contract(
         "ar_decode_c1", "fp16" if _resolve_fp16_recurrent_state_flag(use_fp16_state) else "f32")
-    return globals()[contract.symbol.removeprefix("hipengine_")]
+    return _bind_gdn_library(
+        globals()[contract.symbol.removeprefix("hipengine_")], library
+    )
 
 
-def _gdn_decode_segments_kernel(use_fp16_state: bool | None = None):
+def _gdn_decode_segments_kernel(
+    use_fp16_state: bool | None = None, *, library=None
+):
     from hipengine.loading.qwen35_gguf_consumer_surface import resolve_gdn_segments_contract
     contract = resolve_gdn_segments_contract(
         "fp16" if _resolve_fp16_recurrent_state_flag(use_fp16_state) else "f32")
-    return globals()[contract.symbol.removeprefix("hipengine_")]
+    return _bind_gdn_library(
+        globals()[contract.symbol.removeprefix("hipengine_")], library
+    )
 
 
-def _gdn_decode_order_state_rows_kernel(use_fp16_state: bool | None = None):
+def _gdn_decode_order_state_rows_kernel(
+    use_fp16_state: bool | None = None, *, library=None
+):
     """decode-order no-copy row-state writer (fp16-state under the flag).
 
     Used by the verify-capture prefill GDN path when ``linear_state_rows`` is
@@ -11612,23 +11727,28 @@ def _gdn_decode_order_state_rows_kernel(use_fp16_state: bool | None = None):
     FP32-state wrapper remains the strict identity fallback (byte-identical).
     """
 
-    return (
+    fn = (
         qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_state_rows_no_copy_fp16state
         if _resolve_fp16_recurrent_state_flag(use_fp16_state)
         else qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_state_rows_no_copy
     )
+    return _bind_gdn_library(fn, library)
 
 
 def _gdn_decode_order_segments_state_rows_kernel(
     use_fp16_state: bool | None = None,
+    *,
+    library=None,
 ):
     """Resolve the scoped segmented decode-order row-state writer."""
 
     if _resolve_fp16_recurrent_state_flag(use_fp16_state):
-        return qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy_fp16state
-    if physical_exact_rowtiles_enabled():
-        return qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy_wave_reduce
-    return qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy
+        fn = qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy_fp16state
+    elif physical_exact_rowtiles_enabled():
+        fn = qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy_wave_reduce
+    else:
+        fn = qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy
+    return _bind_gdn_library(fn, library)
 
 
 def _gguf_gdn_packed_slab_route(gdn_mode: str | None, active_segments: int = 1) -> str:
@@ -11653,6 +11773,8 @@ def _gguf_gdn_packed_slab_route(gdn_mode: str | None, active_segments: int = 1) 
 
 def _gdn_decode_order_segments_inplace_kernel(
     use_fp16_state: bool | None = None,
+    *,
+    library=None,
 ):
     """In-place segmented decode-order prefill writer (fp16-state under the flag).
 
@@ -11663,11 +11785,12 @@ def _gdn_decode_order_segments_inplace_kernel(
     remains the strict identity fallback (byte-identical).
     """
 
-    return (
+    fn = (
         qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_fp16state
         if _resolve_fp16_recurrent_state_flag(use_fp16_state)
         else qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments
     )
+    return _bind_gdn_library(fn, library)
 
 
 def _gguf_verify_capture_prefill_gdn_chain_conv_enabled() -> bool:

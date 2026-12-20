@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from hipengine.models.registry import register_model
+from hipengine.core.gdn_output_gate import resolve_gdn_output_gate_from_config
 
 if TYPE_CHECKING:
     from hipengine.loading.safetensors import WeightIndex
@@ -70,6 +71,7 @@ class EvieModelSpec:
     proj_dim: int
     head_dims: tuple[int, ...]
     default_head: int
+    output_gate_type: str = "silu"
 
     def is_full_attention(self, layer: int) -> bool:
         return self.layer_types[layer] == "full_attention"
@@ -248,6 +250,9 @@ def parse_evie_model_spec(config: Mapping[str, Any]) -> EvieModelSpec:
         default_head=(
             EVIE_DEFAULT_HEAD if "head_dims" in config else int(config["dim"])
         ),
+        output_gate_type=resolve_gdn_output_gate_from_config(
+            config, family_default="silu"
+        )[0],
     )
 
     # per-checkpoint geometry tables; the shared GDN contract (32 value

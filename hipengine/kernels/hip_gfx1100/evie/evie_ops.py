@@ -6,6 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
@@ -14,19 +15,33 @@ _SOURCE = Path(__file__).with_name("evie_ops.hip")
 _OUTPUT_NAME = "evie_ops.so"
 
 
+def _evie_output_gate_build_options(
+    output_gate_type: str,
+) -> tuple[str, tuple[str, ...]]:
+    gate_type = normalize_gdn_output_gate_type(
+        output_gate_type, field="output_gate_type"
+    )
+    if gate_type == "silu":
+        return "", ()
+    return f"_{gate_type}", ("-DHIPENGINE_EVIE_GDN_OUTPUT_GATE_SIGMOID=1",)
+
+
 def plan_evie_ops_build(
     *,
     cache_root: str | Path | None = None,
     compiler_version: str | None = None,
     profile: ProfileName = "decode",
+    output_gate_type: str = "silu",
 ) -> BuildArtifact:
+    suffix, extra_flags = _evie_output_gate_build_options(output_gate_type)
     return plan_hip_build(
         sources=[_SOURCE],
         family="evie_ops",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"evie_ops{suffix}.so",
     )
 
 
@@ -37,14 +52,17 @@ def build_evie_ops(
     profile: ProfileName = "decode",
     dry_run: bool = False,
     load: bool = True,
+    output_gate_type: str = "silu",
 ) -> ctypes.CDLL | None:
+    suffix, extra_flags = _evie_output_gate_build_options(output_gate_type)
     return build_hip(
         sources=[_SOURCE],
         family="evie_ops",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"evie_ops{suffix}.so",
         dry_run=dry_run,
         load=load,
     )

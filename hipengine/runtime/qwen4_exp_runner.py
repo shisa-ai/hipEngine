@@ -10042,6 +10042,7 @@ def run_qwen4_exp_gdn_layer(
     gdn_peer_prefill_layers: str | None = None,
     gdn_exact_bulk_conv: bool = True,
     gdn_decode_rowsplit: bool = False,
+    output_gate_type: str = "sigmoid",
     q51_down_m1: bool = False,
     q51_pair_prefill: bool = False,
     q51_fold128_prefill: bool = False,
@@ -10230,6 +10231,7 @@ def run_qwen4_exp_gdn_layer(
         gdn_peer_prefill_layers=gdn_peer_prefill_layers,
         gdn_exact_bulk_conv=gdn_exact_bulk_conv,
         gdn_decode_rowsplit=gdn_decode_rowsplit,
+        output_gate_type=output_gate_type,
     )
     if layer_graph is not None:
         def _segment_gr_write_ffn_read(graph_stream: int) -> None:
@@ -10577,6 +10579,7 @@ def run_qwen4_exp_gdn_token_mixer(
     gdn_peer_prefill_layers: str | None = None,
     gdn_exact_bulk_conv: bool = True,
     gdn_decode_rowsplit: bool = False,
+    output_gate_type: str = "sigmoid",
 ) -> DeviceBuffer:
     """Execute strict Qwen4Exp GDN projections, Conv, recurrence, and output.
 
@@ -10607,6 +10610,27 @@ def run_qwen4_exp_gdn_token_mixer(
         raise RuntimeError("Qwen4Exp GDN scratch is closed")
     if rows <= 0:
         raise ValueError("Qwen4Exp GDN rows must be positive")
+    from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
+    from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
+        build_qwen4_exp_gdn,
+        build_qwen4_exp_gdn_dpp,
+    )
+
+    gate_type = normalize_gdn_output_gate_type(
+        output_gate_type, field="output_gate_type"
+    )
+    base_gdn_library = None
+    dpp_gdn_library = None
+    if gate_type != "sigmoid":
+        base_gdn_library = build_qwen4_exp_gdn(
+            load=True, output_gate_type=gate_type
+        )
+        dpp_gdn_library = build_qwen4_exp_gdn_dpp(
+            multi_column=True, output_gate_type=gate_type
+        )
+
+    def _gdn_kwargs(library):
+        return {} if library is None else {"library": library}
     active_runtime = runtime or scratch.runtime
     if active_runtime is not scratch.runtime:
         raise ValueError("runtime must match the GDN scratch owner")
@@ -10711,6 +10735,11 @@ def run_qwen4_exp_gdn_token_mixer(
         )
         decode_step = _qwen4_exp_gdn_decode_step(
             weights["attn_qkv"].backend, head_dim, gdn_decode_rowsplit)
+        decode_library = (
+            base_gdn_library
+            if decode_step is qwen4_exp_gdn_decode_f32
+            else dpp_gdn_library
+        )
         decode_step(
             scratch.conv.ptr,
             scratch.gate.ptr,
@@ -10727,6 +10756,7 @@ def run_qwen4_exp_gdn_token_mixer(
             head_dim,
             stream=stream,
             runtime=active_runtime,
+            **_gdn_kwargs(decode_library),
         )
     else:
         if gdn_exact_bulk_conv:
@@ -10828,6 +10858,15 @@ def run_qwen4_exp_gdn_token_mixer(
                         core_image_kwargs['workspace'] = workspace
                         tile16 = resolve(backend=key.backend, layer=key.layer,
                                          quant=key.quant, variant=key.variant)
+                tile16_library = (
+                    dpp_gdn_library
+                    if tile16_variant and (
+                        "rowsplit" in tile16_variant
+                        or "dpp" in tile16_variant
+                        or "multi" in tile16_variant
+                    )
+                    else base_gdn_library
+                )
                 tile16(
                     scratch.conv.ptr,
                     scratch.gate.ptr,
@@ -10845,6 +10884,7 @@ def run_qwen4_exp_gdn_token_mixer(
                     head_dim,
                     stream=stream,
                     runtime=active_runtime,
+                    **_gdn_kwargs(tile16_library),
                     **core_image_kwargs,
                     **state_rows_kwargs,
                 )
@@ -10870,6 +10910,7 @@ def run_qwen4_exp_gdn_token_mixer(
                     head_dim,
                     stream=stream,
                     runtime=active_runtime,
+                    **_gdn_kwargs(base_gdn_library),
                 )
         elif peer_prefill:
             compact_width = rows * num_k_heads * head_dim
@@ -10896,6 +10937,7 @@ def run_qwen4_exp_gdn_token_mixer(
                 head_dim,
                 stream=stream,
                 runtime=active_runtime,
+                **_gdn_kwargs(base_gdn_library),
             )
         else:
             serial_prefill = qwen4_exp_gdn_prefill_f32
@@ -10932,6 +10974,7 @@ def run_qwen4_exp_gdn_token_mixer(
                 head_dim,
                 stream=stream,
                 runtime=active_runtime,
+                **_gdn_kwargs(base_gdn_library),
             )
     if state_rows_capture and captured != {"conv", "recurrence"}:
         raise RuntimeError(
@@ -13046,6 +13089,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     moe_decode_warp=self.moe_decode_warp,
                     gdn_decode_rowsplit=self.gdn_decode_rowsplit,
+                    output_gate_type=getattr(cfg, "output_gate_type", "sigmoid"),
                     routed_f16_enabled=self.routed_f16_enabled,
                     gr_wave_scale=self.gr_wave_scale,
                     gr_wide=self.gr_wide,
@@ -13529,6 +13573,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     defer_write=deferred, stream=stream,
                     prefill_variant=self.gdn_prefill_variant,
                     gdn_decode_rowsplit=self.gdn_decode_rowsplit,
+                    output_gate_type=getattr(cfg, "output_gate_type", "sigmoid"),
                     gdn_colwarps_prefill=self.gdn_colwarps_prefill,
                     gdn_colwarps_layers=self.gdn_colwarps_layers,
                     gdn_register_prefill=self.gdn_register_prefill,

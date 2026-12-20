@@ -571,9 +571,13 @@ class SuryaGpuRunner:
         self.runtime = runtime or get_hip_runtime()
         self.rocblas = rocblas or Rocblas.load()
         self.rocblas.set_workspace(0, 0)
-        self.library = library or build_evie_ops(load=True)
+        self.library = library or build_evie_ops(
+            load=True, output_gate_type=self.spec.output_gate_type
+        )
         self.conv_library = conv_library or build_qwen35_linear_attn_conv(load=True)
-        self.gdn_library = gdn_library or build_qwen35_linear_attn_gdn(load=True)
+        self.gdn_library = gdn_library or build_qwen35_linear_attn_gdn(
+            load=True, output_gate_type=self.spec.output_gate_type
+        )
         self.surya_library = build_surya_ops(load=True)
         self._w: dict[str, DeviceBuffer] = {}
         # every long-lived allocation, freed by close(); named for what it holds

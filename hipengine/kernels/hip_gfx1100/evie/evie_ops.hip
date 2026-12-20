@@ -21,6 +21,20 @@ __device__ __forceinline__ float evie_silu_f32(float value) {
   return value / (1.0f + expf(-value));
 }
 
+__device__ __forceinline__ float evie_sigmoid_f32(float value) {
+  return 1.0f / (1.0f + expf(-value));
+}
+
+#if defined(HIPENGINE_EVIE_GDN_OUTPUT_GATE_SIGMOID) && HIPENGINE_EVIE_GDN_OUTPUT_GATE_SIGMOID
+__device__ __forceinline__ float evie_gdn_output_gate_f32(float value) {
+  return evie_sigmoid_f32(value);
+}
+#else
+__device__ __forceinline__ float evie_gdn_output_gate_f32(float value) {
+  return evie_silu_f32(value);
+}
+#endif
+
 __device__ __forceinline__ float evie_softplus_f32(float value) {
   if (value > 20.0f) {
     return value;
@@ -179,7 +193,7 @@ __global__ void evie_gdn_rmsnorm_gate_kernel_strict(
     const float* zr = z + row * head_dim;
     float* orow = out + row * head_dim;
     for (int64_t i = 0; i < head_dim; ++i) {
-      const float g = zr[i] / (1.0f + expf(-zr[i]));
+      const float g = evie_gdn_output_gate_f32(zr[i]);
       orow[i] = xr[i] * inv * w[i] * g;
     }
   }
@@ -1227,7 +1241,7 @@ __global__ void evie_gdn_rmsnorm_gate_kernel(
   const float* zr = z + row * head_dim;
   float* orow = out + row * head_dim;
   for (int64_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
-    const float g = zr[i] / (1.0f + expf(-zr[i]));
+    const float g = evie_gdn_output_gate_f32(zr[i]);
     orow[i] = xr[i] * inv * w[i] * g;
   }
 }

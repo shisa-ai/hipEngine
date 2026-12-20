@@ -8345,7 +8345,12 @@ class Qwen35ParoResidentSession:
                 # Packed PARO safetensors retain Transformers' canonical grouped
                 # V-head order. The default GDN sibling remains tiled for GGUF,
                 # whose converter explicitly permutes all V-head tensors.
-                "linear_gdn": build_qwen35_linear_attn_gdn_grouped_heads(**build_kwargs),
+                "linear_gdn": build_qwen35_linear_attn_gdn_grouped_heads(
+                    **build_kwargs,
+                    output_gate_type=getattr(
+                        self.config, "output_gate_type", "silu"
+                    ),
+                ),
                 "lm_head": build_lm_head(**build_kwargs),
                 "marlin_k": build_paro_marlin_k(**build_kwargs),
                 "norm": build_qwen35_rmsnorm(**build_kwargs),

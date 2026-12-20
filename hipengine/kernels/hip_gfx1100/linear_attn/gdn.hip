@@ -39,6 +39,19 @@ __device__ inline float sigmoid_f32(float value) {
   return 1.0f / (1.0f + expf(-value));
 }
 
+// Qwen3.5/Qwen3.6 family uses SiLU on the GDN output gate. The sibling
+// checkpoint contract can select sigmoid instead; the build flag keeps both
+// activations separately cached without changing the default code path.
+#if defined(HIPENGINE_GDN_OUTPUT_GATE_SIGMOID) && HIPENGINE_GDN_OUTPUT_GATE_SIGMOID
+__device__ inline float gdn_output_gate_f32(float value) {
+  return sigmoid_f32(value);
+}
+#else
+__device__ inline float gdn_output_gate_f32(float value) {
+  return silu_f32(value);
+}
+#endif
+
 __device__ inline float softplus_f32(float value) {
   return value > 20.0f ? value : log1pf(expf(value));
 }
@@ -316,7 +329,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel(
     const int64_t pos = v_head * head_v_dim + value_idx;
     const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
     const float value = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-        silu_f32(scalar_to_float_qwen35(gate[pos]));
+        gdn_output_gate_f32(scalar_to_float_qwen35(gate[pos]));
     out[pos] = value;
     if constexpr (write_bf16) {
       out_bf16[pos] = float_to_bf16_bits(value);
@@ -607,7 +620,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_indexed_lowp_kernel(
     const int64_t out_pos = row * num_v_heads * head_v_dim + pos;
     const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
     out[out_pos] = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-        silu_f32(scalar_to_float_qwen35(gate[row * num_v_heads * head_v_dim + pos]));
+        gdn_output_gate_f32(scalar_to_float_qwen35(gate[row * num_v_heads * head_v_dim + pos]));
   }
 }
 
@@ -846,7 +859,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_lowp_c1_exact_tloop_kernel(
       const int64_t pos = (t * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float value = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[pos]));
       out[pos] = value;
       if constexpr (write_bf16) {
         out_bf16[pos] = float_to_bf16_bits(value);
@@ -1197,7 +1210,7 @@ __global__ void qwen35_linear_attn_alpha_beta_gdn_chain_snapshot_f32_bf16_out_ke
       const int64_t pos = (t * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float value = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[pos]));
       out[pos] = value;
       if constexpr (write_bf16) {
         out_bf16[pos] = float_to_bf16_bits(value);
@@ -3830,7 +3843,7 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel(
   }
   const float inv_rms = rsqrtf((partial[0] / static_cast<float>(head_v_dim)) + eps);
   for (int64_t idx = threadIdx.x; idx < head_v_dim; idx += blockDim.x) {
-    const float gated = recurrent[base + idx] * inv_rms * norm_weight[idx] * silu_f32(bf16_bits_to_float(gate[base + idx]));
+    const float gated = recurrent[base + idx] * inv_rms * norm_weight[idx] * gdn_output_gate_f32(bf16_bits_to_float(gate[base + idx]));
     out[base + idx] = float_to_bf16_bits(gated);
   }
 }
@@ -3866,7 +3879,7 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_fp16_kernel(
   }
   const float inv_rms = rsqrtf((partial[0] / static_cast<float>(head_v_dim)) + eps);
   for (int64_t idx = threadIdx.x; idx < head_v_dim; idx += blockDim.x) {
-    const float gated = recurrent[base + idx] * inv_rms * norm_weight[idx] * silu_f32(static_cast<float>(gate[base + idx]));
+    const float gated = recurrent[base + idx] * inv_rms * norm_weight[idx] * gdn_output_gate_f32(static_cast<float>(gate[base + idx]));
     out[base + idx] = static_cast<half_t>(gated);
   }
 }
@@ -3922,9 +3935,9 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_rotate_fp16_kernel(
     const int col0 = base + local0;
     const int col1 = base + local1;
     const float gated0 = recurrent[recurrent_base + local0] * inv_rms * norm_weight[local0] *
-        silu_f32(static_cast<float>(gate[recurrent_base + local0]));
+        gdn_output_gate_f32(static_cast<float>(gate[recurrent_base + local0]));
     const float gated1 = recurrent[recurrent_base + local1] * inv_rms * norm_weight[local1] *
-        silu_f32(static_cast<float>(gate[recurrent_base + local1]));
+        gdn_output_gate_f32(static_cast<float>(gate[recurrent_base + local1]));
     const half_t rounded0 = static_cast<half_t>(gated0);
     const half_t rounded1 = static_cast<half_t>(gated1);
     buf[local0] = static_cast<float>(rounded0) * static_cast<float>(scales[col0]);
@@ -4242,7 +4255,7 @@ __global__ void qwen35_gdn_tree_rmsnorm_gate_finalize_kernel(
   if (tid < head_v_dim) {
     const float inv_rms = rsqrtf(partial[0] / static_cast<float>(head_v_dim) + eps);
     const int64_t pos = v_head * head_v_dim + tid;
-    out[t * value_dim + pos] = val * inv_rms * norm_weight[tid] * silu_f32(scalar_to_float_qwen35(gate[t * value_dim + pos]));
+    out[t * value_dim + pos] = val * inv_rms * norm_weight[tid] * gdn_output_gate_f32(scalar_to_float_qwen35(gate[t * value_dim + pos]));
   }
 }
 
@@ -4487,7 +4500,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_kernel(
       const int64_t out_pos = (token * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float gated = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
       out[out_pos] = float_to_bf16_bits(gated);
     }
     __syncthreads();
@@ -4720,7 +4733,7 @@ __global__ void qwen35_gdn_recurrent_rmsnorm_gate_segments_lowp_kernel(
       const int64_t out_pos = (token * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float gated = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
       if (out != nullptr) {
         out[out_pos] = gated;
       }
@@ -4985,7 +4998,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_segments_
       const int64_t out_pos = (token * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float gated = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
       out[out_pos] = float_to_bf16_bits(gated);
       if (out_f32 != nullptr) {
         out_f32[out_pos] = gated;
@@ -5203,7 +5216,7 @@ __global__ void qwen35_gdn_prefill_recurrent_rmsnorm_gate_decode_order_segments_
       const int64_t out_pos = (token * num_v_heads + v_head) * head_v_dim + value_idx;
       const float inv_rms = rsqrtf((norm_partial[0] / static_cast<float>(head_v_dim)) + eps);
       const float gated = out_shared[value_idx] * inv_rms * norm_weight[value_idx] *
-          silu_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
+          gdn_output_gate_f32(scalar_to_float_qwen35(gate[token * num_v_heads * head_v_dim + pos]));
       out[out_pos] = float_to_bf16_bits(gated);
     }
     __syncthreads();

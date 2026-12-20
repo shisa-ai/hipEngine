@@ -11,6 +11,22 @@ __device__ inline float sigmoid_f32(float value) {
   return 1.0f / (1.0f + expf(-value));
 }
 
+__device__ inline float silu_f32(float value) {
+  return value / (1.0f + expf(-value));
+}
+
+// Qwen4-Exp uses a sigmoid GDN output gate. A sibling checkpoint declaring the
+// Qwen3.5-family contract selects SiLU through a separately cached build.
+#if defined(HIPENGINE_QWEN4_GDN_OUTPUT_GATE_SILU) && HIPENGINE_QWEN4_GDN_OUTPUT_GATE_SILU
+__device__ inline float qwen4_exp_output_gate_f32(float value) {
+  return silu_f32(value);
+}
+#else
+__device__ inline float qwen4_exp_output_gate_f32(float value) {
+  return sigmoid_f32(value);
+}
+#endif
+
 __device__ inline float softplus_f32(float value) {
   return value > 20.0f ? value : log1pf(expf(value));
 }
@@ -103,7 +119,7 @@ __global__ void qwen4_exp_gdn_decode_f32_kernel(
     const int64_t index = v_head * head_v_dim + value_index;
     const float inv_rms = rsqrtf(norm_reductions[0] / static_cast<float>(head_v_dim) + 1.0e-6f);
     output[index] = core[value_index] * inv_rms * norm_weight[value_index]
-        * sigmoid_f32(output_gate[index]);
+        * qwen4_exp_output_gate_f32(output_gate[index]);
   }
 }
 
@@ -205,7 +221,7 @@ __global__ void qwen4_exp_gdn_prefill_sigmoid_gate_f32_kernel(
       partial[0] / static_cast<float>(head_v_dim) + 1.0e-6f);
   for (int64_t idx = threadIdx.x; idx < head_v_dim; idx += blockDim.x) {
     core[base + idx] = core[base + idx] * inv_rms * norm_weight[idx]
-        * sigmoid_f32(output_gate[base + idx]);
+        * qwen4_exp_output_gate_f32(output_gate[base + idx]);
   }
 }
 
@@ -378,7 +394,7 @@ qwen4_exp_gdn_prefill_f32_kernel(
           (PRESCALE ? core[0] : norm_reductions[0]) / static_cast<float>(head_v_dim) + 1.0e-6f);
       output[token * core_width + index] = (PRESCALE ? core_value : core[value_index]) * inv_rms
           * norm_weight[value_index]
-          * sigmoid_f32(output_gate[token * core_width + index]);
+          * qwen4_exp_output_gate_f32(output_gate[token * core_width + index]);
     }
     if constexpr (!PRESCALE) __syncthreads();
   }
@@ -1152,7 +1168,7 @@ qwen4_exp_gdn_decode_rowsplit_f32_kernel(
     const size_t index = static_cast<size_t>(h) * d + col;
     const float inv_rms = rsqrtf(sumsq / static_cast<float>(d) + 1.0e-6f);
     output[index] =
-        core * inv_rms * norm_weight[col] * sigmoid_f32(output_gate[index]);
+        core * inv_rms * norm_weight[col] * qwen4_exp_output_gate_f32(output_gate[index]);
   }
 }
 
@@ -1357,7 +1373,7 @@ qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(
     const size_t index = static_cast<size_t>(h) * d + col;
     const float inv_rms = rsqrtf(sumsq / static_cast<float>(d) + 1.0e-6f);
     output_row[index] =
-        core * inv_rms * norm_weight[col] * sigmoid_f32(gate_row[index]);
+        core * inv_rms * norm_weight[col] * qwen4_exp_output_gate_f32(gate_row[index]);
   }
 }
 
@@ -1455,7 +1471,7 @@ __global__ void qwen4_exp_gdn_core_norm_gate_f32_kernel(
   for (int64_t col = lane; col < head_v_dim; col += 32) {
     core[base + col] = core[base + col] * inv_rms
         * norm_weight[col]
-        * sigmoid_f32(output_gate[base + col]);
+        * qwen4_exp_output_gate_f32(output_gate[base + col]);
   }
 }
 
@@ -1495,7 +1511,7 @@ __global__ void qwen4_exp_gdn_core_norm_gate_waves_f32_kernel(
   for (int64_t col = lane; col < head_v_dim; col += 32) {
     const float value = core[base + col] * inv_rms
         * norm_weight[col]
-        * sigmoid_f32(output_gate[base + col]);
+        * qwen4_exp_output_gate_f32(output_gate[base + col]);
     core[base + col] = value;
     if (core_f16 != nullptr) {
       // Convert the stored FP32 register itself so the image is half(core).

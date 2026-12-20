@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
@@ -41,19 +42,33 @@ slab, so the slab is bounded to keep that bitmap a fixed 512 bytes.
 """
 
 
+def _qwen4_gdn_output_gate_build_options(
+    output_gate_type: str,
+) -> tuple[str, tuple[str, ...]]:
+    gate_type = normalize_gdn_output_gate_type(
+        output_gate_type, field="output_gate_type"
+    )
+    if gate_type == "sigmoid":
+        return "", ()
+    return f"_{gate_type}", ("-DHIPENGINE_QWEN4_GDN_OUTPUT_GATE_SILU=1",)
+
+
 def plan_qwen4_exp_gdn_build(
     *,
     cache_root: str | Path | None = None,
     compiler_version: str | None = None,
     profile: ProfileName = "decode",
+    output_gate_type: str = "sigmoid",
 ) -> BuildArtifact:
+    suffix, extra_flags = _qwen4_gdn_output_gate_build_options(output_gate_type)
     return plan_hip_build(
         sources=[_SOURCE],
         family="qwen4_exp_gdn",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"qwen4_exp_gdn{suffix}.so",
     )
 
 
@@ -65,14 +80,17 @@ def build_qwen4_exp_gdn(
     dry_run: bool = False,
     load: bool = True,
     require_cached: bool = False,
+    output_gate_type: str = "sigmoid",
 ) -> ctypes.CDLL | BuildArtifact:
+    suffix, extra_flags = _qwen4_gdn_output_gate_build_options(output_gate_type)
     return build_hip(
         sources=[_SOURCE],
         family="qwen4_exp_gdn",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"qwen4_exp_gdn{suffix}.so",
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
@@ -81,16 +99,17 @@ def build_qwen4_exp_gdn(
 
 def build_qwen4_exp_gdn_dpp(
     *, compiler_version=None, cache_root=None, require_cached=False, load=True,
-    multi_column=False,
+    multi_column=False, output_gate_type="sigmoid",
 ):
-    flags = ("-DHIPENGINE_QWEN4_GDN_DPP=1",)
+    suffix, gate_flags = _qwen4_gdn_output_gate_build_options(output_gate_type)
+    flags = ("-DHIPENGINE_QWEN4_GDN_DPP=1", *gate_flags)
     if multi_column:
         flags += ("-DHIPENGINE_QWEN4_GDN_MULTI_COLUMN=1",)
     return build_hip(
         sources=[_SOURCE], family="qwen4_exp_gdn_multi" if multi_column else "qwen4_exp_gdn_dpp", profile="decode",
         cache_root=cache_root, compiler_version=compiler_version,
         extra_flags=flags,
-        output_name="qwen4_exp_gdn_dpp.so", require_cached=require_cached, load=load,
+        output_name=f"qwen4_exp_gdn_dpp{suffix}.so", require_cached=require_cached, load=load,
     )
 
 
@@ -287,6 +306,7 @@ def qwen4_exp_gdn_peer_prefill_f32(
     head_v_dim: int,
     *,
     stream: int = 0,
+    library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
     """Run the compact peer-wave32 Qwen4Exp GDN prefill chain."""
@@ -313,6 +333,7 @@ def qwen4_exp_gdn_peer_prefill_f32(
         head_k_dim,
         head_v_dim,
         stream=stream,
+        library=library,
         runtime=runtime,
     )
     qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_f32(
@@ -329,6 +350,7 @@ def qwen4_exp_gdn_peer_prefill_f32(
         head_k_dim,
         head_v_dim,
         stream=stream,
+        library=library,
         runtime=runtime,
     )
     qwen4_exp_gdn_prefill_sigmoid_gate_f32(
@@ -339,6 +361,7 @@ def qwen4_exp_gdn_peer_prefill_f32(
         num_v_heads,
         head_v_dim,
         stream=stream,
+        library=library,
         runtime=runtime,
     )
 

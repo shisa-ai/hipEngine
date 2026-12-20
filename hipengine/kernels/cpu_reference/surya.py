@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from hipengine.kernels.cpu_reference.gdn_gate import gdn_output_gate_activation
 from hipengine.kernels.cpu_reference.evie import (
     _EPS_RMS,
     _L2NORM_EPS,
@@ -113,6 +114,7 @@ class SuryaSpec:
     vision_intermediate_size: int = 3072
     vision_out_hidden_size: int = 1024
     vision_num_position_embeddings: int = 2304
+    output_gate_type: str = "silu"
 
     def vision_head_dim(self) -> int:
         return self.vision_hidden_size // self.vision_num_heads
@@ -147,6 +149,7 @@ class SuryaSpec:
             vision_intermediate_size=spec.vision_intermediate_size,
             vision_out_hidden_size=spec.vision_out_hidden_size,
             vision_num_position_embeddings=spec.vision_num_position_embeddings,
+            output_gate_type=getattr(spec, "output_gate_type", "silu"),
         )
 
     def is_full_attention(self, layer: int) -> bool:
@@ -274,7 +277,7 @@ def _gdn_layer_prefill(
     out = out.reshape(b, s, nv, hv)
     var = np.mean(out * out, axis=-1, keepdims=True)
     outn = out / np.sqrt(var + _EPS_RMS) * w[p + "norm.weight"].astype(np.float32)
-    outn = (outn * silu(z)).reshape(b, s, -1)
+    outn = (outn * gdn_output_gate_activation(z, spec.output_gate_type)).reshape(b, s, -1)
     return outn @ w[p + "out_proj.weight"].astype(np.float32).T, state
 
 
@@ -333,7 +336,7 @@ def _gdn_layer_decode(
 
     var = np.mean(out * out, axis=-1, keepdims=True)
     outn = out / np.sqrt(var + _EPS_RMS) * w[p + "norm.weight"].astype(np.float32)
-    outn = (outn * silu(z)).reshape(b, -1)
+    outn = (outn * gdn_output_gate_activation(z, spec.output_gate_type)).reshape(b, -1)
     return outn @ w[p + "out_proj.weight"].astype(np.float32).T
 
 

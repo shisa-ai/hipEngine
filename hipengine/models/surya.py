@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from hipengine.models.registry import register_model
+from hipengine.core.gdn_output_gate import resolve_gdn_output_gate_from_config
 
 if TYPE_CHECKING:
     from hipengine.loading.safetensors import WeightIndex
@@ -104,6 +105,7 @@ class SuryaModelSpec:
     vision_num_position_embeddings: int
     # optional MTP head declared by the checkpoint
     mtp_num_layers: int
+    output_gate_type: str = "silu"
 
     def is_full_attention(self, layer: int) -> bool:
         return self.layer_types[layer] == "full_attention"
@@ -303,6 +305,9 @@ def parse_surya_model_spec(
                 "num_nextn_predict_layers", text.get("mtp_num_hidden_layers", 0)
             )
         ),
+        output_gate_type=resolve_gdn_output_gate_from_config(
+            config, family_default="silu"
+        )[0],
     )
 
     expected = {

@@ -207,18 +207,11 @@ def sigmoid_gated_rmsnorm(
 ) -> np.ndarray:
     """Qwen4Exp GDN output norm with sigmoid, not Qwen3.5 SiLU, gating."""
 
-    x = np.asarray(value, dtype=np.float32)
-    gate = np.asarray(gate_logits, dtype=np.float32)
-    gamma = np.asarray(weight, dtype=np.float32)
-    if x.ndim < 2:
-        raise ValueError("value must have at least two dimensions")
-    if gate.shape != x.shape:
-        raise ValueError("gate_logits must match value shape")
-    if gamma.shape != (x.shape[-1],):
-        raise ValueError("weight must have shape [head_dim]")
-    variance = np.mean(x * x, axis=-1, keepdims=True, dtype=np.float32)
-    normalized = x * np.reciprocal(np.sqrt(variance + np.float32(eps)))
-    return (normalized * gamma * _sigmoid(gate)).astype(np.float32)
+    from hipengine.kernels.cpu_reference.gdn_gate import gdn_gated_rmsnorm
+
+    return gdn_gated_rmsnorm(
+        value, weight, gate_logits, output_gate_type="sigmoid", eps=eps
+    )
 
 
 def ple_hash_rows(

@@ -35,6 +35,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from hipengine.kernels.cpu_reference.gdn_gate import gdn_output_gate_activation
+
 _EPS_RMS = 1e-6
 _L2NORM_EPS = 1e-6
 
@@ -163,6 +165,7 @@ class EvieSpec:
     vision_out_hidden: int = 2560
     pos_embed_grid: int = 48  # num_position_embeddings**0.5
     proj_dim: int = 2048
+    output_gate_type: str = "silu"
 
     def is_full_attention(self, layer: int) -> bool:
         return (layer + 1) % self.full_attention_interval == 0
@@ -192,6 +195,7 @@ class EvieSpec:
             vision_intermediate=spec.vision_intermediate_size,
             vision_out_hidden=spec.vision_out_hidden_size,
             proj_dim=spec.proj_dim,
+            output_gate_type=getattr(spec, "output_gate_type", "silu"),
         )
 
 
@@ -561,7 +565,7 @@ def _gdn_layer(
     out = out.reshape(b, s, nv, hv)
     var = np.mean(out * out, axis=-1, keepdims=True)
     outn = out / np.sqrt(var + _EPS_RMS) * w[p + "norm.weight"].astype(np.float32)
-    outn = (outn * silu(z)).reshape(b, s, -1)
+    outn = (outn * gdn_output_gate_activation(z, spec.output_gate_type)).reshape(b, s, -1)
     return outn @ w[p + "out_proj.weight"].astype(np.float32).T
 
 

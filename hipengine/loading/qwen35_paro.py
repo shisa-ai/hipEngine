@@ -55,6 +55,19 @@ class Qwen35ParoConfig:
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
     linear_conv_kernel_dim: int = 0
+    output_gate_type: str = "silu"
+    output_gate_type_source: str = "family_default"
+
+    def __post_init__(self) -> None:
+        from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
+
+        object.__setattr__(
+            self,
+            "output_gate_type",
+            normalize_gdn_output_gate_type(
+                self.output_gate_type, field="Qwen35ParoConfig.output_gate_type"
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,10 @@ def qwen35_paro_config_from_hf(config: dict[str, Any]) -> Qwen35ParoConfig:
     rope_parameters = text.get("rope_parameters") if isinstance(text.get("rope_parameters"), dict) else {}
     partial_rotary_factor = text.get("partial_rotary_factor", rope_parameters.get("partial_rotary_factor", 1.0))
     rotary_dim = int(head_dim * float(partial_rotary_factor)) if head_dim else 0
+    from hipengine.core.gdn_output_gate import resolve_gdn_output_gate_from_config
+    output_gate_type, output_gate_type_source = resolve_gdn_output_gate_from_config(
+        config, family_default="silu"
+    )
     return Qwen35ParoConfig(
         architecture=architecture,
         num_hidden_layers=num_layers,
@@ -152,6 +169,8 @@ def qwen35_paro_config_from_hf(config: dict[str, Any]) -> Qwen35ParoConfig:
         linear_key_head_dim=int(text.get("linear_key_head_dim", 0) or 0),
         linear_value_head_dim=int(text.get("linear_value_head_dim", 0) or 0),
         linear_conv_kernel_dim=int(text.get("linear_conv_kernel_dim", 0) or 0),
+        output_gate_type=output_gate_type,
+        output_gate_type_source=output_gate_type_source,
     )
 
 

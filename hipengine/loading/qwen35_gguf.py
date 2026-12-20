@@ -115,6 +115,19 @@ class Qwen35GGUFConfig:
     expert_shared_feed_forward_length: int = 0
     declared_block_count: int = 0
     ignored_block_ids: tuple[int, ...] = ()
+    output_gate_type: str = "silu"
+    output_gate_type_source: str = "family_default"
+
+    def __post_init__(self) -> None:
+        from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
+
+        object.__setattr__(
+            self,
+            "output_gate_type",
+            normalize_gdn_output_gate_type(
+                self.output_gate_type, field="Qwen35GGUFConfig.output_gate_type"
+            ),
+        )
 
     @property
     def is_moe(self) -> bool:
@@ -732,6 +745,15 @@ def qwen35_gguf_config_from_metadata(info: GGUFModelInfo) -> Qwen35GGUFConfig:
     expert_used_count = int(metadata.get(f"{prefix}.expert_used_count", 0) or 0)
     expert_ffn = int(metadata.get(f"{prefix}.expert_feed_forward_length", 0) or 0)
     shared_ffn = int(metadata.get(f"{prefix}.expert_shared_feed_forward_length", 0) or 0)
+    from hipengine.core.gdn_output_gate import resolve_gdn_output_gate_from_metadata
+    output_gate_type, output_gate_type_source = resolve_gdn_output_gate_from_metadata(
+        metadata,
+        keys=(
+            f"{prefix}.ssm.output_gate_type",
+            f"{prefix}.output_gate_type",
+        ),
+        family_default="silu",
+    )
     feed_forward_length = (
         expert_ffn if architecture == "qwen35moe" else _int_metadata(metadata, f"{prefix}.feed_forward_length")
     )
@@ -764,6 +786,8 @@ def qwen35_gguf_config_from_metadata(info: GGUFModelInfo) -> Qwen35GGUFConfig:
         expert_shared_feed_forward_length=shared_ffn,
         declared_block_count=declared_block_count,
         ignored_block_ids=ignored_block_ids,
+        output_gate_type=output_gate_type,
+        output_gate_type_source=output_gate_type_source,
     )
 
 

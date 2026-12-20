@@ -249,6 +249,8 @@ class Qwen4ExpGGUFConfig:
     tokenizer_bos_token_id: int
     tokenizer_eos_token_id: int
     tokenizer_padding_token_id: int
+    output_gate_type: str = "sigmoid"
+    output_gate_type_source: str = "family_default"
 
     def __post_init__(self) -> None:
         if self.declared_block_count < 0:
@@ -257,6 +259,15 @@ class Qwen4ExpGGUFConfig:
                 "declared_block_count",
                 self.block_count + self.nextn_predict_layers,
             )
+        from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
+
+        object.__setattr__(
+            self,
+            "output_gate_type",
+            normalize_gdn_output_gate_type(
+                self.output_gate_type, field="Qwen4ExpGGUFConfig.output_gate_type"
+            ),
+        )
 
     @property
     def residual_width(self) -> int:
@@ -336,6 +347,15 @@ def qwen4_exp_gguf_config_from_metadata(info: GGUFModelInfo) -> Qwen4ExpGGUFConf
     # A header without a BOS id prepends nothing (add_bos_token is false); the
     # padding id is the value the shipped Qwen4 header implies.
     bos_token_id = _optional_integer(metadata, "tokenizer.ggml.bos_token_id", padding_token_id)
+    from hipengine.core.gdn_output_gate import resolve_gdn_output_gate_from_metadata
+    output_gate_type, output_gate_type_source = resolve_gdn_output_gate_from_metadata(
+        metadata,
+        keys=(
+            "qwen4exp.ssm.output_gate_type",
+            "qwen4exp.output_gate_type",
+        ),
+        family_default="sigmoid",
+    )
     config = Qwen4ExpGGUFConfig(
         geometry="",
         architecture=str(_required(metadata, "general.architecture")),
@@ -401,6 +421,8 @@ def qwen4_exp_gguf_config_from_metadata(info: GGUFModelInfo) -> Qwen4ExpGGUFConf
         tokenizer_bos_token_id=bos_token_id,
         tokenizer_eos_token_id=_integer(metadata, "tokenizer.ggml.eos_token_id"),
         tokenizer_padding_token_id=padding_token_id,
+        output_gate_type=output_gate_type,
+        output_gate_type_source=output_gate_type_source,
     )
     geometry = _resolve_geometry(config, mtp_ratios=ratios[block_count:])
     return replace(config, geometry=geometry.name)

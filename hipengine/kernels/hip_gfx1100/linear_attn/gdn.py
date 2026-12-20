@@ -6,6 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16
 from hipengine.kernels.registry import KernelKey, register
@@ -14,6 +15,7 @@ _SOURCE = Path(__file__).with_name("gdn.hip")
 _OUTPUT_NAME = "qwen35_linear_attn_gdn.so"
 _GROUPED_OUTPUT_NAME = "qwen35_linear_attn_gdn_grouped_heads.so"
 _GROUPED_BUILD_FLAG = "-DHIPENGINE_GDN_GROUPED_HEADS=1"
+_SIGMOID_GATE_BUILD_FLAG = "-DHIPENGINE_GDN_OUTPUT_GATE_SIGMOID=1"
 _SYMBOL_LOWP = "hipengine_qwen35_gdn_recurrent_rmsnorm_gate_lowp_bf16"
 _SYMBOL_LOWP_BF16_FP16STATE = (
     "hipengine_qwen35_gdn_recurrent_rmsnorm_gate_lowp_bf16_fp16state"
@@ -234,19 +236,35 @@ _SYMBOL_PREFILL_DECODE_ORDER_SEGMENTS_BF16_FP16STATE = (
 )
 
 
+def _gdn_output_gate_build_options(
+    output_gate_type: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Return the output-name suffix and extra flag for a gate activation."""
+
+    gate_type = normalize_gdn_output_gate_type(
+        output_gate_type, field="output_gate_type"
+    )
+    if gate_type == "silu":
+        return "", ()
+    return f"_{gate_type}", (_SIGMOID_GATE_BUILD_FLAG,)
+
+
 def plan_qwen35_linear_attn_gdn_build(
     *,
     cache_root: str | Path | None = None,
     compiler_version: str | None = None,
     profile: ProfileName = "decode",
+    output_gate_type: str = "silu",
 ) -> BuildArtifact:
+    suffix, extra_flags = _gdn_output_gate_build_options(output_gate_type)
     return plan_hip_build(
         sources=[_SOURCE],
         family="qwen35_linear_attn_gdn",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"qwen35_linear_attn_gdn{suffix}.so",
     )
 
 
@@ -258,14 +276,17 @@ def build_qwen35_linear_attn_gdn(
     dry_run: bool = False,
     load: bool = True,
     require_cached: bool = False,
+    output_gate_type: str = "silu",
 ) -> ctypes.CDLL | BuildArtifact:
+    suffix, extra_flags = _gdn_output_gate_build_options(output_gate_type)
     return build_hip(
         sources=[_SOURCE],
         family="qwen35_linear_attn_gdn",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        output_name=_OUTPUT_NAME,
+        extra_flags=extra_flags,
+        output_name=f"qwen35_linear_attn_gdn{suffix}.so",
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
@@ -277,17 +298,19 @@ def plan_qwen35_linear_attn_gdn_grouped_heads_build(
     cache_root: str | Path | None = None,
     compiler_version: str | None = None,
     profile: ProfileName = "decode",
+    output_gate_type: str = "silu",
 ) -> BuildArtifact:
     """Plan the canonical HF/PARO grouped-V-head GDN sibling."""
 
+    suffix, extra_flags = _gdn_output_gate_build_options(output_gate_type)
     return plan_hip_build(
         sources=[_SOURCE],
         family="qwen35_linear_attn_gdn_grouped_heads",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        extra_flags=(_GROUPED_BUILD_FLAG,),
-        output_name=_GROUPED_OUTPUT_NAME,
+        extra_flags=(_GROUPED_BUILD_FLAG, *extra_flags),
+        output_name=f"qwen35_linear_attn_gdn_grouped_heads{suffix}.so",
     )
 
 
@@ -299,6 +322,7 @@ def build_qwen35_linear_attn_gdn_grouped_heads(
     dry_run: bool = False,
     load: bool = True,
     require_cached: bool = False,
+    output_gate_type: str = "silu",
 ) -> ctypes.CDLL | BuildArtifact:
     """Build GDN kernels for canonical HF/PARO grouped V-head tensors.
 
@@ -308,14 +332,15 @@ def build_qwen35_linear_attn_gdn_grouped_heads(
     separately cached compile-time sibling while sharing the same C ABI.
     """
 
+    suffix, extra_flags = _gdn_output_gate_build_options(output_gate_type)
     return build_hip(
         sources=[_SOURCE],
         family="qwen35_linear_attn_gdn_grouped_heads",
         profile=profile,
         cache_root=cache_root,
         compiler_version=compiler_version,
-        extra_flags=(_GROUPED_BUILD_FLAG,),
-        output_name=_GROUPED_OUTPUT_NAME,
+        extra_flags=(_GROUPED_BUILD_FLAG, *extra_flags),
+        output_name=f"qwen35_linear_attn_gdn_grouped_heads{suffix}.so",
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,

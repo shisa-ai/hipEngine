@@ -108,6 +108,10 @@ from hipengine.kernels.cpu_reference.moonshine import (
     moonshine_triple_projection,
     register_moonshine_cpu_reference_kernels,
 )
+from hipengine.kernels.cpu_reference.gdn_gate import (
+    gdn_gated_rmsnorm,
+    gdn_output_gate_activation,
+)
 from hipengine.kernels.cpu_reference.qwen4_exp import (
     GRReadResult,
     PLEConvState,
@@ -391,6 +395,8 @@ __all__ = [
     "rotate",
     "run_fixture",
     "save_fixture",
+    "gdn_gated_rmsnorm",
+    "gdn_output_gate_activation",
     "sigmoid_gated_rmsnorm",
     "write_paged_kv_int8_block16",
     "write_paged_kv_int8_hadamard_group32",
