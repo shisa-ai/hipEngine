@@ -6,8 +6,9 @@ Last updated: **2026-12-20 UTC**
 
 The [Strix Halo table](#strix-halo--radeon-8060s--120-gb-gfx1151) reports
 single-request rates. The December 20 runs used a Ryzen AI Max+ 395 with
-Radeon 8060S, ROCm 10.2.0 and the defaults at `1293eb9f9`, except NemoChonk
-which used `02c87b724` for the UTF-8 streaming fix. Each request
+Radeon 8060S and ROCm 10.2.0. Most rows use `1293eb9f9`. NemoChonk used
+`02c87b724` for the UTF-8 streaming fix, and ParoQuant W4 used `17ea42394`
+for the updated prompt processing and decode paths. Each request
 passed 512 input tokens to `LLM.generate_detailed()` and generated 129 tokens
 with greedy sampling, a 4,096-token context, prefix caching off and no drafting.
 The first output belongs to prefill. Decode counts the next 128 steps.
@@ -735,7 +736,7 @@ using matched runs in the benchmark report, not adjacent columns.
 | --- | --- | ---: | ---: | ---: |
 | Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | — |
 | Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **962.3** | **64.4** | 64.3 |
+| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | 64.3 |
 | Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 80.1 |
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **22.4** |
 | Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **28.9** |

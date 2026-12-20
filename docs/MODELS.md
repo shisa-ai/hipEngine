@@ -40,7 +40,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
 | Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
-| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL`; matching 1.5 vision and DFlash2 files optional | Text on W7900; `dflash` registered | Text, images and opt-in `dflash` | — | [Setup](API.md#muse-glimmer-15) |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` or packed INT4; use the matching DFlash2 assistant | Text and opt-in `dflash` on W7900 | GGUF text, images and opt-in `dflash`; packed text path cross-compiled only | — | [Setup](API.md#muse-glimmer-15) |
 | Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | — | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |

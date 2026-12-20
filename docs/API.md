@@ -422,6 +422,12 @@ versions: the tokenizer, patch layout and image positions changed. For
 optional drafting, use the `dflash` provider below with the 1.5 DFlash2
 sidecar. The provider reads the draft architecture from the file.
 
+For text only, you can also load the original `Muse-Glimmer-1.5-30B-INT4`
+checkpoint directory without converting it to GGUF. To use DFlash2, pass the
+matching `Muse-Glimmer-1.5-30B-INT4-assistant` directory as `draft_model`
+and set `speculative_provider="dflash"` on `hipengine.LLM`. Use BF16 KV.
+The packed path does not accept a vision projector.
+
 Muse Glimmer 30B ships a block-diffusion drafter (DFlash) as a separate
 `dflash-*.gguf` sidecar beside the target artifact. DFlash is a generic
 speculative provider: explicit per request, not a default. An opted-in request

@@ -1481,6 +1481,8 @@ These names appear in the tree but must not be confused with env knobs:
   (an env-file output format written by a harness), and the `DEFAULT_HIPENGINE_*`
   identifier fragments `HIPENGINE_ARRAYS`, `HIPENGINE_ARTIFACT`,
   `HIPENGINE_TOKENS`, `HIPENGINE_RAW_ROOT`.
+- `HIPENGINE_PARO_ROTATE_PREFILL` is a compiler macro. `paro_rotate.py`
+  defines it for `gfx1151` to share rotation inputs across four prompt rows.
 - Argument *metavars* that name an artifact slot rather than a variable:
   `HIPENGINE_JSON` (`scripts/yue2_ar_matched_timing.py`,
   `scripts/yue2_stage_matched_timing.py`).

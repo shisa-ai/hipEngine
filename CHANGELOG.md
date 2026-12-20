@@ -19,14 +19,22 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   for grammar constraints, JSON close forcing and logprobs.
 - [Muse Glimmer 1.5](docs/API.md#muse-glimmer-15) adds a new tokenizer,
   vision projector and DFlash2 draft format. Use matching 1.5 files with
-  `--speculative-provider dflash`. Text generation also runs on the W7900.
+  `--speculative-provider dflash`. For text, you can also load the packed
+  INT4 checkpoint and its matching assistant without converting them to GGUF.
+  Image input requires the GGUF target and projector.
 
 ### Performance and fixes
 
 - NemoChonk waits for complete UTF-8 characters before streaming text. A
   character split across tokens could previously interrupt generation.
-- Strix Halo reuses GPU commands for eligible Ornith, Qwen4 and Muse Glimmer
+- On Strix Halo, Qwen3.6-35B-A3B ParoQuant W4 shares inputs across expert
+  projections and reuses GPU commands for longer greedy requests. Its
+  multi-token prediction (MTP) verifier writes recurrent state in groups.
+  [PARO MTP](docs/MTP-SERVING.md) defaults to two draft candidates when enabled.
+- Strix Halo also reuses GPU commands for eligible Ornith, Qwen4 and Muse Glimmer
   requests. Flash-Next instead issues single-request decode operations directly.
+- DFlash now honors a fixed candidate count even outside the adaptive
+  range. Invalid fixed counts raise an error.
 - Single-request prefill now uses smaller chunks for dense Qwen3.8-27B to
   fix a slowdown, and larger chunks for Qwen3.6-35B-A3B, Gemma 4 26B-A4B and
   NemoChonk. See the [Radeon 8060S measurements](benchmarks/README.md#strix-halo-release-measurements).

@@ -1,3 +1,4 @@
+- **2026-12-20** — Qwen3.6-35B-A3B ParoQuant W4, Radeon 8060S, 512 inputs and 128 decode steps: [updated release measurements](results/2026-12-20-gfx1151-release/rates.json) replace 962.3 / 64.4 with 1675.7 / 68.8 tok/s prefill / decode (+74.1% / +6.8%). The separate October MTP result is unchanged.
 - **2026-12-20** — [Radeon 8060S release measurements](results/2026-12-20-gfx1151-release/README.md), single-request `generate_detailed`, 512 inputs and 128 decode steps. Previous → refreshed prefill / decode in tok/s (changes in displayed benchmarks, **not** paired speedups; hosts, prompts and timing boundaries differ):
   - Qwen3.6-35B-A3B `UD-Q4_K_M`: 1418.1 / 56.7 → 1818.6 / 60.8 (+28.2% / +7.3%); ParoQuant W4: 1200.9 / 66.4 → 962.3 / 64.4 (−19.9% / −3.1%).
   - Qwen3.8-27B `Q4_K_M`: 404.5 / 12.15 → 578.5 / 12.16 (+43.0% / +0.1%); Flash-Next `UD-Q4_K_XL`: 1036.2 / 23.7 → 1016.4 / 18.9 (−1.9% / −20.3%).

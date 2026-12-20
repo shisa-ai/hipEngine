@@ -27,11 +27,15 @@ The timing script checks greedy output IDs against warmup within each category.
 An independent run checks finite last-position logits for the code prompt;
 it does not inspect every decode row or score answer quality. Device peak is
 sampled VRAM plus GTT usage across the device, not allocator peak or a minimum
-memory requirement. The runs used AC power and the performance platform profile.
+memory requirement. For PARO the monitor also counted the process's anonymous
+resident memory, so `peak_device_plus_process_anon_gib` is not comparable to
+the other rows' device peaks. The runs used AC power and the performance platform profile.
 
 ## Reproduce
 
-Use a clean checkout of `1293eb9f9` with ROCm 10.2.0. For NemoChonk timing,
+Use a clean checkout of `1293eb9f9` with ROCm 10.2.0 except as noted below.
+For PARO use `17ea42394` for timing and `c52b58cbb` for the independent
+logit check. Only the worklog changed between those revisions. For NemoChonk timing,
 use `02c87b724`: the earlier build stopped on the mixed Japanese/English prompt
 when a character spanned tokens. The fix changes text decoding, not logits.
 Copy the scripts outside the checkout. From the checkout root, for example:
