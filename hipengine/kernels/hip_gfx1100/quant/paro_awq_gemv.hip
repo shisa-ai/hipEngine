@@ -1324,21 +1324,11 @@ __launch_bounds__(128, 4) __global__ void gemv_awq_selected_dual_pack8_strided_k
     const float s6 = scalar_to_float(scale_ptr[6]);
     const float s7 = scalar_to_float(scale_ptr[7]);
 
-    // A transposed expert stores all eight K words for this lane together.
-#if defined(__gfx1151__)
-    constexpr bool packed_load = qweight_transposed && __is_same(scalar_t, half_t);
-#else
-    constexpr bool packed_load = false;
-#endif
-    uint32_t words[8];
-    if constexpr (packed_load) {
-      __builtin_memcpy(words, qweight + k_base, sizeof(words));
-    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const float xv = scalar_to_float(x[x_base + k_base + j]);
       const int64_t qw_idx = qweight_transposed ? (k_base + j) : ((k_base + j) * local_out_packed + local_pack);
-      const uint32_t pw = packed_load ? words[j] : static_cast<uint32_t>(qweight[qw_idx]);
+      const uint32_t pw = static_cast<uint32_t>(qweight[qw_idx]);
       acc0 = fmaf(xv, static_cast<float>(static_cast<int>((pw >> awq_shift_for_pack_lane(0)) & 0xF) - z0) * s0, acc0);
       acc1 = fmaf(xv, static_cast<float>(static_cast<int>((pw >> awq_shift_for_pack_lane(1)) & 0xF) - z1) * s1, acc1);
       acc2 = fmaf(xv, static_cast<float>(static_cast<int>((pw >> awq_shift_for_pack_lane(2)) & 0xF) - z2) * s2, acc2);
