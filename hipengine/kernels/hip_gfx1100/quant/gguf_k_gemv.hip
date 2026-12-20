@@ -8738,7 +8738,7 @@ static int gr_fused_grid_for(
   int grid = occ * mp;
   if (grid > 1024) grid = 1024;
   if (grid < 1) grid = 1;
-  if (rows >= 2 && rows <= 4) cache[slot][rows] = grid;
+  if (rows >= 1 && rows <= 4) cache[slot][rows] = grid;
   return grid;
 }
 
@@ -8751,7 +8751,7 @@ extern "C" int hipengine_qwen4_exp_gr_decode_fused(
     hipStream_t stream) {
   if (!residual || !block || !logits || !next || !norm_weight || !normalized ||
       !down_weight || !low_rank_out || !inject_out || !up_weight ||
-      !mixed_out || !barrier || rows < 2 || rows > 4 ||
+      !mixed_out || !barrier || rows < 1 || rows > 4 ||
       (block_bf16 != 0 && block_bf16 != 1)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
@@ -8767,6 +8767,10 @@ extern "C" int hipengine_qwen4_exp_gr_decode_fused(
         inject_out, up_weight, mixed_out, barrier);                           \
   } while (0)
   switch (rows) {
+    case 1:
+      if (block_bf16) GR_FUSED_LAUNCH(1, uint16_t, true);
+      else GR_FUSED_LAUNCH(1, float, false);
+      break;
     case 2:
       if (block_bf16) GR_FUSED_LAUNCH(2, uint16_t, true);
       else GR_FUSED_LAUNCH(2, float, false);

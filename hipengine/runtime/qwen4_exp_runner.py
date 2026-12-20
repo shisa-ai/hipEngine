@@ -4137,7 +4137,7 @@ def run_qwen4_exp_gr_read(
         grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
             rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
         )
-        if (write_norm is not None and grid_k256 and 2 <= rows <= 4
+        if (write_norm is not None and grid_k256 and 1 <= rows <= 4
                 and scratch.barrier is not None):
             fused_key = KernelKey(
                 str(down_weight.backend), "gr_decode_fused",

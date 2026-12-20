@@ -2066,8 +2066,8 @@ def qwen4_exp_gr_decode_fused(
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
     """Fuse GR write+norm, rank-256 down+inject and up+gated-mean."""
-    if not 2 <= rows <= 4:
-        raise ValueError("fused GR decode requires 2..4 rows")
+    if not 1 <= rows <= 4:
+        raise ValueError("fused GR decode requires 1..4 rows")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(
