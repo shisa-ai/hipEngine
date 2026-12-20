@@ -39,6 +39,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from starlette.concurrency import run_in_threadpool
 
 from hipengine import DMSConfig, LLM, ResidentPreparationError, SamplingParams
+from hipengine.chat.segments import render_chat_prompt_segments
 from hipengine.llm import resolve_generation_surfaces
 from hipengine.generation import (
     DecodeState,
@@ -10719,19 +10720,32 @@ def _render_chat_prompt_with_model_protocol(
     target = _model_chat_protocol_target(engine,initialize=True)
     renderer = getattr(target, "render_chat_prompt", None)
     if not callable(renderer):
-        return render_chat_prompt(
-            request.messages,
-            tools=request.tools,
-            tool_choice=request.tool_choice,
-            thinking=thinking,
-            response_format=request.response_format,
-            guided_json=request.guided_json,
-            guided_regex=request.guided_regex,
-            guided_choice=request.guided_choice,
-            guided_patch=request.guided_patch,
-            guided_diff=request.guided_diff,
-            validate_tool_transcript=validate_tool_transcript,
-        )
+        def render_generic(messages_arg, tools_arg):
+            return render_chat_prompt(
+                messages_arg,
+                tools=tools_arg,
+                tool_choice=request.tool_choice,
+                thinking=thinking,
+                response_format=request.response_format,
+                guided_json=request.guided_json,
+                guided_regex=request.guided_regex,
+                guided_choice=request.guided_choice,
+                guided_patch=request.guided_patch,
+                guided_diff=request.guided_diff,
+                validate_tool_transcript=validate_tool_transcript,
+            )
+
+        rendered = render_generic(request.messages, request.tools)
+        tokenizer = getattr(target, "tokenizer", None)
+        if tokenizer is not None:
+            rendered = render_chat_prompt_segments(
+                render_generic,
+                request.messages,
+                request.tools,
+                tokenizer,
+                rendered=rendered,
+            )
+        return rendered if isinstance(rendered, str) else str(rendered)
 
     if validate_tool_transcript:
         # Keep the generic API's role/tool-transcript validation in front of a
@@ -10769,13 +10783,27 @@ def _render_chat_prompt_with_model_protocol(
     if getattr(target,"chat_template_reasoning_effort",False) and thinking.effort is not None:
         renderer_kwargs["reasoning_effort"] = thinking.effort
     try:
-        rendered = renderer(
-            messages,
-            tools=tools,
-            enable_thinking=_model_template_thinking_enabled(thinking),
-            add_generation_prompt=True,
-            **renderer_kwargs,
-        )
+        enable_thinking = _model_template_thinking_enabled(thinking)
+
+        def render_model(messages_arg, tools_arg):
+            return renderer(
+                messages_arg,
+                tools=tools_arg,
+                enable_thinking=enable_thinking,
+                add_generation_prompt=True,
+                **renderer_kwargs,
+            )
+
+        rendered = render_model(messages, tools)
+        tokenizer = getattr(target, "tokenizer", None)
+        if tokenizer is not None:
+            rendered = render_chat_prompt_segments(
+                render_model,
+                messages,
+                tools,
+                tokenizer,
+                rendered=rendered,
+            )
         return rendered if isinstance(rendered, str) else str(rendered)
     except NotImplementedError as exc:
         raise OpenAIHTTPError(400, str(exc), code="unsupported_parameter") from exc
@@ -13240,6 +13268,9 @@ def _count_tokens_for_admission(engine: Any, text: str) -> int:
 
 def _prompt_token_count(engine: Any, prompt: PromptInput) -> int:
     if isinstance(prompt, str):
+        precomputed = getattr(prompt, "token_ids", None)
+        if precomputed is not None:
+            return len(tuple(precomputed))
         return _count_tokens_for_admission(engine, prompt)
     return len(prompt)
 
@@ -13319,6 +13350,16 @@ def _prepare_prompt_input(
         return replace(prompt, render_ms=max(0.0, float(render_ms)))
     if not isinstance(prompt, str):
         return normalize_prompt_input(prompt)
+    precomputed = getattr(prompt, "token_ids", None)
+    if precomputed is not None:
+        token_ids = tuple(int(token) for token in precomputed)
+        return PreparedPromptInput(
+            source_text=str(prompt),
+            token_ids=token_ids,
+            tokenize_ms=0.0,
+            render_ms=max(0.0, float(render_ms)),
+            tokenizer_identity=_prompt_tokenizer_identity(engine),
+        )
     tokenizer = getattr(engine, "tokenize", None)
     if not callable(tokenizer):
         return prompt
@@ -13345,6 +13386,9 @@ def _prepare_prompt_inputs(
     prepared: list[PromptInput] = []
     for prompt in prompts:
         if isinstance(prompt, str):
+            if getattr(prompt, "token_ids", None) is not None:
+                prepared.append(_prepare_prompt_input(engine, prompt))
+                continue
             value = prepared_by_text.get(prompt)
             if value is None:
                 value = _prepare_prompt_input(engine, prompt)
@@ -13418,6 +13462,9 @@ def _with_admission_prepare_ms(
 
 
 def _count_tokens_strict(engine: Any, text: str) -> int:
+    precomputed = getattr(text, "token_ids", None)
+    if precomputed is not None:
+        return len(tuple(precomputed))
     counter = getattr(engine, "count_tokens", None)
     if not callable(counter):
         raise OpenAIHTTPError(

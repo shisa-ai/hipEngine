@@ -402,11 +402,26 @@ class Gemma4GGUFGenerator:
                 "the artifact carries no tokenizer.chat_template, so a chat prompt "
                 "cannot be formatted; pass preformatted text instead"
             )
+        from hipengine.chat.segments import render_chat_prompt_segments
+
         messages = []
         if system:
             messages.append({"role": "system", "content": str(system)})
         messages.append({"role": "user", "content": str(user)})
-        rendered = self.render_chat_prompt(messages, enable_thinking=enable_thinking)
+
+        def render(messages_arg, tools_arg):
+            return self.render_chat_prompt(
+                messages_arg,
+                tools=tools_arg,
+                enable_thinking=enable_thinking,
+            )
+
+        rendered = render_chat_prompt_segments(
+            render, messages, None, self.tokenizer
+        )
+        precomputed = getattr(rendered, "token_ids", None)
+        if precomputed is not None:
+            return tuple(precomputed)
         return tuple(self.tokenizer.encode(rendered, add_special_tokens=False))
 
     def count_tokens(self, text: str) -> int:

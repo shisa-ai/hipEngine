@@ -100,6 +100,11 @@ class Qwen35GGUFTokenizer:
     byte_encoder: dict[int, str] = field(default_factory=bytes_to_unicode, init=False)
     byte_decoder: dict[str, int] = field(init=False)
     encoder: Tokenizer = field(init=False, repr=False)
+    _ordinary_encoder: Tokenizer | None = field(default=None, init=False, repr=False)
+    _added_token_strings: tuple[str, ...] | None = field(default=None, init=False, repr=False)
+    _added_token_pattern: re.Pattern[str] | None = field(default=None, init=False, repr=False)
+
+    supports_special_segmentation: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         if len(self.tokens) != len(self.token_types):
@@ -137,10 +142,61 @@ class Qwen35GGUFTokenizer:
             padding_token_id=_optional_int(metadata.get("tokenizer.ggml.padding_token_id")),
         )
 
-    def encode(self, text: str) -> list[int]:
+    def _get_ordinary_encoder(self) -> Tokenizer:
+        """Return a tokenizer view that does not match added/special tokens.
+
+        Reuses the already-built BPE model and pre-tokenizer; added tokens live
+        on the Tokenizer wrapper, not the model, so a fresh wrapper without them
+        encodes literal control-token strings as ordinary text.
+        """
+
+        encoder = self._ordinary_encoder
+        if encoder is None:
+            encoder = Tokenizer(self.encoder.model)
+            encoder.normalizer = self.encoder.normalizer
+            encoder.pre_tokenizer = self.encoder.pre_tokenizer
+            encoder.decoder = self.encoder.decoder
+            self._ordinary_encoder = encoder
+        return encoder
+
+    def added_token_strings(self) -> tuple[str, ...]:
+        """Return the literal added/special token strings, longest first."""
+
+        values = self._added_token_strings
+        if values is None:
+            values = tuple(
+                sorted(
+                    {
+                        token.content
+                        for token in self.encoder.get_added_tokens_decoder().values()
+                        if token.content
+                    },
+                    key=len,
+                    reverse=True,
+                )
+            )
+            self._added_token_strings = values
+        return values
+
+    def has_added_token(self, text: str) -> bool:
+        """Whether ordinary text contains any literal added/special token."""
+
+        if not text:
+            return False
+        pattern = self._added_token_pattern
+        if pattern is None:
+            values = self.added_token_strings()
+            if not values:
+                return False
+            pattern = re.compile("|".join(re.escape(value) for value in values))
+            self._added_token_pattern = pattern
+        return pattern.search(text) is not None
+
+    def encode(self, text: str, *, allow_special: bool = True) -> list[int]:
+        encoder = self.encoder if allow_special else self._get_ordinary_encoder()
         return [
             int(token_id)
-            for token_id in self.encoder.encode(
+            for token_id in encoder.encode(
                 str(text),
                 add_special_tokens=False,
             ).ids
@@ -259,8 +315,11 @@ class Qwen4ExpGGUFTokenizer(Qwen35GGUFTokenizer):
     def stop_token_ids(self) -> tuple[int, ...]:
         return () if self.eos_token_id is None else (int(self.eos_token_id),)
 
-    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
-        ids = super().encode(text)
+    def encode(self, text: str, *, add_special_tokens: bool = False, allow_special: bool = True) -> list[int]:
+        if allow_special:
+            ids = super().encode(text)
+        else:
+            ids = super().encode(text, allow_special=False)
         if add_special_tokens and self.add_bos_token:
             if self.bos_token_id is None:
                 raise ValueError(
@@ -316,8 +375,11 @@ class LagunaGGUFTokenizer(Qwen35GGUFTokenizer):
         values = (self.eos_token_id, self.eot_token_id)
         return tuple(dict.fromkeys(int(value) for value in values if value is not None))
 
-    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
-        ids = super().encode(text)
+    def encode(self, text: str, *, add_special_tokens: bool = False, allow_special: bool = True) -> list[int]:
+        if allow_special:
+            ids = super().encode(text)
+        else:
+            ids = super().encode(text, allow_special=False)
         if add_special_tokens and self.add_bos_token:
             if self.bos_token_id is None:
                 raise ValueError(
@@ -371,8 +433,11 @@ class MuseGlimmerGGUFTokenizer(Qwen35GGUFTokenizer):
         values = (self.eos_token_id, self.eot_token_id)
         return tuple(dict.fromkeys(int(value) for value in values if value is not None))
 
-    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
-        ids = super().encode(text)
+    def encode(self, text: str, *, add_special_tokens: bool = False, allow_special: bool = True) -> list[int]:
+        if allow_special:
+            ids = super().encode(text)
+        else:
+            ids = super().encode(text, allow_special=False)
         if add_special_tokens and self.add_bos_token:
             if self.bos_token_id is None:
                 raise ValueError(
@@ -498,8 +563,11 @@ class Gemma4GGUFTokenizer(Qwen35GGUFTokenizer):
     def stop_token_ids(self) -> tuple[int, ...]:
         return self.eog_token_ids
 
-    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
-        ids = super().encode(text)
+    def encode(self, text: str, *, add_special_tokens: bool = False, allow_special: bool = True) -> list[int]:
+        if allow_special:
+            ids = super().encode(text)
+        else:
+            ids = super().encode(text, allow_special=False)
         if add_special_tokens and self.add_bos_token:
             if self.bos_token_id is None:
                 raise ValueError(
