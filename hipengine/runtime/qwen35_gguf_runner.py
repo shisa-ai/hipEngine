@@ -173,6 +173,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
     qwen35_paged_attn_decode_int8_hadamard_group32_gqa_splitk_gate_bf16_spans,
     qwen35_paged_attn_decode_int8_key_bf16_value_gqa_splitk_gate_bf16_spans,
     qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_spans,
+    qwen35_paged_attn_decode_int8_wmma_gqa_splitk_gate_bf16_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_c1_exact_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans,
     qwen35_paged_full_attn_decode_context_bf16_spans,
@@ -10864,7 +10865,7 @@ def _gguf_int8_kv_decode_gate_fn(metadata: KVScaleMetadata):
     if granularity == "block16":
         return qwen35_paged_attn_decode_int8_block16_gqa_splitk_gate_bf16_spans
     if granularity == "per_token_head":
-        return qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_spans
+        return qwen35_paged_attn_decode_int8_wmma_gqa_splitk_gate_bf16_spans
     if granularity == "hadamard_group32":
         return qwen35_paged_attn_decode_int8_hadamard_group32_gqa_splitk_gate_bf16_spans
     raise ValueError(

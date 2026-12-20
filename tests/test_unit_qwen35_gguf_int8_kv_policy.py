@@ -577,7 +577,9 @@ def test_gguf_int8_block16_metadata_routes_to_block16_kernels() -> None:
 
     assert _gguf_int8_kv_prompt_write_fn(per_token).__name__.endswith("per_token_head_prompt_spans")
     assert _gguf_int8_kv_append_write_fn(per_token).__name__.endswith("per_token_head_spans")
-    assert _gguf_int8_kv_decode_gate_fn(per_token).__name__.endswith("int8_gqa_splitk_gate_bf16_spans")
+    assert _gguf_int8_kv_decode_gate_fn(per_token).__name__.endswith(
+        "wmma_gqa_splitk_gate_bf16_spans"
+    )
     assert _gguf_int8_kv_prompt_write_fn(block16).__name__.endswith("block16_prompt_spans")
     assert _gguf_int8_kv_append_write_fn(block16).__name__.endswith("block16_spans")
     assert _gguf_int8_kv_decode_gate_fn(block16).__name__.endswith("block16_gqa_splitk_gate_bf16_spans")

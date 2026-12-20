@@ -38,6 +38,7 @@ from hipengine.kernels.backends import backend_package_capability
 from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
     qwen35_full_attn_gate_mul_bf16,
     qwen35_paged_attn_decode_int8_key_bf16_value_gqa_splitk_gate_bf16_spans,
+    qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_spans,
     qwen35_paged_full_attn_decode_context_bf16_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
@@ -974,6 +975,11 @@ def run_full_attention_attn_only(
             )
         else:
             int8_decode_gate_fn = selectors.int8_kv_decode_gate_fn(metadata)
+            if (
+                getattr(metadata, "granularity", "per_token_head") == "per_token_head"
+                and chunk_size > 512
+            ):
+                int8_decode_gate_fn = qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_spans
             int8_decode_gate_fn(
                 views.full_query.ptr,
                 key_cache.ptr,

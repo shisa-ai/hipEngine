@@ -4953,6 +4953,365 @@ int launch_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_key_bf16_value
   return static_cast<int>(hipGetLastError());
 }
 
+// INT8-WMMA GQA decode attention over the retained per-token/head INT8 K/V
+// cache. Q is quantized per query row and P per softmax row after folding the
+// V per-token scale into P; both QK and PV use wave32 int8 WMMA with int32
+// accumulators and FP32 rescale. Shared memory stays around 24 KiB at the
+// production 256-token chunk.
+using qwen35_i8_wmma_i32x4 = int __attribute__((ext_vector_type(4)));
+using qwen35_i8_wmma_i32x8 = int __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ qwen35_i8_wmma_i32x4 qwen35_i8_wmma_load16(
+    const int8_t* p) {
+  const int* words = reinterpret_cast<const int*>(p);
+  return qwen35_i8_wmma_i32x4{words[0], words[1], words[2], words[3]};
+}
+
+__device__ __forceinline__ qwen35_i8_wmma_i32x8 qwen35_i8_wmma_mma(
+    qwen35_i8_wmma_i32x4 a,
+    qwen35_i8_wmma_i32x4 b,
+    qwen35_i8_wmma_i32x8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+
+template <typename scale_t, int64_t q_per_kv, int64_t num_q_heads, int64_t num_kv_heads>
+__global__ void qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_int8_wmma_kernel(
+    const float* __restrict__ query,
+    const int8_t* __restrict__ key_cache,
+    const int8_t* __restrict__ value_cache,
+    const scale_t* __restrict__ k_scale,
+    const scale_t* __restrict__ v_scale,
+    const int32_t* __restrict__ block_table,
+    const int64_t* __restrict__ context_len_ptr,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int64_t chunk_size,
+    int64_t num_splits,
+    float scale) {
+  constexpr int64_t kHeadDim = 256;
+  constexpr int64_t kBlockSize = 256;
+  constexpr int64_t kVStride = 24;
+  const int64_t kv_head = blockIdx.x;
+  const int64_t split_idx = blockIdx.y;
+  if (kv_head >= num_kv_heads || split_idx >= num_splits) {
+    return;
+  }
+  const int64_t context_len = *context_len_ptr;
+  const int64_t token_start = split_idx * chunk_size;
+  const int64_t q_base = kv_head * q_per_kv;
+  if (token_start >= context_len) {
+    if (threadIdx.x == 0) {
+      for (int64_t h = 0; h < q_per_kv; ++h) {
+        const int64_t partial_idx = (q_base + h) * num_splits + split_idx;
+        partial_m[partial_idx] = -3.4028234663852886e38f;
+        partial_l[partial_idx] = 0.0f;
+      }
+    }
+    if (static_cast<int64_t>(threadIdx.x) < kHeadDim) {
+      const int64_t dim = threadIdx.x;
+      for (int64_t h = 0; h < q_per_kv; ++h) {
+        const int64_t partial_idx = (q_base + h) * num_splits + split_idx;
+        partial_out[partial_idx * kHeadDim + dim] = 0.0f;
+      }
+    }
+    return;
+  }
+  const int64_t token_end = (token_start + chunk_size < context_len)
+      ? token_start + chunk_size : context_len;
+  const int64_t chunk_len = token_end - token_start;
+  const int64_t chunk_pad = (chunk_size + 15) & ~static_cast<int64_t>(15);
+
+  extern __shared__ unsigned char shared_raw[];
+  float* scores = reinterpret_cast<float*>(shared_raw);
+  int8_t* p_i8 = reinterpret_cast<int8_t*>(scores + q_per_kv * chunk_size);
+  int8_t* q_i8 = p_i8 + 16 * chunk_pad;
+  int8_t* v_tile = q_i8 + 16 * kHeadDim;
+  int32_t* token_offsets = reinterpret_cast<int32_t*>(v_tile + kHeadDim * kVStride);
+  float* k_scales = reinterpret_cast<float*>(token_offsets + chunk_size);
+  float* v_scales = k_scales + chunk_size;
+  float* q_scales = v_scales + chunk_size;
+  float* p_scales = q_scales + 16;
+  float* chunk_max = p_scales + 16;
+  float* chunk_sum = chunk_max + 16;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int lane16 = lane & 15;
+  const int half_id = lane >> 4;
+
+  for (int lt = tid; lt < chunk_size; lt += blockDim.x) {
+    if (lt < chunk_len) {
+      const int64_t token = token_start + lt;
+      const int64_t logical_block = token >> 8;
+      const int64_t block_offset = token & 255;
+      const int64_t physical = block_table[logical_block];
+      const int64_t token_offset = (physical << 8) + block_offset;
+      token_offsets[lt] = static_cast<int32_t>(token_offset);
+      const int64_t scale_idx = token_offset * num_kv_heads + kv_head;
+      k_scales[lt] = scalar_to_float_qwen35(k_scale[scale_idx]);
+      v_scales[lt] = scalar_to_float_qwen35(v_scale[scale_idx]);
+    } else {
+      token_offsets[lt] = 0;
+      k_scales[lt] = 0.0f;
+      v_scales[lt] = 0.0f;
+    }
+  }
+  for (int index = tid; index < 16 * chunk_pad; index += blockDim.x) {
+    p_i8[index] = 0;
+  }
+  for (int index = tid; index < (16 - q_per_kv) * kHeadDim; index += blockDim.x) {
+    q_i8[q_per_kv * kHeadDim + index] = 0;
+  }
+  if (tid < 16) {
+    q_scales[tid] = 0.0f;
+    p_scales[tid] = 0.0f;
+    chunk_max[tid] = -3.4028234663852886e38f;
+    chunk_sum[tid] = 0.0f;
+  }
+  __syncthreads();
+
+  // Quantize each query row to int8 with its own absmax scale.
+  if (warp < q_per_kv) {
+    const int64_t row = warp;
+    float values[8];
+    float max_abs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int64_t dim = lane + k * 32;
+      const float value = query[(q_base + row) * kHeadDim + dim];
+      values[k] = value;
+      max_abs = fmaxf(max_abs, fabsf(value));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset));
+    }
+    const float q_scale = max_abs > 0.0f ? max_abs / 127.0f : 0.0f;
+    if (lane == 0) q_scales[row] = q_scale;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int64_t dim = lane + k * 32;
+      int code = 0;
+      if (q_scale > 0.0f) {
+        const float scaled = rintf(values[k] / q_scale);
+        code = static_cast<int>(fminf(fmaxf(scaled, -127.0f), 127.0f));
+      }
+      q_i8[row * kHeadDim + dim] = static_cast<int8_t>(code);
+    }
+  }
+  __syncthreads();
+
+  // QK: one warp scores one 16-token key tile against all query rows.
+  const int64_t key_tiles = (chunk_len + 15) / 16;
+  for (int64_t tile = warp; tile < key_tiles; tile += 8) {
+    qwen35_i8_wmma_i32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int ks = 0; ks < 16; ++ks) {
+      qwen35_i8_wmma_i32x4 a_vec;
+      if (lane16 < q_per_kv) {
+        a_vec = qwen35_i8_wmma_load16(q_i8 + lane16 * kHeadDim + ks * 16);
+      } else {
+        a_vec = qwen35_i8_wmma_i32x4{0, 0, 0, 0};
+      }
+      const int64_t token_local = tile * 16 + lane16;
+      qwen35_i8_wmma_i32x4 b_vec;
+      if (token_local < chunk_len) {
+        const int64_t token_offset = token_offsets[token_local];
+        const int8_t* key_ptr = key_cache +
+            (token_offset * num_kv_heads + kv_head) * kHeadDim + ks * 16;
+        b_vec = qwen35_i8_wmma_load16(key_ptr);
+      } else {
+        b_vec = qwen35_i8_wmma_i32x4{0, 0, 0, 0};
+      }
+      acc = qwen35_i8_wmma_mma(a_vec, b_vec, acc);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int64_t row = half_id + 2 * j;
+      const int64_t token_local = tile * 16 + lane16;
+      if (row < q_per_kv && token_local < chunk_len) {
+        scores[row * chunk_size + token_local] =
+            static_cast<float>(acc[j]) * q_scales[row] *
+            k_scales[token_local] * scale;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Softmax and per-row P quantization, folding each key's V scale into P.
+  if (warp < q_per_kv) {
+    const int64_t row = warp;
+    float local_max = -3.4028234663852886e38f;
+    for (int64_t lt = lane; lt < chunk_len; lt += 32) {
+      local_max = fmaxf(local_max, scores[row * chunk_size + lt]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      local_max = fmaxf(local_max, __shfl_xor(local_max, offset));
+    }
+    if (lane == 0) chunk_max[row] = local_max;
+    float local_sum = 0.0f;
+    float local_absmax = 0.0f;
+    for (int64_t lt = lane; lt < chunk_len; lt += 32) {
+      const float e = expf(scores[row * chunk_size + lt] - local_max);
+      const float p_scaled = e * v_scales[lt];
+      scores[row * chunk_size + lt] = p_scaled;
+      local_sum += e;
+      local_absmax = fmaxf(local_absmax, fabsf(p_scaled));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      local_sum += __shfl_xor(local_sum, offset);
+      local_absmax = fmaxf(local_absmax, __shfl_xor(local_absmax, offset));
+    }
+    const float p_scale = local_absmax > 0.0f ? local_absmax / 127.0f : 0.0f;
+    if (lane == 0) {
+      chunk_sum[row] = local_sum;
+      p_scales[row] = p_scale;
+    }
+    for (int64_t lt = lane; lt < chunk_len; lt += 32) {
+      int code = 0;
+      if (p_scale > 0.0f) {
+        const float scaled = rintf(scores[row * chunk_size + lt] / p_scale);
+        code = static_cast<int>(fminf(fmaxf(scaled, 0.0f), 127.0f));
+      }
+      p_i8[row * chunk_pad + lt] = static_cast<int8_t>(code);
+    }
+  }
+  __syncthreads();
+
+  // PV: stage a transposed V token tile once and share it across all warps.
+  qwen35_i8_wmma_i32x8 out_acc[2] = {
+      {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+  const int64_t dt0 = warp;
+  const int64_t dt1 = warp + 8;
+  for (int64_t kt = 0; kt < key_tiles; ++kt) {
+    const int token_local = tid >> 4;
+    const int d16 = (tid & 15) * 16;
+    const int64_t token_index = kt * 16 + token_local;
+    if (token_index < chunk_len) {
+      const int64_t token_offset = token_offsets[token_index];
+      const int8_t* value_ptr = value_cache +
+          (token_offset * num_kv_heads + kv_head) * kHeadDim + d16;
+#pragma unroll
+      for (int b = 0; b < 16; ++b) {
+        v_tile[(d16 + b) * kVStride + token_local] = value_ptr[b];
+      }
+    } else {
+#pragma unroll
+      for (int b = 0; b < 16; ++b) {
+        v_tile[(d16 + b) * kVStride + token_local] = 0;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+      const int64_t dt = pair == 0 ? dt0 : dt1;
+      qwen35_i8_wmma_i32x4 a_vec;
+      if (lane16 < q_per_kv) {
+        a_vec = qwen35_i8_wmma_load16(
+            p_i8 + lane16 * chunk_pad + kt * 16);
+      } else {
+        a_vec = qwen35_i8_wmma_i32x4{0, 0, 0, 0};
+      }
+      const int64_t dim = dt * 16 + lane16;
+      const qwen35_i8_wmma_i32x4 b_vec =
+          qwen35_i8_wmma_load16(v_tile + dim * kVStride);
+      out_acc[pair] = qwen35_i8_wmma_mma(a_vec, b_vec, out_acc[pair]);
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int pair = 0; pair < 2; ++pair) {
+    const int64_t dt = pair == 0 ? dt0 : dt1;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int64_t row = half_id + 2 * j;
+      if (row < q_per_kv) {
+        const int64_t dim = dt * 16 + lane16;
+        const int64_t partial_idx = (q_base + row) * num_splits + split_idx;
+        partial_out[partial_idx * kHeadDim + dim] =
+            static_cast<float>(out_acc[pair][j]) * p_scales[row];
+      }
+    }
+  }
+  if (tid == 0) {
+    for (int64_t h = 0; h < q_per_kv; ++h) {
+      const int64_t partial_idx = (q_base + h) * num_splits + split_idx;
+      partial_m[partial_idx] = chunk_max[h];
+      partial_l[partial_idx] = chunk_sum[h];
+    }
+  }
+}
+
+template <typename scale_t>
+int launch_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_wmma(
+    const float* query,
+    const int8_t* key_cache,
+    const int8_t* value_cache,
+    const scale_t* k_scale,
+    const scale_t* v_scale,
+    float* partial_out,
+    float* partial_m,
+    float* partial_l,
+    const int32_t* base_offsets,
+    const int64_t* live_counts,
+    int64_t chunk_size,
+    int64_t num_splits,
+    int64_t block_size,
+    int64_t block_table_len,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    float scale,
+    hipStream_t stream) {
+  if (!valid_qwen35_gqa_split_shape(
+          chunk_size, num_splits, block_size, block_table_len,
+          num_q_heads, num_kv_heads, head_dim)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t q_per_kv = num_q_heads / num_kv_heads;
+  const int64_t chunk_pad = (chunk_size + 15) & ~static_cast<int64_t>(15);
+  const size_t shared_bytes =
+      static_cast<size_t>(q_per_kv * chunk_size) * sizeof(float) +
+      static_cast<size_t>(16 * chunk_pad) +
+      static_cast<size_t>(16 * head_dim) +
+      static_cast<size_t>(head_dim * 24) +
+      static_cast<size_t>(chunk_size) * sizeof(int32_t) +
+      static_cast<size_t>(chunk_size) * sizeof(float) * 2 +
+      static_cast<size_t>(16 * 4) * sizeof(float);
+  if (shared_bytes > 64 * 1024) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (num_q_heads == 16) {
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(
+            qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_int8_wmma_kernel<
+                scale_t, 8, 16, 2>),
+        dim3(static_cast<unsigned int>(num_kv_heads),
+             static_cast<unsigned int>(num_splits)),
+        dim3(256), shared_bytes, stream,
+        query, key_cache, value_cache, k_scale, v_scale, base_offsets,
+        live_counts, partial_out, partial_m, partial_l, chunk_size,
+        num_splits, scale);
+  } else {
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(
+            qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_int8_wmma_kernel<
+                scale_t, 6, 24, 4>),
+        dim3(static_cast<unsigned int>(num_kv_heads),
+             static_cast<unsigned int>(num_splits)),
+        dim3(256), shared_bytes, stream,
+        query, key_cache, value_cache, k_scale, v_scale, base_offsets,
+        live_counts, partial_out, partial_m, partial_l, chunk_size,
+        num_splits, scale);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
 }  // namespace
 
 
@@ -6895,6 +7254,60 @@ extern "C" int hipengine_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_
       head_dim,
       scale,
       stream);
+}
+
+extern "C" int hipengine_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_wmma_scale_f32_spans(
+    const float* query,
+    const int8_t* key_cache,
+    const int8_t* value_cache,
+    const float* k_scale,
+    const float* v_scale,
+    float* partial_out,
+    float* partial_m,
+    float* partial_l,
+    const int32_t* base_offsets,
+    const int64_t* live_counts,
+    int64_t chunk_size,
+    int64_t num_splits,
+    int64_t block_size,
+    int64_t block_table_len,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    float scale,
+    hipStream_t stream) {
+  return launch_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_wmma<float>(
+      query, key_cache, value_cache, k_scale, v_scale, partial_out, partial_m,
+      partial_l, base_offsets, live_counts, chunk_size, num_splits,
+      block_size, block_table_len, num_q_heads, num_kv_heads, head_dim,
+      scale, stream);
+}
+
+extern "C" int hipengine_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_wmma_scale_fp16_spans(
+    const float* query,
+    const int8_t* key_cache,
+    const int8_t* value_cache,
+    const half_t* k_scale,
+    const half_t* v_scale,
+    float* partial_out,
+    float* partial_m,
+    float* partial_l,
+    const int32_t* base_offsets,
+    const int64_t* live_counts,
+    int64_t chunk_size,
+    int64_t num_splits,
+    int64_t block_size,
+    int64_t block_table_len,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    float scale,
+    hipStream_t stream) {
+  return launch_qwen35_paged_full_attn_decode_split_k_gqa_context_int8_wmma<half_t>(
+      query, key_cache, value_cache, k_scale, v_scale, partial_out, partial_m,
+      partial_l, base_offsets, live_counts, chunk_size, num_splits,
+      block_size, block_table_len, num_q_heads, num_kv_heads, head_dim,
+      scale, stream);
 }
 
 #define DEFINE_INT8_GQA_BATCH_ATTN(SUFFIX, SCALE_T, MODE, SHARED_TABLE)                        \
