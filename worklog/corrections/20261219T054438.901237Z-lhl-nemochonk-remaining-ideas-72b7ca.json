@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "path": "worklog/entries/20261219T054438.901237Z-lhl-nemochonk-remaining-ideas-72b7ca.md",
+  "sha256": "e1a6c40be864e97cd74f24dbd8edc2bef212a25d2a7665144e54053bd81c756f",
+  "defects": [
+    "missing_required_sections"
+  ],
+  "reason": "The decision recorded its assessment under Findings instead of the required Changes heading. Link a schema-compliant clarification without rewriting the original entry.",
+  "base_commit": null,
+  "superseded_by": "worklog/entries/20261220T044631.828670Z-lhl-nemochonk-ideas-correction-d938a2.md"
+}
