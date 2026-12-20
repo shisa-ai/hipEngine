@@ -22,7 +22,9 @@ from hipengine.kernels.hip_gfx1100.vision.qwen4_exp_vision import (
     qwen4_exp_vision_layernorm_f32,
 )
 from hipengine.loading.qwen4_exp_vision_materialize import (
+    QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
     Qwen4ExpVisionResidentWeights,
+    qwen4_exp_vision_scratch_sizes,
 )
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
@@ -58,7 +60,7 @@ class Qwen4ExpVisionRunner:
         patch_weight1: np.ndarray,
         patch_bias: np.ndarray,
         position_embedding: np.ndarray,
-        max_patch_tokens: int = 256,
+        max_patch_tokens: int = QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
     ) -> None:
         self.resident = resident
         self.config = resident.plan.config
@@ -82,25 +84,7 @@ class Qwen4ExpVisionRunner:
         ):
             raise ValueError("invalid Qwen4Exp vision patch/position tensors")
 
-        rows = self.max_patch_tokens
-        merged = rows // 4
-        f32 = np.dtype(np.float32).itemsize
-        i32 = np.dtype(np.int32).itemsize
-        sizes = {
-            "initial": rows * self._HIDDEN * f32,
-            "norm": rows * self._HIDDEN * f32,
-            "qkv": rows * 3 * self._HIDDEN * f32,
-            "attention": rows * self._HIDDEN * f32,
-            "projected": rows * self._HIDDEN * f32,
-            "ff1": rows * self._INTERMEDIATE * f32,
-            "gelu": rows * self._INTERMEDIATE * f32,
-            "ff2": rows * self._HIDDEN * f32,
-            "pos_h": rows * i32,
-            "pos_w": rows * i32,
-            "merge_input": rows * self._HIDDEN * f32,
-            "merge_hidden": merged * 4 * self._HIDDEN * f32,
-            "merge_output": merged * 2_560 * f32,
-        }
+        sizes = qwen4_exp_vision_scratch_sizes(self.max_patch_tokens)
         self._buffers = {
             name: malloc(size, runtime=self.runtime) for name, size in sizes.items()
         }
@@ -248,59 +232,74 @@ class Qwen4ExpVisionRunner:
         ff1 = self._buffers["ff1"]
         gelu = self._buffers["gelu"]
         ff2 = self._buffers["ff2"]
-        for layer in range(27):
-            prefix = f"layers.{layer}."
-            qwen4_exp_vision_layernorm_f32(
-                current.ptr, self._p(prefix + "ln1.weight"),
-                self._p(prefix + "ln1.bias"), norm.ptr, rows, self._HIDDEN,
-                self.config.norm_epsilon, runtime=self.runtime,
-            )
-            launch_gguf_linear(
-                self._w(prefix + "attn_qkv.weight"), norm.ptr, qkv.ptr,
-                rows, self._HIDDEN, 3 * self._HIDDEN,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
-            )
-            qwen4_exp_vision_attention_f32(
-                qkv.ptr, self._p(prefix + "attn_qkv.bias"),
-                self._buffers["pos_h"].ptr, self._buffers["pos_w"].ptr,
-                attention.ptr, rows, runtime=self.runtime,
-            )
-            launch_gguf_linear(
-                self._w(prefix + "attn_out.weight"), attention.ptr,
-                projected.ptr, rows, self._HIDDEN, self._HIDDEN,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
-            )
-            qwen4_exp_vision_add_bias_residual_f32(
-                projected.ptr, self._p(prefix + "attn_out.bias"), current.ptr,
-                projected.ptr, rows, self._HIDDEN, runtime=self.runtime,
-            )
-            qwen4_exp_vision_layernorm_f32(
-                projected.ptr, self._p(prefix + "ln2.weight"),
-                self._p(prefix + "ln2.bias"), norm.ptr, rows, self._HIDDEN,
-                self.config.norm_epsilon, runtime=self.runtime,
-            )
-            launch_gguf_linear(
-                self._w(prefix + "ffn_up.weight"), norm.ptr, ff1.ptr,
-                rows, self._HIDDEN, self._INTERMEDIATE,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
-            )
-            qwen4_exp_vision_bias_gelu_tanh_f32(
-                ff1.ptr, self._p(prefix + "ffn_up.bias"), gelu.ptr,
-                rows, self._INTERMEDIATE, runtime=self.runtime,
-            )
-            launch_gguf_linear(
-                self._w(prefix + "ffn_down.weight"), gelu.ptr, ff2.ptr,
-                rows, self._INTERMEDIATE, self._HIDDEN,
-                activation_dtype=GGUF_ACTIVATION_F32,
-                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
-            )
-            qwen4_exp_vision_add_bias_residual_f32(
-                ff2.ptr, self._p(prefix + "ffn_down.bias"), projected.ptr,
-                current.ptr, rows, self._HIDDEN, runtime=self.runtime,
-            )
+        begin_encoding = getattr(self.resident, "begin_encoding", None)
+        activate_layer = getattr(self.resident, "activate_layer", None)
+        after_layer = getattr(self.resident, "after_layer", None)
+        finish_encoding = getattr(self.resident, "finish_encoding", None)
+        streaming = callable(begin_encoding) and callable(activate_layer) and callable(after_layer)
+        if streaming:
+            begin_encoding()
+        try:
+            for layer in range(27):
+                if streaming:
+                    activate_layer(layer)
+                prefix = f"layers.{layer}."
+                qwen4_exp_vision_layernorm_f32(
+                    current.ptr, self._p(prefix + "ln1.weight"),
+                    self._p(prefix + "ln1.bias"), norm.ptr, rows, self._HIDDEN,
+                    self.config.norm_epsilon, runtime=self.runtime,
+                )
+                launch_gguf_linear(
+                    self._w(prefix + "attn_qkv.weight"), norm.ptr, qkv.ptr,
+                    rows, self._HIDDEN, 3 * self._HIDDEN,
+                    activation_dtype=GGUF_ACTIVATION_F32,
+                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+                )
+                qwen4_exp_vision_attention_f32(
+                    qkv.ptr, self._p(prefix + "attn_qkv.bias"),
+                    self._buffers["pos_h"].ptr, self._buffers["pos_w"].ptr,
+                    attention.ptr, rows, runtime=self.runtime,
+                )
+                launch_gguf_linear(
+                    self._w(prefix + "attn_out.weight"), attention.ptr,
+                    projected.ptr, rows, self._HIDDEN, self._HIDDEN,
+                    activation_dtype=GGUF_ACTIVATION_F32,
+                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+                )
+                qwen4_exp_vision_add_bias_residual_f32(
+                    projected.ptr, self._p(prefix + "attn_out.bias"), current.ptr,
+                    projected.ptr, rows, self._HIDDEN, runtime=self.runtime,
+                )
+                qwen4_exp_vision_layernorm_f32(
+                    projected.ptr, self._p(prefix + "ln2.weight"),
+                    self._p(prefix + "ln2.bias"), norm.ptr, rows, self._HIDDEN,
+                    self.config.norm_epsilon, runtime=self.runtime,
+                )
+                launch_gguf_linear(
+                    self._w(prefix + "ffn_up.weight"), norm.ptr, ff1.ptr,
+                    rows, self._HIDDEN, self._INTERMEDIATE,
+                    activation_dtype=GGUF_ACTIVATION_F32,
+                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+                )
+                qwen4_exp_vision_bias_gelu_tanh_f32(
+                    ff1.ptr, self._p(prefix + "ffn_up.bias"), gelu.ptr,
+                    rows, self._INTERMEDIATE, runtime=self.runtime,
+                )
+                launch_gguf_linear(
+                    self._w(prefix + "ffn_down.weight"), gelu.ptr, ff2.ptr,
+                    rows, self._INTERMEDIATE, self._HIDDEN,
+                    activation_dtype=GGUF_ACTIVATION_F32,
+                    output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+                )
+                qwen4_exp_vision_add_bias_residual_f32(
+                    ff2.ptr, self._p(prefix + "ffn_down.bias"), projected.ptr,
+                    current.ptr, rows, self._HIDDEN, runtime=self.runtime,
+                )
+                if streaming:
+                    after_layer(layer)
+        finally:
+            if streaming and callable(finish_encoding):
+                finish_encoding()
         qwen4_exp_vision_layernorm_f32(
             current.ptr, self._p("post_norm.weight"), self._p("post_norm.bias"),
             norm.ptr, rows, self._HIDDEN, self.config.norm_epsilon,

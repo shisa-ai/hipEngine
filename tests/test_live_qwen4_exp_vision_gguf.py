@@ -30,13 +30,15 @@ def test_real_qwen4_exp_vision_gguf_matches_frozen_contract() -> None:
 
 @pytest.mark.skipif(not _MMPROJ.exists(), reason='local Qwen3.8 mmproj is unavailable')
 def test_vision_device_reserve_tracks_residency_not_file_contents() -> None:
-    """Pin the reserve the Qwen4Exp generator subtracts before context admission.
+    """Pin the resident vision plan against the mmproj tensor inventory.
 
-    The generator reserves ``plan.device_weight_bytes`` rather than every tensor
-    byte in the mmproj. Those are equal today only because vision map validation
-    rejects unexpected tensors, so this asserts the equality it relies on and
-    fails loudly if a non-device-resident vision tensor is ever added -- the
-    situation the text plan already has with its host-mmap PLE table.
+    The generator now reserves the smaller streaming footprint lazily and
+    materializes nothing for text-only requests, but ``plan.device_weight_bytes``
+    still describes the resident path. Those sums are equal today only because
+    vision map validation rejects unexpected tensors, so this asserts the
+    equality the resident path relies on and fails loudly if a non-resident
+    vision tensor is ever added -- the situation the text plan already has with
+    its host-mmap PLE table.
     """
 
     reader = GGUFReader(_MMPROJ)

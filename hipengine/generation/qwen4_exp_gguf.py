@@ -189,6 +189,8 @@ class Qwen4ExpGGUFTextGenerator:
         self._resident = None
         self._vision_resident = None
         self._vision_runner = None
+        self._vision_readers = ()
+        self._vision_plan = None
         self._speculative_provider = None
         self._resident_model_runner = None
         # The execution-profile binder republishes these after construction; an
@@ -308,11 +310,17 @@ class Qwen4ExpGGUFTextGenerator:
         vision_plan = None
         if vision_model_path is not None:
             from hipengine.loading.qwen4_exp_vision_gguf import build_qwen4_exp_vision_gguf_map
-            from hipengine.loading.qwen4_exp_vision_materialize import plan_qwen4_exp_vision_residency
+            from hipengine.loading.qwen4_exp_vision_materialize import (
+                QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+                plan_qwen4_exp_vision_residency,
+                qwen4_exp_vision_streaming_device_bytes,
+            )
             vision_readers = tuple(
                 GGUFReader(path) for path in discover_gguf_files(Path(vision_model_path)))
             vision_plan = plan_qwen4_exp_vision_residency(
                 build_qwen4_exp_vision_gguf_map(tuple(reader.info for reader in vision_readers)))
+            self._vision_readers = vision_readers
+            self._vision_plan = vision_plan
         if runner is None:
             paths = discover_gguf_files(self.model_path)
             readers = tuple(GGUFReader(path) for path in paths)
@@ -330,13 +338,21 @@ class Qwen4ExpGGUFTextGenerator:
             from hipengine.loading.qwen4_exp_context import resolve_qwen4_exp_context
             runtime = get_hip_runtime()
             free_bytes,total_bytes = runtime.mem_get_info()
-            # Reserve what the vision weights actually occupy on device: only
-            # mapped, device-resident specs are materialized, the same way the
-            # text plan excludes the host-mmap PLE table. Summing every tensor
-            # in the file happens to match today because vision map validation
-            # rejects unexpected tensors, but it would over-reserve the moment
-            # a non-resident vision tensor exists.
-            vision_reserve = 0 if vision_plan is None else int(vision_plan.device_weight_bytes)
+            # Vision weights are lazy: text-only sessions materialize none of
+            # them. Reserve only the smaller streaming footprint (two layer
+            # slots + resident non-layer weights + encode scratch), so a
+            # low-VRAM card can still admit text and later stream an image. On
+            # ample-memory devices the first image selects the resident path.
+            vision_reserve = (
+                0 if vision_plan is None
+                else min(
+                    int(vision_plan.device_weight_bytes),
+                    qwen4_exp_vision_streaming_device_bytes(
+                        vision_plan,
+                        max_patch_tokens=QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+                    ),
+                )
+            )
             if free_bytes < vision_reserve:
                 raise MemoryError("Qwen4Exp vision weights exceed available device memory")
             # The artifact's header decides its native context; a plugin may
@@ -401,26 +417,6 @@ class Qwen4ExpGGUFTextGenerator:
                 self._resident = None
                 raise
         self.runner = runner
-        if vision_plan is not None:
-            from hipengine.loading.qwen4_exp_vision_materialize import materialize_qwen4_exp_vision_weights
-            from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionRunner
-            self._vision_resident = materialize_qwen4_exp_vision_weights(
-                vision_readers, plan=vision_plan, backend=self.backend,
-                runtime=self.runner.runtime,
-            )
-            try:
-                source = vision_readers[0]
-                self._vision_runner = Qwen4ExpVisionRunner(
-                    self._vision_resident,
-                    patch_weight0=source.tensor_data('v.patch_embd.weight'),
-                    patch_weight1=source.tensor_data('v.patch_embd.weight.1'),
-                    patch_bias=source.tensor_data('v.patch_embd.bias'),
-                    position_embedding=source.tensor_data('v.position_embd.weight'),
-                )
-            except Exception:
-                self._vision_resident.close()
-                self._vision_resident = None
-                raise
 
     def _new_resident_runner(
         self,
@@ -594,9 +590,84 @@ class Qwen4ExpGGUFTextGenerator:
             enable_thinking=enable_thinking,add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort)
 
+    def _ensure_vision_runner(self):
+        """Materialize the attached vision tower on the first multimodal call.
+
+        Text-only generation never enters this path. Resident weights are kept
+        when free device memory still holds at least four times the tower peak
+        after loading it; otherwise the tower streams one layer at a time
+        through two reusable device slots from pinned host layer buffers.
+        """
+
+        with self._lock:
+            self._require_open()
+            if self._vision_runner is not None:
+                return self._vision_runner
+            if self._vision_plan is None:
+                raise NotImplementedError("Qwen4Exp vision model is not attached")
+            from hipengine.loading.qwen4_exp_vision_materialize import (
+                QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+                materialize_qwen4_exp_vision_streaming_weights,
+                materialize_qwen4_exp_vision_weights,
+                qwen4_exp_vision_resident_device_bytes,
+                qwen4_exp_vision_streaming_device_bytes,
+            )
+            from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionRunner
+
+            runtime = getattr(self.runner, "runtime", None)
+            if runtime is None:
+                from hipengine.core.hip import get_hip_runtime
+                runtime = get_hip_runtime()
+            resident_bytes = qwen4_exp_vision_resident_device_bytes(
+                self._vision_plan,
+                max_patch_tokens=QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+            )
+            streaming_bytes = qwen4_exp_vision_streaming_device_bytes(
+                self._vision_plan,
+                max_patch_tokens=QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
+            )
+            free_bytes, _ = runtime.mem_get_info()
+            # Keep the resident tower only when the device is not tight: after
+            # paying for the tower and scratch, at least three more tower
+            # footprints of free memory should remain for KV/experts/workspace.
+            resident_margin = max(64 * 1024 * 1024, 3 * resident_bytes)
+            if free_bytes >= resident_bytes + resident_margin:
+                materialize = materialize_qwen4_exp_vision_weights
+            else:
+                if free_bytes < streaming_bytes:
+                    raise MemoryError(
+                        "Qwen4Exp vision needs "
+                        f"{streaming_bytes / (1024 ** 2):.1f} MiB free device memory "
+                        f"for host streaming ({resident_bytes / (1024 ** 2):.1f} MiB "
+                        f"resident), but only {free_bytes / (1024 ** 2):.1f} MiB "
+                        "is free; close other GPU sessions or use a larger device"
+                    )
+                materialize = materialize_qwen4_exp_vision_streaming_weights
+            weights = materialize(
+                self._vision_readers,
+                plan=self._vision_plan,
+                backend=self.backend,
+                runtime=runtime,
+            )
+            try:
+                source = self._vision_readers[0]
+                runner = Qwen4ExpVisionRunner(
+                    weights,
+                    patch_weight0=source.tensor_data("v.patch_embd.weight"),
+                    patch_weight1=source.tensor_data("v.patch_embd.weight.1"),
+                    patch_bias=source.tensor_data("v.patch_embd.bias"),
+                    position_embedding=source.tensor_data("v.position_embd.weight"),
+                )
+            except Exception:
+                weights.close()
+                raise
+            self._vision_resident = weights
+            self._vision_runner = runner
+            return runner
+
     @property
     def supports_vision(self) -> bool:
-        return self._vision_runner is not None
+        return self._vision_plan is not None or self._vision_runner is not None
 
     def create_resident_model_runner(
         self, *, capacity: int | None, config: Any | None = None
@@ -822,6 +893,7 @@ class Qwen4ExpGGUFTextGenerator:
     def _encode_multimodal_input(self, media: Any):
         from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionFeatures
 
+        vision_runner = self._ensure_vision_runner()
         if isinstance(media, dict):
             if "items" in media:
                 raw_items = tuple(media["items"])
@@ -846,16 +918,16 @@ class Qwen4ExpGGUFTextGenerator:
             kind = str(item["type"])
             data = item.get("data")
             if kind == "video":
-                method = getattr(self._vision_runner, "encode_video", None)
+                method = getattr(vision_runner, "encode_video", None)
                 if not callable(method):
                     raise NotImplementedError("attached Qwen4Exp vision runner lacks video support")
                 feature = method(data)
             else:
-                method = getattr(self._vision_runner, "encode_image", None)
+                method = getattr(vision_runner, "encode_image", None)
                 if callable(method):
                     feature = method(data)
                 else:
-                    values = self._vision_runner.encode(data)
+                    values = vision_runner.encode(data)
                     feature = Qwen4ExpVisionFeatures(
                         values, (1, 2, int(values.shape[0]) * 2), "image"
                     )
@@ -874,7 +946,7 @@ class Qwen4ExpGGUFTextGenerator:
         if request.grammar is not None:
             raise NotImplementedError("multimodal grammar decoding is not supported")
         raise_if_generation_deadline_expired(request)
-        if self._vision_runner is None:
+        if self._vision_plan is None and self._vision_runner is None:
             raise NotImplementedError("Qwen4Exp vision model is not attached")
         if len(request.prompts) != 1:
             raise ValueError("Qwen4Exp multimodal generation supports one request")
@@ -955,6 +1027,7 @@ class Qwen4ExpGGUFTextGenerator:
         if self._vision_resident is not None:
             self._vision_resident.close()
             self._vision_resident = None
+        self._vision_readers = ()
         self.runner.close()
         if self._resident is not None:
             self._resident.close()

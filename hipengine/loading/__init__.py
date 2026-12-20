@@ -148,10 +148,17 @@ from hipengine.loading.qwen4_exp_vision_gguf import (
     validate_qwen4_exp_vision_gguf,
 )
 from hipengine.loading.qwen4_exp_vision_materialize import (
+    QWEN4_EXP_VISION_MAX_PATCH_TOKENS,
     Qwen4ExpVisionResidencyPlan,
     Qwen4ExpVisionResidentWeights,
+    Qwen4ExpVisionStreamingWeights,
+    materialize_qwen4_exp_vision_streaming_weights,
     materialize_qwen4_exp_vision_weights,
     plan_qwen4_exp_vision_residency,
+    qwen4_exp_vision_resident_device_bytes,
+    qwen4_exp_vision_scratch_bytes,
+    qwen4_exp_vision_scratch_sizes,
+    qwen4_exp_vision_streaming_device_bytes,
 )
 from hipengine.loading.qwen4_exp_materialize import (
     LAYOUT_PLE_SPARSE_MMAP,
@@ -464,8 +471,15 @@ __all__ = [
     "materialize_qwen35_gguf_weight_spec",
     "materialize_qwen4_exp_raw_weight",
     "materialize_qwen4_exp_weights",
+    "materialize_qwen4_exp_vision_streaming_weights",
     "materialize_qwen4_exp_vision_weights",
     "materialize_qwen4_exp_mtp_weights",
+    "QWEN4_EXP_VISION_MAX_PATCH_TOKENS",
+    "Qwen4ExpVisionStreamingWeights",
+    "qwen4_exp_vision_resident_device_bytes",
+    "qwen4_exp_vision_scratch_bytes",
+    "qwen4_exp_vision_scratch_sizes",
+    "qwen4_exp_vision_streaming_device_bytes",
     "materialize_qwen35_gguf_weights",
     "read_config",
     "read_tensor_storage_bytes",
