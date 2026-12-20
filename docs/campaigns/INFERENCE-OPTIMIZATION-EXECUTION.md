@@ -1,0 +1,228 @@
+---
+status: current
+owns: Execution checklist for the 155 inference-optimization triage candidates, ordered P1 -> P2 -> P3, with per-item resolution evidence, model/hardware coverage, and local model-cache policy.
+---
+# Inference-optimization candidate execution
+
+Status: 2026-12-20. Working checklist for the 155 candidates in
+[`INFERENCE-OPTIMIZATION-TRIAGE.md`](INFERENCE-OPTIMIZATION-TRIAGE.md) §4.
+Triage source: `INFERENCE-OPTIMIZATION-TRIAGE.json` (894 rows). Loop:
+`inference-optimization/candidates-20261220` (`punchlist`, metric
+`open_or_partial_items`, lower is better).
+
+## Rules
+
+- Work items in checklist order: P1 in the triage's suggested practical
+  sequence, then P2 in §4.2 document order, then P3 in §4.3 document order.
+- Before implementing, re-read the triage row and corpus source and confirm
+  the current `main` source still matches the triage pointers.
+- Implement generic, capability-gated mechanisms across models, backends and
+  quants with exact fallbacks; never gate on model identity. Test on every
+  locally available affected model and record the models exercised.
+- Kept changes need the operator gate (kernel changes), targeted tests,
+  `LLM.generate()`/`hipengine serve` route confirmation, and the model-quality
+  gate on promotion. Rejections get one row in `benchmarks/EXPERIMENTS.md`.
+- Mark `- [x]` when the item has a recorded resolution (implemented/tested/
+  kept, or rejected with evidence). Mark `- [~]` when blocked or partial and
+  include the missing capability and the command/artifact that clears it.
+  `open_or_partial_items` counts `[ ]` plus `[~]`.
+- Each resolved item gets an indented `Resolution:` line under it (date,
+  disposition, affected models, evidence, generalization, commit).
+
+## Host, hardware, and model cache
+
+- Host: `zbook`, Ryzen AI MAX+ 395 / Radeon 8060S, `gfx1151` only (no
+  `gfx1100` or CUDA). Local `/` has ~6 GiB free; local models live in
+  `/models/gguf/` and `~/.cache/huggingface/hub/`.
+- Shared cache: `~/gfx1151-models` (sshfs `gfx1151.local:/models`,
+  3.3 TiB free). It holds Qwen4-35B-A3B UD-Q4_K_XL + MTP + mmproj,
+  Muse-Glimmer-1.5-30B UD-Q4_K_XL + dflash + mmproj, Ornith-1.5-35B Q4_K_M,
+  Qwen3.8-27B Q4_K_M, Qwen3.6-35B-A3B UD-Q4_K_M/Q4_K_M, Flash-Next
+  UD-Q4_K_XL, Gemma4 26B-A4B UD-Q4_K_XL, Qwen3.6 PARO MTP BF16, and a Laguna
+  tokenizer. A background rsync from `zbook` (`~/.cache/huggingface/hub/` and
+  `~/models/oi7-qwen38-native-xl/`) is filling `/models/hf-hub/` and
+  `/models/gguf/oi7-qwen38-native-xl/`; zbook Wi-Fi transfer is ~11 MB/s.
+- Direct sshfs reads are ~11 MB/s: use the shared mount as the durable cache,
+  not as the working load path for large models. Copy a model to local disk
+  before repeated runs; clear local duplicates only after verifying the copy
+  on the share and never touch artifacts used by other active loops (notably
+  `/models/gguf/nace-ai-Hy4-flash-Q4_K_M` for `hy4-flash`).
+- Additional missing artifacts are downloaded on `gfx1151.local` directly to
+  `/models/...` by the run-owned helper
+  `.multiloop/active/inference-optimization/candidates-20261220/fetch_models.sh`
+  (background task), then copied locally only when needed.
+- Locally available on zbook: Qwen3.8-27B dense (`Q4_K_M`, `Q4_K_S`,
+  `UD-Q4_K_M`, `UD-Q4_K_S`, native XL v1/v2), Qwen3.6-35B-A3B `UD-Q4_K_M`
+  (+ PARO-packed and drafters in HF cache), Qwen3.8-Flash-Next `UD-Q4_K_XL`
+  (+ MTP/mmproj), Gemma4-arch `shisa-de-2.1` / `chotto-e4b`, Hy4 Flash
+  `Q4_K_M`; non-LLM caches include EVIE, VibeVoice, YuE2, TimesFM, MinerU,
+  GLM-OCR, Moonshine.
+- If an item needs a model or artifact not present on zbook or the share, mark
+  `[~]` with the missing artifact and clearing command, and queue it in the
+  fetch helper.
+
+## Checklist (155 candidates)
+
+### P1 (4)
+
+- [ ] `segment-aware-chat-template-tokenization` — Exact chat-template port with segment-aware tokenization (control-token anti-injection) (P1, serving-system; `techniques/serving-system/segment-aware-chat-template-tokenization.md`)
+- [ ] `unrolled-strided-vocab-loops-batched-loads` — Hand-unroll strided vocabulary loops by 4 with batched loads in inline-PTX kernels (P1, low-level-gpu; `techniques/low-level-gpu/unrolled-strided-vocab-loops-batched-loads.md`)
+- [ ] `hipblaslt-tuning-override-table` — hipBLASLt per-shape tuning override table for decode batch sizes (P1, gemm-gemv; `techniques/gemm-gemv/hipblaslt-tuning-override-table.md`)
+- [ ] `sparse-indexer-tensor-core-scoring` — Sparse-attention indexer scoring on tensor cores (P1, attention-kernels; `techniques/attention-kernels/sparse-indexer-tensor-core-scoring.md`)
+
+### P2 (56)
+
+- [ ] `int8-gqa-decode-attention` — INT8 QK and PV GQA decode attention (P2, attention-kernels; `techniques/attention-kernels/int8-gqa-decode-attention.md`)
+- [ ] `two-token-per-cta-longest-tiles-first-prefill-gqa` — 2-token-per-CTA GQA=16 prefill attention with longest-tiles-first CTA scheduling (P2, attention-kernels; `techniques/attention-kernels/two-token-per-cta-longest-tiles-first-prefill-gqa.md`)
+- [ ] `cublaslt-offline-algorithm-search` — Offline exhaustive cuBLASLt algorithm search and pinned per-shape plans (P2, gemm-gemv; `techniques/gemm-gemv/cublaslt-offline-algorithm-search.md`)
+- [ ] `decode-gemv-split-k-sizing` — Split-K factor sizing for decode GEMVs (per architecture, per launch wave count) (P2, gemm-gemv; `techniques/gemm-gemv/decode-gemv-split-k-sizing.md`)
+- [ ] `exact-fp32-router-bf16-hi-lo-split` — Hi/lo BF16 split for exact FP32 router and score GEMMs on tensor cores (P2, gemm-gemv; `techniques/gemm-gemv/exact-fp32-router-bf16-hi-lo-split.md`)
+- [ ] `int8-mma-small-batch-verify-gemm` — INT8 mma.sync tensor-core kernels for 2-8 token verify/short batches (P2, gemm-gemv; `techniques/gemm-gemv/int8-mma-small-batch-verify-gemm.md`)
+- [ ] `small-n-bf16-mma-gemv` — Small-N BF16 tensor-core GEMVs (8-warp, coalesced, zero-atomic split-K) (P2, gemm-gemv; `techniques/gemm-gemv/small-n-bf16-mma-gemv.md`)
+- [ ] `software-prefetch-next-k-step` — Software prefetch of the next K step's activations and quant blocks in quantized GEMM/GEMV (P2, gemm-gemv; `techniques/gemm-gemv/software-prefetch-next-k-step.md`)
+- [ ] `rocm-host-memory-reclaim-and-queue-pitfalls` — ROCm host-memory and queue pitfalls for offload engines on consumer Radeons (P2, hardware-os; `techniques/hardware-os/rocm-host-memory-reclaim-and-queue-pitfalls.md`)
+- [ ] `expanded-image-prefix-cache-keys` — Image-aware prefix caching with expanded visual spans (P2, kv-cache; `techniques/kv-cache/expanded-image-prefix-cache-keys.md`)
+- [ ] `multi-session-prefix-cache-host-parking` — Multi-session prefix cache: park idle conversation lineages' KV/state in host RAM and restore on return (P2, kv-cache; `techniques/kv-cache/multi-session-prefix-cache-host-parking.md`)
+- [ ] `fused-gated-attention-call` — One fused kernel per gated-attention call (QK-norm, RoPE, FP8 KV write, split-KV attention, merge, norm-gate) (P2, launch-fusion; `techniques/launch-fusion/fused-gated-attention-call.md`)
+- [ ] `gdn-in-kernel-prefix-snapshot` — In-kernel GDN prefix-cache snapshot at chunk boundaries (P2, linear-attention-ssm; `techniques/linear-attention-ssm/gdn-in-kernel-prefix-snapshot.md`)
+- [ ] `replay-ssm-verify-rollback` — ReplaySSM: read-only recurrent state during verify, replay accepted tokens (P2, linear-attention-ssm; `techniques/linear-attention-ssm/replay-ssm-verify-rollback.md`)
+- [ ] `atomics-off-lockstep-path` — Keep global atomics and work claims off the lockstep warp (P2, low-level-gpu; `techniques/low-level-gpu/atomics-off-lockstep-path.md`)
+- [ ] `branch-free-loads-before-branches` — Issue loads before any branch; branch-free selects (P2, low-level-gpu; `techniques/low-level-gpu/branch-free-loads-before-branches.md`)
+- [ ] `relaxed-poll-single-acquire` — Relaxed counter retries with one acquire on success (P2, low-level-gpu; `techniques/low-level-gpu/relaxed-poll-single-acquire.md`)
+- [ ] `release-atomic-instead-of-threadfence` — Minimize fences: CTA barrier plus one release atomic instead of __threadfence (P2, low-level-gpu; `techniques/low-level-gpu/release-atomic-instead-of-threadfence.md`)
+- [ ] `template-trip-count-instead-of-predicated-mma` — Template the per-item tile count instead of if(i<n) around MMA (P2, low-level-gpu; `techniques/low-level-gpu/template-trip-count-instead-of-predicated-mma.md`)
+- [ ] `aa-calibrated-keep-rule` — A/A-calibrated keep rule with memory-placement pads (P2, methodology; `techniques/methodology/aa-calibrated-keep-rule.md`)
+- [ ] `correctness-soak-failure-rate` — Correctness soak tests to estimate official failure rate (P2, methodology; `techniques/methodology/correctness-soak-failure-rate.md`)
+- [ ] `cross-publisher-eval-scale-normalization` — Cross-score published quants on one eval scale (P2, methodology; `techniques/methodology/cross-publisher-eval-scale-normalization.md`)
+- [ ] `early-eot-output-gate` — Per-request early-EOT output gate vs stock (P2, methodology; `techniques/methodology/early-eot-output-gate.md`)
+- [ ] `gdn-output-gate-type-from-checkpoint` — Read the GDN output gate type from the checkpoint config (sigmoid, not SiLU) (P2, methodology; `techniques/methodology/gdn-output-gate-type-from-checkpoint.md`)
+- [ ] `perf-regression-check-per-gpu-baselines` — Quick perf regression check against per-GPU baselines (P2, methodology; `techniques/methodology/perf-regression-check-per-gpu-baselines.md`)
+- [ ] `position-bucketed-long-context-kl` — Per-position / long-window KL with domain breakdown and bootstrap CIs (P2, methodology; `techniques/methodology/position-bucketed-long-context-kl.md`)
+- [ ] `engram-prefill-chunk-dedup-and-prefetch` — Engram prefill: per-chunk row dedup and chunk-start prefetch (P2, model-specific; `techniques/model-specific/engram-prefill-chunk-dedup-and-prefetch.md`)
+- [ ] `low-rank-hyper-connection-tensor-core-kernels` — Low-rank 4-stream hyper-connection kernels with token-count path selection (CUDA-core T=1, BF16/INT8 MMA small-M) (P2, model-specific; `techniques/model-specific/low-rank-hyper-connection-tensor-core-kernels.md`)
+- [ ] `heaviest-first-atomic-moe-work-queue` — Heaviest-first atomic MoE work queue (P2, moe; `techniques/moe/heaviest-first-atomic-moe-work-queue.md`)
+- [ ] `per-expert-token-tile-selection` — Per-expert token-tile width selection in grouped MoE (P2, moe; `techniques/moe/per-expert-token-tile-selection.md`)
+- [ ] `nccl-free-allreduce-via-mapped-host-memory` — NCCL-free TP all-reduce through write-combined mapped host memory inside CUDA graphs (P2, multi-gpu; `techniques/multi-gpu/nccl-free-allreduce-via-mapped-host-memory.md`)
+- [ ] `tensor-parallel-tp2-over-pcie` — Tensor parallel TP=2 over PCIe without P2P (viable for a dense 27B, rejected for small-active MoE and for MLA q/o splits on x4) (P2, multi-gpu; `techniques/multi-gpu/tensor-parallel-tp2-over-pcie.md`)
+- [ ] `avoid-slow-libm-and-fp64-in-hot-kernels` — Avoiding slow libm transcendentals and FP64 in hot kernels (P2, numerics; `techniques/numerics/avoid-slow-libm-and-fp64-in-hot-kernels.md`)
+- [ ] `fold-softmax-scale-log2e-into-scores` — Folding sm_scale and log2(e) into Q or scores for ex2-based softmax (P2, numerics; `techniques/numerics/fold-softmax-scale-log2e-into-scores.md`)
+- [ ] `tf32-error-bound-rescore-topk` — Two-pass TF32 block scoring with error-bound rescoring near the top-k cutoff (P2, numerics; `techniques/numerics/tf32-error-bound-rescore-topk.md`)
+- [ ] `background-page-cache-prewarm-mmapped-tables` — Background page-cache pre-warm of large mmapped tables (P2, offload-memory; `techniques/offload-memory/background-page-cache-prewarm-mmapped-tables.md`)
+- [ ] `vision-tower-host-streaming` — Vision tower weights in pinned host RAM, streamed to the GPU block by block (P2, offload-memory; `techniques/offload-memory/vision-tower-host-streaming.md`)
+- [ ] `flat-token-budget-continuous-batching` — Flat token-budget continuous batching step (P2, prefill-batching; `techniques/prefill-batching/flat-token-budget-continuous-batching.md`)
+- [ ] `shared-prefix-dedup-in-prefill-cohort` — Shared-prefix dedup inside a prefill batch (P2, prefill-batching; `techniques/prefill-batching/shared-prefix-dedup-in-prefill-cohort.md`)
+- [ ] `unread-last-layer-skip-breakable-cuda-graph` — Unread last-layer skip via conditional segments in breakable prefill CUDA graphs (P2, prefill-batching; `techniques/prefill-batching/unread-last-layer-skip-breakable-cuda-graph.md`)
+- [ ] `fp8-weight-only-pow2-row-scales-amd` — FP8 weight-only with power-of-two per-row scales on AMD (P2, quant-weights; `techniques/quant-weights/fp8-weight-only-pow2-row-scales-amd.md`)
+- [ ] `lossless-12bit-bf16-weight-codec` — Lossless fixed-length 12-bit BF16 weight codec (P2, quant-weights; `techniques/quant-weights/lossless-12bit-bf16-weight-codec.md`)
+- [ ] `radix-select-topk-topp-threshold` — Radix-select top-k/top-p/min-p thresholds in one GPU pass, then Gumbel-max (P2, sampling; `techniques/sampling/radix-select-topk-topp-threshold.md`)
+- [ ] `sparse-penalties-logit-bias-single-pass` — Penalties, logit_bias and grammar masks applied sparsely in one logits pass (P2, sampling; `techniques/sampling/sparse-penalties-logit-bias-single-pass.md`)
+- [ ] `structured-output-grammar-masks-llguidance` — Structured output via llguidance masks computed per row on CPU cores and applied on GPU (P2, sampling; `techniques/sampling/structured-output-grammar-masks-llguidance.md`)
+- [ ] `fast-load-time-weight-repack` — Fast load-time weight packing/repack (batched tiles, cached permutations, LUT bit ops) (P2, serving-system; `techniques/serving-system/fast-load-time-weight-repack.md`)
+- [ ] `fast-readiness-signaling` — Fast readiness signaling: ready file, HTTP availability, front door from container start (P2, serving-system; `techniques/serving-system/fast-readiness-signaling.md`)
+- [ ] `cost-model-per-step-draft-length` — Per-step draft/verify length from acceptance estimate and profiled cost curve (P2, speculative; `techniques/speculative/cost-model-per-step-draft-length.md`)
+- [ ] `draft-kv-in-target-swa-slots` — Store the speculative draft model's KV in the target's sliding-window slots (P2, speculative; `techniques/speculative/draft-kv-in-target-swa-slots.md`)
+- [ ] `fused-sharded-draft-head-topk` — Fused and vocab-sharded draft-head argmax/top-k reduction (P2, speculative; `techniques/speculative/fused-sharded-draft-head-topk.md`)
+- [ ] `greedy-accept-sync-elimination` — Remove per-step host sync and broadcast of greedy accept results (P2, speculative; `techniques/speculative/greedy-accept-sync-elimination.md`)
+- [ ] `on-device-single-graph-spec-accept` — Single-CUDA-graph full speculative step with on-device lossless rejection sampling and KV injection (P2, speculative; `techniques/speculative/on-device-single-graph-spec-accept.md`)
+- [ ] `suffix-automaton-shadow-view-drafting` — Suffix-automaton drafting over JSON-escaped and diff shadow views (P2, speculative; `techniques/speculative/suffix-automaton-shadow-view-drafting.md`)
+- [ ] `token-tree-verification` — Token-tree verification over drafter top-k (DDTree) (P2, speculative; `techniques/speculative/token-tree-verification.md`)
+- [ ] `verify-block-length-at-tile-stairs` — Pick the verify block length at the kernels' tile stairs (16 and 21 query tokens), and budget its graph memory (P2, speculative; `techniques/speculative/verify-block-length-at-tile-stairs.md`)
+- [ ] `verify-rows-in-weight-bound-regime` — Spend spare weight-bound step capacity on verify rows (P2, speculative; `techniques/speculative/verify-rows-in-weight-bound-regime.md`)
+
+### P3 (95)
+
+- [ ] `attention-prologue-load-hoisting` — One-pass attention prologue: issue every sequence-independent load at kernel entry (P3, attention-kernels; `techniques/attention-kernels/attention-prologue-load-hoisting.md`)
+- [ ] `indexer-block-scorer-queries-in-registers` — Indexer block scorer with verify-window queries held in registers (P3, attention-kernels; `techniques/attention-kernels/indexer-block-scorer-queries-in-registers.md`)
+- [ ] `int8-qk-sageattention-prefill` — SageAttention-style INT8 QK prefill attention (P3, attention-kernels; `techniques/attention-kernels/int8-qk-sageattention-prefill.md`)
+- [ ] `interior-tile-mask-elision` — Interior-tile classification and bounds-form masking (P3, attention-kernels; `techniques/attention-kernels/interior-tile-mask-elision.md`)
+- [ ] `one-round-parallel-split-merge` — One-round split merge with all partial loads issued together (P3, attention-kernels; `techniques/attention-kernels/one-round-parallel-split-merge.md`)
+- [ ] `sparse-indexer-reuse-across-draft-steps` — Reuse sparse-attention indexer selections across MTP draft steps (P3, attention-kernels; `techniques/attention-kernels/sparse-indexer-reuse-across-draft-steps.md`)
+- [ ] `stream-k-flat-key-partition` — Stream-K / LeanAttention flat equal-work key partition across the batch (P3, attention-kernels; `techniques/attention-kernels/stream-k-flat-key-partition.md`)
+- [ ] `coded-weight-exception-correction` — Handling 12-bit code exceptions: in-fragment patching vs fixer warps vs epilogue (P3, gemm-gemv; `techniques/gemm-gemv/coded-weight-exception-correction.md`)
+- [ ] `in-gemm-last-cta-split-k-reduce` — In-GEMM split-K reduce by the last-arriving CTA with a self-resetting counter (P3, gemm-gemv; `techniques/gemm-gemv/in-gemm-last-cta-split-k-reduce.md`)
+- [ ] `interleaved-small-batch-mmvq-per-arch-tables` — Interleaved q8_1 small-batch matvec with per-architecture rows-per-warp tables (P3, gemm-gemv; `techniques/gemm-gemv/interleaved-small-batch-mmvq-per-arch-tables.md`)
+- [ ] `lossless-12bit-coded-bf16-gemv` — Lossless 12-bit coded BF16 weights streamed through weight-bound GEMVs (P3, gemm-gemv; `techniques/gemm-gemv/lossless-12bit-coded-bf16-gemv.md`)
+- [ ] `pad-m-to-dodge-cublas-cliff` — Pad tiny-M GEMMs to dodge a cuBLAS kernel-selection cliff (P3, gemm-gemv; `techniques/gemm-gemv/pad-m-to-dodge-cublas-cliff.md`)
+- [ ] `pretransposed-nn-weight-layout-cublas` — Pretransposed NN weight layout for cuBLASLt plans (P3, gemm-gemv; `techniques/gemm-gemv/pretransposed-nn-weight-layout-cublas.md`)
+- [ ] `stream-k-and-tile-stealing` — Stream-K and tile-stealing load balancing for GEMM/GEMV tails (P3, gemm-gemv; `techniques/gemm-gemv/stream-k-and-tile-stealing.md`)
+- [ ] `two-rows-per-wave-drafter-body-gemv` — Two weight rows per wave in a small-batch drafter-body GEMV, dispatched per quant format (P3, gemm-gemv; `techniques/gemm-gemv/two-rows-per-wave-drafter-body-gemv.md`)
+- [ ] `nvfp4-qat-matched-kv-cache` — NVFP4 (E2M1 block-16 + scale) KV cache matched to the model's KV QAT (P3, kv-cache; `techniques/kv-cache/nvfp4-qat-matched-kv-cache.md`)
+- [ ] `prompt-boundary-checkpoints-exact-retry` — Prompt-boundary checkpoints (turn boundary, near-tail, root) with exact-retry logit reuse (P3, kv-cache; `techniques/kv-cache/prompt-boundary-checkpoints-exact-retry.md`)
+- [ ] `protected-lru-prefix-cache-segment` — Protected LRU segment for prefix-cache retention (P3, kv-cache; `techniques/kv-cache/protected-lru-prefix-cache-segment.md`)
+- [ ] `radix-tree-partial-prefix-eviction` — Partial tail eviction of long cached prefixes in the radix tree (P3, kv-cache; `techniques/kv-cache/radix-tree-partial-prefix-eviction.md`)
+- [ ] `cooperative-single-launch-draft-steps` — Single cooperative launch for all draft steps with atomic cross-SM argmax (P3, launch-fusion; `techniques/launch-fusion/cooperative-single-launch-draft-steps.md`)
+- [ ] `deferred-rmsnorm-into-consumer-gemm` — Deferred RMSNorm folded into the consumer GEMM (FlashNorm-style) (P3, launch-fusion; `techniques/launch-fusion/deferred-rmsnorm-into-consumer-gemm.md`)
+- [ ] `fused-deltanet-gdp-conv-recurrence-norm-megakernel` — Layer-wise fused DeltaNet/GDP conv1d, decay/beta, recurrence, and gated RMSNorm megakernel (P3, linear-attention-ssm; `techniques/linear-attention-ssm/fused-deltanet-gdp-conv-recurrence-norm-megakernel.md`)
+- [ ] `gdn-decode-one-token-nontemporal-state` — One-token GDN decode step with the store in the update loop, then non-temporal state traffic (P3, linear-attention-ssm; `techniques/linear-attention-ssm/gdn-decode-one-token-nontemporal-state.md`)
+- [ ] `gdn-decode-transposed-zero-barrier` — Zero-smem, zero-barrier GDN decode with transposed state and streaming stores (P3, linear-attention-ssm; `techniques/linear-attention-ssm/gdn-decode-transposed-zero-barrier.md`)
+- [ ] `gdn-decode-value-column-split` — Value-column split of a head across blocks in GDN decode (P3, linear-attention-ssm; `techniques/linear-attention-ssm/gdn-decode-value-column-split.md`)
+- [ ] `host-precomputed-magic-division` — Host-precomputed magic multiplier for device integer division (P3, low-level-gpu; `techniques/low-level-gpu/host-precomputed-magic-division.md`)
+- [ ] `instruction-cache-hot-code-budget` — Instruction-cache budget: dead, cold and run-once code slows tuned kernels (P3, low-level-gpu; `techniques/low-level-gpu/instruction-cache-hot-code-budget.md`)
+- [ ] `opaque-pins-and-warp-uniform-indices` — SASS instruction diet: opaque asm pins on loop invariants and warp-uniform indices (P3, low-level-gpu; `techniques/low-level-gpu/opaque-pins-and-warp-uniform-indices.md`)
+- [ ] `sector-aware-shared-memory-staging` — Sector-aware shared-memory staging in storage order (P3, low-level-gpu; `techniques/low-level-gpu/sector-aware-shared-memory-staging.md`)
+- [ ] `spread-fused-step-and-loads-before-stores` — Spread an issue-bound fused step across blocks and issue all loads before stores (P3, low-level-gpu; `techniques/low-level-gpu/spread-fused-step-and-loads-before-stores.md`)
+- [ ] `draft-model-compatibility-audit` — Draft-model availability search and tokenizer compatibility audit (P3, methodology; `techniques/methodology/draft-model-compatibility-audit.md`)
+- [ ] `higher-bpw-vs-faster-lowbpw-matched-comparison` — Matched comparison: higher-bpw quant beats faster low-bpw quant for agent quality (P3, methodology; `techniques/methodology/higher-bpw-vs-faster-lowbpw-matched-comparison.md`)
+- [ ] `noise-injection-error-probes` — Noise/error injection probes for KL resolution and error character (P3, methodology; `techniques/methodology/noise-injection-error-probes.md`)
+- [ ] `reasoning-length-overthinking-metric` — Reasoning length (overthinking) as a quant quality metric (P3, methodology; `techniques/methodology/reasoning-length-overthinking-metric.md`)
+- [ ] `server-side-eval-endpoints` — Server-side KL eval, metrics and short-read endpoints (P3, methodology; `techniques/methodology/server-side-eval-endpoints.md`)
+- [ ] `task-eval-vs-hosted-paired-significance` — Tiered task evals against the hosted model with paired significance (P3, methodology; `techniques/methodology/task-eval-vs-hosted-paired-significance.md`)
+- [ ] `teacher-mass-masked-kl-buckets` — Separate KL on high-teacher-mass positions (mask chat-template prompt tokens) (P3, methodology; `techniques/methodology/teacher-mass-masked-kl-buckets.md`)
+- [ ] `approximate-late-layer-state-long-prompts` — KVA: approximate late-layer state for long cold prompts (P3, model-specific; `techniques/model-specific/approximate-late-layer-state-long-prompts.md`)
+- [ ] `cuda-graph-streaming-audio-codec` — Streaming audio codec as Triton kernels replayed from CUDA graphs (P3, model-specific; `techniques/model-specific/cuda-graph-streaming-audio-codec.md`)
+- [ ] `duplex-speech-resumable-engine-request` — Full-duplex speech as one resumable engine request growing one position per frame (P3, model-specific; `techniques/model-specific/duplex-speech-resumable-engine-request.md`)
+- [ ] `live-streaming-asr-decoding` — Live streaming ASR decoding: cache-aware RNN-T vs throttled re-decode vs rolling Whisper windows (P3, model-specific; `techniques/model-specific/live-streaming-asr-decoding.md`)
+- [ ] `persistent-pinned-engram-gather-threads` — Persistent pinned gather threads with atomic row claiming and layer-ordered readiness (P3, model-specific; `techniques/model-specific/persistent-pinned-engram-gather-threads.md`)
+- [ ] `runtime-control-vector-steering` — Runtime activation steering: control vectors and neuron directions applied to the residual stream (P3, model-specific; `techniques/model-specific/runtime-control-vector-steering.md`)
+- [ ] `deepgemm-masked-grouped-gemm-topk-slots` — Masked grouped-GEMM scheduler with per-(token, top-k) output slots (P3, moe; `techniques/moe/deepgemm-masked-grouped-gemm-topk-slots.md`)
+- [ ] `distance-decaying-asymmetric-draft-moe-safehighk` — Distance-decaying asymmetric draft MoE routing (SafeHighK) with free anchor-expert union reuse (P3, moe; `techniques/moe/distance-decaying-asymmetric-draft-moe-safehighk.md`)
+- [ ] `shortcut-moe-mixer-concurrency-metal` — Shortcut Latent MoE and mixer concurrency inside MTLDispatchTypeConcurrent (P3, moe; `techniques/moe/shortcut-moe-mixer-concurrency-metal.md`)
+- [ ] `stream-k-weight-streaming-moe` — Stream-K weight-streaming MoE (WGS) with cost-balanced stage ranges (P3, moe; `techniques/moe/stream-k-weight-streaming-moe.md`)
+- [ ] `verify-consensus-singleton-tail-pruning` — Verify-consensus singleton-tail MoE expert pruning (Swift routing) (P3, moe; `techniques/moe/verify-consensus-singleton-tail-pruning.md`)
+- [ ] `verify-pass-expert-gemv-tuning` — Multi-position expert GEMV prologue and occupancy tuning (P3, moe; `techniques/moe/verify-pass-expert-gemv-tuning.md`)
+- [ ] `compressed-activation-exchange-over-pcie` — Quantized activation exchange over a slow PCIe link (Q8_0 or f16 + row scale, windowed pipelining) (P3, multi-gpu; `techniques/multi-gpu/compressed-activation-exchange-over-pcie.md`)
+- [ ] `hybrid-dual-resident-pp2-prefill-tp2-decode` — Hybrid dual-resident micro-batched PP=2 prefill with seamless TP=2 decode (P3, multi-gpu; `techniques/multi-gpu/hybrid-dual-resident-pp2-prefill-tp2-decode.md`)
+- [ ] `lock-free-cross-gpu-handoff-mapped-host-wait-value` — Lock-free cross-device handoff via flags in mapped write-combined host memory (cuStreamWaitValue32/WriteValue32) (P3, multi-gpu; `techniques/multi-gpu/lock-free-cross-gpu-handoff-mapped-host-wait-value.md`)
+- [ ] `output-head-row-split-under-tp` — Output head split by vocabulary rows under tensor parallelism (2.36x, not 3x, and the exactness gate) (P3, multi-gpu; `techniques/multi-gpu/output-head-row-split-under-tp.md`)
+- [ ] `pipeline-parallel-layer-split` — Pipeline-parallel layer split across GPUs (PP2, contiguous layer blocks) (P3, multi-gpu; `techniques/multi-gpu/pipeline-parallel-layer-split.md`)
+- [ ] `sharded-lm-head-post-copy-scheduler-fence` — Vocab-sharded multi-GPU lm_head with narrow post-copy scheduler fence and pitched D2H (P3, multi-gpu; `techniques/multi-gpu/sharded-lm-head-post-copy-scheduler-fence.md`)
+- [ ] `vocab-sharded-sampling-across-gpus` — Sampling over a vocab-split lm_head across GPUs (local reduce, tiny gather) (P3, multi-gpu; `techniques/multi-gpu/vocab-sharded-sampling-across-gpus.md`)
+- [ ] `coarse-block-int8-activation-quant` — Int8 decode activations with one scale per 256 values (P3, numerics; `techniques/numerics/coarse-block-int8-activation-quant.md`)
+- [ ] `emulate-reference-precision-without-native-format` — Emulating the reference model's FP8/bf16 rounding on GPUs that lack the format (P3, numerics; `techniques/numerics/emulate-reference-precision-without-native-format.md`)
+- [ ] `fast-math-intrinsics-activations` — Fast-math intrinsics for sigmoid, SiLU and normalizers (and when to avoid them) (P3, numerics; `techniques/numerics/fast-math-intrinsics-activations.md`)
+- [ ] `fast-rope-sincos-range-reduction` — Fast RoPE sin/cos: Cody-Waite reduction and avoiding Payne-Hanek local memory (P3, numerics; `techniques/numerics/fast-rope-sincos-range-reduction.md`)
+- [ ] `lazy-online-softmax-rescaling` — Lazy online-softmax rescaling with a stale max (P3, numerics; `techniques/numerics/lazy-online-softmax-rescaling.md`)
+- [ ] `phase-aliased-vram-lending` — Lend decode-only weights' VRAM to prefill buffers (P3, offload-memory; `techniques/offload-memory/phase-aliased-vram-lending.md`)
+- [ ] `pinned-staging-for-per-token-h2d-inputs` — Pinned staging buffers for per-token host-to-device inputs (P3, offload-memory; `techniques/offload-memory/pinned-staging-for-per-token-h2d-inputs.md`)
+- [ ] `vision-tower-in-host-ram-or-cpu` — Vision tower kept in host RAM, loaded lazily or run on CPU (P3, offload-memory; `techniques/offload-memory/vision-tower-in-host-ram-or-cpu.md`)
+- [ ] `prefill-tail-balanced-chunk-split` — Tail-balanced prefill chunk plan (equal chunks, runt rule, knee clause) (P3, prefill-batching; `techniques/prefill-batching/prefill-tail-balanced-chunk-split.md`)
+- [ ] `dense-4bit-fp16-scale-per-16` — 4-bit dense weights with an fp16 scale per 16 (vmoe layout) (P3, quant-weights; `techniques/quant-weights/dense-4bit-fp16-scale-per-16.md`)
+- [ ] `fp8-block-scaled-projection-exact-order-gemv` — FP8 block-scaled projection weights with an order-preserving GEMV (P3, quant-weights; `techniques/quant-weights/fp8-block-scaled-projection-exact-order-gemv.md`)
+- [ ] `ggml-iq-codebook-expert-kernels` — ggml IQ1_S/IQ2 lattice codebook expert formats and decode kernels (P3, quant-weights; `techniques/quant-weights/ggml-iq-codebook-expert-kernels.md`)
+- [ ] `hadamard-128-expert-rotation` — 128-block Hadamard rotation of routed experts with online activation rotation (P3, quant-weights; `techniques/quant-weights/hadamard-128-expert-rotation.md`)
+- [ ] `lossless-6bit-nvfp4-block-scales` — Lossless 6-bit NVFP4 block scales (SC6) (P3, quant-weights; `techniques/quant-weights/lossless-6bit-nvfp4-block-scales.md`)
+- [ ] `qad-fractional-q4-g256-w4a8-unpack` — Meta QAD FRAC_Q4_G256 W4A8 unpack with precomputed group-256 activation sums (P3, quant-weights; `techniques/quant-weights/qad-fractional-q4-g256-w4a8-unpack.md`)
+- [ ] `selective-bf16-shadow-copies` — Selective BF16 shadow copies of quantized weights for large batches (P3, quant-weights; `techniques/quant-weights/selective-bf16-shadow-copies.md`)
+- [ ] `host-sampler-candidate-truncation` — Host sampler candidate truncation (partial selection, logits within 30 T-scaled units of max, one copy per step) (P3, sampling; `techniques/sampling/host-sampler-candidate-truncation.md`)
+- [ ] `sort-free-small-k-topk-multiblock-softmax` — Sort-free small-k top-k/top-p sampler with multi-block vocabulary softmax (P3, sampling; `techniques/sampling/sort-free-small-k-topk-multiblock-softmax.md`)
+- [ ] `bounded-staging-weight-loader-low-ram` — Stream checkpoint weights through a bounded staging window on low-RAM hosts (Run:ai streamer in vLLM) (P3, serving-system; `techniques/serving-system/bounded-staging-weight-loader-low-ram.md`)
+- [ ] `chat-prompt-token-cache` — Per-piece token-id LRU cache for chat prompt encoding (P3, serving-system; `techniques/serving-system/chat-prompt-token-cache.md`)
+- [ ] `dense-weight-edit-overlay-gguf` — Weight-edit overlay GGUF carrying only changed dense tensors (P3, serving-system; `techniques/serving-system/dense-weight-edit-overlay-gguf.md`)
+- [ ] `direct-io-parallel-pread-pinned-staging-loader` — O_DIRECT / parallel pread weight loading into pinned staging buffers (no mmap) (P3, serving-system; `techniques/serving-system/direct-io-parallel-pread-pinned-staging-loader.md`)
+- [ ] `kv-state-forking-parallel-lanes` — Multi-hole infill and parallel lanes by forking KV and recurrent state (DankAttn /v1/infill, /v1/parallel) (P3, serving-system; `techniques/serving-system/kv-state-forking-parallel-lanes.md`)
+- [ ] `tokenizer-build-concurrent-with-load` — Build tokenizer and grammar tables concurrently with weight loading (P3, serving-system; `techniques/serving-system/tokenizer-build-concurrent-with-load.md`)
+- [ ] `burst-edit-predicted-outputs` — BurstEdit: predicted-output burst drafting for edits (P3, speculative; `techniques/speculative/burst-edit-predicted-outputs.md`)
+- [ ] `constant-b-adaptive-two-branch-tree-recurrent-replay` — Constant-B adaptive 2-branch speculative tree with NoPE and SMEM recurrent-state replay (P3, speculative; `techniques/speculative/constant-b-adaptive-two-branch-tree-recurrent-replay.md`)
+- [ ] `cross-request-suffix-decoding` — SuffixDecoding: cross-request suffix tree of prior outputs (P3, speculative; `techniques/speculative/cross-request-suffix-decoding.md`)
+- [ ] `cuda-graph-draft-loop` — CUDA-graph the draft model / MTP draft loop (P3, speculative; `techniques/speculative/cuda-graph-draft-loop.md`)
+- [ ] `in-graph-verify-truncation-moe-masking` — Adaptive verify truncation inside a fixed-width CUDA graph via MoE routing masking (P3, speculative; `techniques/speculative/in-graph-verify-truncation-moe-masking.md`)
+- [ ] `metal-single-cb-gpu-chained-mtp` — Single-command-buffer fused ReplaySSM commit, MTP KV ingest, and GPU-chained drafting with online-softmax confidence on Metal (P3, speculative; `techniques/speculative/metal-single-cb-gpu-chained-mtp.md`)
+- [ ] `mixed-verify-prefill-step` — Mixed step: speculative verify rows and prefill chunks in one forward (P3, speculative; `techniques/speculative/mixed-verify-prefill-step.md`)
+- [ ] `overlapped-side-stream-dflash-context-commit` — Overlapped side-stream DFlash-2 context commit inside the M=16 verify CUDA graph (P3, speculative; `techniques/speculative/overlapped-side-stream-dflash-context-commit.md`)
+- [ ] `reanchor-drafts-from-rejected-rows` — ReAnchor extra draft blocks from rejected verify rows (P3, speculative; `techniques/speculative/reanchor-drafts-from-rejected-rows.md`)
+- [ ] `retrained-mtp-head-override` — Override the native MTP head with retrained multi-step-rollout weights (P3, speculative; `techniques/speculative/retrained-mtp-head-override.md`)
+- [ ] `verify-window-by-batch-size` — Verify block width chosen by running batch size (P3, speculative; `techniques/speculative/verify-window-by-batch-size.md`)
+- [ ] `vectorized-long-block-accept-kernel` — Vectorized prefix-reduction accept/bonus kernel for wide verify blocks (P3, speculative; `techniques/speculative/vectorized-long-block-accept-kernel.md`)
+- [ ] `wide-m32-cuda-graphed-suffix-burst-edit-ze` — Confidence-gated wide M=32 CUDA-graphed SuffixDrafter verify under exact ZE / MZE (P3, speculative; `techniques/speculative/wide-m32-cuda-graphed-suffix-burst-edit-ze.md`)
+- [ ] `zero-entropy-speculation-tree-verify` — Zero Entropy Speculation (ZE exact & MZE monotone) 16-node tree over DFlash-2 lattice (P3, speculative; `techniques/speculative/zero-entropy-speculation-tree-verify.md`)
+- [ ] `zero-extra-row-in-row-branch-verify` — Zero-extra-row in-row branch verification with a Triton expected-gain gate (P3, speculative; `techniques/speculative/zero-extra-row-in-row-branch-verify.md`)
