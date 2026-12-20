@@ -4099,6 +4099,13 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int dk_per_thread = static_cast<int>(head_k_dim / BLOCK);
 
+  // Keep each four-column chain snapshot together until all reductions
+  // finish. The scalar loop otherwise issues four strided stores per key.
+#if defined(__gfx1151__) && defined(HIPENGINE_GDN_GROUPED_HEADS)
+  constexpr bool pack_snapshot = VTILE == 4 && __is_same(scalar_t, half_t);
+#else
+  constexpr bool pack_snapshot = false;
+#endif
   float ps_local[DK_MAX][VTILE];
   #pragma unroll
   for (int i = 0; i < DK_MAX; ++i) {
@@ -4167,13 +4174,25 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
         if (i < dk_per_thread && dk < head_k_dim) {
           const float new_state = ps_local[i][j] * decay + k_local[i] * k_scale * delta;
           ps_local[i][j] = new_state;
-          chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
+          if constexpr (!pack_snapshot) {
+            chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
+          }
           out_local += new_state * (q_local[i] * q_scale);
         }
       }
       const float out_red = block_all_reduce_sum(out_local, lds, tid, BLOCK);
       if (tid == 0) {
         acc_buf[(t * num_v_heads + v_head) * head_v_dim + dv_idx] = out_red;
+      }
+    }
+    if constexpr (pack_snapshot) {
+#pragma unroll
+      for (int i = 0; i < DK_MAX; ++i) {
+        const int dk = tid * dk_per_thread + i;
+        if (i < dk_per_thread && dk < head_k_dim) {
+          float* dst = chain_recurrent_state + t * state_stride + state_head_base + dk * head_v_dim + dv_base;
+          __builtin_memcpy(dst, ps_local[i], sizeof(ps_local[i]));
+        }
       }
     }
   }

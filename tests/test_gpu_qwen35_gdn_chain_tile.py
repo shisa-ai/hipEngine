@@ -15,7 +15,7 @@ from hipengine.quant.gguf import bf16_to_float32
 from scripts.gdn_chain_microbench import gdn_chain_reference
 
 
-_CASES = ((1, 64, 7), (3, 128, 8), (5, 192, 31), (2, 128, 128))
+_CASES = ((1, 64, 7), (3, 128, 8), (5, 192, 31), (2, 128, 128), (3, 128, 128), (4, 128, 128))
 
 
 @pytest.fixture(scope="module")
