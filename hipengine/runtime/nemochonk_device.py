@@ -1262,6 +1262,7 @@ class _NemochonkPrefixEntry:
     mtp_runner: Any = None
     mtp_pages: tuple[int, ...] = ()
     mtp_position: int = 0
+    visual_tags: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -1976,6 +1977,7 @@ class NemochonkDeviceRunner:
         hidden_prefix_ptr: int = 0,
         mtp_runner: Any = None,
         mtp_position: int = 0,
+        visual_tags: Sequence[int] | None = None,
     ) -> _NemochonkPrefixEntry:
         position = int(position)
         if position <= 0 or position > self.context_length:
@@ -1985,6 +1987,12 @@ class NemochonkDeviceRunner:
         token_tuple = () if tokens is None else tuple(int(token) for token in tokens)
         if token_tuple and len(token_tuple) != position:
             raise ValueError("prefix entry tokens must match its position")
+        tag_tuple = () if visual_tags is None else tuple(int(tag) for tag in visual_tags)
+        if tag_tuple:
+            if not token_tuple or len(tag_tuple) != position:
+                raise ValueError("prefix entry visual tags must match its position")
+            if any(tag < 0 or tag >= 1 << 64 for tag in tag_tuple):
+                raise ValueError("prefix entry visual tags must be uint64 values")
         hidden_prefix_ptr = int(hidden_prefix_ptr)
         if hidden_prefix_ptr < 0:
             raise ValueError("prefix hidden source pointer must be non-negative")
@@ -1993,9 +2001,11 @@ class NemochonkDeviceRunner:
             raise ValueError("prefix MTP position must be non-negative")
         if mtp_runner is not None and mtp_position > self.context_length:
             raise ValueError("prefix MTP position exceeds context length")
-        # Replace an identical token entry, and evict LRU entries beyond the cap.
+        # Replace an identical token+content entry, and evict LRU entries
+        # beyond the cap. Different images with the same placeholder token ids
+        # keep separate entries until LRU eviction.
         for existing in list(self._prefix_entries):
-            if token_tuple and existing.tokens == token_tuple:
+            if token_tuple and existing.tokens == token_tuple and existing.visual_tags == tag_tuple:
                 preserve = (
                     existing.hidden_ptr and not hidden_prefix_ptr
                 ) or (
@@ -2048,6 +2058,7 @@ class NemochonkDeviceRunner:
             mtp_runner=mtp_runner,
             mtp_pages=mtp_pages,
             mtp_position=mtp_position,
+            visual_tags=tag_tuple,
         )
         self._prefix_entries.append(entry)
         self.prefix_checkpoint_position = position
@@ -2068,6 +2079,7 @@ class NemochonkDeviceRunner:
         hidden_prefix_ptr: int = 0,
         mtp_runner: Any = None,
         mtp_position: int = 0,
+        visual_tags: Sequence[int] | None = None,
     ) -> _NemochonkPrefixEntry:
         return self._save_prefix_entry(
             tokens,
@@ -2077,6 +2089,7 @@ class NemochonkDeviceRunner:
             hidden_prefix_ptr=hidden_prefix_ptr,
             mtp_runner=mtp_runner,
             mtp_position=mtp_position,
+            visual_tags=visual_tags,
         )
 
     def match_prefix_entry(
@@ -2087,7 +2100,10 @@ class NemochonkDeviceRunner:
         require_mtp: bool = False,
         ttl_seconds: float | None = None,
         now: float | None = None,
+        prompt_visual_tags: Sequence[int] | None = None,
     ) -> _NemochonkPrefixEntry | None:
+        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
+
         prompt = tuple(int(token) for token in prompt_tokens)
         current = time.monotonic() if now is None else float(now)
         best: _NemochonkPrefixEntry | None = None
@@ -2103,6 +2119,10 @@ class NemochonkDeviceRunner:
             if require_mtp and entry.mtp_runner is None:
                 continue
             if prompt[: len(entry.tokens)] != entry.tokens:
+                continue
+            if not visual_prefix_tags_match(
+                entry.visual_tags, prompt_visual_tags, len(entry.tokens)
+            ):
                 continue
             if best is None or len(entry.tokens) > len(best.tokens):
                 best = entry
@@ -2195,14 +2215,25 @@ class NemochonkDeviceRunner:
             require_mtp=require_mtp,
         )
 
-    def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
+    def restore_prefix_checkpoint(
+        self,
+        position: int,
+        *,
+        slot: int = 0,
+        visual_tags: Sequence[int] | None = None,
+    ) -> bool:
         """Restore a saved state into one slot; returns False when unavailable."""
+
+        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
 
         position = int(position)
         if position <= 0:
             return False
         candidates = [
-            entry for entry in self._prefix_entries if entry.position == position
+            entry
+            for entry in self._prefix_entries
+            if entry.position == position
+            and visual_prefix_tags_match(entry.visual_tags, visual_tags, position)
         ]
         if not candidates:
             return False
@@ -2222,6 +2253,9 @@ class NemochonkDeviceRunner:
             ),
             "mtp_entries": sum(
                 1 for entry in self._prefix_entries if entry.mtp_runner is not None
+            ),
+            "visual_entries": sum(
+                1 for entry in self._prefix_entries if any(entry.visual_tags)
             ),
             "hits": int(self.kv_store.hits),
             "misses": int(self.kv_store.misses),

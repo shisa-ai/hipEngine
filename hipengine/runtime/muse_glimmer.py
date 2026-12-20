@@ -145,11 +145,14 @@ class MuseGlimmerResidentSession:
             raise ValueError("max_context and prefill_chunk must be positive")
         self._closed = False
         self._length = 0
-        # Token id at each cached position and how many leading positions hold
-        # text-token KV (image rows and torn writes end the reusable prefix).
+        # Token id and visual content tag at each cached position. Text rows
+        # carry tag 0; image rows carry a digest of their projected features so
+        # a different image with identical placeholder ids cannot reuse KV.
         self._history = np.zeros(self.max_context, dtype=np.int64)
+        self._history_tags = np.zeros(self.max_context, dtype=np.uint64)
         self._history_valid = 0
         self._image_overrides: dict[int, np.ndarray] | None = None
+        self._prompt_visual_tags: np.ndarray | None = None
         self._scratch: _SessionScratch | None = None
         self._prefill_fullgemm_workspace = Q6FullGemmWorkspace()
         self._kv: list[tuple[DeviceBuffer, DeviceBuffer]] = []
@@ -246,6 +249,19 @@ class MuseGlimmerResidentSession:
 
         return self._history[:min(self._history_valid, self._length)]
 
+    @property
+    def history_tags(self) -> np.ndarray:
+        """Visual content tags aligned with :attr:`history`."""
+
+        tags = getattr(self, "_history_tags", None)
+        if tags is None:
+            return np.zeros(self.history.size, dtype=np.uint64)
+        return tags[:min(self._history_valid, self._length)]
+
+    def _active_visual_tags(self) -> np.ndarray | None:
+        tags = getattr(self, "_prompt_visual_tags", None)
+        return None if tags is None else np.asarray(tags, dtype=np.uint64).reshape(-1)
+
     def reusable_prefix(self, token_ids: Sequence[int], *, limit: int | None = None) -> int:
         """Leading tokens of ``token_ids`` a prefill may resume after.
 
@@ -259,36 +275,73 @@ class MuseGlimmerResidentSession:
         position of a multimodal prompt.
         """
 
+        from hipengine.generation.multimodal_prefix import visual_prefix_common_length
+
         ids = np.asarray(token_ids, dtype=np.int64)
         cached = self.history
         bound = min(cached.size, ids.size - 1)
         if limit is not None:
             bound = min(bound, int(limit))
+        prompt_tags = self._active_visual_tags()
+        if self._image_overrides and prompt_tags is None:
+            # Legacy callers that did not supply content tags keep the
+            # truncate-at-first-image fallback.
+            bound = min(bound, min(self._image_overrides))
         if bound <= 0:
             return 0
-        mismatch = np.flatnonzero(cached[:bound] != ids[:bound])
-        common = int(mismatch[0]) if mismatch.size else bound
+        common = visual_prefix_common_length(
+            cached,
+            ids,
+            cached_tags=self.history_tags,
+            prompt_tags=prompt_tags,
+            limit=bound,
+        )
         return self.align_resume(common)
 
     def align_resume(self, tokens: int) -> int:
         return (int(tokens) // self.prefill_chunk) * self.prefill_chunk
 
     def _record_history(self, ids: np.ndarray, position_offset: int) -> None:
+        from hipengine.generation.multimodal_prefix import TEXT_VISUAL_TAG
+
         keys = position_offset + int(ids.size)
         continuous = self._history_valid >= position_offset
         self._history[position_offset:keys] = ids
+        tags = getattr(self, "_history_tags", None)
+        if tags is None:
+            tags = self._history_tags = np.zeros(self.max_context, dtype=np.uint64)
+        prompt_tags = self._active_visual_tags()
+        if prompt_tags is not None:
+            row_tags = np.full(ids.size, TEXT_VISUAL_TAG, dtype=np.uint64)
+            begin = max(position_offset, 0)
+            end = min(keys, int(prompt_tags.size))
+            if end > begin:
+                row_tags[begin - position_offset : end - position_offset] = prompt_tags[begin:end]
+            tags[position_offset:keys] = row_tags
+        else:
+            tags[position_offset:keys] = TEXT_VISUAL_TAG
         end = keys
-        if self._image_overrides:
+        if self._image_overrides and prompt_tags is None:
             hits = [p for p in self._image_overrides if position_offset <= p < keys]
             if hits:
                 end = min(hits)
         self._history_valid = end if continuous else min(self._history_valid, position_offset)
 
     def _begin_prefill(self, ids: np.ndarray, start: int) -> None:
+        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
+
         if not 0 <= start < ids.size:
             raise ValueError("prefill start must leave at least one prompt token")
         if start:
             if start > self.history.size or not np.array_equal(self.history[:start], ids[:start]):
+                raise ValueError("prefill start exceeds the cached prefix of this prompt")
+            prompt_tags = self._active_visual_tags()
+            if self._image_overrides and prompt_tags is None:
+                if start > min(self._image_overrides):
+                    raise ValueError("prefill start exceeds the cached prefix of this prompt")
+            if not visual_prefix_tags_match(
+                self.history_tags, prompt_tags, start
+            ):
                 raise ValueError("prefill start exceeds the cached prefix of this prompt")
         self._length = int(start)
         self._history_valid = min(self._history_valid, int(start))
@@ -305,23 +358,42 @@ class MuseGlimmerResidentSession:
             begin = end
 
     @contextmanager
-    def image_input(self, overrides: dict[int, np.ndarray]):
+    def image_input(
+        self,
+        overrides: dict[int, np.ndarray],
+        *,
+        visual_tags: Sequence[int] | None = None,
+    ):
         """Replace embedding rows at absolute prompt positions for one prefill.
 
         Overrides are projected F32 vision rows; they enter *before* the
         weightless embedding norm, exactly as llama.cpp's external-embedding
-        path feeds the graph (the norm applies to image rows too). Cleared on
-        exit so a later text-only request cannot inherit stale rows.
+        path feeds the graph (the norm applies to image rows too). When
+        ``visual_tags`` is supplied it carries one content tag per prompt
+        position (zero for text), letting prefix reuse cross an image span only
+        when the image content matches. Without tags the session keeps the
+        conservative truncate-at-first-image fallback. Cleared on exit so a
+        later text-only request cannot inherit stale rows.
         """
 
         self._require_open()
         if self._image_overrides is not None:
             raise RuntimeError("nested image_input spans are not supported")
+        tags = None
+        if visual_tags is not None:
+            tags = np.asarray(visual_tags, dtype=np.uint64).reshape(-1)
+            if tags.size == 0:
+                raise ValueError("visual_tags must not be empty")
+            for position in overrides:
+                if not 0 <= int(position) < tags.size or int(tags[int(position)]) == 0:
+                    raise ValueError("visual_tags must cover every image override with a nonzero tag")
         self._image_overrides = dict(overrides)
+        self._prompt_visual_tags = tags
         try:
             yield self
         finally:
             self._image_overrides = None
+            self._prompt_visual_tags = None
 
     def close(self) -> None:
         if self._closed:
@@ -1078,8 +1150,18 @@ class MuseGlimmerResidentSession:
         write_kv(Path(path), self._kv, rows, self.config.kv_dim * 2, runtime=self.runtime)
         return rows
 
-    def load_kv(self, path: Path, tokens: np.ndarray) -> None:
-        """Restore ``save_kv`` output whose positions hold ``tokens``."""
+    def load_kv(
+        self,
+        path: Path,
+        tokens: np.ndarray,
+        *,
+        visual_tags: np.ndarray | None = None,
+    ) -> None:
+        """Restore ``save_kv`` output whose positions hold ``tokens``.
+
+        ``visual_tags`` restores the content tags of a snapshot taken with
+        images; omitted or zero tags keep the conservative text-snapshot path.
+        """
 
         from hipengine.runtime.muse_glimmer_context import read_kv
 
@@ -1089,10 +1171,21 @@ class MuseGlimmerResidentSession:
             raise ValueError(
                 f"a {ids.size}-token snapshot does not fit the {self.max_context}-token cache"
             )
+        restored_tags = None
+        if visual_tags is not None:
+            restored_tags = np.asarray(visual_tags, dtype=np.uint64).reshape(-1)
+            if restored_tags.size != ids.size:
+                raise ValueError("snapshot visual tags must match its token count")
         self._length = 0
         self._history_valid = 0
         read_kv(Path(path), self._kv, ids.size, self.config.kv_dim * 2, runtime=self.runtime)
         self._history[:ids.size] = ids
+        tags = getattr(self, "_history_tags", None)
+        if tags is None:
+            tags = self._history_tags = np.zeros(self.max_context, dtype=np.uint64)
+        tags[:] = 0
+        if restored_tags is not None:
+            tags[:ids.size] = restored_tags
         self._length = self._history_valid = int(ids.size)
 
     def _forward_block(

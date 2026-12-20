@@ -7,6 +7,9 @@ tests/test_live_muse_glimmer_prefix_cache.py.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import re
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,7 +26,9 @@ def _session(max_context: int = 64, chunk: int = 8) -> MuseGlimmerResidentSessio
     s.max_context, s.prefill_chunk, s._closed = max_context, chunk, False
     s._length, s._history_valid = 0, 0
     s._history = np.zeros(max_context, dtype=np.int64)
+    s._history_tags = np.zeros(max_context, dtype=np.uint64)
     s._image_overrides = None
+    s._prompt_visual_tags = None
     return s
 
 
@@ -63,6 +68,64 @@ def test_image_rows_end_the_reusable_history() -> None:
     assert s.history.size == 12
 
 
+def test_visual_tags_reuse_matching_image_and_reject_different_image() -> None:
+    s = _session(chunk=8)
+    ids = np.arange(100, 130)
+    overrides = {pos: np.zeros(4, dtype=np.float32) for pos in range(2, 8)}
+    tags = np.zeros(ids.size, dtype=np.uint64)
+    tags[2:8] = 1234
+    with s.image_input(overrides, visual_tags=tags):
+        _write(s, ids, 0)
+    assert s.history.size == ids.size
+    # Same image, different suffix after the aligned image span: reuse the
+    # image rows and text before it.
+    same_prompt = list(ids[:12]) + [999]
+    same_tags = np.zeros(len(same_prompt), dtype=np.uint64)
+    same_tags[2:8] = 1234
+    with s.image_input(overrides, visual_tags=same_tags):
+        assert s.reusable_prefix(same_prompt) == 8
+    # Different image with identical placeholder token ids: the content tag
+    # mismatch stops reuse at the image start.
+    other_tags = np.zeros(len(same_prompt), dtype=np.uint64)
+    other_tags[2:8] = 5678
+    with s.image_input(overrides, visual_tags=other_tags):
+        assert s.reusable_prefix(same_prompt) == 0
+
+
+def test_visual_tags_allow_chunk_aligned_resume_inside_an_image() -> None:
+    s = _session(chunk=8)
+    ids = np.arange(100, 130)
+    overrides = {pos: np.zeros(4, dtype=np.float32) for pos in range(2, 12)}
+    tags = np.zeros(ids.size, dtype=np.uint64)
+    tags[2:12] = 4321
+    with s.image_input(overrides, visual_tags=tags):
+        _write(s, ids, 0)
+    prompt = list(ids[:14]) + [999]
+    prompt_tags = np.zeros(len(prompt), dtype=np.uint64)
+    prompt_tags[2:12] = 4321
+    with s.image_input(overrides, visual_tags=prompt_tags):
+        # Common prefix is 14; the chunk boundary at 8 lies inside the image,
+        # but all cached visual tags through 8 match.
+        assert s.reusable_prefix(prompt) == 8
+        s._begin_prefill(np.asarray(prompt, dtype=np.int64), 8)
+    different = np.zeros(len(prompt), dtype=np.uint64)
+    different[2:12] = 9999
+    with s.image_input(overrides, visual_tags=different):
+        with pytest.raises(ValueError, match="cached prefix"):
+            s._begin_prefill(np.asarray(prompt, dtype=np.int64), 8)
+
+
+def test_untagged_image_input_keeps_truncate_at_first_image_fallback() -> None:
+    s = _session(chunk=8)
+    ids = np.arange(100, 130)
+    overrides = {pos: np.zeros(4, dtype=np.float32) for pos in range(2, 12)}
+    with s.image_input(overrides):
+        _write(s, ids, 0)
+    assert s.history.size == 2
+    with s.image_input(overrides):
+        assert s.reusable_prefix(list(ids) + [999]) == 0
+
+
 def test_resumed_chunks_keep_the_fresh_schedule() -> None:
     s = _session(chunk=8)
     assert list(s._prefill_chunks(20, 0)) == [(0, 8), (8, 16), (16, 20)]
@@ -78,6 +141,99 @@ def test_prefill_refuses_a_start_past_the_cached_prefix() -> None:
     ids[3] = 0
     with pytest.raises(ValueError, match="cached prefix"):
         s._begin_prefill(ids, 16)
+
+
+def test_generator_multimodal_passes_visual_content_tags() -> None:
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+    from hipengine.generation.registry import (
+        FinishDetails,
+        GenerationOutput,
+        GenerationRequest,
+    )
+
+    class Tokenizer:
+        token_to_id = {
+            "<|image_start|>": 10,
+            "<|image|>": 11,
+            "<|image_end|>": 12,
+        }
+
+        def encode(self, text, *, add_special_tokens=True):
+            del add_special_tokens
+            pieces = re.split(r"(<\|image_start\|>|<\|image\|>|<\|image_end\|>)", text)
+            out = []
+            for piece in pieces:
+                if not piece:
+                    continue
+                if piece in self.token_to_id:
+                    out.append(self.token_to_id[piece])
+                else:
+                    out.extend([20] * len(piece))
+            return out
+
+    class Session:
+        def __init__(self):
+            self.visual_tags = None
+
+        @contextmanager
+        def image_input(self, overrides, *, visual_tags=None):
+            del overrides
+            self.visual_tags = visual_tags
+            yield self
+
+        def close(self):
+            pass
+
+    class Vision:
+        def encode(self, image, *, request=None):
+            del request
+            return np.full((3, 4), float(image.mean()), dtype=np.float32)
+
+    generator = object.__new__(MuseGlimmerGGUFGenerator)
+    generator._closed = False
+    generator._lock = threading.RLock()
+    generator.context_length = 64
+    generator.tokenizer = Tokenizer()
+    generator._session = Session()
+    generator._vision_runner = Vision()
+
+    def fake_generate(prepared):
+        tags = generator._session.visual_tags
+        assert tags is not None
+        nonzero = np.flatnonzero(tags)
+        assert nonzero.tolist() == [4, 5, 6]
+        assert len(set(int(tags[position]) for position in nonzero)) == 1
+        return (
+            GenerationOutput(
+                text="ok",
+                generated_token_ids=(1,),
+                finish_details=FinishDetails(reason="length"),
+                prompt_tokens=len(prepared.prompts[0]),
+            ),
+        )
+
+    generator.generate_detailed = fake_generate
+    request = GenerationRequest(
+        prompts=("hi <|patch|> bye",),
+        max_tokens=1,
+        temperature=0.0,
+        top_p=1.0,
+        ignore_eos=True,
+    )
+    red = np.zeros((4, 4, 3), dtype=np.uint8)
+    blue = np.full((4, 4, 3), 255, dtype=np.uint8)
+    generator.generate_multimodal_detailed(
+        "hi <|patch|> bye", {"items": [{"type": "image", "data": red}]}, request
+    )
+    red_tag = int(generator._session.visual_tags[4])
+    generator.generate_multimodal_detailed(
+        "hi <|patch|> bye", {"items": [{"type": "image", "data": red}]}, request
+    )
+    assert int(generator._session.visual_tags[4]) == red_tag
+    generator.generate_multimodal_detailed(
+        "hi <|patch|> bye", {"items": [{"type": "image", "data": blue}]}, request
+    )
+    assert int(generator._session.visual_tags[4]) != red_tag
 
 
 def test_snapshot_metadata_round_trip(tmp_path) -> None:

@@ -227,9 +227,7 @@ class MuseGlimmerGGUFGenerator:
 
         if self._prefix_cache_mode == "off":
             return 0
-        overrides = session._image_overrides
-        limit = min(overrides) if overrides else None
-        return session.reusable_prefix(prompt_ids, limit=limit)
+        return session.reusable_prefix(prompt_ids)
 
     def save_context(self, directory: str | Path) -> int:
         """Write the cached context (target KV, plus drafter KV when it holds
@@ -249,12 +247,18 @@ class MuseGlimmerGGUFGenerator:
             if callable(saver):
                 drafter_rows = int(saver(out / "drafter.kv", tokens))
             model = Path(self.model_path)
+            visual_tags = [
+                [index, int(tag)]
+                for index, tag in enumerate(session.history_tags.tolist())
+                if int(tag) != 0
+            ]
             write_meta(out, {
                 "tokens": int(tokens.size),
                 "target": session.kv_geometry,
                 "drafter_tokens": drafter_rows,
                 "drafter_kv_start": getattr(self._speculative_provider, "draft_kv_start", 0) if drafter_rows else 0,
                 "model": {"name": model.name, "bytes": model.stat().st_size},
+                "visual_tags": visual_tags,
             }, tokens)
             return int(tokens.size)
 
@@ -284,7 +288,21 @@ class MuseGlimmerGGUFGenerator:
                     "context snapshot %s was taken from %s (%s bytes); loading it into %s",
                     src, recorded.get("name"), recorded.get("bytes"), model.name,
                 )
-            session.load_kv(src / "target.kv", tokens)
+            visual_tags = None
+            recorded_tags = meta.get("visual_tags")
+            if recorded_tags:
+                visual_tags = np.zeros(tokens.size, dtype=np.uint64)
+                for item in recorded_tags:
+                    if (
+                        not isinstance(item, (list, tuple))
+                        or len(item) != 2
+                    ):
+                        raise ValueError("snapshot visual_tags entries must be [position, tag]")
+                    position, tag = int(item[0]), int(item[1])
+                    if not 0 <= position < tokens.size or tag <= 0:
+                        raise ValueError("snapshot visual_tags entry is out of range")
+                    visual_tags[position] = np.uint64(tag)
+            session.load_kv(src / "target.kv", tokens, visual_tags=visual_tags)
             drafter_rows = int(meta.get("drafter_tokens") or 0)
             loader = getattr(self._speculative_provider, "load_draft_context", None)
             if callable(loader):
@@ -519,6 +537,10 @@ class MuseGlimmerGGUFGenerator:
             muse_glimmer_image_prompt,
             muse_glimmer_media_images,
         )
+        from hipengine.generation.multimodal_prefix import (
+            visual_content_tags,
+            visual_tags_from_ranges,
+        )
 
         self._validate_request(request)
         if len(request.prompts) != 1:
@@ -536,7 +558,12 @@ class MuseGlimmerGGUFGenerator:
             prepared = replace(request, prompts=(ids,))
             session = self._ensure_session()
             overrides = muse_glimmer_embedding_overrides(features, spans)
-            with session.image_input(overrides):
+            visual_tags = visual_tags_from_ranges(
+                len(ids),
+                spans,
+                visual_content_tags(features, namespace="muse-glimmer-v1"),
+            )
+            with session.image_input(overrides, visual_tags=visual_tags):
                 result = self.generate_detailed(prepared)[0]
             return replace(result, prompt_tokens=len(ids))
 

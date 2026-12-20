@@ -1022,6 +1022,30 @@ def test_device_prefix_checkpoint_restore_matches_prefix(tmp_path: Path):
         weights.free()
 
 
+def test_device_prefix_checkpoint_filters_visual_content_tags(tmp_path: Path):
+    spec, _host, weights, runner = _build_runner(tmp_path, "M-M*E", context_length=32)
+    try:
+        tokens = list(range(5, 17))
+        tags = tuple(42 if index == 2 else 0 for index in range(8))
+        other = tuple(43 if index == 2 else 0 for index in range(8))
+        runner.reset()
+        runner.forward(tokens[:8], compute_logits=True)
+        runner.save_prefix_tokens(
+            tokens[:8], 8, visual_tags=tags
+        )
+        assert not runner.restore_prefix_checkpoint(8, visual_tags=other)
+        assert runner.restore_prefix_checkpoint(8, visual_tags=tags)
+        assert runner.match_prefix_entry(
+            tokens, prompt_visual_tags=tags + (0, 0, 0, 0)
+        ) is not None
+        assert runner.match_prefix_entry(
+            tokens, prompt_visual_tags=other + (0, 0, 0, 0)
+        ) is None
+    finally:
+        runner.close()
+        weights.free()
+
+
 def test_generator_resident_session_reuses_prefill_checkpoint(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.registry import GenerationRequest
@@ -5117,6 +5141,85 @@ def test_generator_multimodal_tiny_injects_image_and_matches_count(tmp_path: Pat
         assert generator._prefix_checkpoint_tokens == ()
         assert generator._prefix_checkpoint_key is None
     finally:
+        generator.close()
+
+
+def test_generator_multimodal_prefix_reuses_image_and_rejects_different_image(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.nemochonk_multimodal import (
+        NEMOCHONK_IMAGE_MARKER,
+        preprocess_nemochonk_image,
+    )
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_vision=True, vocab_size=1256, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    index = load_weight_index(path)
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=128,
+        )
+
+    red = np.zeros((8, 8, 3), dtype=np.uint8)
+    red[..., 0] = 255
+    blue = np.zeros((8, 8, 3), dtype=np.uint8)
+    blue[..., 2] = 255
+    text = "Describe the image in detail. " * 2
+    prompt_a = make_generator().render_chat_prompt(
+        [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + text}]
+    )
+    prompt_b = make_generator().render_chat_prompt(
+        [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + text + " Extra suffix."}]
+    )
+    generator = make_generator()
+    fresh = make_generator()
+    try:
+        runner = generator._ensure_runner()
+        runner.max_tokens = 8
+        vision_config = generator.spec.vision
+        assert vision_config is not None
+        grid = preprocess_nemochonk_image(red, vision_config).grid
+        ids, spans = generator._multimodal_prompt_ids(prompt_a, [grid])
+        image_end = max(spans[0]) + 1
+        assert len(ids) > image_end + 8
+
+        def request_for(prompt: str) -> GenerationRequest:
+            return GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=2,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+
+        red_media = {"items": [{"type": "image", "data": red}]}
+        blue_media = {"items": [{"type": "image", "data": blue}]}
+        first = generator.generate_multimodal_detailed(prompt_a, red_media, request_for(prompt_a))
+        assert first.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+        obs = runner.prefix_cache_observability()
+        assert obs["entries"] >= 1
+        assert obs["visual_entries"] >= 1
+
+        same_image = generator.generate_multimodal_detailed(prompt_b, red_media, request_for(prompt_b))
+        reused = same_image.telemetry.diagnostics["prefix_cache"]["reused_tokens"]
+        assert reused >= image_end
+        fresh_same = fresh.generate_multimodal_detailed(prompt_b, red_media, request_for(prompt_b))
+        assert same_image.generated_token_ids == fresh_same.generated_token_ids
+
+        different_image = generator.generate_multimodal_detailed(prompt_b, blue_media, request_for(prompt_b))
+        assert different_image.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+        fresh_different = fresh.generate_multimodal_detailed(prompt_b, blue_media, request_for(prompt_b))
+        assert different_image.generated_token_ids == fresh_different.generated_token_ids
+    finally:
+        fresh.close()
         generator.close()
 
 

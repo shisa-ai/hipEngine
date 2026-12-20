@@ -277,6 +277,9 @@ class NemochonkGenerator:
     )
     _prefix_checkpoint_key: str | None = field(default=None, init=False, repr=False)
     _prefix_checkpoint_at: float | None = field(default=None, init=False, repr=False)
+    _prefix_checkpoint_visual_tags: tuple[int, ...] = field(
+        default_factory=tuple, init=False, repr=False
+    )
     _grammar_tokenizer: Any | None = field(default=None, init=False, repr=False)
 
     chat_tool_parser: MistralV15ToolParser = field(
@@ -520,6 +523,7 @@ class NemochonkGenerator:
             self._prefix_checkpoint_tokens = ()
             self._prefix_checkpoint_key = None
             self._prefix_checkpoint_at = None
+            self._prefix_checkpoint_visual_tags = ()
             if self._runner is not None:
                 self._runner.clear_prefix_checkpoint()
 
@@ -886,19 +890,29 @@ class NemochonkGenerator:
             vision = self._ensure_vision_runner()
             features = [vision.encode(item, request=request) for item in images]
             overrides = nemochonk_embedding_overrides(features, spans)
+            from hipengine.generation.multimodal_prefix import (
+                visual_content_tags,
+                visual_tags_from_positions,
+            )
+
+            visual_tags = visual_tags_from_positions(
+                len(ids),
+                spans,
+                visual_content_tags(features, namespace="nemochonk-v1"),
+            )
             runner = self._ensure_runner()
-            runner.clear_prefix_checkpoint()
-            self._prefix_checkpoint_tokens = ()
-            self._prefix_checkpoint_key = None
-            self._prefix_checkpoint_at = None
+            reuse_tokens = self._prefix_reuse_tokens(
+                runner, request, ids, prompt_visual_tags=visual_tags
+            )
             prepared = replace(request, prompts=(ids,))
             result = self._generate_row(
                 runner,
                 prepared,
                 0,
                 ids,
-                reuse_tokens=0,
+                reuse_tokens=reuse_tokens,
                 embedding_overrides=overrides,
+                visual_tags=visual_tags,
             )
             return replace(result, prompt_tokens=len(ids))
 
@@ -974,14 +988,32 @@ class NemochonkGenerator:
         runner: NemochonkDeviceRunner,
         request: GenerationRequest,
         prompt_ids: Sequence[int],
+        *,
+        prompt_visual_tags: Sequence[int] | None = None,
     ) -> int:
+        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
+
         if self._prefix_cache_mode == "off":
             return 0
         key = request.resident_session_key
+        if key is None:
+            if prompt_visual_tags is None:
+                return 0
+            entry = runner.match_prefix_entry(
+                prompt_ids,
+                prompt_visual_tags=prompt_visual_tags,
+                ttl_seconds=_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS,
+            )
+            if entry is None or not runner.restore_prefix_entry(entry):
+                return 0
+            self._prefix_checkpoint_tokens = entry.tokens
+            self._prefix_checkpoint_key = None
+            self._prefix_checkpoint_visual_tags = entry.visual_tags
+            self._prefix_checkpoint_at = time.monotonic()
+            return len(entry.tokens)
         tokens = self._prefix_checkpoint_tokens
         if (
-            key is None
-            or self._prefix_checkpoint_key != str(key)
+            self._prefix_checkpoint_key != str(key)
             or not tokens
             or self._prefix_checkpoint_at is None
             or time.monotonic() - self._prefix_checkpoint_at
@@ -992,7 +1024,13 @@ class NemochonkGenerator:
             return 0
         if tuple(int(token) for token in prompt_ids[: len(tokens)]) != tokens:
             return 0
-        if not runner.restore_prefix_checkpoint(len(tokens)):
+        if not visual_prefix_tags_match(
+            self._prefix_checkpoint_visual_tags, prompt_visual_tags, len(tokens)
+        ):
+            return 0
+        if not runner.restore_prefix_checkpoint(
+            len(tokens), visual_tags=prompt_visual_tags
+        ):
             return 0
         return len(tokens)
 
@@ -1001,12 +1039,17 @@ class NemochonkGenerator:
         runner: NemochonkDeviceRunner,
         request: GenerationRequest,
         prompt_ids: Sequence[int],
+        *,
+        visual_tags: Sequence[int] | None = None,
     ) -> None:
         key = request.resident_session_key
+        if self._prefix_cache_mode == "off":
+            return
+        if key is None and visual_tags is None:
+            return
         if (
-            self._prefix_cache_mode == "off"
-            or key is None
-            or request.resident_session_cache_action
+            key is not None
+            and request.resident_session_cache_action
             not in _SAFE_RESIDENT_CACHE_ACTIONS
         ):
             return
@@ -1017,10 +1060,22 @@ class NemochonkGenerator:
         if position > len(prompt_tuple):
             return
         tokens = prompt_tuple[:position]
-        runner.save_prefix_checkpoint(position)
+        prompt_tags = None
+        if visual_tags is not None:
+            tag_array = np.asarray(visual_tags, dtype=np.uint64).reshape(-1)
+            if tag_array.size < position:
+                raise ValueError("visual tags do not cover the prefix checkpoint position")
+            prompt_tags = tuple(int(tag) for tag in tag_array[:position])
+        runner.save_prefix_tokens(
+            tokens,
+            position,
+            key=None if key is None else str(key),
+            visual_tags=prompt_tags,
+        )
         self._prefix_checkpoint_tokens = tokens
-        self._prefix_checkpoint_key = str(key)
+        self._prefix_checkpoint_key = None if key is None else str(key)
         self._prefix_checkpoint_at = time.monotonic()
+        self._prefix_checkpoint_visual_tags = () if prompt_tags is None else prompt_tags
 
     def _prefill(
         self,
@@ -1030,6 +1085,7 @@ class NemochonkGenerator:
         reuse_tokens: int = 0,
         request: GenerationRequest | None = None,
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        visual_tags: Sequence[int] | None = None,
     ) -> np.ndarray:
         start = int(reuse_tokens)
         if start:
@@ -1047,8 +1103,12 @@ class NemochonkGenerator:
                 compute_logits=last,
                 embedding_overrides=embedding_overrides,
             )
-            if request is not None and embedding_overrides is None:
-                self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
+            if request is not None and (
+                embedding_overrides is None or visual_tags is not None
+            ):
+                self._maybe_save_prefix_checkpoint(
+                    runner, request, prompt_ids, visual_tags=visual_tags
+                )
             if last:
                 logits = result
         if logits is None:
@@ -1623,6 +1683,7 @@ class NemochonkGenerator:
         *,
         reuse_tokens: int = 0,
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        visual_tags: Sequence[int] | None = None,
     ) -> GenerationOutput:
         """Pure greedy AR path keeping logits on device for GPU argmax."""
 
@@ -1644,8 +1705,10 @@ class NemochonkGenerator:
                 embedding_overrides=embedding_overrides,
                 argmax_only=last,
             )
-            if embedding_overrides is None:
-                self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
+            if embedding_overrides is None or visual_tags is not None:
+                self._maybe_save_prefix_checkpoint(
+                    runner, request, prompt_ids, visual_tags=visual_tags
+                )
         if logits_ptr == 0:
             raise RuntimeError("the NemoChonk prompt pass returned no logits")
         state = RowSamplingState(
@@ -1718,6 +1781,7 @@ class NemochonkGenerator:
         *,
         reuse_tokens: int = 0,
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        visual_tags: Sequence[int] | None = None,
     ) -> GenerationOutput:
         if _greedy_device_path_allowed(request):
             return self._generate_row_greedy_gpu(
@@ -1727,6 +1791,7 @@ class NemochonkGenerator:
                 prompt_ids,
                 reuse_tokens=reuse_tokens,
                 embedding_overrides=embedding_overrides,
+                visual_tags=visual_tags,
             )
         started = time.perf_counter()
         row_logits = self._prefill(
@@ -1735,6 +1800,7 @@ class NemochonkGenerator:
             reuse_tokens=reuse_tokens,
             request=request,
             embedding_overrides=embedding_overrides,
+            visual_tags=visual_tags,
         )
         state = self._row_sampling_state(request, prompt_ids, row_index)
         grammar = self._grammar_session(request)
