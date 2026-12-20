@@ -19,7 +19,12 @@ Rates are medians across four prompt categories with one warmup and three
 measurements each. The timing boundaries differ by model. Use the whole-call
 times in the [release data](results/2026-12-20-gfx1151-release/rates.json)
 ([method and scripts](results/2026-12-20-gfx1151-release/README.md))
-for end-to-end latency. The earlier comparisons below keep their original
+for end-to-end latency.
+
+[PARO MTP on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
+used a separate streaming test. With two candidates, pooled decode rose from
+67.71 to 70.68 tok/s and whole-call throughput from 64.88 to 66.27 tok/s.
+Median time to first token rose from 96 to 131 ms. The earlier comparisons below keep their original
 hosts and protocols. They are not controlled comparisons with this release.
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
@@ -683,7 +688,7 @@ October 23 resident eager medians: repeated token 9707, 128 greedy decode steps,
 
 All 90 serial/native next-token comparisons and 11 repeated public eager cases pass. Graph timings are excluded after output mismatches. [Resident protocol, commands and evidence](results/2026-10-23-gfx1151-paro-refresh/README.md) · [Independent quantization quality](#current-qwen36-35b-quantization-quality).
 
-The [October 24 AR/MTP retest](results/2026-10-24-gfx1151-paro-mtp-retest/NOTES.md) measured natural-suite decode 67.54 → 64.32 tok/s and whole-call 63.43 → 58.59 tok/s, with 88.42% acceptance. All 588 calls repeat within arm; AR/MTP IDs match on 12/21 cases, not all. The README pairs this historical MTP rate with December’s plain generation rate. Use the October pair here to compare decoding modes.
+The [October one-candidate retest](results/2026-10-24-gfx1151-paro-mtp-retest/NOTES.md) measured 67.54 → 64.32 tok/s decode, 63.43 → 58.59 whole-call and 88.42% acceptance. IDs matched across modes on 12/21 cases.
 
 **Cache-only MTP prompt priming:** On the same model/host, BF16 KV, one request/candidate and 128 greedy EOS-ignored outputs, historical rows compute KV only. The full 18-prompt category/heldout suite plus 512/1K/4K controls preserves IDs and acceptance across 294 calls. Natural median first-token latency falls 0.215 → 0.181 s; 4K falls 22.304 → 6.021 s. Pooled decode is unchanged at 64.47 tok/s; whole-call throughput improves 58.55 → 59.47 tok/s (+1.57%). [All length results, commands and interrupted-confirmation accounting](results/2026-10-24-gfx1151-paro-cache-only/NOTES.md) · [Summary](results/2026-10-24-gfx1151-paro-cache-only/summary.json).
 
@@ -737,7 +742,7 @@ using matched runs in the benchmark report, not adjacent columns.
 | --- | --- | ---: | ---: | ---: |
 | Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | — |
 | Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | 64.3 |
+| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
 | Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 80.1 |
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **22.4** |
 | Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **28.9** |
