@@ -3788,6 +3788,30 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_fp16_kernel(
     int64_t tokens,
     int64_t num_v_heads,
     int64_t head_v_dim) {
+#if defined(__gfx1151__)
+  if (head_v_dim == 128) {
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const int64_t base = (static_cast<int64_t>(blockIdx.x) * num_v_heads + blockIdx.y) * 128;
+    // Match the shared-memory tree, including rounding each square before addition.
+    float x[4], square[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      x[i] = recurrent[base + lane + 32 * i];
+      asm("v_mul_f32_e32 %0, %1, %1" : "=v"(square[i]) : "v"(x[i]));
+    }
+    float sum = (square[0] + square[2]) + (square[1] + square[3]);
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) sum += __shfl_down(sum, stride, 32);
+    const float inv = rsqrtf(__shfl(sum, 0, 32) / 128.0f + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = lane + 32 * i;
+      out[base + idx] = static_cast<half_t>(x[i] * inv * norm_weight[idx] * silu_f32(static_cast<float>(gate[base + idx])));
+    }
+    return;
+  }
+#endif
   extern __shared__ float partial[];
   const int64_t token = blockIdx.x;
   const int64_t v_head = blockIdx.y;
