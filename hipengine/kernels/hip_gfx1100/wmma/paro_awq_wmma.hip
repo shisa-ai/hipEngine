@@ -103,7 +103,11 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   const bool second = pair_tiles && tile_row_in_expert + 16 < expert_count;
   float8_t acc_next = {};
 
+  // Matching full tiles can consume the same activation fragments twice.
+  const bool twin = pair_tiles && out_packed_a == out_packed_b && !(out_packed_a & 1);
   const bool use_b = col_start >= out_features_a;
+  if (twin && use_b) return;
+  float8_t up = {}, up_next = {};
   const int64_t local_col_start = use_b ? (col_start - out_features_a) : col_start;
   const int64_t local_out_packed = use_b ? out_packed_b : out_packed_a;
   const int64_t local_out_features = local_out_packed * 8;
@@ -139,6 +143,12 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
       const uint32_t pz = static_cast<uint32_t>(expert_qz[g * local_out_packed + out_pack]);
       zp_int = static_cast<int>((pz >> shift) & 0xF);
     }
+    half_t up_sc = 0, up_zp = 0;
+    if (twin) {
+      up_sc = scales_b[expert_id * es_stride + g * local_out_features + out_col];
+      const uint32_t z = qzeros_b[expert_id * ez_stride + g * local_out_packed + out_pack];
+      up_zp = (half_t)(-static_cast<int>((z >> shift) & 15)) * up_sc;
+    }
     const _Float16 sc_h = (_Float16)sc_f;
     const _Float16 zp_h = (_Float16)(float)(-zp_int) * sc_h;
     for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
@@ -166,6 +176,16 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
       }
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
+      half16_t up_reg;
+      if (twin) {
+        const int32_t* src = qweight_b_t + expert_id * ew_stride + out_pack * in_features + k_base;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const uint32_t word = src[i];
+          up_reg[i] = up_sc * (half_t)((word >> shift) & 15) + up_zp;
+        }
+        up = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, up_reg, up);
+      }
       if (second) {
         half16_t next = {};
         if (local_row + 16 < expert_count) {
@@ -174,6 +194,7 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
           for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
         }
         acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
+        if (twin) up_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, up_reg, up_next);
       }
     }
   }
@@ -187,9 +208,12 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
       if (local_out_row < expert_count) {
         const int64_t compact_out_row = compact_base + local_out_row;
         if (compact_out_row < compact_rows) {
-          out[compact_out_row * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc[j]);
+          const int64_t dst = compact_out_row * out_features_total + global_out_col;
+          out[dst] = float_to_scalar<scalar_t>(acc[j]);
+          if (twin) out[dst + out_features_a] = float_to_scalar<scalar_t>(up[j]);
           if (second && local_out_row + 16 < expert_count && compact_out_row + 16 < compact_rows) {
-            out[(compact_out_row + 16) * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc_next[j]);
+            out[dst + 16 * out_features_total] = float_to_scalar<scalar_t>(acc_next[j]);
+            if (twin) out[dst + 16 * out_features_total + out_features_a] = float_to_scalar<scalar_t>(up_next[j]);
           }
         }
       }

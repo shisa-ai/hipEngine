@@ -7,8 +7,8 @@ from hipengine.kernels.hip_gfx1100.wmma import paro_awq_wmma as wmma
 
 
 @pytest.mark.parametrize('width,group', [(512, 128), (2048, 128), (256, 64), (512, 256)])
-@pytest.mark.parametrize('dual', [True, False])
-def test_compact_projection(hip_test_target_arch, width, group, dual):
+@pytest.mark.parametrize('dual,equal', [(True, False), (True, True), (False, False)])
+def test_compact_projection(hip_test_target_arch, width, group, dual, equal):
     from hipengine.kernels.backends import hip_target_arch_environment
     from hipengine.core.hip import get_hip_runtime
 
@@ -35,7 +35,7 @@ def test_compact_projection(hip_test_target_arch, width, group, dual):
 
     try:
         args = [upload(a) for a in (x, starts, padded, tiles)]
-        packs = [4, 6] if dual else [5]
+        packs = [4, 4 if equal else 6] if dual else [5]
         refs = []
         for pack in packs:
             w = rng.integers(2**32, size=(4, pack, width), dtype=np.uint32)
