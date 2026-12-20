@@ -2863,7 +2863,8 @@ class Qwen35ParoDecodeState:
                 raise ValueError("AOTriton query BF16 output must match full-attention query shape")
         prefix = f"layers.{self.layer_weights.layer_id}.self_attn"
         qwen_rotary_library = _library_for(library, "qwen_rotary")
-        if tokens == 1:
+        # The scalar kernel writes FP32 even for a one-row packed tail.
+        if tokens == 1 and query_bf16_out is None:
             qwen35_head_rmsnorm_partial_rotary_position_f32_bf16(
                 scratch.query_raw.ptr,
                 scratch.key_raw.ptr,
