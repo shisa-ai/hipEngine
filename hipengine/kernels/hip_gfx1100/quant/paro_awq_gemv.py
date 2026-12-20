@@ -178,12 +178,6 @@ _SYMBOL_SELECTED_TRANSPOSED_SILU_ROTATE_STAGED_KEYED_FP16 = "hipengine_gemv_awq_
 _ALLOWED_THREADS = {64, 128}
 
 
-def _dual_prefill_flags() -> tuple[str, ...]:
-    if os.environ.get("HIPENGINE_HIP_ARCH", "").strip() == "gfx1151":
-        return ("-DHIPENGINE_PARO_DUAL_TOKEN_TILE=64",)
-    return ()
-
-
 def plan_paro_awq_gemv_build(
     *,
     cache_root: str | Path | None = None,
@@ -197,7 +191,6 @@ def plan_paro_awq_gemv_build(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
-        extra_flags=_dual_prefill_flags(),
     )
 
 
@@ -217,7 +210,6 @@ def build_paro_awq_gemv(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
-        extra_flags=_dual_prefill_flags(),
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
@@ -3189,8 +3181,7 @@ def _launch_fusedw4_prefill_dual_fp16(
     if tile_m is None:
         tile_m = _default_fusedw4_tile_m(rows, max(out_packed_a, out_packed_b))
     if tile_n is None:
-        # Let the compiled target select its token tile; explicit sizes stay pinned.
-        tile_n = 0
+        tile_n = 32 if rows >= 32 else 16
     library = library or build_paro_awq_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(library, symbol, _ARGTYPES_FUSEDW4_PREFILL_DUAL, ctypes.c_int)

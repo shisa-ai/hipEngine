@@ -240,13 +240,6 @@ def test_paro_awq_gemv_build_plan_is_dry_run_safe(tmp_path) -> None:
     assert not artifact.cache_dir.exists()
 
 
-@pytest.mark.parametrize("arch", ["gfx1100", "gfx1151"])
-def test_dual_prefill_tile_is_bound_at_build(monkeypatch, arch, tmp_path):
-    monkeypatch.setenv("HIPENGINE_HIP_ARCH", arch)
-    plan = plan_paro_awq_gemv_build(cache_root=tmp_path, compiler_version="test")
-    assert ("-DHIPENGINE_PARO_DUAL_TOKEN_TILE=64" in plan.flags) == (arch == "gfx1151")
-
-
 def test_paro_awq_gemv_wrappers_validate_before_gpu_load() -> None:
     with pytest.raises(ValueError, match="rows must be positive"):
         gemv_awq_pack8_strided_bf16(0, 0, 0, 0, 0, 0, 16, 1, 8)
