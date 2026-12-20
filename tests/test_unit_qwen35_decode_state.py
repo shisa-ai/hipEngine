@@ -3006,6 +3006,10 @@ def test_qwen35_decode_state_runs_grouped_moe_fp16_paro_w4_shared_then_combine(m
         "shared_single_gemv",
         "shared_combine_batch",
     ]
+    # The shared rotation precedes routing expansion: two tokens, not 16 lanes.
+    assert calls[1][1][:2] == (hidden.ptr, scratch.packed_gate_up_input.ptr)
+    assert calls[1][1][5] == 2
+    assert calls[2][1][0] == scratch.packed_hidden.ptr
     # Small grouped FP16 decode must match the selected-c1 GEMV reduction
     # geometry; the wrapper's 128-thread default changes a few FP16 bits.
     assert calls[2][2]["threads"] == 64

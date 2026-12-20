@@ -9334,22 +9334,17 @@ class Qwen35ParoDecodeState:
         cfg = self.config
         top_k = cfg.num_experts_per_tok
         self.route_moe_topk_shared_fp16(hidden, scratch, tokens=tokens, library=library, stream=stream)
-        total_lanes = self._prepare_grouped_moe_prefill_metadata(
-            hidden,
-            scratch,
-            tokens=tokens,
-            library=library,
-            stream=stream,
-        )
+        # All routed experts share this rotation. Rotate each token once, then
+        # let scatter copy the result into each selected expert's compact row.
         prefix = f"layers.{self.layer_weights.layer_id}.mlp.experts"
         gate_up_pairs = self.tensor(f"{prefix}.gate_up_weight_pairs")
         paro_rotate1_fp16(
-            scratch.packed_hidden.ptr,
+            hidden.ptr,
             scratch.packed_gate_up_input.ptr,
             gate_up_pairs.ptr,
             self.tensor(f"{prefix}.gate_up_weight_theta").ptr,
             self.tensor(f"{prefix}.gate_up_weight_channel_scales").ptr,
-            total_lanes,
+            tokens,
             cfg.hidden_size,
             group_size,
             _rotation_krot(gate_up_pairs),
@@ -9363,10 +9358,17 @@ class Qwen35ParoDecodeState:
         up_qweight = self.tensor(f"{prefix}.stacked_up_qweight_pack8_decode")
         up_qzeros = self.tensor(f"{prefix}.stacked_up_qzeros")
         up_scales = self.tensor(f"{prefix}.stacked_up_scales")
+        total_lanes = self._prepare_grouped_moe_prefill_metadata(
+            scratch.packed_gate_up_input,
+            scratch,
+            tokens=tokens,
+            library=library,
+            stream=stream,
+        )
         use_decode_gemv = tokens <= 8
         if use_decode_gemv:
             gemv_awq_selected_dual_pack8_transposed_fp16(
-                scratch.packed_gate_up_input.ptr,
+                scratch.packed_hidden.ptr,
                 scratch.sorted_experts.ptr,
                 gate_qweight.ptr,
                 gate_qzeros.ptr,
@@ -9390,7 +9392,7 @@ class Qwen35ParoDecodeState:
         else:
             wmma_total_rows = scratch.tile_expert.numel * 16
             gemm_awq_selected_dual_pack8_wmma_compact_fp16(
-                scratch.packed_gate_up_input.ptr,
+                scratch.packed_hidden.ptr,
                 scratch.expert_start.ptr,
                 scratch.wmma_expert_start.ptr,
                 scratch.tile_expert.ptr,
