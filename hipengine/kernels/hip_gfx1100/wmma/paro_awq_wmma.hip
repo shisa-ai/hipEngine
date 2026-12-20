@@ -161,60 +161,63 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     }
     const _Float16 sc_h = (_Float16)sc_f;
     const _Float16 zp_h = (_Float16)(float)(-zp_int) * sc_h;
-    for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
-      const int64_t k_base = g * group_size + kt * 16;
-      half16_t a_reg;
+    constexpr int fragments = waves == 4 ? 4 : 1;
+    for (int64_t slab = 0; slab < k_tiles_per_group; slab += fragments) {
+      const int64_t slab_base = g * group_size + slab * 16;
       if constexpr (waves == 4) {
         // One 32x64 slab feeds all four waves, as in GGUF pair32_nwave.
-        if ((kt & 3) == 0) {
-          const int r = threadIdx.x >> 2;
-          const int k = threadIdx.x & 3;
-          const int64_t row = tile_row_in_expert + r;
-          half16_t frag = {};
-          if (row < expert_count) {
-            const auto* src = x + (compact_base + row) * in_features + k_base + k * 16;
-            __builtin_memcpy(&frag, src, sizeof(frag));
-          }
-          staged[k * 32 + r] = frag;
-          __syncthreads();
+        const int r = threadIdx.x >> 2;
+        const int k = threadIdx.x & 3;
+        const int64_t row = tile_row_in_expert + r;
+        half16_t frag = {};
+        if (row < expert_count) {
+          const auto* src = x + (compact_base + row) * in_features + slab_base + k * 16;
+          __builtin_memcpy(&frag, src, sizeof(frag));
         }
-        a_reg = staged[(kt & 3) * 32 + t_row_in_tile];
-      } else if (valid_row) {
-        const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
-#pragma unroll
-        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
-      } else {
-#pragma unroll
-        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
+        staged[k * 32 + r] = frag;
+        __syncthreads();
       }
-      half16_t b_reg;
-      if (out_col < local_out_features) {
-        const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
 #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
-          const int w_int = static_cast<int>((pw >> shift) & 0xF);
-          b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
-        }
-      } else {
-#pragma unroll
-        for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
-      }
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
-      if (second) {
-        half16_t next = {};
+      for (int frag = 0; frag < fragments; ++frag) {
+        const int64_t k_base = slab_base + frag * 16;
+        half16_t a_reg;
         if constexpr (waves == 4) {
-          next = staged[(kt & 3) * 32 + 16 + t_row_in_tile];
-        } else if (local_row + 16 < expert_count) {
-          const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
+          a_reg = staged[frag * 32 + t_row_in_tile];
+        } else if (valid_row) {
+          const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
 #pragma unroll
-          for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
+          for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
         }
-        acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
+        half16_t b_reg;
+        if (out_col < local_out_features) {
+          const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
+#pragma unroll
+          for (int i = 0; i < 16; i++) {
+            const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
+            const int w_int = static_cast<int>((pw >> shift) & 0xF);
+            b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
+        if (second) {
+          half16_t next = {};
+          if constexpr (waves == 4) {
+            next = staged[frag * 32 + 16 + t_row_in_tile];
+          } else if (local_row + 16 < expert_count) {
+            const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
+          }
+          acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
+        }
       }
-      if constexpr (waves == 4) {
-        if ((kt & 3) == 3) __syncthreads();
-      }
+      if constexpr (waves == 4) __syncthreads();
     }
   }
 
