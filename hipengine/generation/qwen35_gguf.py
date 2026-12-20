@@ -14142,6 +14142,19 @@ def make_qwen35_gguf_bringup_generator(
     )
 
 
+def _q4_k_m_single_request_chunk(backend: str, weight_index: GGUFModelInfo) -> int | None:
+    single_chunk = backend_package_capability(
+        backend, "GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS", 0,
+    )
+    overrides = backend_package_capability(
+        backend, "GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY", {},
+    )
+    if overrides and isinstance(weight_index, GGUFModelInfo):
+        geometry = GGUFModelGeometry.from_config(qwen35_gguf_config_from_metadata(weight_index))
+        single_chunk = overrides.get(geometry, single_chunk)
+    return int(single_chunk) or None
+
+
 def make_qwen35_gguf_q4_k_m_generator_gfx1100(
     *,
     model_path: str | Path,
@@ -14166,6 +14179,7 @@ def make_qwen35_gguf_q4_k_m_generator_gfx1100(
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend=backend,
+        single_request_max_prefill_chunk_tokens=_q4_k_m_single_request_chunk(backend, weight_index),
         engine_loop_config_defaults={
             "prefill_decode_policy": backend_package_capability(
                 backend,
@@ -14252,15 +14266,6 @@ def make_qwen35_gguf_q4_k_m_generator_gfx1151(
     """Create the gfx1151 Q4_K_M generator with F4-retained loop defaults."""
 
     backend = "hip_gfx1151"
-    single_chunk = backend_package_capability(
-        backend, "GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS", 0,
-    )
-    overrides = backend_package_capability(
-        backend, "GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY", {},
-    )
-    if overrides and isinstance(weight_index, GGUFModelInfo):
-        geometry = GGUFModelGeometry.from_config(qwen35_gguf_config_from_metadata(weight_index))
-        single_chunk = overrides.get(geometry, single_chunk)
     return Qwen35GGUFBringupGenerator(
         mtp_hot_vocab=mtp_hot_vocab,
         model_path=model_path,
@@ -14288,7 +14293,7 @@ def make_qwen35_gguf_q4_k_m_generator_gfx1151(
                 )
             ),
         },
-        single_request_max_prefill_chunk_tokens=int(single_chunk) or None,
+        single_request_max_prefill_chunk_tokens=_q4_k_m_single_request_chunk(backend, weight_index),
         server_plain_ar_max_active_requests=int(
             backend_package_capability(
                 backend,
