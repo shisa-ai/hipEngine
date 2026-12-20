@@ -112,15 +112,24 @@ __global__ void project(const signed char* a, const int* sums, const float* scal
         unsigned header = w[0];
         float scale = __half2float(__ushort_as_half(header & 65535));
         float offset = __half2float(__ushort_as_half(header >> 16));
+        // Issue the group's independent loads together. Clang 24 otherwise
+        // drains the load queue before each dependent WMMA on gfx1100.
+        I4 x[16] = {};
+        unsigned packed[32];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (row < m) x[j] = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
+            packed[2 * j] = w[16 * (1 + j * 2)];
+            packed[2 * j + 1] = w[16 * (2 + j * 2)];
+        }
+        __builtin_amdgcn_sched_barrier(0);
         I8 dot = {};
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            I4 x = {};
-            if (row < m) x = reinterpret_cast<const I4*>(a + row * k + g * 256)[j];
-            unsigned u = w[16 * (1 + j * 2)], v = w[16 * (2 + j * 2)];
+            unsigned u = packed[2 * j], v = packed[2 * j + 1];
             constexpr unsigned mask = 0x0f0f0f0f;
             I4 b = {int(u & mask), int((u >> 4) & mask), int(v & mask), int((v >> 4) & mask)};
-            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, b, dot, false);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x[j], true, b, dot, false);
         }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {

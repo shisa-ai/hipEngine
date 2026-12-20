@@ -7,7 +7,7 @@ import pytest
 from hipengine.quant.muse_fractional_q4 import FractionalQ4
 
 
-@pytest.mark.parametrize('rows, k', [(1, 6656), (2, 19968), (4, 4096), (7, 512), (15, 512),
+@pytest.mark.parametrize('rows, k', [(1, 256), (1, 6656), (2, 19968), (4, 4096), (7, 512), (15, 512),
                                     (16, 6656), (17, 512), (32, 6656), (33, 512), (4096, 512)])
 def test_fractional_q4_product(hip_test_target_arch, rows, k):
     from hipengine.core.hip import get_hip_runtime
@@ -67,8 +67,8 @@ def test_fractional_q4_product(hip_test_target_arch, rows, k):
         panel = np.empty_like(actual)
         copy_device_to_host(panel.ctypes.data, out, runtime=rt)
         np.testing.assert_array_equal(panel.ravel()[:rows * (n - 16)].reshape(rows, -1), actual[:, 16:])
-        if rows in (17, 32):
-            # Even wider verifier blocks must use the decode reduction order.
+        if rows in (2, 4, 16, 17, 32):
+            # Production K widths and wider verifier blocks must use the decode reduction order.
             project(work.ptr, tiles, out.ptr, rows, k, n, exact=True, runtime=rt)
             exact = np.empty_like(actual)
             copy_device_to_host(exact.ctypes.data, out, runtime=rt)
