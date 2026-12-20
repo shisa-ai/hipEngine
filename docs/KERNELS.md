@@ -819,10 +819,35 @@ state, blocks are 128 threads, tokens are staged four at a time through LDS
 with three windows of loads in flight. It applies the key and query scales
 to the two dot products and sums in a different FP32 order than the
 column-warp owners (relative L2 1.5e-7 over 4096 tokens). Its norm/gate
-epilogue can publish `half(core)` for the output projection. Test:
+epilogue can publish `half(core)` for the output projection. It also has a
+ReplaySSM verify producer (`replay_records_ptr`): the committed recurrent
+state is left read-only and each token writes a compact FP32 record
+(`k_heads * 128` raw keys, `v_heads * 128` values, and per-value-head
+`inv_k`, `decay`, `beta`). Test:
 `tests/test_gpu_qwen4exp_gdn_rowsplit_prefill.py`. Strict fallback:
 `qwen4exp_sigmoid_strict_prefill`. The multi-column and row-split
 implementations remain separately registered.
+
+## Qwen4Exp ReplaySSM verify and commit
+
+`linear_attn/qwen4_exp_gdn.hip` registers the verify producer and commit pair
+under `gdn_state_layout / f32_state`:
+`qwen4_exp_gdn_prefill_rowsplit_replay_f32_kernel` (exposed through
+`qwen4_exp_gdn_prefill_rowsplit_f32(replay_records_ptr=...)`) and
+`qwen4_exp_gdn_replay_rowsplit_f32_kernel` (`replay_rowsplit`). The commit
+kernel runs one launch across all GDN layers and replays the first `consumed`
+records into the committed matrix with the same row-split geometry and FP32
+update order, so the result is byte-identical to the snapshot state rows for
+every acceptance count. `qwen4_exp_gdn_restore_conv_row` (`restore_conv_row`)
+restores only the convolution history because conv and PLE still use row
+snapshots and recompute respectively. `Qwen4ExpGGUFResidentModelRunner` selects
+the replay producer only when the resolved tile-16 owner advertises
+`supports_replay_records`, and keeps the per-token `gdn_matrix_rows` snapshot
+path as fallback. Tests:
+`tests/test_gpu_qwen4exp_gdn_rowsplit_prefill.py` covers Hv32 and Hv48
+byte-exact state/conv/output replay for every acceptance count, and
+`tests/test_unit_qwen4_exp_runner_transaction.py` covers capability gating,
+workspace accounting and commit routing.
 
 ## Qwen4Exp indexed GDN decode primitive
 
