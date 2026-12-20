@@ -160,11 +160,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t sub = lane & 15u;
   const std::uint32_t half_id = lane >> 4u;
 
-  // Keep the two KV heads of nearby queries together in the launch order.
-  // This improves cache reuse without changing any query's key sweep.
+  // Keep the two KV heads of nearby queries together in the launch order,
+  // and schedule the highest query group (longest causal prefix) first so
+  // short early groups backfill the final wave. Neither changes any query's
+  // key sweep or grouping.
   const std::uint32_t linear = blockIdx.y * gridDim.x + blockIdx.x;
+  const std::uint32_t query_linear =
+      kPackHeads ? linear / kWmmaKvHeads : blockIdx.x;
   const std::uint32_t query_group =
-      first_query_group + (kPackHeads ? linear / kWmmaKvHeads : blockIdx.x);
+      first_query_group + (gridDim.x - 1u - query_linear);
   const std::uint32_t query_start = query_group * kQueryRows;
   const std::uint32_t kv_head =
       kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);

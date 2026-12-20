@@ -81,8 +81,12 @@ void flash_wmma_kernel(
     int start,
     int capacity,
     float scale) {
+  // Longest causal prefixes first: map the highest query block onto
+  // blockIdx.x=0 so short early blocks backfill the tail wave. Per-block
+  // work is unchanged.
   const int kv_head = blockIdx.y;
-  const int token_block = blockIdx.x * TOKEN_BLOCK;
+  const int token_block =
+      (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x)) * TOKEN_BLOCK;
   if (token_block >= rows) return;
 
   const int wave = threadIdx.x >> 5;

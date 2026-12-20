@@ -917,6 +917,23 @@ and 24 KiB at 256 tokens. The exact scalar `gqa_splitk_*` variants remain
 registered and are selected for unsupported chunks; `paged_attn_decode`
 per-token/head gate dispatch uses the WMMA gate variant.
 
+## Longest-tiles-first causal prefill scheduling
+
+Causal prefill kernels map their highest query block or row to CTA index 0
+so the longest causal prefixes launch first and short early blocks backfill
+the tail wave; per-block addressing and arithmetic are unchanged, so outputs
+stay bit-identical. Applied to `flash_prefill_wmma` query blocks, the dense
+and sparse `qwen4_exp_qsa_wmma` query groups (keeping the two KV heads of
+nearby queries adjacent), `muse_glimmer_flash_prefill` single- and
+multi-token blocks for full-causal layers only (SWA blocks walk a nearly
+constant window and keep their forward order), `dense_flash_prefill` query
+row blocks, and the `paged_attn_decode` Qwen35 causal prefill row kernels
+(`fp16`, `bf16`, `int8_groupwise`, `int8_flash`, `tree_fp16`, `varlen_fp16`)
+plus the INT8-WMMA prefill query tile. Evidence: GPU operator tests,
+bit-identical baseline-vs-current kernel outputs, and real-model prefill
+checks; see
+`worklog/entries/20261220T122718.290253Z-lhl-longest-tiles-first-causal-prefill-3b70b0.md`.
+
 ## Qwen4 dense QSA head pairs
 
 `attention/paged_attn_decode.{hip,py}` registers

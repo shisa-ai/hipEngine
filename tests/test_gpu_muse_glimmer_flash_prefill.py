@@ -81,3 +81,65 @@ def test_multi_token_flash_prefill_matches_single_token(tokens, key_end, window)
     finally:
         for buf in bufs:
             free(buf, runtime=rt)
+
+
+@pytest.mark.parametrize("multi_token", [False, True])
+@pytest.mark.parametrize("window", [0, 2048])
+def test_flash_prefill_matches_causal_reference(multi_token, window) -> None:
+    """Odd token counts and both scheduling branches match a float32 reference."""
+
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, malloc
+    from hipengine.kernels.hip_gfx1100.attention.muse_glimmer_flash_prefill import (
+        muse_glimmer_flash_prefill,
+    )
+
+    rt = get_hip_runtime()
+    tokens, key_end = 13, 37
+    rng = np.random.default_rng(900 + window + int(multi_token))
+    q_bits = _bf16(rng.standard_normal(tokens * N_Q * D))
+    k_bits = _bf16(rng.standard_normal(key_end * N_KV * D))
+    v_bits = _bf16(rng.standard_normal(key_end * N_KV * D))
+    q = _f32(q_bits).reshape(tokens, N_Q, D)
+    k = _f32(k_bits).reshape(key_end, N_KV, D)
+    v = _f32(v_bits).reshape(key_end, N_KV, D)
+    expected = np.empty_like(q)
+    for token in range(tokens):
+        position = key_end - tokens + token
+        keys = np.arange(position + 1)
+        if window > 0:
+            keys = keys[keys > position - window]
+        for kv_head in range(N_KV):
+            heads = slice(kv_head * (N_Q // N_KV), (kv_head + 1) * (N_Q // N_KV))
+            scores = (q[token, heads] @ k[keys, kv_head].T) * (D ** -0.5)
+            scores -= scores.max(axis=1, keepdims=True)
+            weights = np.exp(scores)
+            weights /= weights.sum(axis=1, keepdims=True)
+            expected[token, heads] = weights @ v[keys, kv_head]
+
+    bufs = []
+
+    def up(a):
+        b = malloc(a.nbytes, runtime=rt)
+        copy_host_array_to_device(b, np.ascontiguousarray(a), runtime=rt)
+        bufs.append(b)
+        return b
+
+    try:
+        dq, dk, dv = up(q_bits), up(k_bits), up(v_bits)
+        out_bits = np.empty(tokens * N_Q * D, dtype=np.uint16)
+        out = up(out_bits)
+        muse_glimmer_flash_prefill(
+            dq.ptr, dk.ptr, dv.ptr, out.ptr,
+            n_q_heads=N_Q, n_kv_heads=N_KV, key_begin=0, key_end=key_end,
+            tokens=tokens, window=window, scale=D ** -0.5,
+            multi_token=multi_token, runtime=rt,
+        )
+        rt.device_synchronize()
+        copy_device_to_host(out_bits.ctypes.data, out, runtime=rt)
+    finally:
+        for buf in bufs:
+            free(buf, runtime=rt)
+    actual = _f32(out_bits).reshape(tokens, N_Q, D)
+    assert np.all(np.isfinite(actual))
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)

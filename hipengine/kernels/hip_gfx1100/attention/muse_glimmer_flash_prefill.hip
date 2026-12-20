@@ -53,7 +53,12 @@ void muse_glimmer_flash_prefill_wmma_kernel(
     uint16_t* __restrict__ out,            // [tokens, n_q_heads, 128] bf16
     int64_t n_q_heads, int64_t n_kv_heads, int64_t key_begin, int64_t key_end,
     int64_t tokens, int64_t window, float scale) {
-  const int token = blockIdx.x;
+  // Longest causal prefix first for full causal layers; SWA blocks all walk
+  // roughly the same window, so keep their forward launch order. Block work
+  // is unchanged either way.
+  const int token = window > 0
+      ? static_cast<int>(blockIdx.x)
+      : static_cast<int>(gridDim.x - 1u - blockIdx.x);
   const int kv_head = blockIdx.y;
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -223,7 +228,12 @@ void muse_glimmer_flash_prefill_wmma_mt_kernel(
   const int lane = threadIdx.x & 31;
   const int lane16 = lane & 15;
   const int half_id = lane >> 4;
-  const int64_t first_token = static_cast<int64_t>(blockIdx.x) * TOKENS_PER_BLOCK;
+  // Longest causal prefix first for full causal layers; SWA blocks all walk
+  // roughly the same window, so keep their forward launch order. Block work
+  // is unchanged either way.
+  const int64_t first_token =
+      static_cast<int64_t>(window > 0 ? blockIdx.x : gridDim.x - 1u - blockIdx.x) *
+      TOKENS_PER_BLOCK;
   const int64_t last_token = min<int64_t>(tokens, first_token + TOKENS_PER_BLOCK) - 1;
   const int64_t token = first_token + wave;
   const bool active = token <= last_token;

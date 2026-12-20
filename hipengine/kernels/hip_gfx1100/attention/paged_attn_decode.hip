@@ -1758,7 +1758,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_fp16_kernel(
     int64_t gate_stride2,
     float scale) {
   const int64_t q_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (q_head >= num_q_heads || row >= rows) {
     return;
   }
@@ -1922,7 +1924,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_int8_groupwise_kernel(
     int64_t gate_stride2,
     float scale) {
   const int64_t q_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (q_head >= num_q_heads || row >= rows || head_dim > static_cast<int64_t>(blockDim.x)) {
     return;
   }
@@ -2074,7 +2078,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_int8_flash_kernel(
     return;
   }
   const int64_t kv_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (kv_head >= num_kv_heads || row >= rows) {
     return;
   }
@@ -2313,7 +2319,9 @@ qwen35_paged_full_attn_prefill_gqa_gate_int8_wmma_kernel(
   const int wave = static_cast<int>(threadIdx.y);
   const int linear_tid = wave * 32 + lane;
   const int64_t kv_head = blockIdx.x;
-  const int query_tile = static_cast<int>(blockIdx.y);
+  // Longest causal query tile first; per-tile work is unchanged.
+  const int query_tile =
+      static_cast<int>(gridDim.y - 1 - blockIdx.y);
   if (query_tile * INT8_WMMA_QUERY_ROWS >= static_cast<int>(rows)) {
     return;
   }
@@ -2682,7 +2690,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_tree_fp16_kernel(
     int64_t gate_stride2,
     float scale) {
   const int64_t q_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (q_head >= num_q_heads || row >= rows) {
     return;
   }
@@ -2870,7 +2880,9 @@ __global__ void qwen35_paged_full_attn_prefill_varlen_gqa_gate_fp16_kernel(
     int64_t gate_stride2,
     float scale) {
   const int64_t q_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (q_head >= num_q_heads || row >= rows) {
     return;
   }
@@ -4399,7 +4411,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_bf16_kernel(
     float* __restrict__ score_workspace,
     int64_t score_stride) {
   const int64_t q_head = blockIdx.x;
-  const int64_t row = blockIdx.y;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row =
+      static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y);
   if (q_head >= num_q_heads || row >= rows) {
     return;
   }

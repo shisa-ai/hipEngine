@@ -72,7 +72,10 @@ __global__ void dense_flash_prefill_kernel(
   constexpr int kDimsPerLane = HD / 32;
 
   const int64_t head = blockIdx.x;
-  const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kRows;
+  // Longest causal prefix first; per-row work is unchanged.
+  const int64_t row0 =
+      (static_cast<int64_t>(gridDim.y) - 1 - static_cast<int64_t>(blockIdx.y)) *
+      kRows;
   const int64_t gqa = num_heads / num_kv_heads;
   const int64_t kv_head = head / gqa;
   // Row r sits at absolute position `keys - tokens + row0 + r` in the key frame.
