@@ -50,21 +50,6 @@ __device__ inline uint16_t float_to_scalar<uint16_t>(float v) {
   return float_to_bf16_bits(v);
 }
 
-template <typename scalar_t>
-__device__ inline half16_t load_activation(const scalar_t* src) {
-  half16_t fragment;
-#if defined(__gfx1151__)
-  if constexpr (__is_same(scalar_t, half_t)) {
-    // Raw views need not have the alignment of a half16_t.
-    __builtin_memcpy(&fragment, src, sizeof(fragment));
-    return fragment;
-  }
-#endif
-#pragma unroll
-  for (int i = 0; i < 16; ++i) fragment[i] = (_Float16)scalar_to_float(src[i]);
-  return fragment;
-}
-
 __device__ inline int awq_shift_for_pack_lane(int lane) {
   const int packed_pos = (lane & 1) ? (4 + (lane >> 1)) : (lane >> 1);
   return packed_pos * 4;
@@ -158,8 +143,15 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     const _Float16 zp_h = (_Float16)(float)(-zp_int) * sc_h;
     for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
       const int64_t k_base = g * group_size + kt * 16;
-      half16_t a_reg = {};
-      if (valid_row) a_reg = load_activation(x + compact_row * in_features + k_base);
+      half16_t a_reg;
+      if (valid_row) {
+        const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
+#pragma unroll
+        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
+      }
       half16_t b_reg;
       if (out_col < local_out_features) {
         const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
@@ -177,7 +169,9 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
       if (second) {
         half16_t next = {};
         if (local_row + 16 < expert_count) {
-          next = load_activation(x + (compact_row + 16) * in_features + k_base);
+          const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
         }
         acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
       }
@@ -266,8 +260,15 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
     const _Float16 zp_h = (_Float16)(float)(-zp_int) * sc_h;
     for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
       const int64_t k_base = g * group_size + kt * 16;
-      half16_t a_reg = {};
-      if (valid_row) a_reg = load_activation(x + compact_row * in_features + k_base);
+      half16_t a_reg;
+      if (valid_row) {
+        const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
+#pragma unroll
+        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
+      }
       half16_t b_reg;
       if (out_col < out_features) {
         const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
