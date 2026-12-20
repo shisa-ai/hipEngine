@@ -380,3 +380,78 @@ def test_execution_planner_host_cost_is_reported_for_c1_c8_c32() -> None:
         assert 0 <= plan.planner_duration_ns <= wall
         assert plan.logical_rows == width
     assert set(timings) == {1, 8, 32}
+
+
+@dataclass
+class _FlatBudgetRunner(_BudgetRunner):
+    flat_enabled: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.flat_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def flat_token_batch(self, prefill_work, decode_work, *, commit: bool):
+        assert commit is True
+        if not self.flat_enabled:
+            return None
+        self.flat_calls.append(
+            (tuple(prefill_work.request_ids), tuple(decode_work.request_ids))
+        )
+        self.prefill_order.extend(prefill_work.request_ids)
+        self.decode_widths.append(len(decode_work.request_ids))
+        return tuple(
+            GeneratedToken(request_id, 200 + request_id)
+            for request_id in decode_work.request_ids
+        )
+
+
+def test_token_budget_round_uses_flat_step_for_due_decode_and_prefill() -> None:
+    runner = _FlatBudgetRunner(capacity=2)
+    loop = ResidentEngineLoop(
+        runner,
+        config=EngineLoopConfig(
+            prefill_decode_policy="token_budget",
+            max_active_requests=2,
+            max_prefill_chunk_tokens=2,
+            round_prefill_token_budget=4,
+            round_decode_row_budget=2,
+        ),
+    )
+    decode_id = loop.submit((1, 2), max_new_tokens=4)
+    loop.tick()  # prefill decode_id and publish its first token
+    loop.tick()  # decode_id's first real decode step
+    prefill_id = loop.submit((3, 4), max_new_tokens=1)
+    events = loop.tick()
+    assert runner.flat_calls == [((prefill_id,), (decode_id,))]
+    assert [event.work_kind for event in events if event.kind == "work"] == [
+        WorkKind.PREFILL,
+        WorkKind.DECODE,
+    ]
+    assert any(event.kind == "token" and event.request_id == decode_id for event in events)
+    assert loop.scheduler.active_batch.requests[prefill_id].remaining_prefill == 0
+
+
+def test_token_budget_round_falls_back_when_flat_step_declines() -> None:
+    runner = _FlatBudgetRunner(capacity=2, flat_enabled=False)
+    loop = ResidentEngineLoop(
+        runner,
+        config=EngineLoopConfig(
+            prefill_decode_policy="token_budget",
+            max_active_requests=2,
+            max_prefill_chunk_tokens=2,
+            round_prefill_token_budget=4,
+            round_decode_row_budget=2,
+        ),
+    )
+    decode_id = loop.submit((1, 2), max_new_tokens=4)
+    loop.tick()
+    loop.tick()
+    prefill_id = loop.submit((3, 4), max_new_tokens=1)
+    events = loop.tick()
+    assert runner.flat_calls == []
+    assert runner.decode_widths == [1, 1, 2]
+    assert [event.work_kind for event in events if event.kind == "work"] == [
+        WorkKind.PREFILL,
+        WorkKind.DECODE,
+    ]
+    assert prefill_id in runner.prefill_order

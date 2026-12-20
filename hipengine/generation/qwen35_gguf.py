@@ -54,7 +54,10 @@ from hipengine.generation.packed_decode_ownership import (
 )
 from hipengine.generation.constraints import token_sequence_state_for_tokens
 from hipengine.generation.deadline import (
-    raise_if_generation_deadline_expired, raise_if_generation_stop_requested,
+    GenerationCancelled,
+    GenerationDeadlineExceeded,
+    raise_if_generation_deadline_expired,
+    raise_if_generation_stop_requested,
 )
 from hipengine.speculative.weight_uploads import WeightUploadCache
 from hipengine.generation.engine_loop import (
@@ -7587,6 +7590,13 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     "native_packed_decode_steps": int(
                         self._route_counts["native_packed_decode_steps"]
                     ),
+                    "flat_token_steps": int(self._route_counts["flat_token_steps"]),
+                    "flat_token_prefill_rows": int(
+                        self._route_counts["flat_token_prefill_rows"]
+                    ),
+                    "flat_token_decode_rows": int(
+                        self._route_counts["flat_token_decode_rows"]
+                    ),
                     "native_packed_graph_captures": int(
                         self._route_counts["native_packed_graph_captures"]
                     ),
@@ -10248,6 +10258,209 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             except BaseException:
                 return False
         return True
+
+    def flat_token_batch(
+        self,
+        prefill_work: WorkItem,
+        decode_work: WorkItem,
+        *,
+        commit: bool,
+    ) -> tuple[GeneratedToken, ...] | None:
+        """Run one prompt chunk and due decode rows through one packed pass.
+
+        The packed prefill executor accepts sessions at an existing position
+        and one-token continuation segments, so a native-greedy decode row's
+        next token can share the prompt chunk's weight pass.  Returns ``None``
+        before touching device state when any row is outside the qualified
+        native-greedy shape; the caller then runs the ordinary separate
+        prefill and decode forwards.  Decode rows that have not emitted their
+        first token yet only need the existing first-token publication path
+        and do not enter the packed forward.
+        """
+
+        if not commit:
+            raise ValueError("GGUF flat token batch requires commit=True")
+        prefill_ids = tuple(int(request_id) for request_id in prefill_work.request_ids)
+        decode_ids = tuple(int(request_id) for request_id in decode_work.request_ids)
+        if len(prefill_ids) != 1 or not decode_ids:
+            return None
+        if set(prefill_ids) & set(decode_ids):
+            return None
+        # Packed prefill changes decode rows from GEMV to GEMM arithmetic.
+        # Strict (and profile-fell-back-strict) runs keep the separate path as
+        # the exact/batch-invariant oracle.
+        profile = str(
+            getattr(self.generator, "execution_profile", "strict") or "strict"
+        )
+        if profile != "production" or bool(
+            getattr(self.generator, "execution_profile_fell_back_to_strict", False)
+        ):
+            return None
+        if len(prefill_work.token_rows) != 1:
+            return None
+        with hip_target_arch_environment(self.generator.target_arch):
+            prefill_row = self._row(prefill_ids[0])
+            decode_rows = [self._row(request_id) for request_id in decode_ids]
+            if (
+                not prefill_row.native_greedy
+                or prefill_row.native_sampled
+                or prefill_row.native_sampler
+                or prefill_row.slot is not None
+                or prefill_row.prefix_reused_tokens
+                or prefill_row.mtp2_candidate_budget > 0
+                or prefill_row.resumable_prefill is not None
+            ):
+                return None
+            if getattr(self.generator, "dms_metadata_path", None) is not None:
+                return None
+            chunk = tuple(int(token) for token in prefill_work.token_rows[0])
+            start = int(prefill_row.prefill_tokens_seen)
+            expected = prefill_row.prompt_ids[start : start + len(chunk)]
+            if not chunk or chunk != expected:
+                return None
+            final_chunk = start + len(chunk) == len(prefill_row.prompt_ids)
+            if start + len(chunk) > len(prefill_row.prompt_ids):
+                return None
+            step_decode_rows: list[_GGUFResidentLoopRow] = []
+            for row in decode_rows:
+                if (
+                    not row.native_greedy
+                    or row.native_sampled
+                    or row.native_sampler
+                    or row.mtp2_candidate_budget > 0
+                    or row.slot is None
+                    or not row.slot.generated_ids
+                ):
+                    return None
+                slot = row.slot
+                if row.first_token_emitted:
+                    session_position = int(
+                        getattr(slot.session, "position", slot.seq_position)
+                    )
+                    if session_position != int(slot.seq_position):
+                        return None
+                    step_decode_rows.append(row)
+            lease = prefill_row.lease
+            if lease is None:
+                try:
+                    lease = self._acquire_lease()
+                except Exception:
+                    return None
+                prefill_row.lease = lease
+            owner = self._packed_execution_owner(lease.session)
+            prefill_batch = getattr(owner, "prefill_batch_native", None)
+            if not callable(prefill_batch):
+                return None
+            if getattr(lease.session, "kv_attention_source", None) == "int8_direct":
+                return None
+            for row in step_decode_rows:
+                if self._packed_execution_owner(row.slot.session) is not owner:
+                    return None
+                if getattr(row.slot.session, "kv_attention_source", None) == "int8_direct":
+                    return None
+            self._begin_execution_step()
+            self._execution_mutation_window = "none"
+            try:
+                for row in (prefill_row, *decode_rows):
+                    self._execution_step_request_id = int(row.request_id)
+                    raise_if_generation_deadline_expired(row.request)
+            except (GenerationCancelled, GenerationDeadlineExceeded):
+                self._execution_step_request_id = None
+                return None
+            self._execution_step_request_id = None
+            prompts: list[tuple[int, ...]] = [chunk]
+            sessions: list[Any] = [lease.session]
+            full_lengths: list[int] = [len(prefill_row.prompt_ids)]
+            decode_positions: list[int] = []
+            for row in step_decode_rows:
+                slot = row.slot
+                position = int(slot.seq_position)
+                prompts.append((int(slot.prev_token),))
+                sessions.append(slot.session)
+                full_lengths.append(position + 1)
+                decode_positions.append(position)
+            self._execution_mutation_window = "unknown"
+            stepped_ids = [
+                int(prefill_row.request_id),
+                *(int(row.request_id) for row in step_decode_rows),
+            ]
+            self._mark_execution_stepped(stepped_ids)
+            self._execution_step_request_id = int(prefill_row.request_id)
+            started = time.perf_counter()
+            try:
+                results = prefill_batch(
+                    prompts,
+                    sessions=sessions,
+                    full_prompt_lengths=full_lengths,
+                    return_logits=False,
+                    return_hidden_seeds=False,
+                    sample_output=True,
+                )
+            except NotImplementedError:
+                # Packed route refusal is a capability miss, not a request
+                # failure; the ordinary separate prefill and decode forwards
+                # still own these rows.
+                self._execution_step_request_id = None
+                return None
+            result_list = [] if results is None else list(results)
+            if len(result_list) != len(prompts):
+                raise RuntimeError(
+                    "GGUF flat token batch returned "
+                    f"{len(result_list)} result(s) for {len(prompts)} row(s)"
+                )
+            prefill_row.prefill_tokens_seen = start + len(chunk)
+            prefill_row.prefill_ms += _timing_ms_since(started)
+            prefill_row.prefill_chunk_count += 1
+            self._route_counts["flat_token_prefill_rows"] += 1
+            self._refresh_prefix_cache_at_prompt_boundary(prefill_row, lease)
+            if final_chunk:
+                self._finish_native_prefill(
+                    prefill_row,
+                    result_list[0],
+                    native_compact_prefill=True,
+                )
+            self._route_counts["flat_token_decode_rows"] += len(step_decode_rows)
+            for row, result in zip(step_decode_rows, result_list[1:], strict=True):
+                self._record_native_token(row, int(getattr(result, "token_id")))
+                slot = row.slot
+                slot.packed_decode_owner = owner
+                slot.native_decode_steps += 1
+            self._route_counts["flat_token_steps"] += 1
+            elapsed_ms = _timing_ms_since(started)
+            self._last_flat_token_plan = {
+                "prefill_request_id": int(prefill_row.request_id),
+                "prefill_tokens": len(chunk),
+                "prefill_final": bool(final_chunk),
+                "decode_request_ids": [int(row.request_id) for row in decode_rows],
+                "stepped_decode_request_ids": [
+                    int(row.request_id) for row in step_decode_rows
+                ],
+                "decode_positions": decode_positions,
+                "total_rows": len(prompts),
+                "elapsed_ms": elapsed_ms,
+            }
+            self._execution_completed_prefill_request_ids.add(int(prefill_row.request_id))
+            self._execution_step_request_id = None
+            generated: list[GeneratedToken] = []
+            for row in decode_rows:
+                slot = row.slot
+                if slot is None or not slot.generated_ids:
+                    raise RuntimeError("GGUF flat token decode row is missing its token")
+                if not row.first_token_emitted:
+                    row.first_token_emitted = True
+                generated.append(
+                    GeneratedToken(
+                        row.request_id,
+                        int(slot.generated_ids[-1]),
+                        finished=_gguf_finished(
+                            slot.generated_ids,
+                            self.generator.tokenizer,
+                            row.sampling_request or row.request,
+                        ),
+                        stream_chunk=self._native_stream_chunk(row),
+                    )
+                )
+            return tuple(generated)
 
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         self._begin_execution_step()

@@ -3004,6 +3004,12 @@ class ResidentEngineLoop:
         multiple_prefills = bool(
             getattr(self.runner, "supports_multiple_prefill_quanta_per_round", False)
         )
+        flat = getattr(self.runner, "flat_token_batch", None)
+        due_decode_before = (
+            self.scheduler.next_decode_work()
+            if callable(flat) and decode_rows > 0
+            else None
+        )
         while prefill_budget > 0 and self.scheduler.has_prefill_work():
             ready = getattr(self.runner, "prefill_activation_ready", None)
             work = self.scheduler.next_round_robin_prefill_work(
@@ -3020,6 +3026,22 @@ class ResidentEngineLoop:
                 self.scheduler.active_batch.requests[request_id].next_prompt_index - len(token_row)
                 for request_id, token_row in zip(work.request_ids, work.token_rows, strict=True)
             ]
+            if (
+                callable(flat)
+                and due_decode_before is not None
+                and len(due_decode_before.request_ids) <= self.round_decode_row_budget
+                and not (set(due_decode_before.request_ids) & set(work.request_ids))
+            ):
+                flat_events = self._run_flat_token_step(
+                    work,
+                    due_decode_before,
+                    tokens=tokens,
+                    contexts=contexts,
+                    prefill_budget=selected_budget,
+                )
+                if flat_events is not None:
+                    events.extend(flat_events)
+                    return tuple(events)
             started = time.perf_counter()
             events.extend(self._run_prefill(work, resumable=bool(decode_rows)))
             committed_tokens = sum(
@@ -3331,6 +3353,13 @@ class ResidentEngineLoop:
             self._record_contained_decode_step(work)
             return contained
         self.scheduler.record_work_duration(work, time.perf_counter() - start)
+        return self._finish_ar_decode_tokens(work, generated)
+
+    def _finish_ar_decode_tokens(
+        self,
+        work: WorkItem,
+        generated: Sequence[Any],
+    ) -> tuple[EngineLoopEvent, ...]:
         cancelled = self._request_lifetime_cancellations(work.request_ids)
         if cancelled:
             # A row that cancelled while its decode step ran must not publish
@@ -3345,6 +3374,8 @@ class ResidentEngineLoop:
                 for item in generated
                 if _generated_token_request_id(item) not in cancelled_ids
             )
+        else:
+            generated = tuple(generated)
         if self._pending_ar_reasons:
             # Attribute surviving emissions before completion callbacks reclaim
             # their runner rows, then refresh any prebuilt stream snapshots.
@@ -3368,6 +3399,65 @@ class ResidentEngineLoop:
             *events,
             *self._reclaim_request_lifetime_cancellations(cancelled),
         )
+
+    def _run_flat_token_step(
+        self,
+        prefill_work: WorkItem,
+        decode_work: WorkItem,
+        *,
+        tokens: int,
+        contexts: Sequence[int],
+        prefill_budget: int,
+    ) -> tuple[EngineLoopEvent, ...] | None:
+        """Run one token-budget round as a single runner forward when offered.
+
+        The runner returns ``None`` before touching device state when the
+        mixed shape is outside its capability; the ordinary separate prefill
+        and decode path then runs for this round.
+        """
+
+        flat = getattr(self.runner, "flat_token_batch", None)
+        if not callable(flat):
+            return None
+        start = time.perf_counter()
+        try:
+            generated = flat(prefill_work, decode_work, commit=True)
+        except BaseException as exc:
+            raise self._fatal_execution_failure(
+                exc, phase="flat_token_step", work=prefill_work
+            ) from exc
+        if generated is None:
+            return None
+        elapsed = time.perf_counter() - start
+        self.scheduler.record_work_duration(prefill_work, elapsed)
+        self.scheduler.record_work_duration(decode_work, elapsed)
+        events: list[EngineLoopEvent] = [
+            EngineLoopEvent(
+                kind="work",
+                request_ids=prefill_work.request_ids,
+                work_kind=WorkKind.PREFILL,
+            ),
+            *self._probe_request_lifetime(prefill_work.request_ids),
+        ]
+        events.extend(self._finish_ar_decode_tokens(decode_work, generated))
+        sample = {
+            "request_ids": list(prefill_work.request_ids),
+            "token_budget": prefill_budget,
+            "tokens": tokens,
+            "committed_tokens": tokens,
+            "context_lengths": list(contexts),
+            "decode_rows": len(decode_work.request_ids),
+            "flat_token_step": True,
+            "duration_ms": elapsed * 1000.0,
+        }
+        self._recent_prefill_slices.append(sample)
+        record_slice = getattr(self.runner, "record_prefill_slice", None)
+        if callable(record_slice):
+            record_slice(sample)
+        self._round_prefill_tokens += tokens
+        self._round_decode_rows += len(decode_work.request_ids)
+        self._rounds += 1
+        return tuple(events)
 
     def _attribute_autoregressive_commits(
         self,
