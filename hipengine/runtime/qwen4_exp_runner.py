@@ -51,6 +51,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
+    qsa_kernel_supports_gate_fusion,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_gate_context_strided_f32,
     qwen4_exp_qsa_norm_rope_f32,
@@ -2860,6 +2861,7 @@ def run_qwen4_exp_dense_qsa_token_mixer(
     )
     if cache_only:
         return None
+    gated_epilogue = False
     if selected_positions is None:
         qwen35_paged_full_attn_decode_context_bf16_spans(
             scratch.query.ptr,
@@ -2905,6 +2907,8 @@ def run_qwen4_exp_dense_qsa_token_mixer(
                 published=qsa_ordered_decode_v2,
                 resolve_v2=_resolve_ordered_v2,
             )
+            gated_epilogue = qsa_kernel_supports_gate_fusion(attention_fn)
+            gate_args = {"gate_ptr": scratch.gate.ptr} if gated_epilogue else {}
             attention_fn(
                 scratch.query.ptr,
                 attention_state.key_cache.ptr,
@@ -2912,7 +2916,7 @@ def run_qwen4_exp_dense_qsa_token_mixer(
                 selected_positions.ptr,
                 scores.ptr,
                 coefficients.ptr,
-                scratch.context.ptr,
+                scratch.gated.ptr if gated_epilogue else scratch.context.ptr,
                 attention_state.decode_spans,
                 selected_count=selected_count,
                 block_size=attention_state.block_size,
@@ -2922,6 +2926,7 @@ def run_qwen4_exp_dense_qsa_token_mixer(
                 scale=head_dim ** -0.5,
                 stream=stream,
                 runtime=active_runtime,
+                **gate_args,
             )
         else:
             sparse_attention = qwen4_exp_qsa_sparse_attention_paged_bf16_f32
@@ -2929,12 +2934,14 @@ def run_qwen4_exp_dense_qsa_token_mixer(
                 head_dim=head_dim, published=qsa_wave32
             ):
                 sparse_attention = qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32
+            gated_epilogue = qsa_kernel_supports_gate_fusion(sparse_attention)
+            gate_args = {"gate_ptr": scratch.gate.ptr} if gated_epilogue else {}
             sparse_attention(
                 scratch.query.ptr,
                 attention_state.key_cache.ptr,
                 attention_state.value_cache.ptr,
                 selected_positions.ptr,
-                scratch.context.ptr,
+                scratch.gated.ptr if gated_epilogue else scratch.context.ptr,
                 attention_state.decode_spans,
                 selected_count=selected_count,
                 block_size=attention_state.block_size,
@@ -2944,15 +2951,17 @@ def run_qwen4_exp_dense_qsa_token_mixer(
                 scale=head_dim ** -0.5,
                 stream=stream,
                 runtime=active_runtime,
+                **gate_args,
             )
-    qwen4_exp_qsa_gate_context_f32(
-        scratch.context.ptr,
-        scratch.gate.ptr,
-        scratch.gated.ptr,
-        rows * q_width,
-        stream=stream,
-        runtime=active_runtime,
-    )
+    if not gated_epilogue:
+        qwen4_exp_qsa_gate_context_f32(
+            scratch.context.ptr,
+            scratch.gate.ptr,
+            scratch.gated.ptr,
+            rows * q_width,
+            stream=stream,
+            runtime=active_runtime,
+        )
     launch_gguf_linear(
         weights.projections["attn_output"],
         scratch.gated.ptr,

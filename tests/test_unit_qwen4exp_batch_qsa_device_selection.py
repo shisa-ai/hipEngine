@@ -577,3 +577,45 @@ def test_all_sparse_failure_propagates_and_dispatches_no_attention(
     assert len(recorder.all("qwen4_exp_qsa_scatter_index_key_device_position_f32")) == 2
     # The all-sparse path never installs a subset; recovery is still the caller's rollback.
     assert fixture.index.active.slot_ids == (0, 1)
+
+
+def test_capable_rows_kernel_receives_the_fused_gate_epilogue(
+    fixture: Fixture, recorder: Recorder, monkeypatch
+) -> None:
+    """A marked rows owner writes the gated output and skips the gate launch."""
+
+    _forbid_readback(monkeypatch)
+    fixture.admit([SPARSE_POSITION, SPARSE_POSITION + 1])
+    fused: list[tuple[tuple, dict]] = []
+
+    def capable(*args, **kwargs):
+        fused.append((args, kwargs))
+
+    capable.supports_gate_fusion = True
+    monkeypatch.setattr(
+        batch_qsa, "qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32", capable
+    )
+    _run(fixture)
+
+    assert len(fused) == 1
+    args, kwargs = fused[0]
+    assert args[5] == fixture.scratch.gated.ptr
+    assert kwargs["gate_ptr"] == fixture.scratch.gate.ptr
+    assert recorder.all("qwen4_exp_qsa_gate_context_f32") == []
+
+
+def test_unmarked_rows_kernel_keeps_the_separate_gate_launch(
+    fixture: Fixture, recorder: Recorder, monkeypatch
+) -> None:
+    _forbid_readback(monkeypatch)
+    fixture.admit([SPARSE_POSITION, SPARSE_POSITION + 1])
+    _run(fixture)
+
+    (attention_args, attention_kwargs) = recorder.one(
+        "qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32"
+    )
+    assert attention_args[5] == fixture.scratch.context.ptr
+    assert "gate_ptr" not in attention_kwargs
+    (gate_args, _) = recorder.one("qwen4_exp_qsa_gate_context_f32")
+    assert gate_args[0] == fixture.scratch.context.ptr
+    assert gate_args[2] == fixture.scratch.gated.ptr

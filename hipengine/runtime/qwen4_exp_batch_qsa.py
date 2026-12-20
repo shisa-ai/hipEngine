@@ -78,6 +78,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_SPLIT_VARIANT,
     QSA_ORDERED_C1_VARIANT,
     QSA_ORDERED_DENSE_C1_VARIANT,
+    qsa_kernel_supports_gate_fusion,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_norm_mrope_rows_f32,
     qwen4_exp_qsa_norm_rope_rows_f32,
@@ -871,13 +872,15 @@ def run_qwen4_exp_batch_qsa_attention(
             head_dim=head_dim, block_size=attention_state.block_size,
             query_heads=query_heads, kv_heads=kv_heads,
         )
+    gated_epilogue = qsa_kernel_supports_gate_fusion(attention_fn)
+    gate_args = {"gate_ptr": scratch.gate.ptr} if gated_epilogue else {}
     attention_fn(
         scratch.query.ptr,
         attention_state.key_cache.ptr,
         attention_state.value_cache.ptr,
         selected_positions_ptr,
         selected_counts_ptr,
-        scratch.context.ptr,
+        scratch.gated.ptr if gated_epilogue else scratch.context.ptr,
         active.decode_spans,
         rows=count,
         selected_stride=selected_stride,
@@ -889,15 +892,17 @@ def run_qwen4_exp_batch_qsa_attention(
         stream=stream,
         runtime=active_runtime,
         **workspace_args,
+        **gate_args,
     )
-    qwen4_exp_qsa_gate_context_f32(
-        scratch.context.ptr,
-        scratch.gate.ptr,
-        scratch.gated.ptr,
-        count * q_width,
-        stream=stream,
-        runtime=active_runtime,
-    )
+    if not gated_epilogue:
+        qwen4_exp_qsa_gate_context_f32(
+            scratch.context.ptr,
+            scratch.gate.ptr,
+            scratch.gated.ptr,
+            count * q_width,
+            stream=stream,
+            runtime=active_runtime,
+        )
 
 
 def run_qwen4_exp_batch_qsa_output_projection(

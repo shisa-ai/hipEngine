@@ -205,13 +205,16 @@ def _decode_harness(
     head_dim: int,
     selected_count: int = 64,
     v2_registered: bool = True,
+    gate_fusion: bool = False,
+    capture: list | None = None,
     **kwargs,
 ) -> tuple[dict[str, int], list[tuple[int, int]]]:
     """Run one scalar decode step with every launch but the attention stubbed.
 
     The four sparse-decode owners are replaced by counters, so the returned
     mapping is the route the dispatch actually took rather than a source-text
-    claim about it.
+    claim about it. ``gate_fusion`` marks those stubs as capable of the fused
+    gate epilogue; ``capture`` records the launch arguments for assertions.
     """
 
     seen = {"parent": 0, "wave32": 0, "ordered_v1": 0, "ordered_v2": 0}
@@ -220,7 +223,11 @@ def _decode_harness(
     def attention(name):
         def launch(*args, **call_kwargs):
             seen[name] += 1
+            if capture is not None:
+                capture.append((name, args, call_kwargs))
 
+        if gate_fusion:
+            launch.supports_gate_fusion = True
         return launch
 
     monkeypatch.setattr(
@@ -241,9 +248,14 @@ def _decode_harness(
         "qwen35_write_paged_kv_f32_spans",
         "qwen4_exp_qsa_split_norm_rope_f32",
         "qwen4_exp_qsa_norm_rope_f32",
-        "qwen4_exp_qsa_gate_context_f32",
     ):
         monkeypatch.setattr(runner_module, name, lambda *a, **k: None)
+
+    def gate_launch(*args, **call_kwargs):
+        if capture is not None:
+            capture.append(("gate", args, call_kwargs))
+
+    monkeypatch.setattr(runner_module, "qwen4_exp_qsa_gate_context_f32", gate_launch)
 
     runtime = object()
     state = SimpleNamespace(
@@ -1359,3 +1371,31 @@ def test_the_stateful_layer_graph_probe_forwards_the_owner_into_the_capture() ->
     value = _keyword(calls[0], FIELD)
     assert isinstance(value, ast.Attribute), ast.dump(calls[0])
     assert value.attr == FIELD
+
+
+def test_a_capable_sparse_kernel_receives_the_fused_gate_epilogue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture: list = []
+    seen, _ = _decode_harness(
+        monkeypatch, head_dim=256, gate_fusion=True, capture=capture,
+        **{FIELD: True, "qsa_ordered_decode_v2": True})
+    assert seen == {"parent": 0, "wave32": 0, "ordered_v1": 0, "ordered_v2": 1}
+    assert [name for name, _, _ in capture] == ["ordered_v2"]
+    _, args, call_kwargs = capture[0]
+    assert args[6] == 8  # scratch.gated.ptr, not scratch.context.ptr (7)
+    assert call_kwargs["gate_ptr"] == 6  # scratch.gate.ptr
+
+
+def test_an_unmarked_sparse_kernel_keeps_the_separate_gate_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture: list = []
+    seen, _ = _decode_harness(
+        monkeypatch, head_dim=256, capture=capture,
+        **{FIELD: True, "qsa_ordered_decode_v2": True})
+    assert seen == {"parent": 0, "wave32": 0, "ordered_v1": 0, "ordered_v2": 1}
+    assert [name for name, _, _ in capture] == ["ordered_v2", "gate"]
+    _, args, call_kwargs = capture[0]
+    assert args[6] == 7  # scratch.context.ptr
+    assert "gate_ptr" not in call_kwargs

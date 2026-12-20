@@ -74,33 +74,27 @@ _ARGS_GATE = (
     ctypes.c_int64,
     ctypes.c_void_p,
 )
-_ARGS_SPARSE_ATTN = (
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_int64,
-    ctypes.c_int64,
-    ctypes.c_int64,
-    ctypes.c_int64,
-    ctypes.c_int64,
-    ctypes.c_int64,
+_ARGS_SPARSE_ATTN = (ctypes.c_void_p,) * 6 + (ctypes.c_int64,) * 6 + (
     ctypes.c_float,
+    ctypes.c_void_p,
     ctypes.c_void_p,
 )
 _ARGS_SPARSE_ATTN_ORDERED = (ctypes.c_void_p,) * 8 + (ctypes.c_int64,) * 6 + (
     ctypes.c_float,
     ctypes.c_void_p,
+    ctypes.c_void_p,
 )
 _ARGS_SPARSE_ATTN_ROWS = (ctypes.c_void_p,) * 7 + (ctypes.c_int64,) * 7 + (
     ctypes.c_float,
+    ctypes.c_void_p,
     ctypes.c_void_p,
 )
 
 _ARGS_SPARSE_ATTN_ORDERED_ROWS = (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 7 + (
     ctypes.c_float,
+    ctypes.c_void_p,
+)
+_ARGS_SPARSE_ATTN_ORDERED_ROWS_GATED = _ARGS_SPARSE_ATTN_ORDERED_ROWS + (
     ctypes.c_void_p,
 )
 _ARGS_POOL = (
@@ -526,6 +520,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     if spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16:
         raise ValueError("sparse QSA attention requires uniform BF16 KVLiveSpans")
@@ -548,7 +543,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             spans.base_offsets.ptr, output_ptr, selected_count, block_size,
             spans.base_offsets.numel, query_heads, kv_heads, head_dim,
-            attention_scale, stream,
+            attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -572,6 +567,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     """Exact ordered three-pass sparse QSA attention for c1 decode."""
 
@@ -596,7 +592,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             spans.base_offsets.ptr, scores_ptr, coefficients_ptr, output_ptr,
             selected_count, block_size, spans.base_offsets.numel, query_heads,
-            kv_heads, head_dim, attention_scale, stream,
+            kv_heads, head_dim, attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -620,6 +616,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     """Exact ordered three-pass sparse QSA decode with de-latencied passes.
 
@@ -652,7 +649,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             spans.base_offsets.ptr, scores_ptr, coefficients_ptr, output_ptr,
             selected_count, block_size, spans.base_offsets.numel, query_heads,
-            kv_heads, head_dim, attention_scale, stream,
+            kv_heads, head_dim, attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -674,6 +671,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     """Production H128 sparse attention using one barrier-free wave32 per Q head."""
 
@@ -698,7 +696,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             spans.base_offsets.ptr, output_ptr, selected_count, block_size,
             spans.base_offsets.numel, query_heads, kv_heads, head_dim,
-            attention_scale, stream,
+            attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -722,6 +720,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     """Run variable-selection QSA rows over one shared paged BF16 K/V owner."""
 
@@ -751,7 +750,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             selected_counts_ptr, spans.base_offsets.ptr, output_ptr, rows,
             selected_stride, block_size, block_table_len, query_heads, kv_heads,
-            head_dim, attention_scale, stream,
+            head_dim, attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -775,6 +774,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
 ) -> None:
     """Run production H128 wave32 QSA over variable-selection prompt rows."""
 
@@ -804,7 +804,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32(
             query_ptr, key_cache_ptr, value_cache_ptr, selected_positions_ptr,
             selected_counts_ptr, spans.base_offsets.ptr, output_ptr, rows,
             selected_stride, block_size, block_table_len, query_heads, kv_heads,
-            head_dim, attention_scale, stream,
+            head_dim, attention_scale, stream, gate_ptr or None,
         ),
     )
 
@@ -817,6 +817,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
     query_heads: int, kv_heads: int, head_dim: int,
     scale: float | None = None, stream: int = 0,
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
     _page256: bool = False,
     _head_pair: bool = False,
     _head_quad: bool = False,
@@ -860,7 +861,8 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         selected_counts_ptr, spans.base_offsets.ptr, output_ptr, rows,
         selected_stride, block_size, spans.base_offsets.numel // rows,
         query_heads, kv_heads, head_dim,
-        head_dim ** -0.5 if scale is None else float(scale), stream))
+        head_dim ** -0.5 if scale is None else float(scale), stream,
+        gate_ptr or None))
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_page256_wave_rows_f32(*args, **kwargs) -> None:
@@ -888,7 +890,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
     *, workspace_ptr: int, workspace_bytes: int, rows: int, selected_stride: int,
     block_size: int, query_heads: int, kv_heads: int, head_dim: int,
     scale: float | None = None, stream: int = 0, library: ctypes.CDLL | None = None,
-    runtime: HipRuntime | None = None, _dense: bool = False,
+    runtime: HipRuntime | None = None, gate_ptr: int = 0, _dense: bool = False,
 ) -> None:
     """Run exact split-pass H256 attention over one device-selected row."""
     if (spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16
@@ -911,14 +913,15 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
               "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32")
     fn = signed_kernel_fn(
         library, symbol,
-        (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 4 + (ctypes.c_float, ctypes.c_void_p),
+        (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 4
+        + (ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p),
         ctypes.c_int,
     )
     _check_launch(runtime, fn(
         query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, spans.base_offsets.ptr,
         workspace_ptr, workspace_ptr + plane_bytes, output_ptr, counts_ptr, selected_stride,
         spans.base_offsets.numel, query_heads, kv_heads,
-        head_dim ** -0.5 if scale is None else float(scale), stream,
+        head_dim ** -0.5 if scale is None else float(scale), stream, gate_ptr or None,
     ))
 
 
@@ -986,6 +989,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    gate_ptr: int = 0,
     workspace: tuple[DeviceBuffer, DeviceBuffer] | None = None,
 ) -> None:
     """Exact ordered three-pass sparse QSA attention for multi-row (chunked) prefill.
@@ -1023,7 +1027,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
         fn = signed_kernel_fn(
             library,
             "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32",
-            _ARGS_SPARSE_ATTN_ORDERED_ROWS,
+            _ARGS_SPARSE_ATTN_ORDERED_ROWS_GATED,
             ctypes.c_int,
         )
         _check_launch(
@@ -1033,7 +1037,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
                 selected_counts_ptr, spans.base_offsets.ptr, scores.ptr,
                 coefficients.ptr, output_ptr, rows, selected_stride, block_size,
                 block_table_len, query_heads, kv_heads, head_dim, attention_scale,
-                stream,
+                stream, gate_ptr or None,
             ),
         )
         if workspace is None:
@@ -1483,6 +1487,44 @@ def qwen4_exp_qsa_select_blocks_f32_i64(
             stream,
         ),
     )
+
+
+def _mark_gate_fusion(function):
+    """Advertise the optional exact gate epilogue on a QSA sparse wrapper."""
+
+    function.supports_gate_fusion = True
+    return function
+
+
+for _gated_function in (
+    qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_page256_wave_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32,
+    qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32,
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32,
+):
+    _mark_gate_fusion(_gated_function)
+
+
+def qsa_kernel_supports_gate_fusion(function) -> bool:
+    """Whether a QSA sparse wrapper accepts the fused exact gate epilogue.
+
+    Callers that pass ``gate_ptr`` must also route the attention output to the
+    gated buffer and skip ``qwen4_exp_qsa_gate_context_f32``. Wrappers without
+    the marker (including monkeypatched test doubles and the split owner) keep
+    the unfused context + gate launch.
+    """
+
+    return bool(getattr(function, "supports_gate_fusion", False))
 
 
 def register_qwen4_exp_qsa_kernels(*, replace: bool = True) -> None:
