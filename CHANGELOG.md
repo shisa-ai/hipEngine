@@ -6,6 +6,33 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.10.0 - 2026-12-20
+
+### Models and serving
+
+- [NemoChonk Nano 95B-A7B](docs/API.md#nemochonk-on-strix-halo) runs on
+  Strix Halo from the original safetensors. Text chat supports reasoning,
+  streamed tool calls and structured output. Image requests load Pixtral on
+  demand and accept inline PNGs without streaming or tools.
+- NemoChonk can serve up to eight requests. Its built-in draft head is opt-in:
+  mixed batches can be slower than ordinary decoding. Use ordinary decoding
+  for grammar constraints, JSON close forcing and logprobs.
+- [Muse Glimmer 1.5](docs/API.md#muse-glimmer-15) adds a new tokenizer,
+  vision projector and DFlash2 draft format. Use matching 1.5 files with
+  `--speculative-provider dflash`. Text generation also runs on the W7900.
+
+### Performance and fixes
+
+- NemoChonk waits for complete UTF-8 characters before streaming text. A
+  character split across tokens could previously interrupt generation.
+- Strix Halo reuses GPU commands for eligible Ornith, Qwen4 and Muse Glimmer
+  requests. Flash-Next instead issues single-request decode operations directly.
+- Single-request prefill now uses smaller chunks for dense Qwen3.8-27B to
+  fix a slowdown, and larger chunks for Qwen3.6-35B-A3B, Gemma 4 26B-A4B and
+  NemoChonk. See the [Radeon 8060S measurements](benchmarks/README.md#strix-halo-release-measurements).
+- Qwen4 combines verification operations on W7900 and accounts for each
+  grid barrier when reserving temporary GPU memory.
+
 ## v0.9.1 - 2026-12-18
 
 ### Highlights

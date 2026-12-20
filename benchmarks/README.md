@@ -1,6 +1,23 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-17 UTC**
+Last updated: **2026-12-20 UTC**
+
+## Strix Halo release measurements
+
+The [Strix Halo table](#strix-halo--radeon-8060s--120-gb-gfx1151) reports
+single-request rates. The December 20 runs used a Ryzen AI Max+ 395 with
+Radeon 8060S, ROCm 10.2.0 and the defaults at `1293eb9f9`, except NemoChonk
+which used `02c87b724` for the UTF-8 streaming fix. Each request
+passed 512 input tokens to `LLM.generate_detailed()` and generated 129 tokens
+with greedy sampling, a 4,096-token context, prefix caching off and no drafting.
+The first output belongs to prefill. Decode counts the next 128 steps.
+
+Rates are medians across four prompt categories with one warmup and three
+measurements each. The timing boundaries differ by model. Use the whole-call
+times in the [release data](results/2026-12-20-gfx1151-release/rates.json)
+([method and scripts](results/2026-12-20-gfx1151-release/README.md))
+for end-to-end latency. The earlier comparisons below keep their original
+hosts and protocols. They are not controlled comparisons with this release.
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
@@ -359,9 +376,9 @@ replace the published performance rows.
 The October 22–23 batch-decode, cursor-upload, subset-head, prompt-lookup
 and fused-router diagnostics are archived in
 [`HISTORY.md`](HISTORY.md#qwen38-flash-next-http-prefill-and-decode-october-2223);
-current rates are in the next section.
+the October measurements follow.
 
-## Qwen3.8 Flash Next current production rates
+## Qwen3.8 Flash Next October production rates
 
 On Framework Desktop / Radeon 8060S/gfx1151, Qwen3.8-Flash-Next UD-Q4_K_XL,
 `production` profile (the default), BF16 KV, chunk 4096, greedy decode (compact
@@ -404,7 +421,7 @@ October 14 18-prompt cross-engine battery: 13/18 strict-exact, top-1 agreement
 against `strict`; long prompts are gated against what a single rounding flip
 does on the same prompts (floor 5.0e-3), plus retrieval answers at 8K and
 16K tokens, and the plan passes (16/16 answers, the same as `strict`).
-[Current rates and fresh correctness gate](results/2026-10-19-gfx1151-flashnext-topline/summary.json)
+[October rates and correctness checks](results/2026-10-19-gfx1151-flashnext-topline/summary.json)
 · [protocol and samples](results/2026-10-19-gfx1151-flashnext-topline/README.md)
 · [October 14 rates](results/2026-10-14-qwen4exp-prefill-select-fusion/README.md)
 · [long-prompt gate](results/2026-10-14-qwen4exp-long-context-gate/README.md)
@@ -674,7 +691,7 @@ October 23 resident eager medians: repeated token 9707, 128 greedy decode steps,
 
 All 90 serial/native next-token comparisons and 11 repeated public eager cases pass. Graph timings are excluded after output mismatches. [Resident protocol, commands and evidence](results/2026-10-23-gfx1151-paro-refresh/README.md) · [Independent quantization quality](#current-qwen36-35b-quantization-quality).
 
-The [October 24 AR/MTP retest](results/2026-10-24-gfx1151-paro-mtp-retest/NOTES.md) measured natural-suite decode 67.54 → 64.32 tok/s and whole-call 63.43 → 58.59 tok/s, with 88.42% acceptance. All 588 calls repeat within arm; AR/MTP IDs match on 12/21 cases, not all. The README MTP cell uses that natural suite; its plain cell is the earlier resident-harness result.
+The [October 24 AR/MTP retest](results/2026-10-24-gfx1151-paro-mtp-retest/NOTES.md) measured natural-suite decode 67.54 → 64.32 tok/s and whole-call 63.43 → 58.59 tok/s, with 88.42% acceptance. All 588 calls repeat within arm; AR/MTP IDs match on 12/21 cases, not all. The README pairs this historical MTP rate with December’s plain generation rate. Use the October pair here to compare decoding modes.
 
 **Cache-only MTP prompt priming:** On the same model/host, BF16 KV, one request/candidate and 128 greedy EOS-ignored outputs, historical rows compute KV only. The full 18-prompt category/heldout suite plus 512/1K/4K controls preserves IDs and acceptance across 294 calls. Natural median first-token latency falls 0.215 → 0.181 s; 4K falls 22.304 → 6.021 s. Pooled decode is unchanged at 64.47 tok/s; whole-call throughput improves 58.55 → 59.47 tok/s (+1.57%). [All length results, commands and interrupted-confirmation accounting](results/2026-10-24-gfx1151-paro-cache-only/NOTES.md) · [Summary](results/2026-10-24-gfx1151-paro-cache-only/summary.json).
 
@@ -710,13 +727,22 @@ context** is a capacity limit, not a full-length prefill.
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
+The first ten rows use 512 input tokens and 128 decode steps. Hy4, Laguna,
+Maple and the MTP column use separate workloads. Compare decoding modes
+using matched runs in the benchmark report, not adjacent columns.
+
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 | 1200.9 | **66.4** | 64.3 |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1418.1** | **56.7** | 80.1 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **404.5** | **12.15** | **22.4** |
-| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1036.2** | **23.7** | **28.9** |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1865.6** | **43.3** | **69.4** |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | — |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 | **962.3** | **64.4** | 64.3 |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 80.1 |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **22.4** |
+| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **28.9** |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **69.4** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | — |
+| NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | — |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | — |
 | Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
 | Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
 | Maple-Preview | 2-bit | **754.5** | **153.2** | — |
@@ -1962,7 +1988,7 @@ source that predates `fix: make Qwen3.8 Q4_K_S native B3 exact`),
 [`campaign plan`](../docs/campaigns/QWEN38-27B-GFX1151-CAMPAIGN.md).
 
 The standard (non-UD) `Q4_K_M` file is a separate lane from `Q4_K_S`.
-Current measurements use the public production profile, FP32 recurrent state,
+The earlier depth sweep used the public production profile, FP32 recurrent state,
 BF16 KV, two hardware queues, and a prepared 8,192-token session. Each shape
 has one discarded warmup and three measured resets; decode uses the
 backend-selected HIP graph path.
@@ -2147,6 +2173,7 @@ counts are reported under separate names for that reason.
 
 ### Radeon 8060S: Qwen3.6-35B-A3B GGUF
 
+For current short prompts see [the release table](#strix-halo-release-measurements).
 September 20 C1 measurements use two hardware queues, graph decode, and one
 4,226-token low-level BF16 session for both shapes. Each shape has one
 discarded warmup and three measurements; all 18 category/heldout graph/eager
@@ -2194,33 +2221,9 @@ is not bit-exact and costs more at 64K. Production rows after promotion are
 Evidence:
 [`chunk promotion`](results/2026-10-03-gfx1151-h2048moe-prefill-chunk-1024/README.md).
 
-**Shared-expert gate+up wave-strided loop (2026-10-03).** The Q8T16 shared
-gate+up pair was the worst-bandwidth stage in the decode step that was not
-already explained (87.1 MiB/token at 103 GB/s against 199 GB/s for the main
-dense GEMVs). At `rows == 1` it now runs `q8_0_t16_dual_split_gemv_kernel`
-(`WAVE_BLOCK_INDEX = true`) instead of `q8_0_t16_dual_gemv_kernel`. The change is
-**bit-identical** — with 128 threads the concat enumeration `k = tid + 128j` maps
-to `block_idx = tid/32 + 4j`, `lane = tid & 31`, exactly the split enumeration,
-so the per-thread FP32 accumulation order and the reduction tree are identical
-and a warp reads one Q8_0 block per iteration in both — and register pressure is
-identical (VGPR 56, SGPR 128, LDS 512). Isolated: **117.9 -> 142.5 GB/s
-(+20.8%)**. Real decode step, same-session A/B: `decode_ffn_moe_shared_gate_up`
-**-13.84%** (30182.3 -> 26006.3 us/32tok), decode **53.1877 -> 53.5820 tok/s
-(+0.741%)**. Evidence:
-[`shared-expert wave loop`](results/2026-10-03-gfx1151-shexp-wave-loop/README.md).
-
-**Selected Q4_K gate+up tile8 owner (2026-10-03).** `decode_ffn_moe_selected` was
-the largest remaining bandwidth-efficiency gap in the decode step (597.8
-MiB/token at 170.4 GB/s, 72% of the 237 GB/s ceiling, 3.678 ms of 17.81 ms) and
-its Q4_K gate+up leaf was register/occupancy-limited rather than
-bandwidth-limited: rocprofv3 at the production 2048x512x8 shape records **VGPR
-200 -> 88, LDS 1024 -> 512, grid.x 32 -> 64 blocks**, all at 128 threads. A new
-owner covers **8 columns per workgroup instead of 16** and is **byte-identical**
-— both launch `dim3 block(128)`, so thread K ownership, the reduction tree, the
-BF16 round-trip and the fused SiLU are unchanged. Real decode step, same-session
-A/B: `decode_ffn_moe_selected` **-6.83%** (125.727 -> 117.140 ms/32tok), decode
-**53.4247 -> 54.3652 tok/s (+1.760%)**, prefill flat. Evidence:
-[`selected Q4_K tile8 owner`](results/2026-10-03-gfx1151-selected-q4-tile8-owner/README.md).
+October 3 decode experiments preserved output bits. See the paired measurements
+for the [shared expert](results/2026-10-03-gfx1151-shexp-wave-loop/README.md)
+and [selected Q4_K experts](results/2026-10-03-gfx1151-selected-q4-tile8-owner/README.md).
 
 **Selected-expert prefill multi-wave pairing (2026-10-03).** The two
 selected-expert prefill kernels of this model launched one wave32 per output
@@ -2248,7 +2251,7 @@ chunk 1024, 3 measured runs each): **1450.78 -> 1633.33 tok/s (+12.58%)**. Evide
 
 ### Radeon 8060S: Gemma 4 26B-A4B `UD-Q4_K_XL`
 
-#### Topline 512/128 (2026-10-15)
+#### October 15 reference, 512/128
 
 Framework Desktop / Radeon 8060S (`gfx1151`), production profile, BF16 KV,
 512 prompt tokens and 128 greedy outputs ignoring EOS, one warmup and three

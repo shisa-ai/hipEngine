@@ -40,12 +40,13 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
 | Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL`; matching 1.5 vision and DFlash2 files optional | Text on W7900; `dflash` registered | Text, images and opt-in `dflash` | — | [Setup](API.md#muse-glimmer-15) |
 | Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | — | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
 | Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
-| Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks | — | Yes: text/chat, AR and explicit MTP | — | [Model card](model-cards/MODEL-NEMOCHONK.md) |
+| Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks | — | Text/chat, Pixtral images, tools, structured output and explicit MTP | — | [Model card](model-cards/MODEL-NEMOCHONK.md) |
 
 Dynamic-GGUF coverage is artifact-specific: the integration packet measured
 single-request execution on the RX 7900 XTX and records known
@@ -69,8 +70,9 @@ size of the FP8 files. This is a safetensors path, not arbitrary Llama GGUF.
 
 ### Optional files and request limits
 
-- **Images:** provide a matching projector with `vision_model` or
-  `--vision-model`. [Gemma 4](reference/GEMMA4-VISION.md) image tests ran on
+- **Images:** [NemoChonk](API.md#nemochonk-on-strix-halo) loads its Pixtral weights
+  from the model directory. For GGUF models, provide the matching projector
+  with `vision_model` or `--vision-model`. [Gemma 4](reference/GEMMA4-VISION.md) image tests ran on
   W7900. Flash-Next's short multimedia requests have [separate limits](API.md#qwen4exp-bounded-multimodal-chat).
   Do not assume the same projector works with Qwen4-35B-A3B.
 - **Drafting:** a model can generate without its optional draft file. See

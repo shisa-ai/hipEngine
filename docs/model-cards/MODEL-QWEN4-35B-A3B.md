@@ -33,11 +33,11 @@ tensor types they cover.
 
 ## Getting started
 
-Keep the two target shards together. The second holds embeddings, not the
-optional draft head. Let the loader choose the quantization from the model.
+Pass the directory containing both target shards. The second holds embeddings,
+not the optional draft head. Let the loader choose the quantization from the model.
 
 ```bash
-hipengine serve --model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+hipengine serve --model /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL \
   --served-model-name qwen4
 ```
 
@@ -46,6 +46,13 @@ head and `qwen4_exp_mtp`. The [W7900 comparison](../../worklog/entries/20261217T
 found shorter decode times with automatic draft depth, but some outputs
 differed from ordinary generation. On the [8060S workload](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-mtp-economics.json)
 the extra draft work cost more time overall than it saved.
+
+On Strix Halo, single-slot production and fast decoding reuse a whole-step
+GPU command graph. A new graph needs at least 96 remaining transitions in
+the current attention mode. Short requests can reuse a graph but otherwise
+stay on segmented execution. Set `HIPENGINE_SUBMISSION_TRANSPORT=hipgraph`
+to use segmented execution. This does not enable the W7900 split-attention
+kernel or change the MTP verifier. See the [8060S results](../../benchmarks/README.md#strix-halo-release-measurements).
 
 ## What was exercised
 

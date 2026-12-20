@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import statistics
 import subprocess
 import sys
 import tomllib
@@ -231,7 +232,42 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     assert "docs/HOWTO-README.md" in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
 
-def test_flashnext_gfx1151_highlights_match_fresh_same_host_artifacts() -> None:
+def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
+    root = Path(__file__).resolve().parents[1]
+    results = root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json'
+    report = json.loads(results.read_text(encoding='utf-8'))
+    assert report['dirty'] is False and report['gpu_id'] == 'gfx1151'
+    assert report['execution_profile'] == 'default'
+    assert report['output_tokens'] == report['decode_transitions'] + 1 == 129
+    assert report['prompt_tokens'] == 512 and report['capacity'] == 1
+    assert report['prefix_cache'] == report['speculative_mtp_serving'] == 'off'
+    assert set(report['models']) == {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'nemo', 'ornith'}
+    for key, model in report['models'].items():
+        if key in ('nemo', 'paro'):
+            assert model['execution_profile'] is None and model['manifest'] is None
+        else:
+            assert model['execution_profile'] == 'production' and len(model['manifest']) == 64
+        assert model['logits']['finite'] and model['logits']['manifest'] == model['manifest']
+        assert len(model['rows']) == 16
+        for category in ('code', 'general_en', 'general_ja', 'mixed_ja_en'):
+            rows = [r for r in model['rows'] if r['category'] == category]
+            assert [r['visit'] for r in rows] == [-1, 0, 1, 2]
+            assert len({(r['prompt'], r['output']) for r in rows}) == 1
+            if category == 'code':
+                assert rows[0]['prompt'] == model['logits']['prompt']
+        expected = f"| {model['model']} | {model['quant']} |"
+        for phase, tokens in [('prefill', 512), ('decode', 128)]:
+            rates = [tokens / r[phase + '_s'] for r in model['rows'] if r['visit'] >= 0]
+            summary = model['summary'][phase + '_tok_s']
+            assert (summary['min'], summary['median'], summary['max']) == (
+                min(rates), statistics.median(rates), max(rates)
+            )
+            expected += f" **{summary['median']:.1f}** |"
+        for path in (root / 'README.md', root / 'benchmarks/README.md'):
+            assert expected in path.read_text(encoding='utf-8')
+
+
+def test_flashnext_gfx1151_october_same_host_artifacts_and_retained_mtp() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     results = repo_root / "benchmarks/results/2026-10-19-gfx1151-flashnext-topline"
     summary = json.loads((results / "summary.json").read_text(encoding="utf-8"))
@@ -266,10 +302,12 @@ def test_flashnext_gfx1151_highlights_match_fresh_same_host_artifacts() -> None:
     for key in ("numerical_passed", "state_passed", "lifecycle_passed"):
         assert gate["decision"][key] is True
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
+    release = json.loads((repo_root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json').read_text())
+    rates = release['models']['flash']['summary']
     expected = (
         "| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | "
-        f"**{headline['prompt_processing_tok_s']:.1f}** | "
-        f"**{headline['text_generation_tok_s']:.1f}** | "
+        f"**{rates['prefill_tok_s']['median']:.1f}** | "
+        f"**{rates['decode_tok_s']['median']:.1f}** | "
         f"**{headline['with_mtp_tok_s']:.1f}** |"
     )
     for path in (repo_root / "README.md", repo_root / "benchmarks/README.md"):

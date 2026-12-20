@@ -414,6 +414,14 @@ reports this under `sampling.speculative`, including pinned target/drafter
 identities, exactness mode, and the D4 `0.9469x` fallback evidence. This is an
 opt-in correctness route, not a throughput claim or automatic/default policy.
 
+### Muse Glimmer 1.5
+
+Use the 1.5 target GGUF for text on `hip_gfx1151` or `hip_gfx1100`. For
+images, pass the matching 1.5 projector with `--vision-model`. Do not mix
+versions: the tokenizer, patch layout and image positions changed. For
+optional drafting, use the `dflash` provider below with the 1.5 DFlash2
+sidecar. The provider reads the draft architecture from the file.
+
 Muse Glimmer 30B ships a block-diffusion drafter (DFlash) as a separate
 `dflash-*.gguf` sidecar beside the target artifact. DFlash is a generic
 speculative provider: explicit per request, not a default. An opted-in request
@@ -490,13 +498,39 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 
 | Target | What to pass | Request limits |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | First of two target shards, optional Q8 MTP head | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards, optional Q8 MTP head | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |
 
 See [draft providers](MTP-SERVING.md#separate-draft-providers) for the
 model-specific names. Loading a vision projector does not enable drafting.
+
+### NemoChonk on Strix Halo
+
+Use the original safetensors directory, including the tokenizer and model
+configuration. No GGUF conversion or separate vision projector is needed.
+
+```bash
+hipengine serve --model /models/NemoChonk-Nano-95B-A7B-Preview \
+  --backend hip_gfx1151 --served-model-name nemochonk \
+  --max-context-tokens 8192 --max-active-requests 1
+```
+
+For text chat, use `/v1/chat/completions`. The server separates reasoning
+from answer text and parses Mistral v15 tool calls. For streamed tools,
+wait for the completed call before executing it. Send tool results back
+with the matching `tool_call_id`.
+
+- **Images:** send inline PNG `image_url` parts with `n=1` and streaming
+  off. The first image request loads Pixtral. Remote URLs, tools, grammar,
+  logprobs, sessions and continuations are not supported in image requests.
+- **Drafting:** set `"speculative_mtp": true` on eligible text requests to
+  use the built-in draft head. For grammar constraints, JSON close forcing
+  or logprobs, use ordinary decoding (`"speculative_mtp": false`).
+- **Capacity:** the default context is 8,192 tokens. Up to eight requests
+  can share the resident model. The [model card](model-cards/MODEL-NEMOCHONK.md#open-limits)
+  distinguishes long-context retrieval tests from short generation checks.
 
 ### Hy4 Flash text inference
 
@@ -1551,9 +1585,10 @@ full, and deleting a session frees capacity.
 ### Tool calling
 
 `POST /v1/chat/completions` accepts OpenAI-style `tools`, `tool_choice`, and
-`parallel_tool_calls` for local-agent clients such as pi. hipEngine injects a
-Qwen-style tool block into the rendered chat prompt and expects the model to
-emit tool calls as:
+`parallel_tool_calls` for local-agent clients such as pi. The format on the
+model side depends on the checkpoint. [NemoChonk](#nemochonk-on-strix-halo)
+uses Mistral v15, not XML. For Qwen, hipEngine injects a Qwen-style tool
+block into the rendered chat prompt and expects the model to emit tool calls as:
 
 ```text
 <tool_call>

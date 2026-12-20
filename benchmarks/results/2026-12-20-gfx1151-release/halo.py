@@ -1,0 +1,109 @@
+"""Time one-slot greedy GGUF generation. Run from the repository with PYTHONPATH=."""
+import json
+import statistics
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+from hipengine import LLM, SamplingParams
+from hipengine.core.memory import memory_stats
+from scripts import qwen4exp_canonical_ar_bench as canon
+
+
+def stamp_first(owner, method, split):
+    original = getattr(owner, method)
+
+    def timed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not split:
+            split.append(time.perf_counter())
+        return result
+
+    setattr(owner, method, timed)
+
+
+def main():
+    family, model, dest = sys.argv[1:]
+    assert not Path(dest).exists()
+    assert not subprocess.check_output(['git', 'status', '--porcelain'])
+    split = []
+    if family in ('dense', 'moe', 'ud', 'ornith'):
+        from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
+        stamp_first(Qwen35GGUFResidentModelRunner, '_finish_native_prefill', split)
+    elif family == 'paro':
+        from hipengine.generation.qwen35_paro import Qwen35ParoResidentModelRunner
+        stamp_first(Qwen35ParoResidentModelRunner, 'prefill_batch', split)
+    elif family == 'nemo':
+        from hipengine.generation.nemochonk import NemochonkResidentModelRunner
+        stamp_first(NemochonkResidentModelRunner, 'prefill_batch', split)
+    elif family == 'gemma':
+        from hipengine.runtime.gemma4 import Gemma4Runner
+        stamp_first(Gemma4Runner, 'forward_argmax', split)
+    else:
+        assert family in ('flash', 'q4', 'muse')
+    src = canon.DEFAULT_SOURCE_PROMPTS
+    report = dict(model_path=model, host=canon._host_metadata(), command=sys.argv,
+                  commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+                  dirty=False, source_sha256=canon.sha256_path(src), rows=[])
+    report['host'].pop('machine_id', None)
+    with closing(LLM(model, backend='hip_gfx1151', max_sequence_length=4096,
+                     max_active_requests=1, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        g = llm._get_text_generator()
+        if family in ('nemo', 'paro'):
+            assert llm.resolved_execution_profile is None and llm.execution_profile_manifest_sha256 is None
+        else:
+            assert llm.resolved_execution_profile == 'production' and not llm.execution_profile_fell_back_to_strict
+        report['execution_profile'] = llm.resolved_execution_profile
+        report['manifest'] = llm.execution_profile_manifest_sha256
+        material = canon._read_prompt_rows(src)
+        cases = {}
+        for category in canon.CANONICAL_CATEGORIES:
+            text, _ = canon._category_material(material, category)
+            if family in ('q4', 'flash'):
+                ids = canon._exact_case_tokens(g.tokenizer, category_material=text, target_tokens=512)
+            else:
+                ids = list(g.tokenize(text))
+                ids = (ids * (512 // len(ids) + 1))[:512]
+            cases[category] = tuple(ids)
+        params = SamplingParams(max_tokens=129, temperature=0, ignore_eos=True)
+        refs = {}
+        for visit in range(-1, 3):
+            for category, ids in cases.items():
+                split.clear()
+                start = time.perf_counter()
+                out, = llm.generate_detailed([ids], params)
+                end = time.perf_counter()
+                diag = getattr(out.telemetry, 'diagnostics', None) or {}
+                cache = diag.get('prefix_cache', {})
+                assert not cache.get('reused_tokens')
+                if family in ('q4', 'flash'):
+                    ph = diag['request_phases']
+                    assert ph['complete'] and ph['decode_transitions'] == 128 and not ph['cached_prompt_tokens']
+                    pp, tg = ph['prefill_wall_ms'] / 1000, ph['decode_wall_ms'] / 1000
+                elif family == 'muse':
+                    pp, tg = g.last_prefill_seconds, g.last_decode_seconds
+                    assert not diag['decode_graph']['fallback']
+                else:
+                    first, = split
+                    pp, tg = first - start, end - first
+                seq = out.generated_token_ids
+                if family == 'nemo':
+                    assert out.text == g.tokenizer.decode(seq, skip_special=False)
+                print(category, visit, len(seq), len(set(seq)), 512/pp, 128/tg, flush=True)
+                assert len(seq) == 129 and len(set(seq)) > 4 and out.prompt_tokens in (None, 512)
+                assert refs.setdefault(category, seq) == seq and 0 < pp < end-start and 0 < tg < end-start
+                report['rows'].append(dict(category=category, visit=visit, prompt=canon.token_ids_sha256(ids),
+                                           output=canon.token_ids_sha256(seq), unique=len(set(seq)),
+                                           prefill_s=pp, decode_s=tg, wall_s=end-start))
+        report['peak_allocated_bytes'] = memory_stats()['peak_allocated_bytes']
+        for field, tokens in [('prefill_s', 512), ('decode_s', 128)]:
+            rates = [tokens / row[field] for row in report['rows'] if row['visit'] >= 0]
+            print(field, min(rates), statistics.median(rates), max(rates))
+    assert 'torch' not in sys.modules
+    Path(dest).write_text(json.dumps(report, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()

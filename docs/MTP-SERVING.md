@@ -22,7 +22,7 @@ does not make an arbitrary target and draft checkpoint compatible.
 
 | Provider | Target and scope |
 | --- | --- |
-| `dflash` | [Muse Glimmer 30B](API.md#muse-glimmer-prefix-reuse) with BF16 cache and greedy sampling. Streaming is supported. [Laguna](campaigns/LAGUNA.md) uses its own drafter. |
+| `dflash` | [Muse Glimmer 30B and 1.5](API.md#muse-glimmer-prefix-reuse) with a matching draft file, BF16 cache and greedy sampling. Use `dflash` for the 1.5 DFlash2 file too. [Laguna](campaigns/LAGUNA.md) uses its own drafter. |
 | `dspark` | [Inkling 2 Mini GGUF](model-cards/MODEL-INKLING2-MINI.md), both AMD backends. Keep verification non-streaming. |
 | `dspine`, `eagle4` | Qwen3.5 `Q4_K_M` GGUF on `hip_gfx1151`, with a compatible feature drafter for greedy generation. |
 | `qwen4_exp_mtp` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) with an explicit matching head. Do not infer a speedup from the presence of the head. |
@@ -144,7 +144,7 @@ routes reach the provider and refuse by name when unconfigured.
 
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
-| gfx1151 | bf16 | C1, K≤3 (checkpoint depth 3) | greedy_fast, processed_argmax, sampled | no (no retained evidence rows) | yes through the model capability declaration and model-owned `generate_speculative_mtp_detailed` / `SamplingParams(speculative_mtp=True)` route; gfx1100 refused by name (`mtp_backend_unsupported`) |
+| gfx1151 | bf16 | 1–8 active requests, depth 1–3 | greedy_fast, processed_argmax, sampled | No: mixed batches can be slower than AR | `SamplingParams(speculative_mtp=True)` or `"speculative_mtp": true` over HTTP |
 
 The single-layer MTP head lives in the checkpoint and runs through
 `NemochonkGenerator`, not the shared staged adapter. Greedy requests keep the
@@ -153,8 +153,10 @@ argmax in a split GPU kernel, and adapt the candidate depth between the
 checkpoint depth 3 and depth 1 from recent draft acceptance; sampled and
 processed-argmax requests keep host logits for their sampler. Short
 real-checkpoint runs matched AR and MTP token-for-token for greedy 24-token
-and sampled 16-token requests; group width above one row and depth above three
-are refused by name. See [the model card](model-cards/MODEL-NEMOCHONK.md).
+and sampled 16-token requests. At widths 4–7, a row can revert to AR if
+acceptance stays below 90% for two cycles at depth one. Use AR for logprobs,
+grammar constraints and JSON close forcing. The `bf16` serving setting does
+not disable the checkpoint's internal FP8 cache. See [the model card](model-cards/MODEL-NEMOCHONK.md).
 
 ### Compact DMS
 

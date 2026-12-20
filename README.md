@@ -4,9 +4,9 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.9.1.** Speeds up Qwen4 on Radeon Pro W7900 and Ornith
-on Strix Halo, and adds optional DFlash2 drafting for Qwen4.
-See the [release notes](CHANGELOG.md#v091---2026-12-18) for scope and limitations.
+**Current release: v0.10.0.** Run NemoChonk with images and tools on Strix Halo,
+use Muse Glimmer 1.5, and process long prompts faster on selected Qwen and Gemma models.
+See the [release notes](CHANGELOG.md#v0100---2026-12-20) for scope and limitations.
 
 ## Why use hipEngine?
 
@@ -30,12 +30,14 @@ See the [release notes](CHANGELOG.md#v091---2026-12-18) for scope and limitation
   Qwen3.5/3.6/3.8 dense and mixture-of-experts models, Qwen3.8 Flash-Next,
   [Hy4 Flash](docs/API.md#hy4-flash-text-inference) with SSD-backed lookup,
   [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md), dense Llama
-  safetensors, [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse),
+  safetensors, [Muse Glimmer 30B and 1.5](docs/API.md#muse-glimmer-15),
+  [NemoChonk Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md), Ornith 1.5,
   [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md),
   [Laguna S 2.1](docs/campaigns/LAGUNA.md), and
   [Maple-Preview](docs/campaigns/MAPLE.md).
 - **Image input:** [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer
-  use separate vision files. Flash-Next also accepts short video inputs.
+  use separate vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo)
+  includes vision weights. Flash-Next also accepts short video inputs.
 - **Document understanding:** [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) for full-page
   OCR and [EVIE 4.5B / 8B](docs/model-cards/MODEL-EVIE.md) for visual document retrieval.
 - **Speech:** [VibeVoice ASR](docs/model-cards/MODEL-VIBEVOICE-ASR.md) for transcription
@@ -93,13 +95,22 @@ context** is a capacity limit, not a full-length prefill.
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
+The first ten rows use 512 input tokens and 128 decode steps. Hy4, Laguna,
+Maple and the MTP column use separate workloads. Compare decoding modes
+using matched runs in the benchmark report, not adjacent columns.
+
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 | 1200.9 | **66.4** | 64.3 |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1418.1** | **56.7** | 80.1 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **404.5** | **12.15** | **22.4** |
-| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1036.2** | **23.7** | **28.9** |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1865.6** | **43.3** | **69.4** |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | — |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 | **962.3** | **64.4** | 64.3 |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 80.1 |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **22.4** |
+| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **28.9** |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **69.4** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | — |
+| NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | — |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | — |
 | Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
 | Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
 | Maple-Preview | 2-bit | **754.5** | **153.2** | — |

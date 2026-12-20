@@ -1,3 +1,9 @@
+- **2026-12-20** — [Radeon 8060S release measurements](results/2026-12-20-gfx1151-release/README.md), single-request `generate_detailed`, 512 inputs and 128 decode steps. Previous → refreshed prefill / decode in tok/s (changes in displayed benchmarks, **not** paired speedups; hosts, prompts and timing boundaries differ):
+  - Qwen3.6-35B-A3B `UD-Q4_K_M`: 1418.1 / 56.7 → 1818.6 / 60.8 (+28.2% / +7.3%); ParoQuant W4: 1200.9 / 66.4 → 962.3 / 64.4 (−19.9% / −3.1%).
+  - Qwen3.8-27B `Q4_K_M`: 404.5 / 12.15 → 578.5 / 12.16 (+43.0% / +0.1%); Flash-Next `UD-Q4_K_XL`: 1036.2 / 23.7 → 1016.4 / 18.9 (−1.9% / −20.3%).
+  - Gemma 4 26B-A4B `UD-Q4_K_XL`: 1865.6 / 43.3 → 1884.1 / 43.0 (+1.0% / −0.7%).
+  - First rows for this workload: Qwen4 `UD-Q4_K_XL` 2043.4 / 55.4, Qwen3.6 `Q4_K_M` 2031.7 / 68.5, Muse Glimmer 1.5 `UD-Q4_K_XL` 613.5 / 13.9, NemoChonk W8 + MXFP4 897.2 / 27.8, Ornith 1.5 `Q4_K_M` 1990.6 / 68.6. MTP and prefix reuse retain separate measurements.
+
 - **2026-12-17** — First 8K highlights for [Hy4 Flash Q4_K_M](results/2026-12-16-gfx1151-hy4-long-prefill.json) on Radeon 8060S (129 outputs, 233.64 prefill / 15.26 decode tok/s) and [Inkling 2 Mini UD-Q4_K_M](results/2026-12-14-w7900-inkling2-long-decode.json) on W7900 (128 outputs, 50.52 HTTP decode tok/s). No previous rows for these workloads.
 - **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` public prefill rose from 547.6–548.8 to 549.1–550.5 tok/s and decode from 43.68–43.74 to 43.91–43.94 since the prior peer run. hipEngine led llama.cpp HIP decode by 5.54–5.81%; llama.cpp prefilled 2.28–2.34× faster. Qwen3.6 `UD-Q4_K_M` led both streaming metrics. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-4af6c99e1.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-4af6c99e1.json).
 

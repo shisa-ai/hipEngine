@@ -402,10 +402,14 @@ libraries, 2026-12-18) against the pinned snapshot above:
 
 ### Measured throughput
 
-All rates below are measured, not projected. They use the resident generator
-in a persistent process after load, prompt `"The capital of France is"`,
-24 greedy tokens, median of three runs. The host is shared with the loaded
-59.8 GB checkpoint and no other GPU workload.
+For current single-request rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements).
+With one resident slot the scheduler now processes up to 2,048 prompt tokens
+per chunk. With more slots it keeps 512-token chunks so requests can take turns.
+
+The [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
+below times the whole request after load, not just decode. It uses the prompt
+`"The capital of France is"` and 24 greedy outputs, median of three runs.
+Acceptance on this one prompt does not predict mixed-batch speed.
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
@@ -445,7 +449,8 @@ number of active rows. With eight distinct 64-token prompts (same 32 decode
 tokens), adaptive MTP accepted 179 of 213 drafts (84.0%) and measured 59.8
 tok/s aggregate decode against 74.3 tok/s AR on the same host.
 
-Combined prefill stack (W8 trunk + FP8 indexer/KV + WMMA routed experts,
+Historical prefill comparison, before the 2,048-token policy (W8 trunk +
+FP8 indexer/KV + WMMA routed experts,
 dense/router/GDP/attention and 1024-token single-request chunks), measured on
 `gfx1151` with `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096
 --repeats 3` on the pinned snapshot:
