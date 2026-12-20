@@ -79,6 +79,11 @@ from hipengine.kvcache.dms_sidecar import (
     load_external_dms_sidecar,
     screen_external_sidecar,
 )
+from hipengine.kvcache.host_parking import (
+    HostExtent,
+    HostParkingArena,
+    HostParkingUnavailable,
+)
 from hipengine.kvcache.tiering import (
     ColdCodecResult,
     ColdObjectKey,
@@ -184,6 +189,9 @@ __all__ = [
     "DenseKVOperation",
     "DenseKVResidentRunnerAdapter",
     "GlobalDeviceKVPool",
+    "HostExtent",
+    "HostParkingArena",
+    "HostParkingUnavailable",
     "GlobalKVPoolSet",
     "GlobalPageLease",
     "GraphReplayBinding",

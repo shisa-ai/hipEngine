@@ -1007,6 +1007,7 @@ class _Qwen4ExpServingRow:
     prefix_lookup: bool = False
     prefix_matched_tokens: int = 0
     prefix_reused_tokens: int = 0
+    prefix_source: str | None = None
     prefix_restore_bytes: int = 0
     prefix_restore_ms: float = 0.0
     prefix_reason: str | None = None

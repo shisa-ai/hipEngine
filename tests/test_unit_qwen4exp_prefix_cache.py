@@ -25,6 +25,7 @@ from hipengine.generation.qwen4_exp_gguf import (
 )
 from hipengine.generation.registry import GenerationRequest
 from hipengine.runtime.qwen4_exp_prefix_cache import (
+    ParkedPrefixSnapshot,
     PrefixChain,
     Qwen4ExpPrefixCache,
     capture_targets,
@@ -71,6 +72,59 @@ class _Arena:
     def read(self, buffer, start=0, nbytes=None):
         size = buffer.nbytes if nbytes is None else nbytes
         return bytes(self.memory[buffer.ptr + start:buffer.ptr + start + size])
+
+
+_HOST_BASE = 1 << 40
+
+
+class _HostArena(_Arena):
+    """Arena plus a separate pinned-host byte space for parking tests."""
+
+    def __init__(self, size=1 << 22, host_size=1 << 22):
+        super().__init__(size)
+        self.host_memory = bytearray(host_size)
+        self.host_top = 0
+        self.host_live = {}
+        self.host_allocations = 0
+        self.host_frees = 0
+        self.host_fail = False
+
+    def host_malloc(self, nbytes):
+        if self.host_fail:
+            raise MemoryError("host allocation refused")
+        size = int(nbytes)
+        ptr = self.host_top
+        self.host_top += (size + 63) // 64 * 64
+        if self.host_top > len(self.host_memory):
+            raise MemoryError("host memory exhausted")
+        address = _HOST_BASE + ptr
+        self.host_live[address] = size
+        self.host_allocations += 1
+        return address
+
+    def host_free(self, ptr):
+        address = int(ptr)
+        if address not in self.host_live:
+            raise RuntimeError("invalid host free")
+        del self.host_live[address]
+        self.host_frees += 1
+
+    def memcpy(self, dst, src, nbytes, kind):
+        del kind
+        dst_host = int(dst) >= _HOST_BASE
+        src_host = int(src) >= _HOST_BASE
+        if dst_host and src_host:
+            d = int(dst) - _HOST_BASE
+            s = int(src) - _HOST_BASE
+            self.host_memory[d:d + nbytes] = self.host_memory[s:s + nbytes]
+        elif dst_host:
+            d = int(dst) - _HOST_BASE
+            self.host_memory[d:d + nbytes] = self.memory[src:src + nbytes]
+        elif src_host:
+            s = int(src) - _HOST_BASE
+            self.memory[dst:dst + nbytes] = self.host_memory[s:s + nbytes]
+        else:
+            self.memory[dst:dst + nbytes] = self.memory[src:src + nbytes]
 
 
 class _Attention:
@@ -187,9 +241,57 @@ class _ArenaRunner:
         self.closed = True
 
 
+class _DraftRunner:
+    """Minimal MTP draft state owner with one attention/index plane pair."""
+
+    def __init__(self, arena, positions=2048):
+        self.arena = arena
+        self.attention = _Attention(arena, positions)
+        self.index = _Index(arena, positions)
+        self.position = 0
+
+    def reset(self):
+        self.position = 0
+
+    def adopt_prefix_position(self, position):
+        self.attention.set_position(max(int(position) - 1, 0))
+        self.index.restore_count(int(position))
+        self.position = int(position)
+
+    def write_tokens(self, tokens, start=0):
+        for offset, token in enumerate(tokens):
+            position = int(start) + offset
+            _fill(self.arena, self.attention.key_cache,
+                  position * ROW, ROW, token + position + 9)
+            _fill(self.arena, self.attention.value_cache,
+                  position * ROW, ROW, 5 * token)
+            _fill(self.arena, self.index.raw_keys,
+                  position * INDEX, INDEX, token * 11)
+            if (position + 1) % RATIO == 0:
+                _fill(self.arena, self.index.pooled_keys,
+                      position // RATIO * INDEX, INDEX, token + position // RATIO)
+        self.position = int(start) + len(tokens)
+
+    def dump(self):
+        return b"".join((
+            self.arena.read(self.attention.key_cache, 0, self.position * ROW),
+            self.arena.read(self.attention.value_cache, 0, self.position * ROW),
+            self.arena.read(self.index.raw_keys, 0, self.position * INDEX),
+            self.arena.read(self.index.pooled_keys, 0, self.position // RATIO * INDEX),
+        ))
+
+
 def _tokens(count, seed):
     rng = np.random.default_rng(seed)
     return [int(value) for value in rng.integers(1, 200, size=count)]
+
+
+def _entry_bytes(depth=600):
+    return (
+        depth * (2 * ROW + INDEX) * 2
+        + depth // RATIO * INDEX * 2
+        + 2 * STATE
+    )
 
 
 def _prefill(runner, tokens, chunk=64):
@@ -381,10 +483,10 @@ class _Tokenizer:
         return ":".join(str(value) for value in ids)
 
 
-def _serving(monkeypatch, *, prefix_cache, chunk=64):
+def _serving(monkeypatch, *, prefix_cache, chunk=64, arena_cls=_Arena):
     from tests._qwen4_exp_c1_control import select_request_owned_c1
     select_request_owned_c1(monkeypatch)
-    arena = _Arena(1 << 24)
+    arena = arena_cls(1 << 24)
     primary = _ArenaRunner(arena)
     primary.prefill_chunk_size = chunk
     generator = Qwen4ExpGGUFTextGenerator(
@@ -643,3 +745,320 @@ def test_served_phase_accounting_covers_cold_cached_and_streamed_requests(monkey
         assert phases["request_wall_ms"] >= phases["prefill_wall_ms"] + phases["decode_wall_ms"]
         assert phases["new_prompt_tokens"] + phases["cached_prompt_tokens"] == phases["prompt_tokens"]
     assert warm.telemetry.diagnostics["request_phases"]["cached_prompt_tokens"] == len(_Tokenizer().encode(first))
+
+
+# -- host-parked multi-session checkpoints ----------------------------------
+
+
+def test_host_parking_parks_an_evicted_checkpoint_and_restores_exact_state() -> None:
+    arena = _HostArena()
+    cache = Qwen4ExpPrefixCache(
+        arena,
+        limit_bytes=1 << 20,
+        max_entries=1,
+        host_limit_bytes=1 << 20,
+        host_slab_bytes=4096,
+    )
+    prompt_a = _tokens(600, seed=21)
+    prompt_b = _tokens(600, seed=22)
+    suffix_a = _tokens(301, seed=23)
+    suffix_b = _tokens(257, seed=24)
+    writer_a = _ArenaRunner(arena)
+    writer_b = _ArenaRunner(arena)
+    try:
+        _prefill(writer_a, prompt_a)
+        chain_a, snapshot_a, _ = cache.capture(
+            prompt_a, writer_a, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert snapshot_a is not None
+        a_segment_ptr = snapshot_a.segments[0].buffer.ptr
+        a_recurrent_ptr = snapshot_a.recurrent.ptr
+        cache.release_chain(chain_a)
+
+        _prefill(writer_b, prompt_b)
+        chain_b, snapshot_b, _ = cache.capture(
+            prompt_b, writer_b, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert snapshot_b is not None
+        cache.release_chain(chain_b)
+        assert cache.entries == 1 and cache.parked_entries == 1
+        assert cache.counters["host_parks"] == 1
+        assert cache.counters["evictions"] == 0
+        assert a_segment_ptr not in arena.live and a_recurrent_ptr not in arena.live
+        assert arena.host_live
+        assert cache.host_bytes <= cache.host_limit_bytes
+
+        parked = cache.lookup(prompt_a + suffix_a, need_draft=False)
+        assert isinstance(parked.snapshot, ParkedPrefixSnapshot)
+        assert parked.snapshot.depth == 600
+        warm = _ArenaRunner(arena)
+        warm.reset()
+        restored_chain, copied = cache.restore(parked.snapshot, warm, None)
+        assert copied > 0 and warm.position == 600
+        assert cache.counters["host_restores"] == 1
+        assert cache.counters["host_restore_bytes"] > 0
+        _prefill(warm, (prompt_a + suffix_a)[600:])
+        cold = _ArenaRunner(arena)
+        _prefill(cold, prompt_a + suffix_a)
+        assert warm.dump() == cold.dump()
+        cache.release_chain(restored_chain)
+
+        # B was parked when A was rehydrated; returning to B restores it too.
+        parked_b = cache.lookup(prompt_b + suffix_b, need_draft=False)
+        assert isinstance(parked_b.snapshot, ParkedPrefixSnapshot)
+        warm_b = _ArenaRunner(arena)
+        warm_b.reset()
+        restored_b, _ = cache.restore(parked_b.snapshot, warm_b, None)
+        _prefill(warm_b, (prompt_b + suffix_b)[600:])
+        cold_b = _ArenaRunner(arena)
+        _prefill(cold_b, prompt_b + suffix_b)
+        assert warm_b.dump() == cold_b.dump()
+        cache.release_chain(restored_b)
+        assert cache.resident_bytes <= cache.limit_bytes
+        assert cache.host_bytes <= cache.host_limit_bytes
+        assert cache.counters["evictions"] == 0
+    finally:
+        cache.close()
+    assert not arena.host_live
+
+
+def test_host_parked_restore_direct_h2d_when_device_budget_cannot_rehydrate() -> None:
+    arena = _HostArena()
+    per_entry = _entry_bytes(600)
+    cache = Qwen4ExpPrefixCache(
+        arena,
+        limit_bytes=per_entry + 4096,
+        max_entries=1,
+        host_limit_bytes=1 << 20,
+        host_slab_bytes=4096,
+    )
+    prompt_a = _tokens(600, seed=31)
+    prompt_b = _tokens(600, seed=32)
+    suffix = _tokens(64, seed=33)
+    writer_a = _ArenaRunner(arena)
+    writer_b = _ArenaRunner(arena)
+    try:
+        _prefill(writer_a, prompt_a)
+        chain_a, snapshot_a, _ = cache.capture(
+            prompt_a, writer_a, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert snapshot_a is not None
+        cache.release_chain(chain_a)
+        _prefill(writer_b, prompt_b)
+        # Keep B's chain live so its rows are pinned on the device.
+        chain_b, snapshot_b, _ = cache.capture(
+            prompt_b, writer_b, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert snapshot_b is not None and cache.parked_entries == 1
+        parked = cache.lookup(prompt_a + suffix, need_draft=False)
+        assert isinstance(parked.snapshot, ParkedPrefixSnapshot)
+        warm = _ArenaRunner(arena)
+        warm.reset()
+        restored_chain, copied = cache.restore(parked.snapshot, warm, None)
+        assert restored_chain.segments == () and restored_chain.depth == 0
+        assert cache.counters["host_direct_restores"] == 1
+        assert cache.counters["host_restores"] == 0
+        assert copied > 0 and cache.parked_entries == 1
+        _prefill(warm, suffix)
+        cold = _ArenaRunner(arena)
+        _prefill(cold, prompt_a + suffix)
+        assert warm.dump() == cold.dump()
+        cache.release_chain(chain_b)
+    finally:
+        cache.close()
+    assert not arena.host_live
+
+
+def test_host_parking_disabled_or_failed_falls_back_to_device_eviction() -> None:
+    for host_limit, fail_host in ((0, False), (1 << 20, True)):
+        arena = _HostArena()
+        arena.host_fail = fail_host
+        cache = Qwen4ExpPrefixCache(
+            arena, limit_bytes=1 << 20, max_entries=1,
+            host_limit_bytes=host_limit, host_slab_bytes=4096,
+        )
+        prompt_a = _tokens(600, seed=41)
+        prompt_b = _tokens(600, seed=42)
+        try:
+            first = _ArenaRunner(arena)
+            _prefill(first, prompt_a)
+            chain, snapshot, _ = cache.capture(
+                prompt_a, first, None, chain=PrefixChain(),
+                previous_hidden=None, kind="prompt_end",
+            )
+            assert snapshot is not None
+            cache.release_chain(chain)
+            second = _ArenaRunner(arena)
+            _prefill(second, prompt_b)
+            chain, snapshot, reason = cache.capture(
+                prompt_b, second, None, chain=PrefixChain(),
+                previous_hidden=None, kind="prompt_end",
+            )
+            assert snapshot is not None and reason is None
+            cache.release_chain(chain)
+            assert cache.entries == 1 and cache.parked_entries == 0
+            assert cache.counters["evictions"] == 1
+            assert not arena.host_live
+        finally:
+            cache.close()
+        assert not arena.host_live
+
+
+def test_host_parking_evicts_oldest_lineage_as_a_whole() -> None:
+    arena = _HostArena()
+    cache = Qwen4ExpPrefixCache(
+        arena,
+        limit_bytes=1 << 20,
+        max_entries=2,
+        host_limit_bytes=100_000,
+        host_slab_bytes=4096,
+    )
+    prompt_a = _tokens(1000, seed=50)
+    others = [_tokens(600, seed=51 + index) for index in range(3)]
+    try:
+        # Two snapshots from one conversation lineage.
+        runner_a = _ArenaRunner(arena)
+        _prefill(runner_a, prompt_a[:600])
+        chain_a, early, _ = cache.capture(
+            prompt_a[:600], runner_a, None, chain=PrefixChain(),
+            previous_hidden=None, kind="grid",
+        )
+        assert early is not None
+        _prefill(runner_a, prompt_a[600:])
+        chain_a, late, _ = cache.capture(
+            prompt_a, runner_a, None, chain=chain_a,
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert late is not None
+        cache.release_chain(chain_a)
+        for prompt in others:
+            runner = _ArenaRunner(arena)
+            _prefill(runner, prompt)
+            chain, snapshot, _ = cache.capture(
+                prompt, runner, None, chain=PrefixChain(),
+                previous_hidden=None, kind="prompt_end",
+            )
+            assert snapshot is not None
+            cache.release_chain(chain)
+        # A's two parked snapshots are evicted together before B's snapshot
+        # can be parked; C and D remain as the hot residents.
+        assert cache.counters["host_evictions"] == 2
+        assert cache.parked_entries == 1
+        assert cache.host_bytes <= cache.host_limit_bytes
+        assert cache.lookup(prompt_a[:600] + [1], need_draft=False).snapshot is None
+        assert cache.lookup(prompt_a + [1], need_draft=False).snapshot is None
+        assert cache.lookup(others[0] + [1], need_draft=False).snapshot is not None
+    finally:
+        cache.close()
+    assert not arena.host_live
+
+
+def test_served_session_switches_report_host_parked_restore(monkeypatch) -> None:
+    monkeypatch.setenv("HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES", str(_entry_bytes(900) + 4096))
+    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", str(1 << 20))
+    system_a = "".join(chr(65 + (index * 7) % 26) for index in range(900))
+    system_b = "".join(chr(90 - (index * 5) % 26) for index in range(900))
+    prompts = (
+        system_a + " alpha?",
+        system_b + " beta?",
+        system_a + " alpha? answer. follow?",
+    )
+    results = {}
+    for mode in ("off", "radix"):
+        driver, generator = _serving(
+            monkeypatch, prefix_cache=mode, arena_cls=_HostArena
+        )
+        native = generator._resident_model_runner
+        outputs = []
+        try:
+            for prompt in prompts:
+                request = GenerationRequest(
+                    prompts=(prompt,), max_tokens=4, temperature=0.0,
+                    top_p=1.0, ignore_eos=True,
+                )
+                outputs.extend(driver.generate_detailed(request))
+            observability = native.observability_snapshot()["prefix_cache"]
+        finally:
+            driver.close()
+        results[mode] = (outputs, observability)
+    cold, _ = results["off"]
+    warm, observability = results["radix"]
+    assert [o.generated_token_ids for o in warm] == [o.generated_token_ids for o in cold]
+    assert warm[2].telemetry.diagnostics["prefix_cache"]["hit"] is True
+    assert warm[2].telemetry.diagnostics["prefix_cache"]["source"] == "host_parked"
+    assert observability["host_parks"] >= 1
+    assert observability["host_restores"] >= 1
+    assert observability["host_bytes"] <= observability["host_limit_bytes"]
+
+
+def test_host_parking_round_trips_draft_planes_and_previous_hidden() -> None:
+    arena = _HostArena()
+    cache = Qwen4ExpPrefixCache(
+        arena,
+        limit_bytes=1 << 20,
+        max_entries=1,
+        host_limit_bytes=1 << 20,
+        host_slab_bytes=4096,
+    )
+    prompt_a = _tokens(600, seed=71)
+    prompt_b = _tokens(600, seed=72)
+    previous_hidden = np.linspace(-0.5, 0.75, 16, dtype=np.float32)
+    writer = _ArenaRunner(arena)
+    draft_writer = _DraftRunner(arena)
+    try:
+        _prefill(writer, prompt_a)
+        draft_writer.write_tokens(prompt_a)
+        chain, snapshot, _ = cache.capture(
+            prompt_a, writer, draft_writer, chain=PrefixChain(),
+            previous_hidden=previous_hidden, kind="prompt_end",
+        )
+        assert snapshot is not None and snapshot.has_draft
+        cache.release_chain(chain)
+
+        other = _ArenaRunner(arena)
+        _prefill(other, prompt_b)
+        chain, snapshot_b, _ = cache.capture(
+            prompt_b, other, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert snapshot_b is not None
+        cache.release_chain(chain)
+        assert cache.parked_entries == 1
+
+        lookup = cache.lookup(prompt_a + [3], need_draft=True)
+        assert isinstance(lookup.snapshot, ParkedPrefixSnapshot)
+        warm = _ArenaRunner(arena)
+        warm.reset()
+        draft = _DraftRunner(arena)
+        draft.reset()
+        restored_chain, _ = cache.restore(lookup.snapshot, warm, draft)
+        assert draft.position == 600
+        assert np.array_equal(
+            lookup.snapshot.previous_hidden, previous_hidden
+        )
+        cold = _ArenaRunner(arena)
+        _prefill(cold, prompt_a)
+        cold_draft = _DraftRunner(arena)
+        cold_draft.write_tokens(prompt_a)
+        assert warm.dump() == cold.dump()
+        assert draft.dump() == cold_draft.dump()
+        cache.release_chain(restored_chain)
+    finally:
+        cache.close()
+    assert not arena.host_live
+
+
+def test_host_park_budget_env_override(monkeypatch) -> None:
+    from hipengine.runtime.qwen4_exp_prefix_cache import default_host_park_limit_bytes
+
+    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "0")
+    assert default_host_park_limit_bytes() == 0
+    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "12345")
+    assert default_host_park_limit_bytes() == 12345
+    monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "-1")
+    with pytest.raises(ValueError):
+        default_host_park_limit_bytes()

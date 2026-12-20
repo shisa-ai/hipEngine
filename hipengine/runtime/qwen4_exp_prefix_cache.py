@@ -34,6 +34,12 @@ import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import DeviceBuffer, free, malloc
+from hipengine.kvcache.host_parking import (
+    DEFAULT_SLAB_BYTES,
+    HostExtent,
+    HostParkingArena,
+    HostParkingUnavailable,
+)
 
 # Shortest prefix worth restoring or capturing: one KV block.
 MIN_PREFIX_TOKENS = 256
@@ -48,6 +54,9 @@ GRID_POINTS = 3
 DEFAULT_MAX_ENTRIES = 64
 DEFAULT_LIMIT_CAP_BYTES = 32 << 30
 _LIMIT_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES"
+DEFAULT_HOST_PARK_CAP_BYTES = 8 << 30
+DEFAULT_HOST_PARK_SLAB_BYTES = DEFAULT_SLAB_BYTES
+_HOST_PARK_ENV = "HIPENGINE_PREFIX_HOST_PARK_BYTES"
 
 
 class PrefixCacheUnsupported(RuntimeError):
@@ -198,6 +207,7 @@ class PrefixChain:
 
     segments: tuple[_Segment, ...] = ()
     depth: int = 0
+    lineage: int = 0
 
     @property
     def has_draft(self) -> bool:
@@ -215,6 +225,7 @@ class PrefixSnapshot:
     previous_hidden: np.ndarray | None
     kind: str
     last_used: int = 0
+    lineage: int = 0
 
     @property
     def has_draft(self) -> bool:
@@ -223,9 +234,31 @@ class PrefixSnapshot:
         )
 
 
+@dataclass(eq=False)
+class ParkedPrefixSnapshot:
+    """A checkpoint parked in one bounded pinned-host extent."""
+
+    tokens: np.ndarray
+    depth: int
+    segment_specs: tuple[tuple[int, int, bool, int], ...]
+    _has_draft: bool
+    recurrent_bytes: int
+    ple_hash_states: Mapping[int, Any]
+    previous_hidden: np.ndarray | None
+    kind: str
+    last_used: int
+    lineage: int
+    extent: HostExtent
+    heap_bytes: int
+
+    @property
+    def has_draft(self) -> bool:
+        return self._has_draft
+
+
 @dataclass(frozen=True)
 class PrefixLookup:
-    snapshot: PrefixSnapshot | None
+    snapshot: PrefixSnapshot | ParkedPrefixSnapshot | None
     matched_tokens: int
     reason: str | None
 
@@ -241,6 +274,40 @@ def default_limit_bytes(runtime: Any) -> int:
         return value
     free_bytes, _ = runtime.mem_get_info()
     return int(min(DEFAULT_LIMIT_CAP_BYTES, int(free_bytes) // 2))
+
+
+def _host_available_bytes() -> int | None:
+    """Linux MemAvailable, or None when the host does not publish it."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    fields = line.split()
+                    if len(fields) >= 2:
+                        return int(fields[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def default_host_park_limit_bytes() -> int:
+    """Bounded pinned-host parking budget, unless set explicitly.
+
+    Default: at most 8 GiB and one quarter of the host's available RAM at
+    cache construction. ``0`` disables parking. An explicit value is honored
+    as-is; allocation failures remain a cache miss rather than a request error.
+    """
+
+    raw = os.environ.get(_HOST_PARK_ENV)
+    if raw not in (None, ""):
+        value = int(raw)
+        if value < 0:
+            raise ValueError(f"{_HOST_PARK_ENV} must be non-negative")
+        return value
+    available = _host_available_bytes()
+    if available is None:
+        return 0
+    return int(min(DEFAULT_HOST_PARK_CAP_BYTES, max(0, available // 4)))
 
 
 def capture_targets(prompt_tokens: int, chunk: int) -> tuple[int, ...]:
@@ -263,8 +330,19 @@ def capture_targets(prompt_tokens: int, chunk: int) -> tuple[int, ...]:
     return tuple(sorted(targets))
 
 
+def _alloc_device(nbytes: int, runtime: Any) -> DeviceBuffer:
+    if int(nbytes) <= 0:
+        return DeviceBuffer(0, 0)
+    return malloc(int(nbytes), runtime=runtime)
+
+
+def _free_device(buffer: DeviceBuffer, runtime: Any) -> None:
+    if buffer.nbytes > 0:
+        free(buffer, runtime=runtime)
+
+
 class Qwen4ExpPrefixCache:
-    """Device-resident prefix checkpoints with one LRU byte budget."""
+    """Prefix checkpoints with a device budget and an optional host park tier."""
 
     def __init__(
         self,
@@ -272,17 +350,48 @@ class Qwen4ExpPrefixCache:
         *,
         limit_bytes: int | None = None,
         max_entries: int = DEFAULT_MAX_ENTRIES,
+        host_limit_bytes: int | None = None,
+        host_slab_bytes: int | None = None,
     ) -> None:
         self.runtime = runtime
         self._limit_bytes = None if limit_bytes is None else int(limit_bytes)
         self.max_entries = int(max_entries)
         self._snapshots: list[PrefixSnapshot] = []
+        self._parked: list[ParkedPrefixSnapshot] = []
         self._segments: set[_Segment] = set()
         self._clock = 0
         self._layout: tuple[Any, ...] | None = None
+        self._lineage_clock = 0
+        self._lineage_last_used: dict[int, int] = {}
+        self._parked_heap_bytes = 0
+        self._host_limit_bytes = (
+            default_host_park_limit_bytes()
+            if host_limit_bytes is None
+            else int(host_limit_bytes)
+        )
+        if self._host_limit_bytes < 0:
+            raise ValueError("host parking budget must be non-negative")
+        self._host_arena: HostParkingArena | None = None
+        self._host_parking_reason: str | None = None
+        if self._host_limit_bytes > 0:
+            try:
+                self._host_arena = HostParkingArena(
+                    runtime,
+                    capacity_bytes=self._host_limit_bytes,
+                    slab_bytes=(
+                        DEFAULT_HOST_PARK_SLAB_BYTES
+                        if host_slab_bytes is None
+                        else int(host_slab_bytes)
+                    ),
+                )
+            except HostParkingUnavailable as error:
+                self._host_parking_reason = f"host_parking_unavailable: {error}"
         self.counters: dict[str, int] = {
             "lookups": 0, "hits": 0, "reused_tokens": 0, "captures": 0,
             "capture_bytes": 0, "restore_bytes": 0, "evictions": 0,
+            "host_parks": 0, "host_park_bytes": 0, "host_restores": 0,
+            "host_restore_bytes": 0, "host_direct_restores": 0,
+            "host_evictions": 0, "host_park_failures": 0,
         }
         self.fallback_reasons: dict[str, int] = {}
         self.capture_skips: dict[str, int] = {}
@@ -297,6 +406,10 @@ class Qwen4ExpPrefixCache:
         return self._limit_bytes
 
     @property
+    def host_limit_bytes(self) -> int:
+        return self._host_limit_bytes
+
+    @property
     def resident_bytes(self) -> int:
         return sum(segment.nbytes for segment in self._segments) + sum(
             snapshot.recurrent.nbytes for snapshot in self._snapshots
@@ -306,15 +419,37 @@ class Qwen4ExpPrefixCache:
     def entries(self) -> int:
         return len(self._snapshots)
 
+    @property
+    def parked_entries(self) -> int:
+        return len(self._parked)
+
+    @property
+    def host_bytes(self) -> int:
+        committed = 0 if self._host_arena is None else self._host_arena.committed_bytes
+        return committed + self._parked_heap_bytes
+
     def stats(self) -> dict[str, Any]:
+        arena_stats = (
+            {} if self._host_arena is None else self._host_arena.stats()
+        )
         return {
             **self.counters,
             "snapshot_entries": len(self._snapshots),
+            "parked_entries": len(self._parked),
             "snapshot_limit": self.max_entries,
             "resident_bytes": self.resident_bytes,
             "resident_limit_bytes": int(self._limit_bytes or 0),
             "segment_count": len(self._segments),
             "segment_bytes": sum(segment.nbytes for segment in self._segments),
+            "host_parking_enabled": self._host_arena is not None,
+            "host_parking_reason": self._host_parking_reason,
+            "host_limit_bytes": self._host_limit_bytes,
+            "host_bytes": self.host_bytes,
+            "host_committed_bytes": int(arena_stats.get("committed_bytes", 0)),
+            "host_payload_bytes": int(arena_stats.get("payload_bytes", 0)),
+            "host_heap_bytes": self._parked_heap_bytes,
+            "host_slab_count": int(arena_stats.get("slab_count", 0)),
+            "host_arena": arena_stats,
             "fallback_reasons": dict(self.fallback_reasons),
             "capture_skips": dict(self.capture_skips),
         }
@@ -328,6 +463,12 @@ class Qwen4ExpPrefixCache:
     def _tick(self) -> int:
         self._clock += 1
         return self._clock
+
+    def _new_lineage(self) -> int:
+        self._lineage_clock += 1
+        lineage = self._lineage_clock
+        self._lineage_last_used[lineage] = self._tick()
+        return lineage
 
     # -- lookup -----------------------------------------------------------
 
@@ -346,11 +487,11 @@ class Qwen4ExpPrefixCache:
         self.counters["lookups"] += 1
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         length = int(prompt.size)
-        best: PrefixSnapshot | None = None
+        best: PrefixSnapshot | ParkedPrefixSnapshot | None = None
         matched = 0
         saw_depth_only = False
         boundary_mismatch = False
-        for snapshot in self._snapshots:
+        for snapshot in (*self._snapshots, *self._parked):
             depth = snapshot.depth
             span = min(depth, length)
             equal = prompt[:span] == snapshot.tokens[:span]
@@ -376,11 +517,17 @@ class Qwen4ExpPrefixCache:
                 reason = "prefill_boundary_mismatch"
             return PrefixLookup(None, matched, reason)
         best.last_used = self._tick()
+        self._lineage_last_used[best.lineage] = best.last_used
         return PrefixLookup(best, matched, None)
 
     # -- restore ----------------------------------------------------------
 
-    def restore(self, snapshot: PrefixSnapshot, runner: Any, draft: Any | None) -> tuple[PrefixChain, int]:
+    def restore(
+        self,
+        snapshot: PrefixSnapshot | ParkedPrefixSnapshot,
+        runner: Any,
+        draft: Any | None,
+    ) -> tuple[PrefixChain, int]:
         """Write ``snapshot`` into a freshly reset runner (and draft)."""
 
         target = target_planes(runner)
@@ -388,7 +535,21 @@ class Qwen4ExpPrefixCache:
         self._check_layout(runner, target, drafts)
         if drafts is not None and not snapshot.has_draft:
             raise ValueError("checkpoint has no draft state")
-        copied = 0
+        host_copied = 0
+        if isinstance(snapshot, ParkedPrefixSnapshot):
+            if drafts is None and any(spec[2] for spec in snapshot.segment_specs):
+                # The parked row layout includes draft planes that this caller
+                # cannot reconstruct; copy only the target planes in place.
+                return self._restore_parked_direct(
+                    snapshot, target, drafts, runner, draft
+                )
+            rehydrated, host_copied = self._rehydrate(snapshot, target, drafts)
+            if rehydrated is None:
+                return self._restore_parked_direct(
+                    snapshot, target, drafts, runner, draft
+                )
+            snapshot = rehydrated
+        copied = host_copied
         for segment in snapshot.segments:
             copied += segment.copy_to(target, drafts)
         offset = 0
@@ -402,11 +563,157 @@ class Qwen4ExpPrefixCache:
         runner.adopt_prefix_cursor(snapshot.depth, snapshot.ple_hash_states)
         if draft is not None:
             draft.adopt_prefix_position(snapshot.depth)
-        chain = self._chain(snapshot.segments, snapshot.depth)
+        chain = self._chain(snapshot.segments, snapshot.depth, snapshot.lineage)
+        snapshot.last_used = self._tick()
+        self._lineage_last_used[snapshot.lineage] = snapshot.last_used
         self.counters["hits"] += 1
         self.counters["reused_tokens"] += snapshot.depth
         self.counters["restore_bytes"] += copied
         return chain, copied
+
+    def _restore_parked_direct(
+        self,
+        parked: ParkedPrefixSnapshot,
+        target: Sequence[_Plane],
+        drafts: Sequence[_Plane] | None,
+        runner: Any,
+        draft: Any | None,
+    ) -> tuple[PrefixChain, int]:
+        extent = parked.extent
+        offset = 0
+        copied = 0
+        for start, end, has_draft, nbytes in parked.segment_specs:
+            plane_offset = 0
+            for plane in target:
+                first, last = plane.units(start, end)
+                size = (last - first) * plane.unit_bytes
+                if size:
+                    self.runtime.memcpy(
+                        plane.base + first * plane.unit_bytes,
+                        extent.ptr + offset + plane_offset,
+                        size,
+                        HipMemcpyKind.HOST_TO_DEVICE,
+                    )
+                    copied += size
+                plane_offset += size
+            if has_draft and drafts is not None:
+                for plane in drafts:
+                    first, last = plane.units(start, end)
+                    size = (last - first) * plane.unit_bytes
+                    if size:
+                        self.runtime.memcpy(
+                            plane.base + first * plane.unit_bytes,
+                            extent.ptr + offset + plane_offset,
+                            size,
+                            HipMemcpyKind.HOST_TO_DEVICE,
+                        )
+                        copied += size
+                    plane_offset += size
+            expected_full = not (has_draft and drafts is None)
+            if plane_offset > nbytes or (expected_full and plane_offset != nbytes):
+                raise PrefixCacheUnsupported("parked checkpoint segment layout changed")
+            offset += nbytes
+        recurrent_offset = offset
+        buffer_offset = 0
+        for buffer in runner.state.owned_buffers.values():
+            if buffer_offset + buffer.nbytes > parked.recurrent_bytes:
+                raise PrefixCacheUnsupported("parked checkpoint recurrent layout changed")
+            if buffer.nbytes:
+                self.runtime.memcpy(
+                    buffer.ptr,
+                    extent.ptr + recurrent_offset + buffer_offset,
+                    buffer.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+                copied += buffer.nbytes
+            buffer_offset += buffer.nbytes
+        if buffer_offset != parked.recurrent_bytes:
+            raise PrefixCacheUnsupported("parked checkpoint recurrent layout changed")
+        runner.adopt_prefix_cursor(parked.depth, parked.ple_hash_states)
+        if draft is not None:
+            draft.adopt_prefix_position(parked.depth)
+        parked.last_used = self._tick()
+        self._lineage_last_used[parked.lineage] = parked.last_used
+        self.counters["hits"] += 1
+        self.counters["reused_tokens"] += parked.depth
+        self.counters["restore_bytes"] += copied
+        self.counters["host_restore_bytes"] += copied
+        self.counters["host_direct_restores"] += 1
+        return PrefixChain((), 0, parked.lineage), copied
+
+    def _rehydrate(
+        self,
+        parked: ParkedPrefixSnapshot,
+        target: Sequence[_Plane],
+        drafts: Sequence[_Plane] | None,
+    ) -> tuple[PrefixSnapshot | None, int]:
+        needed = sum(spec[3] for spec in parked.segment_specs) + parked.recurrent_bytes
+        if not self._make_room(needed, protected_parked={id(parked)}):
+            return None, 0
+        segments: list[_Segment] = []
+        recurrent: DeviceBuffer | None = None
+        copied = 0
+        offset = 0
+        try:
+            for start, end, has_draft, nbytes in parked.segment_specs:
+                segment = _Segment(
+                    self.runtime,
+                    start,
+                    end,
+                    target,
+                    drafts if has_draft else None,
+                )
+                if segment.nbytes != nbytes:
+                    segment.close()
+                    raise PrefixCacheUnsupported("parked checkpoint segment layout changed")
+                segments.append(segment)
+                if segment.buffer is not None:
+                    self.runtime.memcpy(
+                        segment.buffer.ptr,
+                        parked.extent.ptr + offset,
+                        nbytes,
+                        HipMemcpyKind.HOST_TO_DEVICE,
+                    )
+                    copied += nbytes
+                offset += nbytes
+            recurrent = _alloc_device(parked.recurrent_bytes, self.runtime)
+            if parked.recurrent_bytes:
+                self.runtime.memcpy(
+                    recurrent.ptr,
+                    parked.extent.ptr + offset,
+                    parked.recurrent_bytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+                copied += parked.recurrent_bytes
+        except Exception:
+            for segment in segments:
+                segment.close()
+            if recurrent is not None:
+                _free_device(recurrent, self.runtime)
+            raise
+        self._remove_parked(parked)
+        snapshot = PrefixSnapshot(
+            tokens=parked.tokens.copy(),
+            depth=parked.depth,
+            segments=tuple(segments),
+            recurrent=recurrent,
+            ple_hash_states=MappingProxyType(dict(parked.ple_hash_states)),
+            previous_hidden=(
+                None if parked.previous_hidden is None
+                else np.array(parked.previous_hidden, dtype=np.float32, copy=True)
+            ),
+            kind=parked.kind,
+            last_used=self._tick(),
+            lineage=parked.lineage,
+        )
+        for segment in segments:
+            self._segments.add(segment)
+            segment.refs += 1
+        self._snapshots.append(snapshot)
+        self._lineage_last_used[snapshot.lineage] = snapshot.last_used
+        self.counters["host_restores"] += 1
+        self.counters["host_restore_bytes"] += copied
+        return snapshot, copied
 
     # -- capture ----------------------------------------------------------
 
@@ -435,11 +742,12 @@ class Qwen4ExpPrefixCache:
         ):
             draft = None
         token_array = np.asarray(tokens, dtype=np.int64)
-        for snapshot in self._snapshots:
+        for snapshot in (*self._snapshots, *self._parked):
             if snapshot.depth == depth and np.array_equal(snapshot.tokens, token_array) and (
                 draft is None or snapshot.has_draft
             ):
                 snapshot.last_used = self._tick()
+                self._lineage_last_used[snapshot.lineage] = snapshot.last_used
                 self._skip("duplicate")
                 return chain, None, "duplicate"
         target = target_planes(runner)
@@ -462,25 +770,27 @@ class Qwen4ExpPrefixCache:
             if depth > chain.depth:
                 segment = _Segment(self.runtime, chain.depth, depth, target, drafts)
                 segment.copy_from(target, drafts)
-            recurrent = malloc(recurrent_bytes, runtime=self.runtime)
+            recurrent = _alloc_device(recurrent_bytes, self.runtime)
             offset = 0
             for buffer in runner.state.owned_buffers.values():
-                self.runtime.memcpy(
-                    recurrent.ptr + offset, buffer.ptr, buffer.nbytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
+                if buffer.nbytes:
+                    self.runtime.memcpy(
+                        recurrent.ptr + offset, buffer.ptr, buffer.nbytes,
+                        HipMemcpyKind.DEVICE_TO_DEVICE,
+                    )
                 offset += buffer.nbytes
         except Exception:
             if segment is not None:
                 segment.close()
             if recurrent is not None:
-                free(recurrent, runtime=self.runtime)
+                _free_device(recurrent, self.runtime)
             self._skip("device_alloc_failed")
             return chain, None, "device_alloc_failed"
+        lineage = chain.lineage or self._new_lineage()
         segments = chain.segments + (() if segment is None else (segment,))
         if segment is not None:
             self._segments.add(segment)
-        new_chain = self._chain(segments, depth)
+        new_chain = self._chain(segments, depth, lineage)
         self.release_chain(chain)
         snapshot = PrefixSnapshot(
             tokens=token_array.copy(),
@@ -494,26 +804,31 @@ class Qwen4ExpPrefixCache:
             ),
             kind=str(kind),
             last_used=self._tick(),
+            lineage=lineage,
         )
         for item in segments:
             item.refs += 1
         self._snapshots.append(snapshot)
+        self._lineage_last_used[lineage] = snapshot.last_used
         self.counters["captures"] += 1
         self.counters["capture_bytes"] += (0 if segment is None else segment.nbytes) + recurrent_bytes
         return new_chain, snapshot, None
 
     # -- ownership --------------------------------------------------------
 
-    def _chain(self, segments: tuple[_Segment, ...], depth: int) -> PrefixChain:
+    def _chain(
+        self, segments: tuple[_Segment, ...], depth: int, lineage: int = 0
+    ) -> PrefixChain:
         for segment in segments:
             segment.refs += 1
-        return PrefixChain(segments, int(depth))
+        return PrefixChain(segments, int(depth), int(lineage))
 
     def release_chain(self, chain: PrefixChain) -> None:
         for segment in chain.segments:
             self._unref(segment)
         chain.segments = ()
         chain.depth = 0
+        chain.lineage = 0
 
     def _unref(self, segment: _Segment) -> None:
         segment.refs -= 1
@@ -523,12 +838,121 @@ class Qwen4ExpPrefixCache:
 
     def _evict(self, snapshot: PrefixSnapshot) -> None:
         self._snapshots.remove(snapshot)
-        free(snapshot.recurrent, runtime=self.runtime)
+        _free_device(snapshot.recurrent, self.runtime)
         for segment in snapshot.segments:
             self._unref(segment)
         self.counters["evictions"] += 1
 
-    def _make_room(self, nbytes: int) -> bool:
+    def _evict_parked(self, parked: ParkedPrefixSnapshot) -> None:
+        self._remove_parked(parked)
+        self.counters["host_evictions"] += 1
+
+    def _remove_parked(self, parked: ParkedPrefixSnapshot) -> None:
+        self._parked.remove(parked)
+        if self._host_arena is not None:
+            self._host_arena.free(parked.extent)
+        self._parked_heap_bytes -= parked.heap_bytes
+
+    def _evict_oldest_parked_lineage(self, protected: set[int] | None = None) -> bool:
+        protected_ids = protected or set()
+        lineages: dict[int, list[ParkedPrefixSnapshot]] = {}
+        for parked in self._parked:
+            if id(parked) in protected_ids:
+                continue
+            lineages.setdefault(parked.lineage, []).append(parked)
+        if not lineages:
+            return False
+        lineage = min(
+            lineages,
+            key=lambda key: (
+                self._lineage_last_used.get(key, 0),
+                min(item.last_used for item in lineages[key]),
+            ),
+        )
+        for parked in tuple(lineages[lineage]):
+            self._evict_parked(parked)
+        return True
+
+    def _park_snapshot(
+        self,
+        snapshot: PrefixSnapshot,
+        *,
+        protected_parked: set[int] | None = None,
+    ) -> bool:
+        arena = self._host_arena
+        if arena is None:
+            return False
+        segment_bytes = sum(segment.nbytes for segment in snapshot.segments)
+        total_bytes = segment_bytes + snapshot.recurrent.nbytes
+        new_heap = snapshot.tokens.nbytes + (
+            0 if snapshot.previous_hidden is None else snapshot.previous_hidden.nbytes
+        )
+        if total_bytes <= 0 or total_bytes + new_heap > self._host_limit_bytes:
+            return False
+        while True:
+            effective = self._host_limit_bytes - (self._parked_heap_bytes + new_heap)
+            try:
+                extent = arena.allocate(total_bytes, capacity_bytes=effective)
+                break
+            except MemoryError:
+                if not self._evict_oldest_parked_lineage(protected_parked):
+                    return False
+            except Exception:
+                self.counters["host_park_failures"] += 1
+                return False
+        offset = 0
+        try:
+            for segment in snapshot.segments:
+                if segment.buffer is not None:
+                    arena.copy_device_to_host(
+                        extent, segment.buffer.ptr, segment.nbytes, offset=offset
+                    )
+                offset += segment.nbytes
+            if snapshot.recurrent.nbytes:
+                arena.copy_device_to_host(
+                    extent,
+                    snapshot.recurrent.ptr,
+                    snapshot.recurrent.nbytes,
+                    offset=offset,
+                )
+        except Exception:
+            try:
+                arena.free(extent)
+            except Exception:
+                pass
+            self.counters["host_park_failures"] += 1
+            return False
+        parked = ParkedPrefixSnapshot(
+            tokens=snapshot.tokens,
+            depth=snapshot.depth,
+            segment_specs=tuple(
+                (segment.start, segment.end, segment.has_draft, segment.nbytes)
+                for segment in snapshot.segments
+            ),
+            _has_draft=snapshot.has_draft,
+            recurrent_bytes=snapshot.recurrent.nbytes,
+            ple_hash_states=MappingProxyType(dict(snapshot.ple_hash_states)),
+            previous_hidden=snapshot.previous_hidden,
+            kind=snapshot.kind,
+            last_used=snapshot.last_used,
+            lineage=snapshot.lineage,
+            extent=extent,
+            heap_bytes=new_heap,
+        )
+        self._snapshots.remove(snapshot)
+        _free_device(snapshot.recurrent, self.runtime)
+        for segment in snapshot.segments:
+            self._unref(segment)
+        self._parked.append(parked)
+        self._parked_heap_bytes += new_heap
+        self._lineage_last_used[snapshot.lineage] = snapshot.last_used
+        self.counters["host_parks"] += 1
+        self.counters["host_park_bytes"] += total_bytes
+        return True
+
+    def _make_room(
+        self, nbytes: int, *, protected_parked: set[int] | None = None
+    ) -> bool:
         # Evicting a checkpoint whose rows a live row still holds frees only its
         # private state; those rows stay until the row releases its chain.
         limit = self.limit_bytes
@@ -546,7 +970,17 @@ class Qwen4ExpPrefixCache:
         while self._snapshots and (
             self.resident_bytes + nbytes > limit or len(self._snapshots) >= self.max_entries
         ):
-            self._evict(min(self._snapshots, key=lambda item: item.last_used))
+            victim = min(
+                self._snapshots,
+                key=lambda item: (
+                    self._lineage_last_used.get(item.lineage, item.last_used),
+                    item.last_used,
+                    item.depth,
+                ),
+            )
+            if self._park_snapshot(victim, protected_parked=protected_parked):
+                continue
+            self._evict(victim)
         return self.resident_bytes + nbytes <= limit and len(self._snapshots) < self.max_entries
 
     def _check_layout(self, runner, target, drafts) -> None:
@@ -570,6 +1004,8 @@ class Qwen4ExpPrefixCache:
     def clear(self) -> None:
         for snapshot in tuple(self._snapshots):
             self._evict(snapshot)
+        for parked in tuple(self._parked):
+            self._remove_parked(parked)
 
     def close(self) -> None:
         if self.closed:
@@ -578,19 +1014,23 @@ class Qwen4ExpPrefixCache:
         for segment in tuple(self._segments):
             segment.close()
         self._segments.clear()
+        if self._host_arena is not None:
+            self._host_arena.close()
         self.closed = True
 
-
 __all__ = [
+    "DEFAULT_HOST_PARK_CAP_BYTES",
     "MIN_BRANCH_SUFFIX_TOKENS",
     "MIN_CAPTURE_SPACING_TOKENS",
     "MIN_PREFIX_TOKENS",
+    "ParkedPrefixSnapshot",
     "PrefixCacheUnsupported",
     "PrefixChain",
     "PrefixLookup",
     "PrefixSnapshot",
     "Qwen4ExpPrefixCache",
     "capture_targets",
+    "default_host_park_limit_bytes",
     "default_limit_bytes",
     "draft_planes",
     "target_planes",

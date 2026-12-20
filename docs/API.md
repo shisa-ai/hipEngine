@@ -717,11 +717,20 @@ first token instead of 21.1 s without the cache, with identical greedy output.
 
 Checkpoints use device memory up to
 `HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` (default: half of free device
-memory when the first checkpoint is taken, at most 32 GiB) and are evicted
-least recently used first. `usage.prompt_tokens_details.cached_tokens` and the
-`prefix_cache` diagnostics report each request's reuse; `/v1/hipengine/decode`
-reports cache residency under `prefix_cache`. Set `--prefix-cache off` to
-disable it.
+memory when the first checkpoint is taken, at most 32 GiB). When that budget
+is full, the least recently used conversation lineage is parked in a bounded
+page-locked host arena instead of being discarded, together with its K/V and
+index rows, recurrent GDN/convolution state, PLE hash state and MTP draft state.
+Parking is bounded by `HIPENGINE_PREFIX_HOST_PARK_BYTES` (default: at most
+8 GiB and one quarter of host `MemAvailable` at cache construction; `0`
+disables parking). Parked checkpoints are evicted by whole-lineage LRU when the
+host budget is full, and a returning prompt restores them with host-to-device
+copies before prefilling only its new suffix. Nothing is prefetched before the
+next turn. `usage.prompt_tokens_details.cached_tokens` and the `prefix_cache`
+diagnostics report each request's reuse; a host restore reports
+`source="host_parked"`, and `/v1/hipengine/decode` reports resident, parked and
+host-byte counters under `prefix_cache`. Set `--prefix-cache off` to disable
+the cache.
 
 #### Muse Glimmer prefix reuse
 

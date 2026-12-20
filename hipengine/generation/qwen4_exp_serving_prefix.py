@@ -21,6 +21,7 @@ from hipengine.runtime.qwen4_exp_prefix_cache import (
     MIN_BRANCH_SUFFIX_TOKENS,
     MIN_CAPTURE_SPACING_TOKENS,
     MIN_PREFIX_TOKENS,
+    ParkedPrefixSnapshot,
     PrefixCacheUnsupported,
     PrefixChain,
     Qwen4ExpPrefixCache,
@@ -63,6 +64,7 @@ class Qwen4ExpServingPrefix:
 
         cache = self._prefix
         row.prefix_chain = PrefixChain()
+        row.prefix_source = None
         if cache is None:
             row.prefix_reason = "cache_off"
             return None
@@ -90,6 +92,11 @@ class Qwen4ExpServingPrefix:
             elif snapshot.depth < MIN_PREFIX_TOKENS:
                 row.prefix_reason = "cached_prefix_too_short"
             else:
+                source = (
+                    "host_parked"
+                    if isinstance(snapshot, ParkedPrefixSnapshot)
+                    else "checkpoint"
+                )
                 try:
                     chain, copied = cache.restore(snapshot, row.runner, row.draft)
                 except PrefixCacheUnsupported as error:
@@ -101,6 +108,7 @@ class Qwen4ExpServingPrefix:
                     self._reset_after_failed_restore(row, snapshot.depth)
                 else:
                     row.prefix_chain = chain
+                    row.prefix_source = source
                     restored = snapshot.depth
                     row.prefix_restore_bytes = int(copied)
                     if row.draft is not None:
@@ -214,7 +222,7 @@ class Qwen4ExpServingPrefix:
             "eligible": bool(row.prefix_eligible),
             "lookup": bool(row.prefix_lookup),
             "hit": bool(reused),
-            "source": "checkpoint" if reused else None,
+            "source": getattr(row, "prefix_source", None) if reused else None,
             "matched_tokens": int(row.prefix_matched_tokens),
             "reused_tokens": reused,
             "avoided_prefill_tokens": reused,
@@ -242,6 +250,11 @@ class Qwen4ExpServingPrefix:
             "retained_kv_bytes": int(stats.get("segment_bytes", 0)),
             "resident_bytes": resident,
             "resident_limit_bytes": int(stats.get("resident_limit_bytes", 0)),
+            "parked_entries": int(stats.get("parked_entries", 0)),
+            "host_bytes": int(stats.get("host_bytes", 0)),
+            "host_limit_bytes": int(stats.get("host_limit_bytes", 0)),
+            "host_parks": int(stats.get("host_parks", 0)),
+            "host_restores": int(stats.get("host_restores", 0)),
             "unsupported": self._prefix_unsupported,
             "stats": stats,
         }
