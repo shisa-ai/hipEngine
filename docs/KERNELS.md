@@ -712,9 +712,17 @@ as `qwen35_moe_group_scatter_gather_lowp` lays them out. Activations are
 converted to F16 while staged. `qwen4_exp_routed_f16_tile_map` expands
 the int64 grouped prefix into `(expert | tile << 16)` int32 entries on the
 device and publishes the live count, so the static GEMM grid is sized to a
-bound with no device read. The production Qwen4Exp down route builds the
-ordered map and uses the persistent work queue; strict/fast and the paired
-gate/up owner keep the static grid and map.
+bound with no device read. Both tile maps accept inclusive `min_rows` and
+exclusive `max_rows` filters, and the runner bounds each filtered cohort's
+tile capacity; above a mean bucket of six rows (and at least 16 experts) the
+runner launches mixed-width cohorts without a device read: gate/up sends
+experts below 65 rows to 64-row tiles and hot experts to 128-row tiles, while
+down sends experts below 49 rows to 48-row tiles and hot experts to 64-row
+tiles when the quant supports 64 (Q4_K/Q5_K down stays uniform at its 48-row
+cap). Smaller batches keep the uniform single-cohort launch. The production
+Qwen4Exp down route builds the ordered map and uses the persistent work queue;
+strict/fast and the paired gate/up owner keep the static grid and map, and all
+profiles share the bit-exact cohort planner.
 
 The kernel body is ported from gufo v0.12.0 (`88090afb`, MIT),
 `src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`
