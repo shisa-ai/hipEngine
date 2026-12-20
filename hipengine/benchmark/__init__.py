@@ -1,5 +1,22 @@
 """Benchmark and correctness helpers."""
 
+from hipengine.benchmark.aa_calibration import (
+    DEFAULT_CONFIRM_RUNS,
+    DEFAULT_MIN_FLOOR,
+    DEFAULT_PAD_MAX_BYTES,
+    DEFAULT_PLACEMENTS,
+    DEFAULT_SEED,
+    PlacementPad,
+    aa_floor,
+    aa_floor_from_medians,
+    calibrated_keep_rule,
+    confirmation_gate,
+    paired_aa_gains,
+    placement_pad_bytes,
+    random_placement_pad,
+    speed_gain,
+    speed_gate,
+)
 from hipengine.benchmark.agentic import (
     AGENTIC_ARTIFACT_KIND,
     AGENTIC_RECORDS_KIND,
@@ -78,6 +95,21 @@ from hipengine.benchmark.speculative import (
 
 __all__ = [
     "AGENTIC_ARTIFACT_KIND",
+    "DEFAULT_CONFIRM_RUNS",
+    "DEFAULT_MIN_FLOOR",
+    "DEFAULT_PAD_MAX_BYTES",
+    "DEFAULT_PLACEMENTS",
+    "DEFAULT_SEED",
+    "PlacementPad",
+    "aa_floor",
+    "aa_floor_from_medians",
+    "calibrated_keep_rule",
+    "confirmation_gate",
+    "paired_aa_gains",
+    "placement_pad_bytes",
+    "random_placement_pad",
+    "speed_gain",
+    "speed_gate",
     "AGENTIC_QUALITY_ARTIFACT_KIND",
     "AGENTIC_QUALITY_RECORDS_KIND",
     "AGENTIC_RECORDS_KIND",

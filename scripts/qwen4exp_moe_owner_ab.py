@@ -32,6 +32,11 @@ This is a main-kernel timing comparison. It sets ``max_risks=0`` on wmma arms so
 queue is never written, matching ``qwen4exp_moe_main_kernel_cost.py``: it times the
 arithmetic, not the risk bookkeeping, and it does not time a repair pass or engine work. It
 makes no correctness claim and changes no default.
+
+Each case is timed across random memory-placement groups (a pad is allocated before the
+group's buffers), with the primary arm repeated for A/A calibration.  The report records
+the A/A floor and applies the calibrated speed and fresh-confirmation keep rule from
+``hipengine.benchmark.aa_calibration``.
 """
 
 from __future__ import annotations
@@ -60,6 +65,19 @@ from hipengine.core.memory import (  # noqa: E402
     free,
     host_array_ptr,
     malloc,
+)
+from hipengine.benchmark.aa_calibration import (  # noqa: E402
+    DEFAULT_CONFIRM_RUNS,
+    DEFAULT_MIN_FLOOR,
+    DEFAULT_PAD_MAX_BYTES,
+    DEFAULT_PLACEMENTS,
+    aa_floor,
+    aa_floor_from_medians,
+    calibrated_keep_rule,
+    paired_aa_gains,
+    random_placement_pad,
+    speed_gain,
+    speed_gate,
 )
 
 EXPERTS = _mkc.EXPERTS
@@ -139,7 +157,39 @@ def main() -> int:
     parser.add_argument("--distribution", default="balanced,sparse")
     parser.add_argument("--seed", type=int, default=20260929)
     parser.add_argument("--tile-rows", type=int, default=WMMA_TILE_ROWS)
+    parser.add_argument(
+        "--aa-placements",
+        type=int,
+        default=DEFAULT_PLACEMENTS,
+        help="random memory-placement groups for A/A calibration (minimum 3)",
+    )
+    parser.add_argument(
+        "--pad-max-bytes",
+        type=int,
+        default=DEFAULT_PAD_MAX_BYTES,
+        help="maximum random placement pad in bytes (0 disables pads)",
+    )
+    parser.add_argument(
+        "--min-floor",
+        type=float,
+        default=DEFAULT_MIN_FLOOR,
+        help="minimum multiplicative A/A noise floor",
+    )
+    parser.add_argument(
+        "--aa-confirm-runs",
+        type=int,
+        default=DEFAULT_CONFIRM_RUNS,
+        help="fresh placement runs required after the speed gate passes",
+    )
     args = parser.parse_args()
+    if args.aa_placements < 3:
+        parser.error("--aa-placements must be at least 3 for the median-of-3 A/A gate")
+    if args.repetitions < 1:
+        parser.error("--repetitions must be positive")
+    if args.aa_confirm_runs < 3:
+        parser.error("--aa-confirm-runs must be at least 3 for fresh confirmation")
+    if args.pad_max_bytes < 0:
+        parser.error("--pad-max-bytes must be non-negative")
 
     import numpy as np
 
@@ -153,10 +203,9 @@ def main() -> int:
 
     from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_selected_prefill as gu
     from hipengine.kernels.hip_gfx1100.quant import qwen4_exp_q5_1 as dn
-    t16mod = None
-    t16_gate = None
-    t16_up = None
 
+    t16mod = None
+    t16_tiles = None
     if route["quant"] == "gguf_q4_k":
         gu.build_gguf_q4_k_selected_prefill(load=True)
         # T16 arm (2026-10-08): repack the synthesized raw weights into the
@@ -165,6 +214,7 @@ def main() -> int:
         # but the layout is the exact production T16 repack.
         from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_t16_selected_prefill as t16mod
         from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_tile16
+
         t16mod.build_gguf_q4_k_t16_selected_prefill(load=True)
         bytes_per_row = (route["in_features"] // 32) * 144
         raw_gate = np.full(
@@ -173,20 +223,24 @@ def main() -> int:
         raw_up = np.full(
             (EXPERTS, route["out_features"], bytes_per_row), 0x5A, dtype=np.uint8
         )
-        tiles_gate = repack_gguf_q4_k_tile16(raw_gate).tiles
-        tiles_up = repack_gguf_q4_k_tile16(raw_up).tiles
-        t16_gate = malloc(int(tiles_gate.nbytes))
-        t16_up = malloc(int(tiles_up.nbytes))
-        copy_host_to_device(
-            t16_gate, host_array_ptr(tiles_gate), int(tiles_gate.nbytes)
-        )
-        copy_host_to_device(
-            t16_up, host_array_ptr(tiles_up), int(tiles_up.nbytes)
+        t16_tiles = (
+            repack_gguf_q4_k_tile16(raw_gate).tiles,
+            repack_gguf_q4_k_tile16(raw_up).tiles,
         )
     dn.build_qwen4_exp_q5_1(load=True)
 
     rows_list = [int(v) for v in args.rows.split(",") if v.strip()]
     distributions = [v for v in args.distribution.split(",") if v.strip()]
+    case_specs = [
+        (f"{distribution}-{rows}", distribution, rows)
+        for distribution in distributions
+        for rows in rows_list
+    ]
+    if not case_specs:
+        parser.error("at least one rows/distribution case is required")
+    max_rows = max(rows_list)
+    max_padded = max_rows + args.tile_rows
+    owner_tiles = route.get("owner_tile_rows", {})
 
     results: dict[str, Any] = {
         "schema": 1,
@@ -217,34 +271,74 @@ def main() -> int:
                 "main kernel only; no risk queue writes, no repair pass, no packing, no "
                 "engine work, no correctness claim"
             ),
+            "aa_protocol": (
+                "random placement pad before each group's buffers; A/A floor from "
+                "primary placement medians plus paired primary repeats; candidate "
+                "keep requires floor, run agreement and fresh placement confirmation"
+            ),
+            "aa_placements": args.aa_placements,
+            "aa_pad_max_bytes": args.pad_max_bytes,
+            "aa_min_floor": args.min_floor,
+            "aa_confirm_runs": args.aa_confirm_runs,
         },
         "rows": {},
+        "aa_calibration": {},
     }
 
-    max_rows = max(rows_list)
-    max_padded = max_rows + args.tile_rows
-    x = malloc(max_padded * in_features * 2)
-    out_dual = malloc(max_padded * 2 * out_features * 2)
-    out_a = malloc(max_rows * out_features * 2)
-    out_b = malloc(max_rows * out_features * 2)
-    w_a = malloc(weight_bytes)
-    w_b = malloc(weight_bytes) if route["dual"] else None
-    for buffer, pattern in (
-        (x, 0x2D),
-        (out_dual, 0x00),
-        (out_a, 0x00),
-        (out_b, 0x00),
-        (w_a, 0x3C),
-    ):
-        runtime.memset(buffer.ptr, pattern, min(int(buffer.nbytes), 64 << 20))
-    if w_b is not None:
-        runtime.memset(w_b.ptr, 0x5A, min(int(w_b.nbytes), 64 << 20))
+    def allocate_buffers() -> dict[str, Any]:
+        allocated = []
 
-    def measure(rows: int, distribution: str) -> dict[str, Any]:
+        def alloc(nbytes: int):
+            buffer = malloc(nbytes, runtime=runtime)
+            allocated.append(buffer)
+            return buffer
+
+        x = alloc(max_padded * in_features * 2)
+        out_dual = alloc(max_padded * 2 * out_features * 2)
+        out_a = alloc(max_rows * out_features * 2)
+        out_b = alloc(max_rows * out_features * 2)
+        w_a = alloc(weight_bytes)
+        w_b = alloc(weight_bytes) if route["dual"] else None
+        t16_gate = None
+        t16_up = None
+        if t16_tiles is not None:
+            t16_gate = alloc(int(t16_tiles[0].nbytes))
+            t16_up = alloc(int(t16_tiles[1].nbytes))
+        for buffer, pattern in (
+            (x, 0x2D),
+            (out_dual, 0x00),
+            (out_a, 0x00),
+            (out_b, 0x00),
+            (w_a, 0x3C),
+        ):
+            runtime.memset(buffer.ptr, pattern, min(int(buffer.nbytes), 64 << 20))
+        if w_b is not None:
+            runtime.memset(w_b.ptr, 0x5A, min(int(w_b.nbytes), 64 << 20))
+        if t16_tiles is not None:
+            for host, device in ((t16_tiles[0], t16_gate), (t16_tiles[1], t16_up)):
+                copy_host_to_device(device, host_array_ptr(host), int(host.nbytes))
+        return {
+            "allocated": allocated,
+            "x": x,
+            "out_dual": out_dual,
+            "out_a": out_a,
+            "out_b": out_b,
+            "w_a": w_a,
+            "w_b": w_b,
+            "t16_gate": t16_gate,
+            "t16_up": t16_up,
+        }
+
+    def free_buffers(buffers: dict[str, Any]) -> None:
+        for buffer in reversed(buffers["allocated"]):
+            free(buffer, runtime=runtime)
+
+    def build_case(rows: int, distribution: str, buffers: dict[str, Any]) -> dict[str, Any]:
         counts = _mkc._counts_for(rows, EXPERTS, distribution, seed=args.seed)
         if sum(counts) != rows:
             raise SystemExit("count synthesis failed")
-        owner_tiles = route.get("owner_tile_rows", {})
+        case_buffers = []
+
         # One row map *and device copy* per distinct owner height, so a
         # height-specific owner is never timed against another height's padding.
         def build(height: int):
@@ -252,7 +346,8 @@ def main() -> int:
             devices = []
             for values in (compact, padded, tile_expert or [0]):
                 host = np.asarray(values, dtype=np.int64)
-                device = malloc(max(8, host.nbytes))
+                device = malloc(max(8, host.nbytes), runtime=runtime)
+                case_buffers.append(device)
                 copy_host_to_device(device, host_array_ptr(host), host.nbytes)
                 devices.append(device)
             return (*devices, padded_rows)
@@ -262,16 +357,29 @@ def main() -> int:
             if height not in maps_by_tile:
                 maps_by_tile[height] = build(height)
 
-        risk_count = malloc(4)
-        risk_indices = malloc(4)
+        risk_count = malloc(4, runtime=runtime)
+        risk_indices = malloc(4, runtime=runtime)
+        case_buffers.extend((risk_count, risk_indices))
         runtime.memset(risk_count.ptr, 0, 4)
+
+        x = buffers["x"]
+        out_dual = buffers["out_dual"]
+        out_a = buffers["out_a"]
+        out_b = buffers["out_b"]
+        w_a = buffers["w_a"]
+        w_b = buffers["w_b"]
+        t16_gate = buffers["t16_gate"]
+        t16_up = buffers["t16_up"]
 
         if route["quant"] == "gguf_q4_k":
 
             def t16_compact32() -> None:
                 compact_dev, padded_dev, tile_dev, padded_rows = maps_by_tile[
-                    owner_tiles.get("gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_bf16_bf16_out",
-                                    args.tile_rows)]
+                    owner_tiles.get(
+                        "gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_bf16_bf16_out",
+                        args.tile_rows,
+                    )
+                ]
                 t16mod.gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_bf16_bf16_out(
                     x.ptr, compact_dev.ptr, padded_dev.ptr, tile_dev.ptr,
                     t16_gate.ptr, t16_up.ptr, out_dual.ptr,
@@ -280,8 +388,11 @@ def main() -> int:
 
             def wmma() -> None:
                 compact_dev, padded_dev, tile_dev, padded_rows = maps_by_tile[
-                    owner_tiles.get("selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
-                                    args.tile_rows)]
+                    owner_tiles.get(
+                        "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
+                        args.tile_rows,
+                    )
+                ]
                 gu.gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out(
                     x.ptr, compact_dev.ptr, padded_dev.ptr, tile_dev.ptr,
                     w_a.ptr, w_b.ptr, out_dual.ptr,
@@ -291,7 +402,8 @@ def main() -> int:
 
             def j32() -> None:
                 compact_dev, padded_dev, tile_dev, padded_rows = maps_by_tile[
-                    owner_tiles["selected_dual_wmma_iu8_risk_j32_prefill_bf16_bf16_out"]]
+                    owner_tiles["selected_dual_wmma_iu8_risk_j32_prefill_bf16_bf16_out"]
+                ]
                 gu.gguf_q4_k_selected_dual_wmma_iu8_risk_j32_prefill_bf16_bf16_out(
                     x.ptr, compact_dev.ptr, padded_dev.ptr, tile_dev.ptr,
                     w_a.ptr, w_b.ptr, out_dual.ptr,
@@ -372,60 +484,260 @@ def main() -> int:
         # ``measure``-scope binding, so this is recomputed from the primary arm's
         # map rather than read from a closure-local name.
         padded_rows = maps_by_tile[owner_tiles.get(primary, args.tile_rows)][3]
-
-        # Fixed order, with the primary arm repeated last to expose drift across the sweep.
-        order = [name for name in route["owners"] if name in arms]
-        medians: dict[str, float] = {}
-        for name in order:
-            medians[name] = _mkc._time_launch(arms[name], runtime, args.repetitions)
-        medians[f"{primary}__repeated_last"] = _mkc._time_launch(
-            arms[primary], runtime, args.repetitions
-        )
-
-        primary_ms = medians[primary]
         return {
-            "distribution": distribution,
-            "rows": rows,
+            "arms": arms,
+            "primary": primary,
             "padded_rows": padded_rows,
-            "active_experts": sum(1 for c in counts if c),
-            "max_expert_rows": max(counts),
-            "medians_ms": {k: round(v, 4) for k, v in medians.items()},
-            "vs_primary_pct": {
-                k: round(100.0 * (v - primary_ms) / primary_ms, 4)
-                for k, v in medians.items()
-                if not k.endswith("__repeated_last")
-            },
-            "primary_repeat_drift_pct": round(
-                100.0 * (medians[f"{primary}__repeated_last"] - primary_ms) / primary_ms, 4
-            ),
+            "counts": counts,
+            "case_buffers": case_buffers,
         }
 
-    for distribution in distributions:
-        for rows in rows_list:
-            key = f"{distribution}-{rows}"
-            print(f"  {key} ...", flush=True)
-            results["rows"][key] = measure(rows, distribution)
+    def free_case(case: dict[str, Any]) -> None:
+        for buffer in reversed(case["case_buffers"]):
+            free(buffer, runtime=runtime)
+
+    def time_case(
+        case: dict[str, Any],
+        *,
+        owner_names: set[str] | None,
+        repetitions: int,
+        repeat_primary: bool,
+    ) -> dict[str, Any]:
+        arms = case["arms"]
+        primary = case["primary"]
+        order = [
+            name for name in route["owners"]
+            if name in arms and (owner_names is None or name in owner_names)
+        ]
+        if primary not in order:
+            raise RuntimeError("primary arm must be timed in every case")
+        medians = {
+            name: _mkc._time_launch(arms[name], runtime, repetitions)
+            for name in order
+        }
+        repeat_ms = None
+        if repeat_primary:
+            repeat_ms = _mkc._time_launch(arms[primary], runtime, repetitions)
+        return {"medians": medians, "primary_repeat_ms": repeat_ms, "order": order}
+
+    def run_placement(
+        placement_index: int,
+        specs: list[tuple[str, str, int]],
+        *,
+        owner_names: set[str] | None = None,
+        repeat_primary: bool = True,
+    ) -> dict[str, Any]:
+        with random_placement_pad(
+            runtime,
+            index=placement_index,
+            seed=args.seed,
+            max_bytes=args.pad_max_bytes,
+        ) as pad:
+            buffers = allocate_buffers()
+            try:
+                records = {}
+                for key, distribution, rows in specs:
+                    case = build_case(rows, distribution, buffers)
+                    try:
+                        timed = time_case(
+                            case,
+                            owner_names=owner_names,
+                            repetitions=args.repetitions,
+                            repeat_primary=repeat_primary,
+                        )
+                        timed.update(
+                            {
+                                "distribution": distribution,
+                                "rows": rows,
+                                "padded_rows": case["padded_rows"],
+                                "counts": case["counts"],
+                                "placement_pad_bytes": pad.nbytes,
+                            }
+                        )
+                        records[key] = timed
+                    finally:
+                        free_case(case)
+                return records
+            finally:
+                free_buffers(buffers)
+
+    placement_results = []
+    for placement_index in range(args.aa_placements):
+        print(
+            f"  placement {placement_index + 1}/{args.aa_placements} ...",
+            flush=True,
+        )
+        placement_results.append(run_placement(placement_index, case_specs))
 
     primary = route["owners"][0]
-    others = [o for o in route["owners"] if o != primary]
+    fresh_placement_index = {"value": args.aa_placements}
+
+    def fresh_case_gains(
+        key: str,
+        distribution: str,
+        rows: int,
+        owner: str,
+        count: int,
+    ) -> list[float]:
+        gains = []
+        for _ in range(count):
+            index = fresh_placement_index["value"]
+            fresh_placement_index["value"] += 1
+            record = run_placement(
+                index,
+                [(key, distribution, rows)],
+                owner_names={primary, owner},
+                repeat_primary=False,
+            )[key]
+            gains.append(
+                speed_gain(record["medians"][primary], record["medians"][owner])
+            )
+        return gains
+
+    for key, distribution, rows in case_specs:
+        case_records = [placement[key] for placement in placement_results]
+        order = [name for name in route["owners"] if name in case_records[0]["medians"]]
+        placement_medians = {
+            owner: [record["medians"][owner] for record in case_records]
+            for owner in order
+        }
+        medians_ms = {
+            owner: statistics.median(values)
+            for owner, values in placement_medians.items()
+        }
+        primary_times = placement_medians[primary]
+        repeat_times = [record["primary_repeat_ms"] for record in case_records]
+        placement_floor = aa_floor_from_medians(
+            primary_times, min_floor=args.min_floor
+        )
+        paired_gains = paired_aa_gains(primary_times, repeat_times)
+        combined_floor = aa_floor(
+            placement_floor["aa_gains"] + paired_gains, min_floor=args.min_floor
+        )
+        floor = combined_floor["floor"]
+        repeat_drift_pct = statistics.median(
+            [
+                100.0 * (repeat - primary_time) / primary_time
+                for primary_time, repeat in zip(primary_times, repeat_times)
+            ]
+        )
+        aa_report = {
+            "placements": len(case_records),
+            "pad_max_bytes": args.pad_max_bytes,
+            "min_floor": args.min_floor,
+            "primary": primary,
+            "placement_medians_ms": {
+                owner: [round(value, 6) for value in values]
+                for owner, values in placement_medians.items()
+            },
+            "placement_gains": [round(value, 6) for value in placement_floor["aa_gains"]],
+            "paired_gains": [round(value, 6) for value in paired_gains],
+            "placement_worst_abs_deviation": round(
+                placement_floor["worst_abs_deviation"], 6
+            ),
+            "paired_worst_abs_deviation": round(
+                max(abs(value - 1.0) for value in paired_gains), 6
+            ),
+            "worst_abs_deviation": round(
+                combined_floor["worst_abs_deviation"], 6
+            ),
+            "floor": round(floor, 6),
+            "primary_repeat_drift_pct": round(repeat_drift_pct, 4),
+            "placement_pad_bytes": [
+                record["placement_pad_bytes"] for record in case_records
+            ],
+        }
+        results["aa_calibration"][key] = aa_report
+
+        primary_ms = medians_ms[primary]
+        keep_verdicts: dict[str, Any] = {}
+        for owner in order:
+            if owner == primary:
+                continue
+            gains = [
+                speed_gain(primary_time, owner_time)
+                for primary_time, owner_time in zip(
+                    primary_times, placement_medians[owner]
+                )
+            ]
+            speed_result = speed_gate(gains, floor=floor)
+            if speed_result["status"] == "needs_extra_runs":
+                gains.extend(
+                    fresh_case_gains(
+                        key,
+                        distribution,
+                        rows,
+                        owner,
+                        max(0, speed_result["max_runs"] - len(gains)),
+                    )
+                )
+                speed_result = speed_gate(gains, floor=floor)
+            if speed_result["status"] == "pass":
+                confirmation = fresh_case_gains(
+                    key, distribution, rows, owner, args.aa_confirm_runs
+                )
+                verdict = calibrated_keep_rule(
+                    gains, floor=floor, confirmation_gains=confirmation
+                )
+            else:
+                verdict = calibrated_keep_rule(gains, floor=floor)
+            verdict["speed_gains"] = [round(value, 6) for value in gains]
+            keep_verdicts[owner] = verdict
+
+        record = {
+            "distribution": distribution,
+            "rows": rows,
+            "padded_rows": case_records[0]["padded_rows"],
+            "active_experts": sum(1 for count in case_records[0]["counts"] if count),
+            "max_expert_rows": max(case_records[0]["counts"]),
+            "medians_ms": {
+                **{owner: round(value, 4) for owner, value in medians_ms.items()},
+                f"{primary}__repeated_last": round(
+                    statistics.median(repeat_times), 4
+                ),
+            },
+            "vs_primary_pct": {
+                owner: round(100.0 * (value - primary_ms) / primary_ms, 4)
+                for owner, value in medians_ms.items()
+                if owner != primary
+            },
+            "primary_repeat_drift_pct": round(repeat_drift_pct, 4),
+            "aa_floor": round(floor, 6),
+            "keep_verdicts": keep_verdicts,
+        }
+        results["rows"][key] = record
+        print(f"  {key} ... aa_floor={floor:.4%}", flush=True)
+
+    others = [owner for owner in route["owners"] if owner != primary]
     summary: dict[str, Any] = {
         "cases": len(results["rows"]),
         "primary": primary,
         "max_abs_repeat_drift_pct": round(
             max(abs(r["primary_repeat_drift_pct"]) for r in results["rows"].values()), 4
         ),
+        "max_aa_floor": round(
+            max(r["aa_floor"] for r in results["rows"].values()), 6
+        ),
         "reading": (
-            "vs_primary_pct is positive when that owner is SLOWER than the primary owner"
+            "vs_primary_pct is positive when that owner is SLOWER than the primary owner; "
+            "keep_verdicts apply the A/A-calibrated speed and fresh-confirmation gates"
         ),
     }
     for other in others:
         deltas = [r["vs_primary_pct"][other] for r in results["rows"].values()]
+        verdicts = [
+            r["keep_verdicts"][other]["decision"] for r in results["rows"].values()
+        ]
         summary[other] = {
-            "slower_cases": sum(1 for d in deltas if d > 0),
-            "faster_cases": sum(1 for d in deltas if d < 0),
+            "slower_cases": sum(1 for delta in deltas if delta > 0),
+            "faster_cases": sum(1 for delta in deltas if delta < 0),
             "median_pct": round(statistics.median(deltas), 4),
             "min_pct": round(min(deltas), 4),
             "max_pct": round(max(deltas), 4),
+            "keep_decisions": {
+                decision: verdicts.count(decision)
+                for decision in sorted(set(verdicts))
+            },
         }
     results["summary"] = summary
 

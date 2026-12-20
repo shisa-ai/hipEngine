@@ -37,6 +37,10 @@ rates as before → after unless one same-host protocol measured both.
   Stdev above 5% of the median needs a named cause or more runs.
 - Microbenchmark: about 50 warmup and 200 measured iterations.
 - A/B: alternate baseline and candidate in one session on one host.
+- Sub-percent microbenchmark keeps: derive a noise floor from A/A runs across
+  random placement pads, `max(0.3%, 2 * worst A/A median deviation)`, then
+  require the candidate median gain above that floor, run agreement, and a
+  fresh confirmation set (`hipengine.benchmark.aa_calibration`).
 - If a result beats the roofline or a comparator by more than 2× in either
   direction, suspect the measurement before publishing.
 

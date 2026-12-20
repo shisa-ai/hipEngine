@@ -40,7 +40,12 @@ in every mode. A timing pass is not a quality certificate.
    ([`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.1). Seconds, not hours.
 6. **End-to-end A/B.** Baseline and candidate in one process or back-to-back
    on the same host, alternating order, at least three measured runs each,
-   median reported. A microbenchmark gain must survive the full path.
+   median reported. A microbenchmark gain must survive the full path. For
+   latency-bound or sub-percent microbenchmarks, calibrate the keep floor
+   with A/A runs across random memory-placement pads
+   (`hipengine.benchmark.aa_calibration`, used by
+   `scripts/qwen4exp_moe_owner_ab.py`) and require run agreement plus a fresh
+   confirmation set before keeping.
 7. **Decide.**
    - **Win**: make it the default in the `fast` plan now. Delete the losing
      route unless rollback or bisection needs it. Promote to `production` at the
