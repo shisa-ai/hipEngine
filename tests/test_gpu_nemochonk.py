@@ -5213,6 +5213,14 @@ def test_generator_multimodal_prefix_reuses_image_and_rejects_different_image(tm
         assert reused >= image_end
         fresh_same = fresh.generate_multimodal_detailed(prompt_b, red_media, request_for(prompt_b))
         assert same_image.generated_token_ids == fresh_same.generated_token_ids
+        from hipengine import LLM, SamplingParams
+
+        public_llm = object.__new__(LLM)
+        public_llm._text_generator = generator
+        public_same = public_llm.generate_multimodal_detailed(
+            prompt_b, red_media, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True)
+        )
+        assert public_same.generated_token_ids == fresh_same.generated_token_ids
 
         different_image = generator.generate_multimodal_detailed(prompt_b, blue_media, request_for(prompt_b))
         assert different_image.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
