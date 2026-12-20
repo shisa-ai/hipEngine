@@ -91,6 +91,7 @@ from hipengine.runtime.gguf_linear import (
     _WMMA_PREFILL_ENV,
     launch_gguf_linear,
     pack8_gemv_exact_threads_session,
+    q8_mmq_prefill_session,
     wmma_prefill_session,
 )
 from hipengine.runtime.gemma4_int8_kv import (
@@ -2353,7 +2354,7 @@ class Gemma4Runner:
                 )
             return layer_segments
 
-        with self._q8_mmq_prefill_session(), _gemma4_block_wmma_session(
+        with self._q8_mmq_block_session(total), _gemma4_block_wmma_session(
             packed_wmma_prefill
         ), pack8_gemv_exact_threads_session(True):
             self._launch_block(
@@ -2507,6 +2508,13 @@ class Gemma4Runner:
             )
         return batch
 
+    def _q8_mmq_block_session(self, rows: int):
+        # A fresh MMQ workspace identity defeats linear dispatch caching on
+        # every decode step. Mask any outer session when no shape can use it.
+        if rows < min(GEMMA4_Q8_MMQ_MIN_ROWS.values()):
+            return q8_mmq_prefill_session(policy=None, workspace_ptr=0, workspace_nbytes=0)
+        return self._q8_mmq_prefill_session()
+
     @contextmanager
     def _q8_mmq_prefill_session(self) -> Iterator[None]:
         """Admit this block's dense Q8_0 projections to the guarded MMQ chain.
@@ -2523,7 +2531,6 @@ class Gemma4Runner:
             build_gguf_q8_0_mmq_prefill,
             q8_mmq_d4x3_nbytes,
         )
-        from hipengine.runtime.gguf_linear import q8_mmq_prefill_session
 
         if self._q8_mmq_policy is None:
             self._q8_mmq_policy = Q8MMQPrefillPolicy(
@@ -2579,7 +2586,7 @@ class Gemma4Runner:
         time, so this stays a plain session nest.
         """
 
-        with self._q8_mmq_prefill_session():
+        with self._q8_mmq_block_session(len(tokens)):
             return self._forward_block_inner(
                 tokens,
                 apply_softcap=apply_softcap,
