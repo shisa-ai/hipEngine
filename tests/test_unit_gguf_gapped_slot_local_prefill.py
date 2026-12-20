@@ -415,6 +415,21 @@ def _block_table_tensor(table: np.ndarray) -> Tensor:
     )
 
 
+def test_eager_verify_uses_live_pages_for_read_and_write(monkeypatch) -> None:
+    session = _gapped_session((21, 22, 30), chunk_start=17, storage=DType.BF16)
+    scratch = _fake_slot_scratch(start=512, rows=3, blocks=8)
+    table = _block_table_tensor(gguf_runner._gguf_gapped_slot_block_table_rows(session, rows=3))
+    monkeypatch.setattr(gguf_runner, "_gguf_gapped_slot_block_table", lambda *a, **kw: table)
+    bound = gguf_runner._gguf_verify_session_block_table_scratch(session, scratch, runtime=None)
+    assert bound.append_spans.base_offsets is bound.prefill_spans.base_offsets is table
+    assert bound.append_spans.live_counts is scratch.positions_tensor
+    assert bound.prefill_spans.live_counts is scratch.context_counts_tensor
+    assert not bound.head_major_kv_dense_prefix
+    assert gguf_runner._gguf_verify_session_block_table_scratch(
+        SimpleNamespace(), scratch, runtime=None
+    ) is scratch
+
+
 def test_gapped_scratch_swap_replaces_spans_and_clears_dense_prefix() -> None:
     scratch = _fake_slot_scratch(start=512, rows=64, blocks=8)
     table = gguf_runner._gguf_gapped_slot_block_table_rows(

@@ -74,7 +74,7 @@ def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
     generator.target_q4_t16_dual_silu_r28 = False
 
 
-def _dense_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
+def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
     explicit_r28 = os.environ.get(Q4_FUSED_R28_ENV)
     explicit_q6_dp4a = os.environ.get(Q6_DP4A_GROUPED_ENV)
     _strict_binder(generator, resolved)
@@ -89,12 +89,6 @@ def _dense_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -
             and explicit_q6_dp4a.strip().lower() not in {"0", "false", "off", "no"}
         )
     )
-
-
-def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
-    _strict_binder(generator, resolved)
-    generator.target_verify_f32_residual = True
-    generator.target_verify_f32_post_norm = True
 
 
 def _key(profile: ExecutionProfile, *, model: str) -> RuntimeProfileKey:
@@ -167,7 +161,7 @@ def register_qwen36_dense_gguf_gfx1100_profiles() -> bool:
         profile=ExecutionProfile.PRODUCTION,
         evidence=_DENSE_STRICT_EVIDENCE,
         graph_policy="specdec2_eager_c1_exact_qwen38_c8_q6_dp4a",
-        binder=_dense_production_binder,
+        binder=_production_binder,
         selections=(
             VariantSelection(
                 layer="linear_pair_silu",

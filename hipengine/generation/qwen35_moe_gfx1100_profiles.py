@@ -1,10 +1,9 @@
 """Qwen3.5 MoE GGUF gfx1100 execution-profile plans.
 
 Registers the architecture-scoped ``qwen3_5_moe_gguf`` plugin key for
-``hip_gfx1100``. The strict plan is the exact fallback; the production plan is
-the explicit non-default MoE candidate. Both reuse the gfx1100 dense plan's
-binder environment and GDN chain, so a rename of this module cannot change the
-resolved keys, selections, or runtime policy.
+``hip_gfx1100``. Both profiles use decode precision for target verification.
+Changing residual and post-norm precision at depth two can change the target's
+greedy choice even when it rejects every draft token.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from hipengine.generation.qwen35_dense_gfx1100_profiles import (
     VERIFY_F32_POST_NORM_ENV,
     VERIFY_F32_RESIDUAL_ENV,
     _key,
-    _production_binder,
     _register_profile,
 )
 
@@ -32,13 +30,10 @@ QWEN36_MOE_GGUF_MODEL = "qwen3_5_moe_gguf"
 _MOE_STRICT_EVIDENCE = (
     "benchmarks/results/2026-08-27-w7900-dual-concurrency2-mtp-current-state-audit.json"
 )
-_MOE_CANDIDATE_EVIDENCE = (
-    "benchmarks/results/2026-08-27-w7900-35b-moe-generation2-mtp-c1-owner.json"
-)
 
 
 def register_qwen36_moe_gguf_gfx1100_profiles() -> bool:
-    """Register strict fallback and the explicit non-default MoE candidate."""
+    """Register the strict and production MoE plans."""
 
     strict = _register_profile(
         model=QWEN36_MOE_GGUF_MODEL,
@@ -49,9 +44,8 @@ def register_qwen36_moe_gguf_gfx1100_profiles() -> bool:
     production = _register_profile(
         model=QWEN36_MOE_GGUF_MODEL,
         profile=ExecutionProfile.PRODUCTION,
-        evidence=_MOE_CANDIDATE_EVIDENCE,
-        graph_policy="specdec2_moe_bulk_f32_k2_strict_k1_candidate",
-        binder=_production_binder,
+        evidence=_MOE_STRICT_EVIDENCE,
+        graph_policy="specdec2_moe_decode_precision_all_depths",
     )
     return bool(strict or production)
 

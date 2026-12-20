@@ -1575,7 +1575,7 @@ def test_source_f16_slab_spans_reject_a_layout_that_disagrees() -> None:
         session._source_f16_slab_spans((0, 517), (517,), (1_027, 1_024))
 
 
-def test_owner_bound_f32_verifier_keeps_dedicated_prefill_scratch(
+def test_owner_bound_moe_verifier_keeps_dedicated_prefill_scratch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_diagnostic_environment(monkeypatch)
@@ -1584,7 +1584,7 @@ def test_owner_bound_f32_verifier_keeps_dedicated_prefill_scratch(
         runner, rows=2, effective_mode="chain_rowsplit"
     )
     assert fields is not None and "post_norm_f32" in fields
-    for name in ("verify_f32_post_norm", "verify_f32_residual"):
+    for name in ("verify_f32_post_norm", "verify_f32_residual", "target_verifier_prefill_gdn_capture"):
         setattr(runner, name, True)
         assert gguf_runner._gguf_prefill_scratch_liveness_disabled_fields(
             runner, rows=2, effective_mode="chain_rowsplit"

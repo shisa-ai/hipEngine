@@ -41,6 +41,18 @@ def test_session_teardown_closes_retained_prefix_arenas(slot_view):
     assert session._prefill_fullgemm_workspace is None
 
 
+def test_graph_tiles_the_live_session_page_table_on_each_replay():
+    copies = []
+    runtime = SimpleNamespace(memcpy_async=lambda *args: copies.append(args))
+    table = Tensor.from_handle(0x4000, (3, 4), DType.INT32, Device("hip", 0))
+    source = DeviceBuffer(0x5000, 16)
+    cycle._enqueue_verify_page_table(source, table, runtime=runtime, stream=7)
+    assert copies == [
+        (0x4000 + row * 16, 0x5000, 16, cycle.HipMemcpyKind.DEVICE_TO_DEVICE, 7)
+        for row in range(3)
+    ]
+
+
 def test_dynamic_verifier_scratch_growth_belongs_to_session_root(monkeypatch):
     device = Device("hip", 0)
     base = SimpleNamespace(
