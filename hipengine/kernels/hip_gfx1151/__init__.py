@@ -2180,6 +2180,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         qwen4_router_logits_f32_k2048_e256_vector_dpp_exact,
     )
 
+    from hipengine.kernels.hip_gfx1100.linear_attn.gdn import paro_gdn_prefill_rowsplit_segments_fp16
+
+    paro_key = KernelKey(_capability("BACKEND"), "gdn_prefill_recurrent", "w4_paro", "fp16_rowsplit_segments")
+    if replace or not is_registered(paro_key):
+        register(paro_key, paro_gdn_prefill_rowsplit_segments_fp16, replace=replace)
+
     router_key = KernelKey(_capability("BACKEND"), "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
     if replace or not is_registered(router_key):
         register(router_key, qwen4_router_logits_f32_k2048_e256_vector_dpp_exact, replace=replace)

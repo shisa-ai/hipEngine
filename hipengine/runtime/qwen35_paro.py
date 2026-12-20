@@ -20,6 +20,7 @@ from hipengine.dispatch import (
     resolve_paged_kv_write,
 )
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kernels.registry import resolve
 from hipengine.kernels.hip_gfx1100.attention import (
     aotriton_attn_fwd_v3_compact_varlen,
     aotriton_gate_mul_bf16_to_fp16,
@@ -6909,45 +6910,37 @@ class Qwen35ParoDecodeState:
             if scratch.recurrent_out.shape[-1] != z_width:
                 raise ValueError("linear-attention recurrent scratch width mismatch")
             return scratch.recurrent_out
-        qwen35_linear_attn_prefill_prepare_f32_fp16(
-            scratch.conv_out.ptr,
-            scratch.a.ptr,
-            scratch.b.ptr,
-            self.tensor(f"{prefix}.dt_bias").ptr,
-            self.tensor(f"{prefix}.A_log").ptr,
-            scratch.prefill_query.ptr,
-            scratch.prefill_key.ptr,
-            scratch.prefill_value.ptr,
-            scratch.prefill_beta.ptr,
-            scratch.prefill_decay.ptr,
-            tokens,
-            cfg.linear_num_key_heads,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-            stream=stream,
-            library=_library_for(library, "linear_gdn"),
-            runtime=self.runtime,
+        rowsplit = None
+        if cfg.linear_key_head_dim == cfg.linear_value_head_dim == 128:
+            rowsplit = resolve(
+                backend=self._paged_kv_backend(), layer="gdn_prefill_recurrent",
+                quant="w4_paro", variant="fp16_rowsplit_segments", missing="none",
+            )
+        inputs = (
+            scratch.conv_out.ptr, scratch.a.ptr, scratch.b.ptr,
+            self.tensor(f"{prefix}.dt_bias").ptr, self.tensor(f"{prefix}.A_log").ptr,
         )
-        qwen35_gdn_prefill_recurrent_segments_k2_f32(
-            scratch.prefill_query.ptr,
-            scratch.prefill_key.ptr,
-            scratch.prefill_value.ptr,
-            scratch.prefill_beta.ptr,
-            scratch.prefill_decay.ptr,
-            recurrent_state.ptr,
-            scratch.recurrent_out.ptr,
-            cu_seqlens.ptr,
-            state_indices.ptr,
-            tokens,
-            segments,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-            stream=stream,
-            library=_library_for(library, "linear_gdn"),
-            runtime=self.runtime,
-        )
+        gates = (scratch.prefill_beta.ptr, scratch.prefill_decay.ptr)
+        outputs = (recurrent_state.ptr, scratch.recurrent_out.ptr, cu_seqlens.ptr, state_indices.ptr)
+        dims = (cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim)
+        gdn = _library_for(library, "linear_gdn")
+        if rowsplit is not None:
+            # Compact scales only need the first tokens * num_k_heads floats of Q and K.
+            rowsplit(
+                *inputs, *gates, scratch.prefill_query.ptr, scratch.prefill_key.ptr,
+                *outputs, tokens, segments, cfg.linear_num_key_heads, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
+        else:
+            qkv = (scratch.prefill_query.ptr, scratch.prefill_key.ptr, scratch.prefill_value.ptr)
+            qwen35_linear_attn_prefill_prepare_f32_fp16(
+                *inputs, *qkv, *gates, tokens, cfg.linear_num_key_heads, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
+            qwen35_gdn_prefill_recurrent_segments_k2_f32(
+                *qkv, *gates, *outputs, tokens, segments, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
         qwen35_gdn_prefill_rmsnorm_gate_fp16(
             scratch.recurrent_out.ptr,
             scratch.z.ptr,

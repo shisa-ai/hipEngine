@@ -6515,6 +6515,37 @@ extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_raw_scales_f32_bf16(
   return static_cast<int>(hipGetLastError());
 }
 
+#if defined(HIPENGINE_GDN_GROUPED_HEADS)
+extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_compact_scales_f32_fp16(
+    const float* conv_out,
+    const half_t* a,
+    const half_t* b,
+    const float* dt_bias,
+    const float* a_log,
+    float* beta,
+    float* decay,
+    float* query_scale,
+    float* key_scale,
+    int64_t tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    hipStream_t stream) {
+  if (!valid_prefill_shape(tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim) ||
+      head_k_dim != 128 || head_v_dim != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int threads = 128;
+  hipLaunchKernelGGL(
+      (qwen35_linear_attn_prefill_prepare_compact_scales_kernel<half_t>),
+      dim3(tokens, num_v_heads), dim3(threads), 2 * threads * sizeof(float), stream,
+      conv_out, a, b, dt_bias, a_log, beta, decay, query_scale, key_scale,
+      tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+#endif
+
 extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_compact_scales_f32_bf16(
     const float* conv_out,
     const uint16_t* a,

@@ -3007,6 +3007,30 @@ def qwen35_gdn_prefill_recurrent_rowsplit_f32(
     _check_launch(runtime, err)
 
 
+def paro_gdn_prefill_rowsplit_segments_fp16(
+    conv_out, a, b, dt_bias, a_log, beta, decay, query_scale, key_scale,
+    state, out, cu_seqlens, state_indices, tokens, segments, num_k_heads,
+    num_v_heads, head_k_dim, head_v_dim, *, stream=0, library=None, runtime=None,
+) -> None:
+    """Prepare FP16 gates and run FP32 recurrence with canonical grouped heads."""
+    shape = (num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+    _check_exact_prefill_shape(tokens, *shape)
+    if head_v_dim != 128 or segments <= 0:
+        raise ValueError("PARO rowsplit requires 128-wide values and positive segments")
+    library = library or build_qwen35_linear_attn_gdn_grouped_heads(load=True)
+    runtime = runtime or get_hip_runtime()
+    prepare = library.hipengine_qwen35_linear_attn_prefill_prepare_compact_scales_f32_fp16
+    prepare.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int64] * 5 + [ctypes.c_void_p]
+    prepare.restype = ctypes.c_int
+    err = prepare(conv_out, a, b, dt_bias, a_log, beta, decay, query_scale, key_scale,
+                  tokens, *shape, stream)
+    _check_launch(runtime, err)
+    qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
+        conv_out, beta, decay, query_scale, key_scale, state, out, cu_seqlens,
+        state_indices, tokens, segments, *shape, stream=stream, library=library, runtime=runtime,
+    )
+
+
 def qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
     conv_out_ptr: int,
     beta_ptr: int,
