@@ -199,6 +199,24 @@ def _run_packed_conv_mutating(
             buf.free()
 
 
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize("tokens", [31, 32, 33, 513])
+def test_single_segment_uses_selected_conv_slot(tokens: int) -> None:
+    rng = np.random.default_rng(761 + tokens)
+    channels = 259
+    hidden = rng.normal(0, .5, (tokens, channels)).astype(np.float32)
+    slots = rng.normal(0, .25, (3, channels, 4)).astype(np.float32)
+    weights = rng.normal(0, .2, (channels, 4)).astype(np.float32)
+    out, after = _run_packed_conv_mutating(hidden, slots, weights, np.array([0, tokens]), np.array([1]))
+    expected, state = _run_single_conv_mutating(hidden, slots[1], weights)
+    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(after[1], state)
+    np.testing.assert_array_equal(after[[0, 2]], slots[[0, 2]])
+    padded = np.concatenate([slots[1, :, 1:].T, hidden]).astype(np.float64)
+    acc = sum(padded[k:k + tokens] * weights[:, k] for k in range(4))
+    np.testing.assert_allclose(out, acc / (1 + np.exp(-acc)), rtol=2e-6, atol=2e-6)
+
+
 def test_normal_conv_prefill_has_vgpr_exact_math_specialization() -> None:
     source = _CONV_SOURCE.read_text()
     assert "qwen35_linear_attn_conv_prefill_no_state_rows_kernel" in source

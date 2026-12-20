@@ -68,8 +68,9 @@ operator rollback resolves to AR and the response reports the substitution
 | width | The due group forms only within the declaration's `max_group_rows` and the backend's listed cells; a wider explicit group is refused by name (`*_group_above_offered_width` or the physical-bucket reason) |
 | breaker/rollback open | AR with the named substitution reason |
 
-PARO supports a single resident request with one draft candidate, greedy
-sampling, and BF16 KV. Sampled requests and wider groups are refused by name.
+PARO supports one resident request with greedy sampling and BF16 KV. When
+MTP is active, it defaults to two draft candidates. You can request one,
+two, or three. Sampled requests and wider groups are refused by name.
 
 ## The matrix (current head)
 
@@ -119,8 +120,8 @@ gate for promoting it beyond explicit-only.
 
 | Backend | Width/depth | Sampling | Automatic | Explicit today |
 | --- | --- | --- | --- | --- |
-| gfx1100 | C1, K=1 | greedy only | declaration-scoped (no evidence rows yet) | **resolvable through the OpenAI route** via the `paro_w4_gfx1100_c1_native_chain` declaration; sampled is refused by name (`mtp_sampling_unsupported`) until the decider lands |
-| gfx1151 | C1, K=1 | greedy only | declaration-scoped | yes, via `paro_w4_gfx1151_c1_native_chain`; sampled is refused by name (`mtp_sampling_unsupported`) |
+| gfx1100 | C1, K≤3 | greedy only | declaration-scoped (no evidence rows yet) | **resolvable through the OpenAI route** via the `paro_w4_gfx1100_c1_native_chain` declaration; sampled is refused by name (`mtp_sampling_unsupported`) until the decider lands |
+| gfx1151 | C1, K≤3 | greedy only | declaration-scoped | yes, via `paro_w4_gfx1151_c1_native_chain`; sampled is refused by name (`mtp_sampling_unsupported`) |
 
 Both backends use the shared staged adapter. The gfx1151 public-generation
 checks confirm real speculative cycles, repeatable outputs, and cleanup.

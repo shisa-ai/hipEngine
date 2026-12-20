@@ -53,7 +53,7 @@ __device__ inline float scalar_to_float<uint16_t>(uint16_t v) {
   return bf16_bits_to_float(v);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int Rows = 1>
 __global__ void paro_rotate1_kernel(
     const scalar_t* __restrict__ x,
     scalar_t* __restrict__ out,
@@ -64,7 +64,7 @@ __global__ void paro_rotate1_kernel(
     int64_t hidden,
     int group_size,
     int krot) {
-  const int row = blockIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * Rows;
   const int group = blockIdx.y;
   const int lane = threadIdx.x;
   const int half_group = group_size / 2;
@@ -77,12 +77,12 @@ __global__ void paro_rotate1_kernel(
   const int base = group * group_size;
   const int col0 = base + lane;
   const int col1 = col0 + half_group;
-  const int64_t row_base = static_cast<int64_t>(row) * hidden;
-
-  float v0 = scalar_to_float(x[row_base + col0]) * scalar_to_float(scales[col0]);
-  float v1 = scalar_to_float(x[row_base + col1]) * scalar_to_float(scales[col1]);
-  buf[lane] = v0;
-  buf[lane + half_group] = v1;
+#pragma unroll
+  for (int t = 0; t < Rows; ++t) {
+    const int64_t offset = (row + t) * hidden;
+    buf[t * group_size + lane] = scalar_to_float(x[offset + col0]) * scalar_to_float(scales[col0]);
+    buf[t * group_size + lane + half_group] = scalar_to_float(x[offset + col1]) * scalar_to_float(scales[col1]);
+  }
   __syncthreads();
 
   for (int r = 0; r < krot; ++r) {
@@ -92,15 +92,23 @@ __global__ void paro_rotate1_kernel(
     const float angle = scalar_to_float(theta[r * (hidden / 2) + group * half_group + lane]);
     float s, c;
     sincosf(angle, &s, &c);
-    const float xi = buf[i];
-    const float xj = buf[j];
-    buf[i] = fmaf(xj, s, xi * c);
-    buf[j] = fmaf(xi, -s, xj * c);
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+      float* values = buf + t * group_size;
+      const float xi = values[i];
+      const float xj = values[j];
+      values[i] = fmaf(xj, s, xi * c);
+      values[j] = fmaf(xi, -s, xj * c);
+    }
     __syncthreads();
   }
 
-  out[row_base + col0] = float_to_scalar<scalar_t>(buf[lane]);
-  out[row_base + col1] = float_to_scalar<scalar_t>(buf[lane + half_group]);
+#pragma unroll
+  for (int t = 0; t < Rows; ++t) {
+    const int64_t offset = (row + t) * hidden;
+    out[offset + col0] = float_to_scalar<scalar_t>(buf[t * group_size + lane]);
+    out[offset + col1] = float_to_scalar<scalar_t>(buf[t * group_size + lane + half_group]);
+  }
 }
 
 __global__ void paro_rotate1_f32_to_fp16_kernel(
@@ -614,6 +622,17 @@ extern "C" int hipengine_paro_rotate1_fp16(
   if (!valid_rotate_shape(tokens, hidden, group_size, krot)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+#if defined(HIPENGINE_PARO_ROTATE_PREFILL)
+  // Complete tiles share pair indices and sincos across four prompt rows.
+  if (tokens >= 32 && tokens % 4 == 0 && group_size == 128) {
+    hipLaunchKernelGGL(
+        (paro_rotate1_kernel<half_t, 4>),
+        dim3(static_cast<unsigned int>(tokens / 4), static_cast<unsigned int>(hidden / group_size)),
+        dim3(64), 4 * 128 * sizeof(float), stream,
+        x, out, pairs, theta, scales, tokens, hidden, 128, static_cast<int>(krot));
+    return static_cast<int>(hipGetLastError());
+  }
+#endif
   hipLaunchKernelGGL(
       (paro_rotate1_kernel<half_t>),
       dim3(static_cast<unsigned int>(tokens), static_cast<unsigned int>(hidden / group_size)),

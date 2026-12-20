@@ -2084,6 +2084,7 @@ class Qwen35ParoResidentSession:
         self._native_sampler_cached_uploads: dict[tuple[Any, ...], DeviceBuffer] = {}
         self.tokenizer = _load_tokenizer(self.model)
         self.closed = False
+        self._decode_submission_context = None
         try:
             self._build()
         except Exception:
@@ -2138,6 +2139,7 @@ class Qwen35ParoResidentSession:
         failures: list[BaseException] = []
         for step in (
             self._invalidate_verify_graph_cache,
+            self._close_decode_submission_context,
             self._release_prefill_aotriton_bridge,
             self._free_prefill_workspace,
             self._release_prefill_hidden_buffer,
@@ -3343,10 +3345,17 @@ class Qwen35ParoResidentSession:
             return PrefillConfig().require_full_native
         return bool(config.require_full_native)
 
+    def _close_decode_submission_context(self) -> None:
+        context = getattr(self, "_decode_submission_context", None)
+        if context is not None:
+            context.close()
+            self._decode_submission_context = None
+
     def capture_decode_graph(
         self,
         *,
         position: int,
+        submission_transport: str | None = None,
         steps_per_replay: int = 1,
         max_replay_steps: int | None = None,
         record_steps: int = 0,
@@ -3412,7 +3421,20 @@ class Qwen35ParoResidentSession:
                 raise
             finally:
                 self._decode_graph_context_limit = previous_context_limit
-            graph_exec = self.runtime.graph_instantiate(graph)
+            submission = None
+            if submission_transport is None:
+                graph_exec = self.runtime.graph_instantiate(graph)
+            else:
+                from hipengine.core.pm4 import create_graph_submission, create_graph_submission_context
+
+                options = dict(backend=self.backend, gfx_arch=self.target_arch,
+                               runtime=self.runtime, transport=submission_transport)
+                if self._decode_submission_context is None:
+                    self._decode_submission_context = create_graph_submission_context(**options)
+                submission = create_graph_submission(
+                    **options, graph=graph, stream=stream, submission_context=self._decode_submission_context,
+                )
+                graph_exec = submission.graph_exec
         except Exception:
             if graph:
                 try:
@@ -3427,6 +3449,7 @@ class Qwen35ParoResidentSession:
             raise
         return Qwen35ParoDecodeGraph(
             session=self,
+            submission=submission,
             graph=graph,
             graph_exec=graph_exec,
             stream=stream,
@@ -5754,6 +5777,26 @@ class Qwen35ParoResidentSession:
         )
         self._last_packed_prefill_blockers = blockers
         max_segment_rows = max(segment_rows)
+        # Compact Q/K lengths describe the new slab, not previously appended KV.
+        # Token-major flash reads the full prefix from one contiguous slot.
+        cache_slot = None
+        continuation = False
+        kv_rows = max_segment_rows
+        if not use_per_segment_full_attention and "full_attention" in active_layer_types:
+            continuation = any(slab.positions[i] for i in slab.cu_seqlens_q[:-1])
+            if slab.request_count == 1 and "paro_flash" in self.libraries and (
+                self._prefill_use_aotriton_attention_resolved(rows) or continuation
+            ):
+                identity = tuple(range(slab.block_count))
+                end = slab.positions[0] + rows
+                if (
+                    end <= self.max_sequence_length and end <= slab.block_count * self.block_size
+                    and slab.positions == tuple(range(end - rows, end))
+                    and all(table == identity for table in slab.block_tables)
+                ):
+                    cache_slot = slab.physical_slot_ids[0]
+                    kv_rows = end
+                    self._last_packed_prefill_full_attention_path = "packed_flash_token_major"
         for layer_id, state in enumerate(self.states):
             layer_type = self.config.layer_types[layer_id]
             copied_layer_output = False
@@ -5924,8 +5967,10 @@ class Qwen35ParoResidentSession:
                     copied_layer_output = True
                 else:
                     key_cache, value_cache = self._full_cache_all_slots(layer_id)
-                    use_aotriton_attention = self._prefill_use_aotriton_attention_resolved(rows)
-                    if use_aotriton_attention:
+                    use_aotriton_attention = cache_slot is not None or (
+                        not continuation and self._prefill_use_aotriton_attention_resolved(rows)
+                    )
+                    if use_aotriton_attention and cache_slot is None:
                         self._last_packed_prefill_full_attention_path = "packed_varlen_aotriton"
                     attention_scratch = self._ensure_full_prefill_scratch(
                         tokens=rows,
@@ -5956,7 +6001,8 @@ class Qwen35ParoResidentSession:
                             else None
                         ),
                         aotriton_max_seqlen_q=max_segment_rows,
-                        aotriton_max_seqlen_k=max_segment_rows,
+                        aotriton_max_seqlen_k=kv_rows,
+                        flash_cache=self._slot_full_cache(layer_id, cache_slot) if cache_slot is not None else None,
                         library=self.libraries,
                         stream=stream,
                     )
@@ -8161,6 +8207,7 @@ class Qwen35ParoResidentSession:
                     recurrent_state=recurrent_state,
                     linear_scratch=self._linear_decode_scratch(layer_id, state),
                     moe_scratch=self._mlp_decode_scratch(layer_id, state),
+                    out=next_hidden,
                     library=self.libraries,
                     stream=stream,
                 )
@@ -8245,6 +8292,7 @@ class Qwen35ParoResidentSession:
                     max_positions=self.max_sequence_length,
                     attention_scratch=attention_scratch,
                     moe_scratch=self._mlp_decode_scratch(layer_id, state),
+                    out=next_hidden,
                     chunk_size=self.decode_chunk_size,
                     num_splits=num_splits,
                     post_input_rmsnorm_trace=post_input_rmsnorm_trace,
@@ -8275,7 +8323,8 @@ class Qwen35ParoResidentSession:
                 )
             else:
                 raise ValueError(f"unsupported layer type {layer_type!r} at layer {layer_id}")
-            self.runtime.memcpy_async(next_hidden.ptr, out.ptr, self.hidden_nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+            if out.ptr != next_hidden.ptr:
+                self.runtime.memcpy_async(next_hidden.ptr, out.ptr, self.hidden_nbytes, HipMemcpyKind.DEVICE_TO_DEVICE, stream)
             hidden, next_hidden = next_hidden, hidden
             capture_offset = capture_offsets.get(layer_id)
             if capture_offset is not None and capture_hidden_concat is not None:
@@ -8359,6 +8408,14 @@ class Qwen35ParoResidentSession:
             }
             if self.prefill_config.attn_aotriton_min_tokens > 0:
                 self.libraries["aotriton"] = build_aotriton_wrap(**build_kwargs)
+                from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+                    SUPPORTED_GEOMETRY, build_flash_prefill_wmma,
+                )
+                flash = resolve(backend=self.backend, layer="full_attn_prefill", quant="w4_paro",
+                                variant="flash_bf16_token_major", missing="none")
+                geometry = (self.config.num_attention_heads, self.config.num_key_value_heads, self.config.head_dim)
+                if flash is not None and geometry == SUPPORTED_GEOMETRY:
+                    self.libraries["paro_flash"] = (flash, build_flash_prefill_wmma(**build_kwargs))
             # M14.dispatch.1-beta prewarm: if the optional C-side MoE C1
             # dispatcher is enabled, resolve its process-global .so handle and
             # function-pointer table during resident build.  Leaving this lazy
@@ -15153,6 +15210,7 @@ class Qwen35ParoDecodeGraph:
     generated_index: DeviceBuffer | None = None
     record_steps: int = 0
     closed: bool = False
+    submission: Any | None = None
 
     def replay(self, steps: int) -> None:
         if self.closed:
@@ -15169,7 +15227,10 @@ class Qwen35ParoDecodeGraph:
             raise ValueError("steps must be divisible by steps_per_replay")
         launches = steps // self.steps_per_replay
         for _ in range(launches):
-            self.session.runtime.graph_launch(self.graph_exec, self.stream)
+            if self.submission is not None:
+                self.submission.launch(self.stream)
+            else:
+                self.session.runtime.graph_launch(self.graph_exec, self.stream)
         self.session.runtime.stream_synchronize(self.stream)
 
     def read_sample(self) -> Qwen35ParoAutoregressiveStepResult:
@@ -15197,7 +15258,10 @@ class Qwen35ParoDecodeGraph:
         if self.closed:
             return
         self.closed = True
-        self.session.runtime.graph_exec_destroy(self.graph_exec)
+        if self.submission is not None:
+            self.submission.close()
+        else:
+            self.session.runtime.graph_exec_destroy(self.graph_exec)
         self.session.runtime.graph_destroy(self.graph)
         if self.stream:
             self.session.runtime.stream_destroy(self.stream)

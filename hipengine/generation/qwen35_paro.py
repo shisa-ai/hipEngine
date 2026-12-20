@@ -61,6 +61,7 @@ from hipengine.loading import WeightIndex
 from hipengine.runtime.qwen35_paro_decode_groups import execute_paro_decode_groups
 from hipengine.runtime.qwen35_paro_runner import (
     Qwen35ParoAutoregressiveStepResult,
+    Qwen35ParoDecodeGraph,
     Qwen35ParoNextTokenRunner,
     Qwen35ParoResidentSession,
     _automatic_full_attention_row_chunk_size,
@@ -2285,6 +2286,7 @@ class _ParoResidentLoopRow:
     native_decode_steps: int = 0
     serial_decode_steps: int = 0
     last_execution_path: str = "paro_resident_model_loop"
+    decode_graph: Qwen35ParoDecodeGraph | None = None
     mtp2_candidate_budget: int = 0
     mtp2_prompt_hidden_buffer: DeviceBuffer | None = None
     mtp2_cycles: int = 0
@@ -2347,6 +2349,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._outputs: dict[int, GenerationOutput] = {}
         self._completed_metadata: dict[int, dict[str, Any]] = {}
         self._available_model_slots: list[int] = list(range(self.capacity))
+        self._slot_zero_scrubbed = False
         self._next_batch_id = 0
         self._route_counts: Counter[str] = Counter()
         self._fallback_reasons: Counter[str] = Counter()
@@ -2653,7 +2656,11 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         if not self._available_model_slots:
             raise MemoryError("PARO resident model owner has no free model slots")
         slot = int(self._available_model_slots[0])
-        self._reset_session_slots((slot,))
+        # Only a dedicated owner guarantees no intervening work can touch
+        # the released slot's KV, recurrent state or compact metadata.
+        if self.capacity != 1 or not self._slot_zero_scrubbed:
+            self._reset_session_slots((slot,))
+        self._slot_zero_scrubbed = False
         self._available_model_slots.pop(0)
         row.model_slot = slot
         self._route_counts["admissions"] += 1
@@ -2911,6 +2918,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
                     "native_group_calls": int(self._route_counts["native_group_calls"]),
                     "native_rows": int(self._route_counts["native_rows"]),
                     "serial_row_calls": int(self._route_counts["serial_row_calls"]),
+                    "graph_steps": int(self._route_counts["graph_steps"]),
                     "scheduler_compactions": int(
                         self._route_counts["scheduler_compactions"]
                     ),
@@ -3016,6 +3024,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._session_kv_policy = kv_policy
         self._session_kv_key = key
         self._available_model_slots = list(range(self.capacity))
+        self._slot_zero_scrubbed = False
         self._route_counts["session_builds"] += 1
 
     def _row(self, request_id: int) -> _ParoResidentLoopRow:
@@ -3210,6 +3219,49 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
                 final_result = result
         return (final_result,)
 
+    def _try_greedy_graph(self, row: _ParoResidentLoopRow, position: int) -> bool:
+        # Only a dedicated slot can retain the device argmax between ticks.
+        # A verifier or another request can overwrite it and the captured scratch.
+        session = self._session
+        assert session is not None
+        if row.decode_graph is None:
+            if (
+                self.capacity != 1 or row.model_slot != 0 or not row.native_prefill
+                or row.mtp2_requested_budget or row.mtp2_candidate_budget
+            ):
+                return False
+            request = row.sampling_request
+            can_stop = not request.ignore_eos or request.stop_token_ids or request.stop_token_sequences
+            # Avoid paying capture costs for answers that finish in a few tokens.
+            if len(row.generated_steps) != (33 if can_stop else 1):
+                return False
+            backend = getattr(session, "backend", None)
+            floor = backend and backend_package_capability(backend, "PARO_GREEDY_GRAPH_MIN_STEPS")
+            remaining = int(row.request.max_tokens) - len(row.generated_steps)
+            if (
+                not floor or remaining < floor or session.kv_storage_dtype != DType.BF16
+                or session.kv_storage_layout != "uniform"
+            ):
+                return False
+            from hipengine.core.pm4 import Pm4InspectionError, select_submission_transport
+
+            transport = select_submission_transport(default_transport="pm4")
+            try:
+                row.decode_graph = session.capture_decode_graph(
+                    position=position, max_replay_steps=remaining, submission_transport=transport
+                )
+            except Pm4InspectionError:
+                if "HIPENGINE_SUBMISSION_TRANSPORT" in os.environ:
+                    raise
+                self._fallback_reasons["paro_graph_inspection"] += 1
+                return False
+        # Return control to the scheduler for stop checks and cancellation.
+        row.decode_graph.replay(1)
+        self._record_step(row, row.decode_graph.read_sample())
+        row.last_execution_path = "paro_resident_greedy_graph"
+        self._route_counts["graph_steps"] += 1
+        return True
+
     def _step_greedy_rows(self, rows: Sequence[_ParoResidentLoopRow]) -> None:
         assert self._session is not None
         ordered = sorted(rows, key=lambda row: int(row.model_slot))
@@ -3228,6 +3280,8 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
             for blocker in width_plan.blockers:
                 self._fallback_reasons[str(blocker)] += len(ordered)
         self._clear_session_sampler()
+        if len(ordered) == 1 and self._try_greedy_graph(ordered[0], positions[0]):
+            return
         execution = execute_paro_decode_groups(
             self._session,
             [int(row.generated_steps[-1].token_id) for row in ordered],
@@ -3613,9 +3667,13 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         slot = row.model_slot
         if slot is None:
             return
+        if row.decode_graph is not None:
+            row.decode_graph.close()
+            row.decode_graph = None
         self._reset_session_slots((int(slot),))
         if int(slot) in self._available_model_slots:
             raise RuntimeError(f"PARO model slot {slot} was released twice")
+        self._slot_zero_scrubbed = slot == 0
         self._available_model_slots.append(int(slot))
         self._available_model_slots.sort()
         row.model_slot = None
