@@ -1144,8 +1144,11 @@ __global__ void gemv_awq_dual_pack8_transposed_rotate_staged_kernel(
     }
   }
 
-  while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+  if (tid == 0) {
+    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    }
   }
+  __syncthreads();
   __threadfence();
 
   const bool use_b = global_pack >= out_packed_a;
@@ -1451,8 +1454,11 @@ __global__ void gemv_awq_selected_dual_pack8_strided_rotate_staged_kernel(
     return;
   }
 
-  while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+  if (tid == 0) {
+    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    }
   }
+  __syncthreads();
   __threadfence();
 
   const int64_t gemv_bid = bid - rotate_blocks;
@@ -1757,8 +1763,11 @@ __global__ void gemv_awq_selected_pack8_silu_rotate_staged_kernel(
     }
   }
 
-  while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+  if (tid == 0) {
+    while (atomicAdd(&barrier[1], 0) < barrier_ready_value) {
+    }
   }
+  __syncthreads();
   __threadfence();
 
   if (pack_or_group >= out_packed) return;
