@@ -59,7 +59,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_norm_mrope_rows_f32,
     qwen4_exp_qsa_pool_norm_rope_f32,
     qwen4_exp_qsa_score_f32,
-    qwen4_exp_qsa_score_rows_f32,
+    qwen4_exp_qsa_score_rows_wmma_f16_f32,
     qwen4_exp_qsa_topk_mask_rows_f32,
     qwen4_exp_publish_selection,
     qwen4_exp_qsa_scatter_index_key_device_position_f32,
@@ -3681,8 +3681,10 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             )
             if direct_select:
                 # Scores only the complete blocks each row can see (the only
-                # scores top-k reads); bit-identical to the tiled scorer.
-                qwen4_exp_qsa_score_rows_f32(
+                # scores top-k reads). The FP16-WMMA scorer shares each key
+                # tile across 32 queries x 4 heads with FP32 accumulation;
+                # the exact FP32 rows scorer remains the parity/fallback owner.
+                qwen4_exp_qsa_score_rows_wmma_f16_f32(
                     sparse_query_ptr,
                     index_state.pooled_keys.ptr,
                     metadata.scores.ptr,

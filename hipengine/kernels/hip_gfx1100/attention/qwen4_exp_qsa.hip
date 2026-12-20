@@ -1,5 +1,6 @@
 // hipEngine-native Qwen3.8-Flash-Next QSA strict control primitives.
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <float.h>
@@ -1463,6 +1464,154 @@ __global__ __launch_bounds__(256) void qsa_score_h4_d128_rows_f32_kernel(
   }
 }
 
+// FP16 WMMA sibling of qsa_score_h4_d128_rows_f32_kernel. Each warp packs
+// four query rows (16 query-head rows) against sixteen pooled key blocks;
+// eight warps cover 32 queries and share one 16x128 key tile staged once in
+// LDS. FP16 operands feed FP32 WMMA accumulation, then each head's ReLU and
+// the parent's head-tree sum and rsqrt(128) scale are applied in FP32.
+using QsaWmmaV16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using QsaWmmaV8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+__device__ __forceinline__ QsaWmmaV8f qsa_wmma_f32_16x16x16_f16_w32(
+    QsaWmmaV16h a, QsaWmmaV16h b, QsaWmmaV8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ QsaWmmaV16h qsa_wmma_load_frag_f16(const __half* p) {
+  union {
+    QsaWmmaV16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
+__device__ __forceinline__ float qsa_wmma_xor_lane16(float value) {
+#if defined(__gfx1151__)
+  const int bits = __builtin_amdgcn_permlanex16(
+      __builtin_bit_cast(int, value), __builtin_bit_cast(int, value),
+      0x76543210, 0xfedcba98, false, false);
+  return __builtin_bit_cast(float, bits);
+#else
+  return __shfl_xor(value, 16);
+#endif
+}
+
+__global__ __launch_bounds__(256) void qsa_score_h4_d128_rows_wmma_f16_kernel(
+    const float* __restrict__ queries,
+    const float* __restrict__ pooled_keys,
+    float* __restrict__ scores,
+    int64_t query_count,
+    int64_t blocks,
+    int64_t first_position,
+    int64_t ratio) {
+  constexpr int kHeads = 4;
+  constexpr int kDim = 128;
+  constexpr int kKeyTile = 16;
+  constexpr int kKeyStride = kDim + 8;
+  constexpr int kQueriesPerWarp = 4;
+  constexpr int kWarps = 8;
+  constexpr int kQueriesPerBlock = kWarps * kQueriesPerWarp;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+  const int64_t query_base = static_cast<int64_t>(blockIdx.x) * kQueriesPerBlock;
+  const int64_t key_tiles = (blocks + kKeyTile - 1) / kKeyTile;
+  int64_t tile_limit = key_tiles;
+  if (first_position >= 0) {
+    const int64_t last = (query_base + kQueriesPerBlock < query_count
+        ? query_base + kQueriesPerBlock : query_count) - 1;
+    if (last < query_base) {
+      tile_limit = 0;
+    } else {
+      int64_t visible = (first_position + last + 1) / ratio;
+      if (visible < 0) visible = 0;
+      if (visible > blocks) visible = blocks;
+      const int64_t visible_tiles = (visible + kKeyTile - 1) / kKeyTile;
+      if (visible_tiles < tile_limit) tile_limit = visible_tiles;
+    }
+  }
+  __shared__ __align__(16) __half key_tile[kKeyTile][kKeyStride];
+  const int q_local = sub >> 2;
+  const int head = sub & 3;
+  const int64_t query = query_base + warp * kQueriesPerWarp + q_local;
+  bool active = query < query_count;
+  if (active && first_position >= 0) {
+    int64_t limit = (first_position + query + 1) / ratio;
+    if (limit < 0) limit = 0;
+    if (limit > blocks) limit = blocks;
+    active = limit > 0;
+  }
+  const int64_t safe_query = active ? query : 0;
+  const int safe_head = active ? head : 0;
+  QsaWmmaV16h q_frag[kDim / 16];
+#pragma unroll
+  for (int ks = 0; ks < kDim / 16; ++ks) {
+    const float4* qp = reinterpret_cast<const float4*>(
+        queries + (safe_query * kHeads + safe_head) * kDim + ks * 16);
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+      const float4 f = active
+          ? qp[v] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      q_frag[ks][(v * 4) + 0] = static_cast<_Float16>(f.x);
+      q_frag[ks][(v * 4) + 1] = static_cast<_Float16>(f.y);
+      q_frag[ks][(v * 4) + 2] = static_cast<_Float16>(f.z);
+      q_frag[ks][(v * 4) + 3] = static_cast<_Float16>(f.w);
+    }
+  }
+  for (int64_t tile = static_cast<int64_t>(blockIdx.y); tile < tile_limit;
+       tile += static_cast<int64_t>(gridDim.y)) {
+    __syncthreads();
+    const int64_t block_base = tile * kKeyTile;
+    for (int index = tid; index < kKeyTile * kDim; index += 256) {
+      const int row = index / kDim;
+      const int d = index - row * kDim;
+      const int64_t block = block_base + row;
+      const float value = block < blocks
+          ? pooled_keys[block * kDim + d] : 0.0f;
+      key_tile[row][d] = static_cast<_Float16>(value);
+    }
+    __syncthreads();
+    QsaWmmaV8f acc = {};
+#pragma unroll
+    for (int ks = 0; ks < kDim / 16; ++ks) {
+      const QsaWmmaV16h k_frag =
+          qsa_wmma_load_frag_f16(&key_tile[sub][ks * 16]);
+      acc = qsa_wmma_f32_16x16x16_f16_w32(q_frag[ks], k_frag, acc);
+    }
+    float totals[kQueriesPerWarp];
+#pragma unroll
+    for (int q = 0; q < kQueriesPerWarp; ++q) {
+      const float local = fmaxf(acc[2 * q], 0.0f) + fmaxf(acc[2 * q + 1], 0.0f);
+      totals[q] = local + qsa_wmma_xor_lane16(local);
+    }
+    if (half_id == 0) {
+      const int64_t block = block_base + sub;
+      if (block < blocks) {
+#pragma unroll
+        for (int q = 0; q < kQueriesPerWarp; ++q) {
+          const int64_t row_query = query_base + warp * kQueriesPerWarp + q;
+          if (row_query < query_count) {
+            int64_t limit = blocks;
+            if (first_position >= 0) {
+              limit = (first_position + row_query + 1) / ratio;
+              if (limit < 0) limit = 0;
+              if (limit > blocks) limit = blocks;
+            }
+            if (block < limit) {
+              scores[row_query * blocks + block] =
+                  totals[q] * rsqrtf(static_cast<float>(kDim));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 constexpr uint32_t kQsaMaskMaxWords = 2048;
 
 // Exact top-k of qsa_topk_expand_f32_i64_kernel written straight into the
@@ -2855,6 +3004,38 @@ extern "C" int hipengine_qwen4_exp_qsa_score_rows_f32(
   hipLaunchKernelGGL(
       qsa_score_h4_d128_rows_f32_kernel,
       dim3(static_cast<uint32_t>((query_count + 15) / 16), key_tiles), dim3(256), 0, stream,
+      static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+      static_cast<float*>(scores), query_count, blocks, first_position, ratio);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_qsa_score_rows_wmma_f16_f32(
+    const void* queries,
+    const void* pooled_keys,
+    void* scores,
+    int64_t query_count,
+    int64_t blocks,
+    int64_t first_position,
+    int64_t ratio,
+    hipStream_t stream) {
+  if (!queries || !pooled_keys || !scores || query_count <= 0 || blocks <= 0 ||
+      ratio <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t query_tiles = (query_count + 31) / 32;
+  const int64_t key_tiles = (blocks + 15) / 16;
+  int64_t grid_y = key_tiles;
+  const int64_t wanted = (128 + query_tiles - 1) / query_tiles;
+  if (wanted < grid_y) grid_y = wanted;
+  if (grid_y < 1) grid_y = 1;
+  if (grid_y > 65535) grid_y = 65535;
+  if (query_tiles > 65535) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      qsa_score_h4_d128_rows_wmma_f16_kernel,
+      dim3(static_cast<uint32_t>(query_tiles), static_cast<uint32_t>(grid_y)),
+      dim3(256), 0, stream,
       static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
       static_cast<float*>(scores), query_count, blocks, first_position, ratio);
   return static_cast<int>(hipGetLastError());

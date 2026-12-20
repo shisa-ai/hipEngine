@@ -1284,6 +1284,42 @@ def qwen4_exp_qsa_score_rows_f32(
         first_position, ratio, stream))
 
 
+def qwen4_exp_qsa_score_rows_wmma_f16_f32(
+    queries_ptr: int,
+    pooled_keys_ptr: int,
+    scores_ptr: int,
+    query_count: int,
+    blocks: int,
+    first_position: int,
+    ratio: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """FP16-WMMA prefill QSA block scores for four heads of 128 dimensions.
+
+    Same causal visible-block contract as :func:`qwen4_exp_qsa_score_rows_f32`,
+    with FP16 operands and FP32 WMMA accumulation, per-head ReLU, head-tree
+    sum and ``rsqrt(128)`` scale. Scores differ from the exact FP32 kernel by
+    FP16 rounding; the exact kernel remains the parity/fallback owner.
+    """
+
+    if query_count <= 0 or blocks <= 0 or ratio <= 0:
+        raise ValueError("query_count, blocks and ratio must be positive")
+    library = library or build_qwen4_exp_qsa(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library,
+        "hipengine_qwen4_exp_qsa_score_rows_wmma_f16_f32",
+        _ARGS_SCORE_ROWS,
+        ctypes.c_int,
+    )
+    _check_launch(runtime, fn(
+        queries_ptr, pooled_keys_ptr, scores_ptr, query_count, blocks,
+        first_position, ratio, stream))
+
+
 def qwen4_exp_qsa_topk_mask_rows_f32(
     scores_ptr: int,
     mask_ptr: int,
@@ -1579,6 +1615,12 @@ def register_qwen4_exp_qsa_kernels(*, replace: bool = True) -> None:
         ): qwen4_exp_qsa_score_f32,
         KernelKey(
             "hip_gfx1100",
+            "qsa_index_score",
+            "f32",
+            "wmma_f16_rows",
+        ): qwen4_exp_qsa_score_rows_wmma_f16_f32,
+        KernelKey(
+            "hip_gfx1100",
             "qsa_select_blocks",
             "f32_i64",
             "strict",
@@ -1619,6 +1661,7 @@ __all__ = [
     "qwen4_exp_qsa_pool_norm_rope_f32",
     "qwen4_exp_qsa_score_f32",
     "qwen4_exp_qsa_score_rows_f32",
+    "qwen4_exp_qsa_score_rows_wmma_f16_f32",
     "qwen4_exp_qsa_gate_context_strided_f32",
     "qwen4_exp_qsa_topk_mask_rows_f32",
     "qwen4_exp_qsa_scatter_index_key_device_position_f32",
