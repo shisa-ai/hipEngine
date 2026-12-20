@@ -81,6 +81,7 @@ graphics-memory usage; Conc = a concurrency sweep.
 | `prefix_pressure_gate.py` | **Served prefix reuse under eviction pressure**: more conversations than the retained budget, re-requested through the live chat route with speculative MTP on and off, so the oldest boundaries are evicted before the re-request pass. Asserts the newest conversations reuse their captured boundary at the expected depth, the evicted ones report a clean miss rather than a stale hit, every re-request reproduces its cold run's text token for token, and the `/ready` hit/miss deltas equal what the requests reported. Correctness gate, not a throughput claim; exits non-zero on any failed expectation | ✓ | ✓ | | | | | `--server http://127.0.0.1:8000 --json out.json` |
 | `exact_token_generation.py` | Direct/HTTP generated-token identity gate (correctness, not throughput) | ✓ | ✓ | | | | | `direct --model-path ...` then `http --oracle ...` |
 | `benchmark_matrix.py` | Join exact-token direct/server rows into a validated matrix report | ✓ | ✓ | | | | | `build --manifest ...` |
+| `perf_regression_check.py` | Compact per-GPU baseline check over representative quantized linear (Q8_0 decode/prefill, Q4_K decode), full-attention decode, GDN and optional short c1/c4 serving load; best-of-two with 8% kernel / 6% e2e tolerances and one re-measure confirmation; baselines in `benchmarks/perf-baselines/<gpu-slug>.json` | ✓ | | ✓ | ✓ | | ✓ | `--model <model> --json out.json`; refresh with `--save` |
 | `tools/replay_bridge/` (`capture_packet.py`, `replay_ab.py`) | **Identical-operand cross-engine replay for one operation**: captures the resolved dispatch key, raw weight (sha256 identity), activation and output of a real prefill projection, then runs hipEngine's recorded kernel and the pinned comparator's MMB entry point on the same bytes. Reports complete-operation ms, the comparator's measured activation-conversion cost, four-reference float64 numerical attribution, and kernel names from one shared `rocprofv3` trace. Both adapters refuse to report a fallback. Not a model-level rate and not a whole-prefill comparison | ✓ | | ✓ | | | | `capture_packet.py --model-root <model> --output <stem> --profile production --layer 8 --chunk 0` then `replay_ab.py --packet <stem> --shim <libmmb_replay.so> --output <json>` (build the shim with `build_shim.sh <comparator-build-dir>`) |
 | `vibevoice_tts_session_bench.py` | VibeVoice-TTS 1.5B session end-to-end latency on the pinned single-speaker request: pooled RTF over produced audio seconds, warm synthesis, time to first audible chunk, and an LM/diffusion/decode/semantic/prompt stage split. Measures the real request path (reference PCM -> voice-prompt encode -> prompt rows -> positive LM and the session's own negative LM -> diffusion -> decode -> semantic feedback -> PCM); only the recorded random operands are injected, because a seed does not align torch and HIP streams | | | | | | | `--repeats 3` |
 | `vibevoice_tts_quality_suite.py` | **Unassisted generated-audio quality** over a held-out multi-request set: builds each prompt in-tree, draws its own VAE noise, diffusion noise and negative conditions, caps generation from a declared audio budget rather than the oracle's token count, then transcribes the output with the in-tree ASR lane for word error rate and checks turn structure, duration, level, silence, and repeated speech. Voice attribution is measured on the acoustic encoder's own window assignment, not on the ASR's speaker labels, which were measured to be unreliable here. Reports per-seed stability; exits non-zero on a failed request | | | | | | | `--seeds 20260915,20260916,20260917` |
@@ -154,6 +155,37 @@ length, on a non-deterministic case, on a different fixture or host, and,
 with `--require-identical-output`, on any changed output token ids (use that
 flag for a change that claims bit-identity). When a change is kept, its
 artifacts become the next baseline; update the paths above.
+
+## Per-GPU performance regression baselines
+
+`scripts/perf_regression_check.py` is the compact (seconds, not minutes) check
+for quiet cross-shape regressions after a kernel or dispatch change. It runs
+quantized-linear decode/prefill shapes, full-attention decode, GDN operators,
+and an optional short c1/c4 serving load; each group is measured best-of-two
+with a clock-ramp warmup and a minimum sample window. Kernel groups use an 8%
+tolerance and serving groups 6%. A metric that looks worse is re-measured once
+(best-of-two again) and fails only if it is still over tolerance.
+
+Baselines live in `benchmarks/perf-baselines/<gpu-slug>.json`, keyed by GPU
+architecture and device name; serving metric keys also carry the model slug
+and resolved quantization. The runner refuses to measure while the GPU already
+holds more than 1 GiB in VRAM/GTT unless `--skip-idle-check` is passed. Metrics
+for model files that are absent are skipped rather than failed.
+
+```bash
+# refresh the baseline after an accepted win (merges into the per-GPU file)
+python3 scripts/perf_regression_check.py --save
+
+# check the current tree against the stored baseline
+python3 scripts/perf_regression_check.py
+
+# include the short serving-load group and save a JSON report
+python3 scripts/perf_regression_check.py \
+  --model <model.gguf> --json /tmp/perf-regression.json
+
+# narrow a check while iterating on one kernel family
+python3 scripts/perf_regression_check.py --only linear.q8_0.decode
+```
 
 ## Qwen4Exp production gates (short and long prompts)
 

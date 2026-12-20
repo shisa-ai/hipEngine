@@ -48,7 +48,10 @@ in every mode. A timing pass is not a quality certificate.
    with A/A runs across random memory-placement pads
    (`hipengine.benchmark.aa_calibration`, used by
    `scripts/qwen4exp_moe_owner_ab.py`) and require run agreement plus a fresh
-   confirmation set before keeping.
+   confirmation set before keeping. Before landing a kernel or dispatch change,
+   run `scripts/perf_regression_check.py` against the per-GPU baseline
+   (`benchmarks/perf-baselines/<gpu-slug>.json`); refresh it with `--save`
+   after an accepted win.
 7. **Decide.**
    - **Win**: make it the default in the `fast` plan now. Delete the losing
      route unless rollback or bisection needs it. Promote to `production` at the

@@ -1,0 +1,279 @@
+{
+  "commit": "f767692b82f6235a4c42689eade48fbefa69b8d4",
+  "created_at": "2026-12-20T20:36:22Z",
+  "gpu": {
+    "arch": "gfx1151",
+    "device_name": "AMD Radeon 8060S Graphics",
+    "slug": "gfx1151-amd-radeon-8060s-graphics"
+  },
+  "metrics": {
+    "attention.full_decode.rows1.ctx2048.us": {
+      "group": "attention.full_decode",
+      "higher_is_better": false,
+      "key": "attention.full_decode.rows1.ctx2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "block_size": 256,
+        "context": 2048,
+        "head_dim": 256,
+        "num_kv_heads": 2,
+        "num_q_heads": 24,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 260.4241793354352
+    },
+    "attention.full_decode.rows64.ctx2048.us": {
+      "group": "attention.full_decode",
+      "higher_is_better": false,
+      "key": "attention.full_decode.rows64.ctx2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "block_size": 256,
+        "context": 2048,
+        "head_dim": 256,
+        "num_kv_heads": 2,
+        "num_q_heads": 24,
+        "rows": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 7266.84167360266
+    },
+    "gdn.recurrent_prefill_f32.us": {
+      "group": "gdn",
+      "higher_is_better": false,
+      "key": "gdn.recurrent_prefill_f32.us",
+      "kind": "kernel",
+      "metadata": {
+        "head_k_dim": 128,
+        "head_v_dim": 128,
+        "kernel": "qwen35_gdn_prefill_recurrent_f32",
+        "num_v_heads": 8,
+        "tokens": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 125.90474914759398
+    },
+    "gdn.rmsnorm_gate_bf16.us": {
+      "group": "gdn",
+      "higher_is_better": false,
+      "key": "gdn.rmsnorm_gate_bf16.us",
+      "kind": "kernel",
+      "metadata": {
+        "head_dim": 128,
+        "kernel": "qwen35_gdn_prefill_rmsnorm_gate_bf16",
+        "num_v_heads": 32,
+        "tokens": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 18.864500991724153
+    },
+    "linear.q4_k.decode.rows1.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows1.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 82.84936687259963
+    },
+    "linear.q4_k.decode.rows16.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows16.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 1219.415944069624
+    },
+    "linear.q4_k.decode.rows4.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows4.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 4
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 311.6727185746034
+    },
+    "linear.q8_0.decode.rows1.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows1.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 16.38613115900602
+    },
+    "linear.q8_0.decode.rows2.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows2.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 2
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 24.555373686150862
+    },
+    "linear.q8_0.decode.rows4.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows4.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 4
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 46.57537709655506
+    },
+    "linear.q8_0.decode.rows8.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows8.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 8
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 87.71349675953388
+    },
+    "linear.q8_0.prefill.rows16.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows16.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 64.82791854068637
+    },
+    "linear.q8_0.prefill.rows2048.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows2048.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 2048
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 2054.1594629841193
+    },
+    "linear.q8_0.prefill.rows512.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows512.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 512
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 590.496241218514
+    },
+    "linear.q8_0.prefill.rows64.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows64.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 147.50795329318328
+    },
+    "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m.c1.tok_s": {
+      "group": "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m",
+      "higher_is_better": true,
+      "key": "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m.c1.tok_s",
+      "kind": "e2e",
+      "metadata": {
+        "concurrency": 1,
+        "model": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "model_slug": "qwen3-5-0-8b-q4-k-m",
+        "quant": "gguf_q4_k_m",
+        "tokens": 8
+      },
+      "tolerance": 0.06,
+      "unit": "tok_s",
+      "value": 85.00327959795419
+    },
+    "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m.c4.tok_s": {
+      "group": "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m",
+      "higher_is_better": true,
+      "key": "load.qwen3-5-0-8b-q4-k-m.gguf_q4_k_m.c4.tok_s",
+      "kind": "e2e",
+      "metadata": {
+        "concurrency": 4,
+        "model": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "model_slug": "qwen3-5-0-8b-q4-k-m",
+        "quant": "gguf_q4_k_m",
+        "tokens": 8
+      },
+      "tolerance": 0.06,
+      "unit": "tok_s",
+      "value": 165.9199385291886
+    }
+  },
+  "schema": "hipengine.perf_regression_baseline.v1",
+  "tolerances": {
+    "e2e": 0.06,
+    "kernel": 0.08
+  },
+  "updated_at": "2026-12-20T20:36:22Z"
+}
