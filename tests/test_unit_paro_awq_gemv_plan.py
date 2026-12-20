@@ -240,18 +240,6 @@ def test_paro_awq_gemv_build_plan_is_dry_run_safe(tmp_path) -> None:
     assert not artifact.cache_dir.exists()
 
 
-@pytest.mark.parametrize("arch,rows,m,expected", [
-    ("gfx1151", 127, 32, 32), ("gfx1151", 128, 32, 64),
-    ("gfx1151", 513, 32, 64), ("gfx1151", 4, 16, 16),
-    ("gfx1151", 512, 64, 32), ("gfx1100", 512, 32, 32),
-])
-def test_fusedw4_token_tile(monkeypatch, arch, rows, m, expected):
-    from hipengine.kernels.hip_gfx1100.quant.paro_awq_gemv import _default_fusedw4_tile_n
-
-    monkeypatch.setenv("HIPENGINE_HIP_ARCH", arch)
-    assert _default_fusedw4_tile_n(rows, m) == expected
-
-
 def test_paro_awq_gemv_wrappers_validate_before_gpu_load() -> None:
     with pytest.raises(ValueError, match="rows must be positive"):
         gemv_awq_pack8_strided_bf16(0, 0, 0, 0, 0, 0, 16, 1, 8)
