@@ -2199,7 +2199,7 @@ Complete index of all 894 techniques. Full descriptions, pointers, and revisit p
 | `reduced-precision-partials-and-attention-accumulation` | `numerics` | reference | none | medium | `techniques/numerics/reduced-precision-partials-and-attention-accumulation.md` |
 | `skip-scale-before-rmsnorm` | `numerics` | not-applicable | none | medium | `techniques/numerics/skip-scale-before-rmsnorm.md` |
 | `softmax-denominator-accumulation` | `numerics` | not-applicable | none | high | `techniques/numerics/softmax-denominator-accumulation.md` |
-| `tf32-error-bound-rescore-topk` | `numerics` | candidate | P2 | medium | `techniques/numerics/tf32-error-bound-rescore-topk.md` |
+| `tf32-error-bound-rescore-topk` | `numerics` | rejected | none | medium | `techniques/numerics/tf32-error-bound-rescore-topk.md` |
 | `background-page-cache-prewarm-mmapped-tables` | `offload-memory` | candidate | P2 | high | `techniques/offload-memory/background-page-cache-prewarm-mmapped-tables.md` |
 | `batched-expert-dma-cudamemcpybatchasync` | `offload-memory` | not-applicable | none | high | `techniques/offload-memory/batched-expert-dma-cudamemcpybatchasync.md` |
 | `dram-contention-ceiling-host-expert-streaming` | `offload-memory` | reference | none | high | `techniques/offload-memory/dram-contention-ceiling-host-expert-streaming.md` |
