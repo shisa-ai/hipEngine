@@ -153,18 +153,7 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
       }
       half16_t b_reg;
-      if (pair_tiles && local_col_start + 16 <= local_out_features) {
-        // Each half-wave loads one contiguous pack. Both copies of a WMMA
-        // column take their 16 codes from the same half-wave.
-        const int64_t pack = (local_col_start >> 3) + (tid >> 4);
-        const uint32_t word = expert_qw[pack * in_features + k_base + (tid & 15)];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          const uint32_t pw = __shfl(word, (t_col >> 3) * 16 + i, 32);
-          const int w_int = static_cast<int>((pw >> shift) & 0xF);
-          b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
-        }
-      } else if (out_col < local_out_features) {
+      if (out_col < local_out_features) {
         const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
 #pragma unroll
         for (int i = 0; i < 16; i++) {

@@ -14,6 +14,7 @@ not output identity. Exact rewrites still have to meet their declared contract.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Share gate/up W4 loads by wave shuffle | `halo.py` 512+129 control/candidate/control 2202.99/2200.30/2198.81 ms. `rocprofv3` gate/up 96.94 → 96.93 ms. | pass (8 exact FP64-checked projections, 20 exact public states) | rejected (neutral) | `24bd6e813` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Single-slot greedy decode | Immediate PM4 capture for budgets ≥128 transitions | `halo.py` 512+129 eager/PM4/eager 2342.05/2224.89/2344.60 ms. `pmshape.py` EOS at token 9: 512.85 → 550.00 ms (+7.24%). | pass (159 exact transitions, cancellation and reuse) | rejected (early stop) | `9e2f3f3b6` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Single-slot greedy decode | HIP graph per request, replay once per scheduler tick | `halo.py` 512+129 eager/graph/eager 2353.08/2375.06/2355.65 ms including capture. All 12 slower. | pass (159 exact state transitions, cancellation, reuse) | rejected (speed) | `d25be346c` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Load FP16 activation fragments together | `halo.py` 512+129 control/candidate/control 2355.01/2355.82/2354.78 ms. | pass (8 exact GPU outputs, 20 identical public states) | rejected (speed) | `fa79351ca` |
