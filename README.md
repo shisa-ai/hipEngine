@@ -36,21 +36,21 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 
 | Model | Weight formats | Hardware |
 | --- | --- | --- |
-| [Qwen4 35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
-| Qwen3.8 Flash-Next 125B-A6B | GGUF `UD-Q4_K_XL` | `gfx1151` |
-| Qwen3.6 35B-A3B | GGUF `Q4_K_M`, `UD-Q4_K_M`; ParoQuant W4 | `gfx1100`, `gfx1151` |
-| Qwen3.6 / 3.8 27B | GGUF `Q4_K_M` | `gfx1100`, `gfx1151` |
-| Qwen3.5 0.8B | GGUF `Q4_K_M`, `Q8_0` | `gfx1100`, `gfx1151` |
+| [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | BF16 safetensors | `gfx1100`, `gfx1151` (untested) |
 | [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
 | [Hy4 Flash](docs/API.md#hy4-flash-text-inference) (requires SSD) | GGUF `Q4_K_M` | `gfx1151` |
 | [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF `UD-Q4_K_M` with NVFP4 experts | `gfx1100`, `gfx1151` |
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF `Q4_K_M` | `gfx1151` |
-| [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | BF16 safetensors | `gfx1100`, `gfx1151` (untested) |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | 2-bit MLX | `gfx1100`, `gfx1151`, `sm_120a` |
+| [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | BF16 + MXFP4 safetensors | `gfx1151` |
 | [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF `Q4_K_M` | `gfx1151` |
-| [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | BF16 + MXFP4 safetensors | `gfx1151` |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | `gfx1100`, `gfx1151` |
+| Qwen3.5 0.8B | GGUF `Q4_K_M`, `Q8_0` | `gfx1100`, `gfx1151` |
+| Qwen3.6 / 3.8 27B | GGUF `Q4_K_M` | `gfx1100`, `gfx1151` |
+| Qwen3.6 35B-A3B | GGUF `Q4_K_M`, `UD-Q4_K_M`; ParoQuant W4 | `gfx1100`, `gfx1151` |
+| Qwen3.8 Flash-Next 125B-A6B | GGUF `UD-Q4_K_XL` | `gfx1151` |
+| [Qwen4 35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
 
 For images, [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer need separate
 vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
@@ -60,13 +60,13 @@ vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision w
 
 | Model | Task | Weight formats | Hardware |
 | --- | --- | --- | --- |
-| [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) | Page OCR | BF16 safetensors | `gfx1100`, `gfx1151` |
 | [EVIE 4.5B / 8B](docs/model-cards/MODEL-EVIE.md) | Document retrieval | FP32, FP16 safetensors | `gfx1151` |
+| [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) | Page OCR | BF16 safetensors | `gfx1100`, `gfx1151` |
+| [TimesFM 2.5 200M](docs/model-cards/MODEL-TIMESFM.md) | Forecasting | FP32 safetensors | `gfx1151` |
+| [TimesFM 3.0 500M](docs/model-cards/MODEL-TIMESFM3.md) | Forecasting | FP16, FP32 safetensors | `gfx1151` |
 | [VibeVoice ASR](docs/model-cards/MODEL-VIBEVOICE-ASR.md) | Transcription (early support) | BF16 safetensors, GGUF `Q4_K_M` | `gfx1151` |
 | [VibeVoice TTS](docs/model-cards/MODEL-VIBEVOICE-TTS.md) | Speech synthesis (experimental) | BF16 safetensors | `gfx1151` |
 | [YuE2](docs/model-cards/MODEL-YUE2.md) | Music generation (early support) | BF16 safetensors | `gfx1100`, `gfx1151` |
-| [TimesFM 2.5 200M](docs/model-cards/MODEL-TIMESFM.md) | Forecasting | FP32 safetensors | `gfx1151` |
-| [TimesFM 3.0 500M](docs/model-cards/MODEL-TIMESFM3.md) | Forecasting | FP16, FP32 safetensors | `gfx1151` |
 
 ### Hardware key
 
@@ -110,42 +110,42 @@ decode steps.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2461.7** | **100.5** | 115.2 |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2859.3** | **97.1** | 122.1 |
-| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1140.3** | **88.7** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1990.2** | **90.5** | — |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **545.5** | **29.3** | 49.9 |
-| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **660.0** | **27.4** | 47.1 |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **4027.4** | **55.4** | **120.2** |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1500.5** | **53.2** | 46.0 (DSpark) |
+| Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
+| Maple-Preview | 2-bit MLX | **1307.7** | **56.2** | — |
 | Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1157.9** | **35.5** | — |
 | Muse Glimmer 1.5 30B | Native INT4 | **964.6** | **25.7** | — |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1128.4** | **88.4** | 103.8 |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1500.5** | **53.2** | 46.0 (DSpark) |
-| Maple-Preview | 2-bit MLX | **1307.7** | **56.2** | — |
-| Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1140.3** | **88.7** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1990.2** | **90.5** | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2461.7** | **100.5** | 115.2 |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **545.5** | **29.3** | 49.9 |
+| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **660.0** | **27.4** | 47.1 |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2859.3** | **97.1** | 122.1 |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
-The first ten rows use 512 input tokens and 128 decode steps. Hy4, Laguna,
-Maple and the MTP column use separate workloads. Compare decoding modes
+Except for Hy4, Laguna and Maple, these runs use 512 input tokens and 128
+decode steps. The MTP column uses separate workloads. Compare decoding modes
 using matched runs in the benchmark report, not adjacent columns.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | 57.4 |
-| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 68.3 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **27.0** |
-| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **37.5** |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **68.7** |
+| Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | — | — | 34.8 (DSpark) |
+| Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
+| Maple-Preview | 2-bit | **754.5** | **153.2** | — |
 | Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | 36.7 (DFlash2) |
 | NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | 32.9 |
 | Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | 61.6 |
-| Inkling 2 Mini | GGUF `UD-Q4_K_M` | — | — | 34.8 (DSpark) |
-| Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
-| Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
-| Maple-Preview | 2-bit | **754.5** | **153.2** | — |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 68.3 |
+| Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
+| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **37.5** |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **27.0** |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | 57.4 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)
 
