@@ -100,10 +100,14 @@ governed separately and retains its automatic keys above.
 
 ### MoE Qwen (Qwen3.6 GGUF, `Qwen35MoeGGUFModel`)
 
+For `UD-Q4_K_M`, use [the MTP checkpoint](reference/GGUF.md#qwen36-35b-a3b-with-mtp).
+Unsloth’s ordinary GGUF has the same filename but lacks the embedded NextN
+weights. On `gfx1151`, request `speculative_mtp: true` explicitly.
+
 | Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
 | --- | --- | --- | --- | --- | --- |
 | gfx1100 | bf16 | C1–C2, K≤2 | greedy_fast, sampled | Q4_K_M C1/K2 and C2/K2 (dual-promotion rows) | yes; **sampled resolves at c1–c2** (c1 via the native-cycle device accept, c2 via the dense adapter's packed per-row sampled accept), c3+ refused by name (`moe_group_above_offered_width`) |
-| gfx1151 | bf16 | not declared | — | no (no declaration, no evidence) | refused by name until the capability is established — not assumed |
+| gfx1151 | bf16 | C1–C2, K≤2 | greedy_fast, sampled | no; automatic selects AR | yes, via `gguf_moe_bf16_gfx1151_native_chain` |
 
 Sampled MTP at c=N runs through the dense adapter that serves MoE groups at
 capacity > 1: the packed target asks for each row's logits span and draws
@@ -197,8 +201,8 @@ common scenario" — each is in flight, and this section shrinks as they land:
   1.741x c1 MTP win on the same hardware is the campaign's opening signal.
   gfx1100 is separate: its explicit-only C8/K3 row keeps explicit MTP at c8
   forceable there. Owner: the C8 campaign.
-- **MoE on gfx1151** — no declaration or evidence; explicit stays refused by
-  name until measured, per the no-transfer rule.
+- **MoE on gfx1151** — explicit MTP is available. Automatic selection stays
+  off because drafting was slower on the paired workload.
 
 ## Reprofile status
 
