@@ -653,6 +653,7 @@ def make_qwen4_exp_ar_batch_runner(
         backend=generator.backend,
         runtime=getattr(runner, "runtime", None),
         pool_blocks="auto",
+        graph_segments=int(state_slots) != 1 or not getattr(generator, 'ar_direct_c1', False),
     )
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)
     capture_steps = getattr(generator, 'ar_step_capture_steps', None)

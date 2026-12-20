@@ -128,6 +128,7 @@ def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
     split = _selection_map(plan)[('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8')]
     assert (split['selected_variant'] == qsa.QSA_SPLIT_VARIANT) is (profile != 'strict')
     assert bound.runner.qsa_flash_prefill_policy.split_sparse is (profile != 'strict')
+    assert not bound.ar_direct_c1
     for variant in (qsa.QSA_ORDERED_C1_VARIANT, qsa.QSA_ORDERED_DENSE_C1_VARIANT,
                     qsa.QSA_SPLIT_VARIANT):
         assert is_registered(KernelKey(owner['backend'], 'qsa_sparse_attention', 'bf16_kv', variant))
@@ -1685,7 +1686,7 @@ def test_qwen4_35b_default_inherits_fast_routes(backend):
 
 @pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
 @pytest.mark.parametrize('quant', ['gguf_ud_q4_k_xl', QWEN4_35B_A3B_QUANT])
-def test_gfx1151_step_replay_does_not_select_split_attention(monkeypatch, profile, quant):
+def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, quant):
     from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner
     from hipengine.runtime import qwen4_exp_batch_runner as batches
 
@@ -1693,7 +1694,9 @@ def test_gfx1151_step_replay_does_not_select_split_attention(monkeypatch, profil
     register_qwen4_exp_gfx1151_profiles()
     plan = _resolve(ExecutionProfile(profile), quant=quant)
     enabled = profile != 'strict' and quant == QWEN4_35B_A3B_QUANT
+    direct = profile != 'strict' and quant == 'gguf_ud_q4_k_xl'
     assert ('step_replay' in plan.manifest['graph_policy']) is enabled
+    assert (plan.manifest['graph_policy'] == 'direct_ar_c1') is direct
     owner = SimpleNamespace(_resident=object(), backend=QWEN4_EXP_BACKEND,
                             runner=SimpleNamespace(max_sequence_length=4096))
     plan.binder(owner, plan)
@@ -1707,11 +1710,14 @@ def test_gfx1151_step_replay_does_not_select_split_attention(monkeypatch, profil
     monkeypatch.setattr(batches, 'Qwen4ExpGGUFBatchRunner', build)
     batch = make_qwen4_exp_ar_batch_runner(owner, state_slots=1)
     assert not batch.selection.split_sparse
+    assert batch.graph_segments is not direct
     assert (batch._step_replay is not None) is enabled
     if enabled:
         assert batch._step_replay.min_capture_steps == 96
         assert batch._step_replay.options['transport'] == 'pm4'
-    assert make_qwen4_exp_ar_batch_runner(owner, state_slots=2)._step_replay is None
+    for slots in (2, 8):
+        wider = make_qwen4_exp_ar_batch_runner(owner, state_slots=slots)
+        assert wider.graph_segments and wider._step_replay is None
     monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
     assert make_qwen4_exp_ar_batch_runner(owner, state_slots=1)._step_replay is None
 
