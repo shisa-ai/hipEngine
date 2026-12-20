@@ -227,7 +227,7 @@ class _FakeInKernelPrefixSession(_FakePrefixSession):
     ):
         assert self._in_kernel_snapshot is None
         assert int(self.position) == int(chunk_start)
-        assert int(chunk_start) < int(boundary) < int(chunk_start) + int(chunk_rows)
+        assert int(chunk_start) < int(boundary) <= int(chunk_start) + int(chunk_rows)
         assert self.allocation is not None
         snapshot = _FakePrefixSnapshot(
             source_slot_id=self.slot_id,
@@ -2544,4 +2544,77 @@ def test_in_kernel_snapshot_keeps_reused_suffix_one_slab_and_registers_boundary(
     assert continued_row.slot.generated_ids == [777]
 
     runner.rollback_admission(SimpleNamespace(request_id=32))
+    runner.close()
+
+
+def test_in_kernel_snapshot_accepts_boundary_at_chunk_end() -> None:
+    owner = _FakeInKernelPrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=3,
+            kv_pool_initial_pages=8,
+            kv_pool_low_water_pages=8,
+            kv_pool_high_water_pages=8,
+            kv_pool_chunk_pages=8,
+            prefix_cache="radix",
+        )
+    )
+    prefix = tuple(range(1, 257))
+    source_request = _request(prefix, max_tokens=3)
+    runner.register_batch((41,), source_request, prompt_rows=(prefix,))
+    runner.reserve_admission(SimpleNamespace(request_id=41))
+    source_row = runner._rows[41]
+    assert source_row.lease is not None
+    source_session = source_row.lease.session
+    assert isinstance(source_session, _FakeInKernelPrefixSession)
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(41,),
+            row_to_request=(41,),
+            token_rows=(prefix,),
+        ),
+        commit=True,
+    )
+    assert source_session.snapshot_capture_calls == [256]
+    runner._release_row_resources(source_row, retain_prefix_snapshots=True)
+    runner._rows.pop(41)
+
+    suffix = tuple(range(2001, 2257))
+    continued_prompt = (*prefix, *suffix)
+    continued_request = _request(continued_prompt, max_tokens=3)
+    runner.register_batch((42,), continued_request, prompt_rows=(continued_prompt,))
+    runner.reserve_admission(SimpleNamespace(request_id=42))
+    continued_row = runner._rows[42]
+    assert continued_row.lease is not None
+    continued_session = continued_row.lease.session
+    assert isinstance(continued_session, _FakeInKernelPrefixSession)
+    assert continued_row.prefix_reused_tokens == 256
+    assert continued_row.prefix_snapshot_hit is True
+
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(42,),
+            row_to_request=(42,),
+            token_rows=(prefix,),
+        ),
+        commit=True,
+    )
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL,
+            request_ids=(42,),
+            row_to_request=(42,),
+            token_rows=(suffix,),
+        ),
+        commit=True,
+    )
+    assert continued_session.prefill_calls == [(prefix, 0, 256), (suffix, 256, 512)]
+    assert continued_session.in_kernel_begins == [(512, 256, 256)]
+    assert continued_session.in_kernel_finishes == [512]
+    assert continued_session.snapshot_capture_calls == [256]
+    assert tuple(runner._prefix_state_snapshots) == (prefix, continued_prompt[:512])
+    runner.rollback_admission(SimpleNamespace(request_id=42))
     runner.close()

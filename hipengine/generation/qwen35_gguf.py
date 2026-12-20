@@ -8914,7 +8914,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         session = lease.session
         boundary = (len(row.prompt_ids) // 256) * 256
         chunk_abs_start = int(chunk_abs_start)
-        if boundary <= chunk_abs_start or boundary >= chunk_abs_start + len(chunk):
+        if boundary <= chunk_abs_start or boundary > chunk_abs_start + len(chunk):
             return None, 0
         if not _gguf_prefix_batched_suffix_chunk_eligible(chunk):
             return None, 0

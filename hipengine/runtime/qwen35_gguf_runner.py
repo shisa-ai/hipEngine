@@ -16087,7 +16087,7 @@ class Qwen35GGUFResidentSession:
         chunk_rows = int(chunk_rows)
         if chunk_rows <= 0 or chunk_start < 0:
             return False
-        if boundary <= chunk_start or boundary >= chunk_start + chunk_rows:
+        if boundary <= chunk_start or boundary > chunk_start + chunk_rows:
             return False
         if boundary <= 0 or boundary % 256 != 0:
             return False
@@ -16132,10 +16132,11 @@ class Qwen35GGUFResidentSession:
     ) -> Qwen35GGUFPrefixStateSnapshot | None:
         """Reserve a snapshot slot for boundary writes during one prefill slab.
 
-        The boundary must be a 256-token-aligned position strictly inside the
-        slab, and the slab must fit the single-slab packed prefill route. Returns
-        ``None`` when the current session or route cannot capture in-kernel, so
-        the caller keeps the existing split prefill plus D2D capture path.
+        The boundary must be a 256-token-aligned position inside or at the end
+        of the slab, and the slab must fit the single-slab packed prefill route.
+        Returns ``None`` when the current session or route cannot capture
+        in-kernel, so the caller keeps the existing split prefill plus D2D
+        capture path.
         """
 
         if not self.prefix_state_snapshot_in_kernel_eligible(
