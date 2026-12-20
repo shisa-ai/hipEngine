@@ -227,14 +227,6 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
   const int64_t wmma_base = expert_start_wmma[expert_id];
   const int64_t row_start_in_wmma = static_cast<int64_t>(row_tile) * 16;
   const int64_t tile_row_in_expert = row_start_in_wmma - wmma_base;
-#if defined(__gfx1151__)
-  constexpr bool pair_tiles = __is_same(scalar_t, half_t);
-#else
-  constexpr bool pair_tiles = false;
-#endif
-  if (pair_tiles && (tile_row_in_expert & 16)) return;
-  const bool second = pair_tiles && tile_row_in_expert + 16 < expert_count;
-  float8_t acc_next = {};
 
   const int64_t ew_stride = out_packed * in_features;
   const int32_t* __restrict__ expert_qw = qweight_t + expert_id * ew_stride;
@@ -291,15 +283,6 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
         for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
       }
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
-      if (second) {
-        half16_t next = {};
-        if (local_row + 16 < expert_count) {
-          const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
-#pragma unroll
-          for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
-        }
-        acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
-      }
     }
   }
 
@@ -312,9 +295,6 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
         const int64_t compact_out_row = compact_base + local_out_row;
         if (compact_out_row < compact_rows) {
           out[compact_out_row * out_features + out_col] = float_to_scalar<scalar_t>(acc[j]);
-          if (second && local_out_row + 16 < expert_count && compact_out_row + 16 < compact_rows) {
-            out[(compact_out_row + 16) * out_features + out_col] = float_to_scalar<scalar_t>(acc_next[j]);
-          }
         }
       }
     }

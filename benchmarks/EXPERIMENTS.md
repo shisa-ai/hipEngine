@@ -14,6 +14,7 @@ not output identity. Exact rewrites still have to meet their declared contract.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Expert prefill | Pair down tiles within each expert | `halo.py` 512+129 alternating control/candidate 2358.34/2353.85/2355.75/2351.75/2355.58 ms. Both won locally, but 2352.80 ms vs previous best 2353.20 was within run variation. | pass (8 exact GPU outputs, 20 identical public states) | rejected (speed) | `0fe857dcc` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Dense prefill | Widen only paired projections | `halo.py` alternating control/candidate 2384.15/2385.61/2386.73/2384.31/2389.45 ms. Only second trial beat both controls. | pass (18 exact FP64-checked outputs) | rejected (speed) | `f7039e620` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Dense prefill | Use 64 token rows for both projection types | `halo.py` 2392.49/2387.60/2390.44 ms. `rocprofv3` single projections 28.82 → 34.59 ms, dual 59.11 → 52.94 ms. | pass (18 exact FP64-checked outputs) | rejected (speed) | `217ebecb1` |
 | 2026-12-20 | Qwen3.6 35B PARO W4 / 8060S | Rotation | Share angles across four prompt rows | `halo.py` prefill 1248.31/1289.23/1247.67 tok/s, all 12 requests faster than both controls. | pass (10 exact FP64-checked cases and 20 public states) | kept (gfx1151 FP16) | `17e6ad885` |
