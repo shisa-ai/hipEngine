@@ -3961,7 +3961,7 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_rotate_fp16_kernel(
 // Ported from nano-vllm-amd@b95eaa5. Each block owns one (v_head, dv) pair
 // and walks t=0..N in topological order. RMSNorm+gate finalization is a second
 // raw-pointer kernel over the fixed acc_buf supplied by the runtime.
-template <typename scalar_t>
+template <typename scalar_t, int DK_PER_THREAD>
 __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const float* __restrict__ conv_out,
     const scalar_t* __restrict__ /* gate */,
@@ -3980,7 +3980,6 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     int64_t head_k_dim,
     int64_t head_v_dim) {
   constexpr int BLOCK = 64;
-  constexpr int DK_MAX = 4;
   __shared__ float partial[BLOCK];
 
   const int64_t v_head = blockIdx.x;
@@ -3997,7 +3996,6 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
   const float a_log_v = a_log[v_head];
   const float dt_bias_v = dt_bias[v_head];
   const int tid = static_cast<int>(threadIdx.x);
-  const int dk_per_thread = static_cast<int>(head_k_dim / BLOCK);
 
   for (int64_t t = 0; t < max_nodes; ++t) {
     const int64_t parent = parent_ids[t];
@@ -4010,25 +4008,22 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
         : tree_recurrent_state + parent * state_stride + state_head_base;
     float* node_state = tree_recurrent_state + t * state_stride + state_head_base;
 
-    float q_local[DK_MAX];
-    float k_local[DK_MAX];
-    float ps_local[DK_MAX];
+    float q_local[DK_PER_THREAD];
+    float k_local[DK_PER_THREAD];
+    float ps_local[DK_PER_THREAD];
     float q_sum_local = 0.0f;
     float k_sum_local = 0.0f;
+    // DK_PER_THREAD == head_k_dim / 64, so every lane's keys are in range.
+    // The compile-time trip count keeps this load phase branch-free and lets
+    // the compiler issue all Q/K and parent-state loads together.
     #pragma unroll
-    for (int i = 0; i < DK_MAX; ++i) {
-      const int dk = tid * dk_per_thread + i;
-      if (i < dk_per_thread && dk < head_k_dim) {
-        q_local[i] = conv_out[q_base + dk];
-        k_local[i] = conv_out[k_base + dk];
-        ps_local[i] = parent_state[dk * head_v_dim + dv_idx];
-        q_sum_local += q_local[i] * q_local[i];
-        k_sum_local += k_local[i] * k_local[i];
-      } else {
-        q_local[i] = 0.0f;
-        k_local[i] = 0.0f;
-        ps_local[i] = 0.0f;
-      }
+    for (int i = 0; i < DK_PER_THREAD; ++i) {
+      const int dk = tid * DK_PER_THREAD + i;
+      q_local[i] = conv_out[q_base + dk];
+      k_local[i] = conv_out[k_base + dk];
+      ps_local[i] = parent_state[dk * head_v_dim + dv_idx];
+      q_sum_local += q_local[i] * q_local[i];
+      k_sum_local += k_local[i] * k_local[i];
     }
 
     partial[tid] = q_sum_local;
@@ -4061,12 +4056,10 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
 
     float kv_local = 0.0f;
     #pragma unroll
-    for (int i = 0; i < DK_MAX; ++i) {
-      if (i < dk_per_thread) {
-        const float kn = k_local[i] * k_scale;
-        const float ds = ps_local[i] * decay;
-        kv_local += kn * ds;
-      }
+    for (int i = 0; i < DK_PER_THREAD; ++i) {
+      const float kn = k_local[i] * k_scale;
+      const float ds = ps_local[i] * decay;
+      kv_local += kn * ds;
     }
     partial[tid] = kv_local;
     __syncthreads();
@@ -4084,13 +4077,11 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const float delta = (value - kv_mem) * beta;
     float out_local = 0.0f;
     #pragma unroll
-    for (int i = 0; i < DK_MAX; ++i) {
-      const int dk = tid * dk_per_thread + i;
-      if (i < dk_per_thread && dk < head_k_dim) {
-        const float new_state = ps_local[i] * decay + k_local[i] * k_scale * delta;
-        node_state[dk * head_v_dim + dv_idx] = new_state;
-        out_local += new_state * (q_local[i] * q_scale);
-      }
+    for (int i = 0; i < DK_PER_THREAD; ++i) {
+      const int dk = tid * DK_PER_THREAD + i;
+      const float new_state = ps_local[i] * decay + k_local[i] * k_scale * delta;
+      node_state[dk * head_v_dim + dv_idx] = new_state;
+      out_local += new_state * (q_local[i] * q_scale);
     }
     partial[tid] = out_local;
     __syncthreads();
@@ -4118,7 +4109,7 @@ __global__ void qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel(
 // -> num_v_heads*(head_v_dim/VTILE) (lower dispatch), and the VTILE consecutive
 // dv writes into chain_recurrent_state[...+dk*head_v_dim+dv_idx] form a contiguous
 // span (coalesced) instead of single strided floats. Per-dv math is unchanged.
-template <typename scalar_t, int VTILE>
+template <typename scalar_t, int VTILE, int DK_PER_THREAD>
 __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const float* __restrict__ conv_out,
     const scalar_t* __restrict__ /* gate */,
@@ -4136,7 +4127,6 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     int64_t head_k_dim,
     int64_t head_v_dim) {
   const int BLOCK = static_cast<int>(blockDim.x);
-  constexpr int DK_MAX = 4;
   __shared__ float lds[2];
 
   const int64_t v_head = blockIdx.x;
@@ -4153,18 +4143,15 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
   const float a_log_v = a_log[v_head];
   const float dt_bias_v = dt_bias[v_head];
   const int tid = static_cast<int>(threadIdx.x);
-  const int dk_per_thread = static_cast<int>(head_k_dim / BLOCK);
 
-  float ps_local[DK_MAX][VTILE];
+  float ps_local[DK_PER_THREAD][VTILE];
   #pragma unroll
-  for (int i = 0; i < DK_MAX; ++i) {
-    const int dk = tid * dk_per_thread + i;
-    const bool dk_ok = (i < dk_per_thread && dk < head_k_dim);
+  for (int i = 0; i < DK_PER_THREAD; ++i) {
+    const int dk = tid * DK_PER_THREAD + i;
     #pragma unroll
     for (int j = 0; j < VTILE; ++j) {
-      ps_local[i][j] = dk_ok
-          ? base_recurrent_state[state_head_base + dk * head_v_dim + (dv_base + j)]
-          : 0.0f;
+      ps_local[i][j] =
+          base_recurrent_state[state_head_base + dk * head_v_dim + (dv_base + j)];
     }
   }
 
@@ -4174,22 +4161,17 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
     const int64_t k_base = conv_row + key_dim + k_head * head_k_dim;
     const int64_t value_offset = conv_row + 2 * key_dim + v_head * head_v_dim;
 
-    float q_local[DK_MAX];
-    float k_local[DK_MAX];
+    float q_local[DK_PER_THREAD];
+    float k_local[DK_PER_THREAD];
     float q_sum_local = 0.0f;
     float k_sum_local = 0.0f;
     #pragma unroll
-    for (int i = 0; i < DK_MAX; ++i) {
-      const int dk = tid * dk_per_thread + i;
-      if (i < dk_per_thread && dk < head_k_dim) {
-        q_local[i] = conv_out[q_base + dk];
-        k_local[i] = conv_out[k_base + dk];
-        q_sum_local += q_local[i] * q_local[i];
-        k_sum_local += k_local[i] * k_local[i];
-      } else {
-        q_local[i] = 0.0f;
-        k_local[i] = 0.0f;
-      }
+    for (int i = 0; i < DK_PER_THREAD; ++i) {
+      const int dk = tid * DK_PER_THREAD + i;
+      q_local[i] = conv_out[q_base + dk];
+      k_local[i] = conv_out[k_base + dk];
+      q_sum_local += q_local[i] * q_local[i];
+      k_sum_local += k_local[i] * k_local[i];
     }
 
     const float q_sum = block_all_reduce_sum(q_sum_local, lds, tid, BLOCK);
@@ -4205,12 +4187,10 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
       const int64_t dv_idx = dv_base + j;
       float kv_local = 0.0f;
       #pragma unroll
-      for (int i = 0; i < DK_MAX; ++i) {
-        if (i < dk_per_thread) {
-          const float kn = k_local[i] * k_scale;
-          const float ds = ps_local[i][j] * decay;
-          kv_local += kn * ds;
-        }
+      for (int i = 0; i < DK_PER_THREAD; ++i) {
+        const float kn = k_local[i] * k_scale;
+        const float ds = ps_local[i][j] * decay;
+        kv_local += kn * ds;
       }
       const float kv_mem = block_all_reduce_sum(kv_local, lds, tid, BLOCK);
 
@@ -4218,14 +4198,12 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
       const float delta = (value - kv_mem) * beta;
       float out_local = 0.0f;
       #pragma unroll
-      for (int i = 0; i < DK_MAX; ++i) {
-        const int dk = tid * dk_per_thread + i;
-        if (i < dk_per_thread && dk < head_k_dim) {
-          const float new_state = ps_local[i][j] * decay + k_local[i] * k_scale * delta;
-          ps_local[i][j] = new_state;
-          chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
-          out_local += new_state * (q_local[i] * q_scale);
-        }
+      for (int i = 0; i < DK_PER_THREAD; ++i) {
+        const int dk = tid * DK_PER_THREAD + i;
+        const float new_state = ps_local[i][j] * decay + k_local[i] * k_scale * delta;
+        ps_local[i][j] = new_state;
+        chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
+        out_local += new_state * (q_local[i] * q_scale);
       }
       const float out_red = block_all_reduce_sum(out_local, lds, tid, BLOCK);
       if (tid == 0) {
@@ -5521,28 +5499,26 @@ int launch_qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop(
     return static_cast<int>(hipGetLastError());
   }
   const int threads = 64;
-  hipLaunchKernelGGL(
-      (qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel<scalar_t>),
-      dim3(static_cast<unsigned int>(num_v_heads), static_cast<unsigned int>(head_v_dim)),
-      dim3(threads),
-      0,
-      stream,
-      conv_out,
-      gate,
-      a,
-      b,
-      dt_bias,
-      a_log,
-      norm_weight,
-      base_recurrent_state,
-      tree_recurrent_state,
-      parent_ids,
-      acc_buf,
-      max_nodes,
-      num_k_heads,
-      num_v_heads,
-      head_k_dim,
-      head_v_dim);
+  const int dk_per_thread = static_cast<int>(head_k_dim / threads);
+#define HIPENGINE_LAUNCH_GDN_TREE_TLOOP(DK)                                       \
+  hipLaunchKernelGGL(                                                             \
+      (qwen35_gdn_tree_recurrent_rmsnorm_gate_lowp_tloop_kernel<scalar_t, DK>),  \
+      dim3(static_cast<unsigned int>(num_v_heads),                                \
+           static_cast<unsigned int>(head_v_dim)),                                \
+      dim3(threads),                                                              \
+      0,                                                                          \
+      stream,                                                                     \
+      conv_out, gate, a, b, dt_bias, a_log, norm_weight,                          \
+      base_recurrent_state, tree_recurrent_state, parent_ids, acc_buf,            \
+      max_nodes, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+  switch (dk_per_thread) {
+    case 1: HIPENGINE_LAUNCH_GDN_TREE_TLOOP(1); break;
+    case 2: HIPENGINE_LAUNCH_GDN_TREE_TLOOP(2); break;
+    case 3: HIPENGINE_LAUNCH_GDN_TREE_TLOOP(3); break;
+    case 4: HIPENGINE_LAUNCH_GDN_TREE_TLOOP(4); break;
+    default: return static_cast<int>(hipErrorInvalidValue);
+  }
+#undef HIPENGINE_LAUNCH_GDN_TREE_TLOOP
   int err = static_cast<int>(hipGetLastError());
   if (err != static_cast<int>(hipSuccess)) {
     return err;
@@ -5627,22 +5603,34 @@ int launch_qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop(
   // use the scalar-column schedule.
   constexpr int kChainVTile = 4;
   const bool use_tile = (head_v_dim % kChainVTile) == 0;
-#define HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(VT, GRID_Y)                              \
-  hipLaunchKernelGGL(                                                            \
-      (qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel<scalar_t, VT>), \
-      dim3(static_cast<unsigned int>(num_v_heads),                              \
-           static_cast<unsigned int>(GRID_Y)),                                  \
-      dim3(threads),                                                            \
-      0,                                                                        \
-      stream,                                                                   \
-      conv_out, gate, a, b, dt_bias, a_log, norm_weight,                        \
-      base_recurrent_state, leaf_recurrent_state, acc_buf,                      \
+  const int dk_per_thread = static_cast<int>(head_k_dim / threads);
+#define HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(VT, GRID_Y, DK)                              \
+  hipLaunchKernelGGL(                                                                 \
+      (qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel<scalar_t, VT, DK>),  \
+      dim3(static_cast<unsigned int>(num_v_heads),                                    \
+           static_cast<unsigned int>(GRID_Y)),                                        \
+      dim3(threads),                                                                  \
+      0,                                                                              \
+      stream,                                                                         \
+      conv_out, gate, a, b, dt_bias, a_log, norm_weight,                              \
+      base_recurrent_state, leaf_recurrent_state, acc_buf,                            \
       max_nodes, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
-  if (use_tile) {
-    HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(kChainVTile, head_v_dim / kChainVTile);
-  } else {
-    HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(1, head_v_dim);
+#define HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK(DK)                                       \
+  do {                                                                                \
+    if (use_tile) {                                                                   \
+      HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(kChainVTile, head_v_dim / kChainVTile, DK);    \
+    } else {                                                                          \
+      HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP(1, head_v_dim, DK);                            \
+    }                                                                                 \
+  } while (0)
+  switch (dk_per_thread) {
+    case 1: HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK(1); break;
+    case 2: HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK(2); break;
+    case 3: HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK(3); break;
+    case 4: HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK(4); break;
+    default: return static_cast<int>(hipErrorInvalidValue);
   }
+#undef HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP_DK
 #undef HIPENGINE_LAUNCH_GDN_CHAIN_TLOOP
   int err = static_cast<int>(hipGetLastError());
   if (err != static_cast<int>(hipSuccess)) {
