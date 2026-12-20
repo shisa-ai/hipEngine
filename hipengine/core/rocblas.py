@@ -46,6 +46,8 @@ class Rocblas:
         if self.handle:
             _check(self.library.rocblas_destroy_handle(ctypes.c_void_p(self.handle)), "rocblas_destroy_handle")
             self.handle = 0
+        self._solution_cache = {}
+        self._tuning_identity = False
 
     def version_string(self) -> str:
         """Return the loaded rocBLAS build identity."""
@@ -63,6 +65,30 @@ class Rocblas:
             "rocblas_get_version_string",
         )
         return buffer.value.decode("utf-8")
+
+    def tuning_identity(self) -> tuple[str, int, str] | None:
+        """Return ``(gfx_arch, compute_units, rocblas_version)`` or ``None``.
+
+        The identity is cached for the lifetime of this handle.  Callers that
+        cannot resolve a device or version get ``None`` and keep the standard
+        rocBLAS dispatch; a table lookup never performs host timing.
+        """
+
+        cached = getattr(self, "_tuning_identity", False)
+        if cached is not False:
+            return cached  # type: ignore[return-value]
+        identity: tuple[str, int, str] | None = None
+        try:
+            from hipengine.core.hip import get_hip_runtime
+            from hipengine.core.hipblaslt_tuning import default_host_identity
+
+            host = default_host_identity(get_hip_runtime().current_device())
+            if host is not None:
+                identity = (host[0], host[1], self.version_string())
+        except Exception:
+            identity = None
+        self._tuning_identity = identity
+        return identity
 
     def set_stream(self, stream: int) -> None:
         _check(
@@ -490,8 +516,58 @@ class Rocblas:
         raw solution indices usable as ``solution_index``.
         """
 
+        return self.gemm_ex_rowmajor_nt_fp16_solutions(
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            compute_datatype=ROCBLAS_DATATYPE_F32_R,
+            output_datatype=ROCBLAS_DATATYPE_F16_R,
+            max_solutions=max_solutions,
+        )
+
+    def gemm_ex_rowmajor_nt_fp16_solutions(
+        self,
+        *,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        compute_datatype: int = ROCBLAS_DATATYPE_F32_R,
+        output_datatype: int = ROCBLAS_DATATYPE_F16_R,
+        max_solutions: int = 256,
+    ) -> list[int]:
+        """Enumerate accepted rocBLAS solutions for one row-major NT shape.
+
+        The result is cached per handle and shape/dtype key because a tuned
+        lookup validates its stored solution index once and the hot path then
+        launches directly.  A missing symbol, unsupported descriptor or empty
+        catalogue returns ``[]``; callers fall back to standard dispatch.
+        """
+
+        _check_shape(rows=rows, in_features=in_features, out_features=out_features)
+        if output_datatype not in {ROCBLAS_DATATYPE_F16_R, ROCBLAS_DATATYPE_F32_R}:
+            raise ValueError("rocBLAS FP16 GEMM output must be FP16 or FP32")
+        if compute_datatype not in {ROCBLAS_DATATYPE_F16_R, ROCBLAS_DATATYPE_F32_R}:
+            raise ValueError("rocBLAS FP16 GEMM compute must be FP16 or FP32")
+        limit = int(max_solutions)
+        if limit <= 0:
+            raise ValueError("max_solutions must be positive")
+        cache = getattr(self, "_solution_cache", None)
+        if cache is None:
+            cache = {}
+            self._solution_cache = cache
+        key = (
+            int(rows),
+            int(in_features),
+            int(out_features),
+            int(compute_datatype),
+            int(output_datatype),
+            limit,
+        )
+        if key in cache:
+            return list(cache[key])
         fn = getattr(self.library, "rocblas_gemm_ex_get_solutions", None)
         if fn is None:
+            cache[key] = ()
             return []
         if not hasattr(self, "_get_solutions_ffi"):
             fn.restype = ctypes.c_int
@@ -509,8 +585,12 @@ class Rocblas:
             ]
             self._get_solutions_ffi = fn
         fn = self._get_solutions_ffi
-        alpha = ctypes.c_float(1.0)
-        beta = ctypes.c_float(0.0)
+        if compute_datatype == ROCBLAS_DATATYPE_F16_R:
+            alpha: ctypes.c_uint16 | ctypes.c_float = ctypes.c_uint16(0x3C00)
+            beta: ctypes.c_uint16 | ctypes.c_float = ctypes.c_uint16(0x0000)
+        else:
+            alpha = ctypes.c_float(1.0)
+            beta = ctypes.c_float(0.0)
         count = ctypes.c_int(0)
         status = fn(
             ctypes.c_void_p(self.handle),
@@ -521,18 +601,19 @@ class Rocblas:
             None, ROCBLAS_DATATYPE_F16_R, in_features,
             None, ROCBLAS_DATATYPE_F16_R, in_features,
             ctypes.byref(beta),
-            None, ROCBLAS_DATATYPE_F16_R, out_features,
-            None, ROCBLAS_DATATYPE_F16_R, out_features,
-            ROCBLAS_DATATYPE_F32_R,
+            None, output_datatype, out_features,
+            None, output_datatype, out_features,
+            compute_datatype,
             ROCBLAS_GEMM_ALGO_SOLUTION_INDEX, 0,
             None, ctypes.byref(count),
         )
-        n = min(count.value, int(max_solutions))
+        n = min(count.value, limit)
         if status != 0 or n <= 0:
+            cache[key] = ()
             return []
         sols = (ctypes.c_int * n)()
         size = ctypes.c_int(n)
-        fn(
+        status = fn(
             ctypes.c_void_p(self.handle),
             ROCBLAS_OPERATION_TRANSPOSE,
             ROCBLAS_OPERATION_NONE,
@@ -541,13 +622,18 @@ class Rocblas:
             None, ROCBLAS_DATATYPE_F16_R, in_features,
             None, ROCBLAS_DATATYPE_F16_R, in_features,
             ctypes.byref(beta),
-            None, ROCBLAS_DATATYPE_F16_R, out_features,
-            None, ROCBLAS_DATATYPE_F16_R, out_features,
-            ROCBLAS_DATATYPE_F32_R,
+            None, output_datatype, out_features,
+            None, output_datatype, out_features,
+            compute_datatype,
             ROCBLAS_GEMM_ALGO_SOLUTION_INDEX, 0,
             sols, ctypes.byref(size),
         )
-        return list(sols[: size.value])
+        if status != 0:
+            cache[key] = ()
+            return []
+        values = tuple(sols[: size.value])
+        cache[key] = values
+        return list(values)
 
     def gemm_ex_strided_batched_f16_f32acc(
         self,
@@ -653,12 +739,24 @@ class Rocblas:
         compute_datatype: int,
         stream: int,
         solution_index: int | None = None,
+        use_tuned: bool = True,
     ) -> None:
         _check_shape(rows=rows, in_features=in_features, out_features=out_features)
         if output_datatype not in {ROCBLAS_DATATYPE_F16_R, ROCBLAS_DATATYPE_F32_R}:
             raise ValueError("rocBLAS FP16 GEMM output must be FP16 or FP32")
         if compute_datatype not in {ROCBLAS_DATATYPE_F16_R, ROCBLAS_DATATYPE_F32_R}:
             raise ValueError("rocBLAS FP16 GEMM compute must be FP16 or FP32")
+        if solution_index is None and use_tuned:
+            from hipengine.core.rocblas_tuning import lookup_tuned_solution
+
+            solution_index = lookup_tuned_solution(
+                self,
+                rows=rows,
+                in_features=in_features,
+                out_features=out_features,
+                compute_datatype=compute_datatype,
+                output_datatype=output_datatype,
+            )
         self.set_stream(_capture_stream() if not stream else stream)
         if solution_index is not None and not -(1 << 31) <= int(solution_index) < (1 << 31):
             raise ValueError("rocBLAS solution_index must fit int32")
