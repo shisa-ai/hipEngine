@@ -676,15 +676,19 @@ void laguna_f16_projection_head_rmsnorm_partial_rotary_write_kv_bf16_kernel(
 
   __shared__ int last_producer;
   if (threadIdx.x == 0) {
-    __threadfence();
-    const int prior = atomicAdd(completion_counters + counter_index, 1);
-    last_producer = prior + 1 == expected_producers ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        completion_counters + counter_index, 1, __ATOMIC_RELEASE,
+        __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == expected_producers ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    last_producer = last;
   }
   __syncthreads();
   if (last_producer == 0) {
     return;
   }
-  __threadfence();
 
   const int64_t local_head =
       is_query ? local_column / head_dim : counter_index - num_q_heads;

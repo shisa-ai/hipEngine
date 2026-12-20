@@ -1129,17 +1129,19 @@ __global__ void gemv_awq_dual_pack8_transposed_rotate_staged_kernel(
       rotated[row_base + col0] = float_to_scalar<scalar_t>(rotate_buf[tid]);
       rotated[row_base + col1] = float_to_scalar<scalar_t>(rotate_buf[tid + half_group]);
     }
-    __threadfence();
+    __syncthreads();
     if (tid == 0) {
       // M14.fuse.barrier: keyed barrier mode lets the host keep a cumulative
       // rotate-block counter in barrier[0] and a monotonically increasing
       // ready epoch in barrier[1].  The original memset-per-launch path passes
       // target=total_rotate and ready=1 after zeroing the barrier; keyed callers
       // pass cumulative target/epoch values and avoid the extra hipMemsetAsync.
-      const int prior = atomicAdd(&barrier[0], 1);
+      const int prior = __hip_atomic_fetch_add(
+          &barrier[0], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       if (prior + 1 == barrier_count_target) {
-        __threadfence();
-        atomicExch(&barrier[1], barrier_ready_value);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        __hip_atomic_store(&barrier[1], barrier_ready_value,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       }
     }
   }
@@ -1445,12 +1447,14 @@ __global__ void gemv_awq_selected_dual_pack8_strided_rotate_staged_kernel(
       rotated[row_base + col0] = float_to_scalar<scalar_t>(rotate_buf[tid]);
       rotated[row_base + col1] = float_to_scalar<scalar_t>(rotate_buf[tid + half_group]);
     }
-    __threadfence();
+    __syncthreads();
     if (tid == 0) {
-      const int prior = atomicAdd(&barrier[0], 1);
+      const int prior = __hip_atomic_fetch_add(
+          &barrier[0], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       if (prior + 1 == barrier_count_target) {
-        __threadfence();
-        atomicExch(&barrier[1], barrier_ready_value);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        __hip_atomic_store(&barrier[1], barrier_ready_value,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       }
     }
     return;
@@ -1757,12 +1761,14 @@ __global__ void gemv_awq_selected_pack8_silu_rotate_staged_kernel(
       down_input[row_base + col0] = float_to_scalar<scalar_t>(rotate_buf[tid]);
       down_input[row_base + col1] = float_to_scalar<scalar_t>(rotate_buf[tid + half_group]);
     }
-    __threadfence();
+    __syncthreads();
     if (tid == 0) {
-      const int prior = atomicAdd(&barrier[0], 1);
+      const int prior = __hip_atomic_fetch_add(
+          &barrier[0], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       if (prior + 1 == barrier_count_target) {
-        __threadfence();
-        atomicExch(&barrier[1], barrier_ready_value);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        __hip_atomic_store(&barrier[1], barrier_ready_value,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       }
     }
   }

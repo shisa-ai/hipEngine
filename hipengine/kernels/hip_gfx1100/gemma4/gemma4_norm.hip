@@ -426,11 +426,15 @@ __global__ void gemma4_router_topk_fused_kernel(
 
   if (tid == 0) {
     logits[row] = partial[0];
-    __threadfence();
     int32_t* counter = reinterpret_cast<int32_t*>(selected);
-    const int prior = atomicAdd(counter, 1);
-    is_last_block =
+    const int prior = __hip_atomic_fetch_add(
+        counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last =
         (prior + 1 == static_cast<int32_t>(num_experts)) ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    is_last_block = last;
   }
   __syncthreads();
   if (is_last_block == 0) {

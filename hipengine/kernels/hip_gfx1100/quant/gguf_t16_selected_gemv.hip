@@ -6715,15 +6715,19 @@ void qk_t16_selected_natural_gemv_kernel(
     __syncthreads();
     __shared__ int last_producer;
     if (tid == 0) {
-      __threadfence();
-      const int prior = atomicAdd(completion_counter + out_tile, 1);
-      last_producer = prior + 1 == kRows ? 1 : 0;
+      const int prior = __hip_atomic_fetch_add(
+          completion_counter + out_tile, 1, __ATOMIC_RELEASE,
+          __HIP_MEMORY_SCOPE_AGENT);
+      const int last = prior + 1 == kRows ? 1 : 0;
+      if (last) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      }
+      last_producer = last;
     }
     __syncthreads();
     if (last_producer == 0) {
       return;
     }
-    __threadfence();
 
     if (tid < T16_COLS) {
       const int col = out_tile * T16_COLS + tid;

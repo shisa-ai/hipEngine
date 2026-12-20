@@ -162,9 +162,10 @@ void qwen35_router_logits_bf16_f32w_wave0_tree_anyorder_kernel(
                             __HIP_MEMORY_SCOPE_AGENT);
     const int prior = atomicAdd(completion_counter + 2, 1);
     if (prior + 1 == num_experts) {
-      atomicExch(completion_counter + 2, 0);
-      __threadfence();
-      atomicExch(completion_counter + 1, 0);
+      __hip_atomic_store(completion_counter + 2, 0, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(completion_counter + 1, 0, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
     }
   }
   __syncthreads();
@@ -883,10 +884,14 @@ __global__ void qwen35_router_topk_shared_coop_out_kernel(
 
   if (tid == 0) {
     logits[row] = shared_scratch[0];
-    __threadfence();
     int32_t* counter = reinterpret_cast<int32_t*>(selected);
-    const int prior = atomicAdd(counter, 1);
-    is_last_block = (prior + 1 == static_cast<int>(num_rows)) ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == static_cast<int>(num_rows) ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    is_last_block = last;
   }
   __syncthreads();
 
@@ -928,10 +933,14 @@ __global__ void qwen35_router_topk_split_shared_coop_out_kernel(
 
   if (tid == 0) {
     logits[row] = shared_scratch[0];
-    __threadfence();
     int32_t* counter = reinterpret_cast<int32_t*>(selected);
-    const int prior = atomicAdd(counter, 1);
-    is_last_block = (prior + 1 == static_cast<int>(num_rows)) ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == static_cast<int>(num_rows) ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    is_last_block = last;
   }
   __syncthreads();
 
@@ -974,9 +983,13 @@ __global__ void qwen35_router_topk_split_shared_coop_out_f32w_kernel(
 
   if (tid == 0) {
     logits[row] = shared_scratch[0];
-    __threadfence();
-    const int prior = atomicAdd(completion_counter, 1);
-    is_last_block = (prior + 1 == static_cast<int>(num_rows)) ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        completion_counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == static_cast<int>(num_rows) ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    is_last_block = last;
   }
   __syncthreads();
 

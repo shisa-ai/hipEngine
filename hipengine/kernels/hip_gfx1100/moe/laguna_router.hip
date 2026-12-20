@@ -436,9 +436,13 @@ __global__ void laguna_router_topk_bf16_f32w_persistent_wave_top10_kernel(
   }
   if (tid == 0) {
     logits[expert] = shared_scratch[0];
-    __threadfence();
-    const int prior = atomicAdd(completion_counter, 1);
-    is_last_block = (prior + 1 == static_cast<int>(num_experts)) ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        completion_counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == static_cast<int>(num_experts) ? 1 : 0;
+    if (last) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    }
+    is_last_block = last;
   }
   __syncthreads();
 
@@ -455,8 +459,8 @@ __global__ void laguna_router_topk_bf16_f32w_persistent_wave_top10_kernel(
       scaled_routing,
       routed_scaling_factor);
   if (tid == 0) {
-    __threadfence();
-    atomicExch(completion_counter, 0);
+    __hip_atomic_store(completion_counter, 0, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
   }
 }
 

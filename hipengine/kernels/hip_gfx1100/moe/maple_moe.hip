@@ -229,10 +229,14 @@ __global__ void maple_router_topk_single_dispatch_kernel(
   }
   if (t == 0) {
     logits_out[e] = red[0];
-    __threadfence();
-    const unsigned int ticket = atomicInc(
-        completion_counter, static_cast<unsigned int>(num_experts - 1));
-    last_block = ticket == static_cast<unsigned int>(num_experts - 1);
+    const unsigned int prior = __hip_atomic_fetch_add(
+        completion_counter, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    last_block = prior + 1u == static_cast<unsigned int>(num_experts);
+    if (last_block) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      __hip_atomic_store(completion_counter, 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
+    }
   }
   __syncthreads();
   if (!last_block) {

@@ -207,15 +207,19 @@ void laguna_f16w_fixedk_output_add_rmsnorm_bf16_kernel(
 
   __shared__ int last_producer;
   if (threadIdx.x == 0) {
-    __threadfence();
-    const int prior = atomicAdd(completion_counter, 1);
-    last_producer = prior + 1 == out_features ? 1 : 0;
+    const int prior = __hip_atomic_fetch_add(
+        completion_counter, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    const int last = prior + 1 == out_features ? 1 : 0;
+    if (last) {
+      (void)__hip_atomic_load(completion_counter, __ATOMIC_ACQUIRE,
+                              __HIP_MEMORY_SCOPE_AGENT);
+    }
+    last_producer = last;
   }
   __syncthreads();
   if (last_producer == 0) {
     return;
   }
-  __threadfence();
 
   extern __shared__ float partial[];
   const int64_t tid = static_cast<int64_t>(threadIdx.x);
@@ -243,10 +247,11 @@ void laguna_f16w_fixedk_output_add_rmsnorm_bf16_kernel(
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    atomicExch(completion_counter, 0);
+    __hip_atomic_store(completion_counter, 0, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
     if constexpr (SIGNAL_ROUTER_READY) {
-      __threadfence();
-      atomicExch(completion_counter + 1, 1);
+      __hip_atomic_store(completion_counter + 1, 1, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_AGENT);
     }
   }
 }
