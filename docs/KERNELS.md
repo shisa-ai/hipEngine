@@ -682,7 +682,7 @@ Unaligned inputs use the dense tile4 parent.
 
 ## Qwen4Exp routed-expert F16 GEMMs
 
-`quant/qwen4_exp_routed_f16.{hip,py}` registers two routes, aliased to
+`quant/qwen4_exp_routed_f16.{hip,py}` registers three routes, aliased to
 gfx1151, that read the **raw** GGUF expert tensors (no repacked copy):
 
 - `moe_linear/{gguf_q4_k,gguf_q5_k}/selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out`
@@ -691,6 +691,11 @@ gfx1151, that read the **raw** GGUF expert tensors (no repacked copy):
 - `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k,gguf_q6_k}/selected_routed_f16_wmma_prefill_bf16_bf16_out`
   (Q8_0 also under `linear`): one projection, macro tiles of 16, 48 or 64
   grouped rows (16 or 48 for Q4_K and Q5_K).
+- `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k,gguf_q6_k}/selected_routed_f16_wmma_prefill_work_queue_bf16_bf16_out`:
+  the single-projection work-queue variant. `qwen4_exp_routed_f16_tile_map_ordered`
+  sorts experts by descending grouped row count, emits the tile map, and resets
+  the claim counter; the persistent kernel claims `(tile, row_block)` items
+  from that counter instead of launching the static capacity grid.
 
 Each block stages two 32-element K blocks of packed codes for 128 output
 rows in LDS, decodes them to F16 in registers (`1024 + q` through a byte
@@ -706,8 +711,10 @@ copy of the activations is written; without a lane map it reads grouped rows
 as `qwen35_moe_group_scatter_gather_lowp` lays them out. Activations are
 converted to F16 while staged. `qwen4_exp_routed_f16_tile_map` expands
 the int64 grouped prefix into `(expert | tile << 16)` int32 entries on the
-device and publishes the live count, so the GEMM grid is sized to a static
-bound with no device read.
+device and publishes the live count, so the static GEMM grid is sized to a
+bound with no device read. The production Qwen4Exp down route builds the
+ordered map and uses the persistent work queue; strict/fast and the paired
+gate/up owner keep the static grid and map.
 
 The kernel body is ported from gufo v0.12.0 (`88090afb`, MIT),
 `src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`
