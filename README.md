@@ -135,7 +135,7 @@ using matched runs in the benchmark report, not adjacent columns.
 | Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | 57.4 |
 | Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
 | Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 68.3 |
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **27.0** |
 | Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **37.5** |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **68.7** |

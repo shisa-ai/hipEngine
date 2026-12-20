@@ -1837,6 +1837,247 @@
     "max": 46.557846974563695,
     "relative_stdev": 0.12728494580572955
    }
+  },
+  "ud": {
+   "model_path": "/models/gguf/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+   "command": [
+    "/home/lhl/miniforge3/envs/therock102/bin/python3",
+    "-u",
+    "/tmp/onlymtp/w7900.py",
+    "ud",
+    "/models/gguf/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "/tmp/onlymtp/ud.json",
+    "--mtp"
+   ],
+   "commit": "ef94355dddd3b95492d5ff04baf2c1afbfb76d56",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "rows": [
+    {
+     "category": "code",
+     "visit": -1,
+     "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+     "output": "315f21e6eff21b4e99ce6e8c0a6ab787de39ee500e39d9100ce55594db1ee2be",
+     "unique": 85,
+     "decode_s": 1.9232421880005859,
+     "cycles": 50,
+     "generated_draft_tokens": 100,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+     "output": "360b6b0ee5e2658175bbfaa59c93e21a0b08988749de7aeea82c30354619620a",
+     "unique": 86,
+     "decode_s": 1.879004061993328,
+     "cycles": 50,
+     "generated_draft_tokens": 99,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+     "output": "faa3cc3eff23333f42fc847c28ea7c4a9a199b6aec0d8462ea5413ca7ecffbf9",
+     "unique": 77,
+     "decode_s": 1.79055764900113,
+     "cycles": 48,
+     "generated_draft_tokens": 96,
+     "accepted_draft_tokens": 80
+    },
+    {
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+     "output": "17852df09d014b9a7da25b2bd2b35ac3f49859970c5151c27842514a3126cdd6",
+     "unique": 89,
+     "decode_s": 1.9145505399937974,
+     "cycles": 51,
+     "generated_draft_tokens": 101,
+     "accepted_draft_tokens": 77
+    },
+    {
+     "category": "code",
+     "visit": 0,
+     "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+     "output": "315f21e6eff21b4e99ce6e8c0a6ab787de39ee500e39d9100ce55594db1ee2be",
+     "unique": 85,
+     "decode_s": 1.8709753069997532,
+     "cycles": 50,
+     "generated_draft_tokens": 100,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+     "output": "360b6b0ee5e2658175bbfaa59c93e21a0b08988749de7aeea82c30354619620a",
+     "unique": 86,
+     "decode_s": 1.8767816269973991,
+     "cycles": 50,
+     "generated_draft_tokens": 99,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+     "output": "faa3cc3eff23333f42fc847c28ea7c4a9a199b6aec0d8462ea5413ca7ecffbf9",
+     "unique": 77,
+     "decode_s": 1.7938374419900356,
+     "cycles": 48,
+     "generated_draft_tokens": 96,
+     "accepted_draft_tokens": 80
+    },
+    {
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+     "output": "17852df09d014b9a7da25b2bd2b35ac3f49859970c5151c27842514a3126cdd6",
+     "unique": 89,
+     "decode_s": 1.9111900480056647,
+     "cycles": 51,
+     "generated_draft_tokens": 101,
+     "accepted_draft_tokens": 77
+    },
+    {
+     "category": "code",
+     "visit": 1,
+     "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+     "output": "315f21e6eff21b4e99ce6e8c0a6ab787de39ee500e39d9100ce55594db1ee2be",
+     "unique": 85,
+     "decode_s": 1.870864784999867,
+     "cycles": 50,
+     "generated_draft_tokens": 100,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_en",
+     "visit": 1,
+     "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+     "output": "360b6b0ee5e2658175bbfaa59c93e21a0b08988749de7aeea82c30354619620a",
+     "unique": 86,
+     "decode_s": 1.8773873619938968,
+     "cycles": 50,
+     "generated_draft_tokens": 99,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_ja",
+     "visit": 1,
+     "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+     "output": "faa3cc3eff23333f42fc847c28ea7c4a9a199b6aec0d8462ea5413ca7ecffbf9",
+     "unique": 77,
+     "decode_s": 1.7925813309993828,
+     "cycles": 48,
+     "generated_draft_tokens": 96,
+     "accepted_draft_tokens": 80
+    },
+    {
+     "category": "mixed_ja_en",
+     "visit": 1,
+     "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+     "output": "17852df09d014b9a7da25b2bd2b35ac3f49859970c5151c27842514a3126cdd6",
+     "unique": 89,
+     "decode_s": 1.9122997819940792,
+     "cycles": 51,
+     "generated_draft_tokens": 101,
+     "accepted_draft_tokens": 77
+    },
+    {
+     "category": "code",
+     "visit": 2,
+     "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+     "output": "315f21e6eff21b4e99ce6e8c0a6ab787de39ee500e39d9100ce55594db1ee2be",
+     "unique": 85,
+     "decode_s": 1.8698052079998888,
+     "cycles": 50,
+     "generated_draft_tokens": 100,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_en",
+     "visit": 2,
+     "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+     "output": "360b6b0ee5e2658175bbfaa59c93e21a0b08988749de7aeea82c30354619620a",
+     "unique": 86,
+     "decode_s": 1.8762198119948152,
+     "cycles": 50,
+     "generated_draft_tokens": 99,
+     "accepted_draft_tokens": 78
+    },
+    {
+     "category": "general_ja",
+     "visit": 2,
+     "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+     "output": "faa3cc3eff23333f42fc847c28ea7c4a9a199b6aec0d8462ea5413ca7ecffbf9",
+     "unique": 77,
+     "decode_s": 1.793653931003064,
+     "cycles": 48,
+     "generated_draft_tokens": 96,
+     "accepted_draft_tokens": 80
+    },
+    {
+     "category": "mixed_ja_en",
+     "visit": 2,
+     "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+     "output": "17852df09d014b9a7da25b2bd2b35ac3f49859970c5151c27842514a3126cdd6",
+     "unique": 89,
+     "decode_s": 1.9124530499975663,
+     "cycles": 51,
+     "generated_draft_tokens": 101,
+     "accepted_draft_tokens": 77
+    }
+   ],
+   "execution_profile": "production",
+   "manifest": "74f3b2f25105bbb95bded9eb735ed5290d3515aac745b973a3adf49b78c3d4d2",
+   "peak_allocated_bytes": 27340628300,
+   "model": "Qwen3.6-35B-A3B",
+   "quant": "UD-Q4_K_M",
+   "revision": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
+   "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
+   "weights": [
+    [
+     "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+     22663387424,
+     "0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b"
+    ]
+   ],
+   "peak_device_plus_anon_gib": 28.44237518310547,
+   "driver_sha256": "b54971a103da2959157e491b8244b79b7b2bfbbe1bd8f4512d7a83d6b211592a",
+   "by_category": {
+    "code": {
+     "median": 68.41755803320073,
+     "min": 68.41351648048067,
+     "max": 68.45632874074636,
+     "relative_stdev": 0.00034548895957306735
+    },
+    "general_en": {
+     "median": 68.20186118551415,
+     "min": 68.17985600161727,
+     "max": 68.22228354145197,
+     "relative_stdev": 0.000311115999000131
+    },
+    "general_ja": {
+     "median": 71.36270703480612,
+     "min": 71.35540657351883,
+     "max": 71.40540726742852,
+     "relative_stdev": 0.00037846459439901765
+    },
+    "mixed_ja_en": {
+     "median": 66.93511195536826,
+     "min": 66.92974763493561,
+     "max": 66.97397788020535,
+     "relative_stdev": 0.00036060719855623855
+    }
+   },
+   "decode_tok_s": {
+    "median": 68.31790001096633,
+    "min": 66.92974763493561,
+    "max": 71.40540726742852,
+    "relative_stdev": 0.024824565723995357
+   }
   }
  }
 }
