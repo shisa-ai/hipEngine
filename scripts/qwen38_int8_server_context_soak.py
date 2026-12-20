@@ -36,6 +36,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hipengine.benchmark.agentic_live import final_ownership_from_server  # noqa: E402
+from hipengine.benchmark.output_gate import (  # noqa: E402
+    evaluate_output_gate,
+    request_output_stats,
+    validate_output_row,
+)
 from hipengine.tokenization.identity import token_ids_sha256  # noqa: E402
 from hipengine.util.amdgpu_vram import VramSampler, read_memory_used, select_card  # noqa: E402
 from scripts import gpu_smi
@@ -174,7 +179,11 @@ def extract_chat_response(
         raise ValueError("chat response is missing authoritative generated token IDs")
     if not isinstance(generation_shape, Mapping):
         raise ValueError("chat response is missing authoritative generation shape")
-    generated = [int(token) for token in rows[0]]
+    generated = validate_output_row(
+        status_ok=True,
+        token_ids=rows[0],
+        output_tokens=len(rows[0]),
+    )
     prompt_tokens = int(usage.get("prompt_tokens", -1))
     completion_tokens = int(usage.get("completion_tokens", -1))
     if prompt_tokens != int(expected_prompt_tokens):
@@ -196,6 +205,7 @@ def extract_chat_response(
     return {
         "generated_token_ids": generated,
         "generated_token_ids_sha256": token_ids_sha256(generated),
+        "output_stats": request_output_stats(generated),
         "generated_text": text,
         "finish_reason": choice.get("finish_reason"),
         "prompt_tokens": prompt_tokens,
@@ -248,6 +258,54 @@ def summarize_generation_shapes(requests: Sequence[Mapping[str, Any]]) -> dict[s
     }
 
 
+def _request_output_gate(
+    requests: Sequence[Mapping[str, Any]],
+    *,
+    concurrency: int,
+) -> dict[str, Any]:
+    candidate_rows: dict[str, list[int]] = {}
+    reference_rows: dict[str, list[int]] = {}
+    for index, row in enumerate(requests):
+        if row.get("passed") is not True:
+            continue
+        token_ids = row.get("generated_token_ids")
+        if not isinstance(token_ids, list) or not token_ids:
+            continue
+        key = f"request-{index}"
+        try:
+            validated = validate_output_row(
+                status_ok=True,
+                token_ids=token_ids,
+                output_tokens=row.get("completion_tokens"),
+            )
+        except ValueError as exc:
+            return {
+                "schema_version": 1,
+                "available": False,
+                "passed": False,
+                "validation_errors": [f"{key}: {exc}"],
+                "checks": {"available": False, "row_validation_ok": False},
+            }
+        candidate_rows[key] = validated
+        max_tokens = row.get("max_tokens")
+        if type(max_tokens) is int and max_tokens >= len(validated):
+            reference_rows[key] = [0] * max_tokens
+    if not candidate_rows:
+        return {
+            "schema_version": 1,
+            "available": False,
+            "passed": True,
+            "reason": "no successful rows with generated token IDs",
+            "checks": {},
+        }
+    reference = reference_rows if len(reference_rows) == len(candidate_rows) else None
+    return evaluate_output_gate(
+        candidate_rows,
+        reference_rows=reference,
+        load=concurrency,
+    )
+
+
 def evaluate_execution_gate(
     *,
     requests: Sequence[Mapping[str, Any]],
@@ -255,6 +313,7 @@ def evaluate_execution_gate(
     ownership: Mapping[str, Any],
     total_vram_bytes: int,
     peak_vram_bytes: int,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     zero_fields = (
         "pending_requests",
@@ -271,14 +330,17 @@ def evaluate_execution_gate(
         "cache_resident_bytes",
     )
     headroom = int(total_vram_bytes) - int(peak_vram_bytes)
+    output_gate = _request_output_gate(requests, concurrency=concurrency)
     checks = {
         "all_requests": bool(requests) and all(row.get("passed") is True for row in requests),
         "ready_after": ready_after.get("ready") is True,
         "idle_ownership": all(int(ownership.get(field, -1)) == 0 for field in zero_fields),
+        "output_gate": output_gate.get("passed") is True,
     }
     return {
         "passed": all(checks.values()),
         "checks": checks,
+        "output_gate": output_gate,
         "headroom_bytes": headroom,
         "headroom_gib": headroom / GIB,
     }
@@ -876,6 +938,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ownership=ownership,
         total_vram_bytes=int(memory["memory_total_bytes"]),
         peak_vram_bytes=int(memory["peak_bytes"]),
+        concurrency=int(args.concurrency),
     )
     if error is not None:
         gate["passed"] = False

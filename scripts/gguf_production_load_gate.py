@@ -51,6 +51,10 @@ if str(_SCRIPT_REPO_ROOT) not in sys.path:
 import uvicorn
 
 from hipengine import LLM, SamplingParams
+from hipengine.benchmark.output_gate import (
+    evaluate_output_gate,
+    validate_output_row,
+)
 from hipengine.benchmark.provenance import collect_artifact_provenance
 from hipengine.server import ServerConfig, create_app
 from scripts.gguf_live_server_bench import (
@@ -545,6 +549,7 @@ def _evaluate_workload(
     wall_seconds: float,
     slos: SLOThresholds,
     require_rejects: bool = False,
+    reference_outputs: Mapping[str, Sequence[int]] | None = None,
 ) -> dict[str, Any]:
     outcomes = Counter(str(row.outcome) for row in rows)
     completed = [row for row in rows if row.outcome == "completed"]
@@ -619,7 +624,81 @@ def _evaluate_workload(
             and all(row.exact and row.prompt_exact for row in completed)
         )
     )
+    completed_outputs: dict[str, tuple[int, ...]] = {}
+    output_validation_errors: list[str] = []
+    has_output_ids = any(row.generated_ids for row in completed) or reference_outputs is not None
+    if has_output_ids and completed:
+        for row in completed:
+            try:
+                tokens = validate_output_row(
+                    status_ok=(row.status_code == 200),
+                    token_ids=list(row.generated_ids),
+                    output_tokens=int(row.generated_count),
+                )
+                if isinstance(row.usage, Mapping) and "completion_tokens" in row.usage:
+                    usage_tokens = row.usage.get("completion_tokens")
+                    if type(usage_tokens) is not int or usage_tokens != len(tokens):
+                        raise ValueError(
+                            f"usage completion_tokens {usage_tokens!r} != generated ID count {len(tokens)}"
+                        )
+                completed_outputs[row.label] = tuple(tokens)
+            except ValueError as exc:
+                output_validation_errors.append(f"{row.label}: {exc}")
+        reference_rows: dict[str, tuple[int, ...]] | None = None
+        if reference_outputs is not None:
+            missing_reference = sorted(
+                label for label in completed_outputs if label not in reference_outputs
+            )
+            if missing_reference:
+                output_validation_errors.append(
+                    f"reference outputs missing for {missing_reference}"
+                )
+            else:
+                reference_rows = {
+                    label: tuple(int(token) for token in reference_outputs[label])
+                    for label in completed_outputs
+                }
+        if output_validation_errors:
+            output_gate: dict[str, Any] = {
+                "schema_version": 1,
+                "available": False,
+                "passed": False,
+                "validation_errors": output_validation_errors,
+                "checks": {"available": False, "row_validation_ok": False},
+            }
+        else:
+            workload_load = 1 if name in {"static_c1", "idle_recovery"} else max(len(completed), 1)
+            output_gate = evaluate_output_gate(
+                completed_outputs,
+                reference_rows=reference_rows,
+                load=workload_load,
+            )
+    else:
+        output_gate = {
+            "schema_version": 1,
+            "available": False,
+            "passed": True,
+            "reason": (
+                "no completed rows"
+                if not completed
+                else "completed rows carry no generated token IDs"
+            ),
+            "checks": {},
+        }
+    output_gate_passed = output_gate.get("passed") is True
     reasons: list[str] = []
+    if not output_gate_passed:
+        checks = output_gate.get("checks", {})
+        if checks.get("row_validation_ok") is False:
+            reasons.append("output_gate_row_validation_failed")
+        if checks.get("one_user_damage_ok") is False:
+            reasons.append("output_gate_one_user_damage")
+        if checks.get("damaged_count_ok") is False:
+            reasons.append("output_gate_damaged_count_exceeded")
+        if checks.get("usable_length_ok") is False:
+            reasons.append("output_gate_usable_length_drop")
+        if not reasons:
+            reasons.append("output_gate_failed")
     if not correctness_passed:
         if any(not row.exact or not row.prompt_exact for row in rows if row.outcome != "rejected"):
             reasons.append("generated_token_mismatch")
@@ -639,7 +718,9 @@ def _evaluate_workload(
         reasons.extend(f"slo_{key}_failed" for key, passed in slo_checks.items() if not passed)
     if not overload_passed:
         reasons.append("overload_accept_reject_contract_failed")
-    passed = bool(correctness_passed and slo_passed and overload_passed)
+    passed = bool(
+        correctness_passed and slo_passed and overload_passed and output_gate_passed
+    )
     return {
         "name": str(name),
         "passed": passed,
@@ -688,6 +769,7 @@ def _evaluate_workload(
             "engine_busy_rejected": sum(row.error_code == "engine_busy" for row in rejects),
             "passed": overload_passed,
         },
+        "output_gate": output_gate,
         "failure_reasons": sorted(set(reasons)),
         "requests": [asdict(row) for row in rows],
     }
@@ -1577,6 +1659,10 @@ def _execute_workload(
         wall_seconds=wall_seconds,
         slos=slos,
         require_rejects=require_rejects,
+        reference_outputs={
+            spec.label: reference_tokens[spec.oracle_key][: int(spec.max_tokens)]
+            for spec in specs
+        },
     )
     sample_timeline = copy.deepcopy(timeline[timeline_start:])
     occupancy = _occupancy_summary(
@@ -2441,6 +2527,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         and set(workload_results) == set(workloads)
         and all(row["passed"] is True for row in workload_results.values())
     )
+    output_gate_passed = bool(
+        workload_results
+        and all(
+            row.get("output_gate", {}).get("passed") is True
+            for row in workload_results.values()
+        )
+    )
     overload_metrics_ok = bool(
         "overload" not in workload_results
         or (
@@ -2464,6 +2557,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     passed = bool(
         selected is not None
         and workload_passed
+        and output_gate_passed
         and overload_metrics_ok
         and final_ownership_passed
         and memory_recovery["passed"]
@@ -2565,6 +2659,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "workloads": workload_results,
         "gates": {
             "workloads_passed": workload_passed,
+            "output_gate_passed": output_gate_passed,
             "overload_metrics_exact": overload_metrics_ok,
             "final_ownership_passed": final_ownership_passed,
             "memory_recovery": memory_recovery,

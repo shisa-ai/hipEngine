@@ -141,3 +141,63 @@ def test_execution_gate_records_headroom_without_reclassifying_success() -> None
     assert ownership_failure["passed"] is False
     assert ownership_failure["headroom_bytes"] == 640 * 1024**2
     assert ownership_failure["checks"]["idle_ownership"] is False
+
+
+def test_execution_gate_output_gate_compares_usable_length_and_single_user_damage() -> None:
+    module = _load_module()
+    ownership = {
+        "pending_requests": 0,
+        "active_requests": 0,
+        "stream_producers": 0,
+        "model_active_requests": 0,
+        "session_count": 0,
+        "kv_refcounted_pages": 0,
+        "kv_pinned_pages": 0,
+        "graph_owners": 0,
+        "workspace_owners": 0,
+        "cache_resident_entries": 0,
+        "cache_resident_pages": 0,
+        "cache_resident_bytes": 0,
+    }
+    good_requests = [
+        {
+            "passed": True,
+            "generated_token_ids": [11, 12, 13, 14],
+            "completion_tokens": 4,
+            "max_tokens": 4,
+        }
+    ]
+    good = module.evaluate_execution_gate(
+        requests=good_requests,
+        ready_after={"ready": True},
+        ownership=ownership,
+        total_vram_bytes=24 * 1024**3,
+        peak_vram_bytes=23 * 1024**3,
+        concurrency=1,
+    )
+    assert good["passed"] is True
+    assert good["checks"]["output_gate"] is True
+    assert good["output_gate"]["available"] is True
+    assert good["output_gate"]["reference_mode"] == "load_matched_reference"
+    assert good["output_gate"]["candidate"]["mean_usable_length"] == 4.0
+
+    damaged_requests = [
+        {
+            "passed": True,
+            "generated_token_ids": [11, 12] + [200000] * 32,
+            "completion_tokens": 34,
+            "max_tokens": 34,
+        }
+    ]
+    damaged = module.evaluate_execution_gate(
+        requests=damaged_requests,
+        ready_after={"ready": True},
+        ownership=ownership,
+        total_vram_bytes=24 * 1024**3,
+        peak_vram_bytes=23 * 1024**3,
+        concurrency=1,
+    )
+    assert damaged["passed"] is False
+    assert damaged["checks"]["output_gate"] is False
+    assert damaged["output_gate"]["checks"]["one_user_damage_ok"] is False
+    assert damaged["output_gate"]["checks"]["usable_length_ok"] is False

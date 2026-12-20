@@ -900,3 +900,59 @@ def test_memory_recovery_gate_treats_workspace_lease_as_expected_pins() -> None:
         },
     }
     assert _memory_recovery_gate(baseline, leaked, tracked_tolerance_bytes=64)["passed"] is False
+
+
+def test_workload_output_gate_uses_reference_arm_and_flags_single_user_damage() -> None:
+    from dataclasses import replace
+
+    slos = SLOThresholds(5.0, 5.0, 1.0, 20.0)
+    good_row = replace(
+        _result("good", generated=4),
+        generated_ids=(1, 2, 3, 4),
+    )
+    good = _evaluate_workload(
+        "static_c1",
+        [good_row],
+        wall_seconds=1.0,
+        slos=slos,
+        reference_outputs={"good": (1, 2, 3, 4)},
+    )
+    assert good["passed"] is True
+    assert good["output_gate"]["available"] is True
+    assert good["output_gate"]["reference_mode"] == "load_matched_reference"
+    assert good["output_gate"]["candidate"]["mean_usable_length"] == 4.0
+    assert good["output_gate"]["checks"]["one_user_damage_ok"] is True
+
+    damaged_row = replace(
+        _result("damaged", generated=34),
+        generated_ids=(1, 2) + (200000,) * 32,
+    )
+    damaged = _evaluate_workload(
+        "static_c1",
+        [damaged_row],
+        wall_seconds=1.0,
+        slos=slos,
+        reference_outputs={"damaged": (1,) * 34},
+    )
+    assert damaged["passed"] is False
+    assert damaged["output_gate"]["candidate"]["damaged_count"] == 1
+    assert damaged["output_gate"]["candidate"]["usable_lengths"] == {"damaged": 2}
+    assert damaged["output_gate"]["checks"]["one_user_damage_ok"] is False
+    assert damaged["output_gate"]["checks"]["usable_length_ok"] is False
+    assert "output_gate_one_user_damage" in damaged["failure_reasons"]
+    assert "output_gate_usable_length_drop" in damaged["failure_reasons"]
+
+    invalid_row = replace(
+        _result("invalid", generated=2),
+        generated_ids=(1, -2),
+    )
+    invalid = _evaluate_workload(
+        "static_c1",
+        [invalid_row],
+        wall_seconds=1.0,
+        slos=slos,
+        reference_outputs={"invalid": (1, 2)},
+    )
+    assert invalid["passed"] is False
+    assert invalid["output_gate"]["checks"]["row_validation_ok"] is False
+    assert "output_gate_row_validation_failed" in invalid["failure_reasons"]

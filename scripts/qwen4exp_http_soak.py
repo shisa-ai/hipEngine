@@ -20,14 +20,120 @@ import sys
 import threading
 import time
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hipengine.benchmark.output_gate import (  # noqa: E402
+    evaluate_output_gate,
+    request_output_stats,
+    validate_output_row,
+)
+
 PROBE_PROMPT = "Reply with exactly: SOAK-PROBE"
 DETERMINISM_PROMPT = "Name the capital of France in one word."
+
+
+def _extract_generated_ids(body: Mapping[str, Any], choice: Mapping[str, Any]) -> Any:
+    root = body.get("hipengine")
+    if isinstance(root, Mapping):
+        accounting = root.get("token_accounting")
+        if isinstance(accounting, Mapping):
+            rows = accounting.get("choice_generated_token_ids")
+            if isinstance(rows, list) and rows and isinstance(rows[0], list):
+                return rows[0]
+    choice_engine = choice.get("hipengine")
+    if isinstance(choice_engine, Mapping):
+        return choice_engine.get("generated_token_ids")
+    return None
+
+
+def _validated_output(
+    *,
+    status: int,
+    generated_ids: Any,
+    usage: Mapping[str, Any] | None,
+    abandoned: bool = False,
+) -> dict[str, Any]:
+    if abandoned or status != 200:
+        return {
+            "generated_token_ids": generated_ids,
+            "output_stats": None,
+            "output_validation_error": None,
+        }
+    if generated_ids is None:
+        return {
+            "generated_token_ids": None,
+            "output_stats": None,
+            "output_validation_error": "successful response is missing generated token IDs",
+        }
+    output_tokens = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
+    if type(output_tokens) is not int:
+        output_tokens = None
+    try:
+        tokens = validate_output_row(
+            status_ok=True,
+            token_ids=generated_ids,
+            output_tokens=output_tokens,
+        )
+    except ValueError as exc:
+        return {
+            "generated_token_ids": generated_ids,
+            "output_stats": None,
+            "output_validation_error": str(exc),
+        }
+    return {
+        "generated_token_ids": tokens,
+        "output_stats": request_output_stats(tokens),
+        "output_validation_error": None,
+    }
+
+
+def _round_output_gate(requests: Mapping[str, Any]) -> dict[str, Any]:
+    candidate_rows: dict[str, list[int]] = {}
+    validation_errors: list[str] = []
+    for name, payload in sorted(requests.items()):
+        if not isinstance(payload, Mapping):
+            continue
+        status = int(payload.get("status") or 0)
+        abandoned = payload.get("abandoned") is True
+        if status != 200 or abandoned:
+            continue
+        if payload.get("output_validation_error"):
+            validation_errors.append(f"{name}: {payload['output_validation_error']}")
+            continue
+        token_ids = payload.get("generated_token_ids")
+        if not isinstance(token_ids, list):
+            validation_errors.append(f"{name}: missing generated token IDs")
+            continue
+        try:
+            candidate_rows[name] = validate_output_row(
+                status_ok=True,
+                token_ids=token_ids,
+                output_tokens=len(token_ids),
+            )
+        except ValueError as exc:
+            validation_errors.append(f"{name}: {exc}")
+    if validation_errors:
+        return {
+            "schema_version": 1,
+            "available": False,
+            "passed": False,
+            "validation_errors": validation_errors,
+            "checks": {"available": False, "row_validation_ok": False},
+        }
+    if not candidate_rows:
+        return {
+            "schema_version": 1,
+            "available": False,
+            "passed": False,
+            "reason": "no successful rows with generated token IDs",
+            "checks": {"available": False},
+        }
+    return evaluate_output_gate(candidate_rows, load=max(len(candidate_rows), 1))
 
 
 def _post(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -60,6 +166,15 @@ def _post(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
             time.sleep(float(response.headers["retry-after"]))
             continue
         choice = (body.get("choices") or [{}])[0]
+        if not isinstance(choice, Mapping):
+            choice = {}
+        usage = body.get("usage")
+        generated_ids = _extract_generated_ids(body, choice)
+        validated = _validated_output(
+            status=response.status_code,
+            generated_ids=generated_ids,
+            usage=usage if isinstance(usage, Mapping) else None,
+        )
         return {
             "status": response.status_code,
             "text": ((choice.get("message") or {}).get("content") or ""),
@@ -67,7 +182,8 @@ def _post(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
             "code": error.get("code"),
             "retry_after": response.headers.get("retry-after"),
             "attempts": attempts,
-            "usage": body.get("usage"),
+            "usage": usage,
+            **validated,
         }
 
 
@@ -78,12 +194,17 @@ def _chat(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
 def _stream(url: str, payload: dict[str, Any], timeout: float, *, abandon_after: int | None) -> dict[str, Any]:
     import httpx
 
+    request_payload = dict(payload)
+    stream_options = dict(request_payload.get("stream_options") or {})
+    stream_options["include_hipengine"] = True
+    request_payload["stream_options"] = stream_options
     chunks: list[str] = []
     usage: dict[str, Any] | None = None
+    generated_ids: Any = None
     events = 0
     with httpx.Client(timeout=timeout) as client:
         try:
-            with client.stream("POST", f"{url}/v1/chat/completions", json=payload) as response:
+            with client.stream("POST", f"{url}/v1/chat/completions", json=request_payload) as response:
                 if response.status_code == 429 and response.headers.get("retry-after"):
                     response.read()
                     time.sleep(float(response.headers["retry-after"]))
@@ -108,6 +229,14 @@ def _stream(url: str, payload: dict[str, Any], timeout: float, *, abandon_after:
                         delta = (choice.get("delta") or {}).get("content")
                         if delta:
                             chunks.append(delta)
+                    for choice in event.get("choices") or ():
+                        if not isinstance(choice, Mapping):
+                            continue
+                        choice_engine = choice.get("hipengine")
+                        if isinstance(choice_engine, Mapping):
+                            candidate_ids = choice_engine.get("generated_token_ids")
+                            if isinstance(candidate_ids, list):
+                                generated_ids = candidate_ids
                     if abandon_after is not None and events >= abandon_after:
                         return {
                             "status": 200,
@@ -115,6 +244,12 @@ def _stream(url: str, payload: dict[str, Any], timeout: float, *, abandon_after:
                             "text": "".join(chunks),
                             "abandoned": True,
                             "usage": usage,
+                            **_validated_output(
+                                status=200,
+                                generated_ids=generated_ids,
+                                usage=usage,
+                                abandoned=True,
+                            ),
                         }
         except httpx.HTTPError as exc:
             return {"status": 0, "error": str(exc), "chunks": events, "abandoned": False}
@@ -124,6 +259,11 @@ def _stream(url: str, payload: dict[str, Any], timeout: float, *, abandon_after:
         "text": "".join(chunks),
         "abandoned": False,
         "usage": usage,
+        **_validated_output(
+            status=200,
+            generated_ids=generated_ids,
+            usage=usage,
+        ),
     }
 
 
@@ -300,6 +440,7 @@ def _round(url: str, model: str, round_index: int, timeout: float) -> dict[str, 
         "session_code": code,
         "wall_s": round(elapsed, 3),
         "requests": results,
+        "output_gate": _round_output_gate(results),
         "ready_status": ready.status_code,
         "ready": ready_body,
         "recovery": recovery,
@@ -393,6 +534,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if isinstance(payload, dict) and int(payload.get("attempts") or 1) > 1
             ),
             retried=absorbed,
+        )
+        output_gate = result.get("output_gate") or {}
+        check(
+            f"round{index}.output_gate",
+            output_gate.get("passed") is True,
+            output_gate=output_gate,
         )
         print(
             f"round {index}: wall {result['wall_s']}s "
