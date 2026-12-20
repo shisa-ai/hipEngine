@@ -2349,6 +2349,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._outputs: dict[int, GenerationOutput] = {}
         self._completed_metadata: dict[int, dict[str, Any]] = {}
         self._available_model_slots: list[int] = list(range(self.capacity))
+        self._slot_zero_scrubbed = False
         self._next_batch_id = 0
         self._route_counts: Counter[str] = Counter()
         self._fallback_reasons: Counter[str] = Counter()
@@ -2655,7 +2656,11 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         if not self._available_model_slots:
             raise MemoryError("PARO resident model owner has no free model slots")
         slot = int(self._available_model_slots[0])
-        self._reset_session_slots((slot,))
+        # Only a dedicated owner guarantees no intervening work can touch
+        # the released slot's KV, recurrent state or compact metadata.
+        if self.capacity != 1 or not self._slot_zero_scrubbed:
+            self._reset_session_slots((slot,))
+        self._slot_zero_scrubbed = False
         self._available_model_slots.pop(0)
         row.model_slot = slot
         self._route_counts["admissions"] += 1
@@ -3019,6 +3024,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._session_kv_policy = kv_policy
         self._session_kv_key = key
         self._available_model_slots = list(range(self.capacity))
+        self._slot_zero_scrubbed = False
         self._route_counts["session_builds"] += 1
 
     def _row(self, request_id: int) -> _ParoResidentLoopRow:
@@ -3667,6 +3673,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._reset_session_slots((int(slot),))
         if int(slot) in self._available_model_slots:
             raise RuntimeError(f"PARO model slot {slot} was released twice")
+        self._slot_zero_scrubbed = slot == 0
         self._available_model_slots.append(int(slot))
         self._available_model_slots.sort()
         row.model_slot = None

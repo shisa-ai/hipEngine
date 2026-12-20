@@ -8,6 +8,23 @@ from hipengine.core.dtype import DType
 from hipengine.generation.qwen35_paro import Qwen35ParoResidentModelRunner
 
 
+@pytest.mark.parametrize("capacity, resets", [(1, 2), (2, 3)])
+def test_slot_reset_after_rollback(capacity, resets):
+    calls = []
+    owner = Qwen35ParoResidentModelRunner(SimpleNamespace(_get_runner=lambda: None), capacity=capacity)
+    owner._session = SimpleNamespace(reset_slots=calls.append)
+    row = SimpleNamespace(request_id=1, model_slot=None, decode_graph=None)
+    owner._rows[1] = row
+    owner.reserve_admission(row)
+    assert calls == [(0,)]
+    owner.rollback_admission(row)
+    assert calls == [(0,), (0,)]
+    owner.reserve_admission(row)
+    assert calls == [(0,)] * resets
+    owner.rollback_admission(row)
+    assert len(calls) == resets + 1
+
+
 @pytest.mark.parametrize('steps,capacity,mtp,ignore_eos,done,expected', [
     (127, 1, 0, True, 0, False), (128, 1, 0, True, 0, True), (256, 1, 0, True, 0, True),
     (128, 2, 0, True, 0, False), (128, 1, 2, True, 0, False),
