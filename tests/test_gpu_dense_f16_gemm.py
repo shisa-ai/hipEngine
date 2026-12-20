@@ -20,6 +20,9 @@ from hipengine.core.memory import (
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     build_dense_f16_gemm,
+    dense_bf16_hilo_gemm_bf16h_f32w_f32_out,
+    dense_bf16_hilo_gemm_f32h_bf16w_f32_out,
+    dense_bf16_hilo_gemm_f32h_f32w_f32_out,
     dense_f16_gemm_f32_bf16w_f32_out,
     dense_f16_gemm_f32_f32w_f32_out,
 )
@@ -184,3 +187,78 @@ def test_a_declared_f16_image_gives_the_same_bits(
         invalidate_f16_mirror()
         for buf in (xd, hd, wd, od):
             free(buf, runtime=runtime)
+
+
+@pytest.mark.parametrize(
+    "act_dtype,weight_dtype",
+    [("bf16", "f32"), ("f32", "f32"), ("f32", "bf16")],
+)
+@pytest.mark.parametrize(
+    "rows,in_features,out_features",
+    [
+        (17, 2048, 256),
+        (151, 2560, 512),
+        (512, 2816, 128),
+        (130, 320, 131),
+    ],
+)
+def test_bf16_hilo_gemm_matches_fp64_reference(
+    act_dtype, weight_dtype, rows, in_features, out_features
+) -> None:
+    rng = np.random.default_rng(rows * 13 + in_features + out_features)
+    x_f32 = (rng.standard_normal((rows, in_features)) * 0.5).astype(np.float32)
+    w_f32 = (rng.standard_normal((out_features, in_features)) * 0.05).astype(
+        np.float32
+    )
+    if act_dtype == "bf16":
+        x_host = _to_bf16(x_f32)
+        x_ref = (x_host.astype(np.uint32) << 16).view(np.float32)
+        fn = dense_bf16_hilo_gemm_bf16h_f32w_f32_out
+    else:
+        x_host = x_f32
+        x_ref = x_f32
+        fn = (
+            dense_bf16_hilo_gemm_f32h_bf16w_f32_out
+            if weight_dtype == "bf16"
+            else dense_bf16_hilo_gemm_f32h_f32w_f32_out
+        )
+    if weight_dtype == "bf16":
+        w_host = _to_bf16(w_f32)
+        w_ref = (w_host.astype(np.uint32) << 16).view(np.float32)
+    else:
+        w_host = w_f32
+        w_ref = w_f32
+    exact = x_ref.astype(np.float64) @ w_ref.astype(np.float64).T
+
+    runtime = get_hip_runtime()
+    library = build_dense_f16_gemm(load=True)
+    sentinel = np.float32(-777.0)
+    out_host = np.full((rows + 1, out_features), sentinel, dtype=np.float32)
+    buffers = []
+    try:
+        for arr in (x_host, np.ascontiguousarray(w_host), out_host):
+            dev = malloc(arr.nbytes, runtime=runtime)
+            buffers.append(dev)
+            copy_host_to_device(dev, host_array_ptr(arr), runtime=runtime)
+        fn(
+            buffers[0].ptr,
+            buffers[1].ptr,
+            buffers[2].ptr,
+            rows,
+            in_features,
+            out_features,
+            library=library,
+            runtime=runtime,
+        )
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(out_host), buffers[2], runtime=runtime)
+    finally:
+        for dev in reversed(buffers):
+            free(dev, runtime=runtime)
+
+    assert (out_host[rows:] == sentinel).all()
+    actual = out_host[:rows].astype(np.float64)
+    assert np.isfinite(actual).all()
+    rel = np.linalg.norm(actual - exact) / np.linalg.norm(exact)
+    assert rel <= 3e-5, f"rel L2 {rel} on {act_dtype}/{weight_dtype}"
+    assert np.abs(actual - exact).max() <= 2e-4 * np.abs(exact).max()

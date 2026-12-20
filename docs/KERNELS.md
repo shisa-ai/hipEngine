@@ -1005,6 +1005,31 @@ of the F16-rounded operands at 2e-5 of the output scale, and against the
 unrounded product at 2e-3 relative). Evidence:
 `benchmarks/results/2026-10-13-qwen4exp-fast-indexer-f16-gemm/README.md`.
 
+### Hi/lo BF16 router WMMA GEMM
+
+`linear/dense_f16_gemm.{hip,py}` also registers the hi/lo router variants
+`router_logits/f32/bf16_hidden_bf16_hilo_wmma_gemm` (BF16 hidden, FP32
+weight), `router_logits/f32/f32_hidden_bf16_hilo_wmma_gemm` (FP32 hidden,
+FP32 weight), and `router_logits/bf16/f32_hidden_bf16_hilo_wmma_gemm` (FP32
+hidden, BF16 weight), aliased to gfx1151. Each FP32 operand is split in
+registers into `hi = bf16_rne(v)` and `lo = bf16_rne(v - float(hi))`; a native
+BF16 operand is already exact. The two BF16 products accumulate in FP32 into
+one accumulator, keeping about 16 significant bits per split operand without
+extra weight storage or traffic. Tiles are 64x128 (or 128x128 when the
+BF16-hidden path has more than 128 output columns), BK 64, 256 threads, and
+output tails are scalar-safe.
+
+`plan_router_hilo` in the same module owns the shape gate: BF16-hidden/FP32-
+weight and FP32-hidden/BF16-weight select the variant only for `rows >= 128`,
+`out_features >= 64`, and `in_features % 64 == 0`; the both-FP32 four-term
+variant is operator-tested but not selected because the existing F16 WMMA
+owner is faster, and small rows/shared gates keep their scalar/`bf16_hidden`
+fallback. The Qwen35 GGUF BF16-hidden router adapter uses the planner; the
+registered keys and planner are reusable by any router adapter with matching
+operands. Correctness test: `tests/test_gpu_dense_f16_gemm.py` (three operand
+combinations, ragged rows/columns, sentinel rows, float64 reference, measured
+relative L2 0.9e-5-2.0e-5) and `tests/test_unit_router_hilo_plan.py`.
+
 ### Narrow-output FP16 WMMA owner
 
 `hipengine/core/projection_sizing.py` owns the shape/device decision for

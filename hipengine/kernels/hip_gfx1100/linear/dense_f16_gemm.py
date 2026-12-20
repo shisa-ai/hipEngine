@@ -29,11 +29,18 @@ _F16_ACT_SYMBOLS = {
     "f32": "hipengine_dense_f16_gemm_f16_f32w_f32_out",
     "bf16": "hipengine_dense_f16_gemm_f16_bf16w_f32_out",
 }
+_HILO_SYMBOLS = {
+    ("bf16", "f32"): "hipengine_dense_bf16_hilo_gemm_bf16h_f32w_f32_out",
+    ("f32", "f32"): "hipengine_dense_bf16_hilo_gemm_f32h_f32w_f32_out",
+    ("f32", "bf16"): "hipengine_dense_bf16_hilo_gemm_f32h_bf16w_f32_out",
+}
 DENSE_F16_GEMM_VARIANT = "f16_wmma_f32_hidden_f32_out"
 DENSE_F16_GEMM_K_MULTIPLE = 32
 # The same FP32-weight GEMM as a multi-row router-logits producer: the launch
 # ABI (hidden rows, router weight, logits, rows, hidden, experts) is identical.
 ROUTER_F16_GEMM_VARIANT = "f32_hidden_f16_wmma_gemm"
+ROUTER_BF16_HILO_VARIANT = "bf16_hidden_bf16_hilo_wmma_gemm"
+ROUTER_F32_HILO_VARIANT = "f32_hidden_bf16_hilo_wmma_gemm"
 
 
 def plan_dense_f16_gemm_build(
@@ -129,6 +136,95 @@ dense_f16_gemm_f32_f32w_f32_out = _make("f32")
 dense_f16_gemm_f32_bf16w_f32_out = _make("bf16")
 
 
+def _make_hilo(act_dtype: str, weight_dtype: str):
+    symbol = _HILO_SYMBOLS[(act_dtype, weight_dtype)]
+
+    def gemm(
+        x_ptr: int,
+        weight_ptr: int,
+        out_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        *,
+        stream: int = 0,
+        library: ctypes.CDLL | None = None,
+        runtime: HipRuntime | None = None,
+    ) -> None:
+        """out[rows, out_features] (FP32) = x @ weight.T on BF16 hi/lo WMMA."""
+
+        if rows <= 0 or out_features <= 0 or in_features <= 0:
+            raise ValueError("dense BF16 hi/lo GEMM needs positive sizes")
+        if in_features % 64:
+            raise ValueError("dense BF16 hi/lo GEMM needs in_features % 64 == 0")
+        lib = library or build_dense_f16_gemm(load=True)
+        active = runtime or get_hip_runtime()
+        fn = getattr(lib, symbol)
+        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        err = fn(
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(weight_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_int64(rows),
+            ctypes.c_int64(in_features),
+            ctypes.c_int64(out_features),
+            ctypes.c_void_p(stream),
+        )
+        if err != HIP_SUCCESS:
+            raise RuntimeError(f"{symbol} failed: {active.error_string(err)}")
+
+    gemm.__name__ = f"dense_bf16_hilo_gemm_{act_dtype}h_{weight_dtype}w_f32_out"
+    return gemm
+
+
+dense_bf16_hilo_gemm_bf16h_f32w_f32_out = _make_hilo("bf16", "f32")
+dense_bf16_hilo_gemm_f32h_f32w_f32_out = _make_hilo("f32", "f32")
+dense_bf16_hilo_gemm_f32h_bf16w_f32_out = _make_hilo("f32", "bf16")
+
+
+# Shape/row gate for the hi/lo BF16 router producers.  A BF16 activation or
+# weight needs one split operand (two WMMA products); when both operands are
+# FP32 the four-term split is slower than the existing single-term F16 WMMA
+# owner, so that combination stays on the existing producer.  The 128-row and
+# 64-output floors keep tiny decode rows and the one-column shared-gate vector
+# on the exact scalar owner, where the WMMA tiles are mostly empty.
+ROUTER_HILO_MIN_ROWS = 128
+ROUTER_HILO_MIN_OUTPUTS = 64
+ROUTER_HILO_K_MULTIPLE = 64
+
+
+def plan_router_hilo(
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    activation_dtype: str,
+    weight_dtype: str,
+) -> str | None:
+    """Return the registered hi/lo router variant for this shape, or ``None``.
+
+    ``activation_dtype`` and ``weight_dtype`` are the stored operand dtypes
+    (``"bf16"`` or ``"f32"``).  Only the one-split combinations are selected;
+    a caller that gets ``None`` keeps its existing producer.
+    """
+
+    rows = int(rows)
+    in_features = int(in_features)
+    out_features = int(out_features)
+    if rows <= 0 or in_features <= 0 or out_features <= 0:
+        raise ValueError("rows, in_features and out_features must be positive")
+    if rows < ROUTER_HILO_MIN_ROWS or out_features < ROUTER_HILO_MIN_OUTPUTS:
+        return None
+    if in_features % ROUTER_HILO_K_MULTIPLE:
+        return None
+    if activation_dtype == "bf16" and weight_dtype == "f32":
+        return ROUTER_BF16_HILO_VARIANT
+    if activation_dtype == "f32" and weight_dtype == "bf16":
+        return ROUTER_F32_HILO_VARIANT
+    return None
+
+
 def register_dense_f16_gemm_kernels(*, replace: bool = True) -> None:
     for quant, fn in (
         ("f32", dense_f16_gemm_f32_f32w_f32_out),
@@ -144,6 +240,21 @@ def register_dense_f16_gemm_kernels(*, replace: bool = True) -> None:
         dense_f16_gemm_f32_f32w_f32_out,
         replace=replace,
     )
+    register(
+        KernelKey("hip_gfx1100", "router_logits", "f32", ROUTER_BF16_HILO_VARIANT),
+        dense_bf16_hilo_gemm_bf16h_f32w_f32_out,
+        replace=replace,
+    )
+    register(
+        KernelKey("hip_gfx1100", "router_logits", "f32", ROUTER_F32_HILO_VARIANT),
+        dense_bf16_hilo_gemm_f32h_f32w_f32_out,
+        replace=replace,
+    )
+    register(
+        KernelKey("hip_gfx1100", "router_logits", "bf16", ROUTER_F32_HILO_VARIANT),
+        dense_bf16_hilo_gemm_f32h_bf16w_f32_out,
+        replace=replace,
+    )
 
 
 register_dense_f16_gemm_kernels()
@@ -151,10 +262,19 @@ register_dense_f16_gemm_kernels()
 __all__ = [
     "DENSE_F16_GEMM_K_MULTIPLE",
     "DENSE_F16_GEMM_VARIANT",
+    "ROUTER_BF16_HILO_VARIANT",
+    "ROUTER_HILO_K_MULTIPLE",
+    "ROUTER_HILO_MIN_OUTPUTS",
+    "ROUTER_HILO_MIN_ROWS",
+    "ROUTER_F32_HILO_VARIANT",
     "ROUTER_F16_GEMM_VARIANT",
+    "dense_bf16_hilo_gemm_bf16h_f32w_f32_out",
+    "dense_bf16_hilo_gemm_f32h_bf16w_f32_out",
+    "dense_bf16_hilo_gemm_f32h_f32w_f32_out",
     "build_dense_f16_gemm",
     "dense_f16_gemm_f32_bf16w_f32_out",
     "dense_f16_gemm_f32_f32w_f32_out",
     "plan_dense_f16_gemm_build",
+    "plan_router_hilo",
     "register_dense_f16_gemm_kernels",
 ]

@@ -17,6 +17,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -401,6 +402,325 @@ extern "C" int hipengine_dense_f16_gemm_f32_bf16w_f32_out(
                           stream);
 }
 
+// ---------------------------------------------------------------------------
+// Hi/lo BF16 split for FP32/BF16 router and score GEMMs.
+//
+// A FP32 operand is written as hi + lo where hi = bf16_rne(v) and
+// lo = bf16_rne(v - float(hi)).  A native BF16 operand is already exact.
+// Each product pair runs on the BF16 WMMA unit with FP32 accumulation into
+// one accumulator, so the result keeps about 16 significant bits of each
+// split operand (about 3e-6 relative on the router shapes) instead of the
+// 8-11 bits of a single F16/BF16 conversion.  The kernel reads the original
+// FP32 weights, so the weight traffic and storage stay unchanged.
+// ---------------------------------------------------------------------------
+
+typedef uint16_t bf16_t;
+typedef bf16_t bf16x16_t __attribute__((ext_vector_type(16)));
+typedef bf16_t bf16x8_t __attribute__((ext_vector_type(8)));
+typedef bf16_t bf16x4_t __attribute__((ext_vector_type(4)));
+
+template <typename T>
+struct is_bf16_t : std::false_type {};
+template <>
+struct is_bf16_t<uint16_t> : std::true_type {};
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t value) {
+  union {
+    uint32_t u32;
+    float f32;
+  } out;
+  out.u32 = static_cast<uint32_t>(value) << 16U;
+  return out.f32;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float value) {
+  union {
+    float f32;
+    uint32_t u32;
+  } in;
+  in.f32 = value;
+  const uint32_t lsb = (in.u32 >> 16U) & 1U;
+  in.u32 += 0x7FFFU + lsb;
+  return static_cast<uint16_t>(in.u32 >> 16U);
+}
+
+__device__ __forceinline__ void split_f32_bf16(float value, uint16_t& hi,
+                                               uint16_t& lo) {
+  hi = f32_to_bf16_rne(value);
+  lo = f32_to_bf16_rne(value - bf16_to_f32(hi));
+}
+
+__device__ __forceinline__ void split_f32x4(const float4& v, bf16x4_t& hi,
+                                            bf16x4_t& lo) {
+  uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
+  split_f32_bf16(v.x, h0, l0);
+  split_f32_bf16(v.y, h1, l1);
+  split_f32_bf16(v.z, h2, l2);
+  split_f32_bf16(v.w, h3, l3);
+  hi = bf16x4_t{h0, h1, h2, h3};
+  lo = bf16x4_t{l0, l1, l2, l3};
+}
+
+__device__ __forceinline__ bf16x16_t load_bf16x16(const bf16_t* p) {
+  const bf16x8_t a = *reinterpret_cast<const bf16x8_t*>(p);
+  const bf16x8_t b = *reinterpret_cast<const bf16x8_t*>(p + 8);
+  return __builtin_bit_cast(bf16x16_t, (bf16x8_t[2]){a, b});
+}
+
+template <typename ActT, typename WeightT, int BM, int BN, int WAVES_M>
+__launch_bounds__(256, 1)
+__global__ void dense_bf16_hilo_gemm_staged_kernel(
+    const ActT* __restrict__ x,
+    const WeightT* __restrict__ weight,
+    float* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int BK = 64;
+  constexpr int STRIDE = BK + 8;
+  constexpr int WAVES_N = 8 / WAVES_M;
+  constexpr int WTM = BM / WAVES_M;
+  constexpr int WTN = BN / WAVES_N;
+  constexpr int TM = WTM / 16;
+  constexpr int TN = WTN / 16;
+  constexpr bool kSplitAct = !is_bf16_t<ActT>::value;
+  constexpr bool kSplitWeight = !is_bf16_t<WeightT>::value;
+  constexpr int W_ITEMS = BM / 16;
+  constexpr int X_ITEMS = BN / 16;
+  constexpr int W_LO_ROWS = kSplitWeight ? BM : 1;
+  constexpr int X_LO_ROWS = kSplitAct ? BN : 1;
+  __shared__ __align__(16) bf16_t sW_hi[BM * STRIDE];
+  __shared__ __align__(16) bf16_t sW_lo[W_LO_ROWS * STRIDE];
+  __shared__ __align__(16) bf16_t sX_hi[BN * STRIDE];
+  __shared__ __align__(16) bf16_t sX_lo[X_LO_ROWS * STRIDE];
+  __shared__ __align__(16) float stage[8 * 256];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int wm = wave % WAVES_M;
+  const int wn = wave / WAVES_M;
+  const int col0 = static_cast<int>(blockIdx.x) * BM;
+  const int row0 = static_cast<int>(blockIdx.y) * BN;
+
+  bf16x4_t w_hi_reg[W_ITEMS], w_lo_reg[W_ITEMS];
+  bf16x4_t x_hi_reg[X_ITEMS], x_lo_reg[X_ITEMS];
+  auto load_regs = [&](const int k0) {
+#pragma unroll
+    for (int i = 0; i < W_ITEMS; ++i) {
+      const int idx = tid + i * 256;
+      const int c = idx / (BK / 4);
+      const int k4 = (idx % (BK / 4)) * 4;
+      const int col = col0 + c;
+      bf16x4_t hi = bf16x4_t{0, 0, 0, 0};
+      bf16x4_t lo = bf16x4_t{0, 0, 0, 0};
+      if (col < out_features) {
+        const size_t off =
+            static_cast<size_t>(col) * in_features + k0 + k4;
+        if constexpr (is_bf16_t<WeightT>::value) {
+          hi = *reinterpret_cast<const bf16x4_t*>(
+              reinterpret_cast<const bf16_t*>(weight) + off);
+        } else {
+          const float4 w = *reinterpret_cast<const float4*>(weight + off);
+          split_f32x4(w, hi, lo);
+        }
+      }
+      w_hi_reg[i] = hi;
+      if constexpr (kSplitWeight) w_lo_reg[i] = lo;
+    }
+#pragma unroll
+    for (int i = 0; i < X_ITEMS; ++i) {
+      const int idx = tid + i * 256;
+      const int r = idx / (BK / 4);
+      const int k4 = (idx % (BK / 4)) * 4;
+      const int row = row0 + r;
+      bf16x4_t hi = bf16x4_t{0, 0, 0, 0};
+      bf16x4_t lo = bf16x4_t{0, 0, 0, 0};
+      if (row < rows) {
+        const size_t off =
+            static_cast<size_t>(row) * in_features + k0 + k4;
+        if constexpr (is_bf16_t<ActT>::value) {
+          hi = *reinterpret_cast<const bf16x4_t*>(
+              reinterpret_cast<const bf16_t*>(x) + off);
+        } else {
+          const float4 v = *reinterpret_cast<const float4*>(x + off);
+          split_f32x4(v, hi, lo);
+        }
+      }
+      x_hi_reg[i] = hi;
+      if constexpr (kSplitAct) x_lo_reg[i] = lo;
+    }
+  };
+  auto store_lds = [&]() {
+#pragma unroll
+    for (int i = 0; i < W_ITEMS; ++i) {
+      const int idx = tid + i * 256;
+      const int c = idx / (BK / 4);
+      const int k4 = (idx % (BK / 4)) * 4;
+      *reinterpret_cast<bf16x4_t*>(sW_hi + c * STRIDE + k4) = w_hi_reg[i];
+      if constexpr (kSplitWeight) {
+        *reinterpret_cast<bf16x4_t*>(sW_lo + c * STRIDE + k4) =
+            w_lo_reg[i];
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < X_ITEMS; ++i) {
+      const int idx = tid + i * 256;
+      const int r = idx / (BK / 4);
+      const int k4 = (idx % (BK / 4)) * 4;
+      *reinterpret_cast<bf16x4_t*>(sX_hi + r * STRIDE + k4) = x_hi_reg[i];
+      if constexpr (kSplitAct) {
+        *reinterpret_cast<bf16x4_t*>(sX_lo + r * STRIDE + k4) =
+            x_lo_reg[i];
+      }
+    }
+  };
+
+  float8_t acc[TM][TN];
+  bool mlive[TM], nlive[TN];
+#pragma unroll
+  for (int fm = 0; fm < TM; ++fm) {
+    mlive[fm] = col0 + wm * WTM + fm * 16 < out_features;
+#pragma unroll
+    for (int fn = 0; fn < TN; ++fn) {
+      acc[fm][fn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+#pragma unroll
+  for (int fn = 0; fn < TN; ++fn) {
+    nlive[fn] = row0 + wn * WTN + fn * 16 < rows;
+  }
+
+  const int nks = in_features / BK;
+  load_regs(0);
+  store_lds();
+  __syncthreads();
+  for (int ks = 0; ks < nks; ++ks) {
+    if (ks + 1 < nks) load_regs((ks + 1) * BK);
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 16) {
+      bf16x16_t b_hi[TN], b_lo[TN];
+      const int r = lane & 15;
+#pragma unroll
+      for (int fn = 0; fn < TN; ++fn) {
+        const bf16_t* p =
+            sX_hi + (wn * WTN + fn * 16 + r) * STRIDE + kk;
+        b_hi[fn] = load_bf16x16(p);
+        if constexpr (kSplitAct) {
+          const bf16_t* pl =
+              sX_lo + (wn * WTN + fn * 16 + r) * STRIDE + kk;
+          b_lo[fn] = load_bf16x16(pl);
+        }
+      }
+#pragma unroll
+      for (int fm = 0; fm < TM; ++fm) {
+        if (!mlive[fm]) continue;
+        const bf16_t* p =
+            sW_hi + (wm * WTM + fm * 16 + r) * STRIDE + kk;
+        const bf16x16_t a_hi = load_bf16x16(p);
+        bf16x16_t a_lo;
+        if constexpr (kSplitWeight) {
+          const bf16_t* pl =
+              sW_lo + (wm * WTM + fm * 16 + r) * STRIDE + kk;
+          a_lo = load_bf16x16(pl);
+        }
+#pragma unroll
+        for (int fn = 0; fn < TN; ++fn) {
+          if (!nlive[fn]) continue;
+          acc[fm][fn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a_hi, b_hi[fn], acc[fm][fn]);
+          if constexpr (kSplitWeight) {
+            acc[fm][fn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                a_lo, b_hi[fn], acc[fm][fn]);
+          }
+          if constexpr (kSplitAct) {
+            acc[fm][fn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                a_hi, b_lo[fn], acc[fm][fn]);
+          }
+          if constexpr (kSplitWeight && kSplitAct) {
+            acc[fm][fn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                a_lo, b_lo[fn], acc[fm][fn]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (ks + 1 < nks) store_lds();
+    __syncthreads();
+  }
+
+  float* stg = stage + wave * 256;
+#pragma unroll
+  for (int fm = 0; fm < TM; ++fm) {
+    if (!mlive[fm]) continue;
+#pragma unroll
+    for (int fn = 0; fn < TN; ++fn) {
+      if (!nlive[fn]) continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        stg[(lane & 15) * 16 + 2 * e + (lane >> 4)] = acc[fm][fn][e];
+      }
+      __syncwarp();
+      const int row = row0 + wn * WTN + fn * 16 + (lane >> 1);
+      const int col = col0 + wm * WTM + fm * 16 + (lane & 1) * 8;
+      if (row < rows) {
+        const float* src = stg + (lane >> 1) * 16 + (lane & 1) * 8;
+        const float4 v0 = *reinterpret_cast<const float4*>(src);
+        const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+        float* dst = out + static_cast<size_t>(row) * out_features + col;
+        if (col + 8 <= out_features) {
+          *reinterpret_cast<float4*>(dst) = v0;
+          *reinterpret_cast<float4*>(dst + 4) = v1;
+        } else {
+          const float values[8] = {v0.x, v0.y, v0.z, v0.w,
+                                   v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+            if (col + c < out_features) dst[c] = values[c];
+          }
+        }
+      }
+      __syncwarp();
+    }
+  }
+}
+
+template <typename ActT, typename WeightT, int BM, int BN, int WAVES_M>
+int launch_bf16_hilo_tile(const ActT* x, const WeightT* weight, float* out,
+                          int64_t rows, int64_t in_features,
+                          int64_t out_features, hipStream_t stream) {
+  hipLaunchKernelGGL(
+      (dense_bf16_hilo_gemm_staged_kernel<ActT, WeightT, BM, BN, WAVES_M>),
+      dim3(static_cast<unsigned int>((out_features + BM - 1) / BM),
+           static_cast<unsigned int>((rows + BN - 1) / BN)),
+      dim3(256), 0, stream, x, weight, out, static_cast<int>(rows),
+      static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+template <typename ActT, typename WeightT>
+int launch_bf16_hilo(const ActT* x, const WeightT* weight, float* out,
+                     int64_t rows, int64_t in_features, int64_t out_features,
+                     hipStream_t stream) {
+  if (!x || !weight || !out || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || (in_features % 64) != 0 || rows > INT32_MAX ||
+      in_features > INT32_MAX || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if constexpr (is_bf16_t<ActT>::value) {
+    // A single 128-column tile leaves only four CTAs at 512 rows for the
+    // 128-expert Gemma router; the 64-column tile doubles the wave count.
+    if (out_features <= 128) {
+      return launch_bf16_hilo_tile<ActT, WeightT, 64, 128, 4>(
+          x, weight, out, rows, in_features, out_features, stream);
+    }
+    return launch_bf16_hilo_tile<ActT, WeightT, 128, 128, 2>(
+        x, weight, out, rows, in_features, out_features, stream);
+  }
+  return launch_bf16_hilo_tile<ActT, WeightT, 64, 128, 4>(
+      x, weight, out, rows, in_features, out_features, stream);
+}
+
 // F16 activations and F16 weights: the staged kernel with no conversion.
 // tile: 1 = 128x128, 2 = 128x256, 3 = 64x256 (columns x rows).
 extern "C" int hipengine_dense_f16_gemm_f16_f16w_f32_out(
@@ -479,4 +799,27 @@ extern "C" int hipengine_dense_f16_gemm_f32_bf16w_f32_out_tile(
     int64_t in_features, int64_t out_features, hipStream_t stream, int tile) {
   return launch<uint16_t>(x, weight, out, rows, in_features, out_features,
                           stream, tile == 0 ? -1 : tile);
+}
+
+// Hi/lo BF16 router/score producers: FP32 or BF16 operands split to BF16 hi/lo
+// and accumulated in FP32.  K must be a multiple of 64.
+extern "C" int hipengine_dense_bf16_hilo_gemm_bf16h_f32w_f32_out(
+    const uint16_t* x, const float* weight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_bf16_hilo<uint16_t, float>(x, weight, out, rows, in_features,
+                                           out_features, stream);
+}
+
+extern "C" int hipengine_dense_bf16_hilo_gemm_f32h_f32w_f32_out(
+    const float* x, const float* weight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_bf16_hilo<float, float>(x, weight, out, rows, in_features,
+                                        out_features, stream);
+}
+
+extern "C" int hipengine_dense_bf16_hilo_gemm_f32h_bf16w_f32_out(
+    const float* x, const uint16_t* weight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_bf16_hilo<float, uint16_t>(x, weight, out, rows, in_features,
+                                           out_features, stream);
 }

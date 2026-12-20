@@ -448,6 +448,7 @@ from hipengine.loading.qwen35_gguf_expert_sidecar import (
 )
 from hipengine.loading.qwen35_gguf_materialize import (
     GGUF_SELECTIVE_WEIGHT_ARENA_MAX_ALLOCATION_BYTES,
+    LAYOUT_DENSE_F32,
     Qwen35GGUFDeviceWeight,
     Qwen35GGUFResidentWeights,
     gguf_decode_repack_enabled,
@@ -458,6 +459,9 @@ from hipengine.quant.gguf import GGMLQuantizationType, bf16_to_float32, dequanti
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_mmq_prefill import (
     build_gguf_k_mmq_prefill,
     build_gguf_q5_k_source_mmq_prefill,
+)
+from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
+    plan_router_hilo,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_f16_rocblas_prefill import (
     build_gguf_q6_k_f16_rocblas_prefill,
@@ -2999,6 +3003,36 @@ def _launch_qwen35_router_logits_bf16_hidden(
     preserving the BF16-weight path for fixtures and legacy materializations.
     """
 
+    hilo_variant = None
+    if weight.spec.layout == LAYOUT_DENSE_F32:
+        hilo_variant = plan_router_hilo(
+            rows=tokens,
+            in_features=hidden_size,
+            out_features=num_rows,
+            activation_dtype="bf16",
+            weight_dtype="f32",
+        )
+    if hilo_variant is not None:
+        key = KernelKey(weight.backend, "router_logits", "f32", hilo_variant)
+        if is_registered(key):
+            fn = resolve(
+                backend=key.backend,
+                layer=key.layer,
+                quant=key.quant,
+                variant=key.variant,
+            )
+            weight_ptr = weight.allocation().tensor.ptr
+            fn(
+                hidden_ptr,
+                weight_ptr,
+                logits_ptr,
+                tokens,
+                hidden_size,
+                num_rows,
+                stream=stream,
+                runtime=runtime,
+            )
+            return
     from hipengine.loading.qwen35_gguf_consumer_surface import resolve_router_consumer_contract
     contract = resolve_router_consumer_contract(weight.spec.layout, weight.spec.quant_key, "bf16")
     key = contract.key(weight.backend)
