@@ -14,6 +14,7 @@ class _ReachedSharedSilu(Exception):
 def _run_to_shared_silu(monkeypatch, *, dp4a: bool, dual_error: Exception | None = None):
     runner = object.__new__(draft.Qwen35GGUFResidentMTPDraftRunner)
     runner.runtime = SimpleNamespace(memset_async=lambda *args: None)
+    runner._qt = lambda name: draft.GGMLQuantizationType.Q8_0
     runner.hidden_size = 64
     runner.num_heads = 2
     runner.num_kv_heads = 1

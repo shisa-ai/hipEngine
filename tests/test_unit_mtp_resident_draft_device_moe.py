@@ -54,6 +54,10 @@ def test_run_one_always_reaches_device_moe_without_readback(monkeypatch, retired
     runner = object.__new__(draft.Qwen35GGUFResidentMTPDraftRunner)
     # A stale in-memory selector must not authorize the removed branch either.
     runner._device_moe_enabled = False
+    runner._qt = lambda name: (
+        draft.GGMLQuantizationType.Q5_K if name.endswith("ffn_down_exps.weight")
+        else draft.GGMLQuantizationType.Q8_0
+    )
     runner.runtime = SimpleNamespace(memset=_fail, memset_async=_fail)
     runner.hidden_size, runner.num_heads, runner.num_kv_heads = 64, 2, 1
     runner.qk_head_dim, runner.experts_used, runner.inter_dim = 32, 2, 32

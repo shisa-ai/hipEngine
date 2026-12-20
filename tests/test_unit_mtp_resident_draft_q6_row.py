@@ -15,6 +15,10 @@ from hipengine.speculative import mtp_resident_draft as draft
 @pytest.mark.parametrize("output", ["logits", "top1", "gather"])
 def test_head_shape_dispatch_and_stage2_domain(monkeypatch, shape, dp4a, sync, timing_sink, output):
     runner = object.__new__(draft.Qwen35GGUFResidentMTPDraftRunner)
+    runner._qt = lambda name: (
+        draft.GGMLQuantizationType.Q5_K if name.endswith("ffn_down_exps.weight")
+        else draft.GGMLQuantizationType.Q8_0
+    )
     synchronizations = []
     runner.runtime = SimpleNamespace(stream_synchronize=synchronizations.append)
     runner.hidden_size, runner.num_heads, runner.num_kv_heads = 64, 2, 1
