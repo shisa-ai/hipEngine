@@ -18,7 +18,7 @@ HIP_AVAILABLE = _hip_available()
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-@pytest.mark.parametrize("tokens", [1, 2, 4])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 31, 32, 33, 512])
 def test_paro_rotate1_f32_to_fp16_matches_cast_then_rotate(tokens: int) -> None:
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
@@ -36,16 +36,13 @@ def test_paro_rotate1_f32_to_fp16_matches_cast_then_rotate(tokens: int) -> None:
     rng = np.random.default_rng(17 + tokens)
     hidden = 256
     group_size = 128
-    krot = 2
-    half = group_size // 2
+    krot = 8 if tokens >= 31 else 2
     x = np.ascontiguousarray((rng.standard_normal((tokens, hidden)) * 0.25).astype(np.float32))
     pairs = np.zeros((krot, hidden), dtype=np.int16)
     for r in range(krot):
         for group in range(hidden // group_size):
             base = group * group_size
-            for lane in range(half):
-                pairs[r, base + 2 * lane] = 2 * lane
-                pairs[r, base + 2 * lane + 1] = 2 * lane + 1
+            pairs[r, base:base + group_size] = rng.permutation(group_size)
     theta = np.ascontiguousarray(rng.uniform(-0.75, 0.75, (krot, hidden // 2)).astype(np.float16))
     scales = np.ascontiguousarray(rng.uniform(0.5, 1.5, hidden).astype(np.float16))
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
@@ -63,6 +64,12 @@ _ARGTYPES_ROTATE1_GATE = (
 )
 
 
+def _rotation_flags() -> tuple[str, ...]:
+    if os.environ.get("HIPENGINE_HIP_ARCH", "").strip() == "gfx1151":
+        return ("-DHIPENGINE_PARO_ROTATE_PREFILL=1",)
+    return ()
+
+
 def plan_paro_rotate_build(
     *,
     cache_root: str | Path | None = None,
@@ -76,6 +83,7 @@ def plan_paro_rotate_build(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_rotation_flags(),
     )
 
 
@@ -95,6 +103,7 @@ def build_paro_rotate(
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
+        extra_flags=_rotation_flags(),
         dry_run=dry_run,
         load=load,
         require_cached=require_cached,
