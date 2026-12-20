@@ -55,7 +55,7 @@ __device__ inline int awq_shift_for_pack_lane(int lane) {
   return packed_pos * 4;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int Group>
 __launch_bounds__(32, 2)
 __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     const scalar_t* __restrict__ x,
@@ -74,7 +74,8 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     int64_t out_packed_a,
     int64_t out_packed_b,
     int64_t num_experts,
-    int group_size) {
+    int runtime_group) {
+  const int group_size = Group ? Group : runtime_group;
   const int col_tile = blockIdx.x;
   const int row_tile = blockIdx.y;
   const int tid = threadIdx.x;
@@ -176,7 +177,7 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int Group>
 __launch_bounds__(32, 2)
 __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
     const scalar_t* __restrict__ x,
@@ -191,7 +192,8 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
     int64_t in_features,
     int64_t out_packed,
     int64_t num_experts,
-    int group_size) {
+    int runtime_group) {
+  const int group_size = Group ? Group : runtime_group;
   const int col_tile = blockIdx.x;
   const int row_tile = blockIdx.y;
   const int tid = threadIdx.x;
@@ -293,7 +295,7 @@ bool valid_common(
 
 }  // namespace
 
-template <typename scalar_t>
+template <typename scalar_t, int Group = 0>
 int launch_dual(
     const scalar_t* x,
     const int64_t* expert_start_compact,
@@ -320,7 +322,7 @@ int launch_dual(
   }
   const int64_t out_features_total = (out_packed_a + out_packed_b) * 8;
   hipLaunchKernelGGL(
-      (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t>),
+      (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t, Group>),
       dim3(static_cast<unsigned int>((out_features_total + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),
       dim3(32),
       0,
@@ -345,7 +347,7 @@ int launch_dual(
   return static_cast<int>(hipGetLastError());
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int Group = 0>
 int launch_single(
     const scalar_t* x,
     const int64_t* expert_start_compact,
@@ -367,7 +369,7 @@ int launch_single(
   }
   const int64_t out_features = out_packed * 8;
   hipLaunchKernelGGL(
-      (gemm_awq_selected_pack8_wmma_compact_kernel<scalar_t>),
+      (gemm_awq_selected_pack8_wmma_compact_kernel<scalar_t, Group>),
       dim3(static_cast<unsigned int>((out_features + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),
       dim3(32),
       0,
@@ -450,7 +452,8 @@ extern "C" int hipengine_gemm_awq_selected_dual_pack8_wmma_compact_fp16(
     int64_t group_size,
     int64_t wmma_total_rows,
     hipStream_t stream) {
-  return launch_dual<half_t>(
+  const auto launch = group_size == 128 ? launch_dual<half_t, 128> : launch_dual<half_t>;
+  return launch(
       x,
       expert_start_compact,
       expert_start_wmma,
@@ -522,7 +525,8 @@ extern "C" int hipengine_gemm_awq_selected_pack8_wmma_compact_fp16(
     int64_t group_size,
     int64_t wmma_total_rows,
     hipStream_t stream) {
-  return launch_single<half_t>(
+  const auto launch = group_size == 128 ? launch_single<half_t, 128> : launch_single<half_t>;
+  return launch(
       x,
       expert_start_compact,
       expert_start_wmma,
