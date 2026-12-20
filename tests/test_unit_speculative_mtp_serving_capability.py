@@ -1463,7 +1463,16 @@ def test_omitted_budget_keeps_the_provider_declared_depth() -> None:
         draft_model="draft.gguf",
     )
 
-    assert llm._resolve_candidate_budget(Generator()) == (4, "provider_default")
+    from hipengine.speculative.registry import SpeculativeProviderBudgetAmbiguousError
+
+    # DFlash has different declared depths by target storage. Before model
+    # resolution there is no single provider-wide depth the server can use.
+    with pytest.raises(SpeculativeProviderBudgetAmbiguousError, match="multiple candidate budgets"):
+        llm._resolve_candidate_budget(Generator())
+    for quant, budget in (("gguf_q4_k_m", 4), ("fractional_q4", 7)):
+        assert llm._resolve_candidate_budget(
+            Generator(), target_model="muse_glimmer_gguf", backend="hip_gfx1100", quant=quant,
+        ) == (budget, "provider_default")
 
 
 def test_omitted_budget_reads_the_registered_provider_declaration() -> None:

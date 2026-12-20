@@ -28,6 +28,13 @@ class MuseGlimmerGGUFModel:
     default_backend: str = "auto"
     speculative_mtp_provider: str = "dflash"
 
+    def resolve_default_quant(self, weight_index, *, model_path: str) -> str:
+        # Safetensors advertises its own quantization. GGUF has no HF config.
+        config = getattr(weight_index, 'config', None)
+        if config is None:
+            return self.default_quant
+        return (config.get('quantization_config') or {}).get('quant_method') or config.get('dtype', 'bf16')
+
     @staticmethod
     def resolve_speculative_mtp_draft_model(model_path: str):
         """Discover the DFlash sidecar shipped beside the target artifact.
@@ -40,7 +47,10 @@ class MuseGlimmerGGUFModel:
 
         from pathlib import Path
 
-        directory = Path(model_path).expanduser().resolve().parent
+        path = Path(model_path).expanduser().resolve()
+        if path.is_dir() and (path / 'config.json').exists():
+            return None  # Packed assistants are separate artifacts, not sibling GGUF files.
+        directory = path.parent
         heads = tuple(sorted(directory.glob("dflash-*.gguf")))
         return heads[0] if len(heads) == 1 else None
     weight_name_templates: tuple[str, ...] = (
