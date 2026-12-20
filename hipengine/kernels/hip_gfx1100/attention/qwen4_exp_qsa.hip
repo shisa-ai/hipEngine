@@ -1310,6 +1310,42 @@ __global__ void qsa_score_f32_kernel(
   }
 }
 
+// Single-query sibling of qsa_score_f32_kernel for four index heads of 128
+// dimensions. One warp covers eight key blocks: lanes 4*b..4*b+3 own heads
+// 0..3 of block b. Each thread keeps the parent's serial 128-dimension dot
+// loop, and the four ReLU terms combine in the parent tree order, so the
+// scores are bit-identical to the parent while eight times fewer waves run.
+__global__ __launch_bounds__(32) void qsa_score_h4_d128_single_query_f32_kernel(
+    const float* __restrict__ queries,
+    const float* __restrict__ pooled_keys,
+    float* __restrict__ scores,
+    int64_t blocks) {
+  const int lane = static_cast<int>(threadIdx.x);
+  const int head = lane & 3;
+  const int local_block = lane >> 2;
+  const int64_t block = static_cast<int64_t>(blockIdx.x) * 8 + local_block;
+  const bool valid = block < blocks;
+  float value = 0.0f;
+  if (valid) {
+    const float* __restrict__ q = queries + head * 128;
+    const float* __restrict__ k = pooled_keys + block * 128;
+    float dot = 0.0f;
+    for (int dimension = 0; dimension < 128; ++dimension) {
+      dot += q[dimension] * k[dimension];
+    }
+    value = fmaxf(dot, 0.0f);
+  }
+  __shared__ float vals[32];
+  vals[lane] = value;
+  __syncwarp();
+  if (valid && head == 0) {
+    const int base = lane;
+    const float sum = (vals[base] + vals[base + 2])
+        + (vals[base + 1] + vals[base + 3]);
+    scores[block] = sum * rsqrtf(128.0f);
+  }
+}
+
 // Tiled sibling of qsa_score_f32_kernel for four index heads of 128
 // dimensions: one workgroup scores a 16-query x 16-block tile from operands
 // staged in LDS, one thread per (query, block) pair. Each head's dot product
@@ -2636,6 +2672,14 @@ extern "C" int hipengine_qwen4_exp_qsa_score_f32(
   if (!queries || !pooled_keys || !scores || query_count <= 0 || blocks <= 0 ||
       heads <= 0 || index_dim <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (heads == 4 && index_dim == 128 && query_count == 1) {
+    hipLaunchKernelGGL(
+        qsa_score_h4_d128_single_query_f32_kernel,
+        dim3(static_cast<uint32_t>((blocks + 7) / 8)), dim3(32), 0, stream,
+        static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+        static_cast<float*>(scores), blocks);
+    return static_cast<int>(hipGetLastError());
   }
   if (heads == 4 && index_dim == 128 && query_count >= 16) {
     hipLaunchKernelGGL(

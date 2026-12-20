@@ -796,3 +796,41 @@ def _download(device, shape, dtype, runtime):
     host = np.empty(shape, dtype=dtype)
     copy_device_to_host(host_array_ptr(host), device, runtime=runtime)
     return host
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_qwen4_exp_qsa_single_query_score_matches_parent() -> None:
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+        build_qwen4_exp_qsa,
+        qwen4_exp_qsa_score_f32,
+    )
+
+    runtime = get_hip_runtime()
+    library = build_qwen4_exp_qsa(load=True)
+    rng = np.random.default_rng(409)
+    allocations = []
+    try:
+        for blocks in (1, 7, 8, 17, 64):
+            queries = rng.normal(0.0, 0.4, size=(1, 4, 128)).astype(np.float32)
+            keys = rng.normal(0.0, 0.4, size=(blocks, 128)).astype(np.float32)
+            outputs = []
+            for parent in (True, False):
+                dq = _upload(queries, runtime, allocations)
+                dk = _upload(keys, runtime, allocations)
+                ds = _alloc((blocks,), np.float32, runtime, allocations)
+                qwen4_exp_qsa_score_f32(
+                    dq.ptr, dk.ptr, ds.ptr, 1, blocks, 4, 128,
+                    library=library, runtime=runtime, parent=parent,
+                )
+                runtime.device_synchronize()
+                out = np.empty(blocks, dtype=np.float32)
+                copy_device_to_host(host_array_ptr(out), ds, runtime=runtime)
+                outputs.append(out)
+            np.testing.assert_array_equal(
+                outputs[0].view(np.uint32), outputs[1].view(np.uint32)
+            )
+    finally:
+        for buffer in reversed(allocations):
+            free(buffer, runtime=runtime)

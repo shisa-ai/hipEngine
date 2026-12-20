@@ -1703,7 +1703,7 @@ def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, q
     owner = SimpleNamespace(_resident=object(), backend=QWEN4_EXP_BACKEND,
                             runner=SimpleNamespace(max_sequence_length=4096))
     plan.binder(owner, plan)
-    assert not owner.qsa_flash_prefill_policy.split_sparse
+    assert owner.qsa_flash_prefill_policy.split_sparse is (profile != 'strict')
     monkeypatch.delenv('HIPENGINE_SUBMISSION_TRANSPORT', raising=False)
 
     def build(resident, **kw):
@@ -1712,7 +1712,7 @@ def test_gfx1151_ar_graph_policy_keeps_ordered_attention(monkeypatch, profile, q
 
     monkeypatch.setattr(batches, 'Qwen4ExpGGUFBatchRunner', build)
     batch = make_qwen4_exp_ar_batch_runner(owner, state_slots=1)
-    assert not batch.selection.split_sparse
+    assert batch.selection.split_sparse is (profile != 'strict')
     assert batch.graph_segments is not direct
     assert (batch._step_replay is not None) is enabled
     if enabled:

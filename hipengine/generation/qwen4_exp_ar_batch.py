@@ -659,7 +659,6 @@ def make_qwen4_exp_ar_batch_runner(
     capture_steps = getattr(generator, 'ar_step_capture_steps', None)
     if getattr(policy, 'split_sparse', False):
         batch.selection.split_sparse = True
-        capture_steps = 0
     if capture_steps is not None:
         from hipengine.runtime.qwen4_exp_step_replay import create_step_replay
         try:
