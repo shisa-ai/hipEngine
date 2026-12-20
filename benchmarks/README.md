@@ -6,20 +6,13 @@ Last updated: **2026-12-20 UTC**
 
 ## Strix Halo release measurements
 
-The [Strix Halo table](#strix-halo--radeon-8060s--120-gb-gfx1151) reports
-single-request rates. The December 20 runs used a Ryzen AI Max+ 395 with
-Radeon 8060S and ROCm 10.2.0. Most rows use `1293eb9f9`. NemoChonk used
-`02c87b724` for the UTF-8 streaming fix, and ParoQuant W4 used `17ea42394`
-for the updated prompt processing and decode paths. Each request
-passed 512 input tokens to `LLM.generate_detailed()` and generated 129 tokens
-with greedy sampling, a 4,096-token context, prefix caching off and no drafting.
-The first output belongs to prefill. Decode counts the next 128 steps.
-
-Rates are medians across four prompt categories with one warmup and three
-measurements each. The timing boundaries differ by model. Use the whole-call
-times in the [release data](results/2026-12-20-gfx1151-release/rates.json)
-([method and scripts](results/2026-12-20-gfx1151-release/README.md))
-for end-to-end latency.
+The [plain runs](results/2026-12-20-gfx1151-release/README.md) on Ryzen AI Max+ 395,
+Radeon 8060S and ROCm 10.2.0 used `1293eb9f9` except NemoChonk (`02c87b724`)
+and PARO (`17ea42394`). One request, 4,096 context, prefix cache off:
+`LLM.generate_detailed()` generated 129 greedy tokens from 512 inputs.
+Prefill includes the first output. Rates are medians over four categories,
+one warmup and three measurements each. See [whole-call times](results/2026-12-20-gfx1151-release/rates.json)
+for latency and [With MTP](results/2026-12-20-gfx1151-mtp/README.md) for draft models and timing windows.
 
 [PARO MTP on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
 used a separate streaming test. With two candidates, pooled decode rose from
@@ -740,16 +733,17 @@ using matched runs in the benchmark report, not adjacent columns.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | — |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2043.4** | **55.4** | 57.4 |
 | Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **2031.7** | **68.5** | — |
 | Qwen3.6-35B-A3B | ParoQuant W4 | **1675.7** | **68.8** | **70.7** |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | 80.1 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **22.4** |
-| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **28.9** |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **69.4** |
-| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | — |
-| NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | — |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **1818.6** | **60.8** | — |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **578.5** | **12.2** | **27.0** |
+| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1016.4** | **18.9** | **37.5** |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1884.1** | **43.0** | **68.7** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **613.5** | **13.9** | 36.7 (DFlash2) |
+| NemoChonk Nano 95B-A7B | W8 + MXFP4 | **897.2** | **27.8** | 32.9 |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1990.6** | **68.6** | 61.6 |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | — | — | 34.8 (DSpark) |
 | Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
 | Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
 | Maple-Preview | 2-bit | **754.5** | **153.2** | — |
