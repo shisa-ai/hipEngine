@@ -193,6 +193,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
     qwen4_exp_ple_signed_sqrt_gate_f32,
 )
 from hipengine.loading.materialize import float_array_to_bf16_bits
+from hipengine.loading.row_prefetch import ChunkRowPrefetcher
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     _batch_rowtile_width,
@@ -13410,53 +13411,94 @@ class Qwen4ExpGGUFResidentModelRunner:
             heads_per_ngram=cfg.ple_heads_per_ngram,
             ngram_size=cfg.ple_ngram_size,
         )
-        staged = stage_qwen4_exp_ple_rows(
-            self.resident.ple_staging,
-            rows,
-            hidden=cfg.hidden_size,
-        )
-        ple_telemetry = self.resident.ple_table.telemetry() is not None
-        ple_h2d_started = time.perf_counter_ns() if ple_telemetry else 0
-        copy_host_array_to_device(
-            self.prefill_ple_embeddings,
-            staged,
-            staged.nbytes,
-            runtime=self.runtime,
-        )
-        if ple_h2d_started:
-            # The decode path records its copy; without this the PLE telemetry
-            # counts only decode copies and understates the request H2D payload
-            # (5 MiB prefill vs 1.25 MiB of decode copies at p512).
-            self.resident.ple_staging.record_h2d(
-                nbytes=staged.nbytes,
-                wall_ns=time.perf_counter_ns() - ple_h2d_started,
+        def upload_ple(staged: np.ndarray) -> None:
+            ple_telemetry = self.resident.ple_table.telemetry() is not None
+            ple_h2d_started = time.perf_counter_ns() if ple_telemetry else 0
+            copy_host_array_to_device(
+                self.prefill_ple_embeddings,
+                staged,
+                staged.nbytes,
+                runtime=self.runtime,
             )
+            if ple_h2d_started:
+                # The decode path records its copy; without this the PLE telemetry
+                # counts only decode copies and understates the request H2D payload
+                # (5 MiB prefill vs 1.25 MiB of decode copies at p512).
+                self.resident.ple_staging.record_h2d(
+                    nbytes=staged.nbytes,
+                    wall_ns=time.perf_counter_ns() - ple_h2d_started,
+                )
+
+        ple_prefetch: dict[str, ChunkRowPrefetcher | None] = {"prefetch": None}
+        if cfg.ple_layers:
+            ple_prefetch["prefetch"] = ChunkRowPrefetcher(
+                [
+                    (
+                        "ple",
+                        lambda: stage_qwen4_exp_ple_rows(
+                            self.resident.ple_staging,
+                            rows,
+                            hidden=cfg.hidden_size,
+                        ),
+                    )
+                ],
+                name="qwen4exp-ple-prefetch",
+            ).start()
+        else:
+            upload_ple(stage_qwen4_exp_ple_rows(
+                self.resident.ple_staging,
+                rows,
+                hidden=cfg.hidden_size,
+            ))
+
+        def consume_ple_prefetch() -> None:
+            prefetcher = ple_prefetch["prefetch"]
+            if prefetcher is None:
+                return
+            try:
+                upload_ple(prefetcher.take("ple"))
+            finally:
+                prefetcher.close()
+                ple_prefetch["prefetch"] = None
+
         def layers(stream):
-            return self._prefill_layer_steps(start, count, q4_dp4a_enabled, q4_dp4a_layers,
-                                             rope_positions_ptr, defer_decode_position, yield_layers, stream)
+            return self._prefill_layer_steps(
+                start, count, q4_dp4a_enabled, q4_dp4a_layers,
+                rope_positions_ptr, defer_decode_position, yield_layers, stream,
+                ple_consumer=consume_ple_prefetch,
+            )
 
         plan = None
         if (not yield_layers and defer_decode_position and rope_positions_ptr is None
                 and _GDN_STATE_ROWS_CAPTURE.get() is not None
                 and (_VERIFY_Q5K_GATE.get() or (self.verify_q5k_gate and self.mixed_taps))):
             plan = verify_replay_plan(self, start, count)
-        if plan is None:
-            residual_ptr = yield from layers(0)
-        else:
-            sparse, transport = plan
-            owner = self._verify_replay
-            if owner is None or owner.options['transport'] != transport:
-                if owner is not None:
-                    owner.close()
-                owner = self._verify_replay = StepReplay(self.runtime, self.backend, transport)
-            policy = (self.prefill_residual.ptr, _VERIFY_GR_DECODE_ROWS.get(), q4_dp4a_decision,
-                      self.qsa_flash_prefill_policy)
-            if self.mixed_taps:
-                # Wider prefill can replace the exact-repair queues between
-                # requests. Never replay a graph that captured older storage.
-                policy += (self.gdn_prefill_scratch.moe.risk_generation,
-                           self.qsa_prefill_scratch.moe.risk_generation)
-            residual_ptr = owner.verify(self, start, count, sparse, policy, layers)
+        try:
+            if plan is None:
+                residual_ptr = yield from layers(0)
+            else:
+                # Replay graphs skip the Python layer walk, so the captured
+                # device PLE buffer must be refreshed before verify() launches.
+                consume_ple_prefetch()
+                sparse, transport = plan
+                owner = self._verify_replay
+                if owner is None or owner.options['transport'] != transport:
+                    if owner is not None:
+                        owner.close()
+                    owner = self._verify_replay = StepReplay(self.runtime, self.backend, transport)
+                policy = (self.prefill_residual.ptr, _VERIFY_GR_DECODE_ROWS.get(), q4_dp4a_decision,
+                          self.qsa_flash_prefill_policy)
+                if self.mixed_taps:
+                    # Wider prefill can replace the exact-repair queues between
+                    # requests. Never replay a graph that captured older storage.
+                    policy += (self.gdn_prefill_scratch.moe.risk_generation,
+                               self.qsa_prefill_scratch.moe.risk_generation)
+                residual_ptr = owner.verify(self, start, count, sparse, policy, layers)
+        finally:
+            prefetcher = ple_prefetch["prefetch"]
+            if prefetcher is not None:
+                prefetcher.close()
+                ple_prefetch["prefetch"] = None
         if yield_layers:
             # Final hidden readback and head projection run outside the last layer window.
             self.runtime.device_synchronize()
@@ -13467,7 +13509,8 @@ class Qwen4ExpGGUFResidentModelRunner:
         return residual_ptr + (count - 1) * cfg.residual_width * DType.BF16.itemsize, hidden_seeds
 
     def _prefill_layer_steps(self, start, count, q4_dp4a_enabled, q4_dp4a_layers,
-                             rope_positions_ptr, defer_decode_position, yield_layers, stream):
+                             rope_positions_ptr, defer_decode_position, yield_layers, stream,
+                             *, ple_consumer=None):
         cfg = self.config
         residual_ptr = self.prefill_residual.ptr
         gdn_conv_row_bytes = (
@@ -13503,6 +13546,8 @@ class Qwen4ExpGGUFResidentModelRunner:
                 invalidate_f16_mirror()
             deferred: list = []
             if layer in cfg.ple_layers:
+                if ple_consumer is not None:
+                    ple_consumer()
                 flush_pending(residual_ptr)
                 layer_prefix = f"layers.{layer}."
                 residual_ptr = run_qwen4_exp_ple(

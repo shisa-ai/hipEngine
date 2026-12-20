@@ -6,6 +6,8 @@ import numpy as np
 from hipengine.kernels.cpu_reference.hy4 import (
     engram_delta, mla_attend, pool_key, rms, rope, select_experts, selected_positions, sigmoid,
 )
+from hipengine.loading.hy4_engram import engram_prefetch_tasks
+from hipengine.loading.row_prefetch import ChunkRowPrefetcher
 import sys
 
 _GPU_ATTENTION = None
@@ -115,31 +117,45 @@ class Hy4Session:
             return self.step(tokens[0], logits=logits)
         self.failed = True
         c, w = self.cfg, self.weights
-        x = np.repeat(np.stack([w.embedding(t) for t in tokens])[:, None, :], c.hc, axis=1)
-        for i in range(c.layers):
+        prefetch = None
+        if len(tokens) > 1 and c.engram.layers:
+            tasks = engram_prefetch_tasks(
+                c.engram, self.engram, c.engram.layers, tokens, history=self.history
+            )
+            prefetch = ChunkRowPrefetcher(tasks, name="hy4-engram-prefetch").start()
+        try:
+            x = np.repeat(np.stack([w.embedding(t) for t in tokens])[:, None, :], c.hc, axis=1)
+            for i in range(c.layers):
+                if check is not None:
+                    check()
+                if i in c.engram.layers:
+                    if prefetch is not None:
+                        valid, selected = prefetch.take(i)
+                    else:
+                        ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
+                        selected = self.engram.read_rows(ids, valid)[valid]
+                    if valid.any():
+                        p = f"blk.{i}.engram_"
+                        eps = float(np.finfo(np.float32).eps)
+                        rows = rms(selected, eps, w.host(p + "lookup_norm.weight"))
+                        kv = w.linear(p + "kv.weight", rows.reshape(len(rows), -1)).reshape(-1, c.hc + 1, c.hidden)
+                        kv += w.host(p + "kv_b.weight")
+                        x[valid] += engram_delta(x[valid], kv, w.host(p + "gate.weight"),
+                                                 w.host(p + "pre_gamma.weight"), w.host(p + "hc_scale.weight"))
+                y, post = self._mix(i, "attn", x)
+                x = x + self._attention_chunk(i, y)[:, None, :] * post[..., None]
+                y, post = self._mix(i, "ffn", x)
+                x = x + self._feedforward(i, y)[:, None, :] * post[..., None]
             if check is not None:
                 check()
-            if i in c.engram.layers:
-                ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
-                if valid.any():
-                    p = f"blk.{i}.engram_"
-                    eps = float(np.finfo(np.float32).eps)
-                    rows = rms(self.engram.read_rows(ids, valid)[valid], eps, w.host(p + "lookup_norm.weight"))
-                    kv = w.linear(p + "kv.weight", rows.reshape(len(rows), -1)).reshape(-1, c.hc + 1, c.hidden)
-                    kv += w.host(p + "kv_b.weight")
-                    x[valid] += engram_delta(x[valid], kv, w.host(p + "gate.weight"),
-                                             w.host(p + "pre_gamma.weight"), w.host(p + "hc_scale.weight"))
-            y, post = self._mix(i, "attn", x)
-            x = x + self._attention_chunk(i, y)[:, None, :] * post[..., None]
-            y, post = self._mix(i, "ffn", x)
-            x = x + self._feedforward(i, y)[:, None, :] * post[..., None]
-        if check is not None:
-            check()
-        result = self._logits(x[-1]) if logits else None
-        self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
-        self.position += len(tokens)
-        self.failed = False
-        return result
+            result = self._logits(x[-1]) if logits else None
+            self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
+            self.position += len(tokens)
+            self.failed = False
+            return result
+        finally:
+            if prefetch is not None:
+                prefetch.close()
 
     def _logits(self, x):
         c, w = self.cfg, self.weights

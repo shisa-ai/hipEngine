@@ -41,6 +41,8 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     rope_tables,
 )
 from hipengine.quant.gguf import GGMLQuantizationType as Q
+from hipengine.loading.hy4_engram import engram_prefetch_tasks
+from hipengine.loading.row_prefetch import ChunkRowPrefetcher
 from hipengine.runtime.hy4_attention import strided_attention
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _expert_pair_map
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
@@ -537,33 +539,44 @@ class Hy4DeviceSession:
         count, pos0 = len(tokens), self.position
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
         hy4_embed_q8_0(self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden, runtime=self.runtime)
-        # Each block's residual is folded into the next gate. `pending` is the
-        # (output, norm) pair of the block whose residual is not applied yet.
-        pending = None
-        for i in range(c.layers):
+        prefetch = None
+        if count > 1 and c.engram.layers:
+            tasks = engram_prefetch_tasks(
+                c.engram, self.engram, c.engram.layers, tokens, history=self.history
+            )
+            prefetch = ChunkRowPrefetcher(tasks, name="hy4-engram-prefetch").start()
+        try:
+            # Each block's residual is folded into the next gate. `pending` is the
+            # (output, norm) pair of the block whose residual is not applied yet.
+            pending = None
+            for i in range(c.layers):
+                if check is not None:
+                    check()
+                if i in c.engram.layers:
+                    if pending is not None:
+                        # Engram reads the streams, so the previous block lands first.
+                        self._residual(count, *pending)
+                        pending = None
+                    prefetched = prefetch.take(i) if prefetch is not None else None
+                    self._engram(i, tokens, count, prefetched=prefetched)
+                self._gate(i, "attn", count, pending)
+                self._attention(i, count, pos0)
+                self._gate(i, "ffn", count, (buf["attn_out"], self._c(i, "post_attention_norm.weight")))
+                self._feedforward(i, count, decode=count == 1 and pos0 >= self._prompt_length)
+                pending = (buf["ffn_out"], self._c(i, "post_ffw_norm.weight"))
             if check is not None:
                 check()
-            if i in c.engram.layers:
-                if pending is not None:
-                    # Engram reads the streams, so the previous block lands first.
-                    self._residual(count, *pending)
-                    pending = None
-                self._engram(i, tokens, count)
-            self._gate(i, "attn", count, pending)
-            self._attention(i, count, pos0)
-            self._gate(i, "ffn", count, (buf["attn_out"], self._c(i, "post_attention_norm.weight")))
-            self._feedforward(i, count, decode=count == 1 and pos0 >= self._prompt_length)
-            pending = (buf["ffn_out"], self._c(i, "post_ffw_norm.weight"))
-        if check is not None:
-            check()
-        if logits:
-            result = self._output(count, pending)
-        else:
-            self._residual(count, *pending)
-            result = None
-        self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
-        self.position += count
-        return result
+            if logits:
+                result = self._output(count, pending)
+            else:
+                self._residual(count, *pending)
+                result = None
+            self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
+            self.position += count
+            return result
+        finally:
+            if prefetch is not None:
+                prefetch.close()
 
     def _residual(self, count, out, norm):
         """x[t, h] += rms(out[t], eps, norm) * post[t, h]."""
@@ -594,13 +607,19 @@ class Hy4DeviceSession:
         runtime.memcpy(logits.ctypes.data, buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
         return logits
 
-    def _engram(self, i, tokens, count):
+    def _engram(self, i, tokens, count, *, prefetched=None):
         c, buf = self.cfg, self._buf
-        ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
-        found = int(valid.sum())
-        if not found:
-            return
-        rows = self.engram.read_rows(ids, valid)[valid]
+        if prefetched is None:
+            ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
+            found = int(valid.sum())
+            if not found:
+                return
+            rows = self.engram.read_rows(ids, valid)[valid]
+        else:
+            valid, rows = prefetched
+            found = int(valid.sum())
+            if not found:
+                return
         self._stage(rows, buf["eng_rows"])
         self._stage(np.flatnonzero(valid).astype(np.int32), buf["eng_token"])
         width, columns = c.engram.width, c.engram.columns

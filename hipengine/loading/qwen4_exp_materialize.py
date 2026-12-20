@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import mmap
 import os
 import resource
+from threading import Lock
 import time
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -617,11 +618,24 @@ class Qwen4ExpPLEMMapTable:
             )
         started = time.perf_counter_ns() if self._telemetry is not None else 0
         before_faults = resource.getrusage(resource.RUSAGE_SELF) if started else None
-        selected = np.asarray(self._raw[indices])
-        # Advanced indexing already owns the selected rows; the decoder
-        # returns float32. Do not copy the whole prompt again before staging.
-        values = dequantize_gguf_data(selected, self.tensor.ggml_type)
-        values = values.reshape(indices.size, self.row_width)
+        # Decode gathers one row; prefill chunks often repeat n-grams. Gather
+        # and dequantize each distinct row once, then restore the exact order.
+        if indices.size > 16:
+            unique, inverse = np.unique(indices, return_inverse=True)
+            if unique.size != indices.size:
+                selected = np.asarray(self._raw[unique])
+                values = dequantize_gguf_data(selected, self.tensor.ggml_type)
+                values = values.reshape(unique.size, self.row_width)[inverse]
+            else:
+                selected = np.asarray(self._raw[indices])
+                values = dequantize_gguf_data(selected, self.tensor.ggml_type)
+                values = values.reshape(indices.size, self.row_width)
+        else:
+            selected = np.asarray(self._raw[indices])
+            # Advanced indexing already owns the selected rows; the decoder
+            # returns float32. Do not copy the whole prompt again before staging.
+            values = dequantize_gguf_data(selected, self.tensor.ggml_type)
+            values = values.reshape(indices.size, self.row_width)
         self.rows_gathered += int(indices.size)
         if self._telemetry is not None:
             row_bytes = int(self.tensor.byte_shape[1])
@@ -857,6 +871,7 @@ class Qwen4ExpPLEStagingRing:
         self._registered_ptrs = registered_ptrs
         self._active = 0
         self._closed = False
+        self._lock = Lock()
 
     @classmethod
     def create(
@@ -900,35 +915,37 @@ class Qwen4ExpPLEStagingRing:
         return bool(self._registered_ptrs) and not self._closed
 
     def stage(self, row_indices: Any) -> np.ndarray:
-        if self._closed:
-            raise RuntimeError("PLE staging ring is closed")
-        indices = np.asarray(row_indices, dtype=np.int64)
-        if indices.ndim != 1:
-            raise ValueError("row_indices must have shape [rows]")
-        if indices.size > self.row_capacity:
-            raise ValueError("PLE row request exceeds staging capacity")
-        buffer = self._buffers[self._active]
-        values = self.table.gather_rows(indices)
-        started = time.perf_counter_ns() if self.table._telemetry is not None else 0
-        np.copyto(buffer[: indices.size], values)
-        if started:
-            self.table._record_stage_copy(time.perf_counter_ns() - started)
-        result = buffer[: indices.size]
-        self._active = 1 - self._active
-        return result
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PLE staging ring is closed")
+            indices = np.asarray(row_indices, dtype=np.int64)
+            if indices.ndim != 1:
+                raise ValueError("row_indices must have shape [rows]")
+            if indices.size > self.row_capacity:
+                raise ValueError("PLE row request exceeds staging capacity")
+            buffer = self._buffers[self._active]
+            values = self.table.gather_rows(indices)
+            started = time.perf_counter_ns() if self.table._telemetry is not None else 0
+            np.copyto(buffer[: indices.size], values)
+            if started:
+                self.table._record_stage_copy(time.perf_counter_ns() - started)
+            result = buffer[: indices.size]
+            self._active = 1 - self._active
+            return result
 
     def record_h2d(self, *, nbytes: int, wall_ns: int) -> None:
         self.table.record_h2d(nbytes=nbytes, wall_ns=wall_ns)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        if self.runtime is not None:
-            for ptr in reversed(self._registered_ptrs):
-                self.runtime.host_unregister(ptr)
-        self._registered_ptrs = ()
-        self._buffers = ()  # type: ignore[assignment]
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            if self.runtime is not None:
+                for ptr in reversed(self._registered_ptrs):
+                    self.runtime.host_unregister(ptr)
+            self._registered_ptrs = ()
+            self._buffers = ()  # type: ignore[assignment]
+            self._closed = True
 
 
 __all__ = [

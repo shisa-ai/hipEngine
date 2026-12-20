@@ -133,6 +133,37 @@ class EngramLayout:
         return ids.reshape(len(current), self.columns), valid
 
 
+def engram_prefetch_tasks(
+    layout: EngramLayout,
+    reader: Any,
+    layers: Sequence[int],
+    tokens: Sequence[int],
+    *,
+    history: Sequence[int] = (),
+) -> list[tuple[int, Any]]:
+    """Build layer-ordered Engram row-gather tasks for one prefill chunk.
+
+    Row IDs depend only on token IDs and history, so all layers' hashes are
+    computed up front and one helper thread can read the rows in layer order.
+    The returned callbacks yield ``(valid_mask, valid_rows)``; empty layers
+    avoid touching the reader.
+    """
+
+    tasks: list[tuple[int, Any]] = []
+    width, columns = layout.width, layout.columns
+    for layer in layers:
+        ids, valid = layout.hash_rows(layer, tokens, history=history)
+        valid = np.asarray(valid, dtype=bool)
+
+        def gather(ids: np.ndarray = ids, valid: np.ndarray = valid):
+            if not valid.any():
+                return valid, np.empty((0, columns, width), dtype=np.float32)
+            return valid, reader.read_rows(ids, valid)[valid]
+
+        tasks.append((int(layer), gather))
+    return tasks
+
+
 class EngramRowReader:
     """Read only the unique selected rows, without mapping or copying the table.
 

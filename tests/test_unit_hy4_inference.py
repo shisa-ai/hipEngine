@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -640,8 +641,11 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state(monkeypatch
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
                               routed_tail=routed_tail, decode_routed_experts=decode_routed_experts)
     requested = []
+    read_threads = []
+    main_thread = threading.get_ident()
 
     def read_rows(ids, valid):
+        read_threads.append(threading.get_ident())
         requested.extend(tuple(int(v) for v in pair) for pair in ids[valid])
         return dense['per_layer_token_embd.weight'][ids] * valid[:, None, None]
 
@@ -651,10 +655,16 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state(monkeypatch
     expected = [serial.step(t) for t in tokens]
     expected_rows = sorted(requested)
     requested.clear()
+    read_threads.clear()
     batch_projections.clear()
     chunked = Hy4Session(cfg, weights, engram, 16, prompt_length=9)
     for first, end in ((0, 2), (2, 5), (5, 8), (8, 9)):
         np.testing.assert_array_equal(chunked.prefill_chunk(tokens[first:end]), expected[end - 1])
+    assert any(thread != main_thread for thread in read_threads), "chunk prefill did not use helper prefetch"
+    assert not [
+        thread for thread in threading.enumerate()
+        if thread.name == "hy4-engram-prefetch" and thread.is_alive()
+    ]
     assert not routed_input_groups
     np.testing.assert_array_equal(chunked.step(tokens[9]), expected[9])
     np.testing.assert_array_equal(chunked.step(tokens[10]), expected[10])

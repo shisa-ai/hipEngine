@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from hipengine.loading.gguf import GGUFFormatError, scan_gguf
-from hipengine.loading.hy4_engram import EngramLayout, EngramRowReader
+from hipengine.loading.hy4_engram import EngramLayout, EngramRowReader, engram_prefetch_tasks
 
 
 PREFIX = "hy_v4_flash."
@@ -128,3 +128,28 @@ def test_engram_rejects_wrong_table_geometry_before_open(tmp_path):
     cfg = EngramLayout.from_metadata(metadata())
     with pytest.raises(GGUFFormatError, match="shape"):
         EngramRowReader(info.path, info.tensors[0], cfg)
+
+
+def test_engram_prefetch_tasks_are_layer_ordered_and_skip_empty_layers(tmp_path):
+    info = scan_gguf(_gguf_row_fixture(tmp_path / "table.gguf"))
+    cfg = EngramLayout.from_metadata(metadata())
+    with EngramRowReader(info.path, info.tensors[0], cfg) as table:
+        tasks = engram_prefetch_tasks(cfg, table, cfg.layers, [1, 2, 4])
+        assert [layer for layer, _ in tasks] == [1, 4]
+        valid1, rows1 = tasks[0][1]()
+        valid4, rows4 = tasks[1][1]()
+        ids1, expected_valid1 = cfg.hash_rows(1, [1, 2, 4])
+        ids4, expected_valid4 = cfg.hash_rows(4, [1, 2, 4])
+        np.testing.assert_array_equal(valid1, expected_valid1)
+        np.testing.assert_array_equal(valid4, expected_valid4)
+        np.testing.assert_array_equal(
+            rows1, table.read_rows(ids1, expected_valid1)[expected_valid1]
+        )
+        np.testing.assert_array_equal(
+            rows4, table.read_rows(ids4, expected_valid4)[expected_valid4]
+        )
+        empty = engram_prefetch_tasks(cfg, table, cfg.layers, [3, 3, 3])
+        for layer, gather in empty:
+            valid, rows = gather()
+            assert not valid.any()
+            assert rows.shape == (0, cfg.columns, cfg.width)
