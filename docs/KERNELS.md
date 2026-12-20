@@ -1005,6 +1005,21 @@ of the F16-rounded operands at 2e-5 of the output scale, and against the
 unrounded product at 2e-3 relative). Evidence:
 `benchmarks/results/2026-10-13-qwen4exp-fast-indexer-f16-gemm/README.md`.
 
+### Narrow-output FP16 WMMA owner
+
+`hipengine/core/projection_sizing.py` owns the shape/device decision for
+library-backed FP16 projections: `plan_fp16_projection` selects
+`dense_gemv_out_fp16_wmma` for narrow outputs (`<= 64` columns, K aligned to
+16 and at least 256, 16x16 tile grid `<= 256` blocks, whole-K) and keeps
+rocBLAS otherwise. The WMMA kernel computes 16x16 tiles with F32 accumulation
+and is bit-identical to standard rocBLAS dispatch for the measured narrow
+shapes (K 2560/4096, N 32/48, rows 17-2048) while filling more of the 40-CU
+gfx1151 device; EVIE fp16 GDN a/b projections use it. `plan_split_k` records
+the per-architecture wave target (2 blocks per CU, minimum 4096 K per split,
+even aligned chunks) for future split-K owners; split-K itself is not selected
+because it changes summation order. Tests: `tests/test_unit_projection_sizing.py`,
+`tests/test_gpu_dense_gemv_wmma.py`.
+
 ## Narrow-output FP32 GEMM
 
 `linear/narrow_f32_gemm.{hip,py}` registers `dense_gemv/f32/narrow_f32_f32_out`
