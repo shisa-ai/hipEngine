@@ -30844,6 +30844,19 @@ def _gguf_prefill_scratch_liveness_disabled_fields(
     backend = getattr(runner, "backend", None)
     if cfg is None or not isinstance(backend, str):
         return None
+    # Owner-bound F32 verifier arithmetic uses the dedicated post_norm_f32 and
+    # MoE F32 intermediate/output planes that the compact liveness layout omits.
+    # Keep the same dedicated fallback as ambient verify diagnostics.
+    if any(
+        bool(getattr(runner, name, False))
+        for name in (
+            "verify_f32_residual",
+            "verify_f32_post_norm",
+            "target_verify_f32_residual",
+            "target_verify_f32_post_norm",
+        )
+    ):
+        return None
     is_moe = bool(getattr(cfg, "is_moe", False))
     if is_moe:
         try:

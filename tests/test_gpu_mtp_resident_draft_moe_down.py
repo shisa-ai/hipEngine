@@ -7,7 +7,7 @@ separate shared-gate combine.  ``apply_moe_down_combine`` replaces that with the
 verifier's proven device-resident sequence:
 
     silu_mul_separate_out_bf16            (one launch over all top_k)
-    gguf_q5_k_selected_gemv_bf16_bf16_out (one selected-down GEMV, raw Q5_K)
+    gguf_q5_k/q6_k/q4_k_selected_gemv_bf16_bf16_out (one selected-down GEMV)
     weighted_sum_shared_gate_combine_residual_out_bf16_f32w (one combine)
 
 This test pins the numerics of that sequence against a NumPy/cpu-reference oracle
@@ -24,7 +24,11 @@ import pytest
 
 from hipengine.kernels.cpu_reference import gguf_quant_gemv
 from hipengine.quant.gguf import GGMLQuantizationType
-from tests._gguf_synthetic_weights import make_q5_k_weight
+from tests._gguf_synthetic_weights import (
+    make_q4_k_weight,
+    make_q5_k_weight,
+    make_q6_k_weight,
+)
 
 
 def _hip_available() -> bool:
@@ -57,7 +61,19 @@ def _silu(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-x))
 
 
-def test_apply_moe_down_combine_matches_cpu_reference() -> None:
+@pytest.mark.parametrize(
+    "down_qtype,make_down_weight,fused",
+    [
+        (GGMLQuantizationType.Q5_K, make_q5_k_weight, False),
+        (GGMLQuantizationType.Q5_K, make_q5_k_weight, True),
+        (GGMLQuantizationType.Q6_K, make_q6_k_weight, False),
+        (GGMLQuantizationType.Q6_K, make_q6_k_weight, True),
+        (GGMLQuantizationType.Q4_K, make_q4_k_weight, False),
+    ],
+)
+def test_apply_moe_down_combine_matches_cpu_reference(
+    down_qtype: GGMLQuantizationType, make_down_weight, fused: bool
+) -> None:
     from hipengine.core.memory import (
         copy_device_to_host,
         copy_host_to_device,
@@ -69,6 +85,7 @@ def test_apply_moe_down_combine_matches_cpu_reference() -> None:
     from hipengine.kernels.hip_gfx1100.fused.paro_combine import build_paro_combine
     from hipengine.kernels.hip_gfx1100.fused.paro_silu import build_paro_silu
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import build_gguf_q4_k_gemv
     from hipengine.speculative.mtp_resident_draft import apply_moe_down_combine
 
     rng = np.random.default_rng(20260628)
@@ -82,7 +99,7 @@ def test_apply_moe_down_combine_matches_cpu_reference() -> None:
     selected = np.array([3, 1], dtype=np.int64)
     routing = rng.uniform(0.1, 1.0, size=top_k).astype(np.float32)
     down_exps = np.stack(
-        [make_q5_k_weight(hidden, inter) for _ in range(num_experts)], axis=0
+        [make_down_weight(hidden, inter) for _ in range(num_experts)], axis=0
     )  # [E, hidden, bytes]
     shared_out = rng.standard_normal(hidden).astype(np.float32)
     shared_gate_logit = rng.standard_normal(1).astype(np.float32)
@@ -95,7 +112,7 @@ def test_apply_moe_down_combine_matches_cpu_reference() -> None:
     down_bf = np.empty((top_k, hidden), dtype=np.float32)
     for k in range(top_k):
         row = gguf_quant_gemv(
-            inter_ref[k : k + 1], down_exps[int(selected[k])], GGMLQuantizationType.Q5_K
+            inter_ref[k : k + 1], down_exps[int(selected[k])], down_qtype
         )[0]
         down_bf[k] = _bf16_round(row)
     acc = _bf16_round((down_bf * routing[:, None]).sum(axis=0))
@@ -107,6 +124,7 @@ def test_apply_moe_down_combine_matches_cpu_reference() -> None:
     # ---- device path ----
     silu_lib = build_paro_silu(load=True)
     k_lib = build_gguf_k_gemv(load=True)
+    q4_lib = build_gguf_q4_k_gemv(load=True)
     combine_lib = build_paro_combine(load=True)
     cast_lib = build_cast(load=True)
 
@@ -160,6 +178,9 @@ def test_apply_moe_down_combine_matches_cpu_reference() -> None:
             k_lib=k_lib,
             combine_lib=combine_lib,
             cast_lib=cast_lib,
+            q4_lib=q4_lib,
+            selected_silu_down_fused=fused,
+            down_exps_qtype=down_qtype,
         )
 
         out_dev = np.empty(hidden, dtype=np.float32)

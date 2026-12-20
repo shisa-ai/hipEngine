@@ -40,3 +40,48 @@ def test_constructor_ignores_retired_env_and_keeps_explicit_chain(monkeypatch, s
     )
     assert runner._device_chain_enabled is bool(explicit)
     assert warmed == ([runner] if prewarm and explicit else [])
+
+
+def _resident_runner_with_qtypes(qtypes):
+    from hipengine.quant.gguf import GGMLQuantizationType
+
+    runner = object.__new__(draft.Qwen35GGUFResidentMTPDraftRunner)
+    runner.weights = {
+        name: (np.zeros(1, dtype=np.uint8), GGMLQuantizationType(qtype), None)
+        for name, qtype in qtypes.items()
+    }
+    return runner
+
+
+def _ornith_mtp_qtypes():
+    from hipengine.quant.gguf import GGMLQuantizationType
+
+    return {
+        "blk.40.nextn.eh_proj.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.attn_q.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.attn_k.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.attn_v.weight": GGMLQuantizationType.Q6_K,
+        "blk.40.attn_output.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.ffn_gate_exps.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.ffn_up_exps.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.ffn_down_exps.weight": GGMLQuantizationType.Q6_K,
+        "blk.40.ffn_gate_shexp.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.ffn_up_shexp.weight": GGMLQuantizationType.Q4_K,
+        "blk.40.ffn_down_shexp.weight": GGMLQuantizationType.Q6_K,
+        "output.weight": GGMLQuantizationType.Q6_K,
+    }
+
+
+def test_check_real_model_qtypes_accepts_ornith_mtp_mix():
+    runner = _resident_runner_with_qtypes(_ornith_mtp_qtypes())
+    runner._check_real_model_qtypes()
+
+
+def test_check_real_model_qtypes_rejects_unsupported_dense_projection():
+    from hipengine.quant.gguf import GGMLQuantizationType
+
+    qtypes = _ornith_mtp_qtypes()
+    qtypes["blk.40.attn_v.weight"] = GGMLQuantizationType.Q5_0
+    runner = _resident_runner_with_qtypes(qtypes)
+    with pytest.raises(NotImplementedError, match="blk.40.attn_v.weight"):
+        runner._check_real_model_qtypes()
