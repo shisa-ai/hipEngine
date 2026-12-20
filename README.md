@@ -50,7 +50,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF `UD-Q4_K_XL` | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF `Q4_K_M` | `gfx1151` |
 | [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | BF16 + MXFP4 safetensors | `gfx1151` |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | `gfx1151` |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | `gfx1100`, `gfx1151` |
 
 For images, [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer need separate
 vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
@@ -105,13 +105,23 @@ context** is a capacity limit, not a full-length prefill.
 
 ### Radeon Pro W7900 — 48 GB (`gfx1100`)
 
+Except for Laguna and Gemma MTP, these runs use 512 input tokens and 128
+decode steps.
+
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **2852.3** | **115.6** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2924.5** | **95.0** | 122.7 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` (BF16 KV) | **898.6** | **30.8** | 39.7 |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3805.6** | **75.8** | **120.2** |
-| Inkling 2 Mini (8K) | GGUF `UD-Q4_K_M` | — | 50.52 | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2444.8** | **101.4** | 117.4 |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2831.9** | **98.2** | 124.7 |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1086.3** | **88.5** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2004.7** | **90.0** | — |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **528.6** | **29.1** | 51.2 |
+| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **644.4** | **26.9** | 44.0 |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3803.3** | **55.2** | **120.2** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1125.3** | **35.5** | — |
+| Muse Glimmer 1.5 30B | Native INT4 | **996.5** | **31.8** | — |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1091.6** | **88.8** | 105.8 |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1502.9** | **53.2** | — |
+| Maple-Preview | 2-bit MLX | **1374.7** | **57.2** | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)

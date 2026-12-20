@@ -1,3 +1,9 @@
+- **2026-12-20** — [W7900 single-request refresh](results/2026-12-20-gfx1100-release/README.md), 512 inputs and 128 decode steps. Displayed prefill / decode tok/s, not paired speedups:
+  - Qwen3.6-35B-A3B `UD-Q4_K_M`: 2924.5 / 95.0 → 2004.7 / 90.0 (−31.5% / −5.3%). The local GGUF lacks the draft block for the older 122.7 MTP result.
+  - Qwen3.8-27B `Q4_K_M`: 898.6 / 30.8 → 528.6 / 29.1 (−41.2% / −5.5%); MTP 39.7 → 51.2 (+29.0%). Added `UD-Q4_K_M`.
+  - Gemma 4 `UD-Q4_K_XL`: 3805.6 / 75.8 → 3803.3 / 55.2 (−0.1% / −27.2%). Inkling 2 Mini `UD-Q4_K_M`: 8K HTTP decode 50.52 → 512-token API decode 53.2 (+5.3%).
+  - Qwen3.6-35B-A3B ParoQuant W4: 2852.3 / 115.6 → 2444.8 / 101.4 (−14.3% / −12.3%) with per-segment attention; MTP 117.4.
+  - Added Qwen4 `UD-Q4_K_XL`, Qwen3.6 and Ornith `Q4_K_M`, Muse Glimmer 1.5 `UD-Q4_K_XL` and INT4, Maple 2-bit and four Qwen3.5 0.8B quants.
 - **2026-12-20** — Qwen3.6-35B-A3B ParoQuant W4, Radeon 8060S, 512 inputs and 128 decode steps: [updated release measurements](results/2026-12-20-gfx1151-release/rates.json) replace 962.3 / 64.4 with 1675.7 / 68.8 tok/s prefill / decode (+74.1% / +6.8%). The separate October MTP result is unchanged.
 - **2026-12-20** — [Radeon 8060S release measurements](results/2026-12-20-gfx1151-release/README.md), single-request `generate_detailed`, 512 inputs and 128 decode steps. Previous → refreshed prefill / decode in tok/s (changes in displayed benchmarks, **not** paired speedups; hosts, prompts and timing boundaries differ):
   - Qwen3.6-35B-A3B `UD-Q4_K_M`: 1418.1 / 56.7 → 1818.6 / 60.8 (+28.2% / +7.3%); ParoQuant W4: 1200.9 / 66.4 → 962.3 / 64.4 (−19.9% / −3.1%).

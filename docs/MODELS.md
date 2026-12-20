@@ -42,7 +42,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
 | Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` or packed INT4; use the matching DFlash2 assistant | Text and opt-in `dflash` on W7900 | GGUF text, images and opt-in `dflash`; packed text path cross-compiled only | — | [Setup](API.md#muse-glimmer-15) |
 | Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
-| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | — | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | Text generation and MTP | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
 | Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |

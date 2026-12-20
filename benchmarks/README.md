@@ -2,6 +2,8 @@
 
 Last updated: **2026-12-20 UTC**
 
+[W7900 release measurements, Qwen3.5 0.8B rates and reproduction steps](results/2026-12-20-gfx1100-release/README.md)
+
 ## Strix Halo release measurements
 
 The [Strix Halo table](#strix-halo--radeon-8060s--120-gb-gfx1151) reports
@@ -59,18 +61,7 @@ Separate warm traces on two of those prompts attributed 403–404 ms of the 599�
 
 ## Inkling 2 Mini decode — Radeon Pro W7900
 
-On `epyc` (`gfx1100`), hipEngine `425d533a4` decoded faster in all 24 pairs against llama.cpp HIP `e1d0e16`. Both served the same mainline `UD-Q4_K_M` file. hipEngine used production auto KV (FP16 prompt tiles on eight banks from 8K, FP32 elsewhere). llama.cpp used FP16 KV.
-
-| Prompt tokens | hipEngine HTTP (tok/s) | llama.cpp HTTP (tok/s) | Median paired difference |
-| ---: | ---: | ---: | ---: |
-| 47 | 53.75 | 49.97 | +7.42% |
-| 575 | 52.51 | 49.54 | +5.98% |
-| 2,057 | 51.88 | 48.77 | +6.39% |
-| 8,192 | 50.52 | 47.76 | +5.79% |
-| 16,384 | 49.07 | 46.53 | +5.54% |
-| 32,768 | 46.50 | 44.20 | +5.33% |
-
-One warmup, then four alternating pairs per depth. Median rates cover 127 intervals after first text, with 128 greedy outputs, no prefix reuse and no drafting. Each engine reproduced its own IDs. Only the 16,384 row matched across engines. At 32,768 they differed from the first token.
+On `epyc`, Inkling `UD-Q4_K_M` at 8K decoded at 50.52 tok/s over HTTP versus 47.76 for llama.cpp HIP. [All six prompt lengths and settings](results/2026-12-20-gfx1100-release/README.md#inkling-http-decode).
 [Commands, ranges and quality checks](results/2026-12-14-w7900-inkling2-long-decode.json) ·
 [First text and total time](../docs/campaigns/INKLING2-LONG-CONTEXT.md#h-long-decode-results-on-epyc).
 
@@ -717,13 +708,23 @@ context** is a capacity limit, not a full-length prefill.
 
 ### Radeon Pro W7900 — 48 GB (`gfx1100`)
 
+Except for Laguna and Gemma MTP, these runs use 512 input tokens and 128
+decode steps.
+
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B | ParoQuant W4 | **2852.3** | **115.6** | — |
-| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2924.5** | **95.0** | 122.7 |
-| Qwen3.8-27B Dense | GGUF `Q4_K_M` (BF16 KV) | **898.6** | **30.8** | 39.7 |
-| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3805.6** | **75.8** | **120.2** |
-| Inkling 2 Mini (8K) | GGUF `UD-Q4_K_M` | — | 50.52 | — |
+| Qwen3.6-35B-A3B | ParoQuant W4 (per-segment attention) | **2444.8** | **101.4** | 117.4 |
+| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | **2831.9** | **98.2** | 124.7 |
+| Qwen3.6-35B-A3B | GGUF `Q4_K_M` | **1086.3** | **88.5** | — |
+| Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2004.7** | **90.0** | — |
+| Qwen3.8-27B Dense | GGUF `Q4_K_M` | **528.6** | **29.1** | 51.2 |
+| Qwen3.8-27B Dense | GGUF `UD-Q4_K_M` | **644.4** | **26.9** | 44.0 |
+| Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3803.3** | **55.2** | **120.2** |
+| Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` | **1125.3** | **35.5** | — |
+| Muse Glimmer 1.5 30B | Native INT4 | **996.5** | **31.8** | — |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | **1091.6** | **88.8** | 105.8 |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` | **1502.9** | **53.2** | — |
+| Maple-Preview | 2-bit MLX | **1374.7** | **57.2** | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
