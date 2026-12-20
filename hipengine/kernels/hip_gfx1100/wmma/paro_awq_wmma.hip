@@ -154,7 +154,8 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   for (int64_t g = 0; g < groups; g++) {
     float sc_f = 0.f;
     int zp_int = 0;
-    if (out_col < local_out_features) {
+    // Four-wave launches have complete 64-column blocks in both projections.
+    if (waves == 4 || out_col < local_out_features) {
       sc_f = scalar_to_float(expert_sc[g * local_out_features + out_col]);
       const uint32_t pz = static_cast<uint32_t>(expert_qz[g * local_out_packed + out_pack]);
       zp_int = static_cast<int>((pz >> shift) & 0xF);
@@ -192,11 +193,13 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
           for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
         }
         half16_t b_reg;
-        if (out_col < local_out_features) {
+        if (waves == 4 || out_col < local_out_features) {
           const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
+          uint32_t words[16];
+          if constexpr (waves == 4) __builtin_memcpy(words, qw_ptr, sizeof(words));
 #pragma unroll
           for (int i = 0; i < 16; i++) {
-            const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
+            const uint32_t pw = waves == 4 ? words[i] : static_cast<uint32_t>(qw_ptr[i]);
             const int w_int = static_cast<int>((pw >> shift) & 0xF);
             b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
           }
