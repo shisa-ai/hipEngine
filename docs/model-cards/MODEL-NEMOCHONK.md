@@ -12,7 +12,8 @@ text decoder and checkpoint MTP head from the original safetensors layout:
 BF16 trunk weights plus MXFP4 routed-expert banks, with no GGUF conversion and
 no torch import on the generation path. The default generator additionally
 keeps per-output-channel symmetric INT8 copies of the dense BF16 projections
-(target and MTP; embed, LM head and router gate stay BF16) for decode-batch and
+(target and MTP; embed and LM head stay BF16; router-gate decode rows <= 8 use
+packed Q8 G32 with BF16 prefill) for decode-batch and
 exact-verification rows (rowtile4/8/16, with 16-row chunks above sixteen rows),
 while multi-token prefill above four rows and the direct-generator `strict`
 profile use the BF16 trunk. The default serving runner owns up to eight

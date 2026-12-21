@@ -45,10 +45,10 @@ def nemochonk_lowp_gemv(
     library: ctypes.CDLL | None = None,
     runtime=None,
 ) -> None:
-    """Launch a Q4/Q5/Q6 G32 BF16-input GEMV (BF16 or FP32 output)."""
+    """Launch a Q4/Q5/Q6/Q8 G32 BF16-input GEMV (BF16 or FP32 output)."""
 
-    if bits not in (4, 5, 6):
-        raise ValueError("bits must be 4, 5, or 6")
+    if bits not in (4, 5, 6, 8):
+        raise ValueError("bits must be 4, 5, 6, or 8")
     if rows <= 0:
         raise ValueError("rows must be positive")
     if in_features <= 0 or out_features <= 0:
@@ -97,10 +97,10 @@ def nemochonk_pack_g32(
     library: ctypes.CDLL | None = None,
     runtime=None,
 ) -> None:
-    """Pack a BF16 source chunk into Q4/Q5/Q6 G32 on the GPU."""
+    """Pack a BF16 source chunk into Q4/Q5/Q6/Q8 G32 on the GPU."""
 
-    if bits not in (4, 5, 6):
-        raise ValueError("bits must be 4, 5, or 6")
+    if bits not in (4, 5, 6, 8):
+        raise ValueError("bits must be 4, 5, 6, or 8")
     if rows <= 0 or cols <= 0:
         raise ValueError("rows and cols must be positive")
     if rows % 32 != 0:

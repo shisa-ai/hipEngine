@@ -4,10 +4,10 @@ The packed layouts follow the Crucible NemoChonk G32/G64 formats
 (Apache-2.0, ``engine/model/nemochonk/kernels/{g32.h,g64.h}`` at
 ``v0.51.3``/``b8d0cec``), adapted to hipEngine's BF16 activation contract:
 
-* Q4/Q5/Q6 G32: one signed BF16 scale per 32 weights, codes stored in the
-  32-row x 128-column ``LowOffset`` panel layout.  The low four bits of each
-  code live in the first ``rows*cols/2`` bytes; Q5/Q6 add the high-bit plane
-  immediately after it.
+* Q4/Q5/Q6/Q8 G32: one signed BF16 scale per 32 weights, codes stored in
+  the 32-row x 128-column ``LowOffset`` panel layout.  The low four bits of
+  each code live in the first ``rows*cols/2`` bytes; Q5/Q6/Q8 add the
+  high-bit plane immediately after it.
 * Q8 G64: one BF16 scale per 64 weights, row-major int8 codes.
 
 The packers are deterministic and torch-free.  They are only used at load
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-G32_BITS = (4, 5, 6)
+G32_BITS = (4, 5, 6, 8)
 G64_BITS = 8
 
 
@@ -94,7 +94,7 @@ def _check_matrix(weight: object, *, bits: int, group_size: int) -> np.ndarray:
 
 
 def pack_g32(weight: object, bits: int) -> PackedLowp:
-    """Pack a [rows, cols] BF16/FP32 matrix into Q4/Q5/Q6 G32.
+    """Pack a [rows, cols] BF16/FP32 matrix into Q4/Q5/Q6/Q8 G32.
 
     The scale fit matches Crucible's ``PackLowGroups``: nine candidate scales
     seeded from the signed peak, least-squares refit on the rounded codes,
@@ -167,8 +167,14 @@ def pack_g32(weight: object, bits: int) -> PackedLowp:
         code_bytes = np.ascontiguousarray(
             np.concatenate((low_bytes.reshape(-1), extra_bytes))
         )
-    else:
+    elif bits == 6:
         extra_words = ((word >> np.uint64(32)) & np.uint64(0xFFFF)).astype("<u2")
+        extra_bytes = extra_words.view(np.uint8).reshape(-1)
+        code_bytes = np.ascontiguousarray(
+            np.concatenate((low_bytes.reshape(-1), extra_bytes))
+        )
+    else:
+        extra_words = (word >> np.uint64(32)).astype("<u4")
         extra_bytes = extra_words.view(np.uint8).reshape(-1)
         code_bytes = np.ascontiguousarray(
             np.concatenate((low_bytes.reshape(-1), extra_bytes))
@@ -209,10 +215,15 @@ def dequantize_g32(packed: PackedLowp) -> np.ndarray:
             if extra.size != groups:
                 raise ValueError("Q5 extra plane has the wrong size")
             word |= extra.astype(np.uint64) << np.uint64(32)
-        else:
+        elif packed.bits == 6:
             if extra.size != groups * 2:
                 raise ValueError("Q6 extra plane has the wrong size")
             extra_words = extra.view("<u2").astype(np.uint64)
+            word |= extra_words << np.uint64(32)
+        else:
+            if extra.size != groups * 4:
+                raise ValueError("Q8 extra plane has the wrong size")
+            extra_words = extra.view("<u4").astype(np.uint64)
             word |= extra_words << np.uint64(32)
     mask = np.uint64((1 << packed.bits) - 1)
     sign = np.int64(1 << (packed.bits - 1))

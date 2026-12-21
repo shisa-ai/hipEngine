@@ -31,7 +31,7 @@ def _bf16_float(bits: np.ndarray) -> np.ndarray:
     return bf16_bits_to_float32(bits)
 
 
-@pytest.mark.parametrize("bits", [4, 5, 6])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_pack_g32_roundtrip_and_panel_layout(bits: int) -> None:
     from hipengine.quant.nemochonk_lowp import dequantize_g32, pack_g32
 
@@ -43,10 +43,10 @@ def test_pack_g32_roundtrip_and_panel_layout(bits: int) -> None:
     decoded = dequantize_g32(packed)
     error = float(np.linalg.norm(decoded - weight) / np.linalg.norm(weight))
     # Q4/Q5/Q6 with a fitted per-32 scale: allow the expected quantization floor.
-    assert error < {4: 0.22, 5: 0.13, 6: 0.08}[bits]
+    assert error < {4: 0.22, 5: 0.13, 6: 0.08, 8: 0.02}[bits]
 
 
-@pytest.mark.parametrize("bits", [4, 5, 6])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_gpu_pack_g32_dequant_matches_cpu(bits: int) -> None:
     from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
     from hipengine.kernels.hip_gfx1151.nemochonk_lowp import nemochonk_pack_g32
@@ -180,6 +180,51 @@ def test_gpu_lowp_gemv_and_prefill_match_dequantized(
         assert np.isfinite(got).all()
         assert rel <= 4.0e-3, f"bits={bits} rows={rows} rel_l2={rel}"
         assert float(np.max(np.abs(got - expected))) <= 0.08
+    finally:
+        for ptr in buffers:
+            runtime.free(ptr)
+
+
+@pytest.mark.parametrize("rows", [1, 3, 8])
+def test_gpu_lowp_gemv_q8_f32_matches_dequantized(rows: int) -> None:
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.nemochonk_lowp import nemochonk_lowp_gemv
+    from hipengine.quant.nemochonk_lowp import dequantize_g32, pack_g32
+
+    rng = np.random.default_rng(4321 + rows)
+    n, k = 128, 256
+    weight = rng.normal(0.0, 0.4, size=(n, k)).astype(np.float32)
+    packed = pack_g32(weight, 8)
+    decoded = dequantize_g32(packed)
+    x = _bf16_float(_bf16_bits(rng.normal(0.0, 0.5, size=(rows, k)).astype(np.float32)))
+    expected = x @ decoded.T
+    runtime = get_hip_runtime()
+    buffers = []
+    try:
+        x_bits = _bf16_bits(x)
+        x_ptr = runtime.malloc(x_bits.nbytes)
+        buffers.append(x_ptr)
+        runtime.memcpy(x_ptr, x_bits.ctypes.data, x_bits.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        codes_ptr = runtime.malloc(packed.codes.nbytes)
+        buffers.append(codes_ptr)
+        runtime.memcpy(
+            codes_ptr, packed.codes.ctypes.data, packed.codes.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        scales_ptr = runtime.malloc(packed.scales.nbytes)
+        buffers.append(scales_ptr)
+        runtime.memcpy(
+            scales_ptr, packed.scales.ctypes.data, packed.scales.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        out_ptr = runtime.malloc(rows * n * 4)
+        buffers.append(out_ptr)
+        nemochonk_lowp_gemv(
+            x_ptr, codes_ptr, scales_ptr, out_ptr, rows, k, n,
+            bits=8, out_f32=True, runtime=runtime,
+        )
+        runtime.stream_synchronize(0)
+        got = np.zeros((rows, n), dtype=np.float32)
+        runtime.memcpy(got.ctypes.data, out_ptr, got.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        np.testing.assert_allclose(got, expected, rtol=1e-4, atol=1e-4)
     finally:
         for ptr in buffers:
             runtime.free(ptr)

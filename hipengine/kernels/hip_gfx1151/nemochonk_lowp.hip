@@ -1,4 +1,4 @@
-// NemoChonk low-bit packed dense GEMV (Q4/Q5/Q6 G32) for gfx1151.
+// NemoChonk low-bit packed dense GEMV (Q4/Q5/Q6/Q8 G32) for gfx1151.
 //
 // Layout and code unpacking follow Crucible's NemoChonk G32 format
 // (Apache-2.0, engine/model/nemochonk/kernels/g32.h at v0.51.3/b8d0cec),
@@ -112,17 +112,25 @@ __global__ void __launch_bounds__(128) nemochonk_lowp_gemv_kernel(
       const unsigned idx = pos / 16u;
       const uint2 lo = *reinterpret_cast<const uint2*>(values + idx * 8u);
       uint32_t hi = 0;
+      uint2 hi8 = make_uint2(0u, 0u);
       if constexpr (Bits == 5) {
         hi = reinterpret_cast<const uint16_t*>(extra)[idx];
       } else if constexpr (Bits == 6) {
         hi = reinterpret_cast<const uint32_t*>(extra)[idx];
+      } else if constexpr (Bits == 8) {
+        hi8 = reinterpret_cast<const uint2*>(extra)[idx];
       }
       const uint32_t words[2] = {lo.x, lo.y};
       scale[c] = bf16_to_f32(
           scales[(static_cast<size_t>(out_row) * k + j) / 32]);
 #pragma unroll
       for (int t = 0; t < 16; ++t) {
-        weight[c][t] = low_value<Bits>(words[t / 8], hi, t);
+        if constexpr (Bits == 8) {
+          const uint32_t h = t < 8 ? hi8.x : hi8.y;
+          weight[c][t] = low_value<8>(words[t / 8], h, t & 7);
+        } else {
+          weight[c][t] = low_value<Bits>(words[t / 8], hi, t);
+        }
       }
     }
 #pragma unroll
@@ -849,6 +857,9 @@ extern "C" int hipengine_nemochonk_lowp_gemv(
   if (bits == 6) {
     return launch_lowp<6>(x, values, scales, out, rows, n, k, out_f32, stream);
   }
+  if (bits == 8) {
+    return launch_lowp<8>(x, values, scales, out, rows, n, k, out_f32, stream);
+  }
   return hipErrorInvalidValue;
 }
 
@@ -924,6 +935,9 @@ __global__ void __launch_bounds__(256) nemochonk_pack_low_groups_kernel(
   } else if constexpr (Bits == 6) {
     reinterpret_cast<uint16_t*>(extra_dst)[index] =
         static_cast<uint16_t>(word >> 32);
+  } else if constexpr (Bits == 8) {
+    reinterpret_cast<uint32_t*>(extra_dst)[index] =
+        static_cast<uint32_t>(word >> 32);
   }
 }
 
@@ -959,6 +973,9 @@ extern "C" int hipengine_nemochonk_pack_g32(
   }
   if (bits == 6) {
     return launch_pack_low<6>(src, low_dst, extra_dst, scales_dst, n, k, stream);
+  }
+  if (bits == 8) {
+    return launch_pack_low<8>(src, low_dst, extra_dst, scales_dst, n, k, stream);
   }
   return hipErrorInvalidValue;
 }

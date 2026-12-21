@@ -170,6 +170,7 @@ def _w8_trunk_key(key: str) -> bool:
             "shared_w2",
             "ffn_w1",
             "ffn_w2",
+            "gate_w",
         }
     return leaf in {
         "gdp_in_proj",
@@ -185,6 +186,7 @@ def _w8_trunk_key(key: str) -> bool:
         "idx_wk_weights",
         "routed_down",
         "routed_up",
+        "gate_w",
     }
 
 
@@ -207,6 +209,8 @@ def _lowp_trunk_bits(key: str) -> int | None:
             "ffn_w2",
         }:
             return 4
+        if leaf == "gate_w":
+            return 8
         return None
     if leaf == "gdp_in_proj":
         return 4
@@ -228,6 +232,8 @@ def _lowp_trunk_bits(key: str) -> int | None:
         "routed_up",
     }:
         return 5
+    if leaf == "gate_w":
+        return 8
     return None
 
 
@@ -2971,6 +2977,24 @@ class NemochonkDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        lowp = self.weights.lowp_for(weight)
+        if lowp is not None and rows <= 8 and in_features % 128 == 0:
+            bits, codes, scales = lowp
+            for offset in range(0, rows, 8):
+                part = min(8, rows - offset)
+                nemochonk_lowp_gemv(
+                    x + offset * in_features * 2,
+                    codes,
+                    scales,
+                    out + offset * out_features * 4,
+                    part,
+                    in_features,
+                    out_features,
+                    bits=bits,
+                    out_f32=True,
+                    runtime=self.runtime,
+                )
+            return
         if rows == 1:
             dense_gemv_bf16_f32_out(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
@@ -5552,6 +5576,24 @@ class NemochonkMTPDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        lowp = self.weights.lowp_for(weight)
+        if lowp is not None and rows <= 8 and in_features % 128 == 0:
+            bits, codes, scales = lowp
+            for offset in range(0, rows, 8):
+                part = min(8, rows - offset)
+                nemochonk_lowp_gemv(
+                    x + offset * in_features * 2,
+                    codes,
+                    scales,
+                    out + offset * out_features * 4,
+                    part,
+                    in_features,
+                    out_features,
+                    bits=bits,
+                    out_f32=True,
+                    runtime=self.runtime,
+                )
+            return
         if rows == 1:
             dense_gemv_bf16_f32_out(
                 x, weight, out, 1, in_features, out_features,
