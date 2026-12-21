@@ -49,6 +49,9 @@ from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
 from hipengine.kernels.hip_gfx1100.fused.paro_silu import silu_mul_separate_out_bf16
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out,
+    dense_gemv_fp8_out_bf16,
+    dense_gemv_fp8_out_f32,
+    dense_gemv_out_bf16,
     dense_prefill_wmma_out_bf16,
 )
 from hipengine.kernels.hip_gfx1100.rotary.dense_rope import (
@@ -224,26 +227,94 @@ class LlamaPrefillRunner:
             self._scratch = scratch
         return scratch
 
-    def _project(
+    def _gemv(
         self,
         x_ptr: int,
-        weight_ptr: int,
+        weight,
+        fp8_weight,
         out_ptr: int,
         rows: int,
         in_features: int,
         out_features: int,
     ) -> None:
-        if in_features % 32 or out_features % 128:
-            from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_bf16
+        if fp8_weight is not None and rows <= 4 and not self.strict:
+            dense_gemv_fp8_out_bf16(
+                x_ptr,
+                fp8_weight.codes.ptr,
+                fp8_weight.scales.ptr,
+                out_ptr,
+                rows,
+                in_features,
+                out_features,
+                runtime=self.runtime,
+            )
+            return
+        dense_gemv_out_bf16(
+            x_ptr,
+            weight.ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            runtime=self.runtime,
+        )
 
+    def _gemv_f32(
+        self,
+        x_ptr: int,
+        weight,
+        fp8_weight,
+        out_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+    ) -> None:
+        if fp8_weight is not None and rows <= 4 and not self.strict:
+            dense_gemv_fp8_out_f32(
+                x_ptr,
+                fp8_weight.codes.ptr,
+                fp8_weight.scales.ptr,
+                out_ptr,
+                rows,
+                in_features,
+                out_features,
+                runtime=self.runtime,
+            )
+            return
+        dense_gemv_bf16_f32_out(
+            x_ptr,
+            weight.ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            runtime=self.runtime,
+        )
+
+    def _project(
+        self,
+        x_ptr: int,
+        weight,
+        fp8_weight,
+        out_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+    ) -> None:
+        if fp8_weight is not None and rows <= 4 and not self.strict:
+            self._gemv(
+                x_ptr, weight, fp8_weight, out_ptr, rows, in_features, out_features
+            )
+            return
+        if in_features % 32 or out_features % 128:
             dense_gemv_out_bf16(
-                x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+                x_ptr, weight.ptr, out_ptr, rows, in_features, out_features,
                 runtime=self.runtime,
             )
             return
         dense_prefill_wmma_out_bf16(
             x_ptr,
-            weight_ptr,
+            weight.ptr,
             out_ptr,
             rows,
             in_features,
@@ -408,16 +479,16 @@ class LlamaPrefillRunner:
                 runtime=self.runtime,
             )
             self._project(
-                scratch.norm.ptr, weights.q_proj.ptr, scratch.query.ptr,
-                rows, spec.hidden_size, spec.q_width,
+                scratch.norm.ptr, weights.q_proj, weights.q_proj_fp8,
+                scratch.query.ptr, rows, spec.hidden_size, spec.q_width,
             )
             self._project(
-                scratch.norm.ptr, weights.k_proj.ptr, scratch.key.ptr,
-                rows, spec.hidden_size, spec.kv_width,
+                scratch.norm.ptr, weights.k_proj, weights.k_proj_fp8,
+                scratch.key.ptr, rows, spec.hidden_size, spec.kv_width,
             )
             self._project(
-                scratch.norm.ptr, weights.v_proj.ptr, scratch.value.ptr,
-                rows, spec.hidden_size, spec.kv_width,
+                scratch.norm.ptr, weights.v_proj, weights.v_proj_fp8,
+                scratch.value.ptr, rows, spec.hidden_size, spec.kv_width,
             )
             dense_rope_positions_bf16_inplace(
                 scratch.query.ptr,
@@ -466,8 +537,8 @@ class LlamaPrefillRunner:
                 scratch=self._attention_scratch,
             )
             self._project(
-                scratch.attention.ptr, weights.o_proj.ptr, scratch.projection.ptr,
-                rows, spec.q_width, spec.hidden_size,
+                scratch.attention.ptr, weights.o_proj, weights.o_proj_fp8,
+                scratch.projection.ptr, rows, spec.q_width, spec.hidden_size,
             )
             gguf_bf16_add(
                 scratch.hidden.ptr,
@@ -487,12 +558,12 @@ class LlamaPrefillRunner:
                 runtime=self.runtime,
             )
             self._project(
-                scratch.norm.ptr, weights.gate_proj.ptr, scratch.gate.ptr,
-                rows, spec.hidden_size, spec.intermediate_size,
+                scratch.norm.ptr, weights.gate_proj, weights.gate_proj_fp8,
+                scratch.gate.ptr, rows, spec.hidden_size, spec.intermediate_size,
             )
             self._project(
-                scratch.norm.ptr, weights.up_proj.ptr, scratch.up.ptr,
-                rows, spec.hidden_size, spec.intermediate_size,
+                scratch.norm.ptr, weights.up_proj, weights.up_proj_fp8,
+                scratch.up.ptr, rows, spec.hidden_size, spec.intermediate_size,
             )
             silu_mul_separate_out_bf16(
                 scratch.gate.ptr,
@@ -503,8 +574,8 @@ class LlamaPrefillRunner:
                 runtime=self.runtime,
             )
             self._project(
-                scratch.activation.ptr, weights.down_proj.ptr, scratch.projection.ptr,
-                rows, spec.intermediate_size, spec.hidden_size,
+                scratch.activation.ptr, weights.down_proj, weights.down_proj_fp8,
+                scratch.projection.ptr, rows, spec.intermediate_size, spec.hidden_size,
             )
             gguf_bf16_add(
                 scratch.hidden.ptr,
@@ -532,7 +603,8 @@ class LlamaPrefillRunner:
                 out = malloc(rows * spec.vocab_size * _BF16_NBYTES, runtime=self.runtime)
                 try:
                     self._project(
-                        scratch.norm.ptr, self.loaded.lm_head.ptr, out.ptr,
+                        scratch.norm.ptr, self.loaded.lm_head,
+                        self.loaded.lm_head_fp8, out.ptr,
                         rows, spec.hidden_size, spec.vocab_size,
                     )
                     bits = np.empty((rows, spec.vocab_size), dtype=np.uint16)
@@ -571,14 +643,14 @@ class LlamaPrefillRunner:
                     row_bytes,
                     MemcpyKind.DEVICE_TO_DEVICE,
                 )
-            dense_gemv_bf16_f32_out(
+            self._gemv_f32(
                 staging_buffer.ptr,
-                self.loaded.lm_head.ptr,
+                self.loaded.lm_head,
+                self.loaded.lm_head_fp8,
                 out.ptr,
                 int(selected.size),
                 spec.hidden_size,
                 spec.vocab_size,
-                runtime=self.runtime,
             )
             values = self._copy_f32_rows(out, int(selected.size) * spec.vocab_size).reshape(
                 int(selected.size), spec.vocab_size

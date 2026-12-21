@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from hipengine.core.dtype import DType
 from hipengine.loading.llama_safetensors import (
     fp8_e4m3fn_to_float32,
     plan_llama_tensor_sources,
@@ -121,6 +122,34 @@ def test_float8_scale_shape_must_match_the_output_channels() -> None:
     )
     with pytest.raises(LlamaCapabilityMiss, match="one scale per output channel"):
         plan_llama_tensor_sources(index, parse_llama_spec(TINY_LLAMA_CONFIG))
+
+
+def test_float8_linear_source_is_weight_only_with_a_bf16_shadow() -> None:
+    index = _index(
+        TINY_LLAMA_CONFIG,
+        dtypes={"model.layers.0.mlp.gate_proj.weight": "F8_E4M3"},
+    )
+    sources = plan_llama_tensor_sources(index, parse_llama_spec(TINY_LLAMA_CONFIG))
+    source = next(s for s in sources if s.runtime_name == "model.layers.0.mlp.gate_proj.weight")
+    assert source.storage == "f8_e4m3_per_channel"
+    assert source.runtime_dtype == DType.BF16
+    assert source.scale is not None
+    assert source.scale.name == "model.layers.0.mlp.gate_proj.weight_scale"
+
+
+def test_resident_weight_bytes_counts_fp8_codes_scales_and_shadow() -> None:
+    from hipengine.runtime.llama_dense import resident_weight_bytes
+
+    bf16_index = _index(TINY_LLAMA_CONFIG)
+    fp8_index = _index(
+        TINY_LLAMA_CONFIG,
+        dtypes={"model.layers.0.mlp.gate_proj.weight": "F8_E4M3"},
+    )
+    shape = fp8_index.tensors["model.layers.0.mlp.gate_proj.weight"].shape
+    elements = int(shape[0]) * int(shape[1])
+    delta = resident_weight_bytes(fp8_index) - resident_weight_bytes(bf16_index)
+    # One extra code byte per element plus one FP32 scale per output channel.
+    assert delta == elements + int(shape[0]) * 4
 
 
 def test_missing_tensor_is_a_named_capability_miss() -> None:

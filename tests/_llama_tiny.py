@@ -8,6 +8,8 @@ attention normalizes in FP64 over the BF16 Q/K the kernel consumes.
 
 from __future__ import annotations
 
+import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +119,101 @@ def tiny_llama_weights(config: dict[str, object], *, seed: int = 7) -> dict[str,
         weights[f"{prefix}.mlp.up_proj.weight"] = matrix(inter, hidden)
         weights[f"{prefix}.mlp.down_proj.weight"] = matrix(hidden, inter)
     return weights
+
+
+def write_tiny_llama_fp8_checkpoint(
+    directory: Path,
+    *,
+    config: dict[str, object] | None = None,
+    seed: int = 7,
+    pow2_scales: bool = True,
+    with_tokenizer: bool = True,
+) -> tuple[Path, dict[str, np.ndarray], tuple[str, ...]]:
+    """Write a tiny checkpoint with F8_E4M3 linear weights and row scales.
+
+    Returns the path, the BF16-rounded shadow weights a reference run should
+    use, and the names of the tensors stored as weight-only FP8.
+    """
+
+    from hipengine.quant.mxfp import (
+        E4M3_VALUES,
+        float32_to_e4m3_codes,
+        quantize_e4m3_rows,
+    )
+
+    resolved = dict(TINY_LLAMA_CONFIG if config is None else config)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
+    weights = tiny_llama_weights(resolved, seed=seed)
+    header: dict[str, dict[str, object]] = {}
+    payload = bytearray()
+    offset = 0
+    shadow: dict[str, np.ndarray] = {}
+    fp8_names: list[str] = []
+
+    def add(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> None:
+        nonlocal offset
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        payload.extend(raw)
+        offset += len(raw)
+
+    for name in sorted(weights):
+        values = np.asarray(weights[name], dtype=np.float32)
+        linear = values.ndim == 2 and name != "model.embed_tokens.weight"
+        if linear:
+            if pow2_scales:
+                codes, scales = quantize_e4m3_rows(values)
+            else:
+                amax = np.max(np.abs(values), axis=-1)
+                scales = np.where(amax > 0, amax / np.float32(448.0), np.float32(1.0))
+                scales = np.ascontiguousarray(scales, dtype=np.float32)
+                codes = float32_to_e4m3_codes(values / scales[:, None])
+            add(
+                name,
+                "F8_E4M3",
+                values.shape,
+                np.ascontiguousarray(codes, dtype=np.uint8).tobytes(),
+            )
+            add(
+                f"{name[:-len('.weight')]}.weight_scale",
+                "F32",
+                (int(values.shape[0]), 1),
+                np.ascontiguousarray(scales, dtype=np.float32).tobytes(),
+            )
+            fp8_names.append(name)
+            shadow[name] = bf16_round(
+                (E4M3_VALUES[codes].astype(np.float32) * scales[:, None]).astype(np.float32)
+            )
+        elif values.ndim == 1 and "norm" in name:
+            add(
+                name,
+                "F32",
+                values.shape,
+                np.ascontiguousarray(values, dtype=np.float32).tobytes(),
+            )
+            shadow[name] = values
+        else:
+            add(
+                name,
+                "BF16",
+                values.shape,
+                np.ascontiguousarray(bf16_bits(values), dtype=np.uint16).tobytes(),
+            )
+            shadow[name] = bf16_round(values)
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with (directory / "model.safetensors").open("wb") as handle:
+        handle.write(struct.pack("<Q", len(header_bytes)))
+        handle.write(header_bytes)
+        handle.write(payload)
+    if with_tokenizer:
+        write_tiny_llama_tokenizer(directory)
+    return directory, shadow, tuple(fp8_names)
 
 
 def write_tiny_llama_tokenizer(directory: Path) -> Path:

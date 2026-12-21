@@ -15,6 +15,11 @@ _ARGTYPES_DENSE_GEMV_SINGLE = (
     ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
     ctypes.c_void_p,                                          # stream
 )
+_ARGTYPES_DENSE_GEMV_FP8 = (
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # x, weight, scales, out
+    ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
+    ctypes.c_void_p,                                          # stream
+)
 _ARGTYPES_DENSE_GEMV_RESIDUAL = (
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # x, weight, residual, out
     ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
@@ -48,6 +53,8 @@ _ARGTYPES_DENSE_GEMV_DUAL_WMMA = (
 
 _SOURCE = Path(__file__).with_name("dense_gemv.hip")
 _OUTPUT_NAME = "dense_gemv.so"
+_SYMBOL_FP8_OUT_BF16 = "hipengine_dense_gemv_fp8_out_bf16"
+_SYMBOL_FP8_OUT_F32 = "hipengine_dense_gemv_fp8_out_f32"
 _SYMBOL_BF16_OUT = "hipengine_dense_gemv_out_bf16"
 _SYMBOL_BF16_OUT_ROWTILE2 = "hipengine_dense_gemv_out_bf16_rowtile2"
 _SYMBOL_BF16_F32_OUT = "hipengine_dense_gemv_bf16_f32_out"
@@ -157,6 +164,66 @@ def _dense_gemv_library() -> ctypes.CDLL:
     if _DENSE_GEMV_LIBRARY is None:
         _DENSE_GEMV_LIBRARY = build_dense_gemv(load=True)
     return _DENSE_GEMV_LIBRARY
+
+
+def dense_gemv_fp8_out_bf16(
+    x_ptr: int,
+    weight_ptr: int,
+    scale_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Weight-only E4M3FN GEMV into BF16 output with one FP32 scale per row."""
+
+    _check_shape(rows, in_features, out_features, threads)
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_FP8_OUT_BF16, _ARGTYPES_DENSE_GEMV_FP8, ctypes.c_int
+    )
+    err = fn(
+        x_ptr, weight_ptr, scale_ptr, out_ptr,
+        rows, in_features, out_features, threads, stream,
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_fp8_out_f32(
+    x_ptr: int,
+    weight_ptr: int,
+    scale_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Weight-only E4M3FN GEMV into FP32 output with one FP32 scale per row."""
+
+    _check_shape(rows, in_features, out_features, threads)
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_FP8_OUT_F32, _ARGTYPES_DENSE_GEMV_FP8, ctypes.c_int
+    )
+    err = fn(
+        x_ptr, weight_ptr, scale_ptr, out_ptr,
+        rows, in_features, out_features, threads, stream,
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
 
 
 def dense_gemv_out_bf16(

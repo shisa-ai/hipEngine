@@ -7,9 +7,12 @@ Two storage formats are read:
   ``compressed-tensors`` for per-output-channel float-quantized checkpoints.
 
 The float8 path dequantizes once at load (``weight * scale`` in FP32, rounded to
-BF16) and keeps BF16 resident. That is a storage-format conversion, not a
-requantization: no second rounding of the scale product beyond the BF16 the
-runtime already uses, and the source shards are never modified.
+BF16) and keeps the BF16 shadow resident for large-batch prefill. Dense linear
+projections also retain the raw E4M3FN codes and FP32 row scales for the skinny
+decode GEMV; embeddings and norms keep only their shadow. That is a
+storage-format conversion, not a requantization: no second rounding of the scale
+product beyond the BF16 the runtime already uses, and the source shards are
+never modified.
 
 Nothing here imports torch. FP8 E4M3FN decoding uses a 256-entry lookup table
 validated bit-exactly against ``torch.float8_e4m3fn``.
@@ -19,7 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -122,6 +125,21 @@ class LlamaTensorSource:
 
 
 @dataclass(frozen=True)
+class LlamaFp8Weight:
+    """Weight-only E4M3FN storage for a dense linear projection.
+
+    ``codes`` holds the raw checkpoint bytes and ``scales`` one FP32 multiplier
+    per output row. The BF16 shadow stays resident for large-batch prefill; this
+    pair is used by the skinny decode GEMV.
+    """
+
+    codes: Tensor
+    scales: Tensor
+    rows: int
+    cols: int
+
+
+@dataclass(frozen=True)
 class LlamaLayerWeights:
     attn_norm: Tensor
     q_proj: Tensor
@@ -132,6 +150,13 @@ class LlamaLayerWeights:
     gate_proj: Tensor
     up_proj: Tensor
     down_proj: Tensor
+    q_proj_fp8: LlamaFp8Weight | None = None
+    k_proj_fp8: LlamaFp8Weight | None = None
+    v_proj_fp8: LlamaFp8Weight | None = None
+    o_proj_fp8: LlamaFp8Weight | None = None
+    gate_proj_fp8: LlamaFp8Weight | None = None
+    up_proj_fp8: LlamaFp8Weight | None = None
+    down_proj_fp8: LlamaFp8Weight | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +172,8 @@ class LlamaLoadedModel:
     storage_formats: dict[str, str]
     device_allocations: tuple[DeviceTensorAllocation, ...]
     checkpoint_sha256: str
+    fp8_weights: dict[str, LlamaFp8Weight] = field(default_factory=dict)
+    lm_head_fp8: LlamaFp8Weight | None = None
 
     @property
     def hidden_size(self) -> int:
@@ -251,19 +278,26 @@ def plan_llama_tensor_sources(index: WeightIndex, spec: LlamaSpec) -> tuple[Llam
     return tuple(sources)
 
 
-def _runtime_host_array(source: LlamaTensorSource) -> np.ndarray:
-    """Produce the contiguous host array for one runtime tensor."""
+#: FP8 tensors that are not dense linear projections keep their BF16 shadow
+#: only: embeddings are row copies, not matrix-vector products.
+_NON_LINEAR_FP8_NAMES = frozenset({"model.embed_tokens.weight"})
+
+
+def _runtime_host_arrays(
+    source: LlamaTensorSource,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Produce the BF16 shadow plus optional raw FP8 codes and row scales."""
 
     if source.scale is None:
         values = _plain_source_to_float32(source.info)
         if source.is_norm_weight:
-            return np.ascontiguousarray(values, dtype=np.float32).reshape(source.info.shape)
-        return float_array_to_bf16_bits(values).reshape(source.info.shape)
+            host = np.ascontiguousarray(values, dtype=np.float32).reshape(source.info.shape)
+        else:
+            host = float_array_to_bf16_bits(values).reshape(source.info.shape)
+        return host, None, None
 
-    weights = fp8_e4m3fn_to_float32(
-        read_tensor_storage_bytes(source.info),
-        source.info.shape,
-    )
+    raw = read_tensor_storage_bytes(source.info)
+    weights = fp8_e4m3fn_to_float32(raw, source.info.shape)
     scale = _plain_source_to_float32(source.scale).reshape(-1)
     if scale.shape[0] != weights.shape[0]:
         raise LlamaCapabilityMiss(
@@ -275,7 +309,18 @@ def _runtime_host_array(source: LlamaTensorSource) -> np.ndarray:
             f"float8 scale for {source.info.name!r} contains non-finite or zero values"
         )
     dequantized = weights.astype(np.float32) * scale[:, None].astype(np.float32)
-    return float_array_to_bf16_bits(dequantized).reshape(source.info.shape)
+    shadow = float_array_to_bf16_bits(dequantized).reshape(source.info.shape)
+    if len(source.info.shape) != 2 or source.runtime_name in _NON_LINEAR_FP8_NAMES:
+        return shadow, None, None
+    codes = np.frombuffer(raw, dtype=np.uint8).reshape(source.info.shape)
+    return shadow, codes, np.ascontiguousarray(scale, dtype=np.float32)
+
+
+def _runtime_host_array(source: LlamaTensorSource) -> np.ndarray:
+    """Produce the contiguous host array for one runtime tensor."""
+
+    return _runtime_host_arrays(source)[0]
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -322,10 +367,11 @@ def materialize_llama_weights(
     planned = sources or plan_llama_tensor_sources(index, spec)
     allocations: dict[str, DeviceTensorAllocation] = {}
     storage_formats: dict[str, str] = {}
+    fp8_weights: dict[str, LlamaFp8Weight] = {}
     total = len(planned)
     try:
         for position, source in enumerate(planned, start=1):
-            host = _runtime_host_array(source)
+            host, codes, scales = _runtime_host_arrays(source)
             allocation = load_host_array_to_device_as_dtype(
                 source.runtime_name,
                 host,
@@ -337,6 +383,33 @@ def materialize_llama_weights(
             allocations[source.runtime_name] = allocation
             storage_formats[source.runtime_name] = source.storage
             del host
+            if codes is not None and scales is not None:
+                codes_name = f"{source.runtime_name}#fp8"
+                scale_name = f"{source.runtime_name}#fp8_scale"
+                codes_allocation = load_host_array_to_device_as_dtype(
+                    codes_name,
+                    codes,
+                    DType.INT8,
+                    source_dtype="F8_E4M3",
+                    device=device,
+                    runtime=runtime,
+                )
+                allocations[codes_name] = codes_allocation
+                scales_allocation = load_host_array_to_device_as_dtype(
+                    scale_name,
+                    scales,
+                    DType.FP32,
+                    source_dtype="F32",
+                    device=device,
+                    runtime=runtime,
+                )
+                allocations[scale_name] = scales_allocation
+                fp8_weights[source.runtime_name] = LlamaFp8Weight(
+                    codes=codes_allocation.tensor,
+                    scales=scales_allocation.tensor,
+                    rows=int(source.info.shape[0]),
+                    cols=int(source.info.shape[1]),
+                )
             if progress is not None:
                 progress(source.runtime_name, position, total)
     except Exception:
@@ -359,6 +432,13 @@ def materialize_llama_weights(
             gate_proj=tensor(f"model.layers.{layer}.mlp.gate_proj.weight"),
             up_proj=tensor(f"model.layers.{layer}.mlp.up_proj.weight"),
             down_proj=tensor(f"model.layers.{layer}.mlp.down_proj.weight"),
+            q_proj_fp8=fp8_weights.get(f"model.layers.{layer}.self_attn.q_proj.weight"),
+            k_proj_fp8=fp8_weights.get(f"model.layers.{layer}.self_attn.k_proj.weight"),
+            v_proj_fp8=fp8_weights.get(f"model.layers.{layer}.self_attn.v_proj.weight"),
+            o_proj_fp8=fp8_weights.get(f"model.layers.{layer}.self_attn.o_proj.weight"),
+            gate_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.gate_proj.weight"),
+            up_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.up_proj.weight"),
+            down_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.down_proj.weight"),
         )
         for layer in range(spec.num_hidden_layers)
     )
@@ -372,6 +452,8 @@ def materialize_llama_weights(
         storage_formats=storage_formats,
         device_allocations=tuple(allocations.values()),
         checkpoint_sha256=llama_checkpoint_sha256(index),
+        fp8_weights=fp8_weights,
+        lm_head_fp8=fp8_weights.get(lm_head_name),
     )
 
 
@@ -382,6 +464,7 @@ def llama_load_provenance(loaded: LlamaLoadedModel, index: WeightIndex) -> dict[
     return {
         "runtime_quant": "bf16",
         "source_storage_formats": formats,
+        "weight_only_fp8_tensors": sorted(loaded.fp8_weights),
         "source_dtypes": sorted({info.dtype for info in index.tensors.values()}),
         "checkpoint_sha256": loaded.checkpoint_sha256,
         "config": {
@@ -400,6 +483,7 @@ def llama_load_provenance(loaded: LlamaLoadedModel, index: WeightIndex) -> dict[
 
 
 __all__ = [
+    "LlamaFp8Weight",
     "LlamaLayerWeights",
     "LlamaLoadedModel",
     "LlamaTensorSource",

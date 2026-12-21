@@ -219,6 +219,88 @@ __global__ void dense_gemv_out_kernel(
   }
 }
 
+// E4M3FN (OCP) decode in registers: gfx11 has no packed FP8 conversion, so
+// normal codes are reconstructed from their exponent/mantissa fields and the
+// rare subnormal/NaN codes take the exact branches below. The weight-only path
+// keeps the row scale out of the inner loop and applies it once per output row.
+__device__ inline float dense_e4m3fn_bits_to_float(uint32_t code) {
+  const uint32_t exponent = (code >> 3) & 0x0FU;
+  const uint32_t mantissa = code & 0x07U;
+  if (exponent == 0) {
+    const float magnitude = static_cast<float>(mantissa) * 0x1p-9f;
+    return (code & 0x80U) == 0 ? magnitude : -magnitude;
+  }
+  if (exponent == 0x0FU && mantissa == 0x07U) {
+    return __builtin_nanf("");
+  }
+  const uint16_t half_bits = static_cast<uint16_t>(
+      ((code & 0x7FU) << 7) + 0x2000U + ((code & 0x80U) << 8));
+  union {
+    uint16_t u16;
+    half_t f16;
+  } value;
+  value.u16 = half_bits;
+  return static_cast<float>(value.f16);
+}
+
+template <typename out_t>
+__global__ void dense_gemv_fp8_out_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ weight,
+    const float* __restrict__ scales,
+    out_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  const int64_t out_col = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int64_t x_base = row * in_features;
+  const int64_t w_base = out_col * in_features;
+  float acc = 0.0f;
+  if ((in_features & 7) == 0) {
+    const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+    const int64_t main_end = (in_features / vec_stride) * vec_stride;
+    for (int64_t k_base = static_cast<int64_t>(tid) * 8;
+         k_base < main_end;
+         k_base += vec_stride) {
+      bf16x8_t xv;
+      uint64_t wv;
+      __builtin_memcpy(&xv, x + x_base + k_base, sizeof(xv));
+      __builtin_memcpy(&wv, weight + w_base + k_base, sizeof(wv));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float xf = bf16_bits_to_float(xv[i]);
+        const uint32_t code = static_cast<uint32_t>((wv >> (i * 8)) & 0xFFULL);
+        acc = fmaf(xf, dense_e4m3fn_bits_to_float(code), acc);
+      }
+    }
+    for (int64_t in_col = main_end + tid; in_col < in_features; in_col += blockDim.x) {
+      const float xf = bf16_bits_to_float(x[x_base + in_col]);
+      acc = fmaf(xf, dense_e4m3fn_bits_to_float(weight[w_base + in_col]), acc);
+    }
+  } else {
+    for (int64_t in_col = tid; in_col < in_features; in_col += blockDim.x) {
+      const float xf = bf16_bits_to_float(x[x_base + in_col]);
+      acc = fmaf(xf, dense_e4m3fn_bits_to_float(weight[w_base + in_col]), acc);
+    }
+  }
+
+  __shared__ float sdata[256];
+  sdata[tid] = acc;
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      sdata[tid] += sdata[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const float value = sdata[0] * scales[out_col];
+    out[row * out_features + out_col] = float_to_scalar<out_t>(value);
+  }
+}
+
 // Four waves retain the same 256 virtual partitions with only two partials per
 // physical thread. The register add is the original s=128 step; LDS preserves
 // s=64 and s=32 before the exact first-wave shuffle tree.
@@ -2031,6 +2113,66 @@ __global__ void dense_prefill_bf16_wmma32x64_out_kernel(
 }
 
 }  // namespace
+
+extern "C" int hipengine_dense_gemv_fp8_out_bf16(
+    const uint16_t* x,
+    const uint8_t* weight,
+    const float* scales,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (x == nullptr || weight == nullptr || scales == nullptr || out == nullptr ||
+      rows <= 0 || in_features <= 0 || out_features <= 0 || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      (dense_gemv_fp8_out_kernel<uint16_t>),
+      dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      x,
+      weight,
+      scales,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_fp8_out_f32(
+    const uint16_t* x,
+    const uint8_t* weight,
+    const float* scales,
+    float* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (x == nullptr || weight == nullptr || scales == nullptr || out == nullptr ||
+      rows <= 0 || in_features <= 0 || out_features <= 0 || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      (dense_gemv_fp8_out_kernel<float>),
+      dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      x,
+      weight,
+      scales,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
 
 extern "C" int hipengine_dense_gemv_out_bf16(
     const uint16_t* x,
