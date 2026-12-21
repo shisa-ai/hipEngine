@@ -1190,6 +1190,8 @@ class _Qwen4ExpServingRow:
     prefix_targets: list = field(default_factory=list)
     prefix_last_capture: int = 0
     prefix_captures: int = 0
+    prefix_exact_retry: bool = False
+    prefix_exact_logits: bool = False
     cohort_prefix_target: int = 0
 
     @property
@@ -1784,7 +1786,7 @@ class Qwen4ExpResidentServingRunner(
             self._prefill_mtp(row, chunk, result)
         row.prefill_tokens_seen += len(chunk)
         # Before the AR batch import returns the staging runner to the pool.
-        self._capture_prefix(row)
+        self._capture_prefix(row, result)
         if rest:
             return self._prefill_row(row, rest)
         if row.prefill_tokens_seen == len(row.prompt_ids):

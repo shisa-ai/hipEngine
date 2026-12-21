@@ -43,6 +43,9 @@ from hipengine.kvcache.host_parking import (
 
 # Shortest prefix worth restoring or capturing: one KV block.
 MIN_PREFIX_TOKENS = 256
+# Root checkpoint target: the first completed prefill boundary at or after one
+# KV block. Shared system prompts make this boundary stable across branches.
+ROOT_PREFIX_TOKENS = MIN_PREFIX_TOKENS
 # A capture closer than this to the previous one on the same row adds little.
 MIN_CAPTURE_SPACING_TOKENS = 512
 # Short edits can switch a wide prefill to different projection arithmetic.
@@ -52,6 +55,10 @@ MIN_BRANCH_SUFFIX_TOKENS = 512
 GRID_MIN_PROMPT_TOKENS = 8192
 GRID_POINTS = 3
 DEFAULT_MAX_ENTRIES = 64
+# Exact-retry payloads are host logits (or a single argmax token). Bound the
+# host logit tier independently of the device checkpoint budget.
+DEFAULT_MAX_LOGIT_ENTRIES = 16
+DEFAULT_MAX_LOGIT_BYTES = 32 << 20
 DEFAULT_LIMIT_CAP_BYTES = 32 << 30
 _LIMIT_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES"
 DEFAULT_HOST_PARK_CAP_BYTES = 8 << 30
@@ -226,6 +233,10 @@ class PrefixSnapshot:
     kind: str
     last_used: int = 0
     lineage: int = 0
+    # Raw prompt-end logits for an exact retry (never post-processed or
+    # sampled) and the argmax token for the greedy token-only path.
+    logits: np.ndarray | None = None
+    token_id: int | None = None
 
     @property
     def has_draft(self) -> bool:
@@ -250,6 +261,8 @@ class ParkedPrefixSnapshot:
     lineage: int
     extent: HostExtent
     heap_bytes: int
+    logits: np.ndarray | None = None
+    token_id: int | None = None
 
     @property
     def has_draft(self) -> bool:
@@ -261,6 +274,7 @@ class PrefixLookup:
     snapshot: PrefixSnapshot | ParkedPrefixSnapshot | None
     matched_tokens: int
     reason: str | None
+    exact: bool = False
 
 
 def default_limit_bytes(runtime: Any) -> int:
@@ -321,6 +335,8 @@ def capture_targets(prompt_tokens: int, chunk: int) -> tuple[int, ...]:
 
     length = int(prompt_tokens)
     targets: set[int] = set()
+    if length > ROOT_PREFIX_TOKENS:
+        targets.add(ROOT_PREFIX_TOKENS)
     tail = length - int(chunk)
     if tail >= MIN_PREFIX_TOKENS:
         targets.add(tail)
@@ -352,10 +368,16 @@ class Qwen4ExpPrefixCache:
         max_entries: int = DEFAULT_MAX_ENTRIES,
         host_limit_bytes: int | None = None,
         host_slab_bytes: int | None = None,
+        max_logit_entries: int = DEFAULT_MAX_LOGIT_ENTRIES,
+        max_logit_bytes: int = DEFAULT_MAX_LOGIT_BYTES,
     ) -> None:
         self.runtime = runtime
         self._limit_bytes = None if limit_bytes is None else int(limit_bytes)
         self.max_entries = int(max_entries)
+        self.max_logit_entries = int(max_logit_entries)
+        self.max_logit_bytes = int(max_logit_bytes)
+        if self.max_logit_entries < 0 or self.max_logit_bytes < 0:
+            raise ValueError("logit cache bounds must be non-negative")
         self._snapshots: list[PrefixSnapshot] = []
         self._parked: list[ParkedPrefixSnapshot] = []
         self._segments: set[_Segment] = set()
@@ -392,6 +414,9 @@ class Qwen4ExpPrefixCache:
             "host_parks": 0, "host_park_bytes": 0, "host_restores": 0,
             "host_restore_bytes": 0, "host_direct_restores": 0,
             "host_evictions": 0, "host_park_failures": 0,
+            "exact_retries": 0, "exact_logit_retries": 0,
+            "exact_token_retries": 0, "logit_captures": 0,
+            "logit_evictions": 0,
         }
         self.fallback_reasons: dict[str, int] = {}
         self.capture_skips: dict[str, int] = {}
@@ -428,6 +453,93 @@ class Qwen4ExpPrefixCache:
         committed = 0 if self._host_arena is None else self._host_arena.committed_bytes
         return committed + self._parked_heap_bytes
 
+    @property
+    def logit_entries(self) -> int:
+        return sum(
+            1 for item in (*self._snapshots, *self._parked)
+            if item.logits is not None
+        )
+
+    @property
+    def logit_bytes(self) -> int:
+        return sum(
+            int(item.logits.nbytes)
+            for item in (*self._snapshots, *self._parked)
+            if item.logits is not None
+        )
+
+    def note_exact_retry(self, *, used_logits: bool) -> None:
+        self.counters["exact_retries"] += 1
+        key = "exact_logit_retries" if used_logits else "exact_token_retries"
+        self.counters[key] += 1
+
+    def _prepare_exact_payload(
+        self,
+        logits: np.ndarray | None,
+        token_id: int | None,
+    ) -> tuple[np.ndarray | None, int | None]:
+        array = None
+        if logits is not None:
+            values = np.asarray(logits, dtype=np.float32)
+            if values.ndim != 1:
+                raise ValueError("exact-retry logits must be a one-dimensional row")
+            array = np.array(values, dtype=np.float32, copy=True)
+        if token_id is None and array is not None:
+            token = int(np.argmax(array))
+        else:
+            token = None if token_id is None else int(token_id)
+        return array, token
+
+    def _assign_exact_payload(
+        self,
+        item: PrefixSnapshot | ParkedPrefixSnapshot,
+        logits: np.ndarray | None,
+        token_id: int | None,
+    ) -> None:
+        if logits is None and token_id is None:
+            return
+        array, token = self._prepare_exact_payload(logits, token_id)
+        old_bytes = 0 if item.logits is None else int(item.logits.nbytes)
+        if array is not None and (
+            self.max_logit_entries <= 0 or int(array.nbytes) > self.max_logit_bytes
+        ):
+            array = None
+        if logits is not None:
+            item.logits = array
+            if array is not None:
+                self.counters["logit_captures"] += 1
+        if token is not None:
+            item.token_id = token
+        if isinstance(item, ParkedPrefixSnapshot):
+            new_bytes = 0 if item.logits is None else int(item.logits.nbytes)
+            delta = new_bytes - old_bytes
+            item.heap_bytes += delta
+            self._parked_heap_bytes += delta
+        self._trim_logits(protected=item)
+
+    def _trim_logits(self, *, protected: object | None = None) -> None:
+        candidates = [
+            item for item in (*self._snapshots, *self._parked)
+            if item is not protected and item.logits is not None
+        ]
+        while self.logit_entries > self.max_logit_entries or self.logit_bytes > self.max_logit_bytes:
+            if not candidates:
+                break
+            victim = min(
+                candidates,
+                key=lambda item: (
+                    self._lineage_last_used.get(item.lineage, item.last_used),
+                    item.last_used,
+                ),
+            )
+            old_bytes = int(victim.logits.nbytes)
+            victim.logits = None
+            if isinstance(victim, ParkedPrefixSnapshot):
+                victim.heap_bytes = max(0, victim.heap_bytes - old_bytes)
+                self._parked_heap_bytes = max(0, self._parked_heap_bytes - old_bytes)
+            self.counters["logit_evictions"] += 1
+            candidates.remove(victim)
+
     def stats(self) -> dict[str, Any]:
         arena_stats = (
             {} if self._host_arena is None else self._host_arena.stats()
@@ -450,6 +562,10 @@ class Qwen4ExpPrefixCache:
             "host_heap_bytes": self._parked_heap_bytes,
             "host_slab_count": int(arena_stats.get("slab_count", 0)),
             "host_arena": arena_stats,
+            "logit_entries": self.logit_entries,
+            "logit_bytes": self.logit_bytes,
+            "max_logit_entries": self.max_logit_entries,
+            "max_logit_bytes": self.max_logit_bytes,
             "fallback_reasons": dict(self.fallback_reasons),
             "capture_skips": dict(self.capture_skips),
         }
@@ -475,6 +591,8 @@ class Qwen4ExpPrefixCache:
     def lookup(
         self, prompt_ids: Sequence[int], *, need_draft: bool,
         chunk_grid: tuple[int, int] | None = None,
+        allow_exact: bool = False,
+        need_logits: bool = False,
     ) -> PrefixLookup:
         """Deepest checkpoint that is a strict prefix of ``prompt_ids``.
 
@@ -482,14 +600,19 @@ class Qwen4ExpPrefixCache:
         usable or not; a caller can capture there for the next branch.
         ``chunk_grid`` gives the regular stride and the final split before a
         wide tail. A deeper prompt end can turn that tail into a scalar append.
+        With ``allow_exact`` an equal-length prompt-end checkpoint is returned
+        as ``exact=True``; ``need_logits`` requires its raw logits payload,
+        otherwise a greedy token-only payload is also usable.
         """
 
         self.counters["lookups"] += 1
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         length = int(prompt.size)
         best: PrefixSnapshot | ParkedPrefixSnapshot | None = None
+        exact_best: PrefixSnapshot | ParkedPrefixSnapshot | None = None
         matched = 0
         saw_depth_only = False
+        exact_unusable = False
         boundary_mismatch = False
         for snapshot in (*self._snapshots, *self._parked):
             depth = snapshot.depth
@@ -497,6 +620,21 @@ class Qwen4ExpPrefixCache:
             equal = prompt[:span] == snapshot.tokens[:span]
             common = span if bool(equal.all()) else int(np.argmin(equal))
             matched = max(matched, common)
+            if common == depth and depth == length:
+                if not allow_exact:
+                    continue
+                if need_draft and not snapshot.has_draft:
+                    exact_unusable = True
+                    continue
+                if snapshot.logits is None and snapshot.token_id is None:
+                    exact_unusable = True
+                    continue
+                if need_logits and snapshot.logits is None:
+                    exact_unusable = True
+                    continue
+                if exact_best is None or snapshot.last_used > exact_best.last_used:
+                    exact_best = snapshot
+                continue
             if common != depth or depth >= length:
                 continue
             if chunk_grid is not None and snapshot.kind != "cohort":
@@ -511,10 +649,16 @@ class Qwen4ExpPrefixCache:
                 continue
             if best is None or (depth, snapshot.last_used) > (best.depth, best.last_used):
                 best = snapshot
+        if exact_best is not None:
+            exact_best.last_used = self._tick()
+            self._lineage_last_used[exact_best.lineage] = exact_best.last_used
+            return PrefixLookup(exact_best, matched, None, exact=True)
         if best is None:
             reason = "draft_state_not_cached" if saw_depth_only else "no_cached_prefix"
             if boundary_mismatch and not saw_depth_only:
                 reason = "prefill_boundary_mismatch"
+            elif exact_unusable and not saw_depth_only:
+                reason = "exact_payload_unavailable"
             return PrefixLookup(None, matched, reason)
         best.last_used = self._tick()
         self._lineage_last_used[best.lineage] = best.last_used
@@ -731,6 +875,8 @@ class Qwen4ExpPrefixCache:
             kind=parked.kind,
             last_used=self._tick(),
             lineage=parked.lineage,
+            logits=parked.logits,
+            token_id=parked.token_id,
         )
         for segment in segments:
             self._segments.add(segment)
@@ -752,6 +898,8 @@ class Qwen4ExpPrefixCache:
         chain: PrefixChain,
         previous_hidden: np.ndarray | None,
         kind: str,
+        logits: np.ndarray | None = None,
+        token_id: int | None = None,
     ) -> tuple[PrefixChain, PrefixSnapshot | None, str | None]:
         """Checkpoint ``runner`` at ``len(tokens)``; extend ``chain``.
 
@@ -774,6 +922,7 @@ class Qwen4ExpPrefixCache:
             ):
                 snapshot.last_used = self._tick()
                 self._lineage_last_used[snapshot.lineage] = snapshot.last_used
+                self._assign_exact_payload(snapshot, logits, token_id)
                 self._skip("duplicate")
                 return chain, None, "duplicate"
         target = target_planes(runner)
@@ -836,6 +985,7 @@ class Qwen4ExpPrefixCache:
             item.refs += 1
         self._snapshots.append(snapshot)
         self._lineage_last_used[lineage] = snapshot.last_used
+        self._assign_exact_payload(snapshot, logits, token_id)
         self.counters["captures"] += 1
         self.counters["capture_bytes"] += (0 if segment is None else segment.nbytes) + recurrent_bytes
         return new_chain, snapshot, None
@@ -912,7 +1062,7 @@ class Qwen4ExpPrefixCache:
         total_bytes = segment_bytes + snapshot.recurrent.nbytes
         new_heap = snapshot.tokens.nbytes + (
             0 if snapshot.previous_hidden is None else snapshot.previous_hidden.nbytes
-        )
+        ) + (0 if snapshot.logits is None else int(snapshot.logits.nbytes))
         if total_bytes <= 0 or total_bytes + new_heap > self._host_limit_bytes:
             return False
         while True:
@@ -964,6 +1114,8 @@ class Qwen4ExpPrefixCache:
             lineage=snapshot.lineage,
             extent=extent,
             heap_bytes=new_heap,
+            logits=snapshot.logits,
+            token_id=snapshot.token_id,
         )
         self._snapshots.remove(snapshot)
         _free_device(snapshot.recurrent, self.runtime)
@@ -1049,6 +1201,7 @@ __all__ = [
     "MIN_BRANCH_SUFFIX_TOKENS",
     "MIN_CAPTURE_SPACING_TOKENS",
     "MIN_PREFIX_TOKENS",
+    "ROOT_PREFIX_TOKENS",
     "ParkedPrefixSnapshot",
     "PrefixCacheUnsupported",
     "PrefixChain",

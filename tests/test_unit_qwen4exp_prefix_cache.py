@@ -200,7 +200,7 @@ class _ArenaRunner:
         return sum(raw) % 251
 
     def prefill_append(self, tokens, **kwargs):
-        del kwargs
+        capture_logits = bool(kwargs.get("capture_logits", False))
         self.prefill_calls.append(len(tokens))
         for token in tokens:
             position = self.position
@@ -219,11 +219,15 @@ class _ArenaRunner:
                 self.runtime.memory[buffer.ptr:buffer.ptr + buffer.nbytes] = mixed
             self._ple = {0: (self._ple.get(0, 0) * 3 + token) % 1009}
             self.position += 1
-        return SimpleNamespace(token_id=(self._state_digest() + self.bias) % 50 + 1)
+        token_id = (self._state_digest() + self.bias) % 50 + 1
+        logits = None
+        if capture_logits:
+            logits = np.full(64, -1.0, dtype=np.float32)
+            logits[token_id] = 0.25 + (self._state_digest() % 7) * 0.01
+        return SimpleNamespace(token_id=token_id, logits=logits)
 
     def step(self, token, **kwargs):
-        del kwargs
-        return self.prefill_append([int(token)])
+        return self.prefill_append([int(token)], **kwargs)
 
     def dump(self):
         """Every byte that describes positions below the cursor."""
@@ -461,12 +465,184 @@ def test_lru_eviction_removes_the_selected_owner_not_array_equal_snapshot(depths
     assert arena.live == baseline
 
 
-def test_capture_targets_cover_the_tail_and_long_prompt_grid() -> None:
+def test_capture_targets_cover_the_root_tail_and_long_prompt_grid() -> None:
     assert capture_targets(200, 1024) == ()
-    assert capture_targets(3000, 1024) == (1976,)
+    assert capture_targets(3000, 1024) == (256, 1976)
     targets = capture_targets(40_000, 1024)
-    assert 38_976 in targets
+    assert 256 in targets and 38_976 in targets
     assert {10_000, 20_000, 30_000} <= set(targets)
+
+
+def test_exact_retry_requires_allow_exact_and_preserves_raw_logits() -> None:
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
+    prompt = _tokens(600, seed=9)
+    runner = _ArenaRunner(arena)
+    _prefill(runner, prompt)
+    raw = np.linspace(-2.0, 2.0, 64, dtype=np.float32)
+    chain, snapshot, _ = cache.capture(
+        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
+        kind="prompt_end", logits=raw, token_id=17,
+    )
+    assert snapshot is not None and snapshot.token_id == 17
+    assert snapshot.logits is not None and snapshot.logits is not raw
+    assert cache.lookup(prompt, need_draft=False).snapshot is None
+    exact = cache.lookup(
+        prompt, need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert exact.exact and exact.snapshot is snapshot
+    assert exact.matched_tokens == len(prompt)
+    warm = _ArenaRunner(arena)
+    warm.reset()
+    restored, copied = cache.restore(exact.snapshot, warm, None)
+    assert copied > 0 and warm.position == len(prompt)
+    cold = _ArenaRunner(arena)
+    _prefill(cold, prompt)
+    assert warm.dump() == cold.dump()
+    cache.note_exact_retry(used_logits=True)
+    assert cache.stats()["exact_logit_retries"] == 1
+    different = prompt[:-1] + [prompt[-1] ^ 1]
+    assert cache.lookup(
+        different, need_draft=False, allow_exact=True, need_logits=True,
+    ).snapshot is None
+    longer = cache.lookup(
+        prompt + [1], need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert longer.snapshot is snapshot and not longer.exact
+    assert longer.matched_tokens == len(prompt)
+    cache.release_chain(chain)
+    cache.close()
+    assert cache.entries == 0 and cache.stats()["resident_bytes"] == 0
+
+
+def test_exact_token_only_payload_serves_greedy_but_not_logit_requests() -> None:
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
+    prompt = _tokens(600, seed=10)
+    runner = _ArenaRunner(arena)
+    _prefill(runner, prompt)
+    chain, snapshot, _ = cache.capture(
+        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
+        kind="prompt_end", token_id=23,
+    )
+    assert snapshot is not None and snapshot.logits is None and snapshot.token_id == 23
+    greedy = cache.lookup(
+        prompt, need_draft=False, allow_exact=True, need_logits=False,
+    )
+    assert greedy.exact and greedy.snapshot is snapshot
+    controlled = cache.lookup(
+        prompt, need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
+    cache.release_chain(chain)
+    cache.close()
+
+
+def test_exact_logits_are_bounded_and_evicted_with_their_snapshot() -> None:
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(
+        arena, limit_bytes=1 << 20, max_logit_entries=1,
+    )
+    runner = _ArenaRunner(arena)
+    first = _tokens(600, seed=11)
+    second = _tokens(600, seed=12)
+    _prefill(runner, first)
+    chain, first_snapshot, _ = cache.capture(
+        first, runner, None, chain=PrefixChain(), previous_hidden=None,
+        kind="prompt_end", logits=np.ones(32, dtype=np.float32),
+    )
+    runner.reset()
+    _prefill(runner, second)
+    chain, second_snapshot, _ = cache.capture(
+        second, runner, None, chain=chain, previous_hidden=None,
+        kind="prompt_end", logits=np.full(32, 2.0, dtype=np.float32),
+    )
+    assert first_snapshot is not None and second_snapshot is not None
+    assert first_snapshot.logits is None and second_snapshot.logits is not None
+    assert cache.stats()["logit_entries"] == 1
+    assert cache.stats()["logit_evictions"] == 1
+    controlled = cache.lookup(
+        first, need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
+    greedy = cache.lookup(
+        first, need_draft=False, allow_exact=True, need_logits=False,
+    )
+    assert greedy.exact and greedy.snapshot is first_snapshot
+    cache.release_chain(chain)
+    cache.close()
+
+
+def test_exact_logit_bytes_bound_and_duplicate_payload_refresh() -> None:
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(
+        arena, limit_bytes=1 << 20, max_logit_bytes=64,
+    )
+    prompt = _tokens(600, seed=15)
+    runner = _ArenaRunner(arena)
+    _prefill(runner, prompt)
+    chain, snapshot, _ = cache.capture(
+        prompt, runner, None, chain=PrefixChain(), previous_hidden=None,
+        kind="prompt_end", logits=np.ones(32, dtype=np.float32), token_id=4,
+    )
+    assert snapshot is not None and snapshot.logits is None and snapshot.token_id == 4
+    assert cache.stats()["logit_entries"] == 0
+    controlled = cache.lookup(
+        prompt, need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert controlled.snapshot is None and controlled.reason == "exact_payload_unavailable"
+    # A duplicate capture with a fitting payload refreshes the exact entry.
+    small = np.linspace(-1.0, 1.0, 16, dtype=np.float32)
+    _, again, reason = cache.capture(
+        prompt, runner, None, chain=chain, previous_hidden=None,
+        kind="prompt_end", logits=small,
+    )
+    assert again is None and reason == "duplicate"
+    assert snapshot.logits is not None and np.array_equal(snapshot.logits, small)
+    assert snapshot.token_id == int(np.argmax(small))
+    assert cache.lookup(
+        prompt, need_draft=False, allow_exact=True, need_logits=True,
+    ).snapshot is snapshot
+    cache.release_chain(chain)
+    cache.close()
+
+
+def test_host_parking_preserves_exact_retry_payload_and_restores_state() -> None:
+    arena = _HostArena()
+    cache = Qwen4ExpPrefixCache(
+        arena, limit_bytes=1 << 20, max_entries=1,
+        host_limit_bytes=1 << 20, host_slab_bytes=4096,
+    )
+    runner = _ArenaRunner(arena)
+    first = _tokens(300, seed=13)
+    second = _tokens(300, seed=14)
+    _prefill(runner, first)
+    logits = np.linspace(-1.0, 1.0, 32, dtype=np.float32)
+    chain, first_snapshot, _ = cache.capture(
+        first, runner, None, chain=PrefixChain(), previous_hidden=None,
+        kind="prompt_end", logits=logits, token_id=5,
+    )
+    runner.reset()
+    _prefill(runner, second)
+    chain, second_snapshot, _ = cache.capture(
+        second, runner, None, chain=chain, previous_hidden=None,
+        kind="prompt_end", logits=np.zeros(32, dtype=np.float32),
+    )
+    assert first_snapshot is not None and second_snapshot is not None
+    assert cache.parked_entries == 1 and cache.stats()["host_parks"] == 1
+    exact = cache.lookup(
+        first, need_draft=False, allow_exact=True, need_logits=True,
+    )
+    assert exact.exact and isinstance(exact.snapshot, ParkedPrefixSnapshot)
+    assert exact.snapshot.logits is not None
+    assert np.array_equal(exact.snapshot.logits, logits)
+    warm = _ArenaRunner(arena)
+    warm.reset()
+    restored, _ = cache.restore(exact.snapshot, warm, None)
+    assert warm.position == len(first)
+    cache.release_chain(restored)
+    cache.release_chain(chain)
+    cache.close()
 
 
 # -- resident serving integration --------------------------------------------
@@ -541,7 +717,206 @@ def test_resident_runner_reuses_the_previous_turn_and_matches_cold_output(monkey
     assert off_block["hit"] is False and off_block["fallback_reason"] == "cache_off"
 
 
-@pytest.mark.parametrize('shared, reused', [(511, 0), (512, 0), (515, 0), (516, 516), (769, 768)])
+def test_root_checkpoint_reuses_a_shared_system_prompt_prefix(monkeypatch) -> None:
+    system = "S" * 700
+    prompts = (system + " one " + "X" * 350, system + " two " + "X" * 350)
+    results = {}
+    for mode in ("off", "radix"):
+        driver, _ = _serving(monkeypatch, prefix_cache=mode, chunk=64)
+        try:
+            outputs = [
+                driver.generate_detailed(GenerationRequest(
+                    prompts=(prompt,), max_tokens=3, temperature=0.0,
+                    top_p=1.0, ignore_eos=True,
+                ))[0]
+                for prompt in prompts
+            ]
+        finally:
+            driver.close()
+        results[mode] = outputs
+    cold, warm = results["off"], results["radix"]
+    assert [output.generated_token_ids for output in warm] == [
+        output.generated_token_ids for output in cold
+    ]
+    block = warm[1].telemetry.diagnostics["prefix_cache"]
+    assert block["hit"] is True
+    assert block["reused_tokens"] == 256
+    assert block["executed_prefill_tokens"] == len(_Tokenizer().encode(prompts[1])) - 256
+
+
+def test_exact_greedy_retry_skips_prefill_and_matches_cold_output(monkeypatch) -> None:
+    prompt = "A" * 600 + " question?"
+    results = {}
+    for mode in ("off", "radix"):
+        driver, generator = _serving(monkeypatch, prefix_cache=mode, chunk=64)
+        native = generator._resident_model_runner
+        try:
+            outputs = [
+                driver.generate_detailed(GenerationRequest(
+                    prompts=(prompt,), max_tokens=4, temperature=0.0,
+                    top_p=1.0, ignore_eos=True,
+                ))[0]
+                for _ in range(2)
+            ]
+            observability = native.observability_snapshot()["prefix_cache"]
+        finally:
+            driver.close()
+        results[mode] = (outputs, observability)
+    cold, _ = results["off"]
+    warm, observability = results["radix"]
+    assert [output.generated_token_ids for output in warm] == [
+        output.generated_token_ids for output in cold
+    ]
+    assert warm[0].telemetry.diagnostics["prefix_cache"]["exact_retry"] is False
+    block = warm[1].telemetry.diagnostics["prefix_cache"]
+    assert block["hit"] is True and block["exact_retry"] is True
+    assert block["exact_logits"] is False
+    assert block["reused_tokens"] == len(_Tokenizer().encode(prompt))
+    assert block["executed_prefill_tokens"] == 0
+    phases = warm[1].telemetry.diagnostics["request_phases"]
+    assert phases["cached_prompt_tokens"] == len(_Tokenizer().encode(prompt))
+    assert phases["new_prompt_tokens"] == 0
+    assert observability["stats"]["exact_token_retries"] == 1
+
+
+class _FakeARBatch:
+    failure = None
+
+    def __init__(self):
+        self._owns = set()
+        self._imported = set()
+        self.imports = []
+        self.steps = []
+
+    @property
+    def free_slot_count(self):
+        return 4
+
+    @property
+    def free_block_count(self):
+        return 100
+
+    def fits(self, positions):
+        del positions
+        return True
+
+    def blocks_for_positions(self, positions):
+        del positions
+        return 1
+
+    def owns(self, request_id):
+        return int(request_id) in self._owns
+
+    def failed(self, request_id):
+        del request_id
+        return False
+
+    def imported(self, request_id):
+        return int(request_id) in self._imported
+
+    def reserve(self, request_id, *, positions):
+        del positions
+        self._owns.add(int(request_id))
+
+    def import_prefilled(self, request_id, source):
+        rid = int(request_id)
+        self.imports.append((rid, int(source.position)))
+        self._imported.add(rid)
+
+    def release(self, request_id):
+        rid = int(request_id)
+        self._owns.discard(rid)
+        self._imported.discard(rid)
+
+    def close(self):
+        pass
+
+    def step(self, rows, *, capture_logits):
+        self.steps.append((tuple(rows), bool(capture_logits)))
+        return {
+            request_id: SimpleNamespace(
+                token_id=(int(token) + 11) % 50 + 1,
+                logits=None,
+                hidden_seeds=None,
+                native_sample=None,
+            )
+            for request_id, token in rows
+        }
+
+    def request_telemetry(self, request_id):
+        del request_id
+        return None
+
+
+def test_exact_retry_imports_restored_state_into_ar_batch(monkeypatch) -> None:
+    prompt = "C" * 700 + " question?"
+    results = {}
+    for mode in ("off", "radix"):
+        driver, generator = _serving(monkeypatch, prefix_cache=mode, chunk=64)
+        native = generator._resident_model_runner
+        batch = _FakeARBatch()
+        native._ar_batch = batch
+        native._ar_batch_mode = "fake"
+        try:
+            outputs = [
+                driver.generate_detailed(GenerationRequest(
+                    prompts=(prompt,), max_tokens=3, temperature=0.0,
+                    top_p=1.0, ignore_eos=True,
+                ))[0]
+                for _ in range(2)
+            ]
+        finally:
+            driver.close()
+        results[mode] = (outputs, batch)
+    cold, _ = results["off"]
+    warm, batch = results["radix"]
+    assert [output.generated_token_ids for output in warm] == [
+        output.generated_token_ids for output in cold
+    ]
+    assert [position for _rid, position in batch.imports] == [
+        len(_Tokenizer().encode(prompt)),
+    ] * 2
+    block = warm[1].telemetry.diagnostics["prefix_cache"]
+    assert block["hit"] is True and block["exact_retry"] is True
+    assert block["executed_prefill_tokens"] == 0
+    assert batch.steps
+
+
+def test_exact_logit_retry_reuses_raw_logits_for_controlled_sampling(monkeypatch) -> None:
+    prompt = "B" * 600 + " question?"
+    results = {}
+    for mode in ("off", "radix"):
+        driver, generator = _serving(monkeypatch, prefix_cache=mode, chunk=64)
+        native = generator._resident_model_runner
+        try:
+            request = GenerationRequest(
+                prompts=(prompt,), max_tokens=3, temperature=0.7, top_p=1.0,
+                seed=123, ignore_eos=True,
+            )
+            outputs = [driver.generate_detailed(request)[0] for _ in range(2)]
+            observability = native.observability_snapshot()["prefix_cache"]
+        finally:
+            driver.close()
+        results[mode] = (outputs, observability)
+    cold, _ = results["off"]
+    warm, observability = results["radix"]
+    assert [output.generated_token_ids for output in warm] == [
+        output.generated_token_ids for output in cold
+    ]
+    block = warm[1].telemetry.diagnostics["prefix_cache"]
+    assert block["hit"] is True and block["exact_retry"] is True
+    assert block["exact_logits"] is True
+    assert block["reused_tokens"] == len(_Tokenizer().encode(prompt))
+    assert block["executed_prefill_tokens"] == 0
+    assert observability["stats"]["exact_logit_retries"] == 1
+    assert observability["stats"]["logit_entries"] >= 1
+
+
+@pytest.mark.parametrize(
+    'shared, reused',
+    [(511, [0, 0, 0]), (512, [0, 0, 0]), (515, [0, 0, 0]),
+     (516, [0, 0, 516]), (769, [0, 0, 768])],
+)
 def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused):
     prompts = ['a' * shared + suffix * 512 for suffix in 'bcd']
     results = {}
@@ -556,7 +931,7 @@ def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused)
     assert [o.generated_token_ids for o in results['radix']] == [
         o.generated_token_ids for o in results['off']]
     assert [o.telemetry.diagnostics['prefix_cache']['reused_tokens']
-            for o in results['radix']] == [0, 0, reused]
+            for o in results['radix']] == reused
 
 
 def test_reserve_admission_moves_the_prompt_cursor_past_reused_tokens(monkeypatch) -> None:

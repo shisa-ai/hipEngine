@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,7 @@ from hipengine.runtime.qwen4_exp_prefix_cache import (
     MIN_BRANCH_SUFFIX_TOKENS,
     MIN_CAPTURE_SPACING_TOKENS,
     MIN_PREFIX_TOKENS,
+    ROOT_PREFIX_TOKENS,
     ParkedPrefixSnapshot,
     PrefixCacheUnsupported,
     PrefixChain,
@@ -66,6 +68,8 @@ class Qwen4ExpServingPrefix:
         cache = self._prefix
         row.prefix_chain = PrefixChain()
         row.prefix_source = None
+        row.prefix_exact_retry = False
+        row.prefix_exact_logits = False
         if cache is None:
             row.prefix_reason = "cache_off"
             return None
@@ -89,7 +93,17 @@ class Qwen4ExpServingPrefix:
             row.prefix_reason = "prompt_too_short"
         else:
             started = time.perf_counter()
-            lookup = cache.lookup(row.prompt_ids, need_draft=row.draft is not None, chunk_grid=grid)
+            exact_eligible = (
+                row.draft is None
+                and not bool(getattr(row, "mtp_budget", 0))
+            )
+            lookup = cache.lookup(
+                row.prompt_ids,
+                need_draft=row.draft is not None,
+                chunk_grid=grid,
+                allow_exact=exact_eligible,
+                need_logits=bool(row.controlled),
+            )
             row.prefix_lookup = True
             row.prefix_matched_tokens = int(lookup.matched_tokens)
             snapshot = lookup.snapshot
@@ -124,13 +138,44 @@ class Qwen4ExpServingPrefix:
                         row.previous_hidden = np.array(snapshot.previous_hidden, copy=True)
                     row.prefill_tokens_seen = restored
                     row.prefix_reason = None
+                    if lookup.exact:
+                        logits = (
+                            None if snapshot.logits is None
+                            else np.array(snapshot.logits, dtype=np.float32, copy=True)
+                        )
+                        token_id = snapshot.token_id
+                        if token_id is None and logits is not None:
+                            token_id = int(np.argmax(logits))
+                        if token_id is not None:
+                            row.prefix_exact_retry = True
+                            row.prefix_exact_logits = logits is not None
+                            row.next_result = SimpleNamespace(
+                                token_id=int(token_id), logits=logits,
+                                hidden_seeds=None, native_sample=None,
+                            )
+                            row.prefill_tokens_seen = length
+                            now = time.perf_counter()
+                            row.prefill_started_at = now
+                            row.prefill_completed_at = now
+                            row.prefix_reused_tokens = length
+                            row.prefix_last_capture = length
+                            row.prefix_targets = []
+                            row.prefix_restore_ms = (now - started) * 1e3
+                            cache.note_exact_retry(used_logits=logits is not None)
+                            self._import_ar_batch(row)
+                            return replace(request, next_prompt_index=length)
             row.prefix_restore_ms = (time.perf_counter() - started) * 1e3
             if row.prefix_reason is not None:
                 cache.note_fallback(row.prefix_reason.split(":", 1)[0])
         row.prefix_reused_tokens = restored
         row.prefix_last_capture = restored
-        targets = [(target, length - 1, "grid") for target in capture_targets(length, chunk)
-                   if target > restored + MIN_CAPTURE_SPACING_TOKENS // 2]
+        targets = []
+        for target in capture_targets(length, chunk):
+            if target == ROOT_PREFIX_TOKENS:
+                if target > restored:
+                    targets.append((target, length - 1, "root"))
+            elif target > restored + MIN_CAPTURE_SPACING_TOKENS // 2:
+                targets.append((target, length - 1, "grid"))
         if (
             cohort_target >= MIN_COHORT_PREFIX_TOKENS
             and cohort_target < length
@@ -186,7 +231,7 @@ class Qwen4ExpServingPrefix:
                 return split - start
         return length
 
-    def _capture_prefix(self, row) -> None:
+    def _capture_prefix(self, row, result=None) -> None:
         """Checkpoint a completed prefill boundary when it is worth keeping."""
 
         cache = self._prefix
@@ -202,7 +247,7 @@ class Qwen4ExpServingPrefix:
             row.prefix_targets = [target for target in row.prefix_targets if target[0] > depth]
             hits = [target for target in due if depth <= target[1]]
             if hits and (
-                hits[-1][2] == "cohort"
+                hits[-1][2] in ("cohort", "root")
                 or depth - row.prefix_last_capture >= MIN_CAPTURE_SPACING_TOKENS
             ):
                 kind = hits[-1][2]
@@ -213,10 +258,16 @@ class Qwen4ExpServingPrefix:
         ):
             return
         draft = row.draft if row.draft is not None and row.previous_hidden is not None else None
+        logits = None
+        token_id = None
+        if kind == "prompt_end" and result is not None and draft is None:
+            logits = getattr(result, "logits", None)
+            token_id = getattr(result, "token_id", None)
         try:
             chain, snapshot, _ = cache.capture(
                 row.prompt_ids[:depth], row.runner, draft,
                 chain=row.prefix_chain, previous_hidden=row.previous_hidden, kind=kind,
+                logits=logits, token_id=token_id,
             )
         except PrefixCacheUnsupported as error:
             self._prefix_unsupported = f"unsupported_layout: {error}"
@@ -256,6 +307,8 @@ class Qwen4ExpServingPrefix:
             "state_clone_bytes": int(row.prefix_restore_bytes),
             "restore_ms": round(float(row.prefix_restore_ms), 3),
             "captures": int(row.prefix_captures),
+            "exact_retry": bool(getattr(row, "prefix_exact_retry", False)),
+            "exact_logits": bool(getattr(row, "prefix_exact_logits", False)),
             "fallback_reason": reason,
             "cache_resident_entries": 0 if cache is None else cache.entries,
             "cache_resident_bytes": 0 if cache is None else cache.resident_bytes,
