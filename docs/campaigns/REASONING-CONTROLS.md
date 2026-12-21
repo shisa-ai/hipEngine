@@ -9,7 +9,9 @@ Last updated: 2026-12-22
 Status: **Muse rendering shipped; shared normalization proposed.** `ab299ead0`
 supersedes the strength-zero workaround in `152dca026`. Muse uses the embedded
 GGUF template when present and rejects explicit off with HTTP 400. On 1.5,
-`low` still reasons. The cross-model mappings below need lead review.
+`low` still reasons. The local 1.0 template reads `reasoning_strength` directly
+and defaults to `high`; its live level/off behavior still needs a probe. The
+cross-model mappings below need lead review.
 
 This is a campaign/proposal record, not a binding contract. The durable
 contract after approval should live in a reference document and in the model
@@ -127,7 +129,7 @@ generator rejection test does not establish the HTTP response for either.
 | Model | Artifact / source evidence | Native reasoning control |
 | --- | --- | --- |
 | Muse Glimmer 1.5 | Embedded GGUF template (`reasoning_effort_map`); `hipengine/chat/muse_glimmer.py` | Numeric strength `low=8`, `medium=32`, `high=256`, `xhigh=512`; default `xhigh`; no off mode |
-| Muse Glimmer 1.0 30B | `muse_reasoning_effort` and `render_muse_glimmer_template` | Without a map, passes non-disable names through; hipEngine rejects off. Verify native levels and default on the legacy GGUF. |
+| Muse Glimmer 1.0 30B | Local `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` template; `muse_reasoning_effort` and `render_muse_glimmer_template` | Template reads `reasoning_strength` directly and defaults to `high`; no effort map or value validation. hipEngine currently rejects off; native level names and off behavior need a live 1.0 probe. |
 | Qwen4-35B-A3B | Local Qwen4 GGUF template; `tests/fixtures/qwen4exp_chat_template.jinja` is the Flash-Next template | `xhigh`, `high`, `low`, `off`; default `high` |
 | Qwen3.8-Flash-Next | `tests/fixtures/qwen4exp_chat_template.jinja`; local Qwen3.8-Flash-Next GGUF | `xhigh`, `medium`, `low`; `high` remaps to `xhigh`; default `xhigh` |
 | Qwen3.8-27B | Local Qwen3.8-27B GGUF template | `low`, `medium`, `xhigh`; `high` remaps to `xhigh`; default `xhigh`; `enable_thinking=false` pre-closes |
@@ -140,12 +142,13 @@ generator rejection test does not establish the HTTP response for either.
 | Generic Qwen-style path | `hipengine/server/api.py` `render_chat_prompt` | Pre-closed `<think>` for off; prompt hint plus host budget for levels |
 | LlamaDense | Checkpoint ChatML template; `hipengine/tokenization/llama_dense.py` | Template may use `enable_thinking`; no effort scale |
 
-**Why Muse rejects off.** In the [1.5 reasoning-off probe](../../benchmarks/EXPERIMENTS.md)
+**Why Muse 1.5 rejects off.** In the [1.5 reasoning-off probe](../../benchmarks/EXPERIMENTS.md)
 (2026-12-22, UD-Q4_K_XL, gfx1151, five greedy prompts), strength zero still
 produced 9–64 reasoning tokens. Removing the strength line and `self` produced
 52–310. Blocking `=self` eliminated reasoning on those prompts but lost the
 weather tool call. None of these is a supported off mode. The probe did not
-test 1.0.
+test 1.0; the 1.0 template has no map or validation, so its off behavior must
+be measured before the current 400 is treated as a 1.0 capability claim.
 
 External evidence used for the two non-template cases:
 
@@ -174,7 +177,7 @@ Disable aliases are `none`, `off`, `disabled`, `disable`, `0`, `false`,
 | Model | Disable (`none` / off / `enable_thinking=false`) | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | Default (no control) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Muse Glimmer 1.5 | **400: no off mode** | `8` | `8` | `32` | `256` | `512` | `512` | `512` (`xhigh`) |
-| Muse Glimmer 1.0 30B | **400: off unsupported** | verify | verify | verify | verify | verify | verify | verify (`high` without template) |
+| Muse Glimmer 1.0 30B | **TBD: probe 1.0 off** (current code returns 400) | verify | verify | verify | verify | verify | verify | `high` (confirmed template default) |
 | Qwen4-35B-A3B | `off` | `low` | `low` | `high` | `high` | `xhigh` | `xhigh` | `high` |
 | Qwen3.8-Flash-Next | `enable_thinking=false` | `low` | `low` | `medium` | `xhigh` | `xhigh` | `xhigh` | `xhigh` |
 | NemoChonk | **400: no off mode** | `low` | `low` | `high` | `high` | `max` | `max` | `high` |
@@ -266,7 +269,13 @@ Notes:
    the server path uses the generic ChatML renderer.
 7. **Gemma 4 default.** The matrix proposes on to match the direct renderer.
    Keeping the template and HTTP default off avoids changing existing requests.
-8. **Capabilities endpoint.** Optional follow-up: publish a
+8. **Muse Glimmer 1.0 levels and off.** The local 1.0 template reads
+   `reasoning_strength` directly (default `high`) and accepts arbitrary strings.
+   Run a live 1.0 probe over `low`/`medium`/`high`/`xhigh`/`minimal`/`max`,
+   `0`, and off before deciding whether to alias standard levels, validate the
+   name set, or reject off. Current hipEngine passes non-disable names through
+   and rejects off with 400.
+9. **Capabilities endpoint.** Optional follow-up: publish a
    `reasoning_controls` block per loaded model in
    `GET /v1/hipengine/capabilities` (supported levels, off support, default,
    budget support) so clients do not have to guess from model names. This is
@@ -280,9 +289,11 @@ Notes:
    request state; add resolved native effort to the render path rather than
    rewriting the public schema.
 2. **Per-model adapters.**
-   - Muse: verify the 1.0 embedded template against the supported Q4_K_M GGUF
-     before assigning aliases. Compare both versions with upstream rendering,
-     including system overrides and assistant history with tool calls.
+   - Muse: the local 1.0 GGUF template is confirmed to read
+     `reasoning_strength` directly with default `high`; run the live 1.0
+     strength/off probe before assigning aliases. Compare both versions with
+     upstream rendering, including system overrides and assistant history with
+     tool calls.
    - Qwen4Exp: normalize effort against the embedded template's allowed values
      (`xhigh/high/low/off` vs `xhigh/medium/low`) and handle disable without a
      conflict.
@@ -344,14 +355,18 @@ Local code and fixtures:
 - `hipengine/server/api.py`: `_thinking_control_from_request`,
   `_model_template_thinking_enabled`,
   `_render_chat_prompt_with_model_protocol`, `_THINKING_EFFORT_DEFAULTS`
-- `hipengine/chat/muse_glimmer.py`, `hipengine/chat/qwen4_exp.py`,
-  `hipengine/chat/gemma4.py`, `hipengine/chat/poolside_v1.py`
+- `hipengine/chat/muse_glimmer.py`, `hipengine/chat/errors.py`,
+  `hipengine/chat/qwen4_exp.py`, `hipengine/chat/gemma4.py`,
+  `hipengine/chat/poolside_v1.py`
 - `hipengine/generation/{muse_glimmer_gguf,qwen4_exp_gguf,nemochonk,gemma4_gguf,laguna_gguf,hy4_gguf,inkling2_gguf}.py`
 - `hipengine/tokenization/{nemochonk,llama_dense,maple}.py`
 - `tests/fixtures/qwen4exp_chat_template.jinja`
 - `tests/fixtures/laguna_poolside_v1_template.json`
+- `tests/fixtures/muse_glimmer/reasoning_mini.jinja`
+- `worklog/entries/20261221T154721.501380Z-lhl-muse-reasoning-controls-41b188.md`
+- `benchmarks/EXPERIMENTS.md` Muse Glimmer reasoning-off row (2026-12-22)
 - Local GGUF templates inspected for Gemma 4, Qwen3.5, Qwen3.6, Qwen3.8-27B,
-  Qwen4, Laguna, and Inkling 2 Mini.
+  Qwen4, Laguna, Inkling 2 Mini, and Muse Glimmer 1.0/1.5.
 - `/models/NemoChonk-Nano-95B-A7B-Preview/README.md` and `tekken.json`
   (`model_settings_builder.reasoning_effort`).
 
