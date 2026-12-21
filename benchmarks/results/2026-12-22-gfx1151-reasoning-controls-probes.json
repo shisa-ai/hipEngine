@@ -8,7 +8,7 @@
  },
  "script": "scripts/reasoning_controls_probe.py",
  "runs": {
-  "qwen36_35b_ud_q4km_before_0815eb474": {
+  "qwen36_35b_ud_q4km_before_c44046545": {
    "engine": "hipengine",
    "model": "q36",
    "base_url": "http://127.0.0.1:8711",
@@ -496,7 +496,7 @@
     }
    ]
   },
-  "qwen36_35b_ud_q4km_after_0815eb474": {
+  "qwen36_35b_ud_q4km_after_c44046545": {
    "engine": "hipengine",
    "model": "q36",
    "base_url": "http://127.0.0.1:8711",
@@ -618,7 +618,7 @@
     }
    ]
   },
-  "qwen4_35b_ud_q4kxl_before_0815eb474": {
+  "qwen4_35b_ud_q4kxl_before_c44046545": {
    "engine": "hipengine",
    "model": "q4",
    "base_url": "http://127.0.0.1:8711",

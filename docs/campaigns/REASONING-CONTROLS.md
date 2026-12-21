@@ -9,7 +9,7 @@ Last updated: 2026-12-22
 Status: **implemented; live-verified on Qwen3.6, Qwen4, Inkling 2 Mini,
 Muse 1.0/1.5 and NemoChonk; Tier E run on Qwen4 and NemoChonk.** Fixes from
 live probes: Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object
-forcing inside open reasoning (`0815eb474`), Inkling channel parsing
+forcing inside open reasoning (`c44046545`), Inkling channel parsing
 (`c71c6f82f`) and off suppression (`5aa3699fa`), omission equal to the default
 level (`73ea92b15`). Not live-checked here: Qwen3.8-27B, Flash-Next and Hy4
 (no weights on this host), Laguna (local artifact is Q8_0), Gemma 4.
@@ -469,7 +469,7 @@ from source or template, not measured.
   `high`; `xhigh`/`max`→`xhigh`; off→`off`; default `high`. Omission now gets
   the `high` host budget, so it is the same request as explicit `high`.
 - **Live evidence**: [Qwen4 probes](#qwen4-35b-probes). The default JSON-schema
-  request failed until `0815eb474` (JSON-object forcing ran inside the open
+  request failed until `c44046545` (JSON-object forcing ran inside the open
   reasoning block).
 - **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅; Tier C ✅; Tier E ✅
   (task battery, below).
@@ -613,7 +613,7 @@ Artifacts: `benchmarks/results/2026-12-22-gfx1151-reasoning-controls-*.json`.
 
 ### Qwen3.6-35B probes
 
-`unsloth` Qwen3.6-35B-A3B UD-Q4_K_XL, `max_tokens` 2048, before `0815eb474`.
+`unsloth` Qwen3.6-35B-A3B UD-Q4_K_XL, `max_tokens` 2048, before `c44046545`.
 
 | Control | Reasoning chars | Correct | Failures |
 | --- | --- | --- | --- |
@@ -636,12 +636,12 @@ Qwen4-35B-A3B UD-Q4_K_XL (served from the shard directory), `max_tokens` 4096.
 | `enable_thinking=false` | 0 | 7/7 | |
 | `reasoning_effort=none` | 0 | 7/7 | |
 
-After `0815eb474`, default JSON-schema, guided choice, tool call and fact
+After `c44046545`, default JSON-schema, guided choice, tool call and fact
 match explicit `high` token for token (JSON: 82 tokens, valid object; tool:
 `tool_calls`). After `73ea92b15`, default and `high` are identical on all
 seven prompts.
 
-Qwen3.6 after `0815eb474` (`max_tokens` 2048): default JSON-schema
+Qwen3.6 after `c44046545` (`max_tokens` 2048): default JSON-schema
 `{"capital":"Tokyo","population_millions":125.7}` (1103 tokens), choice `no`,
 tool call made; default code still stops at the length limit, because a
 binary template's omission (like `enable_thinking=true`) installs no host
