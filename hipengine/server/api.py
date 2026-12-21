@@ -6281,7 +6281,13 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
             force_sequence_completion_reason=(
                 "tool_call_sequence_completion" if force_sequence_completion_token_sequences else None
             ),
-            json_object_close_forcing=_json_object_close_forcing(request),
+            json_object_close_forcing=_json_object_close_forcing_for_phase(
+                request,
+                engine,
+                thinking_budget=thinking_budget,
+                prepared_thinking=prepared_thinking,
+                chat_default_max_tokens=config.chat_default_max_tokens,
+            ),
             tool_call_constraint=tool_call_constraint,
             grammar=_grammar_sampling_spec(
                 request,
@@ -14196,8 +14202,18 @@ def _thinking_budget_sampling_kwargs(
         )
     else:
         thinking = prepared_thinking
+    # The JSON-object constraint only defers to the reasoning phase through a
+    # thinking-budget state. When the template opens reasoning and no budget
+    # was asked for, install a phase tracker (close sequence, cap at the
+    # generation budget) so the constraint starts after </think> instead of
+    # forcing "{" as the first reasoning token.
+    phase_tracking = (
+        thinking.effective_enabled is True
+        and _json_object_close_forcing(request)
+        and bool(getattr(_model_chat_protocol_target(engine), "supports_thinking_budget", True))
+    )
     if thinking.enabled is False or thinking.effective_enabled is False or (
-        thinking.hard_think_cap is None and not thinking.min_answer_tokens
+        thinking.hard_think_cap is None and not thinking.min_answer_tokens and not phase_tracking
     ):
         return {}
     if generation_budget is _THINKING_BUDGET_UNSET:
@@ -14214,6 +14230,8 @@ def _thinking_budget_sampling_kwargs(
     if not close_token_ids:
         return {}
     cap = _effective_thinking_token_cap(thinking, close_token_ids, generation_budget)
+    if cap is None and phase_tracking and generation_budget is not None:
+        cap = max(0, int(generation_budget) - len(close_token_ids))
     if cap is None:
         return {}
     return {
@@ -16524,6 +16542,36 @@ def _structured_json_object_prefix_validation(
     if guided_mode == "json_schema":
         return json_schema_root_object(_guided_json_schema(request))
     return False
+
+
+def _json_object_close_forcing_for_phase(
+    request: CompletionRequest | ChatCompletionRequest,
+    engine: Any,
+    *,
+    thinking_budget: Mapping[str, Any],
+    prepared_thinking: _ThinkingControl | None,
+    chat_default_max_tokens: int | None,
+) -> bool:
+    """JSON-object forcing, unless it would start inside an open reasoning block.
+
+    The constraint follows the reasoning phase only through a thinking-budget
+    state. Without one (a model that cannot track ``</think>`` on the host), a
+    prompt that opens reasoning would get ``{`` forced as its first reasoning
+    token, so the forcing is skipped and the structured-output check still
+    validates the answer.
+    """
+
+    if not _json_object_close_forcing(request):
+        return False
+    if not isinstance(request, ChatCompletionRequest) or thinking_budget:
+        return True
+    if request.continuation_id is not None:
+        return True
+    thinking = _request_thinking_control(
+        request, engine, chat_default_max_tokens=chat_default_max_tokens,
+        prepared=prepared_thinking,
+    )
+    return thinking.effective_enabled is not True
 
 
 def _json_object_close_forcing(request: CompletionRequest | ChatCompletionRequest) -> bool:

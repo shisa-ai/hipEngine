@@ -782,3 +782,37 @@ def test_allow_unbounded_with_explicit_off_is_rejected_and_alone_opens_reasoning
     engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": False}})
     assert response.status_code == 200, response.text
     assert _prompt_text(engine).endswith("<think></think>")
+
+
+_JSON_FORMAT = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+
+
+@pytest.mark.parametrize("make_target", [_qwen36_target, _qwen4_target])
+def test_json_forcing_starts_after_template_opened_reasoning(make_target, captured_grammar):
+    # The JSON-object constraint defers to reasoning only through a phase
+    # tracker; without one it forced "{" as the first reasoning token.
+    engine, response = _post(make_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400})
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert sampling.json_object_close_forcing is True
+    assert sampling.thinking_close_token_ids == (1, 2, 3)
+    assert sampling.thinking_hard_token_cap == 400 - 3
+    # Reasoning off: the answer starts at token 0 and needs no tracker.
+    engine, response = _post(
+        make_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400, "enable_thinking": False}
+    )
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is True
+    assert _sampling(engine).thinking_hard_token_cap is None
+
+
+def test_json_forcing_is_skipped_inside_reasoning_without_phase_tracking():
+    # Laguna cannot track </think> on the host (no thinking-budget support).
+    engine, response = _post(_laguna_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400})
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is False
+    assert _sampling(engine).thinking_hard_token_cap is None
+    engine, response = _post(
+        _laguna_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400, "enable_thinking": False}
+    )
+    assert _sampling(engine).json_object_close_forcing is True
