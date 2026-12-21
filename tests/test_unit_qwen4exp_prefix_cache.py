@@ -465,6 +465,117 @@ def test_lru_eviction_removes_the_selected_owner_not_array_equal_snapshot(depths
     assert arena.live == baseline
 
 
+def test_protected_lru_keeps_hit_checkpoint_over_one_off_prompts() -> None:
+    arena = _Arena()
+    per_entry = _entry_bytes(600)
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry * 3, max_entries=3)
+    shared = _tokens(600, seed=71)
+    writer = _ArenaRunner(arena)
+    _prefill(writer, shared)
+    chain, snapshot, _ = cache.capture(
+        shared, writer, None, chain=PrefixChain(),
+        previous_hidden=None, kind="prompt_end",
+    )
+    assert snapshot is not None
+    cache.release_chain(chain)
+    lookup = cache.lookup(shared + [1], need_draft=False)
+    assert lookup.snapshot is snapshot
+    warm = _ArenaRunner(arena)
+    warm.reset()
+    restored, _ = cache.restore(snapshot, warm, None)
+    cache.release_chain(restored)
+    assert snapshot.hits == 1 and snapshot.protected
+    assert cache.protected_entries == 1
+    assert cache.protected_bytes <= cache.limit_bytes // 2
+    assert cache.counters["protected_promotions"] == 1
+
+    one_offs = []
+    for seed in (72, 73, 74):
+        prompt = _tokens(600, seed=seed)
+        other = _ArenaRunner(arena)
+        _prefill(other, prompt)
+        chain, new_snapshot, _ = cache.capture(
+            prompt, other, None, chain=PrefixChain(),
+            previous_hidden=None, kind="prompt_end",
+        )
+        assert new_snapshot is not None
+        cache.release_chain(chain)
+        one_offs.append((prompt, new_snapshot))
+    # Three one-off prompt endings passed through a three-slot cache; the
+    # oldest one-off was evicted and the reused shared checkpoint survived.
+    assert cache.entries == 3 and cache.counters["evictions"] == 1
+    assert cache.counters["protected_promotions"] == 1
+    assert cache.lookup(shared + [1], need_draft=False).snapshot is snapshot
+    assert cache.lookup(one_offs[0][0] + [1], need_draft=False).snapshot is None
+    assert cache.lookup(one_offs[1][0] + [1], need_draft=False).snapshot is one_offs[1][1]
+    assert cache.lookup(one_offs[2][0] + [1], need_draft=False).snapshot is one_offs[2][1]
+    assert cache.resident_bytes <= cache.limit_bytes
+    assert cache.protected_bytes <= cache.limit_bytes // 2
+    cache.close()
+
+
+def test_shared_capture_protects_and_demotes_oldest_within_half_budget() -> None:
+    arena = _Arena()
+    per_entry = _entry_bytes(600)
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry * 4, max_entries=4)
+    snapshots = []
+    for seed in (80, 81, 82):
+        prompt = _tokens(600, seed=seed)
+        runner = _ArenaRunner(arena)
+        _prefill(runner, prompt)
+        chain, snapshot, _ = cache.capture(
+            prompt, runner, None, chain=PrefixChain(),
+            previous_hidden=None, kind="cohort", shared=True,
+        )
+        assert snapshot is not None
+        cache.release_chain(chain)
+        snapshots.append(snapshot)
+    assert cache.entries == 3
+    assert cache.protected_entries == 2
+    assert cache.protected_bytes <= cache.limit_bytes // 2
+    assert cache.counters["protected_promotions"] == 3
+    assert cache.counters["protected_demotions"] == 1
+    # New shared cohorts age the oldest protected checkpoint out of the
+    # protected segment without evicting it from the cache.
+    assert snapshots[0].protected is False
+    assert snapshots[1].protected and snapshots[2].protected
+    cache.close()
+
+
+def test_protected_segment_rejects_entry_larger_than_half_budget() -> None:
+    arena = _Arena()
+    per_entry = _entry_bytes(600)
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=per_entry, max_entries=4)
+    prompt = _tokens(600, seed=90)
+    runner = _ArenaRunner(arena)
+    _prefill(runner, prompt)
+    chain, snapshot, _ = cache.capture(
+        prompt, runner, None, chain=PrefixChain(),
+        previous_hidden=None, kind="prompt_end",
+    )
+    assert snapshot is not None
+    cache.release_chain(chain)
+    warm = _ArenaRunner(arena)
+    warm.reset()
+    restored, _ = cache.restore(snapshot, warm, None)
+    cache.release_chain(restored)
+    assert snapshot.hits == 1 and not snapshot.protected
+    assert cache.protected_entries == 0
+    assert cache.counters["protected_promotions"] == 0
+    other_prompt = _tokens(600, seed=91)
+    other = _ArenaRunner(arena)
+    _prefill(other, other_prompt)
+    chain, second, _ = cache.capture(
+        other_prompt, other, None, chain=PrefixChain(),
+        previous_hidden=None, kind="prompt_end",
+    )
+    assert second is not None
+    cache.release_chain(chain)
+    assert cache.entries == 1 and cache.counters["evictions"] == 1
+    assert cache.lookup(prompt + [1], need_draft=False).snapshot is None
+    cache.close()
+
+
 def test_capture_targets_cover_the_root_tail_and_long_prompt_grid() -> None:
     assert capture_targets(200, 1024) == ()
     assert capture_targets(3000, 1024) == (256, 1976)

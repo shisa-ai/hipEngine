@@ -267,7 +267,7 @@ class Qwen4ExpServingPrefix:
             chain, snapshot, _ = cache.capture(
                 row.prompt_ids[:depth], row.runner, draft,
                 chain=row.prefix_chain, previous_hidden=row.previous_hidden, kind=kind,
-                logits=logits, token_id=token_id,
+                logits=logits, token_id=token_id, shared=(kind == "cohort"),
             )
         except PrefixCacheUnsupported as error:
             self._prefix_unsupported = f"unsupported_layout: {error}"

@@ -19,8 +19,11 @@ continues exactly as the run that wrote those rows would have. Two independent
 cold prefills of the same text never share rows.
 
 The cache holds device memory under one byte budget and evicts the least
-recently used checkpoint first. A lookup that finds nothing usable is a cache
-miss with a named reason; it never refuses the request.
+recently used checkpoint first, except that a small protected LRU segment (at
+most half of the entry and byte budgets) keeps checkpoints that are reused or
+shared within an admitted batch ahead of one-off prompt endings. A lookup that
+finds nothing usable is a cache miss with a named reason; it never refuses the
+request.
 """
 
 from __future__ import annotations
@@ -237,6 +240,10 @@ class PrefixSnapshot:
     # sampled) and the argmax token for the greedy token-only path.
     logits: np.ndarray | None = None
     token_id: int | None = None
+    # Protected LRU segment: reused or batch-shared checkpoints survive
+    # one-off prompt endings until the protected half-budget is reclaimed.
+    hits: int = 0
+    protected: bool = False
 
     @property
     def has_draft(self) -> bool:
@@ -263,6 +270,8 @@ class ParkedPrefixSnapshot:
     heap_bytes: int
     logits: np.ndarray | None = None
     token_id: int | None = None
+    hits: int = 0
+    protected: bool = False
 
     @property
     def has_draft(self) -> bool:
@@ -416,7 +425,8 @@ class Qwen4ExpPrefixCache:
             "host_evictions": 0, "host_park_failures": 0,
             "exact_retries": 0, "exact_logit_retries": 0,
             "exact_token_retries": 0, "logit_captures": 0,
-            "logit_evictions": 0,
+            "logit_evictions": 0, "protected_promotions": 0,
+            "protected_demotions": 0,
         }
         self.fallback_reasons: dict[str, int] = {}
         self.capture_skips: dict[str, int] = {}
@@ -452,6 +462,63 @@ class Qwen4ExpPrefixCache:
     def host_bytes(self) -> int:
         committed = 0 if self._host_arena is None else self._host_arena.committed_bytes
         return committed + self._parked_heap_bytes
+
+    @property
+    def protected_entries(self) -> int:
+        return sum(
+            1 for item in (*self._snapshots, *self._parked) if item.protected
+        )
+
+    @property
+    def protected_bytes(self) -> int:
+        return sum(
+            self._snapshot_charge(item)
+            for item in (*self._snapshots, *self._parked) if item.protected
+        )
+
+    def _snapshot_charge(self, item: PrefixSnapshot | ParkedPrefixSnapshot) -> int:
+        if isinstance(item, ParkedPrefixSnapshot):
+            return sum(spec[3] for spec in item.segment_specs) + item.recurrent_bytes
+        return sum(segment.nbytes for segment in item.segments) + item.recurrent.nbytes
+
+    def _protect(self, item: PrefixSnapshot | ParkedPrefixSnapshot) -> None:
+        if item.protected:
+            return
+        if self.max_entries < 2 or self.limit_bytes <= 0:
+            return
+        half_entries = self.max_entries // 2
+        half_bytes = self.limit_bytes // 2
+        charge = self._snapshot_charge(item)
+        if half_entries <= 0 or charge > half_bytes:
+            return
+        others = [
+            other for other in (*self._snapshots, *self._parked)
+            if other.protected and other is not item
+        ]
+        protected_bytes = sum(self._snapshot_charge(other) for other in others)
+        while others and (
+            len(others) >= half_entries or protected_bytes + charge > half_bytes
+        ):
+            victim = min(
+                others,
+                key=lambda other: (
+                    self._lineage_last_used.get(other.lineage, other.last_used),
+                    other.last_used,
+                ),
+            )
+            victim.protected = False
+            protected_bytes -= self._snapshot_charge(victim)
+            others.remove(victim)
+            self.counters["protected_demotions"] += 1
+        if len(others) >= half_entries or protected_bytes + charge > half_bytes:
+            return
+        item.protected = True
+        self.counters["protected_promotions"] += 1
+
+    def _record_hit(self, item: PrefixSnapshot | ParkedPrefixSnapshot) -> None:
+        item.hits += 1
+        self.counters["hits"] += 1
+        self._protect(item)
 
     @property
     def logit_entries(self) -> int:
@@ -528,6 +595,7 @@ class Qwen4ExpPrefixCache:
             victim = min(
                 candidates,
                 key=lambda item: (
+                    1 if item.protected else 0,
                     self._lineage_last_used.get(item.lineage, item.last_used),
                     item.last_used,
                 ),
@@ -562,6 +630,8 @@ class Qwen4ExpPrefixCache:
             "host_heap_bytes": self._parked_heap_bytes,
             "host_slab_count": int(arena_stats.get("slab_count", 0)),
             "host_arena": arena_stats,
+            "protected_entries": self.protected_entries,
+            "protected_bytes": self.protected_bytes,
             "logit_entries": self.logit_entries,
             "logit_bytes": self.logit_bytes,
             "max_logit_entries": self.max_logit_entries,
@@ -736,7 +806,7 @@ class Qwen4ExpPrefixCache:
         chain = self._chain(snapshot.segments, snapshot.depth, snapshot.lineage)
         snapshot.last_used = self._tick()
         self._lineage_last_used[snapshot.lineage] = snapshot.last_used
-        self.counters["hits"] += 1
+        self._record_hit(snapshot)
         self.counters["reused_tokens"] += snapshot.depth
         self.counters["restore_bytes"] += copied
         return chain, copied
@@ -804,7 +874,7 @@ class Qwen4ExpPrefixCache:
             draft.adopt_prefix_position(parked.depth)
         parked.last_used = self._tick()
         self._lineage_last_used[parked.lineage] = parked.last_used
-        self.counters["hits"] += 1
+        self._record_hit(parked)
         self.counters["reused_tokens"] += parked.depth
         self.counters["restore_bytes"] += copied
         self.counters["host_restore_bytes"] += copied
@@ -877,6 +947,8 @@ class Qwen4ExpPrefixCache:
             lineage=parked.lineage,
             logits=parked.logits,
             token_id=parked.token_id,
+            hits=parked.hits,
+            protected=parked.protected,
         )
         for segment in segments:
             self._segments.add(segment)
@@ -900,6 +972,7 @@ class Qwen4ExpPrefixCache:
         kind: str,
         logits: np.ndarray | None = None,
         token_id: int | None = None,
+        shared: bool = False,
     ) -> tuple[PrefixChain, PrefixSnapshot | None, str | None]:
         """Checkpoint ``runner`` at ``len(tokens)``; extend ``chain``.
 
@@ -923,6 +996,8 @@ class Qwen4ExpPrefixCache:
                 snapshot.last_used = self._tick()
                 self._lineage_last_used[snapshot.lineage] = snapshot.last_used
                 self._assign_exact_payload(snapshot, logits, token_id)
+                if shared:
+                    self._protect(snapshot)
                 self._skip("duplicate")
                 return chain, None, "duplicate"
         target = target_planes(runner)
@@ -986,6 +1061,8 @@ class Qwen4ExpPrefixCache:
         self._snapshots.append(snapshot)
         self._lineage_last_used[lineage] = snapshot.last_used
         self._assign_exact_payload(snapshot, logits, token_id)
+        if shared:
+            self._protect(snapshot)
         self.counters["captures"] += 1
         self.counters["capture_bytes"] += (0 if segment is None else segment.nbytes) + recurrent_bytes
         return new_chain, snapshot, None
@@ -1041,6 +1118,7 @@ class Qwen4ExpPrefixCache:
         lineage = min(
             lineages,
             key=lambda key: (
+                1 if any(item.protected for item in lineages[key]) else 0,
                 self._lineage_last_used.get(key, 0),
                 min(item.last_used for item in lineages[key]),
             ),
@@ -1116,6 +1194,8 @@ class Qwen4ExpPrefixCache:
             heap_bytes=new_heap,
             logits=snapshot.logits,
             token_id=snapshot.token_id,
+            hits=snapshot.hits,
+            protected=snapshot.protected,
         )
         self._snapshots.remove(snapshot)
         _free_device(snapshot.recurrent, self.runtime)
@@ -1151,6 +1231,7 @@ class Qwen4ExpPrefixCache:
             victim = min(
                 self._snapshots,
                 key=lambda item: (
+                    1 if item.protected else 0,
                     self._lineage_last_used.get(item.lineage, item.last_used),
                     item.last_used,
                     item.depth,
