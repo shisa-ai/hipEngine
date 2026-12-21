@@ -12,6 +12,7 @@ from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalize
 from tokenizers import pre_tokenizers as hf_pre_tokenizers
 
 from hipengine.loading.gguf import GGUFModelInfo
+from hipengine.tokenization.piece_cache import PieceTokenCache
 
 _QWEN35_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|"
@@ -103,6 +104,9 @@ class Qwen35GGUFTokenizer:
     _ordinary_encoder: Tokenizer | None = field(default=None, init=False, repr=False)
     _added_token_strings: tuple[str, ...] | None = field(default=None, init=False, repr=False)
     _added_token_pattern: re.Pattern[str] | None = field(default=None, init=False, repr=False)
+    _piece_cache: PieceTokenCache = field(
+        default_factory=PieceTokenCache, init=False, repr=False, compare=False
+    )
 
     supports_special_segmentation: ClassVar[bool] = True
 
@@ -178,26 +182,101 @@ class Qwen35GGUFTokenizer:
             self._added_token_strings = values
         return values
 
+    def _added_token_regex(self) -> re.Pattern[str] | None:
+        pattern = self._added_token_pattern
+        if pattern is None:
+            values = self.added_token_strings()
+            if not values:
+                return None
+            pattern = re.compile("|".join(re.escape(value) for value in values))
+            self._added_token_pattern = pattern
+        return pattern
+
     def has_added_token(self, text: str) -> bool:
         """Whether ordinary text contains any literal added/special token."""
 
         if not text:
             return False
-        pattern = self._added_token_pattern
+        pattern = self._added_token_regex()
+        return pattern is not None and pattern.search(text) is not None
+
+    def _encode_whole_special(self, text: str) -> list[int]:
+        return [
+            int(token_id)
+            for token_id in self.encoder.encode(
+                text,
+                add_special_tokens=False,
+            ).ids
+        ]
+
+    def _encode_special_cached(self, text: str) -> list[int]:
+        """Encode with specials, caching pieces split after added tokens.
+
+        Cutting right after each added-token match preserves tokenizer ids:
+        added tokens are atomic in the HF encoder and normalization/BPE cannot
+        merge across them. Short inputs and inputs without added tokens stay on
+        the direct path to avoid cache overhead.
+        """
+        if len(text) < 256:
+            return self._encode_whole_special(text)
+        pattern = self._added_token_regex()
         if pattern is None:
-            values = self.added_token_strings()
-            if not values:
-                return False
-            pattern = re.compile("|".join(re.escape(value) for value in values))
-            self._added_token_pattern = pattern
-        return pattern.search(text) is not None
+            return self._encode_whole_special(text)
+        pieces: list[str] = []
+        cursor = 0
+        for match in pattern.finditer(text):
+            end = match.end()
+            if end > cursor:
+                pieces.append(text[cursor:end])
+                cursor = end
+        if cursor < len(text):
+            pieces.append(text[cursor:])
+        if len(pieces) <= 1:
+            return self._encode_whole_special(text)
+
+        resolved: dict[str, object] = {}
+        missing: list[str] = []
+        cache = self._piece_cache
+        for piece in pieces:
+            if piece in resolved:
+                continue
+            cached = cache.get(piece)
+            if cached is not None:
+                resolved[piece] = cached
+            else:
+                missing.append(piece)
+        if missing:
+            raw_ids: list[list[int]]
+            encode_batch = getattr(self.encoder, "encode_batch", None)
+            if callable(encode_batch):
+                try:
+                    raw_ids = [
+                        [int(token_id) for token_id in encoding.ids]
+                        for encoding in encode_batch(missing, add_special_tokens=False)
+                    ]
+                except Exception:  # noqa: BLE001 - fall back to exact single encodes
+                    raw_ids = [
+                        self._encode_whole_special(piece) for piece in missing
+                    ]
+            else:
+                raw_ids = [self._encode_whole_special(piece) for piece in missing]
+            for piece, ids in zip(missing, raw_ids, strict=True):
+                cache.put(piece, ids)
+                resolved[piece] = ids
+        output: list[int] = []
+        for piece in pieces:
+            output.extend(resolved[piece])
+        return output
 
     def encode(self, text: str, *, allow_special: bool = True) -> list[int]:
-        encoder = self.encoder if allow_special else self._get_ordinary_encoder()
+        text = str(text)
+        if allow_special:
+            return self._encode_special_cached(text)
+        encoder = self._get_ordinary_encoder()
         return [
             int(token_id)
             for token_id in encoder.encode(
-                str(text),
+                text,
                 add_special_tokens=False,
             ).ids
         ]
