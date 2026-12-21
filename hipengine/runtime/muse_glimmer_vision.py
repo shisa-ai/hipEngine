@@ -1,8 +1,8 @@
 """Torch-free Muse Glimmer image encoder using FP32 gfx11 primitives + rocBLAS.
 
 Mirrors ``hipengine.kernels.cpu_reference.muse_glimmer_vision`` stage for stage
-(the f32-dequantized llama.cpp oracle pins both). Weights are dequantized to
-F32 once at load; every contraction is an exact-arithmetic sgemm, so the tower
+(the f32-dequantized llama.cpp oracle validated both). Weights are dequantized
+to F32 once at load; every contraction is an exact-arithmetic sgemm, so the tower
 computes the architecture's f32 semantics rather than llama.cpp's RDNA3 MMQ /
 flash-attention shortcuts (campaign doc §3.2 records the precision finding).
 """
@@ -112,6 +112,8 @@ class MuseGlimmerVisionRunner:
         pixels = np.asarray(pixels)
         if pixels.ndim != 3 or pixels.shape[2] != 3:
             raise ValueError('Muse Glimmer vision expects an HWC RGB image')
+        if pixels.dtype != np.uint8:
+            raise ValueError('Muse Glimmer vision expects a uint8 RGB image')
         h, w = pixels.shape[:2]
         if not w or not h:
             raise ValueError('Muse Glimmer vision expects a non-empty image')

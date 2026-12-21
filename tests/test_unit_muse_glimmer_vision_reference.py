@@ -64,6 +64,7 @@ def test_grid_size_preserves_aspect() -> None:
     ((55, 101), (56, 112), 4096),
     ((512, 512), (532, 532), 4096),
     ((168, 84), (112, 56), 8),  # aligned but over the token cap
+    ((300, 10), (224, 28), 8),  # extreme aspect clamps to the token cap
 ])
 def test_encode_image_grid_and_pixels(size, target, cap):
     from types import SimpleNamespace
@@ -79,6 +80,27 @@ def test_encode_image_grid_and_pixels(size, target, cap):
     expected = Image.fromarray(pixels).resize(target, Image.Resampling.LANCZOS)
     ref = np.asarray(expected, dtype=np.float64).transpose(2, 0, 1) / 127.5 - 1
     np.testing.assert_allclose(actual, ref, atol=1e-7, rtol=0)
+
+
+def test_grid_size_extreme_aspect_obeys_cap() -> None:
+    for size, expected in [((200_000, 10), (4096 * 28, 28)),
+                           ((10, 200_000), (28, 4096 * 28))]:
+        target = grid_size(size[0], size[1], 28, 4096)
+        assert target == expected
+        assert (target[0] // 28) * (target[1] // 28) == 4096
+
+
+def test_encode_rejects_non_uint8_and_empty_images() -> None:
+    from types import SimpleNamespace
+    from hipengine.runtime.muse_glimmer_vision import MuseGlimmerVisionRunner
+
+    cfg = SimpleNamespace(patch_size=14, spatial_merge_size=2, max_image_tokens=4096,
+                          image_mean=(0.5,) * 3, image_std=(0.5,) * 3)
+    runner = SimpleNamespace(config=cfg, closed=False, forward=lambda *a, **kw: None)
+    with pytest.raises(ValueError, match='uint8'):
+        MuseGlimmerVisionRunner.encode(runner, np.zeros((56, 56, 3), dtype=np.float32))
+    with pytest.raises(ValueError, match='non-empty'):
+        MuseGlimmerVisionRunner.encode(runner, np.zeros((0, 56, 3), dtype=np.uint8))
 
 
 def test_bilinear_resize_identity_and_half_pixel() -> None:

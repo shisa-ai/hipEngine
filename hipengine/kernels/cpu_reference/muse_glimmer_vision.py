@@ -96,9 +96,13 @@ def grid_size(
     Replicates ``muse_glimmer_grid_size`` (transformers'
     get_aspect_ratio_preserving_size): scale down only when over the token cap,
     then pick the floor/ceil candidate pair closest to the source aspect ratio,
-    breaking ties toward more tokens.
+    breaking ties toward more tokens. Extreme aspect ratios with no fitting
+    floor/ceil pair fall back to a 1 x max_tokens grid on the dominant axis so
+    the target never exceeds the cap.
     """
 
+    if max_tokens < 1:
+        raise ValueError('max_tokens must be positive')
     i_nph = img_h / patch_hw
     i_npw = img_w / patch_hw
     ratio = i_npw / i_nph if i_nph > 0 else 1.0
@@ -119,7 +123,7 @@ def grid_size(
                 best = (nph, npw)
                 best_d = d
     if best is None:
-        best = (max(1, round(i_nph)), max(1, round(i_npw)))
+        best = (max_tokens, 1) if i_nph >= i_npw else (1, max_tokens)
     nph, npw = best
     return npw * patch_hw, nph * patch_hw
 
