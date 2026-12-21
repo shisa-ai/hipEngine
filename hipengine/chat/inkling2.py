@@ -116,6 +116,10 @@ class Inkling2ChatParser:
                 parts.append(body)
             elif channel == CONTENT_TOOL_JSON:
                 try:
+                    if not closed:
+                        # Truncated before <|end_message|>: not a completed call,
+                        # even when the JSON happens to be complete.
+                        raise ValueError("tool message is not closed")
                     calls.append(_parse_tool_call(header, body))
                 except ValueError:
                     invalid.append(segment)

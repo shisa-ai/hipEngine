@@ -38,3 +38,10 @@ def test_malformed_tool_call_is_reported_not_dropped():
     assert out.tool_calls == ()
     assert len(out.invalid_blocks) == 1
     assert '"other"' in out.content
+
+
+def test_unterminated_tool_message_is_invalid():
+    # Review: a call truncated before <|end_message|> was accepted.
+    out = parse(f'{M}foo{TOOL}{{"name":"foo","args":{{}}}}')
+    assert out.tool_calls == ()
+    assert len(out.invalid_blocks) == 1
