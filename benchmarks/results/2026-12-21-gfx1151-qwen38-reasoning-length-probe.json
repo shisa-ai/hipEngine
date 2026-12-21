@@ -1,0 +1,290 @@
+{
+  "kind": "gfx1151_reasoning_length_probe_result",
+  "schema_version": 1,
+  "date": "2026-12-21",
+  "host": {
+    "hostname": "gfx1151",
+    "backend": "hip_gfx1151"
+  },
+  "source_head": "6ebe15b6989a4bd2fcb76f1b506dd80701d723a7",
+  "tool_commit": "6ebe15b69",
+  "model": {
+    "family": "Qwen3.8-27B",
+    "q4_k_m": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+    "q4_k_s": "/models/gguf/Qwen3.8-27B-Q4_K_S.gguf"
+  },
+  "protocol": {
+    "prompts": [
+      {
+        "id": "modpow",
+        "prompt": "What is the remainder when 2^2026 is divided by 13? Give just the final integer.",
+        "expected_answer": "10"
+      },
+      {
+        "id": "divisors",
+        "prompt": "How many ordered pairs of positive integers (a, b) satisfy 1/a + 1/b = 1/12? Give just the final integer.",
+        "expected_answer": "15"
+      }
+    ],
+    "seeds": [
+      1,
+      2
+    ],
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "max_tokens": 1024,
+    "enable_thinking": true,
+    "reasoning_effort": "low",
+    "prompt_rendering": "embedded GGUF chat template via render_qwen4_exp_chat",
+    "close_token_ids": [
+      248069
+    ],
+    "initially_open": true,
+    "speed_basis": "observed completion tokens / elapsed seconds (includes short prefill; not isolated decode)"
+  },
+  "summary": {
+    "q4_k_m": {
+      "rows": {
+        "divisors": {
+          "n_runs": 2,
+          "median_completion_tokens": 843.0,
+          "median_reasoning_tokens": 568.0,
+          "median_wait_count": 0.5,
+          "median_reasoning_chars": 1380.0,
+          "median_elapsed_seconds": 78.89026750996709,
+          "observed_total_tok_s": 10.685728754735106,
+          "correct_count": 2,
+          "correct_rate": 1.0,
+          "truncated_count": 0
+        },
+        "modpow": {
+          "n_runs": 2,
+          "median_completion_tokens": 243.0,
+          "median_reasoning_tokens": 238.0,
+          "median_wait_count": 0.0,
+          "median_reasoning_chars": 393.0,
+          "median_elapsed_seconds": 22.97819331055507,
+          "observed_total_tok_s": 10.575243959166169,
+          "correct_count": 2,
+          "correct_rate": 1.0,
+          "truncated_count": 0
+        }
+      },
+      "overall": {
+        "n_runs": 4,
+        "median_completion_tokens": 548.5,
+        "median_reasoning_tokens": 399.5,
+        "median_wait_count": 0.0,
+        "median_reasoning_chars": 875.0,
+        "median_elapsed_seconds": 51.41840917104855,
+        "observed_total_tok_s": 10.66080699808922,
+        "correct_count": 4,
+        "correct_rate": 1.0,
+        "truncated_count": 0
+      }
+    },
+    "q4_k_s": {
+      "rows": {
+        "divisors": {
+          "n_runs": 2,
+          "median_completion_tokens": 1024.0,
+          "median_reasoning_tokens": 780.5,
+          "median_wait_count": 1.0,
+          "median_reasoning_chars": 1714.5,
+          "median_elapsed_seconds": 88.79637931007892,
+          "observed_total_tok_s": 11.532001732009471,
+          "correct_count": 0,
+          "correct_rate": 0.0,
+          "truncated_count": 2
+        },
+        "modpow": {
+          "n_runs": 2,
+          "median_completion_tokens": 582.5,
+          "median_reasoning_tokens": 339.0,
+          "median_wait_count": 0.0,
+          "median_reasoning_chars": 553.0,
+          "median_elapsed_seconds": 50.24168780213222,
+          "observed_total_tok_s": 11.59395763721296,
+          "correct_count": 2,
+          "correct_rate": 1.0,
+          "truncated_count": 0
+        }
+      },
+      "overall": {
+        "n_runs": 4,
+        "median_completion_tokens": 828.5,
+        "median_reasoning_tokens": 551.5,
+        "median_wait_count": 0.0,
+        "median_reasoning_chars": 1078.5,
+        "median_elapsed_seconds": 71.53516667988151,
+        "observed_total_tok_s": 11.554389624126959,
+        "correct_count": 2,
+        "correct_rate": 0.5,
+        "truncated_count": 2
+      }
+    }
+  },
+  "comparison": {
+    "baseline": "q4_k_m",
+    "candidates": {
+      "q4_k_s": {
+        "row_token_inflation": {
+          "divisors": 1.2147093712930013,
+          "modpow": 2.397119341563786
+        },
+        "overall_token_inflation": 1.5104831358249773,
+        "median_wait_delta": 0.0,
+        "correct_rate_delta": -0.5,
+        "truncated_delta": 2,
+        "effective_decode_tok_s": 7.649466154295276,
+        "decode_tok_s": 11.554389624126959
+      }
+    }
+  },
+  "records": [
+    {
+      "build": "q4_k_m",
+      "prompt_id": "modpow",
+      "seed": 1,
+      "expected_answer": "10",
+      "prompt": "What is the remainder when 2^2026 is divided by 13? Give just the final integer.",
+      "completion_tokens": 194,
+      "reasoning_tokens": 189,
+      "answer_tokens": 5,
+      "reasoning_chars": 330,
+      "answer_chars": 12,
+      "wait_count": 0,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 18.48750334698707,
+      "answer_text": "10<|im_end|>"
+    },
+    {
+      "build": "q4_k_m",
+      "prompt_id": "modpow",
+      "seed": 2,
+      "expected_answer": "10",
+      "prompt": "What is the remainder when 2^2026 is divided by 13? Give just the final integer.",
+      "completion_tokens": 292,
+      "reasoning_tokens": 287,
+      "answer_tokens": 5,
+      "reasoning_chars": 456,
+      "answer_chars": 12,
+      "wait_count": 0,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 27.468883274123073,
+      "answer_text": "10<|im_end|>"
+    },
+    {
+      "build": "q4_k_m",
+      "prompt_id": "divisors",
+      "seed": 1,
+      "expected_answer": "15",
+      "prompt": "How many ordered pairs of positive integers (a, b) satisfy 1/a + 1/b = 1/12? Give just the final integer.",
+      "completion_tokens": 881,
+      "reasoning_tokens": 624,
+      "answer_tokens": 257,
+      "reasoning_chars": 1466,
+      "answer_chars": 596,
+      "wait_count": 0,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 82.41259995196015,
+      "answer_text": "To solve $\\frac{1}{a} + \\frac{1}{b} = \\frac{1}{12}$, I multiply through by $12ab$:\n\n$$12a + 12b = ab$$\n\nRearranging and factoring:\n\n$$ab - 12a - 12b = 0 \\implies (a-12)(b-12) = 144$$\n\nSince $144 > 0$, both $a-12$ and $b-12$ must be positive (negative values can't produce a product of 144 given the constraints). So I need the number of **positive** divisor pairs $(d, 144/d)$ where $d = a-12$.\n\n$$144 = 2^4 \\times 3^2$$\n\nThe number of positive divisors is $(4+1)(2+1) = 15$.\n\nEach positive divisor $d$ of 144 gives exactly one ordered pair $(a,b) = (d+12,\\; 144/d+12)$.\n\n$$\\boxed{15}$$<|im_end|>"
+    },
+    {
+      "build": "q4_k_m",
+      "prompt_id": "divisors",
+      "seed": 2,
+      "expected_answer": "15",
+      "prompt": "How many ordered pairs of positive integers (a, b) satisfy 1/a + 1/b = 1/12? Give just the final integer.",
+      "completion_tokens": 805,
+      "reasoning_tokens": 512,
+      "answer_tokens": 293,
+      "reasoning_chars": 1294,
+      "answer_chars": 672,
+      "wait_count": 1,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 75.36793506797403,
+      "answer_text": "## Finding Ordered Pairs Satisfying $\\frac{1}{a}+\\frac{1}{b}=\\frac{1}{12}$\n\n**Setting up the equation:**\n\n$$\\frac{1}{a}+\\frac{1}{b}=\\frac{1}{12} \\implies \\frac{a+b}{ab}=\\frac{1}{12} \\implies ab-12a-12b=0$$\n\n**Applying Simon's Favorite Factoring Trick:**\n\n$$(a-12)(b-12) = 144$$\n\n**Counting solutions:**\n\nSince $a$ and $b$ must be positive integers greater than 12 (otherwise $1/a + 1/b > 1/12$), both $a-12$ and $b-12$ are **positive** integers.\n\nEach positive divisor $d$ of 144 gives exactly one ordered pair: $(a, b) = (d+12,\\; 144/d+12)$.\n\n**Number of positive divisors of 144:**\n\n$$144 = 2^4 \\times 3^2 \\implies \\tau(144) = (4+1)(2+1) = 15$$\n\n$$\\boxed{15}$$<|im_end|>"
+    },
+    {
+      "build": "q4_k_s",
+      "prompt_id": "modpow",
+      "seed": 1,
+      "expected_answer": "10",
+      "prompt": "What is the remainder when 2^2026 is divided by 13? Give just the final integer.",
+      "completion_tokens": 532,
+      "reasoning_tokens": 354,
+      "answer_tokens": 178,
+      "reasoning_chars": 591,
+      "answer_chars": 322,
+      "wait_count": 0,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 46.002305433154106,
+      "answer_text": "## Finding $2^{2026} \\mod 13$\n\nBy Fermat's Little Theorem, since 13 is prime:\n$$2^{12} \\equiv 1 \\pmod{13}$$\n\nSo I need $2026 \\mod 12$:\n$$2026 = 12 \\times 168 + 10$$\n\nTherefore:\n$$2^{2026} \\equiv 2^{10} \\pmod{13}$$\n\nComputing $2^{10} \\mod 13$:\n$$2^{10} = 3 \\cdot 2^8 = 3 \\cdot 9 = 27 \\equiv 10 \\pmod{13}$$\n\n**10**<|im_end|>"
+    },
+    {
+      "build": "q4_k_s",
+      "prompt_id": "modpow",
+      "seed": 2,
+      "expected_answer": "10",
+      "prompt": "What is the remainder when 2^2026 is divided by 13? Give just the final integer.",
+      "completion_tokens": 633,
+      "reasoning_tokens": 324,
+      "answer_tokens": 309,
+      "reasoning_chars": 515,
+      "answer_chars": 579,
+      "wait_count": 0,
+      "correct": true,
+      "truncated": false,
+      "finish_reason": "eos",
+      "elapsed_seconds": 54.48107017111033,
+      "answer_text": "## Finding $2^{2026} \\bmod 13$\n\n**Step 1: Find the cycle of powers of 2 mod 13.**\n\n| Power | Value mod 13 |\n|-------|-------------|\n| $2^1$ | 2 |\n| $2^2$ | 4 |\n| $2^3$ | 8 |\n| $2^4$ | 3 |\n| $2^5$ | 6 |\n| $2^6$ | 12 = **−1** |\n\nSince $2^6 \\equiv -1 \\pmod{13}$, we get $2^{12} \\equiv 1 \\pmod{13}$. The cycle length is **12**.\n\n**Step 2: Reduce the exponent.**\n\n$$2026 = 12 \\times 168 + 10$$\n\nSo $2^{2026} \\equiv 2^{10} \\pmod{13}$.\n\n**Step 3: Compute $2^{10}$.**\n\n$$2^{10} = (2^5)^2 = 6^2 = 36 = 2 \\times 13 + 10$$\n\n$$2^{10} \\equiv 10 \\pmod{13}$$\n\nThe remainder is **10**.<|im_end|>"
+    },
+    {
+      "build": "q4_k_s",
+      "prompt_id": "divisors",
+      "seed": 1,
+      "expected_answer": "15",
+      "prompt": "How many ordered pairs of positive integers (a, b) satisfy 1/a + 1/b = 1/12? Give just the final integer.",
+      "completion_tokens": 1024,
+      "reasoning_tokens": 749,
+      "answer_tokens": 275,
+      "reasoning_chars": 1566,
+      "answer_chars": 613,
+      "wait_count": 0,
+      "correct": false,
+      "truncated": true,
+      "finish_reason": "length",
+      "elapsed_seconds": 88.5892631886527,
+      "answer_text": "## Solving 1/a + 1/b = 1/12\n\n**Step 1: Algebraic Manipulation**\n\n$$\\frac{1}{a} + \\frac{1}{b} = \\frac{1}{12} \\implies 12b + 12a = ab$$\n\nRearranging:\n$$ab - 12a - 12b = 0$$\n\nAdding 144 to both sides to factor:\n$$(a-12)(b-12) = 144$$\n\n**Step 2: Count Valid Factor Pairs**\n\nLet $d_1 = a-12$ and $d_2 = b-12$, so $d_1 \\cdot d_2 = 144$.\n\nSince $a, b > 0$, we need $d_1, d_2 > -12$. Because their product is **positive**, both must be positive (both negative is impossible since no divisor pair of 144 stays within $\\{-11, \\ldots, -1\\}$).\n\nSo I just need the number of **positive divisors** of 144.\n\n$$144 = 2^4 \\cdot 3^"
+    },
+    {
+      "build": "q4_k_s",
+      "prompt_id": "divisors",
+      "seed": 2,
+      "expected_answer": "15",
+      "prompt": "How many ordered pairs of positive integers (a, b) satisfy 1/a + 1/b = 1/12? Give just the final integer.",
+      "completion_tokens": 1024,
+      "reasoning_tokens": 812,
+      "answer_tokens": 212,
+      "reasoning_chars": 1863,
+      "answer_chars": 476,
+      "wait_count": 2,
+      "correct": false,
+      "truncated": true,
+      "finish_reason": "length",
+      "elapsed_seconds": 89.00349543150514,
+      "answer_text": "## Finding Ordered Pairs (a, b) with 1/a + 1/b = 1/12\n\n**Setting up the equation:**\n\n$$\\frac{1}{a} + \\frac{1}{b} = \\frac{1}{12} \\implies \\frac{a+b}{ab} = \\frac{1}{12} \\implies 12(a+b) = ab$$\n\n**Factoring (Simon's Favorite Factoring Trick):**\n\n$$ab - 12a - 12b = 0 \\implies (a-12)(b-12) = 144$$\n\n**Counting solutions:**\n\nLet $x = a - 12$ and $y = b - 12$, so $xy = 144$ with the constraint $x, y > -12$.\n\n- **Both positive:** $x$ and $y$ are positive divisors of $144$. Since $"
+    }
+  ]
+}
