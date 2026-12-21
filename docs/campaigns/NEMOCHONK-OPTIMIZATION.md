@@ -54,14 +54,15 @@ until its acceptance evidence is recorded.
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1725.2/2393.8/2377.0 tok/s (final combined median of 3 after
+512/4096/16384 = 1733.2/2413.9/2396.7 tok/s (final combined median of 3 after
 BN384 panels, prefill reduction cleanup, double-buffered packed tile products,
-vectorized wide read/write, padded WMMA attention score exchange, router top-k
-barrier reduction, and sparse-attention Q fragment hoist) (16K indexer score
-1454 -> 169 ms, top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA
-attention 808 -> 542 ms, single-request chunk 16384);
+128-row packed tile products, vectorized wide read/write, padded WMMA attention
+score exchange, router top-k barrier reduction, and sparse-attention Q fragment
+hoist) (16K indexer score 1454 -> 169 ms, top-k 805 -> 70 ms, MoE W2
+1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms, single-request chunk
+16384);
 decode on the 5-token/24-token bench: AR 47.64 tok/s and MTP
-depth 1/2/3/adaptive 61.80/62.49/61.51/62.33 tok/s all token-matching AR
+depth 1/2/3/adaptive 61.70/62.53/61.60/62.42 tok/s all token-matching AR
 (isolated runs reached AR 47.39 and adaptive 63.15 before this batch; run-to-run
 spread ~1-2%).
 Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
