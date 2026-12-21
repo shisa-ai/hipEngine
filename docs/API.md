@@ -1886,8 +1886,12 @@ error rules, and per-model matrix live in
   off to their native template control. Muse Glimmer 1.5 also accepts
   `chat_template_kwargs.reasoning_strength` and numeric strength strings.
 - Conflicting controls (for example `enable_thinking=false` with
-  `reasoning_effort=low`, or two nested fields that disagree) return HTTP 400
-  naming both fields. Equivalent controls are accepted.
+  `reasoning_effort=low`, two nested fields that disagree, two different values
+  for one budget such as `hard_think_cap` and `reasoning.budget_tokens`, or an
+  explicit off with a budget field) return HTTP 400 naming both fields.
+  Equivalent controls are accepted. A budget field on a model whose template
+  defaults to off opens reasoning. See
+  [`reference/REASONING-CONTROLS.md`](reference/REASONING-CONTROLS.md).
 - Effort-derived token-budget defaults are applied only when the served
   generator declares `supports_thinking_budget=true`; explicit budget fields on
   other models return a parameter-specific 400 before sampling. Defaults are

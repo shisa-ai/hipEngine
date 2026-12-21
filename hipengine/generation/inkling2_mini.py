@@ -43,9 +43,9 @@ class Inkling2ReferenceGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
-        spec = parse_template_reasoning_spec(self._chat_template())
+        spec = template_reasoning_spec(self._chat_template())
         return spec or ReasoningControlSpec(
             native_levels=("minimal", "low", "medium", "high", "xhigh", "max"),
             supports_off=True,

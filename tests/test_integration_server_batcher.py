@@ -2383,6 +2383,9 @@ def test_streaming_chat_completion_n_uses_scheduler_token_chunks_for_buffered_an
         "prompt_tokens": prompt_tokens,
         "completion_tokens": 2,
         "total_tokens": prompt_tokens + 2,
+        # Row 0 reasons "r0" (one token); row 1 has no reasoning.
+        "reasoning_tokens": 1,
+        "completion_tokens_details": {"reasoning_tokens": 1},
     }
     assert "data: [DONE]" in response.text
     assert len(fake.calls) == 1

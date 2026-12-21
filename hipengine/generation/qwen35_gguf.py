@@ -1557,9 +1557,9 @@ class Qwen35GGUFBringupGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
-        spec = parse_template_reasoning_spec(
+        spec = template_reasoning_spec(
             getattr(getattr(self, "tokenizer", None), "chat_template", "")
         )
         return spec or ReasoningControlSpec(

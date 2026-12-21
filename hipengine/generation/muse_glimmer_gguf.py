@@ -302,10 +302,10 @@ class MuseGlimmerGGUFGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
         template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
-        spec = parse_template_reasoning_spec(template)
+        spec = template_reasoning_spec(template)
         if spec is not None:
             return spec
         # Muse Glimmer 1.0's template reads reasoning_strength directly with

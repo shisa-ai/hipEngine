@@ -589,10 +589,10 @@ class Qwen4ExpGGUFTextGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
         template = getattr(self.tokenizer, "chat_template", "") or ""
-        spec = parse_template_reasoning_spec(template)
+        spec = template_reasoning_spec(template)
         if spec is None:
             return ReasoningControlSpec(
                 native_levels=(), supports_off=True, default_enabled=True

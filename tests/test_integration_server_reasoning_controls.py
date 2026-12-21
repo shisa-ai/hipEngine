@@ -505,3 +505,195 @@ def test_generic_path_rejects_unknown_effort_names():
     error = response.json()["error"]
     assert error["param"] == "reasoning_effort"
     assert "minimal" in error["message"] and "off" in error["message"]
+
+
+_QWEN35_MESSAGES_TEMPLATE = """\
+{%- for message in messages %}<|im_start|>{{ message['role'] }}
+{{ message['content'] }}<|im_end|>
+{% endfor %}<|im_start|>assistant
+<think>
+"""
+
+
+@pytest.mark.parametrize(
+    ("make_target", "attr"),
+    [
+        (_qwen35_target, "tokenizer"),
+        (_inkling2_target, None),
+    ],
+)
+@pytest.mark.parametrize("with_system", [False, True])
+def test_model_owned_renderer_keeps_structured_output_instructions(
+    make_target, attr, with_system
+):
+    # Targets without constrained decoding still get the structured-output
+    # instructions as prompt text, merged into the first system message.
+    target = make_target()
+    if attr == "tokenizer":
+        target.tokenizer = SimpleNamespace(chat_template=_QWEN35_MESSAGES_TEMPLATE)
+    else:
+        target._gguf_chat_template = _QWEN35_MESSAGES_TEMPLATE
+    assert not getattr(target, "supports_grammar", False)
+    messages = [{"role": "user", "content": "hi"}]
+    if with_system:
+        messages.insert(0, {"role": "system", "content": "Be brief."})
+    engine, response = _post(
+        target,
+        {
+            "messages": messages,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "x", "schema": {"type": "object"}},
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    prompt = _prompt_text(engine)
+    assert "Return only JSON that satisfies this JSON schema" in prompt
+    assert prompt.count("<|im_start|>system") == 1
+    if with_system:
+        assert "Be brief.\n\nReturn only JSON" in prompt
+
+
+def test_model_owned_renderer_without_controls_leaves_messages_alone():
+    target = _qwen35_target()
+    target.tokenizer = SimpleNamespace(chat_template=_QWEN35_MESSAGES_TEMPLATE)
+    engine, response = _post(target, {})
+    assert response.status_code == 200, response.text
+    assert "<|im_start|>system" not in _prompt_text(engine)
+
+
+# --- One effective reasoning state for renderer, grammar, tools and sampler ---
+
+_TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+
+
+def _sampling(engine):
+    return engine.calls[-1][1]
+
+
+@pytest.fixture
+def captured_grammar(monkeypatch):
+    import llguidance
+
+    import hipengine.generation.grammar as grammar
+
+    specs: list[dict] = []
+
+    def compile_spec(spec):
+        specs.append(dict(spec))
+        return "start: /.*/"
+
+    monkeypatch.setattr(grammar, "compile_spec", compile_spec)
+    monkeypatch.setattr(
+        llguidance.LLMatcher,
+        "validate_grammar_with_warnings",
+        staticmethod(lambda grammar_text, tokenizer=None: (None, [])),
+    )
+    return specs
+
+
+@pytest.mark.parametrize(
+    ("body", "reasoning_open", "prefix"),
+    [
+        ({}, True, "<think>"),  # template default: high
+        ({"reasoning_effort": "low"}, True, "<think>"),
+        ({"enable_thinking": False}, False, "<think></think>"),
+        ({"reasoning_effort": "off"}, False, "<think></think>"),
+    ],
+)
+def test_qwen4_grammar_reasoning_phase_matches_rendered_prompt(
+    captured_grammar, body, reasoning_open, prefix
+):
+    engine, response = _post(_qwen4_target(), {"guided_choice": ["yes", "no"], **body})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).rstrip().endswith(prefix)
+    assert captured_grammar[-1]["reasoning_open"] is reasoning_open
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"reasoning_effort": "on"},
+        {"reasoning_effort": "xhigh", "reasoning": {"effort": "max"}},
+    ],
+)
+def test_binary_model_controls_valid_in_chat_stay_valid_with_tools(body):
+    _, plain = _post(_qwen35_target(), body)
+    engine, with_tools = _post(_qwen35_target(), {**body, "tools": _TOOLS})
+    assert plain.status_code == 200, plain.text
+    assert with_tools.status_code == 200, with_tools.text
+    assert _sampling(engine).tool_call_constraint.thinking_start_marker == "<think>"
+
+
+def test_tool_constraint_follows_default_off_template():
+    engine, response = _post(_qwen35_target(), {"tools": _TOOLS})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think></think>")
+    constraint = _sampling(engine).tool_call_constraint
+    assert constraint.thinking_start_marker is None
+    assert constraint.forbidden_text_prefixes == ("<think>",)
+
+
+def test_binary_efforts_with_different_engine_budgets_conflict():
+    _, response = _post(
+        _qwen35_target(),
+        {"reasoning_effort": "low", "reasoning": {"effort": "high"}, "max_tokens": 40000},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "reasoning.effort"
+    # xhigh and max carry the same engine budget: equivalent, not conflicting.
+    engine, response = _post(
+        _qwen35_target(),
+        {"reasoning_effort": "xhigh", "reasoning": {"effort": "max"}, "max_tokens": 40000},
+    )
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).thinking_hard_token_cap == 32768
+
+
+def test_budget_on_default_off_template_opens_reasoning_natively():
+    engine, response = _post(_qwen35_target(), {"hard_think_cap": 32, "max_tokens": 400})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think>")
+    assert _sampling(engine).thinking_hard_token_cap == 32
+    # Omission keeps the template's closed block and installs no budget.
+    engine, response = _post(_qwen35_target(), {"max_tokens": 400})
+    assert _prompt_text(engine).endswith("<think></think>")
+    assert _sampling(engine).thinking_hard_token_cap is None
+    # An explicit off with a budget is a contradiction, not a silent drop.
+    _, response = _post(
+        _qwen35_target(), {"enable_thinking": False, "hard_think_cap": 32, "max_tokens": 400}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "hard_think_cap"
+
+
+@pytest.mark.parametrize(
+    ("body", "param"),
+    [
+        ({"hard_think_cap": 128, "reasoning": {"budget_tokens": 512}}, "reasoning.budget_tokens"),
+        ({"thinking_token_budget": 64, "thinking": {"max_tokens": 65}}, "thinking.max_tokens"),
+        ({"max_think_tokens": 10, "thinking": {"max_think_tokens": 11}}, "thinking.max_think_tokens"),
+    ],
+)
+def test_conflicting_budget_synonyms_are_rejected(body, param):
+    _, response = _post(_qwen35_target(), {**body, "max_tokens": 400})
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["param"] == param
+    assert "conflicting reasoning budgets" in error["message"]
+
+
+def test_agreeing_budget_synonyms_and_distinct_budget_kinds_are_accepted():
+    engine, response = _post(
+        _qwen35_target(),
+        {"hard_think_cap": 128, "reasoning": {"budget_tokens": 128}, "max_tokens": 400},
+    )
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).thinking_hard_token_cap == 128
+    # max_think_tokens is a different control; an explicit hard cap still wins.
+    engine, response = _post(
+        _qwen35_target(), {"hard_think_cap": 96, "max_think_tokens": 64, "max_tokens": 400}
+    )
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).thinking_hard_token_cap == 96

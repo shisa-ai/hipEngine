@@ -135,7 +135,9 @@ class Hy4GGUFGenerator:
             )
         except Exception as exc:
             from hipengine.chat.errors import ChatRequestError
-            raise ChatRequestError(str(exc), param="reasoning_effort") from exc
+            # The server validates reasoning_effort against the spec before
+            # rendering, so a template failure here is about the messages.
+            raise ChatRequestError(str(exc), param="messages") from exc
 
     def _check_capacity(self, capacity):
         if not 0 < capacity <= self.context_length:

@@ -33,10 +33,12 @@ one request, no drafting and no prefix reuse. It does not measure batch speed.
 
 ## Reasoning controls
 
-The Inkling 2 Mini template exposes a numeric effort map covering `none`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, with default `high`.
-The model-owned embedded-template renderer is used for chat; off maps to
-`none`. Thinking budgets are unsupported and explicit budget fields return a
+The Inkling 2 Mini template (`Inkling-2-Mini-UD-Q4_K_M.gguf`) maps effort
+names to a numeric level: `none` 0.0, `minimal` 0.1, `low` 0.2, `medium` 0.7,
+`high` 0.9, `xhigh` 0.99, `max` 0.99; default 0.9 (`high`). Because `xhigh` and
+`max` render the same prompt, the native levels are `minimal`, `low`, `medium`,
+`high`, `max`, and `xhigh` is reported as rounded to `max`. The model-owned
+embedded-template renderer is used for chat; off maps to `none`. Thinking budgets are unsupported and explicit budget fields return a
 parameter-specific HTTP 400 before sampling. Live confirmation that `none`
 produces zero reasoning remains an open probe. See
 [Reasoning controls](../reference/REASONING-CONTROLS.md).
