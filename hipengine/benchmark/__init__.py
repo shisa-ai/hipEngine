@@ -147,6 +147,12 @@ from hipengine.benchmark.paired_task_eval import (
     reference_noise_report,
     wilson_interval,
 )
+from hipengine.benchmark.teacher_mass_buckets import (
+    DEFAULT_HIGH_MASS_THRESHOLD as TEACHER_MASS_HIGH_THRESHOLD_DEFAULT,
+    KIND as TEACHER_MASS_BUCKETS_KIND,
+    SCHEMA_VERSION as TEACHER_MASS_BUCKETS_SCHEMA_VERSION,
+    summarize_teacher_mass_buckets,
+)
 from hipengine.benchmark.speculative import (
     D2HCounts,
     SpeculativeBenchmarkModels,
@@ -158,6 +164,10 @@ from hipengine.benchmark.speculative import (
 )
 
 __all__ = [
+    "TEACHER_MASS_BUCKETS_KIND",
+    "TEACHER_MASS_BUCKETS_SCHEMA_VERSION",
+    "TEACHER_MASS_HIGH_THRESHOLD_DEFAULT",
+    "summarize_teacher_mass_buckets",
     "PAIRED_TASK_EVAL_KIND",
     "PAIRED_TASK_EVAL_SCHEMA_VERSION",
     "REFERENCE_NOISE_KIND",

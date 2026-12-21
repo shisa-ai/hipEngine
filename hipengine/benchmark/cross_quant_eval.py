@@ -32,6 +32,10 @@ from hipengine.benchmark.position_buckets import (
     bucketize_position_rows,
     compare_window_and_cut,
 )
+from hipengine.benchmark.teacher_mass_buckets import (
+    DEFAULT_HIGH_MASS_THRESHOLD,
+    summarize_teacher_mass_buckets,
+)
 
 FIXTURE_KIND = "hipengine_teacher_logit_fixture"
 FIXTURE_SCHEMA_VERSION = 1
@@ -147,6 +151,12 @@ def validate_teacher_fixture(fixture: Mapping[str, Any]) -> dict[str, Any]:
         )
         del prompt_ids
         length = len(target_ids)
+        if "prompt_mask" in sequence:
+            mask = sequence.get("prompt_mask")
+            if not isinstance(mask, list) or len(mask) != length:
+                raise ValueError(f"{sequence_id}.prompt_mask must have one bool per target")
+            if any(not isinstance(flag, bool) for flag in mask):
+                raise ValueError(f"{sequence_id}.prompt_mask must contain bools")
         topk_ids = sequence.get("teacher_topk_ids")
         topk_logprobs = sequence.get("teacher_topk_logprobs")
         masses = sequence.get("teacher_mass")
@@ -202,6 +212,11 @@ def teacher_fixture_eval_set_sha256(fixture: Mapping[str, Any]) -> str:
                 "category": sequence["category"],
                 "prompt_ids": sequence["prompt_ids"],
                 "target_ids": sequence["target_ids"],
+                **(
+                    {"prompt_mask": sequence["prompt_mask"]}
+                    if "prompt_mask" in sequence
+                    else {}
+                ),
             }
             for sequence in fixture["sequences"]
         ],
@@ -267,17 +282,23 @@ def build_teacher_fixture(
             )
             if len(target_ids) != logits.shape[0]:
                 raise ValueError(f"{sequence_id}.target_ids length must match logits rows")
-        built_sequences.append(
-            {
-                "id": sequence_id,
-                "category": str(sequence.get("category", "uncategorized")),
-                "prompt_ids": prompt_ids,
-                "target_ids": target_ids,
-                "teacher_topk_ids": topk_ids,
-                "teacher_topk_logprobs": topk_logprobs,
-                "teacher_mass": masses,
-            }
-        )
+        built = {
+            "id": sequence_id,
+            "category": str(sequence.get("category", "uncategorized")),
+            "prompt_ids": prompt_ids,
+            "target_ids": target_ids,
+            "teacher_topk_ids": topk_ids,
+            "teacher_topk_logprobs": topk_logprobs,
+            "teacher_mass": masses,
+        }
+        if "prompt_mask" in sequence:
+            mask = sequence.get("prompt_mask")
+            if not isinstance(mask, list) or len(mask) != len(target_ids):
+                raise ValueError(f"{sequence_id}.prompt_mask must have one bool per target")
+            if any(not isinstance(flag, bool) for flag in mask):
+                raise ValueError(f"{sequence_id}.prompt_mask must contain bools")
+            built["prompt_mask"] = list(mask)
+        built_sequences.append(built)
     fixture = {
         "schema": FIXTURE_SCHEMA_VERSION,
         "kind": FIXTURE_KIND,
@@ -370,6 +391,7 @@ def score_teacher_fixture_logits(
     *,
     from_position: int | None = None,
     include_position_rows: bool = False,
+    high_teacher_mass_threshold: float = DEFAULT_HIGH_MASS_THRESHOLD,
 ) -> dict[str, Any]:
     """Score candidate full-vocabulary logits against a teacher fixture.
 
@@ -451,6 +473,9 @@ def score_teacher_fixture_logits(
                 "candidate_mass_on_teacher_topk": candidate_mass,
                 "kl_bucketed_nats": kl_bucketed,
             }
+            prompt_mask = sequence.get("prompt_mask")
+            if prompt_mask is not None:
+                row["is_prompt_token"] = bool(prompt_mask[row_index])
             sequence_rows.append(row)
             all_rows.append(row)
         rows_by_sequence[sequence_id] = sequence_rows
@@ -482,6 +507,9 @@ def score_teacher_fixture_logits(
             "position_buckets_definition": position_summary["buckets_definition"],
             "position_buckets_bootstrap": position_summary["bootstrap"],
             "by_sequence": by_sequence,
+            "teacher_mass_buckets": summarize_teacher_mass_buckets(
+                all_rows, high_mass_threshold=high_teacher_mass_threshold
+            ),
         }
     )
     if include_position_rows:

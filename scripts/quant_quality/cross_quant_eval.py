@@ -602,6 +602,31 @@ def score(args: argparse.Namespace) -> int:
             f"rows={metrics['rows']} ({entry['elapsed_seconds']:.1f}s)",
             flush=True,
         )
+        mass_buckets = metrics.get("teacher_mass_buckets")
+        if isinstance(mass_buckets, dict):
+            def _fmt(bucket):
+                if not bucket or not bucket.get("rows"):
+                    return "rows=0"
+                return (
+                    f"rows={bucket['rows']} KL@topk={bucket['mean_kl_topk_nats']:.6f} "
+                    f"mass={bucket['mean_teacher_mass']:.4f}"
+                )
+            print(
+                f"  teacher-mass buckets (>{mass_buckets['high_mass_threshold']}): "
+                f"all=[{_fmt(mass_buckets['all_positions'])}] "
+                f"high_pos=[{_fmt(mass_buckets['high_mass_positions'])}] "
+                f"high_seq={mass_buckets['high_mass_sequences']['sequence_ids']} "
+                f"[{_fmt(mass_buckets['high_mass_sequences'])}]",
+                flush=True,
+            )
+            prompt_mask = mass_buckets.get("prompt_mask")
+            if isinstance(prompt_mask, dict):
+                print(
+                    f"  prompt-mask buckets: prompt=[{_fmt(prompt_mask['prompt_positions'])}] "
+                    f"non_prompt=[{_fmt(prompt_mask['non_prompt_positions'])}] "
+                    f"unmasked_rows={prompt_mask['unmasked_rows']}",
+                    flush=True,
+                )
         for label, bucket in metrics["position_buckets"].items():
             if bucket["rows"]:
                 print(
