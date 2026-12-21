@@ -21,7 +21,8 @@ from typing import Any
 import numpy as np
 
 from hipengine.chat.muse_glimmer import (
-    MuseGlimmerReasoningParser, MuseGlimmerToolParser, render_muse_glimmer_chat,
+    MuseGlimmerReasoningParser, MuseGlimmerToolParser, muse_reasoning_strength,
+    render_muse_glimmer_chat,
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
@@ -91,6 +92,7 @@ class MuseGlimmerGGUFGenerator:
     vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
+    supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
 
@@ -297,9 +299,13 @@ class MuseGlimmerGGUFGenerator:
         self, messages: Sequence[Any], *, tools=None, enable_thinking=True,
         add_generation_prompt=True, reasoning_strength=None,
     ) -> str:
-        # ATEM sizes reasoning rather than toggling it on/off.
+        # ATEM sizes reasoning rather than toggling it on/off. Explicit
+        # disable controls arrive as reasoning_strength="0"; the embedded
+        # template selects the 1.5 numeric strength scale.
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "")
+        strength = muse_reasoning_strength(template, reasoning_strength)
         return render_muse_glimmer_chat(
-            messages, tools=tools, reasoning_strength=reasoning_strength,
+            messages, tools=tools, reasoning_strength=strength,
             add_generation_prompt=add_generation_prompt,
         )
 

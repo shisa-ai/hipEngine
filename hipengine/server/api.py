@@ -10465,6 +10465,7 @@ def _thinking_control_from_request(
     *,
     chat_default_max_tokens: int | None = None,
     generation_budget: Any = _THINKING_BUDGET_UNSET,
+    apply_effort_defaults: bool = True,
 ) -> _ThinkingControl:
     enabled: bool | None = None
     effort: str | None = None
@@ -10650,7 +10651,14 @@ def _thinking_control_from_request(
                 request,
                 chat_default_max_tokens=chat_default_max_tokens,
             )
-        if allow_unbounded and hard_think_cap is None:
+        if not apply_effort_defaults:
+            hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
+                generation_budget=None if generation_budget is None else int(generation_budget),
+                hard_think_cap=hard_think_cap,
+                min_answer_tokens=min_answer_tokens,
+                soft_close_window=soft_close_window,
+            )
+        elif allow_unbounded and hard_think_cap is None:
             defaults = _THINKING_EFFORT_DEFAULTS.get(str(effort or "").strip().lower())
             if defaults is not None and min_answer_tokens is None:
                 min_answer_tokens = int(defaults["min_answer_tokens"])
@@ -10762,7 +10770,13 @@ def _render_chat_prompt_with_model_protocol(
         messages.insert(0,{"role":"system","content":"\n\n".join(controls)})
     renderer_kwargs = {}
     if getattr(target, "chat_template_reasoning_strength", False):
-        strength = (request.chat_template_kwargs or {}).get("reasoning_strength", thinking.effort)
+        template_strength = (request.chat_template_kwargs or {}).get("reasoning_strength")
+        if thinking.enabled is False:
+            strength = "0"
+        elif thinking.effort is not None:
+            strength = thinking.effort
+        else:
+            strength = template_strength
         if strength is not None and not isinstance(strength, str):
             raise OpenAIHTTPError(400, "reasoning_strength must be a string", param="chat_template_kwargs.reasoning_strength")
         renderer_kwargs["reasoning_strength"] = strength
@@ -10826,9 +10840,12 @@ def _render_prepared_chat_prompt_for_request(
             )
         return prompt, thinking, prepared
 
+    target = _model_chat_protocol_target(engine, initialize=True) if engine is not None else None
+    apply_effort_defaults = bool(getattr(target, "supports_thinking_budget", True))
     thinking = _thinking_control_from_request(
         request,
         chat_default_max_tokens=chat_default_max_tokens,
+        apply_effort_defaults=apply_effort_defaults,
     )
     prompt = render(thinking)
     if engine is None:
@@ -10847,6 +10864,7 @@ def _render_prepared_chat_prompt_for_request(
             request,
             chat_default_max_tokens=chat_default_max_tokens,
             generation_budget=generation_budget,
+            apply_effort_defaults=apply_effort_defaults,
         )
         if adjusted == thinking:
             return finish(prompt, thinking, prepared)

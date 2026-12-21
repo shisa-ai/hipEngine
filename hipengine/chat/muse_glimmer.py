@@ -28,6 +28,19 @@ DEFAULT_SYSTEM = "You are a helpful AI assistant."
 DEFAULT_KNOWLEDGE_CUTOFF = "2026-01-04"
 DEFAULT_REASONING_STRENGTH = "high"
 
+_DISABLED_REASONING_VALUES = frozenset({
+    "0", "none", "off", "disabled", "disable", "false", "nothink", "no_think",
+})
+_REASONING_EFFORT_MAP_RE = re.compile(
+    r"reasoning_effort_map\s*=\s*\{([^}]*)\}", re.DOTALL
+)
+_REASONING_EFFORT_ENTRY_RE = re.compile(
+    r"['\"]([A-Za-z0-9_]+)['\"]\s*:\s*(\d+)"
+)
+_REASONING_EFFORT_DEFAULT_RE = re.compile(
+    r"reasoning_effort\s*\|\s*default\(\s*['\"]([^'\"]+)['\"]"
+)
+
 _START = "<|start|>"
 _MESSAGE = "<|message|>"
 _EOT = "<|eot|>"
@@ -237,6 +250,65 @@ def _normalize_system_reasoning(text: str) -> str:
     return text
 
 
+def _muse_template_effort_map(template: str | None) -> dict[str, str]:
+    if not template:
+        return {}
+    match = _REASONING_EFFORT_MAP_RE.search(template)
+    if match is None:
+        return {}
+    return {
+        name.lower(): str(value)
+        for name, value in _REASONING_EFFORT_ENTRY_RE.findall(match.group(1))
+    }
+
+
+def _muse_template_default_strength(
+    template: str | None, effort_map: Mapping[str, str]
+) -> str:
+    if not effort_map:
+        return DEFAULT_REASONING_STRENGTH
+    match = _REASONING_EFFORT_DEFAULT_RE.search(template or "")
+    default_name = match.group(1).lower() if match else ""
+    if default_name in effort_map:
+        return effort_map[default_name]
+    return max(effort_map.values(), key=int)
+
+
+def muse_reasoning_strength(template: str | None, reasoning_strength: Any) -> str:
+    """Resolve a request reasoning control to the strength string Muse expects.
+
+    Muse Glimmer 1.5's embedded template maps effort names to numeric strengths
+    (low=8, medium=32, high=256, xhigh=512) and defaults to xhigh; its training
+    format has no ``none`` strength, so disabling reasoning is expressed as
+    ``Reasoning strength: 0.``. The earlier 30B template uses the name directly
+    and defaults to ``high``.
+    """
+
+    effort_map = _muse_template_effort_map(template)
+    if reasoning_strength is None or str(reasoning_strength).strip() == "":
+        return _muse_template_default_strength(template, effort_map)
+    raw = str(reasoning_strength).strip()
+    lowered = raw.lower()
+    if lowered in _DISABLED_REASONING_VALUES:
+        return "0"
+    if not effort_map:
+        return raw
+    if lowered in effort_map:
+        return effort_map[lowered]
+    if lowered == "minimal" and "low" in effort_map:
+        return effort_map["low"]
+    if lowered == "max":
+        if "xhigh" in effort_map:
+            return effort_map["xhigh"]
+        return max(effort_map.values(), key=int)
+    if raw.isdigit() and raw in effort_map.values():
+        return raw
+    raise ValueError(
+        f"unsupported reasoning strength {raw!r}; expected one of "
+        f"{sorted(effort_map)}, 0, or none/off/disabled"
+    )
+
+
 def render_muse_glimmer_chat(
     messages: Sequence[Any],
     *,
@@ -248,7 +320,7 @@ def render_muse_glimmer_chat(
 ) -> str:
     """Render chat messages with the ATEM template embedded in the GGUF."""
 
-    strength = reasoning_strength or DEFAULT_REASONING_STRENGTH
+    strength = muse_reasoning_strength(None, reasoning_strength)
     pieces: list[str] = [BOS_TOKEN]
     message_list = [
         _normalize_message(message)
@@ -474,5 +546,6 @@ __all__ = [
     "MuseGlimmerParsedToolOutput",
     "MuseGlimmerReasoningParser",
     "MuseGlimmerToolParser",
+    "muse_reasoning_strength",
     "render_muse_glimmer_chat",
 ]

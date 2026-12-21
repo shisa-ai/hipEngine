@@ -26,7 +26,9 @@ class MuseEngine:
         # The media route reads the generator's capability, just like LLM.
         target.vision_model_path = 'fake-mmproj.gguf'
         target.chat_tool_parser = MuseGlimmerToolParser()
-        target.chat_reasoning_parser = MuseGlimmerReasoningParser(None)
+        target.chat_reasoning_parser = MuseGlimmerReasoningParser(
+            SimpleNamespace(decode=lambda ids, skip_special=False: '<|start|>assistant')
+        )
         self._text_generator = target
 
     @property
@@ -38,6 +40,7 @@ class MuseEngine:
 
     def generate(self, prompts, sampling_params):
         self.prompt = prompts[0]
+        self.sampling = sampling_params
         return [SimpleNamespace(text=self.reply, generated_token_ids=(1, 2))]
 
 
@@ -99,3 +102,60 @@ def test_muse_chat(stream, tool):
         calls = [c['function'] for p in parts for c in p.get('tool_calls') or []]
         assert calls[0]['name'] == 'weather'
         assert json.loads(''.join(c.get('arguments', '') for c in calls)) == {'city': 'Paris'}
+
+
+_MUSE_15_REASONING_TEMPLATE = (
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n"
+    "{%- set reasoning_effort_map = "
+    "{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+)
+
+
+@pytest.mark.parametrize(
+    ('body', 'expected_strength'),
+    [
+        ({}, '512'),
+        ({'reasoning_effort': 'none'}, '0'),
+        ({'reasoning_effort': 'off'}, '0'),
+        ({'enable_thinking': False}, '0'),
+        ({'reasoning_effort': 'minimal'}, '8'),
+        ({'reasoning_effort': 'low'}, '8'),
+        ({'reasoning_effort': 'medium'}, '32'),
+        ({'reasoning_effort': 'high'}, '256'),
+        ({'reasoning_effort': 'xhigh'}, '512'),
+        ({'reasoning_effort': 'max'}, '512'),
+        ({'chat_template_kwargs': {'reasoning_strength': '0'}}, '0'),
+        ({'chat_template_kwargs': {'reasoning_strength': 'low'}}, '8'),
+    ],
+)
+def test_muse_15_reasoning_effort_controls(body, expected_strength):
+    engine = MuseEngine(' to=user<|message|>ok')
+    engine._text_generator.tokenizer = SimpleNamespace(
+        chat_template=_MUSE_15_REASONING_TEMPLATE
+    )
+    engine.tokenize = lambda text: [1, 2, 3]
+    engine.detokenize = lambda token_ids, skip_special=False: '</think>'
+    config = ServerConfig(model='fake', served_model_name='muse', eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    request = dict(model='muse', max_tokens=10,
+                   messages=[{'role': 'user', 'content': 'hi'}], **body)
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post('/v1/chat/completions', json=request)
+    assert response.status_code == 200, response.text
+    assert f'Reasoning strength: {expected_strength}.' in str(engine.prompt)
+    # Muse reasoning is template-controlled; effort defaults must not attach
+    # the Qwen-style </think> token budget this generator rejects.
+    assert engine.sampling.thinking_hard_token_cap is None
+    assert not engine.sampling.thinking_close_token_ids
+
+
+def test_muse_explicit_thinking_budget_still_fails_loudly():
+    from hipengine.generation.registry import GenerationRequest
+
+    engine = MuseEngine(' to=user<|message|>ok')
+    request = GenerationRequest(
+        prompts=((1,),), max_tokens=10, temperature=0.0, top_p=1.0,
+        ignore_eos=False, thinking_hard_token_cap=100, thinking_close_token_ids=(1, 2),
+    )
+    with pytest.raises(NotImplementedError, match='thinking budgets'):
+        MuseGlimmerGGUFGenerator._validate_request(engine._text_generator, request)

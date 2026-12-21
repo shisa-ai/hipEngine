@@ -1869,7 +1869,14 @@ Chat requests accept common OpenAI/Qwen thinking controls:
   hints for hidden-reasoning hard cap, visible-answer reserve, and soft-close
   window. Defaults are clamped to request `max_tokens`, the configured bounded
   chat default, and remaining admitted context when tokenizer/context metadata
-  is available.
+  is available. Effort-derived token-budget defaults are applied only when the
+  served generator supports host token thinking budgets; on other models
+  `reasoning_effort` remains a template/prompt control, and explicit budget
+  fields still fail loudly.
+- Model-owned templates receive the resolved effort directly. Muse Glimmer 1.5
+  maps `minimal`/`low` to its numeric strength `8`, `medium` to `32`, `high` to
+  `256`, and `xhigh`/`max` to `512`, with `xhigh` as the default; `none`/`off`/
+  `disabled` or `enable_thinking=false` render `Reasoning strength: 0.`.
 - `enable_thinking`: `false` pre-fills `<think>\n\n</think>\n\n` after the
   assistant header, matching Qwen no-think chat-template behavior.
 - `chat_template_kwargs.enable_thinking`: accepted for Qwen-compatible clients;

@@ -295,6 +295,7 @@ class NemochonkGenerator:
     supports_stream_many = False
     supports_resident_session_kv = True
     supports_stream_logprobs = True
+    supports_thinking_budget = False
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
     # A single resident request uses 2048-token prefill chunks to amortize

@@ -100,6 +100,7 @@ class LagunaGGUFGenerator:
     supports_stream_many = False
     supports_resident_session_kv = True
     supports_stream_logprobs = False
+    supports_thinking_budget = False
     chat_template_family = "poolside_v1"
     reasoning_parser_name = "poolside_v1"
     tool_parser_name = "poolside_v1"

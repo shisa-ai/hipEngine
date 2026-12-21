@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 from hipengine.chat.muse_glimmer import (
     MuseGlimmerReasoningParser,
     MuseGlimmerToolParser,
+    muse_reasoning_strength,
     render_muse_glimmer_chat,
+)
+
+_MUSE_15_REASONING_TEMPLATE = (
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n"
+    "{%- set reasoning_effort_map = "
+    "{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
 )
 
 
@@ -44,6 +53,59 @@ def test_render_explicit_system_gets_reasoning_strength_once():
     )
     assert "Reasoning strength: low. Be terse." in rendered
     assert rendered.count("Reasoning strength") == 1
+
+
+def test_muse_15_reasoning_strength_mapping_and_disable():
+    cases = {
+        None: "512",
+        "none": "0",
+        "off": "0",
+        "disabled": "0",
+        "0": "0",
+        "minimal": "8",
+        "low": "8",
+        "medium": "32",
+        "high": "256",
+        "xhigh": "512",
+        "max": "512",
+        "8": "8",
+        "32": "32",
+        "256": "256",
+        "512": "512",
+    }
+    for value, expected in cases.items():
+        assert muse_reasoning_strength(_MUSE_15_REASONING_TEMPLATE, value) == expected
+    with pytest.raises(ValueError, match="unsupported reasoning strength"):
+        muse_reasoning_strength(_MUSE_15_REASONING_TEMPLATE, "banana")
+
+
+def test_legacy_muse_reasoning_strength_keeps_names_and_maps_disable():
+    assert muse_reasoning_strength("", None) == "high"
+    assert muse_reasoning_strength("", "low") == "low"
+    assert muse_reasoning_strength("", "none") == "0"
+    assert "Reasoning strength: 0." in render_muse_glimmer_chat(
+        [{"role": "user", "content": "Hi"}], reasoning_strength="none"
+    )
+
+
+def test_generator_selects_15_strength_scale_from_embedded_template():
+    from types import SimpleNamespace
+
+    from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+
+    target = object.__new__(MuseGlimmerGGUFGenerator)
+    target.tokenizer = SimpleNamespace(chat_template=_MUSE_15_REASONING_TEMPLATE)
+    messages = [{"role": "user", "content": "Hi"}]
+    assert "Reasoning strength: 512." in target.render_chat_prompt(messages)
+    assert "Reasoning strength: 0." in target.render_chat_prompt(
+        messages, reasoning_strength="none"
+    )
+    assert "Reasoning strength: 8." in target.render_chat_prompt(
+        messages, reasoning_strength="low"
+    )
+    assert "Reasoning strength: 256." in target.render_chat_prompt(
+        messages, reasoning_strength="high"
+    )
 
 
 def test_render_assistant_history_with_reasoning_and_tool_call():
