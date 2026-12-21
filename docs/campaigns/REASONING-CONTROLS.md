@@ -6,17 +6,23 @@ owns: Audit, decided policy and validation process for standard reasoning on/off
 
 Last updated: 2026-12-22
 
-Status: **implemented; live-verified on Qwen3.6, Qwen4, Inkling 2 Mini,
-Muse 1.0/1.5 and NemoChonk; Tier E task battery on Qwen4 and NemoChonk; route
-comparison on Qwen4 and Qwen3.6.** Fixes from live probes and review:
-Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object forcing
-inside open reasoning (`c44046545`), Inkling channel parsing (`c71c6f82f`),
-off suppression (`5aa3699fa`) and its capability report (`2e24e9eef`),
-Inkling constrained output grammar (`98d0ac6fa`), omission equal to the
-default level (`73ea92b15`), reasoning-on budget for on/off templates
-(`8cf5c7eb5`), `allow_unbounded` as a cap modifier only (`8932bb020`). Not
-live-checked here: Qwen3.8-27B, Flash-Next and Hy4 (no weights on this host),
-Laguna (skipped by the lead; local artifact is Q8_0), Gemma 4.
+Status by area (2026-12-22):
+
+| Area | Status |
+| --- | --- |
+| Model-native reasoning controls | Implemented. Fixes from live probes and review: Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object forcing inside open reasoning (`c44046545`), omission equal to the default level (`73ea92b15`), binary on budget (`8cf5c7eb5`) and its effort aliases (`b48d0b16b`), `allow_unbounded` as a cap modifier only (`8932bb020`), off-mechanism capability report (`2e24e9eef`) |
+| Qwen4 live controls and route comparison | Probe and task battery done; ordinary prompts keep `greedy_speculative_mtp`, JSON keeps `grammar_greedy`. Published benchmark rows not rerun |
+| Qwen3.6 budget consistency | Done: omission, `enable_thinking: true`, `on`/`enable`/`enabled`/`true` and explicit `high` install the same budget |
+| Qwen3.6 deterministic generation | Open: output depends on radix prefix-cache history; see [Qwen3.6 history-dependent output](#qwen36-history-dependent-output) |
+| Inkling 2 Mini | Channel parsing (`c71c6f82f`), off by template plus token suppression (`5aa3699fa`), native message grammar for JSON, choice, regex and tools (`98d0ac6fa`, `acfde764f`). Speculative (DSpark) grammar is refused explicitly |
+| Muse 1.0 | Live mapping established as an engine-supported scale |
+| NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
+| Qwen3.8-27B, Flash-Next, Hy4, Gemma 4 | Live coverage outstanding (weights being fetched) |
+| Laguna | Excluded by the lead; the local artifact is Q8_0 |
+
+Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
+concurrent resident-row grammar isolation on Inkling; explicit multi-tool and
+`parallel_tool_calls=false` live cases; malformed tool calls through HTTP.
 
 This is a campaign record, not a binding contract. The durable contract lives
 in a reference document and the model cards once each model is done; see
@@ -679,7 +685,7 @@ generator).
 | default, each level | 4/6; 0 reasoning chars (thinking returned as content; JSON and choice failed validation) | 6/6 at every level; median 194–428 chars |
 | `none` / `enable_thinking=false` | thinking text in content | 4/5, median 234 reasoning chars: effort 0 still reasons |
 | same, after `5aa3699fa` | | 4/5, 0 reasoning chars; "is 91 prime" answers "yes" |
-| all controls, after `98d0ac6fa` (grammar) | | every request 200; default/`low`/`high` 7/7 including tool calls and JSON; off 5/7 (0 reasoning; JSON valid; `tool_choice=auto` answered in text; "is 91 prime" → yes). Off with `required` or named tool choice calls the tool |
+| all controls, after `98d0ac6fa` (grammar) | | 35/35 HTTP 200; 31/35 probe-correct. Default/`low`/`high` 7/7 including tool calls and JSON. Each off alias 5/7: 0 reasoning, JSON valid; the misses are `tool_choice=auto` answered in text (allowed) and "is 91 prime" → yes (a valid choice, wrong answer). The grammar enforces the output language, not answer quality. Off with `required` or named tool choice calls the tool |
 
 ### Muse Glimmer 1.0 probes
 
@@ -742,26 +748,60 @@ explicit native default, the same with `allow_unbounded`, off), four battery
 prompts plus one JSON-schema prompt, `max_tokens` 8192. Artifact:
 `benchmarks/results/2026-12-22-gfx1151-reasoning-default-routes.json`.
 
-| Model | Arm | Sampler route | MTP | Tokens vs explicit default | Decode tok/s (4 prose/code prompts) |
-| --- | --- | --- | --- | --- | --- |
-| Qwen4-35B | default | `greedy_speculative_mtp` | used, acceptance 0.41–0.78 | identical | 44.6–73.3 |
-| Qwen4-35B | explicit `high` | same | same acceptance | — | 44.8–71.0 |
-| Qwen4-35B | `high` + unbounded | same | same acceptance | identical | 43.1–66.2 |
-| Qwen4-35B | off | same | used, 0.41–0.79 | fewer tokens | 37.4–65.4 |
-| Qwen3.6-35B | default | `processed_argmax` | not promoted (auto) | identical on repeat (see note) | 51.8–55.0 |
-| Qwen3.6-35B | explicit `high` | `processed_argmax` | not promoted | — | 49.2–51.7 |
-| Qwen3.6-35B | on + unbounded | `processed_argmax` | not promoted | identical | 48.4–50.4 |
-| Qwen3.6-35B | off | `greedy_fast` | not promoted | fewer tokens | 46.5–52.2 |
+| Model | Arm | Route, ordinary prompts | Route, JSON schema | MTP | Output vs explicit default | Decode tok/s (4 prose/code prompts) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen4-35B | default | `greedy_speculative_mtp` | `grammar_greedy` | used, acceptance 0.41–0.78 | same lengths, prefixes and acceptance | 44.6–73.3 |
+| Qwen4-35B | explicit `high` | same | same | same acceptance | — | 44.8–71.0 |
+| Qwen4-35B | `high` + unbounded | same | same | same acceptance | same lengths, prefixes and acceptance | 43.1–66.2 |
+| Qwen4-35B | off | same | same | used, different acceptance | different sequences | 37.4–65.4 |
+| Qwen3.6-35B | default | `processed_argmax` | `processed_argmax` | not promoted (auto) | identical token hashes once the server history matches (see below) | 51.8–55.0 |
+| Qwen3.6-35B | explicit `high` | `processed_argmax` | `processed_argmax` | not promoted | — | 49.2–51.7 |
+| Qwen3.6-35B | on + unbounded | `processed_argmax` | `processed_argmax` | not promoted | same lengths and prefixes | 48.4–50.4 |
+| Qwen3.6-35B | off | `greedy_fast` | `processed_argmax` | not promoted | different sequences | 46.5–52.2 |
 
-JSON-schema requests take `grammar_greedy` (Qwen4) or `processed_argmax`
-(Qwen3.6) in every arm. The host budget changes neither Qwen4's route nor its
-MTP acceptance. On Qwen3.6 it moves reasoning-on requests from `greedy_fast`
-to host-processed `processed_argmax`, with no decode-rate loss measured here.
-Note: the Qwen3.6 default arm ran first for each prompt and gave different
-greedy output from explicit `high` (code: 3605 vs 3970 tokens) with identical
-sampling parameters and prompt; repeated default requests afterwards matched
-`high` token for token. Same-request greedy output varies with server history
-on that route; this is a determinism issue outside reasoning controls.
+The Qwen4 artifact stores completion lengths, answer prefixes and acceptance,
+not generated-token hashes: it supports the identity reading without proving it
+token for token. The host budget changes neither Qwen4's route nor its MTP
+acceptance. On Qwen3.6, reasoning-on requests take host-processed
+`processed_argmax` where ordinary reasoning-off requests take `greedy_fast`,
+with no obvious throughput collapse in this small sample; the arms generated
+different sequences, so this is not a per-token cost measurement. The
+unbounded arm still takes `processed_argmax`, because it keeps the answer
+reserve and close tracking: it does not isolate the cost of no host reasoning
+enforcement.
+
+### Qwen3.6 history-dependent output
+
+In the route comparison the Qwen3.6 default arm differed from explicit `high`
+on all five prompts (completion tokens 3605/3970, 2396/2133, 708/762,
+4560/3654, 1103/1282). That is not the reasoning control. Replayed on a fresh
+server with generated-token hashes (`hipengine serve`, gfx1151, Qwen3.6
+UD-Q4_K_M, greedy, `max_tokens` 8192; artifact
+`benchmarks/results/2026-12-22-gfx1151-qwen36-history-determinism.json`):
+
+- The first five full requests (the default arm) reproduce the first set of
+  outputs. Every later request, explicit `high` and default alike, gives the
+  second set, hash for hash. Default equals `high` within one server state.
+- The output switches once the radix prefix cache holds a fifth completed
+  source. Repeating one prompt never switches it, and three distinct prompts
+  did not. Requests stay in slot 0 of one pooled session; no request hits the
+  cache (`eligible: false`, `prompt_too_short`), but the cache reports 5
+  resident entries and 34 pinned pages after the switch.
+- With `--prefix-cache off` the switch does not happen: after the same five
+  requests the code prompt reproduces its first output exactly.
+- It is a schedule change, not corrupted state. Reasoning-off first-token
+  logprobs at `max_tokens` 24 stay bit-identical after the switch. At
+  `max_tokens` 8192 they move by 0.004–0.025 nats at token 0 and up to 0.16
+  within 24 tokens, while on a fresh server 24 and 8192 are bit-identical. A
+  request with a large reservation lays out or routes its KV differently once
+  cache pages are pinned, and that changes the arithmetic.
+
+This breaks same-schedule determinism: one request's greedy output depends on
+what the server served before. It is open. Next: find which KV path or page
+layout the large-reservation request takes after the switch, and make the
+arithmetic independent of physical placement. Until then, identity
+comparisons on a radix-cache server must run each arm on a fresh server or
+compare within one cache state.
 
 Reading: on this battery the reasoning defaults cost 1.8–3× wall time and
 tokens with no measured quality gain. The defaults follow the lead's decision

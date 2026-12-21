@@ -1,0 +1,280 @@
+{
+ "kind": "hipengine_qwen36_history_determinism",
+ "date": "2026-12-22",
+ "host": {
+  "gpu": "Radeon 8060S gfx1151",
+  "server": "hipengine serve (default flags unless noted)",
+  "sampling": "greedy"
+ },
+ "model": "Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+ "code_revision": "b48d0b16b",
+ "replay": {
+  "description": "fresh server; arms run in order default (5 prompts), explicit_high, default_again; max_tokens 8192",
+  "rows": [
+   {
+    "arm": "default",
+    "prompt": "code_lru_cache",
+    "completion_tokens": 3605,
+    "reasoning_tokens": 2786,
+    "ids_sha256": "22fc26b6808b4446",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 53.7
+   },
+   {
+    "arm": "default",
+    "prompt": "general_en_plan",
+    "completion_tokens": 2396,
+    "reasoning_tokens": 1252,
+    "ids_sha256": "db94b0809cb4197c",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 54.4
+   },
+   {
+    "arm": "default",
+    "prompt": "mixed_ja_en_translate",
+    "completion_tokens": 708,
+    "reasoning_tokens": 655,
+    "ids_sha256": "f17a6c600a86f71d",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 54.8
+   },
+   {
+    "arm": "default",
+    "prompt": "heldout_code_rate_limiter",
+    "completion_tokens": 4560,
+    "reasoning_tokens": 3910,
+    "ids_sha256": "01168c5aa0f4a758",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 51.9
+   },
+   {
+    "arm": "default",
+    "prompt": "json_schema",
+    "completion_tokens": 1103,
+    "reasoning_tokens": 1084,
+    "ids_sha256": "4781fbbaf69e3c44",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 49.5
+   },
+   {
+    "arm": "explicit_high",
+    "prompt": "code_lru_cache",
+    "completion_tokens": 3970,
+    "reasoning_tokens": 3234,
+    "ids_sha256": "fb6e70ebdf10ebc3",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 50.5
+   },
+   {
+    "arm": "explicit_high",
+    "prompt": "general_en_plan",
+    "completion_tokens": 2133,
+    "reasoning_tokens": 1171,
+    "ids_sha256": "4205603627f5f03e",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 51.1
+   },
+   {
+    "arm": "explicit_high",
+    "prompt": "mixed_ja_en_translate",
+    "completion_tokens": 762,
+    "reasoning_tokens": 708,
+    "ids_sha256": "86a7c48345adaade",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 51.6
+   },
+   {
+    "arm": "explicit_high",
+    "prompt": "heldout_code_rate_limiter",
+    "completion_tokens": 3654,
+    "reasoning_tokens": 3069,
+    "ids_sha256": "3f82dcba1d85c4aa",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 49.1
+   },
+   {
+    "arm": "explicit_high",
+    "prompt": "json_schema",
+    "completion_tokens": 1282,
+    "reasoning_tokens": 1263,
+    "ids_sha256": "3587510ac02c7150",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 47.6
+   },
+   {
+    "arm": "default_again",
+    "prompt": "code_lru_cache",
+    "completion_tokens": 3970,
+    "reasoning_tokens": 3234,
+    "ids_sha256": "fb6e70ebdf10ebc3",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 48.2
+   },
+   {
+    "arm": "default_again",
+    "prompt": "general_en_plan",
+    "completion_tokens": 2133,
+    "reasoning_tokens": 1171,
+    "ids_sha256": "4205603627f5f03e",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 49.5
+   },
+   {
+    "arm": "default_again",
+    "prompt": "mixed_ja_en_translate",
+    "completion_tokens": 762,
+    "reasoning_tokens": 708,
+    "ids_sha256": "86a7c48345adaade",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 50.1
+   },
+   {
+    "arm": "default_again",
+    "prompt": "heldout_code_rate_limiter",
+    "completion_tokens": 3654,
+    "reasoning_tokens": 3069,
+    "ids_sha256": "3f82dcba1d85c4aa",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 48.2
+   },
+   {
+    "arm": "default_again",
+    "prompt": "json_schema",
+    "completion_tokens": 1282,
+    "reasoning_tokens": 1263,
+    "ids_sha256": "3587510ac02c7150",
+    "sampler_mode": "processed_argmax",
+    "tok_s": 47.0
+   }
+  ],
+  "first_divergence_default_vs_high": {
+   "mixed_ja_en_translate": 200,
+   "code_lru_cache": 815,
+   "heldout_code_rate_limiter": 0,
+   "general_en_plan": 86,
+   "json_schema": 187
+  }
+ },
+ "trigger_tests": [
+  {
+   "server": "fresh, radix",
+   "sequence": "heldout first-token probe x4 (streamed, cancelled)",
+   "result": "A every time"
+  },
+  {
+   "server": "fresh, radix",
+   "sequence": "code, heldout, json, general, mixed (full) with probes between",
+   "result": "A until mixed (5th distinct full request), then B"
+  },
+  {
+   "server": "fresh, radix",
+   "sequence": "68-token prompt max_tokens 1; general x6; mixed; json",
+   "result": "A throughout (3 distinct full prompts)"
+  },
+  {
+   "server": "fresh, radix, HIPENGINE_KV_POOL_INITIAL_PAGES=4096",
+   "sequence": "code, general, mixed, heldout, json",
+   "result": "A until json, then B"
+  },
+  {
+   "server": "fresh, --prefix-cache off",
+   "sequence": "code, general, mixed, heldout, json, code",
+   "result": "A throughout; code repeat reproduces hash 22fc26b6808b4446"
+  },
+  {
+   "server": "instrumented radix",
+   "sequence": "same five",
+   "result": "one pooled session, every request in slot 0; switch after json"
+  },
+  {
+   "server": "flipped radix",
+   "sequence": "heldout full",
+   "result": "prefix_cache eligible false, fallback prompt_too_short, cache_resident_entries 5, cache_resident_pages 34"
+  }
+ ],
+ "reasoning_off_logprobs": {
+  "description": "top-1 logprob comparison against a fresh --prefix-cache off server at max_tokens 24; 24 tokens per prompt",
+  "comparisons": {
+   "A_radix_fresh": {
+    "heldout": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "code": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "general": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    }
+   },
+   "A_fresh_8192": {
+    "heldout": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "code": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "general": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    }
+   },
+   "B_radix": {
+    "heldout": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "code": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    },
+    "general": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.0,
+     "max_abs_dlogprob_top1": 0.0
+    }
+   },
+   "B_radix_8192": {
+    "heldout": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.011296,
+     "max_abs_dlogprob_top1": 0.12348
+    },
+    "code": {
+     "tokens": 24,
+     "top1_identical": 15,
+     "token0_abs_dlogprob": 0.003733,
+     "max_abs_dlogprob_top1": 0.05179
+    },
+    "general": {
+     "tokens": 24,
+     "top1_identical": 24,
+     "token0_abs_dlogprob": 0.024618,
+     "max_abs_dlogprob_top1": 0.162999
+    }
+   }
+  }
+ }
+}
