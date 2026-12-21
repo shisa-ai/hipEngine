@@ -3770,7 +3770,9 @@ __device__ __forceinline__ void mxfp4_dedup_relu2_rows(
   float acc[Rows];
 #pragma unroll
   for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  constexpr int unroll = Rows == 1 ? 4 : 1;
   if (active) {
+#pragma clang loop unroll_count(unroll)
     for (int strip = 0; strip < strips; ++strip) {
       const int64_t row_base = (expert_strip + strip) * n;
       const uint32_t p = *reinterpret_cast<const uint32_t*>(
@@ -3837,7 +3839,9 @@ __device__ __forceinline__ void mxfp4_dedup_accum_rows(
   float acc[Rows];
 #pragma unroll
   for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  constexpr int unroll = Rows == 1 ? 4 : 1;
   if (active) {
+#pragma clang loop unroll_count(unroll)
     for (int strip = 0; strip < strips; ++strip) {
       const int64_t row_base = (expert_strip + strip) * n;
       const uint32_t p = *reinterpret_cast<const uint32_t*>(

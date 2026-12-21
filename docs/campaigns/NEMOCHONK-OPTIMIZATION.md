@@ -58,8 +58,8 @@ until its acceptance evidence is recorded.
 and prefill reduction cleanup) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
-decode on the 5-token/24-token bench: AR 45.69 tok/s and MTP
-depth 1/2/3/adaptive 59.92/60.18/59.89/60.63 tok/s all token-matching AR.
+decode on the 5-token/24-token bench: AR 45.73 tok/s and MTP
+depth 1/2/3/adaptive 60.05/61.23/60.77/61.25 tok/s all token-matching AR.
 Packed trunk quality gate:
 ΔNLL +0.00447 mean, categories max +0.01758, retrieval 16/16, deterministic
 and finite; production quality gate rerun pending after the next arithmetic
