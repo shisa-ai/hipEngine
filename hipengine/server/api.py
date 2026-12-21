@@ -11003,6 +11003,10 @@ def _thinking_control_from_request(
             if resolved_level not in (None, "on", "off")
             else (requested_effort if requested_effort not in REASONING_OFF_VALUES else None)
         )
+        if budget_effort is None and enabled is None and spec is not None and not spec.is_binary:
+            # Omission renders the template's default level; give it that
+            # level's host budget too, so it matches the explicit request.
+            budget_effort = spec.default_level
         if not apply_effort_defaults:
             hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
                 generation_budget=None if generation_budget is None else int(generation_budget),
