@@ -21,8 +21,9 @@ from typing import Any
 import numpy as np
 
 from hipengine.chat.muse_glimmer import (
-    MuseGlimmerReasoningParser, MuseGlimmerToolParser, muse_reasoning_strength,
-    render_muse_glimmer_chat,
+    MUSE_REASONING_OFF_VALUES, MuseGlimmerReasoningParser, MuseGlimmerToolParser,
+    muse_reasoning_effort,
+    render_muse_glimmer_chat, render_muse_glimmer_template,
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
@@ -296,16 +297,31 @@ class MuseGlimmerGGUFGenerator:
             return int(tokens.size)
 
     def render_chat_prompt(
-        self, messages: Sequence[Any], *, tools=None, enable_thinking=True,
+        self, messages: Sequence[Any], *, tools=None, enable_thinking=None,
         add_generation_prompt=True, reasoning_strength=None,
     ) -> str:
-        # ATEM sizes reasoning rather than toggling it on/off. Explicit
-        # disable controls arrive as reasoning_strength="0"; the embedded
-        # template selects the 1.5 numeric strength scale.
-        template = getattr(getattr(self, "tokenizer", None), "chat_template", "")
-        strength = muse_reasoning_strength(template, reasoning_strength)
+        """Render with the GGUF's embedded template.
+
+        ``reasoning_strength`` is a reasoning-effort name (the template maps it
+        to its numeric strength). ``enable_thinking`` is tri-state: ``None``
+        means the request did not say, ``False`` is an explicit disable, which
+        Muse cannot honor and therefore rejects.
+        """
+
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
+        param = "reasoning_effort"
+        if enable_thinking is False and str(reasoning_strength or "").strip().lower() not in (
+            MUSE_REASONING_OFF_VALUES
+        ):
+            reasoning_strength, param = "none", "enable_thinking"
+        effort = muse_reasoning_effort(template, reasoning_strength, param=param)
+        if template:
+            return render_muse_glimmer_template(
+                template, messages, tools=tools, reasoning_effort=effort,
+                add_generation_prompt=add_generation_prompt,
+            )
         return render_muse_glimmer_chat(
-            messages, tools=tools, reasoning_strength=strength,
+            messages, tools=tools, reasoning_strength=effort,
             add_generation_prompt=add_generation_prompt,
         )
 

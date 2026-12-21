@@ -40,6 +40,7 @@ from starlette.concurrency import run_in_threadpool
 
 from hipengine import DMSConfig, LLM, ResidentPreparationError, SamplingParams
 from hipengine.llm import resolve_generation_surfaces
+from hipengine.chat.errors import ChatRequestError
 from hipengine.generation import (
     DecodeState,
     EngineCommandTimeout,
@@ -10769,16 +10770,18 @@ def _render_chat_prompt_with_model_protocol(
     if controls and getattr(target,"supports_grammar",False):
         messages.insert(0,{"role":"system","content":"\n\n".join(controls)})
     renderer_kwargs = {}
+    effort_param = None
+    enable_thinking = _model_template_thinking_enabled(thinking)
     if getattr(target, "chat_template_reasoning_strength", False):
-        template_strength = (request.chat_template_kwargs or {}).get("reasoning_strength")
-        if thinking.enabled is False:
-            strength = "0"
-        elif thinking.effort is not None:
-            strength = thinking.effort
-        else:
-            strength = template_strength
-        if strength is not None and not isinstance(strength, str):
-            raise OpenAIHTTPError(400, "reasoning_strength must be a string", param="chat_template_kwargs.reasoning_strength")
+        # The template sizes reasoning; it has no on/off default to fall back
+        # on, so pass the request's tri-state (None: not specified).
+        enable_thinking = thinking.enabled
+        strength = thinking.effort
+        if strength is None:
+            strength = (request.chat_template_kwargs or {}).get("reasoning_strength")
+            effort_param = "chat_template_kwargs.reasoning_strength"
+            if strength is not None and not isinstance(strength, str):
+                raise OpenAIHTTPError(400, "reasoning_strength must be a string", param="chat_template_kwargs.reasoning_strength")
         renderer_kwargs["reasoning_strength"] = strength
     if getattr(target,"chat_template_reasoning_effort",False) and thinking.effort is not None:
         renderer_kwargs["reasoning_effort"] = thinking.effort
@@ -10786,13 +10789,16 @@ def _render_chat_prompt_with_model_protocol(
         rendered = renderer(
             messages,
             tools=tools,
-            enable_thinking=_model_template_thinking_enabled(thinking),
+            enable_thinking=enable_thinking,
             add_generation_prompt=True,
             **renderer_kwargs,
         )
         return rendered if isinstance(rendered, str) else str(rendered)
     except NotImplementedError as exc:
         raise OpenAIHTTPError(400, str(exc), code="unsupported_parameter") from exc
+    except ChatRequestError as exc:
+        param = effort_param if effort_param and exc.param == "reasoning_effort" else exc.param
+        raise OpenAIHTTPError(400, str(exc), code="invalid_request", param=param) from exc
 
 
 def _render_prepared_chat_prompt_for_request(

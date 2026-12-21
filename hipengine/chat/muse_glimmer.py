@@ -6,6 +6,12 @@ blocks closed by ``<|eot|>`` (end of turn) or ``<|eom|>`` (end of message,
 turn continues). Reasoning lives on the ``self`` channel, tool calls on a
 channel named for the tool, and the final answer on ``user``.
 
+A GGUF that embeds its chat template (Muse Glimmer 1.5 does) is rendered from
+that template with Jinja, so the prompt is the one the model was trained on:
+system identity, the ``commentary`` recipient, tool layout and the numeric
+reasoning-strength scale all come from the file. The transcription above is the
+fallback for an artifact without an embedded template.
+
 The parsers follow the llama.cpp Muse Glimmer chat parser's segmentation
 (``common/parsers/muse-glimmer.cpp`` in the local llama.cpp checkout).
 Reasoning segments are re-emitted inside ``<think>`` markers in the parsed
@@ -18,8 +24,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
 from typing import Any
+
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+from hipengine.chat.errors import ChatRequestError
 
 MUSE_GLIMMER_CONTRACT = "muse_glimmer"
 
@@ -28,7 +41,7 @@ DEFAULT_SYSTEM = "You are a helpful AI assistant."
 DEFAULT_KNOWLEDGE_CUTOFF = "2026-01-04"
 DEFAULT_REASONING_STRENGTH = "high"
 
-_DISABLED_REASONING_VALUES = frozenset({
+MUSE_REASONING_OFF_VALUES = frozenset({
     "0", "none", "off", "disabled", "disable", "false", "nothink", "no_think",
 })
 _REASONING_EFFORT_MAP_RE = re.compile(
@@ -37,9 +50,14 @@ _REASONING_EFFORT_MAP_RE = re.compile(
 _REASONING_EFFORT_ENTRY_RE = re.compile(
     r"['\"]([A-Za-z0-9_]+)['\"]\s*:\s*(\d+)"
 )
-_REASONING_EFFORT_DEFAULT_RE = re.compile(
-    r"reasoning_effort\s*\|\s*default\(\s*['\"]([^'\"]+)['\"]"
-)
+# HuggingFace transformers extends Jinja with {% generation %} blocks that mark
+# trained assistant spans; they are transparent when rendering a prompt.
+_GENERATION_TAG_RE = re.compile(r"(\{%[-+]?)\s*(end)?generation\s*([-+]?%\})")
+
+
+class MuseChatRequestError(ChatRequestError):
+    """A chat request the Muse template cannot render, naming the request field."""
+
 
 _START = "<|start|>"
 _MESSAGE = "<|message|>"
@@ -250,63 +268,156 @@ def _normalize_system_reasoning(text: str) -> str:
     return text
 
 
-def _muse_template_effort_map(template: str | None) -> dict[str, str]:
+def _muse_template_effort_map(template: str | None) -> dict[str, int]:
     if not template:
         return {}
     match = _REASONING_EFFORT_MAP_RE.search(template)
     if match is None:
         return {}
     return {
-        name.lower(): str(value)
+        name.lower(): int(value)
         for name, value in _REASONING_EFFORT_ENTRY_RE.findall(match.group(1))
     }
 
 
-def _muse_template_default_strength(
-    template: str | None, effort_map: Mapping[str, str]
-) -> str:
-    if not effort_map:
-        return DEFAULT_REASONING_STRENGTH
-    match = _REASONING_EFFORT_DEFAULT_RE.search(template or "")
-    default_name = match.group(1).lower() if match else ""
-    if default_name in effort_map:
-        return effort_map[default_name]
-    return max(effort_map.values(), key=int)
+def muse_reasoning_effort(
+    template: str | None, requested: Any, *, param: str = "reasoning_effort"
+) -> str | None:
+    """Resolve a request's reasoning control to an effort name the template takes.
 
+    Muse Glimmer 1.5's embedded template accepts exactly the names in its
+    ``reasoning_effort_map`` (low, medium, high, xhigh; default xhigh) and
+    renders each as a numeric ``Reasoning strength``. ``minimal`` and ``max``
+    resolve to the lowest and highest declared level, and the numeric strength
+    itself resolves to its name. ``None`` keeps the template default. A
+    template without a map (Muse Glimmer 1.0) takes the name as given.
 
-def muse_reasoning_strength(template: str | None, reasoning_strength: Any) -> str:
-    """Resolve a request reasoning control to the strength string Muse expects.
-
-    Muse Glimmer 1.5's embedded template maps effort names to numeric strengths
-    (low=8, medium=32, high=256, xhigh=512) and defaults to xhigh; its training
-    format has no ``none`` strength, so disabling reasoning is expressed as
-    ``Reasoning strength: 0.``. The earlier 30B template uses the name directly
-    and defaults to ``high``.
+    Neither template has a reasoning-off mode, so a disable value is rejected
+    here rather than rendered as a strength the model was not trained on.
     """
 
-    effort_map = _muse_template_effort_map(template)
-    if reasoning_strength is None or str(reasoning_strength).strip() == "":
-        return _muse_template_default_strength(template, effort_map)
-    raw = str(reasoning_strength).strip()
+    if requested is None or str(requested).strip() == "":
+        return None
+    raw = str(requested).strip()
     lowered = raw.lower()
-    if lowered in _DISABLED_REASONING_VALUES:
-        return "0"
+    if lowered in MUSE_REASONING_OFF_VALUES:
+        raise MuseChatRequestError(
+            "Muse Glimmer has no reasoning-off mode; its lowest reasoning "
+            "effort is 'low'",
+            param=param,
+        )
+    effort_map = _muse_template_effort_map(template)
     if not effort_map:
         return raw
+    levels = sorted(effort_map, key=effort_map.__getitem__)
     if lowered in effort_map:
-        return effort_map[lowered]
-    if lowered == "minimal" and "low" in effort_map:
-        return effort_map["low"]
+        return lowered
+    if lowered == "minimal":
+        return levels[0]
     if lowered == "max":
-        if "xhigh" in effort_map:
-            return effort_map["xhigh"]
-        return max(effort_map.values(), key=int)
-    if raw.isdigit() and raw in effort_map.values():
-        return raw
-    raise ValueError(
-        f"unsupported reasoning strength {raw!r}; expected one of "
-        f"{sorted(effort_map)}, 0, or none/off/disabled"
+        return levels[-1]
+    for name, strength in effort_map.items():
+        if raw == str(strength):
+            return name
+    raise MuseChatRequestError(
+        f"unsupported reasoning effort {raw!r}; Muse Glimmer accepts "
+        f"{', '.join(levels)} (or minimal/max)",
+        param=param,
     )
+
+
+def _raise_template_error(message: Any) -> None:
+    raise MuseChatRequestError(str(message), param="messages")
+
+
+@lru_cache(maxsize=4)
+def _compile_template(source: str):
+    environment = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+    )
+    environment.globals["raise_exception"] = _raise_template_error
+    environment.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
+    environment.filters["tojson"] = (
+        lambda value, **kwargs: json.dumps(value, ensure_ascii=False, **kwargs)
+    )
+    return environment.from_string(
+        _GENERATION_TAG_RE.sub(
+            lambda m: f"{m.group(1)} {'endif' if m.group(2) else 'if true'} {m.group(3)}",
+            source,
+        )
+    )
+
+
+def _plain(value: Any) -> Any:
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump(exclude_none=True)
+    return deepcopy(value)
+
+
+def _template_message(message: Any) -> dict[str, Any]:
+    if isinstance(message, Mapping) or callable(getattr(message, "model_dump", None)):
+        row = dict(_plain(message))
+    else:
+        row = {key: value for key, value in _normalize_message(message).items() if value is not None}
+    calls = row.get("tool_calls")
+    if calls:
+        row["tool_calls"] = [dict(_plain(call)) for call in calls]
+        for call in row["tool_calls"]:
+            function = call.get("function")
+            if not isinstance(function, Mapping):
+                continue
+            function = call["function"] = dict(function)
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except ValueError as exc:
+                    raise MuseChatRequestError(
+                        "assistant tool_call arguments must be a JSON object",
+                        param="messages",
+                    ) from exc
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, Mapping):
+                raise MuseChatRequestError(
+                    "assistant tool_call arguments must be a JSON object", param="messages"
+                )
+            function["arguments"] = dict(arguments)
+    return row
+
+
+def render_muse_glimmer_template(
+    template: str,
+    messages: Sequence[Any],
+    *,
+    tools: Sequence[Any] | None = None,
+    reasoning_effort: str | None = None,
+    current_date: str | None = None,
+    add_generation_prompt: bool = True,
+) -> str:
+    """Render chat messages with the template embedded in the Muse GGUF.
+
+    ``reasoning_effort`` is a name already resolved by
+    :func:`muse_reasoning_effort`. It is also bound as ``reasoning_strength``,
+    the variable the Muse Glimmer 1.0 template reads, as llama.cpp does.
+    """
+
+    kwargs: dict[str, Any] = {
+        "messages": [
+            _template_message(message)
+            for message in messages
+            if isinstance(message, Mapping) or hasattr(message, "role")
+        ],
+        "tools": [_plain(tool) for tool in tools] if tools else None,
+        "bos_token": BOS_TOKEN,
+        "add_generation_prompt": add_generation_prompt,
+    }
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = kwargs["reasoning_strength"] = reasoning_effort
+    if current_date is not None:
+        kwargs["current_date"] = current_date
+    return _compile_template(template).render(**kwargs)
 
 
 def render_muse_glimmer_chat(
@@ -318,9 +429,12 @@ def render_muse_glimmer_chat(
     knowledge_cutoff: str | None = None,
     add_generation_prompt: bool = True,
 ) -> str:
-    """Render chat messages with the ATEM template embedded in the GGUF."""
+    """Render chat messages with the Muse Glimmer 1.0 ATEM layout.
 
-    strength = muse_reasoning_strength(None, reasoning_strength)
+    This is the fallback for a GGUF without an embedded chat template.
+    """
+
+    strength = reasoning_strength or DEFAULT_REASONING_STRENGTH
     pieces: list[str] = [BOS_TOKEN]
     message_list = [
         _normalize_message(message)
@@ -446,7 +560,9 @@ class MuseGlimmerToolParser:
         for recipient, body in segments:
             if recipient == "self":
                 content_parts.append(f"<think>{body}</think>")
-            elif recipient == "user":
+            elif recipient in ("user", "commentary"):
+                # Muse Glimmer 1.5 sends user-visible progress updates to
+                # "commentary" before or between tool calls.
                 content_parts.append(body)
             else:
                 parsed_call = self._parse_tool_body(recipient, body, schemas)
@@ -542,10 +658,13 @@ class MuseGlimmerReasoningParser:
 
 __all__ = [
     "MUSE_GLIMMER_CONTRACT",
+    "MUSE_REASONING_OFF_VALUES",
     "MuseGlimmerParsedToolCall",
     "MuseGlimmerParsedToolOutput",
     "MuseGlimmerReasoningParser",
+    "MuseChatRequestError",
     "MuseGlimmerToolParser",
-    "muse_reasoning_strength",
+    "muse_reasoning_effort",
     "render_muse_glimmer_chat",
+    "render_muse_glimmer_template",
 ]

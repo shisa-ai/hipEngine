@@ -1873,10 +1873,12 @@ Chat requests accept common OpenAI/Qwen thinking controls:
   served generator supports host token thinking budgets; on other models
   `reasoning_effort` remains a template/prompt control, and explicit budget
   fields still fail loudly.
-- Model-owned templates receive the resolved effort directly. Muse Glimmer 1.5
-  maps `minimal`/`low` to its numeric strength `8`, `medium` to `32`, `high` to
-  `256`, and `xhigh`/`max` to `512`, with `xhigh` as the default; `none`/`off`/
-  `disabled` or `enable_thinking=false` render `Reasoning strength: 0.`.
+- Model-owned templates receive the resolved effort directly. Muse Glimmer
+  renders its GGUF-embedded template: 1.5 accepts `low`, `medium`, `high` and
+  `xhigh` (strengths 8, 32, 256, 512; default `xhigh`), with `minimal` and
+  `max` resolving to `low` and `xhigh`. Muse has no reasoning-off mode: `none`/
+  `off`/`disabled`, `enable_thinking=false` and `thinking.type=disabled` return
+  400 naming the field, as does an unknown effort.
 - `enable_thinking`: `false` pre-fills `<think>\n\n</think>\n\n` after the
   assistant header, matching Qwen no-think chat-template behavior.
 - `chat_template_kwargs.enable_thinking`: accepted for Qwen-compatible clients;

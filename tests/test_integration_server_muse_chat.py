@@ -1,5 +1,6 @@
 """Exercise Muse chat over HTTP without requiring weights."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -104,35 +105,14 @@ def test_muse_chat(stream, tool):
         assert json.loads(''.join(c.get('arguments', '') for c in calls)) == {'city': 'Paris'}
 
 
-_MUSE_15_REASONING_TEMPLATE = (
-    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n"
-    "{%- set reasoning_effort_map = "
-    "{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
-)
+_MINI_TEMPLATE = (
+    Path(__file__).parent / 'fixtures' / 'muse_glimmer' / 'reasoning_mini.jinja'
+).read_text()
 
 
-@pytest.mark.parametrize(
-    ('body', 'expected_strength'),
-    [
-        ({}, '512'),
-        ({'reasoning_effort': 'none'}, '0'),
-        ({'reasoning_effort': 'off'}, '0'),
-        ({'enable_thinking': False}, '0'),
-        ({'reasoning_effort': 'minimal'}, '8'),
-        ({'reasoning_effort': 'low'}, '8'),
-        ({'reasoning_effort': 'medium'}, '32'),
-        ({'reasoning_effort': 'high'}, '256'),
-        ({'reasoning_effort': 'xhigh'}, '512'),
-        ({'reasoning_effort': 'max'}, '512'),
-        ({'chat_template_kwargs': {'reasoning_strength': '0'}}, '0'),
-        ({'chat_template_kwargs': {'reasoning_strength': 'low'}}, '8'),
-    ],
-)
-def test_muse_15_reasoning_effort_controls(body, expected_strength):
-    engine = MuseEngine(' to=user<|message|>ok')
-    engine._text_generator.tokenizer = SimpleNamespace(
-        chat_template=_MUSE_15_REASONING_TEMPLATE
-    )
+def _post_15(body, reply=' to=user<|message|>ok'):
+    engine = MuseEngine(reply)
+    engine._text_generator.tokenizer = SimpleNamespace(chat_template=_MINI_TEMPLATE)
     engine.tokenize = lambda text: [1, 2, 3]
     engine.detokenize = lambda token_ids, skip_special=False: '</think>'
     config = ServerConfig(model='fake', served_model_name='muse', eager_load=False,
@@ -140,13 +120,70 @@ def test_muse_15_reasoning_effort_controls(body, expected_strength):
     request = dict(model='muse', max_tokens=10,
                    messages=[{'role': 'user', 'content': 'hi'}], **body)
     with TestClient(create_app(config, llm=engine)) as client:
-        response = client.post('/v1/chat/completions', json=request)
+        return engine, client.post('/v1/chat/completions', json=request)
+
+
+@pytest.mark.parametrize(
+    ('body', 'expected_strength'),
+    [
+        ({}, '512'),
+        ({'enable_thinking': True}, '512'),
+        ({'reasoning_effort': 'minimal'}, '8'),
+        ({'reasoning_effort': 'low'}, '8'),
+        ({'reasoning_effort': 'medium'}, '32'),
+        ({'reasoning_effort': 'high'}, '256'),
+        ({'reasoning_effort': 'xhigh'}, '512'),
+        ({'reasoning_effort': 'max'}, '512'),
+        ({'chat_template_kwargs': {'reasoning_effort': 'medium'}}, '32'),
+        ({'chat_template_kwargs': {'reasoning_strength': 'low'}}, '8'),
+        ({'reasoning_effort': 'high',
+          'chat_template_kwargs': {'reasoning_strength': 'low'}}, '256'),
+    ],
+)
+def test_muse_15_reasoning_effort_controls(body, expected_strength):
+    engine, response = _post_15(body)
     assert response.status_code == 200, response.text
     assert f'Reasoning strength: {expected_strength}.' in str(engine.prompt)
     # Muse reasoning is template-controlled; effort defaults must not attach
     # the Qwen-style </think> token budget this generator rejects.
     assert engine.sampling.thinking_hard_token_cap is None
     assert not engine.sampling.thinking_close_token_ids
+
+
+@pytest.mark.parametrize(
+    ('body', 'param'),
+    [
+        ({'reasoning_effort': 'none'}, 'reasoning_effort'),
+        ({'reasoning_effort': 'off'}, 'reasoning_effort'),
+        ({'enable_thinking': False}, 'enable_thinking'),
+        ({'chat_template_kwargs': {'enable_thinking': False}}, 'enable_thinking'),
+        ({'thinking': {'type': 'disabled'}}, 'enable_thinking'),
+        ({'reasoning_effort': 'bogus'}, 'reasoning_effort'),
+        ({'chat_template_kwargs': {'reasoning_strength': 'bogus'}},
+         'chat_template_kwargs.reasoning_strength'),
+    ],
+)
+def test_muse_15_unsupported_reasoning_controls_are_400(body, param):
+    engine, response = _post_15(body)
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error' and error['param'] == param
+    assert not hasattr(engine, 'prompt')
+
+
+def test_muse_15_commentary_with_tools_is_content():
+    reply = (' to=commentary<|message|>Checking.<|eom|><|start|>assistant to=weather'
+             '<|message|><atem:function_calls><atem:invoke name="weather">'
+             '<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
+             '</atem:function_calls><|eot|>')
+    tools = [dict(type='function', function=dict(name='weather', parameters={
+        'type': 'object', 'properties': {'city': {'type': 'string'}}}))]
+    engine, response = _post_15({'tools': tools}, reply=reply)
+    assert response.status_code == 200, response.text
+    choice = response.json()['choices'][0]
+    assert choice['finish_reason'] == 'tool_calls'
+    assert choice['message']['content'] == 'Checking.'
+    assert choice['message']['tool_calls'][0]['function']['name'] == 'weather'
 
 
 def test_muse_explicit_thinking_budget_still_fails_loudly():
