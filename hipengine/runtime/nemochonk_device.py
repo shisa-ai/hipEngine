@@ -4044,7 +4044,7 @@ class NemochonkDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 2 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -4845,7 +4845,7 @@ class NemochonkDeviceRunner:
                     # equal to grouped MoE.
                     use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 2 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -6324,7 +6324,7 @@ class NemochonkMTPDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 2 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -6754,7 +6754,7 @@ class NemochonkMTPDeviceRunner:
                 spec.routed_scale,
             )
             moe_accum_ptr = self.ws["pair_accum"]
-            if 2 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+            if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                 _run_mxfp4_dedup_small(
                     self.glue,
                     self.ws,
