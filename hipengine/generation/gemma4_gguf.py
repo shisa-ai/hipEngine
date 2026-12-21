@@ -209,6 +209,9 @@ class Gemma4GGUFGenerator:
     supports_resident_session_kv = False
     # Gemma 4's template is binary on/off; it has no token-budget controls.
     supports_thinking_budget = False
+    # No text-level JSON-object closer: JSON answers are validated after
+    # generation, the same with reasoning on or off.
+    supports_json_object_close_forcing = False
     # Both routes publish one buffered chunk that carries the whole published
     # run, logprobs included: this generator's stream is the engine loop's
     # ``generate_detailed`` fallback chunk, and the MTP provider's

@@ -571,6 +571,9 @@ def test_model_owned_renderer_keeps_structured_output_instructions(
     assert response.status_code == 200, response.text
     prompt = _prompt_text(engine)
     assert "Return only JSON that satisfies this JSON schema" in prompt
+    # Live gfx1151 Gemma 4 fenced its JSON in Markdown under the bare schema
+    # instruction and failed validation; it answers bare JSON with this one.
+    assert "Do not wrap it in Markdown or prose." in prompt
     # One system message, whatever the model's framing.
     assert prompt.count("<|im_start|>system") + prompt.count("<system>") == 1
     if with_system:
@@ -1021,3 +1024,14 @@ def test_inkling2_tools_use_its_message_grammar(captured_grammar):
     spec = captured_grammar[-1]
     assert spec["format"] == "inkling2_messages"
     assert spec["mode"] == "required" and spec["tools"] == tools
+
+
+@pytest.mark.parametrize("body", [{}, {"enable_thinking": False}, {"reasoning_effort": "high"}])
+def test_gemma4_json_is_admitted_the_same_with_reasoning_on_or_off(body):
+    # Live gfx1151 Gemma 4: JSON with reasoning on was admitted (forcing is
+    # skipped inside reasoning) while default/off JSON got a 400 from the
+    # runner's "structured constraints" refusal. The generator has no JSON
+    # closer, so the server never asks for one and validates the answer.
+    engine, response = _post(_gemma4_target(), {"response_format": _JSON_FORMAT, **body})
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is False

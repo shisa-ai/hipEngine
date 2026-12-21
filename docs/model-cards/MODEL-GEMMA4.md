@@ -59,6 +59,10 @@ contract and response metadata.
 - Multi-token stop sequences, forced-token queues, structured constraints,
   thinking budgets, `min_tokens`, and log probabilities are not implemented and
   fail with a named error instead of silently changing the request.
+- JSON `response_format` is not constrained during decoding: the prompt asks
+  for bare JSON and the answer is validated after generation, with reasoning
+  on or off; a failing answer reports `schema_violation`. Tool calls return
+  400 (tool-call parsing is not implemented).
 - A sampled request, or a greedy one with a penalty, a logit bias or suppressed
   tokens, copies each step's logits row to the host and selects the token
   there. A greedy request without them selects on the device.

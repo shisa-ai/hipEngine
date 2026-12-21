@@ -18,7 +18,8 @@ Status by area (2026-12-22):
 | Muse 1.0 | Live mapping established as an engine-supported scale |
 | NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
 | Qwen3.8-27B | Live probe ✅ after the MTP JSON-forcing fix |
-| Flash-Next, Hy4, Gemma 4 | Live coverage outstanding (weights being fetched) |
+| Gemma 4 | Live probe ✅ after the JSON consistency fix; tool calls not implemented (400) |
+| Flash-Next, Hy4 | Live coverage outstanding (weights being fetched) |
 | Laguna | Excluded by the lead; the local artifact is Q8_0 |
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
@@ -541,13 +542,19 @@ from source or template, not measured.
 
 ### Gemma 4
 
-- **Template**: `enable_thinking` only; default off. The direct renderer
-  defaults on.
-- **Mapping (decided)**: any level→on; off→`enable_thinking=false`; default
-  off (template), direct renderer changed to match.
-- **Open**: confirm thinking budgets (generator references a sampler budget;
-  model card says unsupported); confirm off does not reopen reasoning.
-- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+- **Template**: `enable_thinking` only; default off.
+- **Live, 2026-12-22** (gfx1151, `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf`
+  @`c099eb48`, `max_tokens` 2048): binary, default off, off by template,
+  `supports_thinking_budget: false`. Default and both off controls give 0
+  reasoning; `low` and `high` turn it on identically. Tool calls are a 400
+  (tool-call parsing not implemented).
+- **Fixed**: JSON was refused with reasoning off (the runner rejects the
+  JSON-object closer) but admitted with reasoning on (forcing is skipped
+  inside reasoning), and the admitted answer was a Markdown-fenced block that
+  failed validation. Gemma now declares no JSON closer, so JSON is admitted
+  and validated after generation either way, and the `json_schema`
+  instruction asks for no Markdown. Probe 5/6 → 6/6 at every control.
+- **Status**: Tier C ✅ (text, JSON, choice); tools outstanding.
 
 ### Laguna S 2.1
 

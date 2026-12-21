@@ -11635,9 +11635,15 @@ def _render_response_format_prompt(response_format: Any | None) -> str:
     if response_type == "json_schema":
         schema = _response_format_json_schema_from_value(response_format)
         if schema is None:
-            return "Return only JSON that satisfies the requested JSON schema."
+            return (
+                "Return only JSON that satisfies the requested JSON schema. "
+                "Do not wrap it in Markdown or prose."
+            )
         schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        return f"Return only JSON that satisfies this JSON schema: {schema_text}"
+        return (
+            f"Return only JSON that satisfies this JSON schema: {schema_text}. "
+            "Do not wrap it in Markdown or prose."
+        )
     return ""
 
 
@@ -11652,9 +11658,15 @@ def _render_guided_json_prompt(guided_json: Any | None) -> str:
         )
     schema = _guided_json_schema_from_value(guided_json)
     if schema is None:
-        return "Return only JSON that satisfies the requested JSON schema."
+        return (
+            "Return only JSON that satisfies the requested JSON schema. "
+            "Do not wrap it in Markdown or prose."
+        )
     schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-    return f"Return only JSON that satisfies this JSON schema: {schema_text}"
+    return (
+        f"Return only JSON that satisfies this JSON schema: {schema_text}. "
+        "Do not wrap it in Markdown or prose."
+    )
 
 
 def _render_guided_choice_prompt(guided_choice: Any | None) -> str:
