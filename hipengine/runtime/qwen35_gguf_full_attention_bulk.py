@@ -178,6 +178,7 @@ def run_full_attention_prefill_attn_rows(
     gpu_stage_recorder: StageRecorder | None = None,
     kv_write_only: bool = False,
     route_sink: list[str] | None = None,
+    consumed_rows: tuple[int, ...] | None = None,
 ) -> bool:
     """Run the attention half of one bulk prefill layer.
 
@@ -185,6 +186,9 @@ def run_full_attention_prefill_attn_rows(
     projection, attention or output. ``full_query`` is then a KV-width scratch.
     The returned bool reports whether the AOTriton branch actually ran. When
     ``route_sink`` is supplied, the selected route name is appended to it.
+    ``consumed_rows`` limits the attention output projection to the listed
+    rows; the attention core still runs on every row so K/V writes and gate
+    values stay unchanged. ``None`` projects every row.
     """
 
     cast_library = selectors.cast_library()
@@ -831,27 +835,45 @@ def run_full_attention_prefill_attn_rows(
     used_aotriton = route == "aotriton"
     if route_sink is not None:
         route_sink.append(route)
-    if not selectors.try_launch_dense_q8_single_dp4a(
-        layer.weight("attn_output"),
-        views.full_gated.ptr,
-        views.attn_out.ptr,
-        rows=rows,
-        in_features=geometry.q_width,
-        out_features=geometry.hidden_size,
-        stream=stream,
-        runtime=runtime,
-    ):
-        launch_gguf_linear(
+    if consumed_rows is None:
+        output_runs: tuple[tuple[int, int], ...] = ((0, int(rows)),)
+    else:
+        normalized = tuple(sorted({int(row) for row in consumed_rows}))
+        if any(row < 0 or row >= int(rows) for row in normalized):
+            raise ValueError("consumed attention rows must lie within the chunk")
+        runs: list[tuple[int, int]] = []
+        for row in normalized:
+            if runs and runs[-1][0] + runs[-1][1] == row:
+                runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+            else:
+                runs.append((row, 1))
+        output_runs = tuple(runs)
+    gated_row_nbytes = geometry.q_width * DType.BF16.itemsize
+    attn_out_row_nbytes = geometry.hidden_size * DType.BF16.itemsize
+    for output_start, output_rows in output_runs:
+        gated_ptr = views.full_gated.ptr + output_start * gated_row_nbytes
+        attn_out_ptr = views.attn_out.ptr + output_start * attn_out_row_nbytes
+        if not selectors.try_launch_dense_q8_single_dp4a(
             layer.weight("attn_output"),
-            views.full_gated.ptr,
-            views.attn_out.ptr,
-            rows=rows,
+            gated_ptr,
+            attn_out_ptr,
+            rows=output_rows,
             in_features=geometry.q_width,
             out_features=geometry.hidden_size,
             stream=stream,
             runtime=runtime,
-            q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
-        )
+        ):
+            launch_gguf_linear(
+                layer.weight("attn_output"),
+                gated_ptr,
+                attn_out_ptr,
+                rows=output_rows,
+                in_features=geometry.q_width,
+                out_features=geometry.hidden_size,
+                stream=stream,
+                runtime=runtime,
+                q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
+            )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_output")
     return used_aotriton

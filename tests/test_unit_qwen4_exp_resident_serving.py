@@ -156,7 +156,11 @@ def test_qwen4_exp_resident_c2_uses_compact_output_by_default(monkeypatch) -> No
         assert all(
             kwargs
             == (
-                {"capture_logits": False, "capture_target_hidden": False}
+                {
+                    "capture_logits": False,
+                    "capture_target_hidden": False,
+                    "final_chunk": True,
+                }
                 if method == "prefill_append"
                 else {
                     "capture_logits": False,

@@ -126,6 +126,35 @@ class _DraftHarness(Qwen4ExpGGUFMTPDraftRunner):
         return self.staged[:self.position]
 
 
+def test_intermediate_prefill_skips_last_layer_tail_and_returns_no_result(monkeypatch):
+    runner = _target(monkeypatch)
+    runner.config.layer_types = ("qsa",)
+    calls = []
+    original = runner._prefill_chunk
+
+    def chunk(tokens, **kwargs):
+        calls.append(dict(kwargs))
+        return original(tokens, **kwargs)
+
+    runner._prefill_chunk = chunk
+    result = runner.prefill_append(
+        (1, 2, 3), capture_logits=False, capture_target_hidden=False,
+        final_chunk=False,
+    )
+    assert result.token_id == 0 and result.logits is None
+    assert calls[-1]["last_layer_consumed_rows"] == ()
+    assert runner.position == 3
+
+    calls.clear()
+    runner.reset()
+    final = runner.prefill_append(
+        (1, 2, 3), capture_logits=False, capture_target_hidden=False,
+        final_chunk=True,
+    )
+    assert [call["last_layer_consumed_rows"] for call in calls] == [(), None]
+    assert final.token_id == sum(runner.history)
+
+
 def _draft():
     draft = object.__new__(_DraftHarness)
     draft.closed = False

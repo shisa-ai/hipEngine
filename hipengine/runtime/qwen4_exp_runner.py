@@ -3385,6 +3385,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     eps: float = 1e-6,
     stream: int = 0,
     runtime: HipRuntime | None = None,
+    output_rows: tuple[int, ...] | None = None,
+    prefill_cache_only: bool = False,
 ) -> DeviceBuffer | None:
     """Append a contiguous QSA chunk, optionally omitting unused attention.
 
@@ -3449,7 +3451,11 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     ):
         if cache_only and slot in {"attn_q", "index_q"}:
             continue
-        project = launch_gguf_linear_decode_rows if cache_only else _prefill_projection
+        project = (
+            launch_gguf_linear_decode_rows
+            if cache_only and not prefill_cache_only
+            else _prefill_projection
+        )
         project(
             weights.projections[slot],
             mixed_ptr,
@@ -3899,39 +3905,58 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 runtime=active_runtime,
                 **launch_kwargs,
             )
-    gated_f16 = 0
-    # The gated context's F16 image goes to the wide-route workspace and
-    # is declared, so the output projection skips its own conversion.
-    workspace = wide_f16_activation_workspace()
-    if workspace is not None and workspace.nbytes >= count * q_width * 2:
-        _invalidate_wide_f16_pair()
-        gated_f16 = workspace.ptr
-    qwen4_exp_qsa_gate_context_strided_f32(
-        scratch.context.ptr,
-        scratch.q_projected.ptr,
-        scratch.gated.ptr,
-        count * q_width,
-        head_dim,
-        output_f16_ptr=gated_f16,
-        stream=stream,
-        runtime=active_runtime,
-    )
-    if gated_f16:
-        declare_f16_mirror(scratch.gated.ptr, count * q_width, gated_f16)
-    _prefill_projection(
-        weights.projections["attn_output"],
-        scratch.gated.ptr,
-        scratch.output.ptr,
-        count,
-        q_width,
-        hidden,
-        activation_dtype=GGUF_ACTIVATION_F32,
-        output_dtype=GGUF_OUTPUT_F32,
-        stream=stream,
-        runtime=active_runtime,
-    )
-    if gated_f16:
-        invalidate_f16_mirror()
+    if output_rows is None:
+        output_runs: tuple[tuple[int, int], ...] = ((0, int(count)),)
+    else:
+        normalized = tuple(sorted({int(row) for row in output_rows}))
+        if any(row < 0 or row >= count for row in normalized):
+            raise ValueError("QSA output rows must lie within the chunk")
+        runs: list[tuple[int, int]] = []
+        for row in normalized:
+            if runs and runs[-1][0] + runs[-1][1] == row:
+                runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+            else:
+                runs.append((row, 1))
+        output_runs = tuple(runs)
+    for output_start, output_count in output_runs:
+        gated_f16 = 0
+        # The gated context's F16 image goes to the wide-route workspace and
+        # is declared, so the output projection skips its own conversion.
+        workspace = wide_f16_activation_workspace()
+        if workspace is not None and workspace.nbytes >= output_count * q_width * 2:
+            _invalidate_wide_f16_pair()
+            gated_f16 = workspace.ptr
+        context_ptr = scratch.context.ptr + output_start * q_width * DType.FP32.itemsize
+        q_projected_ptr = (
+            scratch.q_projected.ptr + output_start * q_width * 2 * DType.FP32.itemsize
+        )
+        gated_ptr = scratch.gated.ptr + output_start * q_width * DType.FP32.itemsize
+        qwen4_exp_qsa_gate_context_strided_f32(
+            context_ptr,
+            q_projected_ptr,
+            gated_ptr,
+            output_count * q_width,
+            head_dim,
+            output_f16_ptr=gated_f16,
+            stream=stream,
+            runtime=active_runtime,
+        )
+        if gated_f16:
+            declare_f16_mirror(gated_ptr, output_count * q_width, gated_f16)
+        _prefill_projection(
+            weights.projections["attn_output"],
+            gated_ptr,
+            scratch.output.ptr + output_start * hidden * DType.FP32.itemsize,
+            output_count,
+            q_width,
+            hidden,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream,
+            runtime=active_runtime,
+        )
+        if gated_f16:
+            invalidate_f16_mirror()
     if not defer_decode_position:
         attention_state.set_position(start + count - 1)
     return scratch.output
@@ -10082,6 +10107,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     q51_iu8_risk_mult: float | None = None,
     q51_iu8_exact_enabled: bool | None = None,
     q5k_iu8_exact_enabled: bool | None = None,
+    consumed_rows: tuple[int, ...] | None = None,
 ) -> DeviceBuffer:
     """Execute one complete Qwen4Exp QSA+MoE prompt chunk.
 
@@ -10169,6 +10195,10 @@ def run_qwen4_exp_qsa_prefill_layer(
     )
     if mixed_tap is not None:
         mixed_tap(attention_read.mixed.ptr, rows, stream)
+    cache_only_tail = consumed_rows is not None and len(consumed_rows) == 0
+    mixer_output_rows = (
+        None if consumed_rows is None or cache_only_tail else tuple(consumed_rows)
+    )
     mixer = run_qwen4_exp_qsa_prefill_token_mixer(
         attention_read.mixed.ptr,
         weights.mixer,
@@ -10197,108 +10227,145 @@ def run_qwen4_exp_qsa_prefill_layer(
         qsa_wave32=qsa_wave32,
         stream=stream,
         runtime=active_runtime,
+        cache_only=cache_only_tail,
+        output_rows=mixer_output_rows,
+        prefill_cache_only=cache_only_tail,
     )
-    pending_write = _qwen4_exp_gr_pending_write(
-        rows, residual_ptr, mixer.ptr, attention_read.inject_logits.ptr)
-    if pending_write is None:
-        qwen4_exp_gr_write_bf16_f32(
+    if cache_only_tail:
+        return DeviceBuffer(
             residual_ptr,
-            mixer.ptr,
-            attention_read.inject_logits.ptr,
-            scratch.after_attention.ptr,
-            rows,
-            branches,
-            hidden,
+            rows * branches * hidden * DType.BF16.itemsize,
+        )
+    if mixer_output_rows is None:
+        pending_write = _qwen4_exp_gr_pending_write(
+            rows, residual_ptr, mixer.ptr, attention_read.inject_logits.ptr)
+    else:
+        pending_write = None
+    if mixer_output_rows is None:
+        tail_runs: tuple[tuple[int, int], ...] = ((0, int(rows)),)
+    else:
+        normalized = tuple(sorted({int(row) for row in mixer_output_rows}))
+        if any(row < 0 or row >= rows for row in normalized):
+            raise ValueError("QSA consumed rows must lie within the chunk")
+        runs: list[tuple[int, int]] = []
+        for row in normalized:
+            if runs and runs[-1][0] + runs[-1][1] == row:
+                runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+            else:
+                runs.append((row, 1))
+        tail_runs = tuple(runs)
+    for tail_start, tail_rows in tail_runs:
+        residual_offset = tail_start * branches * hidden * DType.BF16.itemsize
+        mixer_offset = tail_start * hidden * DType.FP32.itemsize
+        inject_offset = tail_start * branches * DType.FP32.itemsize
+        after_offset = residual_offset
+        output_offset = residual_offset
+        if mixer_output_rows is None and pending_write is not None:
+            row_pending = pending_write
+        else:
+            row_pending = None
+        if row_pending is None:
+            qwen4_exp_gr_write_bf16_f32(
+                residual_ptr + residual_offset,
+                mixer.ptr + mixer_offset,
+                attention_read.inject_logits.ptr + inject_offset,
+                scratch.after_attention.ptr + after_offset,
+                tail_rows,
+                branches,
+                hidden,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        ffn_read = run_qwen4_exp_gr_read(
+            scratch.after_attention.ptr + after_offset,
+            weights.ffn_gr.norm_weight_ptr,
+            weights.ffn_gr.down,
+            weights.ffn_gr.up,
+            weights.ffn_gr.inject,
+            scratch.ffn_gr,
+            gr_iu8_policy=gr_iu8_policy,
+            gr_wave_scale=gr_wave_scale,
+            gr_wide=gr_wide,
+            gr_dpp_reduction=gr_dpp_reduction,
+            rows=tail_rows,
+            branches=branches,
+            hidden=hidden,
+            low_rank=low_rank,
             stream=stream,
             runtime=active_runtime,
+            pending_write=row_pending,
         )
-    ffn_read = run_qwen4_exp_gr_read(
-        scratch.after_attention.ptr,
-        weights.ffn_gr.norm_weight_ptr,
-        weights.ffn_gr.down,
-        weights.ffn_gr.up,
-        weights.ffn_gr.inject,
-        scratch.ffn_gr,
-        gr_iu8_policy=gr_iu8_policy,
-        gr_wave_scale=gr_wave_scale,
-        gr_wide=gr_wide,
-        gr_dpp_reduction=gr_dpp_reduction,
-        rows=rows,
-        branches=branches,
-        hidden=hidden,
-        low_rank=low_rank,
-        stream=stream,
-        runtime=active_runtime,
-        pending_write=pending_write,
-    )
-    moe = run_qwen4_exp_moe(
-        ffn_read.mixed.ptr,
-        weights.moe,
-        expert_grid_policy=expert_grid_policy,
-        moe_decode_warp=moe_decode_warp,
-        routed_f16_enabled=routed_f16_enabled,
-        routed_f16_work_queue=routed_f16_work_queue,
-        q4_pair_prefill=q4_pair_prefill,
-        q4_bundle_prefill=q4_bundle_prefill,
-        q5k_row4_prefill=q5k_row4_prefill,
-        q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
-        q4_dp4a_decode_layers=q4_dp4a_decode_layers,
-        production_moe_prefill_enabled=production_moe_prefill_enabled,
-        router_producer_variant=router_producer_variant,
-        scratch=scratch.moe,
-        rows=rows,
-        hidden=hidden,
-        ffn=ffn,
-        experts=experts,
-        top_k=top_k,
-        stream=stream,
-        runtime=active_runtime,
-        q51_down_m1=q51_down_m1,
-        q51_pair_prefill=q51_pair_prefill,
-        q51_fold128_prefill=q51_fold128_prefill,
-        q51_fold_pair_prefill=q51_fold_pair_prefill,
-        q51_register_cache=q51_register_cache,
-        q51_row_publish=q51_row_publish,
-        q51_exact_grouped_down=q51_exact_grouped_down,
-        q51_wmma_down=q51_wmma_down,
-        q51_out8=q51_out8,
-        q4_exact_grouped_gate=q4_exact_grouped_gate,
-        q4_exact_grouped_all=q4_exact_grouped_all,
-        q4_out4=q4_out4,
-        q4_tile_m=q4_tile_m,
-        q4_tile_n=q4_tile_n,
-        forkb_grouped_down=forkb_grouped_down,
-        q8_down_row4_prefill=q8_down_row4_prefill,
-        q8_down_bundle_prefill=q8_down_bundle_prefill,
-        q8_down_register=q8_down_register,
-        q8_mapped_down=q8_mapped_down,
-        q8_down_variant=q8_down_variant,
-        q8_selected_down_enabled=q8_selected_down_enabled,
-        q4_iu8_prefill_enabled=q4_iu8_prefill_enabled,
-        q4_iu8_layers=q4_iu8_layers,
-        q4_iu8_exact_enabled=q4_iu8_exact_enabled,
-        q4_iu8_planes=q4_iu8_planes,
-        q4_iu8_risk_mult=q4_iu8_risk_mult,
-        q5k_iu8_risk_mult=q5k_iu8_risk_mult,
-        q51_iu8_risk_mult=q51_iu8_risk_mult,
-        q51_iu8_exact_enabled=q51_iu8_exact_enabled,
-        q5k_iu8_exact_enabled=q5k_iu8_exact_enabled,
-    )
-    if not _qwen4_exp_gr_defer_write(
-        defer_write, rows, scratch.after_attention.ptr, moe.output.ptr,
-        ffn_read.inject_logits.ptr,
-    ):
-        qwen4_exp_gr_write_bf16_bf16(
-            scratch.after_attention.ptr,
-            moe.output.ptr,
-            ffn_read.inject_logits.ptr,
-            scratch.output.ptr,
-            rows,
-            branches,
-            hidden,
+        moe = run_qwen4_exp_moe(
+            ffn_read.mixed.ptr,
+            weights.moe,
+            expert_grid_policy=expert_grid_policy,
+            moe_decode_warp=moe_decode_warp,
+            routed_f16_enabled=routed_f16_enabled,
+            routed_f16_work_queue=routed_f16_work_queue,
+            q4_pair_prefill=q4_pair_prefill,
+            q4_bundle_prefill=q4_bundle_prefill,
+            q5k_row4_prefill=q5k_row4_prefill,
+            q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
+            q4_dp4a_decode_layers=q4_dp4a_decode_layers,
+            production_moe_prefill_enabled=production_moe_prefill_enabled,
+            router_producer_variant=router_producer_variant,
+            scratch=scratch.moe,
+            rows=tail_rows,
+            hidden=hidden,
+            ffn=ffn,
+            experts=experts,
+            top_k=top_k,
             stream=stream,
             runtime=active_runtime,
+            q51_down_m1=q51_down_m1,
+            q51_pair_prefill=q51_pair_prefill,
+            q51_fold128_prefill=q51_fold128_prefill,
+            q51_fold_pair_prefill=q51_fold_pair_prefill,
+            q51_register_cache=q51_register_cache,
+            q51_row_publish=q51_row_publish,
+            q51_exact_grouped_down=q51_exact_grouped_down,
+            q51_wmma_down=q51_wmma_down,
+            q51_out8=q51_out8,
+            q4_exact_grouped_gate=q4_exact_grouped_gate,
+            q4_exact_grouped_all=q4_exact_grouped_all,
+            q4_out4=q4_out4,
+            q4_tile_m=q4_tile_m,
+            q4_tile_n=q4_tile_n,
+            forkb_grouped_down=forkb_grouped_down,
+            q8_down_row4_prefill=q8_down_row4_prefill,
+            q8_down_bundle_prefill=q8_down_bundle_prefill,
+            q8_down_register=q8_down_register,
+            q8_mapped_down=q8_mapped_down,
+            q8_down_variant=q8_down_variant,
+            q8_selected_down_enabled=q8_selected_down_enabled,
+            q4_iu8_prefill_enabled=q4_iu8_prefill_enabled,
+            q4_iu8_layers=q4_iu8_layers,
+            q4_iu8_exact_enabled=q4_iu8_exact_enabled,
+            q4_iu8_planes=q4_iu8_planes,
+            q4_iu8_risk_mult=q4_iu8_risk_mult,
+            q5k_iu8_risk_mult=q5k_iu8_risk_mult,
+            q51_iu8_risk_mult=q51_iu8_risk_mult,
+            q51_iu8_exact_enabled=q51_iu8_exact_enabled,
+            q5k_iu8_exact_enabled=q5k_iu8_exact_enabled,
         )
+        if (
+            mixer_output_rows is not None
+            or not _qwen4_exp_gr_defer_write(
+                defer_write, tail_rows, scratch.after_attention.ptr + after_offset,
+                moe.output.ptr, ffn_read.inject_logits.ptr,
+            )
+        ):
+            qwen4_exp_gr_write_bf16_bf16(
+                scratch.after_attention.ptr + after_offset,
+                moe.output.ptr,
+                ffn_read.inject_logits.ptr,
+                scratch.output.ptr + output_offset,
+                tail_rows,
+                branches,
+                hidden,
+                stream=stream,
+                runtime=active_runtime,
+            )
     return scratch.output
 
 
@@ -13637,6 +13704,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         mrope_positions: np.ndarray | None = None,
         yield_layers: bool = False,
         defer_decode_position: bool = False,
+        last_layer_consumed_rows: tuple[int, ...] | None = None,
     ):
         count = len(token_ids)
         invalidate_f16_mirror()
@@ -13785,11 +13853,18 @@ class Qwen4ExpGGUFResidentModelRunner:
                 prefetcher.close()
                 ple_prefetch["prefetch"] = None
 
+        layer_types = tuple(getattr(self.config, "layer_types", ()) or ())
+        if last_layer_consumed_rows is not None and (
+            not layer_types or layer_types[-1] != "qsa"
+        ):
+            last_layer_consumed_rows = None
+
         def layers(stream):
             return self._prefill_layer_steps(
                 start, count, q4_dp4a_enabled, q4_dp4a_layers,
                 rope_positions_ptr, defer_decode_position, yield_layers, stream,
                 ple_consumer=consume_ple_prefetch,
+                last_layer_consumed_rows=last_layer_consumed_rows,
             )
 
         plan = None
@@ -13828,13 +13903,17 @@ class Qwen4ExpGGUFResidentModelRunner:
             self.runtime.device_synchronize()
             yield 'prefill_layers_complete'
             invalidate_f16_mirror()
+        if last_layer_consumed_rows == ():
+            self.position += count
+            return residual_ptr + (count - 1) * cfg.residual_width * DType.BF16.itemsize, None
         hidden_seeds = self._read_hidden_seed_rows(residual_ptr, count) if capture_hidden_seeds else None
         self.position += count
         return residual_ptr + (count - 1) * cfg.residual_width * DType.BF16.itemsize, hidden_seeds
 
     def _prefill_layer_steps(self, start, count, q4_dp4a_enabled, q4_dp4a_layers,
                              rope_positions_ptr, defer_decode_position, yield_layers, stream,
-                             *, ple_consumer=None):
+                             *, ple_consumer=None,
+                             last_layer_consumed_rows: tuple[int, ...] | None = None):
         cfg = self.config
         residual_ptr = self.prefill_residual.ptr
         gdn_conv_row_bytes = (
@@ -13989,6 +14068,11 @@ class Qwen4ExpGGUFResidentModelRunner:
                 ).ptr
             else:
                 binding = self.qsa_bindings[layer]
+                consumed_rows = (
+                    last_layer_consumed_rows
+                    if layer == len(cfg.layer_types) - 1
+                    else None
+                )
                 residual_ptr = run_qwen4_exp_qsa_prefill_layer(
                     residual_ptr,
                     binding,
@@ -14069,6 +14153,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     runtime=self.runtime,
                     pending_write=pending_write,
                     defer_write=deferred, stream=stream,
+                    consumed_rows=consumed_rows,
                 ).ptr
             pending_write = deferred[0] if deferred else None
         flush_pending(residual_ptr)
@@ -14151,6 +14236,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         reset: bool = True,
         yield_layers: bool = False,
         hidden_seed_consumer=None,
+        final_chunk: bool = True,
     ):
         if not token_ids:
             raise ValueError("Qwen4Exp prefill requires at least one token")
@@ -14176,12 +14262,23 @@ class Qwen4ExpGGUFResidentModelRunner:
             selected_raw_variant = "coltile8_wave_scale"
         q8_wmma_scope = resolve_q8_wmma_layers(self)
 
+        layer_types = tuple(getattr(self.config, "layer_types", ()) or ())
+        allow_tail_skip = bool(
+            not capture_hidden_seeds
+            and hidden_seed_consumer is None
+            and bool(layer_types)
+            and layer_types[-1] == "qsa"
+        )
         cap = self.prefill_chunk_size
         start = 0
         while start < len(values):
             remaining = len(values) - start
             size = self.prefill_chunk_limit(remaining, cap) if remaining > cap else remaining
             stop = start + size
+            if allow_tail_skip and ((not final_chunk) or stop < len(values)):
+                last_layer_consumed_rows = ()
+            else:
+                last_layer_consumed_rows = None
             with (
                 raw_k_prefill_rowbatch_session(selected_raw_rowbatch),
                 raw_k_prefill_variant_session(selected_raw_variant),
@@ -14204,6 +14301,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                             rope_values[:, start:stop]
                         )
                     ),
+                    last_layer_consumed_rows=last_layer_consumed_rows,
                 )
                 chunk = values[start:stop]
                 start = stop
@@ -14226,6 +14324,8 @@ class Qwen4ExpGGUFResidentModelRunner:
             elif hidden_rows is not None:
                 captured.append(hidden_rows)
         cfg = self.config
+        if not final_chunk and allow_tail_skip:
+            return Qwen4ExpTokenResult(token_id=0, logits=None, hidden_seeds=None)
         assert self.head_scratch is not None
         if capture_target_hidden:
             self.runtime.memcpy(
@@ -14261,7 +14361,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             ),
         )
 
-    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, **kwargs):
+    def prefill_append_resumable(self, token_ids, *, time_budget_seconds=None, final_chunk=True, **kwargs):
         """Advance prepared prompt work to a quiescent layer boundary.
 
         The saved Python context isolates dispatch sessions while suspended.
@@ -14280,7 +14380,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         pending = getattr(self, "_pending_prefill_append", None)
         if pending is None:
             context = contextvars.copy_context()
-            steps = self._prefill_chunked_steps(tokens, reset=False, yield_layers=True, **kwargs)
+            steps = self._prefill_chunked_steps(
+                tokens, reset=False, yield_layers=True, final_chunk=final_chunk, **kwargs
+            )
             pending = (context, steps, tokens)
             self._pending_prefill_append = pending
         context, steps, expected = pending
@@ -14309,6 +14411,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         capture_logits: bool = True,
         capture_target_hidden: bool = True,
         hidden_seed_consumer=None,
+        final_chunk: bool = True,
     ) -> Qwen4ExpTokenResult:
         """Append prompt work to the current request using its prepared workspace.
 
@@ -14326,6 +14429,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             capture_target_hidden=capture_target_hidden,
             hidden_seed_consumer=hidden_seed_consumer,
             reset=False,
+            final_chunk=final_chunk,
         )
 
     def prefill(
@@ -14338,6 +14442,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
         mrope_positions: np.ndarray | None = None,
         hidden_seed_consumer=None,
+        final_chunk: bool = True,
     ) -> Qwen4ExpTokenResult:
         return self._prefill_chunked_impl(
             token_ids,
@@ -14347,6 +14452,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             embedding_overrides=embedding_overrides,
             mrope_positions=mrope_positions,
             hidden_seed_consumer=hidden_seed_consumer,
+            final_chunk=final_chunk,
         )
 
     def generate(

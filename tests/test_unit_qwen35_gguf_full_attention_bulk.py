@@ -515,6 +515,24 @@ def test_q8_selected_operation_receives_no_scratch_object(monkeypatch) -> None:
     assert "linear" not in harness.labels()
 
 
+def test_consumed_rows_limits_output_projection_to_contiguous_runs(monkeypatch) -> None:
+    harness = _Harness(monkeypatch, rows=5, threshold=4, allow_aotriton=False, q8_output=True)
+
+    assert harness.call(consumed_rows=(1, 3, 4)) is False
+    outputs = [
+        (args, kwargs) for name, args, kwargs in harness.log if name == "q8_output"
+    ]
+    assert [kwargs["rows"] for _, kwargs in outputs] == [1, 2]
+    row_nbytes = 64 * DType.BF16.itemsize
+    assert outputs[0][0][1] == harness.views.full_gated.ptr + 1 * row_nbytes
+    assert outputs[0][0][2] == harness.views.attn_out.ptr + 1 * row_nbytes
+    assert outputs[1][0][1] == harness.views.full_gated.ptr + 3 * row_nbytes
+    assert outputs[1][0][2] == harness.views.attn_out.ptr + 3 * row_nbytes
+
+    with pytest.raises(ValueError, match="consumed attention rows"):
+        harness.call(consumed_rows=(5,))
+
+
 def test_adapter_publishes_current_split_view_and_scratch_owns_growth(monkeypatch) -> None:
     class Scratch:
         def __init__(self):

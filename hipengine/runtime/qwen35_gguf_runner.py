@@ -5260,6 +5260,7 @@ class Qwen35GGUFFullStackRunner:
         gpu_stage_recorder: _HipEventStageRecorder | None = None,
         verify_f32_post_norm: bool | None = None,
         route_sink: list[str] | None = None,
+        consumed_rows: tuple[int, ...] | None = None,
     ) -> bool:
         assert self.weights is not None
         layer = self.weights.layer(layer_id)
@@ -5311,21 +5312,38 @@ class Qwen35GGUFFullStackRunner:
             stage_prefix=stage_prefix,
             gpu_stage_recorder=gpu_stage_recorder,
             route_sink=route_sink,
+            consumed_rows=consumed_rows,
         )
-        self._run_post_attention_ffn_rows(
-            layer_id,
-            hidden_ptr,
-            scratch.attn_out.ptr,
-            out_ptr,
-            scratch,
-            rows=rows,
-            stream=stream,
-            expert_sidecar=expert_sidecar,
-            stage_prefix=f"{stage_prefix}_ffn",
-            gpu_stage_recorder=gpu_stage_recorder,
-            force_bulk_rows=True,
-            verify_f32_post_norm=verify_f32_post_norm,
-        )
+        if consumed_rows is None:
+            ffn_runs: tuple[tuple[int, int], ...] = ((0, int(rows)),)
+        else:
+            normalized = tuple(sorted({int(row) for row in consumed_rows}))
+            if any(row < 0 or row >= int(rows) for row in normalized):
+                raise ValueError("consumed attention rows must lie within the chunk")
+            runs: list[tuple[int, int]] = []
+            for row in normalized:
+                if runs and runs[-1][0] + runs[-1][1] == row:
+                    runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+                else:
+                    runs.append((row, 1))
+            ffn_runs = tuple(runs)
+        row_nbytes = self.hidden_size * DType.BF16.itemsize
+        for ffn_start, ffn_rows in ffn_runs:
+            offset = ffn_start * row_nbytes
+            self._run_post_attention_ffn_rows(
+                layer_id,
+                hidden_ptr + offset,
+                scratch.attn_out.ptr + offset,
+                out_ptr + offset,
+                scratch,
+                rows=ffn_rows,
+                stream=stream,
+                expert_sidecar=expert_sidecar,
+                stage_prefix=f"{stage_prefix}_ffn",
+                gpu_stage_recorder=gpu_stage_recorder,
+                force_bulk_rows=True,
+                verify_f32_post_norm=verify_f32_post_norm,
+            )
         return used_aotriton
 
     def append_full_attention_kv_rows(
@@ -5334,6 +5352,8 @@ class Qwen35GGUFFullStackRunner:
         hidden_ptr: int,
         scratch,
         *,
+        cos_table_ptr: int | None = None,
+        sin_table_ptr: int | None = None,
         stream: int = 0,
     ) -> None:
         """Append one full-attention layer's K/V rows without attending."""
@@ -5341,6 +5361,10 @@ class Qwen35GGUFFullStackRunner:
         assert self.weights is not None
         runtime = self.runtime or get_hip_runtime()
         rows = int(scratch.rows)
+        if cos_table_ptr is None:
+            cos_table_ptr = scratch.cos_table.ptr
+        if sin_table_ptr is None:
+            sin_table_ptr = scratch.sin_table.ptr
         _bulk_attn.run_full_attention_prefill_attn_rows(
             layer_id,
             self.weights.layer(layer_id),
@@ -5360,8 +5384,8 @@ class Qwen35GGUFFullStackRunner:
                 self, scratch, runtime, rows=rows
             ),
             policy=_bulk_full_attention_policy(),
-            cos_table_ptr=scratch.cos_table.ptr,
-            sin_table_ptr=scratch.sin_table.ptr,
+            cos_table_ptr=int(cos_table_ptr),
+            sin_table_ptr=int(sin_table_ptr),
             max_positions=int(scratch.max_positions),
             stream=stream,
             stage_prefix="append_full_attn_kv",
@@ -7854,6 +7878,7 @@ class Qwen35GGUFFullStackRunner:
         verify_f32_post_norm: bool | None = None,
         prefix_snapshot_target: object | None = None,
         prefix_snapshot_row: int | None = None,
+        output_required: bool = True,
     ) -> None:
         assert self.weights is not None
         if rows <= 0:
@@ -8450,6 +8475,8 @@ class Qwen35GGUFFullStackRunner:
                 )
                 if gpu_stage_recorder is not None:
                     gpu_stage_recorder.mark(f"{stage_prefix}_final_state_copy")
+            if not output_required:
+                return
             attn_out_f32_ptr: int | None = None
             f32_attn_out_ready = False
             ssm_out_input_ptr = (
@@ -8748,6 +8775,8 @@ class Qwen35GGUFFullStackRunner:
             gpu_stage_recorder.mark(
                 f"{stage_prefix}_prefill_gdn_segments" if active_segments > 1 else f"{stage_prefix}_prefill_gdn"
             )
+        if not output_required:
+            return
         if not _try_launch_dense_q8_single_dp4a(
             layer.weight("ssm_out"),
             scratch.recurrent_bf16.ptr,
@@ -20157,6 +20186,20 @@ class Qwen35GGUFResidentSession:
         )
         if capture_layer_ids:
             self._last_layer_output_hidden = {}
+        layer_types = self.runner.weights.config.layer_types
+        last_layer_id = len(layer_types) - 1
+        last_layer_type = layer_types[-1]
+        skip_last_tail = bool(
+            bulk_attention_mode == "bulk"
+            and last_layer_id not in capture_layer_ids
+            and not capture_hidden_seed_fp32
+            and capture_target_hidden_rows is None
+            and target_hidden_chunk_sink is None
+            and dflash2_capture is None
+            and dms_capture is None
+            and dms_pack_sink is None
+            and getattr(self, "_dms_cache_capture_tokens", None) is None
+        )
         tokens = np.asarray([int(token) for token in token_ids], dtype=np.int64)
         for token in tokens.tolist():
             if token < 0 or token >= self.runner.vocab_size:
@@ -20305,6 +20348,8 @@ class Qwen35GGUFResidentSession:
                                 layer_type=(1 if layer_type == LINEAR_ATTENTION else 2),
                                 stream=stream,
                             )
+                        last_tail_skip = bool(skip_last_tail and layer_id == last_layer_id)
+                        final_chunk = chunk_end == rows
                         if bulk_attention_mode == "native":
                             self.runner._run_native_attention_bulk_ffn_layer_rows(
                                 layer_id,
@@ -20329,24 +20374,41 @@ class Qwen35GGUFResidentSession:
                                 expert_sidecar=None,
                                 stage_prefix="prefill_linear_attn",
                                 gpu_stage_recorder=gpu_stage_recorder,
+                                output_required=not (last_tail_skip and not final_chunk),
                             )
                         elif layer_type == FULL_ATTENTION:
                             layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
-                            self.runner._run_full_attention_prefill_layer_aotriton(
-                                layer_id,
-                                src.ptr,
-                                dst.ptr,
-                                layer_scratch,
-                                cos_table_ptr=self.scratch.cos_table_buf.ptr,
-                                sin_table_ptr=self.scratch.sin_table_buf.ptr,
-                                max_positions=int(self.scratch.max_positions),
-                                stream=stream,
-                                aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
-                                expert_sidecar=None,
-                                dms_capture=dms_capture,
-                                stage_prefix="prefill_full_attn",
-                                gpu_stage_recorder=gpu_stage_recorder,
-                            )
+                            if last_tail_skip and not final_chunk:
+                                self.runner.append_full_attention_kv_rows(
+                                    layer_id,
+                                    src.ptr,
+                                    layer_scratch,
+                                    cos_table_ptr=self.scratch.cos_table_buf.ptr,
+                                    sin_table_ptr=self.scratch.sin_table_buf.ptr,
+                                    stream=stream,
+                                )
+                            else:
+                                consumed_rows = (
+                                    (chunk_rows - 1,)
+                                    if last_tail_skip and final_chunk and chunk_rows > 1
+                                    else None
+                                )
+                                self.runner._run_full_attention_prefill_layer_aotriton(
+                                    layer_id,
+                                    src.ptr,
+                                    dst.ptr,
+                                    layer_scratch,
+                                    cos_table_ptr=self.scratch.cos_table_buf.ptr,
+                                    sin_table_ptr=self.scratch.sin_table_buf.ptr,
+                                    max_positions=int(self.scratch.max_positions),
+                                    stream=stream,
+                                    aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
+                                    expert_sidecar=None,
+                                    dms_capture=dms_capture,
+                                    stage_prefix="prefill_full_attn",
+                                    gpu_stage_recorder=gpu_stage_recorder,
+                                    consumed_rows=consumed_rows,
+                                )
                         else:
                             raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
                         if layer_type == LINEAR_ATTENTION and getattr(self, "_dms_cache_capture_tokens", None) is not None:
@@ -20514,6 +20576,8 @@ class Qwen35GGUFResidentSession:
                             if active_bulk_scratch is None:
                                 raise RuntimeError("GGUF bulk prefill chunk metadata was not prepared")
                             bulk_scratch = active_bulk_scratch
+                            last_tail_skip = bool(skip_last_tail and layer_id == last_layer_id)
+                            final_chunk = end == rows
                             if bulk_attention_mode == "native":
                                 self.runner._run_native_attention_bulk_ffn_layer_rows(
                                     layer_id,
@@ -20538,24 +20602,41 @@ class Qwen35GGUFResidentSession:
                                     expert_sidecar=expert_sidecar,
                                     stage_prefix="prefill_linear_attn",
                                     gpu_stage_recorder=gpu_stage_recorder,
+                                    output_required=not (last_tail_skip and not final_chunk),
                                 )
                             elif layer_type == FULL_ATTENTION:
                                 layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
-                                self.runner._run_full_attention_prefill_layer_aotriton(
-                                    layer_id,
-                                    src_chunk_ptr,
-                                    dst_chunk_ptr,
-                                    layer_scratch,
-                                    cos_table_ptr=self.scratch.cos_table_buf.ptr,
-                                    sin_table_ptr=self.scratch.sin_table_buf.ptr,
-                                    max_positions=int(self.scratch.max_positions),
-                                    stream=stream,
-                                    aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
-                                    expert_sidecar=expert_sidecar,
-                                    dms_capture=dms_capture,
-                                    stage_prefix="prefill_full_attn",
-                                    gpu_stage_recorder=gpu_stage_recorder,
-                                )
+                                if last_tail_skip and not final_chunk:
+                                    self.runner.append_full_attention_kv_rows(
+                                        layer_id,
+                                        src_chunk_ptr,
+                                        layer_scratch,
+                                        cos_table_ptr=self.scratch.cos_table_buf.ptr,
+                                        sin_table_ptr=self.scratch.sin_table_buf.ptr,
+                                        stream=stream,
+                                    )
+                                else:
+                                    consumed_rows = (
+                                        (chunk_rows - 1,)
+                                        if last_tail_skip and final_chunk and chunk_rows > 1
+                                        else None
+                                    )
+                                    self.runner._run_full_attention_prefill_layer_aotriton(
+                                        layer_id,
+                                        src_chunk_ptr,
+                                        dst_chunk_ptr,
+                                        layer_scratch,
+                                        cos_table_ptr=self.scratch.cos_table_buf.ptr,
+                                        sin_table_ptr=self.scratch.sin_table_buf.ptr,
+                                        max_positions=int(self.scratch.max_positions),
+                                        stream=stream,
+                                        aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
+                                        expert_sidecar=expert_sidecar,
+                                        dms_capture=dms_capture,
+                                        stage_prefix="prefill_full_attn",
+                                        gpu_stage_recorder=gpu_stage_recorder,
+                                        consumed_rows=consumed_rows,
+                                    )
                             else:
                                 raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
                             if layer_type == LINEAR_ATTENTION and getattr(self, "_dms_cache_capture_tokens", None) is not None:
@@ -24880,6 +24961,14 @@ class Qwen35GGUFResidentSession:
         if capture_layer_ids:
             for session in session_tuple:
                 session._last_layer_output_hidden = {}
+        layer_types = self.runner.weights.config.layer_types
+        last_layer_id = len(layer_types) - 1
+        skip_last_tail = bool(
+            last_layer_id not in capture_layer_ids
+            and not return_hidden_seeds
+            and not any(sink is not None for sink in sink_tuple)
+        )
+        sampled_slot_set = set(sample_output_slot_indices)
         rows = int(layout.rows)
         if rows > int(self._bulk_prefill_scratch.rows):
             raise NotImplementedError(
@@ -24995,6 +25084,7 @@ class Qwen35GGUFResidentSession:
         full_kv_row_nbytes = self._packed_full_kv_row_nbytes()
         with launch_decision_session(getattr(self, "launch_decision_owner", None)), wmma_prefill_session(self.use_wmma_prefill), gemv_decode_session(self.use_gemv_decode):
             for layer_id, layer_type in enumerate(self.runner.weights.config.layer_types):
+                last_tail_skip = bool(skip_last_tail and layer_id == last_layer_id)
                 if layer_type == LINEAR_ATTENTION:
                     with source_f16_slab_spans_session(slab_spans):
                         self.runner._run_linear_attention_prefill_layer_rows(
@@ -25028,6 +25118,9 @@ class Qwen35GGUFResidentSession:
                                 prefix_snapshot[1]
                                 if prefix_snapshot is not None
                                 else None
+                            ),
+                            output_required=not (
+                                last_tail_skip and sample_output_rows == 0
                             ),
                         )
                 elif layer_type == FULL_ATTENTION:
@@ -25097,38 +25190,55 @@ class Qwen35GGUFResidentSession:
                                 )
                             row_nbytes = self.runner.hidden_size * DType.BF16.itemsize
                             slot_owner = source_f16_owners[request_lengths[slot_index]]
-                            with t16_f16_rocblas_prefill_session(slot_owner):
-                                self.runner._run_full_attention_prefill_layer_aotriton(
+                            slot_sampled = slot_index in sampled_slot_set
+                            if last_tail_skip and not slot_sampled:
+                                self.runner.append_full_attention_kv_rows(
                                     layer_id,
                                     src.ptr + row_start * row_nbytes,
-                                    dst.ptr + row_start * row_nbytes,
                                     layer_scratch,
                                     cos_table_ptr=int(session.scratch.cos_table.ptr),
                                     sin_table_ptr=int(session.scratch.sin_table.ptr),
-                                    max_positions=int(session.scratch.max_positions),
                                     stream=stream,
-                                    expert_sidecar=None,
-                                    allow_aotriton=(
-                                        _gguf_slot_local_prefill_allow_aotriton(
-                                            transient_direct_oracle=(
-                                                transient_direct_oracle
-                                            ),
-                                        )
-                                        and (
-                                            not gapped_gather_slot
-                                            or bool(
-                                                getattr(
-                                                    layer_scratch,
-                                                    "head_major_kv_admitted",
-                                                    False,
+                                )
+                            else:
+                                consumed_rows = (
+                                    (slot_rows - 1,)
+                                    if last_tail_skip and slot_sampled and slot_rows > 1
+                                    else None
+                                )
+                                with t16_f16_rocblas_prefill_session(slot_owner):
+                                    self.runner._run_full_attention_prefill_layer_aotriton(
+                                        layer_id,
+                                        src.ptr + row_start * row_nbytes,
+                                        dst.ptr + row_start * row_nbytes,
+                                        layer_scratch,
+                                        cos_table_ptr=int(session.scratch.cos_table.ptr),
+                                        sin_table_ptr=int(session.scratch.sin_table.ptr),
+                                        max_positions=int(session.scratch.max_positions),
+                                        stream=stream,
+                                        expert_sidecar=None,
+                                        allow_aotriton=(
+                                            _gguf_slot_local_prefill_allow_aotriton(
+                                                transient_direct_oracle=(
+                                                    transient_direct_oracle
+                                                ),
+                                            )
+                                            and (
+                                                not gapped_gather_slot
+                                                or bool(
+                                                    getattr(
+                                                        layer_scratch,
+                                                        "head_major_kv_admitted",
+                                                        False,
+                                                    )
                                                 )
                                             )
-                                        )
-                                    ),
-                                    aotriton_min_tokens=(
-                                        1 if slot_index in force_aotriton_slots else None
-                                    ),
-                                )
+                                        ),
+                                        aotriton_min_tokens=(
+                                            1 if slot_index in force_aotriton_slots else None
+                                        ),
+                                        consumed_rows=consumed_rows,
+                                    )
                     else:
                         layer_scratch = replace(
                             self._packed_full_attention_scratch_for_layer(
@@ -25144,20 +25254,30 @@ class Qwen35GGUFResidentSession:
                         # paged prefill kernel consumes row-local spans and
                         # matches the c1 reduction order below the AOTriton
                         # threshold; its compact wrapper describes one sequence.
-                        with source_f16_slab_spans_session(slab_spans):
-                            self.runner._run_full_attention_prefill_layer_aotriton(
+                        if last_tail_skip and sample_output_rows == 0:
+                            self.runner.append_full_attention_kv_rows(
                                 layer_id,
                                 src.ptr,
-                                dst.ptr,
                                 layer_scratch,
                                 cos_table_ptr=int(self.scratch.cos_table.ptr),
                                 sin_table_ptr=int(self.scratch.sin_table.ptr),
-                                max_positions=int(self.scratch.max_positions),
                                 stream=stream,
-                                expert_sidecar=None,
-                                allow_aotriton=False,
-                                paged_max_context_len=int(layout.max_live_count),
                             )
+                        else:
+                            with source_f16_slab_spans_session(slab_spans):
+                                self.runner._run_full_attention_prefill_layer_aotriton(
+                                    layer_id,
+                                    src.ptr,
+                                    dst.ptr,
+                                    layer_scratch,
+                                    cos_table_ptr=int(self.scratch.cos_table.ptr),
+                                    sin_table_ptr=int(self.scratch.sin_table.ptr),
+                                    max_positions=int(self.scratch.max_positions),
+                                    stream=stream,
+                                    expert_sidecar=None,
+                                    allow_aotriton=False,
+                                    paged_max_context_len=int(layout.max_live_count),
+                                )
                 else:
                     raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
                 src, dst = dst, src

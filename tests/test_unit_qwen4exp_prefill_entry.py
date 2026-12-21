@@ -19,6 +19,7 @@ def test_public_prefill_forwards_every_option_to_chunked_implementation():
     assert calls == [(tokens, dict(
         capture_hidden_seeds=True, capture_logits=False,
         capture_target_hidden=False, embedding_overrides=overrides,
-        mrope_positions=positions, hidden_seed_consumer=consumer))]
+        mrope_positions=positions, hidden_seed_consumer=consumer,
+        final_chunk=True))]
     assert not hasattr(Qwen4ExpGGUFResidentModelRunner, 'prefill_chunked')
     assert callable(Qwen4ExpGGUFResidentModelRunner.prefill_serial)

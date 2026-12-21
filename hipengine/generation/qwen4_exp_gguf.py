@@ -1648,6 +1648,16 @@ class Qwen4ExpResidentServingRunner(
             pending_tokens = chunk
         else:
             pending_tokens = chunk[:self._prefix_chunk_length(row, len(chunk))]
+        rest = chunk[len(pending_tokens):]
+        final_chunk = (
+            not rest
+            and row.prefill_tokens_seen + len(pending_tokens) == len(row.prompt_ids)
+        )
+        if not final_chunk and (
+            row.mtp_budget or row.controlled or row.draft is not None
+        ):
+            final_chunk = True
+        prefill_kwargs["final_chunk"] = bool(final_chunk)
         if callable(resume) and (resumable or pending is not None):
             if chunk[:len(pending_tokens)] != pending_tokens:
                 raise RuntimeError("Qwen4Exp resumed prefill chunk drift")
@@ -1658,7 +1668,6 @@ class Qwen4ExpResidentServingRunner(
                 return False
         else:
             result = row.runner.prefill_append(pending_tokens, **prefill_kwargs)
-        rest = chunk[len(pending_tokens):]
         chunk = pending_tokens
         self._check_request_live(row)
         if row.mtp_budget:
