@@ -313,7 +313,7 @@ class TekkenTokenizer:
         user: str,
         *,
         system: str | None = None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         special_markers: Mapping[str, int] | None = None,
     ) -> tuple[int, ...]:
@@ -327,7 +327,7 @@ class TekkenTokenizer:
         """
 
         if reasoning_effort is None:
-            reasoning_effort = "high" if enable_thinking else "low"
+            reasoning_effort = "low" if enable_thinking is False else "high"
         tokens: list[int] = [self.bos_id]
         if system is not None:
             tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
@@ -408,7 +408,7 @@ class TekkenTokenizer:
         messages: Sequence[Any],
         *,
         tools: Sequence[Any] | None = None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         add_generation_prompt: bool = False,
         special_markers: Mapping[str, int] | None = None,
@@ -424,7 +424,7 @@ class TekkenTokenizer:
         """
 
         if reasoning_effort is None:
-            reasoning_effort = "high" if enable_thinking else "low"
+            reasoning_effort = "low" if enable_thinking is False else "high"
         normalized_tools = self._normalize_tool_definitions(tools)
         normalized: list[dict[str, Any]] = []
         for message in messages:

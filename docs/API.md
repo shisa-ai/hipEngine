@@ -1868,28 +1868,41 @@ under `features.grammars.result_validation_only`.
 
 ### Thinking / no-think controls
 
-Chat requests accept common OpenAI/Qwen thinking controls:
+Chat requests accept the model-native reasoning controls and optional
+engine-level thinking budgets. The complete request contract, resolution rules,
+error rules, and per-model matrix live in
+[Reasoning controls](reference/REASONING-CONTROLS.md).
 
-- `reasoning_effort`: `none`/`off`/`disabled` pre-closes Qwen thinking;
-  `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` add bounded prompt
-  hints for hidden-reasoning hard cap, visible-answer reserve, and soft-close
-  window. Defaults are clamped to request `max_tokens`, the configured bounded
-  chat default, and remaining admitted context when tokenizer/context metadata
-  is available. Effort-derived token-budget defaults are applied only when the
-  served generator supports host token thinking budgets; on other models
-  `reasoning_effort` remains a template/prompt control, and explicit budget
-  fields still fail loudly.
-- Model-owned templates receive the resolved effort directly. Muse Glimmer
-  renders its GGUF-embedded template: 1.5 accepts `low`, `medium`, `high` and
-  `xhigh` (strengths 8, 32, 256, 512; default `xhigh`), with `minimal` and
-  `max` resolving to `low` and `xhigh`. Muse has no reasoning-off mode: `none`/
-  `off`/`disabled`, `enable_thinking=false` and `thinking.type=disabled` return
-  400 naming the field, as does an unknown effort.
-- `enable_thinking`: `false` pre-fills `<think>\n\n</think>\n\n` after the
-  assistant header, matching Qwen no-think chat-template behavior.
-- `chat_template_kwargs.enable_thinking`: accepted for Qwen-compatible clients;
-  `chat_template_kwargs.reasoning_effort` is mapped to the same soft effort
-  hints.
+- `reasoning_effort` accepts the standard levels `minimal`, `low`, `medium`,
+  `high`, `xhigh`, and `max`, plus off aliases `none`, `off`, `disabled`,
+  `disable`, `0`, `false`, `nothink`, and `no_think`. The server resolves the
+  request against the loaded model's native scale (nearest native level, upward
+  on a tie) or returns HTTP 400 naming the submitted field and supported
+  values. Unknown names are rejected.
+- With no control, the model template's own default applies. `enable_thinking`
+  and `chat_template_kwargs.enable_thinking` are tri-state; omission is
+  preserved. Off exists only where the model has it: Muse Glimmer 1.5/1.0 and
+  NemoChonk return 400 for off; Gemma 4, Laguna, Qwen, Hy4, and Inkling 2 map
+  off to their native template control. Muse Glimmer 1.5 also accepts
+  `chat_template_kwargs.reasoning_strength` and numeric strength strings.
+- Conflicting controls (for example `enable_thinking=false` with
+  `reasoning_effort=low`, or two nested fields that disagree) return HTTP 400
+  naming both fields. Equivalent controls are accepted.
+- Effort-derived token-budget defaults are applied only when the served
+  generator declares `supports_thinking_budget=true`; explicit budget fields on
+  other models return a parameter-specific 400 before sampling. Defaults are
+  clamped to request `max_tokens`, the configured bounded chat default, and
+  remaining admitted context when tokenizer/context metadata is available.
+- When a standard name was rounded or collapsed, the response reports
+  `hipengine.reasoning_controls` with `requested_effort`, `resolved_level`, and
+  `rounded`. Responses with reasoning report
+  `usage.completion_tokens_details.reasoning_tokens` (and
+  `usage.reasoning_tokens`). `GET /v1/hipengine/capabilities` publishes the
+  loaded model's native levels, resolution map, off support, default, budget
+  support, and system-override rule under
+  `features.reasoning_controls.model`.
+- `chat_template_kwargs.reasoning_effort` maps to the same resolution and soft
+  effort controls as the top-level field.
 - Numeric budget aliases are accepted and normalized:
   `thinking_token_budget`, `chat_template_kwargs.thinking_budget`, and
   `thinking.budget_tokens` / `thinking.max_tokens` map to the effective hard

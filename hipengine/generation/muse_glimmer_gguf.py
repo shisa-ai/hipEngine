@@ -299,6 +299,26 @@ class MuseGlimmerGGUFGenerator:
                 loader(src / "drafter.kv", tokens[:drafter_rows], start=int(meta.get('drafter_kv_start', 0)))
             return int(tokens.size)
 
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
+        spec = parse_template_reasoning_spec(template)
+        if spec is not None:
+            return spec
+        # Muse Glimmer 1.0's template reads reasoning_strength directly with
+        # default high and no map/validation. The four named levels are the
+        # model-card set; live probe still decides minimal/max/off.
+        return ReasoningControlSpec(
+            native_levels=("low", "medium", "high", "xhigh"),
+            supports_off=False,
+            default_level="high",
+            round_standard_levels=False,
+            system_override="system_message_reasoning_strength",
+        )
+
     def render_chat_prompt(
         self, messages: Sequence[Any], *, tools=None, enable_thinking=None,
         add_generation_prompt=True, reasoning_strength=None,

@@ -586,7 +586,20 @@ class Qwen4ExpGGUFTextGenerator:
             return sampled.token_id
         return int(result.token_id)
 
-    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=False,
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        template = getattr(self.tokenizer, "chat_template", "") or ""
+        spec = parse_template_reasoning_spec(template)
+        if spec is None:
+            return ReasoningControlSpec(
+                native_levels=(), supports_off=True, default_enabled=True
+            )
+        return spec
+
+    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=None,
                            add_generation_prompt=True, reasoning_effort=None):
         from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
         return render_qwen4_exp_chat(

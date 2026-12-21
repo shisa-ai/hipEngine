@@ -1552,6 +1552,44 @@ class Qwen35GGUFBringupGenerator:
     _shared_mtp_nextn_weights: dict[Any, Any] = field(default_factory=dict, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     supports_stream_logprobs: ClassVar[bool] = True
+    chat_template_reasoning_effort = True
+
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        spec = parse_template_reasoning_spec(
+            getattr(getattr(self, "tokenizer", None), "chat_template", "")
+        )
+        return spec or ReasoningControlSpec(
+            native_levels=(), supports_off=True, default_enabled=True
+        )
+
+    def render_chat_prompt(
+        self,
+        messages,
+        *,
+        tools=None,
+        enable_thinking=None,
+        add_generation_prompt=True,
+        reasoning_effort=None,
+    ):
+        from hipengine.chat.embedded_template import render_embedded_chat_template
+
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "")
+        if not template:
+            raise NotImplementedError(
+                "this Qwen3.5/Qwen3.8 artifact has no embedded chat template"
+            )
+        return render_embedded_chat_template(
+            template,
+            messages,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            add_generation_prompt=add_generation_prompt,
+        )
 
     def __post_init__(self) -> None:
         if self.bulk_prefill_attention_mode not in {"bulk", "native"}:

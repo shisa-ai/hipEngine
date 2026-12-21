@@ -41,6 +41,13 @@ from starlette.concurrency import run_in_threadpool
 from hipengine import DMSConfig, LLM, ResidentPreparationError, SamplingParams
 from hipengine.llm import resolve_generation_surfaces
 from hipengine.chat.errors import ChatRequestError
+from hipengine.chat.reasoning import (
+    REASONING_OFF_VALUES,
+    STANDARD_REASONING_LEVELS,
+    ReasoningControlError,
+    ReasoningControlSpec,
+    ResolvedReasoning,
+)
 from hipengine.generation import (
     DecodeState,
     EngineCommandTimeout,
@@ -1344,6 +1351,47 @@ def _thinking_effort_defaults_capability() -> dict[str, dict[str, int]]:
     return {name: dict(values) for name, values in _THINKING_EFFORT_DEFAULTS.items()}
 
 
+def _reasoning_controls_capability(
+    *,
+    tokenizer_backed: bool,
+    engine: Any | None,
+    include_diagnostics: bool = False,
+) -> dict[str, Any]:
+    target = _model_chat_protocol_target(engine)
+    spec = _reasoning_control_spec_for_target(target)
+    payload: dict[str, Any] = {
+        "enabled": True,
+        "fields": _reasoning_control_fields(),
+        "budget_policy": "prompt_hint_plus_tokenized_soft_and_hard_close",
+        "token_budget": tokenizer_backed,
+        "token_budget_enforced": tokenizer_backed,
+        "effort_defaults": _thinking_effort_defaults_capability(),
+        "effort_default_clamp": "request_max_tokens_chat_default_or_remaining_context",
+        "hard_close_validation": True,
+        "hard_close_token_forcing": tokenizer_backed,
+        "soft_close_bias": tokenizer_backed,
+        "eos_suppression": tokenizer_backed,
+    }
+    if include_diagnostics:
+        payload.update(
+            {
+                "hard_close_marker": _THINKING_CLOSE_MARKER,
+                "diagnostic_close_token_lowering": tokenizer_backed,
+                "diagnostic_initial_state": tokenizer_backed,
+            }
+        )
+    if spec is not None:
+        model = spec.capabilities()
+        model["supports_thinking_budget"] = bool(
+            getattr(target, "supports_thinking_budget", True)
+        )
+        model["chat_template_family"] = str(
+            getattr(target, "chat_template_family", "qwen")
+        )
+        payload["model"] = model
+    return payload
+
+
 def _tool_schema_subset() -> list[str]:
     return [
         "type",
@@ -1957,19 +2005,10 @@ def _replay_capability_snapshot(config: ServerConfig, *, engine: Any | None = No
                 strict_decoding_backed=strict_decoding_backed,
                 tool_parser=getattr(_model_chat_protocol_target(engine),"chat_tool_parser",None),
             ),
-            "reasoning_controls": {
-                "enabled": True,
-                "fields": _reasoning_control_fields(),
-                "budget_policy": "prompt_hint_plus_tokenized_soft_and_hard_close",
-                "token_budget": tokenizer_backed,
-                "token_budget_enforced": tokenizer_backed,
-                "effort_defaults": _thinking_effort_defaults_capability(),
-                "effort_default_clamp": "request_max_tokens_chat_default_or_remaining_context",
-                "hard_close_validation": True,
-                "hard_close_token_forcing": tokenizer_backed,
-                "soft_close_bias": tokenizer_backed,
-                "eos_suppression": tokenizer_backed,
-            },
+            "reasoning_controls": _reasoning_controls_capability(
+                tokenizer_backed=tokenizer_backed,
+                engine=engine,
+            ),
             "request_timeouts": {
                 "timeout_ms": True,
                 "cooperative_backend_deadline": True,
@@ -4684,6 +4723,9 @@ class _ThinkingControl:
     soft_close_window: int | None = None
     hard_close_message: str | None = None
     hard_close_sequence: str | None = None
+    requested_effort: str | None = None
+    resolved_level: str | None = None
+    rounded_effort: bool = False
 
 
 @dataclass
@@ -6989,6 +7031,18 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
             details=None if backend_detail is None else (backend_detail,),
             prefer_telemetry_counts=True,
         )
+        _set_reasoning_usage(
+            usage,
+            getattr(engine, "count_tokens", None),
+            [
+                _split_reasoning(
+                    text,
+                    initially_open=_reasoning_initially_open_for_prompt(
+                        engine, generation_prompt
+                    ),
+                ).reasoning_content
+            ],
+        )
         app.state.hipengine_server_metrics.record_success(usage)
         if config.info:
             _log_request_info(
@@ -7510,22 +7564,11 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     tool_parser=chat_tool_parser,
                 ),
                 "multimodal": _multimodal_capability(config, engine=engine),
-                "reasoning_controls": {
-                    "enabled": True,
-                    "fields": _reasoning_control_fields(),
-                    "budget_policy": "prompt_hint_plus_tokenized_soft_and_hard_close",
-                    "token_budget": tokenizer_caps["tokenize"],
-                    "token_budget_enforced": tokenizer_caps["tokenize"],
-                    "effort_defaults": _thinking_effort_defaults_capability(),
-                    "effort_default_clamp": "request_max_tokens_chat_default_or_remaining_context",
-                    "hard_close_validation": True,
-                    "hard_close_token_forcing": tokenizer_caps["tokenize"],
-                    "soft_close_bias": tokenizer_caps["tokenize"],
-                    "eos_suppression": tokenizer_caps["tokenize"],
-                    "hard_close_marker": _THINKING_CLOSE_MARKER,
-                    "diagnostic_close_token_lowering": tokenizer_caps["tokenize"],
-                    "diagnostic_initial_state": tokenizer_caps["tokenize"],
-                },
+                "reasoning_controls": _reasoning_controls_capability(
+                    tokenizer_backed=tokenizer_caps["tokenize"],
+                    engine=engine,
+                    include_diagnostics=True,
+                ),
                 "logprobs": {
                     "completions": True,
                     "chat": True,
@@ -8205,6 +8248,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 deadline_at=control.deadline_at,
                 cancellation_token=control.cancellation_token,
             )
+            thinking = None
             if bool(getattr(engine, 'vision_uses_chat_template', False)):
                 content = (
                     _chat_media_placeholder_parts(request.messages[0])
@@ -8319,6 +8363,14 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     "generated_token_ids": list(generated_ids),
                 },
             }
+            reasoning_metadata = _reasoning_control_metadata(thinking)
+            if reasoning_metadata is not None:
+                response["hipengine"]["reasoning_controls"] = reasoning_metadata
+            _set_reasoning_usage(
+                response["usage"],
+                getattr(engine, "count_tokens", None),
+                [str(message.get("reasoning_content") or "")],
+            )
         try:
             admitted_session_id = await session_store.reserve(
                 _session_id(request),
@@ -8619,6 +8671,17 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     else None
                 ),
             )
+            reasoning_metadata = _reasoning_control_metadata(prepared_prompt.thinking)
+            if reasoning_metadata is not None:
+                response["hipengine"]["reasoning_controls"] = reasoning_metadata
+            _set_reasoning_usage(
+                batch.usage,
+                getattr(getattr(app.state, "hipengine_llm", None), "count_tokens", None),
+                [
+                    str(choice.get("message", {}).get("reasoning_content") or "")
+                    for choice in choices
+                ],
+            )
             await _maybe_write_agentic_result_replay_artifact(
                 config,
                 raw_request,
@@ -8641,6 +8704,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
         include_hipengine = _stream_include_hipengine(request)
+        reasoning_metadata = _reasoning_controls_hipengine_block(prepared_thinking)
         stream_started_at = (
             StreamTimingTracker.start()
             if _stream_timing_enabled(include_hipengine, config)
@@ -8810,6 +8874,19 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                                 phase=phase,
                             )
                     usage = _usage(engine, prompts, full_text)
+                    _set_reasoning_usage(
+                        usage,
+                        getattr(engine, "count_tokens", None),
+                        [
+                            _split_reasoning(
+                                text,
+                                initially_open=_reasoning_initially_open_for_prompt(
+                                    engine, row_prompt
+                                ),
+                            ).reasoning_content
+                            for row_prompt, text in zip(prompts, full_text)
+                        ],
+                    )
                     app.state.hipengine_server_metrics.record_success(usage)
                     if config.info:
                         _log_request_info(
@@ -8856,6 +8933,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                             tokens=final_tokens,
                             stream_chunk=last_stream_chunks[index],
                             include_hipengine=include_hipengine,
+                            extra_hipengine=reasoning_metadata,
                             stream_started_at=stream_started_at,
                             routing=routing_metadata,
                             kv_pool=final_kv_pool,
@@ -9063,6 +9141,8 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 for payload in (withheld_scheduler_tool_chunks, withheld_scheduler_logprob_chunks):
                     if payload is not None:
                         final_hipengine.update(payload)
+                if reasoning_metadata is not None:
+                    final_hipengine.update(reasoning_metadata)
                 use_scheduler_chunks = (
                     not request.tools
                     and not parsed.tool_calls
@@ -9147,6 +9227,24 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     ):
                         yield event
             if _stream_include_usage(request):
+                _set_reasoning_usage(
+                    batch.usage,
+                    getattr(
+                        getattr(app.state, "hipengine_llm", None),
+                        "count_tokens",
+                        None,
+                    ),
+                    [
+                        _split_reasoning(
+                            output,
+                            initially_open=_reasoning_initially_open_for_prompt(
+                                getattr(app.state, "hipengine_llm", None),
+                                row_prompt,
+                            ),
+                        ).reasoning_content
+                        for row_prompt, output in zip(prompts, batch.outputs)
+                    ],
+                )
                 yield chat_usage(
                     response_id,
                     created,
@@ -9241,6 +9339,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
         include_hipengine = _stream_include_hipengine(request)
+        reasoning_metadata = _reasoning_controls_hipengine_block(prepared_thinking)
         stream_started_at = (
             StreamTimingTracker.start()
             if _stream_timing_enabled(include_hipengine, config)
@@ -9901,6 +10000,18 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
             details=None if backend_detail is None else (backend_detail,),
             prefer_telemetry_counts=True,
         )
+        _set_reasoning_usage(
+            usage,
+            getattr(engine, "count_tokens", None),
+            [
+                _split_reasoning(
+                    text,
+                    initially_open=_reasoning_initially_open_for_prompt(
+                        engine, generation_prompt
+                    ),
+                ).reasoning_content
+            ],
+        )
         app.state.hipengine_server_metrics.record_success(usage)
         if config.info:
             _log_request_info(
@@ -10062,11 +10173,14 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 token_accounting=token_accounting,
                 stream_chunk=done_stream_chunk,
                 include_hipengine=include_hipengine,
-                final_hipengine=_stream_speculative_mtp_metadata(
-                    generation_route,
-                    backend_detail,
-                    route_decision=generation_route_decision,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                final_hipengine=_merge_hipengine_metadata(
+                    _stream_speculative_mtp_metadata(
+                        generation_route,
+                        backend_detail,
+                        route_decision=generation_route_decision,
+                        thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    ),
+                    reasoning_metadata,
                 ),
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
@@ -10089,14 +10203,17 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 tokens=final_tokens,
                 stream_chunk=done_stream_chunk,
                 include_hipengine=include_hipengine,
-                extra_hipengine=_stream_speculative_mtp_metadata(
-                    generation_route,
-                    backend_detail,
-                    route_decision=generation_route_decision,
-                    thinking_policy=_request_speculative_mtp_thinking(
-                        config,
-                        request,
+                extra_hipengine=_merge_hipengine_metadata(
+                    _stream_speculative_mtp_metadata(
+                        generation_route,
+                        backend_detail,
+                        route_decision=generation_route_decision,
+                        thinking_policy=_request_speculative_mtp_thinking(
+                            config,
+                            request,
+                        ),
                     ),
+                    reasoning_metadata,
                 ),
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
@@ -10475,9 +10592,13 @@ def _thinking_control_from_request(
     chat_default_max_tokens: int | None = None,
     generation_budget: Any = _THINKING_BUDGET_UNSET,
     apply_effort_defaults: bool = True,
+    spec: ReasoningControlSpec | None = None,
+    supports_thinking_budget: bool = True,
+    strength_alias: bool = False,
 ) -> _ThinkingControl:
-    enabled: bool | None = None
-    effort: str | None = None
+    enabled_assignments: list[tuple[bool, str]] = []
+    effort_assignments: list[tuple[str, str]] = []
+    budget_params: list[str] = []
     max_think_tokens: int | None = None
     min_answer_tokens: int | None = None
     hard_think_cap: int | None = None
@@ -10486,167 +10607,276 @@ def _thinking_control_from_request(
     hard_close_sequence: str | None = None
     allow_unbounded = False
 
-    if isinstance(request.chat_template_kwargs, Mapping):
-        enabled = _maybe_bool(request.chat_template_kwargs.get("enable_thinking"), enabled)
-        effort = _maybe_effort(request.chat_template_kwargs.get("reasoning_effort"), effort)
-        thinking_budget = request.chat_template_kwargs.get("thinking_budget")
-        hard_think_cap = _maybe_budget_alias(
-            thinking_budget,
-            hard_think_cap,
-            param="chat_template_kwargs.thinking_budget",
-        )
-        if hard_think_cap is None:
-            effort = _maybe_effort(thinking_budget, effort)
+    def add_enabled(value: Any, param: str) -> None:
+        if value is None:
+            return
+        parsed = _maybe_bool(value, None)
+        if parsed is None:
+            raise OpenAIHTTPError(
+                400,
+                f"{param} must be a boolean",
+                code="invalid_request",
+                param=param,
+            )
+        enabled_assignments.append((bool(parsed), param))
 
-    enabled = _maybe_bool(request.enable_thinking, enabled)
-    effort = _maybe_effort(request.reasoning_effort, effort)
-    hard_think_cap = _maybe_budget_alias(
-        request.thinking_token_budget,
-        hard_think_cap,
-        param="thinking_token_budget",
+    def add_effort(value: Any, param: str) -> None:
+        if value is None:
+            return
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            raise OpenAIHTTPError(
+                400,
+                f"{param} must be a string reasoning level, not a number",
+                code="invalid_request",
+                param=param,
+            )
+        text = str(value).strip().lower()
+        if text:
+            effort_assignments.append((text, param))
+
+    def budget_alias(value: Any, current: int | None, param: str) -> tuple[int | None, bool]:
+        if value is None:
+            return current, False
+        # Presence is enough to make an unsupported-budget model reject the
+        # field, even when the value is a string effort alias.
+        budget_params.append(param)
+        number = _coerce_nonnegative_int(value, param=param, allow_text_alias=True)
+        if number is None:
+            return current, False
+        return number, True
+
+    def budget_int(value: Any, current: int | None, param: str) -> int | None:
+        if value is None:
+            return current
+        budget_params.append(param)
+        return _maybe_nonnegative_int(value, current, param=param)
+
+    def budget_text(value: Any, current: str | None, param: str) -> str | None:
+        if value is None:
+            return current
+        budget_params.append(param)
+        return _maybe_text(value, current)
+
+    if isinstance(request.chat_template_kwargs, Mapping):
+        add_enabled(request.chat_template_kwargs.get("enable_thinking"),
+                    "chat_template_kwargs.enable_thinking")
+        add_effort(request.chat_template_kwargs.get("reasoning_effort"),
+                   "chat_template_kwargs.reasoning_effort")
+        if strength_alias and "reasoning_strength" in request.chat_template_kwargs:
+            raw_strength = request.chat_template_kwargs.get("reasoning_strength")
+            if raw_strength is not None and not isinstance(raw_strength, str):
+                raise OpenAIHTTPError(
+                    400,
+                    "reasoning_strength must be a string",
+                    code="invalid_request",
+                    param="chat_template_kwargs.reasoning_strength",
+                )
+            add_effort(raw_strength, "chat_template_kwargs.reasoning_strength")
+        thinking_budget = request.chat_template_kwargs.get("thinking_budget")
+        hard_think_cap, was_budget = budget_alias(
+            thinking_budget, hard_think_cap, "chat_template_kwargs.thinking_budget"
+        )
+        if not was_budget:
+            add_effort(thinking_budget, "chat_template_kwargs.thinking_budget")
+
+    add_enabled(request.enable_thinking, "enable_thinking")
+    add_effort(request.reasoning_effort, "reasoning_effort")
+    hard_think_cap, _ = budget_alias(
+        request.thinking_token_budget, hard_think_cap, "thinking_token_budget"
     )
-    max_think_tokens = _maybe_nonnegative_int(
-        request.max_think_tokens,
-        max_think_tokens,
-        param="max_think_tokens",
+    max_think_tokens = budget_int(request.max_think_tokens, max_think_tokens, "max_think_tokens")
+    min_answer_tokens = budget_int(
+        request.min_answer_tokens, min_answer_tokens, "min_answer_tokens"
     )
-    min_answer_tokens = _maybe_nonnegative_int(
-        request.min_answer_tokens,
-        min_answer_tokens,
-        param="min_answer_tokens",
+    hard_think_cap = budget_int(request.hard_think_cap, hard_think_cap, "hard_think_cap")
+    soft_close_window = budget_int(
+        request.soft_close_window, soft_close_window, "soft_close_window"
     )
-    hard_think_cap = _maybe_nonnegative_int(
-        request.hard_think_cap,
-        hard_think_cap,
-        param="hard_think_cap",
+    hard_close_message = budget_text(
+        request.hard_close_message, hard_close_message, "hard_close_message"
     )
-    soft_close_window = _maybe_nonnegative_int(
-        request.soft_close_window,
-        soft_close_window,
-        param="soft_close_window",
+    hard_close_sequence = budget_text(
+        request.hard_close_sequence, hard_close_sequence, "hard_close_sequence"
     )
-    hard_close_message = _maybe_text(request.hard_close_message, hard_close_message)
-    hard_close_sequence = _maybe_text(request.hard_close_sequence, hard_close_sequence)
-    if _effort_disables_thinking(effort):
-        enabled = False
+
+    def parse_thinking_object(
+        value: Mapping[str, Any], prefix: str
+    ) -> None:
+        nonlocal allow_unbounded, hard_think_cap, max_think_tokens, min_answer_tokens
+        nonlocal soft_close_window, hard_close_message, hard_close_sequence
+        raw_type = value.get("type")
+        if raw_type is not None:
+            thinking_type = str(raw_type).strip().lower()
+            if thinking_type in {"disabled", "disable", "off", "none"}:
+                add_enabled(False, f"{prefix}.type")
+            elif thinking_type in {"enabled", "enable", "on"}:
+                add_enabled(True, f"{prefix}.type")
+            elif thinking_type:
+                raise OpenAIHTTPError(
+                    400,
+                    f"{prefix}.type must be enabled or disabled",
+                    code="invalid_request",
+                    param=f"{prefix}.type",
+                )
+        add_enabled(value.get("enabled"), f"{prefix}.enabled")
+        allow_unbounded = bool(_maybe_bool(value.get("allow_unbounded"), allow_unbounded))
+        add_effort(value.get("effort"), f"{prefix}.effort")
+        budget_tokens = value.get("budget_tokens")
+        hard_think_cap, was_budget = budget_alias(
+            budget_tokens, hard_think_cap, f"{prefix}.budget_tokens"
+        )
+        if not was_budget:
+            add_effort(budget_tokens, f"{prefix}.budget_tokens")
+        hard_think_cap = budget_int(
+            value.get("max_tokens"), hard_think_cap, f"{prefix}.max_tokens"
+        )
+        max_think_tokens = budget_int(
+            value.get("max_think_tokens"), max_think_tokens, f"{prefix}.max_think_tokens"
+        )
+        min_answer_tokens = budget_int(
+            value.get("min_answer_tokens"), min_answer_tokens, f"{prefix}.min_answer_tokens"
+        )
+        hard_think_cap = budget_int(
+            value.get("hard_think_cap"), hard_think_cap, f"{prefix}.hard_think_cap"
+        )
+        soft_close_window = budget_int(
+            value.get("soft_close_window"), soft_close_window, f"{prefix}.soft_close_window"
+        )
+        hard_close_message = budget_text(
+            value.get("hard_close_message"), hard_close_message, f"{prefix}.hard_close_message"
+        )
+        hard_close_sequence = budget_text(
+            value.get("hard_close_sequence"), hard_close_sequence, f"{prefix}.hard_close_sequence"
+        )
 
     if isinstance(request.thinking, Mapping):
-        thinking_type = str(request.thinking.get("type", "")).strip().lower()
-        requested_enabled = _maybe_bool(request.thinking.get("enabled"), enabled)
-        if thinking_type in {"disabled", "disable", "off", "none"}:
-            enabled = False
-        elif requested_enabled is False:
-            enabled = False
-        elif thinking_type in {"enabled", "enable", "on"}:
-            enabled = True
-        else:
-            enabled = requested_enabled
-        allow_unbounded = bool(_maybe_bool(request.thinking.get("allow_unbounded"), allow_unbounded))
-        effort = _maybe_effort(request.thinking.get("effort"), effort)
-        budget_tokens = request.thinking.get("budget_tokens")
-        budget_cap = _coerce_nonnegative_int(
-            budget_tokens,
-            param="thinking.budget_tokens",
-            allow_text_alias=True,
-        )
-        if budget_cap is None:
-            effort = _maybe_effort(budget_tokens, effort)
-        else:
-            hard_think_cap = budget_cap
-        hard_think_cap = _maybe_nonnegative_int(
-            request.thinking.get("max_tokens"),
-            hard_think_cap,
-            param="thinking.max_tokens",
-        )
-        max_think_tokens = _maybe_nonnegative_int(
-            request.thinking.get("max_think_tokens"),
-            max_think_tokens,
-            param="thinking.max_think_tokens",
-        )
-        min_answer_tokens = _maybe_nonnegative_int(
-            request.thinking.get("min_answer_tokens"),
-            min_answer_tokens,
-            param="thinking.min_answer_tokens",
-        )
-        hard_think_cap = _maybe_nonnegative_int(
-            request.thinking.get("hard_think_cap"),
-            hard_think_cap,
-            param="thinking.hard_think_cap",
-        )
-        soft_close_window = _maybe_nonnegative_int(
-            request.thinking.get("soft_close_window"),
-            soft_close_window,
-            param="thinking.soft_close_window",
-        )
-        hard_close_message = _maybe_text(
-            request.thinking.get("hard_close_message"),
-            hard_close_message,
-        )
-        hard_close_sequence = _maybe_text(
-            request.thinking.get("hard_close_sequence"),
-            hard_close_sequence,
-        )
+        parse_thinking_object(request.thinking, "thinking")
     elif isinstance(request.thinking, str):
-        effort = _maybe_effort(request.thinking, effort)
-        if _effort_disables_thinking(effort):
-            enabled = False
-
+        add_effort(request.thinking, "thinking")
     if isinstance(request.reasoning, Mapping):
-        reasoning_type = str(request.reasoning.get("type", "")).strip().lower()
-        requested_enabled = _maybe_bool(request.reasoning.get("enabled"), enabled)
-        if reasoning_type in {"disabled", "disable", "off", "none"}:
+        parse_thinking_object(request.reasoning, "reasoning")
+    elif isinstance(request.reasoning, str):
+        add_effort(request.reasoning, "reasoning")
+
+    if not supports_thinking_budget and budget_params:
+        param = budget_params[0]
+        raise OpenAIHTTPError(
+            400,
+            f"{param} requires thinking-budget support, which this model does not provide",
+            code="unsupported_parameter",
+            param=param,
+        )
+
+    resolved_entries: list[tuple[ResolvedReasoning, str, str]] = []
+    for raw, param in effort_assignments:
+        if spec is not None:
+            try:
+                resolved = spec.resolve(raw, param=param)
+            except ReasoningControlError as exc:
+                raise OpenAIHTTPError(
+                    400,
+                    str(exc),
+                    code="invalid_request",
+                    param=exc.param or param,
+                ) from exc
+        elif raw in REASONING_OFF_VALUES:
+            resolved = ResolvedReasoning(
+                enabled=False, level=None, requested=raw, rounded=False, off=True
+            )
+        elif raw in STANDARD_REASONING_LEVELS:
+            resolved = ResolvedReasoning(
+                enabled=True, level=raw, requested=raw, rounded=False, off=False
+            )
+        else:
+            supported = ", ".join((*STANDARD_REASONING_LEVELS, "off"))
+            raise OpenAIHTTPError(
+                400,
+                f"unsupported reasoning effort {raw!r}; this model supports {supported}",
+                code="invalid_request",
+                param=param,
+            )
+        resolved_entries.append((resolved, raw, param))
+
+    def effort_key(entry: ResolvedReasoning) -> tuple[str, str | None]:
+        return ("off", None) if entry.off else ("level", entry.level)
+
+    if resolved_entries:
+        first_resolved, first_raw, first_param = resolved_entries[0]
+        for resolved, raw, param in resolved_entries[1:]:
+            if effort_key(resolved) != effort_key(first_resolved):
+                raise OpenAIHTTPError(
+                    400,
+                    f"conflicting reasoning controls: {first_param}={first_raw!r} "
+                    f"and {param}={raw!r}",
+                    code="invalid_request",
+                    param=param,
+                )
+    enabled_value: bool | None = None
+    enabled_param: str | None = None
+    for value, param in enabled_assignments:
+        if enabled_value is None:
+            enabled_value, enabled_param = value, param
+        elif value != enabled_value:
+            raise OpenAIHTTPError(
+                400,
+                f"conflicting reasoning controls: {enabled_param} and {param}",
+                code="invalid_request",
+                param=param,
+            )
+
+    requested_effort: str | None = None
+    resolved_level: str | None = None
+    rounded_effort = False
+    effort: str | None = None
+    if resolved_entries:
+        resolved, requested_effort, effort_param = resolved_entries[0]
+        if resolved.off:
+            if enabled_value is True:
+                raise OpenAIHTTPError(
+                    400,
+                    f"conflicting reasoning controls: {enabled_param} and {effort_param}",
+                    code="invalid_request",
+                    param=effort_param,
+                )
             enabled = False
-        elif requested_enabled is False:
-            enabled = False
-        elif reasoning_type in {"enabled", "enable", "on"}:
+            resolved_level = "off"
+        else:
+            if enabled_value is False:
+                raise OpenAIHTTPError(
+                    400,
+                    f"conflicting reasoning controls: {enabled_param} and {effort_param}",
+                    code="invalid_request",
+                    param=effort_param,
+                )
             enabled = True
+            if spec is not None and spec.is_binary:
+                resolved_level = "on"
+                rounded_effort = resolved.rounded
+            else:
+                effort = resolved.level
+                resolved_level = resolved.level
+                rounded_effort = resolved.rounded
+    elif enabled_value is not None:
+        if enabled_value is False:
+            if spec is not None and not spec.supports_off:
+                raise OpenAIHTTPError(
+                    400,
+                    f"this model has no reasoning-off mode; supported levels: "
+                    f"{spec.supported_description()}",
+                    code="invalid_request",
+                    param=enabled_param,
+                )
+            enabled = False
+            resolved_level = "off"
         else:
-            enabled = requested_enabled
-        allow_unbounded = bool(_maybe_bool(request.reasoning.get("allow_unbounded"), allow_unbounded))
-        effort = _maybe_effort(request.reasoning.get("effort"), effort)
-        budget_tokens = request.reasoning.get("budget_tokens")
-        budget_cap = _coerce_nonnegative_int(
-            budget_tokens,
-            param="reasoning.budget_tokens",
-            allow_text_alias=True,
-        )
-        if budget_cap is None:
-            effort = _maybe_effort(budget_tokens, effort)
-        else:
-            hard_think_cap = budget_cap
-        hard_think_cap = _maybe_nonnegative_int(
-            request.reasoning.get("max_tokens"),
-            hard_think_cap,
-            param="reasoning.max_tokens",
-        )
-        max_think_tokens = _maybe_nonnegative_int(
-            request.reasoning.get("max_think_tokens"),
-            max_think_tokens,
-            param="reasoning.max_think_tokens",
-        )
-        min_answer_tokens = _maybe_nonnegative_int(
-            request.reasoning.get("min_answer_tokens"),
-            min_answer_tokens,
-            param="reasoning.min_answer_tokens",
-        )
-        hard_think_cap = _maybe_nonnegative_int(
-            request.reasoning.get("hard_think_cap"),
-            hard_think_cap,
-            param="reasoning.hard_think_cap",
-        )
-        soft_close_window = _maybe_nonnegative_int(
-            request.reasoning.get("soft_close_window"),
-            soft_close_window,
-            param="reasoning.soft_close_window",
-        )
-        hard_close_message = _maybe_text(
-            request.reasoning.get("hard_close_message"),
-            hard_close_message,
-        )
-        hard_close_sequence = _maybe_text(
-            request.reasoning.get("hard_close_sequence"),
-            hard_close_sequence,
-        )
+            enabled = True
+            resolved_level = (
+                spec.default_level
+                if spec is not None and not spec.is_binary
+                else "on"
+            )
+    else:
+        enabled = None
 
     if _effort_disables_thinking(effort):
         enabled = False
@@ -10654,12 +10884,17 @@ def _thinking_control_from_request(
     # limit, not just a sentence in the prompt. Explicit hard caps still win.
     if hard_think_cap is None and max_think_tokens is not None:
         hard_think_cap = max_think_tokens
-    if enabled is not False and not _effort_disables_thinking(effort):
+    if enabled is not False:
         if generation_budget is _THINKING_BUDGET_UNSET:
             generation_budget = _thinking_generation_budget(
                 request,
                 chat_default_max_tokens=chat_default_max_tokens,
             )
+        budget_effort = (
+            resolved_level
+            if resolved_level not in (None, "on", "off")
+            else (requested_effort if requested_effort not in REASONING_OFF_VALUES else None)
+        )
         if not apply_effort_defaults:
             hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
                 generation_budget=None if generation_budget is None else int(generation_budget),
@@ -10668,7 +10903,7 @@ def _thinking_control_from_request(
                 soft_close_window=soft_close_window,
             )
         elif allow_unbounded and hard_think_cap is None:
-            defaults = _THINKING_EFFORT_DEFAULTS.get(str(effort or "").strip().lower())
+            defaults = _THINKING_EFFORT_DEFAULTS.get(str(budget_effort or "").strip().lower())
             if defaults is not None and min_answer_tokens is None:
                 min_answer_tokens = int(defaults["min_answer_tokens"])
             hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
@@ -10679,7 +10914,7 @@ def _thinking_control_from_request(
             )
         else:
             hard_think_cap, min_answer_tokens, soft_close_window = _apply_thinking_effort_defaults(
-                effort,
+                budget_effort,
                 generation_budget=None if generation_budget is None else int(generation_budget),
                 hard_think_cap=hard_think_cap,
                 min_answer_tokens=min_answer_tokens,
@@ -10695,10 +10930,12 @@ def _thinking_control_from_request(
         soft_close_window=soft_close_window,
         hard_close_message=hard_close_message,
         hard_close_sequence=hard_close_sequence,
+        requested_effort=requested_effort,
+        resolved_level=resolved_level,
+        rounded_effort=rounded_effort,
     )
     _validate_thinking_control(control)
     return control
-
 
 def _model_chat_protocol_target(engine: Any | None, *, initialize: bool = False) -> Any | None:
     if engine is None:
@@ -10709,6 +10946,15 @@ def _model_chat_protocol_target(engine: Any | None, *, initialize: bool = False)
         if callable(loader):
             generator = loader()
     return generator or engine
+
+
+def _reasoning_control_spec_for_target(target: Any | None) -> ReasoningControlSpec | None:
+    if target is None:
+        return None
+    spec = getattr(target, "reasoning_control_spec", None)
+    if callable(spec):
+        spec = spec()
+    return spec if isinstance(spec, ReasoningControlSpec) else None
 
 
 def _model_template_thinking_enabled(thinking: _ThinkingControl) -> bool:
@@ -10779,7 +11025,12 @@ def _render_chat_prompt_with_model_protocol(
         messages.insert(0,{"role":"system","content":"\n\n".join(controls)})
     renderer_kwargs = {}
     effort_param = None
-    enable_thinking = _model_template_thinking_enabled(thinking)
+    if thinking.enabled is not None:
+        enable_thinking = thinking.enabled
+    elif thinking.effort is not None:
+        enable_thinking = True
+    else:
+        enable_thinking = None
     if getattr(target, "chat_template_reasoning_strength", False):
         # The template sizes reasoning; it has no on/off default to fall back
         # on, so pass the request's tri-state (None: not specified).
@@ -10855,11 +11106,17 @@ def _render_prepared_chat_prompt_for_request(
         return prompt, thinking, prepared
 
     target = _model_chat_protocol_target(engine, initialize=True) if engine is not None else None
-    apply_effort_defaults = bool(getattr(target, "supports_thinking_budget", True))
+    supports_thinking_budget = bool(getattr(target, "supports_thinking_budget", True))
+    apply_effort_defaults = supports_thinking_budget
+    reasoning_spec = _reasoning_control_spec_for_target(target)
+    strength_alias = bool(getattr(target, "chat_template_reasoning_strength", False))
     thinking = _thinking_control_from_request(
         request,
         chat_default_max_tokens=chat_default_max_tokens,
         apply_effort_defaults=apply_effort_defaults,
+        spec=reasoning_spec,
+        supports_thinking_budget=supports_thinking_budget,
+        strength_alias=strength_alias,
     )
     prompt = render(thinking)
     if engine is None:
@@ -10879,6 +11136,9 @@ def _render_prepared_chat_prompt_for_request(
             chat_default_max_tokens=chat_default_max_tokens,
             generation_budget=generation_budget,
             apply_effort_defaults=apply_effort_defaults,
+            spec=reasoning_spec,
+            supports_thinking_budget=supports_thinking_budget,
+            strength_alias=strength_alias,
         )
         if adjusted == thinking:
             return finish(prompt, thinking, prepared)
@@ -16588,6 +16848,54 @@ def _trim_token_logprobs(tokens: Sequence[TokenLogprob], text: str) -> tuple[Tok
             break
         selected.append(token)
     return tuple(selected)
+
+
+def _reasoning_control_metadata(thinking: _ThinkingControl | None) -> dict[str, Any] | None:
+    if thinking is None:
+        return None
+    payload: dict[str, Any] = {}
+    if thinking.enabled is not None:
+        payload["enabled"] = bool(thinking.enabled)
+    if thinking.requested_effort is not None:
+        payload["requested_effort"] = thinking.requested_effort
+    if thinking.resolved_level is not None:
+        payload["resolved_level"] = thinking.resolved_level
+    if thinking.rounded_effort:
+        payload["rounded"] = True
+    return payload or None
+
+
+def _merge_hipengine_metadata(*parts: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    merged: dict[str, Any] = {}
+    for part in parts:
+        if isinstance(part, Mapping):
+            merged.update(part)
+    return merged or None
+
+
+def _reasoning_controls_hipengine_block(
+    thinking: _ThinkingControl | None,
+) -> dict[str, Any] | None:
+    metadata = _reasoning_control_metadata(thinking)
+    return None if metadata is None else {"reasoning_controls": metadata}
+
+
+def _set_reasoning_usage(
+    usage: dict[str, Any],
+    token_counter: Any,
+    reasoning_texts: Sequence[str],
+) -> None:
+    if not callable(token_counter):
+        return
+    total = sum(_safe_count(token_counter, text) for text in reasoning_texts if text)
+    if total <= 0:
+        return
+    usage["reasoning_tokens"] = total
+    details = usage.get("completion_tokens_details")
+    if not isinstance(details, dict):
+        details = {}
+        usage["completion_tokens_details"] = details
+    details["reasoning_tokens"] = total
 
 
 def _usage(

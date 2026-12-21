@@ -31,6 +31,16 @@ The [long-context report](../campaigns/INKLING2-LONG-CONTEXT.md) separates
 first-text latency from decode throughput. Its W7900 HTTP comparison used
 one request, no drafting and no prefix reuse. It does not measure batch speed.
 
+## Reasoning controls
+
+The Inkling 2 Mini template exposes a numeric effort map covering `none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, with default `high`.
+The model-owned embedded-template renderer is used for chat; off maps to
+`none`. Thinking budgets are unsupported and explicit budget fields return a
+parameter-specific HTTP 400 before sampling. Live confirmation that `none`
+produces zero reasoning remains an open probe. See
+[Reasoning controls](../reference/REASONING-CONTROLS.md).
+
 ## Optional DSpark verification
 
 The GGUF provider is `dspark`. Supply its matching draft GGUF separately

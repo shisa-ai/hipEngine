@@ -77,9 +77,9 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: sections -->
 | Directory | Contents | Files |
 | --- | --- | --- |
-| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 54 |
+| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 55 |
 | [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 88 |
-| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 15 |
+| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 18 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
 

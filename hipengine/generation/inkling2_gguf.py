@@ -138,6 +138,9 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         fast = fast or production
         reduced = fast and not production
         reader = GGUFReader(weight_index.path)
+        self._gguf_chat_template = str(
+            reader.info.metadata.get("tokenizer.chat_template", "") or ""
+        )
         weights = Inkling2GGUFWeights(reader)
         m = weights.mapping
         if max_sequence_length is not None and not 0 < max_sequence_length <= m.max_context:

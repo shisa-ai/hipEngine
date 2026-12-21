@@ -29,6 +29,17 @@ attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
 vision tower, 2x2 patch-merge projector and language adapter are implemented
 for PNG image inputs through the shared multimodal HTTP path on `gfx1151`.
 
+## Reasoning controls
+
+NemoChonk's checkpoint accepts `[MODEL_SETTINGS]` reasoning efforts `low`,
+`high`, and `max`; the default is `high`, and there is no off mode. Standard
+names resolve by nearest native level: `minimal`/`low`→`low`,
+`medium`/`high`→`high`, and `xhigh`/`max`→`max`, with the resolved level
+reported in the response when rounding occurred. Off aliases return HTTP 400
+naming `low`, `high`, `max`. Thinking budgets are unsupported: explicit budget
+fields return a parameter-specific HTTP 400 before sampling. See
+[Reasoning controls](../reference/REASONING-CONTROLS.md).
+
 ## Geometry and model contract
 
 | Component | Pinned checkpoint value |

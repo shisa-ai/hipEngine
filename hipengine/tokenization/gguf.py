@@ -91,6 +91,7 @@ class Qwen35GGUFTokenizer:
     token_types: Sequence[int]
     eos_token_id: int | None = None
     padding_token_id: int | None = None
+    chat_template: str = ""
     #: Look a whole pre-token up before applying any merge. llama.cpp calls this
     #: ``ignore_merges`` and sets it for ``tokenizer.ggml.pre = "qwen4"``.
     ignore_merges: bool = False
@@ -135,6 +136,7 @@ class Qwen35GGUFTokenizer:
             token_types=tuple(int(kind) for kind in metadata["tokenizer.ggml.token_type"]),
             eos_token_id=_optional_int(metadata.get("tokenizer.ggml.eos_token_id")),
             padding_token_id=_optional_int(metadata.get("tokenizer.ggml.padding_token_id")),
+            chat_template=str(metadata.get("tokenizer.chat_template", "")),
         )
 
     def encode(self, text: str) -> list[int]:

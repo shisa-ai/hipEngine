@@ -36,6 +36,19 @@ def _metadata(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def load_tokenizer_chat_template(model_path: str | Path) -> str:
+    """Read the checkpoint's declared chat template, if any."""
+
+    config = _metadata(Path(model_path) / "tokenizer_config.json")
+    template = config.get("chat_template")
+    if isinstance(template, list):
+        named = {entry.get("name"): entry.get("template") for entry in template if isinstance(entry, dict)}
+        template = named.get("default")
+    elif isinstance(template, dict):
+        template = template.get("default")
+    return template if isinstance(template, str) else ""
+
+
 def _token_ids(encoder: Any, value: Any) -> tuple[int, ...]:
     values = value if isinstance(value, (list, tuple)) else (value,)
     found: list[int] = []
@@ -55,6 +68,7 @@ class Qwen35ParoTokenizer:
     eos_token_id: tuple[int, ...]
     bos_token_id: int | None
     pad_token_id: int | None
+    chat_template: str = ""
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.encoder, name)
@@ -94,4 +108,5 @@ class Qwen35ParoTokenizer:
             eos_token_id=eos,
             bos_token_id=bos[0] if bos else None,
             pad_token_id=pad[0] if pad else None,
+            chat_template=load_tokenizer_chat_template(model),
         )

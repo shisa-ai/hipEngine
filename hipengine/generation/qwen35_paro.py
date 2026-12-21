@@ -145,6 +145,45 @@ class Qwen35ParoOneTokenGenerator:
     last_batch_generation: dict[str, Any] | None = field(default=None, init=False, repr=False)
     last_generation_outputs: tuple[GenerationOutput, ...] = field(default=(), init=False, repr=False)
     supports_stream_logprobs: ClassVar[bool] = True
+    chat_template_reasoning_effort = True
+
+    def _chat_template(self) -> str:
+        from hipengine.tokenization.qwen35_paro import load_tokenizer_chat_template
+        return load_tokenizer_chat_template(self.model_path)
+
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        spec = parse_template_reasoning_spec(self._chat_template())
+        return spec or ReasoningControlSpec(
+            native_levels=(), supports_off=True, default_enabled=True
+        )
+
+    def render_chat_prompt(
+        self,
+        messages,
+        *,
+        tools=None,
+        enable_thinking=None,
+        add_generation_prompt=True,
+        reasoning_effort=None,
+    ):
+        from hipengine.chat.embedded_template import render_embedded_chat_template
+        template = self._chat_template()
+        if not template:
+            raise NotImplementedError(
+                "this Qwen3.5/Qwen3.8 checkpoint has no declared chat template"
+            )
+        return render_embedded_chat_template(
+            template,
+            messages,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            add_generation_prompt=add_generation_prompt,
+        )
 
     def create_resident_model_runner(
         self,

@@ -8,6 +8,8 @@ import re
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from hipengine.chat.errors import ChatRequestError
+
 
 _OUTPUT_DELIMITERS = frozenset(('<tool_call>', '</tool_call>', '<think>', '</think>'))
 
@@ -34,7 +36,7 @@ def decode_generated_text(tokenizer, token_ids):
 
 
 def _raise_template_error(message):
-    raise ValueError(str(message))
+    raise ChatRequestError(str(message), param="messages")
 
 
 # HuggingFace transformers extends Jinja with {% generation %} blocks. They mark
@@ -62,10 +64,12 @@ def _compile_template(source):
     return env.from_string(_jinja2_source(source))
 
 
-def render_qwen4_exp_chat(template, messages, *, tools=None, enable_thinking=False,
+def render_qwen4_exp_chat(template, messages, *, tools=None, enable_thinking=None,
                          add_generation_prompt=True, reasoning_effort=None):
     if not template:
-        raise ValueError("Qwen4Exp requires its embedded GGUF chat template")
+        raise ChatRequestError(
+            "Qwen4Exp requires its embedded GGUF chat template", param="messages"
+        )
     normalized = []
     for message in messages:
         row = deepcopy(dict(message) if isinstance(message,Mapping) else message.model_dump())
@@ -73,15 +77,30 @@ def render_qwen4_exp_chat(template, messages, *, tools=None, enable_thinking=Fal
             function = call.get("function",call)
             arguments = function.get("arguments")
             if isinstance(arguments,str):
-                function["arguments"] = json.loads(arguments) if arguments.strip() else {}
+                try:
+                    function["arguments"] = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError as exc:
+                    raise ChatRequestError(
+                        "tool_call.function.arguments must be valid JSON",
+                        param="messages",
+                    ) from exc
             if function.get("arguments") is not None and not isinstance(function["arguments"],dict):
-                raise ValueError("tool arguments must be an object")
+                raise ChatRequestError(
+                    "tool_call.function.arguments must be an object", param="messages"
+                )
         normalized.append(row)
-    kwargs = dict(messages=normalized,tools=tools,enable_thinking=enable_thinking,
+    kwargs = dict(messages=normalized,tools=tools,
                   add_generation_prompt=add_generation_prompt)
+    if enable_thinking is not None:
+        kwargs["enable_thinking"] = bool(enable_thinking)
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
-    return _compile_template(template).render(**kwargs)
+    try:
+        return _compile_template(template).render(**kwargs)
+    except ChatRequestError:
+        raise
+    except Exception as exc:
+        raise ChatRequestError(str(exc), param="messages") from exc
 
 
 @dataclass(frozen=True)

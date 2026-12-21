@@ -757,3 +757,41 @@ is an additive token-id map, `suppress_token_ids` sets logits to `-inf`, and
 `logit_bias`, penalties, `suppress_token_ids` and `min_tokens`; a thinking
 budget is currently a native-sampler blocker and runs on the host or
 processed-argmax path. Token-string bias keys are not lowered.
+
+## Implementation record (2026-12-22)
+
+Implemented on the default path:
+
+- Shared capability/resolution module `hipengine/chat/reasoning.py`:
+  standard level order, nearest-native rounding (upward on ties), binary
+  collapse, numeric strength aliases, off rules, strict model-card sets for
+  Muse Glimmer 1.0, and per-model capability descriptions.
+- Model-owned renderers/specs for Qwen4/Qwen3.8, Qwen3.5/3.6, Gemma 4,
+  Laguna, Hy4, Inkling 2, NemoChonk, and Muse Glimmer; Gemma 4 now follows the
+  template default (off) and declares thinking budgets unsupported. The Qwen4,
+  Gemma 4, Laguna, and Hy4 direct renderers preserve omission and pass the
+  resolved control.
+- Server normalization: conflict checks across top-level and nested controls
+  with both fields named; source-field error attribution; numeric effort
+  rejection; unknown-name rejection; budget-field rejection when
+  `supports_thinking_budget` is false; effort defaults applied from the
+  resolved level; omission preserved to renderers.
+- Responses: `hipengine.reasoning_controls` (`enabled`,
+  `requested_effort`, `resolved_level`, `rounded`) on non-streaming responses
+  and stream done events when `include_hipengine=true`; reasoning usage in
+  `usage.reasoning_tokens` and
+  `usage.completion_tokens_details.reasoning_tokens`.
+- Capabilities: `features.reasoning_controls.model` publishes native levels,
+  standard-name resolution, off support, default, numeric strengths, system
+  override rule, budget support, and template family.
+- Tests: `tests/test_integration_server_reasoning_controls.py` covers every
+  adapter over HTTP with real renderers; Muse tests cover 1.5 levels, numeric
+  aliases, conflicts, budget rejection, off rejection, metadata, and usage.
+- Documentation: `docs/reference/REASONING-CONTROLS.md`, API/MODELS pointers,
+  existing model-card reasoning sections, and new Muse Glimmer 1.5/1.0 and
+  Qwen3.8-27B cards.
+
+Still open (not claimed by this record): live Tier C/D probes for models other
+than Muse Glimmer 1.5, the Muse 1.0 live level/off probe, Tier E quality-gate
+comparisons for the default changes, and a HuggingFace-backed Tier A parity
+run on hosts with `transformers` installed.

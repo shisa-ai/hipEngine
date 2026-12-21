@@ -218,7 +218,7 @@ def render_nemochonk_chat_prompt(
     tokenizer: TekkenTokenizer,
     *,
     tools: Sequence[Any] | None = None,
-    enable_thinking: bool = True,
+    enable_thinking: bool | None = None,
     add_generation_prompt: bool = True,
     reasoning_effort: str | None = None,
     special_markers: Mapping[str, int] | None = None,
@@ -296,6 +296,7 @@ class NemochonkGenerator:
     supports_resident_session_kv = True
     supports_stream_logprobs = True
     supports_thinking_budget = False
+    chat_template_reasoning_effort = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
     # A single resident request uses 2048-token prefill chunks to amortize
@@ -542,7 +543,7 @@ class NemochonkGenerator:
         user: str,
         *,
         system: str | None = None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
     ) -> tuple[int, ...]:
         return self.tokenizer.encode_chat(
             str(user), system=system, enable_thinking=enable_thinking
@@ -559,12 +560,20 @@ class NemochonkGenerator:
 
     detokenize = decode
 
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import ReasoningControlSpec
+        return ReasoningControlSpec(
+            native_levels=("low", "high", "max"),
+            supports_off=False,
+            default_level="high",
+        )
+
     def render_chat_prompt(
         self,
         messages: Sequence[Any],
         *,
         tools: Sequence[Any] | None = None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
         add_generation_prompt: bool = True,
         reasoning_effort: str | None = None,
     ) -> str:

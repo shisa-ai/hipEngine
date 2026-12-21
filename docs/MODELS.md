@@ -48,6 +48,35 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
 | Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks | — | Text/chat, Pixtral images, tools, structured output and explicit MTP | — | [Model card](model-cards/MODEL-NEMOCHONK.md) |
 
+### Reasoning controls
+
+Each model follows its native template or declared scale; with no request
+controls the template default applies. Standard `reasoning_effort` names resolve
+to the model's native levels, and off exists only where the model supports it.
+See [Reasoning controls](reference/REASONING-CONTROLS.md) for the request
+contract, resolution and conflict rules, response metadata, and the per-model
+matrix.
+
+| Model family | Native reasoning control | Off | Default | Thinking budget |
+| --- | --- | :---: | --- | :---: |
+| Muse Glimmer 1.5 | `low`/`medium`/`high`/`xhigh` strengths | No (400) | `xhigh` | No |
+| Muse Glimmer 1.0 | `low`/`medium`/`high`/`xhigh` (probe pending) | No (400) | `high` | No |
+| Qwen4-35B-A3B | `low`/`high`/`xhigh` | Yes | `high` | Yes |
+| Qwen3.8-Flash-Next | `low`/`medium`/`xhigh` | Yes | `xhigh` | Yes |
+| Qwen3.8-27B | `low`/`medium`/`xhigh` | Yes | `xhigh` | Yes |
+| Qwen3.5 / Qwen3.6 | `enable_thinking` | Yes | Template | Yes |
+| NemoChonk | `low`/`high`/`max` | No (400) | `high` | No |
+| Gemma 4 | `enable_thinking` | Yes | Off | No |
+| Laguna S 2.1 | `enable_thinking` | Yes | On | No |
+| Hy4 Flash | `high` / `no_think` | Yes | `high` | Yes |
+| Inkling 2 Mini | numeric effort map | Yes (`none`) | `high` | No |
+| Generic Qwen-style / Maple / dense Llama | standard prompt hints | Yes | Artifact/generic | Per generator |
+
+`GET /v1/hipengine/capabilities` reports the loaded model's
+`features.reasoning_controls.model` declaration. Engine-level token budgets and
+sampling controls are layered on top where the generator supports them; they
+do not manufacture an off mode for a model that lacks one.
+
 Dynamic-GGUF coverage is artifact-specific: the integration packet measured
 single-request execution on the RX 7900 XTX and records known
 speculative-output divergences for `UD-Q4_K_S`. Other `UD-` files and other

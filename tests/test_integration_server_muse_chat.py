@@ -138,8 +138,6 @@ def _post_15(body, reply=' to=user<|message|>ok'):
         ({'reasoning_effort': 'max'}, '512'),
         ({'chat_template_kwargs': {'reasoning_effort': 'medium'}}, '32'),
         ({'chat_template_kwargs': {'reasoning_strength': 'low'}}, '8'),
-        ({'reasoning_effort': 'high',
-          'chat_template_kwargs': {'reasoning_strength': 'low'}}, '256'),
     ],
 )
 def test_muse_15_reasoning_effort_controls(body, expected_strength):
@@ -158,8 +156,8 @@ def test_muse_15_reasoning_effort_controls(body, expected_strength):
         ({'reasoning_effort': 'none'}, 'reasoning_effort'),
         ({'reasoning_effort': 'off'}, 'reasoning_effort'),
         ({'enable_thinking': False}, 'enable_thinking'),
-        ({'chat_template_kwargs': {'enable_thinking': False}}, 'enable_thinking'),
-        ({'thinking': {'type': 'disabled'}}, 'enable_thinking'),
+        ({'chat_template_kwargs': {'enable_thinking': False}}, 'chat_template_kwargs.enable_thinking'),
+        ({'thinking': {'type': 'disabled'}}, 'thinking.type'),
         ({'reasoning_effort': 'bogus'}, 'reasoning_effort'),
         ({'chat_template_kwargs': {'reasoning_strength': 'bogus'}},
          'chat_template_kwargs.reasoning_strength'),
@@ -170,6 +168,52 @@ def test_muse_15_unsupported_reasoning_controls_are_400(body, param):
     assert response.status_code == 400, response.text
     error = response.json()['error']
     assert error['type'] == 'invalid_request_error' and error['param'] == param
+    assert not hasattr(engine, 'prompt')
+
+
+def test_muse_15_rejects_explicit_budget_fields():
+    engine, response = _post_15({'hard_think_cap': 12})
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['param'] == 'hard_think_cap'
+    assert 'thinking-budget' in error['message']
+
+
+def test_muse_15_reports_resolved_level_and_reasoning_usage():
+    reply = ' to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>ok'
+    engine, response = _post_15({'reasoning_effort': 'minimal'}, reply=reply)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['hipengine']['reasoning_controls'] == {
+        'enabled': True,
+        'requested_effort': 'minimal',
+        'resolved_level': 'low',
+        'rounded': True,
+    }
+    assert body['usage']['reasoning_tokens'] == 1
+    assert body['usage']['completion_tokens_details']['reasoning_tokens'] == 1
+
+    engine, response = _post_15(
+        {'chat_template_kwargs': {'reasoning_strength': '8'}},
+        reply=reply,
+    )
+    assert response.status_code == 200, response.text
+    metadata = response.json()['hipengine']['reasoning_controls']
+    assert metadata['requested_effort'] == '8'
+    assert metadata['resolved_level'] == 'low'
+    assert 'rounded' not in metadata
+
+
+def test_muse_15_conflicting_reasoning_controls_are_400():
+    engine, response = _post_15({
+        'reasoning_effort': 'high',
+        'chat_template_kwargs': {'reasoning_strength': 'low'},
+    })
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error'
+    assert error['param'] in {'reasoning_effort', 'chat_template_kwargs.reasoning_strength'}
+    assert 'conflicting reasoning controls' in error['message']
     assert not hasattr(engine, 'prompt')
 
 

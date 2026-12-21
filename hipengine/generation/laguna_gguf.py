@@ -216,18 +216,28 @@ class LagunaGGUFGenerator:
             skip_special=bool(skip_special),
         )
 
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        spec = parse_template_reasoning_spec(getattr(self.tokenizer, "chat_template", ""))
+        return spec or ReasoningControlSpec(
+            native_levels=(), supports_off=True, default_enabled=True
+        )
+
     def render_chat_prompt(
         self,
         messages: Sequence[Any],
         *,
         tools: Sequence[Any] | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
         add_generation_prompt: bool = True,
     ) -> str:
         return render_poolside_v1_chat(
             messages,
             tools=tools,
-            enable_thinking=bool(enable_thinking),
+            enable_thinking=enable_thinking,
             add_generation_prompt=bool(add_generation_prompt),
         )
 
