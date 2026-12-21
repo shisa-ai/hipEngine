@@ -107,6 +107,32 @@ class DFlash2NativeDrafter:
     # DFlash2 attends bidirectionally within the block; DSpine overrides to True
     # for its block-causal attention.
     _attention_is_causal = False
+    # Host-upload and context-append chunk. Sliding-window drafters compact
+    # their resident context in disjoint spans of this size; the logical
+    # context (ctx_len) remains absolute.
+    _APPEND_CHUNK = 1024
+
+    @staticmethod
+    def kv_capacity(context: int, window: int, chunk: int, block: int) -> int:
+        """Physical context rows for a sliding-window drafter.
+
+        A ring needs two disjoint spans of ``window + chunk`` rows for an
+        in-place device memcpy compaction plus ``max(chunk, block)`` headroom.
+        Non-sliding drafters keep the full context.
+        """
+        context = int(context)
+        if window <= 0:
+            return context
+        return min(context, 2 * (int(window) + int(chunk)) + max(int(chunk), int(block)))
+
+    @classmethod
+    def _context_chunk_size(cls, context: int, block: int) -> int:
+        context = int(context)
+        block = int(block)
+        return min(
+            context,
+            max(block, min(cls._APPEND_CHUNK, max(1, context // 4))),
+        )
 
     def __init__(
         self,
@@ -139,6 +165,13 @@ class DFlash2NativeDrafter:
         self.rope_theta = float(config.rope_theta)
         self.eps = float(config.rms_norm_eps)
         self.max_context_len = int(max_context_len)
+        if self.max_context_len < 1:
+            raise ValueError("DFlash2 drafter max_context_len must be positive")
+        self._context_chunk = self._context_chunk_size(self.max_context_len, self.block_size)
+        self._kv_capacity = self.kv_capacity(
+            self.max_context_len, self.sliding_window, self._context_chunk, self.block_size,
+        )
+        self._kv_start = 0
         self.vocab_size = int(config.vocab_size)
         self._lib2 = build_dflash2(load=True)
         self._lib1 = build_dflash_drafter(load=True)
@@ -222,7 +255,9 @@ class DFlash2NativeDrafter:
         self.k_block = _buf(self.block_size * self.kv_features * 4)
         self.v_block = _buf(self.block_size * self.kv_features * 2)
         # Contiguous context+block attention buffers (window + block rows).
-        self.attn_rows = self.sliding_window + self.block_size
+        self.attn_rows = (
+            self.sliding_window if self.sliding_window > 0 else self.max_context_len
+        ) + self.block_size
         self.k_cat = _buf(self.attn_rows * self.kv_features * 4)
         self.v_cat = _buf(self.attn_rows * self.kv_features * 2)
         self.qpos = _buf(self.block_size * 4)
@@ -236,11 +271,12 @@ class DFlash2NativeDrafter:
         self.selector_scores = _buf(self.block_size * self.selector_top_k * 4)
         self.anchor_buf = _buf(4)
 
-        # Projected-context + per-layer context K/V caches (append-only).
-        self.projected_ctx = _buf(self.max_context_len * self.hidden_size * 2)
-        self.ctx_k = [_buf(self.max_context_len * self.kv_features * 4) for _ in range(self.num_layers)]
-        self.ctx_v = [_buf(self.max_context_len * self.kv_features * 2) for _ in range(self.num_layers)]
-        self.ctx_kpos = _buf(self.max_context_len * 4)
+        # Projected-context + per-layer context K/V caches. Sliding-window
+        # drafters keep only the resident window; positions stay absolute.
+        self.projected_ctx = _buf(self._context_chunk * self.hidden_size * 2)
+        self.ctx_k = [_buf(self._kv_capacity * self.kv_features * 4) for _ in range(self.num_layers)]
+        self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
+        self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
 
     def close(self) -> None:
@@ -384,9 +420,54 @@ class DFlash2NativeDrafter:
 
     # -- projected-context cache -------------------------------------------
 
-    def _append_ctx_kv(self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int) -> None:
-        """Project+rotate+store per-layer context K (f32) and V (bf16) for the
-        given projected rows, appending at ``self.ctx_len``."""
+    def _reserve(self, rows: int) -> int:
+        """Return the physical append offset; compact evicted rows first."""
+        held = self.ctx_len - self._kv_start
+        if held + rows <= self._kv_capacity:
+            return held
+        if self.sliding_window <= 0:
+            raise ValueError("projected-context append exceeds native drafter capacity")
+        keep = min(held, self.sliding_window + self._context_chunk)
+        if held < 2 * keep or keep + rows > self._kv_capacity:
+            raise ValueError("DFlash2 draft KV compaction would overlap live rows")
+        k_row = self.kv_features * 4
+        v_row = self.kv_features * 2
+        src = (held - keep) * k_row
+        vsrc = (held - keep) * v_row
+        for layer in range(self.num_layers):
+            k = self.ctx_k[layer]
+            v = self.ctx_v[layer]
+            self.runtime.memcpy(k.ptr, k.ptr + src, keep * k_row, HipMemcpyKind.DEVICE_TO_DEVICE)
+            self.runtime.memcpy(v.ptr, v.ptr + vsrc, keep * v_row, HipMemcpyKind.DEVICE_TO_DEVICE)
+        self._kv_start = self.ctx_len - keep
+        return keep
+
+    def reset_context(self) -> None:
+        """Clear the logical context and any compacted physical start."""
+        self.ctx_len = 0
+        self._kv_start = 0
+
+    def can_resume(self, length: int) -> bool:
+        length = int(length)
+        return 0 <= length <= self.ctx_len and (
+            not length or not self._kv_start
+            or length >= self._kv_start + self.sliding_window
+        )
+
+    def truncate(self, length: int) -> None:
+        length = int(length)
+        if not 0 <= length <= self.ctx_len:
+            raise ValueError("DFlash2 draft truncate must move backward")
+        if not self.can_resume(length):
+            raise ValueError("DFlash2 draft prefix needs evicted KV rows")
+        if not length:
+            self._kv_start = 0
+        self.ctx_len = length
+
+    def _write_ctx_kv(
+        self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int, physical_base: int,
+    ) -> None:
+        """Project+rotate+store one bounded chunk of context K/V at ``physical_base``."""
         self._h2d(self.ctx_kpos, positions_i32)
         kpos_ptr = self.ctx_kpos.ptr
         for layer in range(self.num_layers):
@@ -411,13 +492,39 @@ class DFlash2NativeDrafter:
                     rows, self.num_kv_heads, self.head_dim, self.head_dim,
                     self._rope_max, eps=self.eps, library=self._lib1, runtime=self.runtime,
                 )
-                k_dst = self.ctx_k[layer].ptr + self.ctx_len * self.kv_features * 4
-                v_dst = self.ctx_v[layer].ptr + self.ctx_len * self.kv_features * 2
+                k_dst = self.ctx_k[layer].ptr + physical_base * self.kv_features * 4
+                v_dst = self.ctx_v[layer].ptr + physical_base * self.kv_features * 2
                 self._d2d(k_dst, k_rot.ptr, rows * self.kv_features * 4)
                 self._d2d(v_dst, v_proj_out.ptr, rows * self.kv_features * 2)
             finally:
                 for buf in (k_proj_out, v_proj_out, k_rot):
                     free(buf, runtime=self.runtime)
+
+    def _append_ctx_kv(self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int) -> None:
+        """Project+rotate+store per-layer context K/V for projected rows.
+
+        Rows are appended in bounded chunks so sliding-window drafters can
+        compact between chunks while keeping absolute positions and ctx_len.
+        """
+        rows = int(rows)
+        if rows < 0:
+            raise ValueError("projected-context rows must be non-negative")
+        if rows == 0:
+            return
+        if self.ctx_len + rows > self.max_context_len:
+            raise ValueError("projected-context append exceeds native drafter capacity")
+        positions_i32 = np.asarray(positions_i32, dtype=np.int32)
+        if positions_i32.ndim != 1 or positions_i32.shape[0] < rows:
+            raise ValueError("positions must cover every projected row")
+        chunk = self._context_chunk
+        for offset in range(0, rows, chunk):
+            take = min(chunk, rows - offset)
+            base = self._reserve(take)
+            self._write_ctx_kv(
+                int(proj_src_ptr) + offset * self.hidden_size * 2,
+                positions_i32[offset:offset + take], take, base,
+            )
+            self.ctx_len += take
 
     def reset_projected_context(self, projected_bf16: np.ndarray) -> None:
         """Seed the projected-context cache with the full prompt (bf16 rows) and
@@ -425,11 +532,15 @@ class DFlash2NativeDrafter:
         rows = int(projected_bf16.shape[0])
         if rows > self.max_context_len:
             raise ValueError("prompt projected rows exceed native drafter context capacity")
-        self._h2d(self.projected_ctx, projected_bf16)
-        self.ctx_len = 0
+        self.reset_context()
         positions_i32 = np.arange(rows, dtype=np.int32)
-        self._append_ctx_kv(self.projected_ctx.ptr, positions_i32, rows)
-        self.ctx_len = rows
+        chunk = self._context_chunk
+        for offset in range(0, rows, chunk):
+            take = min(chunk, rows - offset)
+            self._h2d(self.projected_ctx, np.ascontiguousarray(projected_bf16[offset:offset + take]))
+            self._append_ctx_kv(
+                self.projected_ctx.ptr, positions_i32[offset:offset + take], take,
+            )
 
     def append_projected_rows(self, projected_bf16: np.ndarray, positions: np.ndarray) -> None:
         """Append accepted rows' projected hidden and per-layer rotated K/V."""
@@ -438,11 +549,32 @@ class DFlash2NativeDrafter:
             return
         if self.ctx_len + rows > self.max_context_len:
             raise ValueError("projected-context append exceeds native drafter capacity")
-        proj_dst_ptr = self.projected_ctx.ptr + self.ctx_len * self.hidden_size * 2
-        self._staged_h2d(proj_dst_ptr, projected_bf16)
-        positions_i32 = positions.astype(np.int32)
-        self._append_ctx_kv(proj_dst_ptr, positions_i32, rows)
-        self.ctx_len += rows
+        positions_i32 = np.asarray(positions, dtype=np.int32)
+        if positions_i32.ndim != 1 or positions_i32.shape[0] < rows:
+            raise ValueError("positions must cover every projected row")
+        chunk = self._context_chunk
+        for offset in range(0, rows, chunk):
+            take = min(chunk, rows - offset)
+            self._h2d(self.projected_ctx, np.ascontiguousarray(projected_bf16[offset:offset + take]))
+            self._append_ctx_kv(
+                self.projected_ctx.ptr, positions_i32[offset:offset + take], take,
+            )
+
+    def append_projected_rows_device(
+        self, proj_src_ptr: int, positions: np.ndarray, rows: int,
+    ) -> None:
+        """Append projected rows already staged in a device buffer."""
+        rows = int(rows)
+        if rows < 0:
+            raise ValueError("projected-context rows must be non-negative")
+        if rows == 0:
+            return
+        if self.ctx_len + rows > self.max_context_len:
+            raise ValueError("projected-context append exceeds native drafter capacity")
+        positions_i32 = np.asarray(positions, dtype=np.int32)
+        if positions_i32.ndim != 1 or positions_i32.shape[0] < rows:
+            raise ValueError("positions must cover every projected row")
+        self._append_ctx_kv(int(proj_src_ptr), positions_i32, rows)
 
     # -- attention ---------------------------------------------------------
 
@@ -493,10 +625,13 @@ class DFlash2NativeDrafter:
         window = self.sliding_window
         ctx_start = max(0, ctx - window)
         ctx_rows = ctx - ctx_start
+        physical_start = ctx_start - self._kv_start
+        if physical_start < 0:
+            raise ValueError("DFlash2 draft attention window is outside resident KV rows")
         k_bytes = self.kv_features * 4
         v_bytes = self.kv_features * 2
-        kctx_src = self.ctx_k[layer].ptr + ctx_start * k_bytes
-        vctx_src = self.ctx_v[layer].ptr + ctx_start * v_bytes
+        kctx_src = self.ctx_k[layer].ptr + physical_start * k_bytes
+        vctx_src = self.ctx_v[layer].ptr + physical_start * v_bytes
         self._d2d(self.k_cat.ptr, kctx_src, ctx_rows * k_bytes)
         self._d2d(self.k_cat.ptr + ctx_rows * k_bytes, self.k_block.ptr, bs * k_bytes)
         self._d2d(self.v_cat.ptr, vctx_src, ctx_rows * v_bytes)

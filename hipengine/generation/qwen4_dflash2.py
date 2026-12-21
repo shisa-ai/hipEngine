@@ -81,14 +81,22 @@ class Qwen4DFlash2Draft:
         return self.model.ctx_len
 
     def reset(self):
-        self.model.ctx_len = 0
+        reset_context = getattr(self.model, "reset_context", None)
+        if callable(reset_context):
+            reset_context()
+        else:
+            self.model.ctx_len = 0
         self.captured.clear()
 
     def snapshot(self):
         return SimpleNamespace(position=self.position)
 
     def restore(self, snapshot):
-        self.model.ctx_len = snapshot.position
+        truncate = getattr(self.model, "truncate", None)
+        if callable(truncate):
+            truncate(snapshot.position)
+        else:
+            self.model.ctx_len = snapshot.position
         self.captured.clear()
 
     def capture(self, layer, ptr, rows, stream):
@@ -112,15 +120,15 @@ class Qwen4DFlash2Draft:
             dflash_dense_bf16_to_bf16_wmma, dflash_rmsnorm_bf16,
         )
         m = self.model
-        dst = m.projected_ctx.ptr + self.position * 2048 * 2
         dspine_concat_taps([self.buffers[i].ptr for i in self.layers], self.concat.ptr,
                            rows, 2048, runtime=self.runtime)
         dflash_dense_bf16_to_bf16_wmma(self.concat.ptr, m._w('fc.weight'), self.fc.ptr,
                                        rows, 2048 * len(self.layers), 2048,
                                        library=m._lib1, runtime=self.runtime)
-        dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), dst, rows, 2048,
+        dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), self.concat.ptr, rows, 2048,
                              eps=m.eps, library=m._lib1, runtime=self.runtime)
-        m._append_ctx_kv(dst, self.positions[self.position:self.position + rows], rows)
+        m.append_projected_rows_device(
+            self.concat.ptr, self.positions[self.position:self.position + rows], rows)
 
     def trim(self, position):
         rows = position - self.position

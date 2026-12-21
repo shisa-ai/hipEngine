@@ -190,6 +190,115 @@ def test_dflash2_native_forward_bf16_tolerance(_runtime):
     assert err.max() <= 0.20 * ref_max, f"max abs err {err.max():.3f} vs 0.20*rmax {0.20*ref_max:.3f}"
 
 
+def _make_small_config() -> object:
+    from hipengine.speculative.dflash2_drafter import DFlashDraftConfig
+
+    return DFlashDraftConfig(
+        architecture="qwen3mtp-dflash2",
+        block_size=4,
+        mask_token_id=7,
+        target_layer_ids=(0, 1),
+        num_target_layers=2,
+        hidden_size=256,
+        target_hidden_size=256,
+        target_hidden_concat_size=512,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        rope_theta=1e7,
+        vocab_size=128,
+        dtype="bfloat16",
+        layer_types=("sliding_attention",) * 2,
+        rms_norm_eps=1e-6,
+        sliding_windows=(4,) * 2,
+        causal=False,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=16,
+        selector_top_k=4,
+    )
+
+
+def _make_small_weights(rng: np.random.default_rng) -> dict[str, np.ndarray]:
+    hidden, inter, vocab = 256, 512, 128
+    conv_proj = 2 * 2 * (hidden // 16)
+    w: dict[str, np.ndarray] = {
+        "fc.weight": rng.standard_normal((hidden, 2 * hidden), dtype=np.float32) * 0.02,
+        "hidden_norm.weight": rng.standard_normal((hidden,), dtype=np.float32),
+        "norm.weight": rng.standard_normal((hidden,), dtype=np.float32),
+        "candidate_selector.predecessor_codebook": rng.standard_normal((vocab, 16), dtype=np.float32) * 0.05,
+        "candidate_selector.successor_codebook": rng.standard_normal((vocab, 16), dtype=np.float32) * 0.05,
+        "candidate_selector.hidden_projection.weight": rng.standard_normal((16, hidden), dtype=np.float32) * 0.02,
+        "output_head.weight": rng.standard_normal((vocab, hidden), dtype=np.float32) * 0.02,
+    }
+    for layer in range(2):
+        p = f"layers.{layer}"
+        w.update({
+            f"{p}.input_layernorm.weight": rng.standard_normal((hidden,), dtype=np.float32),
+            f"{p}.post_attention_layernorm.weight": rng.standard_normal((hidden,), dtype=np.float32),
+            f"{p}.self_attn.q_proj.weight": rng.standard_normal((256, hidden), dtype=np.float32) * 0.02,
+            f"{p}.self_attn.k_proj.weight": rng.standard_normal((128, hidden), dtype=np.float32) * 0.02,
+            f"{p}.self_attn.v_proj.weight": rng.standard_normal((128, hidden), dtype=np.float32) * 0.02,
+            f"{p}.self_attn.o_proj.weight": rng.standard_normal((hidden, 256), dtype=np.float32) * 0.02,
+            f"{p}.self_attn.q_norm.weight": rng.standard_normal((64,), dtype=np.float32),
+            f"{p}.self_attn.k_norm.weight": rng.standard_normal((64,), dtype=np.float32),
+            f"{p}.attention_conv.base_kernel": rng.standard_normal((2, 2, hidden), dtype=np.float32) * 0.1,
+            f"{p}.attention_conv.kernel_projection.weight": rng.standard_normal((conv_proj, hidden), dtype=np.float32) * 0.02,
+            f"{p}.mlp.gate_proj.weight": rng.standard_normal((inter, hidden), dtype=np.float32) * 0.02,
+            f"{p}.mlp.up_proj.weight": rng.standard_normal((inter, hidden), dtype=np.float32) * 0.02,
+            f"{p}.mlp.down_proj.weight": rng.standard_normal((hidden, inter), dtype=np.float32) * 0.02,
+            f"{p}.mlp_conv.base_kernel": rng.standard_normal((2, 2, hidden), dtype=np.float32) * 0.1,
+            f"{p}.mlp_conv.kernel_projection.weight": rng.standard_normal((conv_proj, hidden), dtype=np.float32) * 0.02,
+        })
+    return w
+
+
+def test_dflash2_native_sliding_window_ring_matches_full_context(_runtime, monkeypatch):
+    """A compacted windowed draft KV produces the full-context draft rows."""
+    from hipengine.speculative.dflash2_drafter import DFlash2NumpyDrafter
+    from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
+
+    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
+    rng = np.random.default_rng(4040)
+    config = _make_small_config()
+    weights = _make_small_weights(rng)
+    taps = rng.standard_normal((90, 512), dtype=np.float32) * 0.02
+    appended = rng.standard_normal((40, 512), dtype=np.float32) * 0.02
+    noise = rng.standard_normal((4, 256), dtype=np.float32) * 0.02
+    positions = np.arange(134, dtype=np.int64)
+    npd = DFlash2NumpyDrafter(config, weights)
+    projected = npd.project_target_hidden(taps[None])[0]
+    projected_appended = npd.project_target_hidden(appended[None])[0]
+
+    original = DFlash2NativeDrafter.kv_capacity
+    DFlash2NativeDrafter.kv_capacity = staticmethod(lambda context, window, chunk, block: context)
+    try:
+        with DFlash2NativeDrafter(config, weights, max_context_len=160) as full:
+            full.reset_projected_context(_to_bf16_bits(projected))
+            full.append_projected_rows(
+                _to_bf16_bits(projected_appended), np.arange(90, 130, dtype=np.int32))
+            full.runtime.device_synchronize()
+            ptr = full.forward(_to_bf16_bits(noise), positions)
+            full.runtime.device_synchronize()
+            expected = _from_bf16_bits(full._d2h(ptr, (3, 256), np.uint16))
+    finally:
+        DFlash2NativeDrafter.kv_capacity = staticmethod(original)
+
+    with DFlash2NativeDrafter(config, weights, max_context_len=160) as bounded:
+        assert bounded._kv_capacity == 128
+        bounded.reset_projected_context(_to_bf16_bits(projected))
+        bounded.append_projected_rows(
+            _to_bf16_bits(projected_appended), np.arange(90, 130, dtype=np.int32))
+        bounded.runtime.device_synchronize()
+        assert bounded.ctx_len == 130 and bounded._kv_start > 0
+        ptr = bounded.forward(_to_bf16_bits(noise), positions)
+        bounded.runtime.device_synchronize()
+        got = _from_bf16_bits(bounded._d2h(ptr, (3, 256), np.uint16))
+    assert np.array_equal(got, expected)
+
+
 def test_dflash2_native_forward_select_matches_numpy(_runtime):
     """Native forward + select produces the same greedy draft tokens as the
     numpy propose path (the D2b composite wiring contract)."""

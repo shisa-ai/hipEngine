@@ -39,6 +39,22 @@ def test_registry():
                                         backend='hip_gfx1100', quant=QWEN4_35B_A3B_QUANT)
 
 
+def test_reset_and_restore_use_bounded_draft_context():
+    draft = object.__new__(Qwen4DFlash2Draft)
+    calls = []
+    draft.model = SimpleNamespace(
+        ctx_len=20,
+        reset_context=lambda: calls.append('reset'),
+        truncate=lambda position: calls.append(('truncate', position)),
+    )
+    draft.captured = {0: 1}
+    draft.reset()
+    assert calls == ['reset'] and not draft.captured
+    draft.captured = {0: 1}
+    draft.restore(SimpleNamespace(position=13))
+    assert calls == ['reset', ('truncate', 13)] and not draft.captured
+
+
 @pytest.mark.parametrize('accepted', [1, 2, 4])
 def test_commit_and_cancel(accepted):
     draft = object.__new__(Qwen4DFlash2Draft)
