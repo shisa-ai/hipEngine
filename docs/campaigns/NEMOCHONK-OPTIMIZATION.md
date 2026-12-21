@@ -48,7 +48,7 @@ until its acceptance evidence is recorded.
 | P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen with G32 Q5 coarse table landed default-on; Q4 coarse rejected (survivor explosion); two-stage/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; scalar 8-token chunked WY/UT rejected (56.5 vs 17.3 ms/layer); WMMA WY/UT or fused scan remains |
-| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; 4096 prefill panel MoE ~501 ms; XOR-swizzled tiles, pre-gather and scale planes remain |
+| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + 128-thread W1 / 384-thread W2 panels landed; 4096 prefill panel MoE ~501 ms; XOR-swizzled tiles, pre-gather and scale planes remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products, rows_tile=128 and 16384 chunk landed; remaining: projection mapping and operator coverage |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
 | P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange + sparse-attention Q fragment hoist + Bc=128 register-K WMMA sparse attention landed; long-context 32K qualification and remaining attention/indexer items |
@@ -972,9 +972,13 @@ fallback registered and fast enough for bisection.
 
 **Status:** partial. Panel W1/W2 BN384 block384 kernels, activation LUT, W2
 strip-major repack and W1/W2 combined panel launches landed; current 4096
-prefill panel MoE is ~501 ms. XOR-swizzled tiles, tile-shape selection,
-pre-gather, scale planes and further gather work remain. **Depends on:** P0-4
-or independent; profile first.
+prefill panel MoE is ~501 ms. 2026-12-21: moved W1 to a 128-thread/128-column
+single-stage 16 KiB LDS panel (W2 remains 384-thread double-buffered; 128-thread
+W2 was slower): local W1 microbench 10.65 -> 10.05 ms at 4096 routes and
+34.82 -> 32.58 ms at 16K; real prefill median-of-3 512/4096/16384
+1725.6/2399.4/2408.0 -> 1768.2/2430.2/2426.6 tok/s. XOR-swizzled tiles,
+tile-shape selection, pre-gather, scale planes and further gather work remain.
+**Depends on:** P0-4 or independent; profile first.
 
 **Adopt.** faf's specialized XOR-swizzled WMMA tiles + Crucible's packed panel
 experts.
