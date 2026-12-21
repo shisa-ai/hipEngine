@@ -220,6 +220,8 @@ def _png_url():
         # A control token typed by the user stays escaped; only typed image
         # parts become native markers.
         ([('text', 'literal <|patch|> '), ('image',)], 'literal < |patch|> <|patch|>', 1),
+        ([('text', 'literal <'), ('text', '|patch|> '), ('image',), ('text', 'after')],
+         'literal < |patch|> <|patch|>after', 1),
     ],
 )
 def test_muse_15_image_parts_render_native_markers(parts, expected_user, images):

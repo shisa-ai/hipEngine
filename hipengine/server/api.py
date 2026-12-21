@@ -15053,14 +15053,23 @@ def _chat_media_placeholder_parts(message: Any) -> list[dict[str, str]]:
 
     content = message.get("content") if isinstance(message, Mapping) else getattr(message, "content", None)
     parts: list[dict[str, str]] = []
+    # Escape each run as a unit so adjacent fragments cannot form a marker
+    # after the template has escaped them separately.
+    text: list[str] = []
     for part in content or ():
         kind = str(part.get("type", ""))
         if kind == "text":
-            parts.append({"type": "text", "text": str(part.get("text", ""))})
-        elif kind in {"image_url", "input_image"}:
+            text.append(part["text"])
+            continue
+        if text:
+            parts.append({"type": "text", "text": "".join(text)})
+            text.clear()
+        if kind in {"image_url", "input_image"}:
             parts.append({"type": "image"})
         elif kind == "video_frames":
             parts.append({"type": "video"})
+    if text:
+        parts.append({"type": "text", "text": "".join(text)})
     return parts
 
 
