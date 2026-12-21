@@ -1388,6 +1388,20 @@ def _reasoning_controls_capability(
         model["chat_template_family"] = str(
             getattr(target, "chat_template_family", "qwen")
         )
+        # How off is enforced. A model whose native off value is only a hint
+        # declares reasoning_off_suppress_markers; the engine then also
+        # suppresses those tokens, and the native value alone is not trusted.
+        suppress = tuple(getattr(target, "reasoning_off_suppress_markers", ()) or ())
+        if not spec.supports_off:
+            model["off_mechanism"] = None
+            model["native_off_guaranteed"] = None
+        elif suppress:
+            model["off_mechanism"] = "template_and_token_suppression"
+            model["native_off_guaranteed"] = False
+            model["off_suppressed_markers"] = list(suppress)
+        else:
+            model["off_mechanism"] = "template"
+            model["native_off_guaranteed"] = True
         payload["model"] = model
     return payload
 

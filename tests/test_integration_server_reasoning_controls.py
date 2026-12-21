@@ -393,6 +393,25 @@ def test_capabilities_publish_per_model_controls():
     assert model["standard_resolution"]["max"] == "xhigh"
     assert model["standard_resolution"]["off"] == "off"
     assert model["supports_thinking_budget"] is True
+    assert model["off_mechanism"] == "template"
+    assert model["native_off_guaranteed"] is True
+
+
+@pytest.mark.parametrize(
+    ("make_target", "mechanism", "guaranteed"),
+    [
+        (lambda: _inkling2_target(), "template_and_token_suppression", False),
+        (lambda: _nemochonk_target(), None, None),
+    ],
+)
+def test_capabilities_report_how_off_is_enforced(make_target, mechanism, guaranteed):
+    engine = RecordingEngine(make_target())
+    config = ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    with TestClient(create_app(config, llm=engine)) as client:
+        model = client.get("/v1/hipengine/capabilities").json()["features"]["reasoning_controls"]["model"]
+    assert model["off_mechanism"] == mechanism
+    assert model["native_off_guaranteed"] is guaranteed
 
 
 def test_reasoning_usage_is_reported_and_stream_metadata_is_present():

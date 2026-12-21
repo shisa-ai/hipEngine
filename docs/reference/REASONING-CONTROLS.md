@@ -227,6 +227,12 @@ non-streaming responses and on usage-bearing streams, not only for tool calls.
 - `supports_off`, `off_value`, and `default`
 - `binary`, `numeric_strengths`, and `system_override`
 - `supports_thinking_budget` and `chat_template_family`
+- `off_mechanism`: `template` (the native off value alone gives no
+  reasoning), `template_and_token_suppression` (the native value is only a
+  hint, so the engine also suppresses `off_suppressed_markers`; Inkling 2), or
+  `null` when off is unsupported. `native_off_guaranteed` is `false` for the
+  suppression case, so a client comparing reasoning modes knows off is partly
+  engine-enforced.
 
 The surrounding `features.reasoning_controls` block keeps the server-wide field
 list, token-budget policy, and tokenizer-backed enforcement flags.
