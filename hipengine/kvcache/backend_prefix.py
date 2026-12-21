@@ -177,6 +177,8 @@ class BackendRadixCache:
         self._expired_evictions = 0
         self._pressure_evictions = 0
         self._quota_evictions = 0
+        self._partial_evictions = 0
+        self._partial_evicted_pages = 0
         self._lock = threading.RLock()
         self._cache_owner_id = f"prefix-cache:{self.spec.fingerprint}"
 
@@ -359,10 +361,22 @@ class BackendRadixCache:
             raise ValueError("required_free_pages must be non-negative")
         with self._lock:
             before = self.pool.free_pages
-            for key in self._lru_keys():
-                if self.pool.free_pages >= target:
+            while self.pool.free_pages < target:
+                keys = self._lru_keys()
+                if not keys:
                     break
-                self._evict_key(key, reason="pressure")
+                key = keys[0]
+                snapshot = self._snapshots[key]
+                shortfall = target - self.pool.free_pages
+                page_count = len(snapshot.page_ids)
+                if page_count > 1 and shortfall < page_count:
+                    self._partial_evict_key(
+                        key,
+                        keep_pages=page_count - shortfall,
+                        reason="pressure",
+                    )
+                else:
+                    self._evict_key(key, reason="pressure")
             return self.pool.free_pages - before
 
     def snapshot(self) -> dict[str, Any]:
@@ -383,6 +397,8 @@ class BackendRadixCache:
                 "stale_misses": self._stale_misses,
                 "expired_evictions": self._expired_evictions,
                 "pressure_evictions": self._pressure_evictions,
+                "partial_evictions": self._partial_evictions,
+                "partial_evicted_pages": self._partial_evicted_pages,
                 "quota_evictions": self._quota_evictions,
                 "snapshots": [
                     {
@@ -445,6 +461,84 @@ class BackendRadixCache:
             for page_id in snapshot.page_ids
             if self.pool.page(page_id).cache_references == 0
         )
+        self._release_uncached_pages(
+            uncached_pages,
+            transfer_prefix=f"cache-evict-transfer:{snapshot.snapshot_id}",
+            release_operation_id=f"cache-evict-release:{snapshot.snapshot_id}",
+        )
+        if reason == "expired":
+            self._expired_evictions += 1
+        elif reason == "pressure":
+            self._pressure_evictions += 1
+        elif reason in {"global_quota", "tenant_quota"}:
+            self._quota_evictions += 1
+
+    def _partial_evict_key(
+        self,
+        key: tuple[str, tuple[int, ...]],
+        *,
+        keep_pages: int,
+        reason: str,
+    ) -> int:
+        snapshot = self._snapshots.get(key)
+        if snapshot is None:
+            return 0
+        page_count = len(snapshot.page_ids)
+        if not 0 < int(keep_pages) < page_count:
+            raise ValueError("partial eviction must keep a non-empty strict prefix")
+        prefix_pages = snapshot.page_ids[: int(keep_pages)]
+        tail_pages = snapshot.page_ids[int(keep_pages) :]
+        prefix_tokens = snapshot.matched_tokens[: int(keep_pages) * self.block_size]
+        prefix_key = (snapshot.scope_fingerprint, prefix_tokens)
+        existing = self._snapshots.get(prefix_key)
+        if existing is not None and existing.page_ids != prefix_pages:
+            raise ValueError("partial eviction prefix conflicts with cached snapshot pages")
+        radix = self._radices[snapshot.scope_fingerprint]
+        radix.split_entry(snapshot.matched_tokens, prefix_tokens, prefix_pages)
+        del self._snapshots[key]
+        if existing is not None:
+            # A shorter nested snapshot already owns the prefix pages; drop the
+            # longer snapshot's duplicate references and keep that entry.
+            self.pool.release_cache(snapshot.page_ids)
+            released_pages = snapshot.page_ids
+        else:
+            self.pool.release_cache(tail_pages)
+            partial = replace(
+                snapshot,
+                snapshot_id=f"snapshot:{self._next_snapshot_id}",
+                matched_tokens=prefix_tokens,
+                page_ids=prefix_pages,
+            )
+            self._next_snapshot_id += 1
+            self._snapshots[prefix_key] = partial
+            released_pages = tail_pages
+        uncached_pages = tuple(
+            page_id
+            for page_id in released_pages
+            if self.pool.page(page_id).cache_references == 0
+        )
+        self._release_uncached_pages(
+            uncached_pages,
+            transfer_prefix=f"cache-partial-evict-transfer:{snapshot.snapshot_id}",
+            release_operation_id=f"cache-partial-evict-release:{snapshot.snapshot_id}",
+        )
+        self._partial_evictions += 1
+        self._partial_evicted_pages += len(tail_pages)
+        if reason == "pressure":
+            self._pressure_evictions += 1
+        elif reason == "expired":
+            self._expired_evictions += 1
+        elif reason in {"global_quota", "tenant_quota"}:
+            self._quota_evictions += 1
+        return len(uncached_pages)
+
+    def _release_uncached_pages(
+        self,
+        uncached_pages: tuple[int, ...],
+        *,
+        transfer_prefix: str,
+        release_operation_id: str,
+    ) -> None:
         by_destination: dict[str, list[int]] = {}
         unowned: list[int] = []
         for page_id in uncached_pages:
@@ -460,16 +554,16 @@ class BackendRadixCache:
                 self._page_claims(
                     len(page_ids),
                     lifetime=ClaimLifetime.CACHE,
-                    claim_id=f"cache-evict-transfer:{snapshot.snapshot_id}",
+                    claim_id=f"{transfer_prefix}:{destination}",
                 ),
                 destination_lifetime=ClaimLifetime.LEASE,
-                operation_id=f"cache-evict-transfer:{snapshot.snapshot_id}:{destination}",
+                operation_id=f"{transfer_prefix}:{destination}",
             )
         if unowned:
             self.ledger.apply_delta(
                 self._cache_owner_id,
                 ResourceDelta(
-                    operation_id=f"cache-evict-release:{snapshot.snapshot_id}",
+                    operation_id=release_operation_id,
                     lease_id=self._cache_owner_id,
                     changes=tuple(
                         ResourceChange(pool_id, -len(unowned), ClaimLifetime.CACHE)
@@ -484,12 +578,6 @@ class BackendRadixCache:
                     self._cache_owner_id,
                     operation_id="cache-owner-empty",
                 )
-        if reason == "expired":
-            self._expired_evictions += 1
-        elif reason == "pressure":
-            self._pressure_evictions += 1
-        elif reason in {"global_quota", "tenant_quota"}:
-            self._quota_evictions += 1
 
     def _expire(self, now: float) -> None:
         for key, snapshot in tuple(self._snapshots.items()):

@@ -298,6 +298,59 @@ class RadixCache:
             node.block_ids = ()
         return _entry_state_from_node(token_tuple, node)
 
+    def split_entry(
+        self,
+        tokens: Iterable[int],
+        keep_tokens: Iterable[int],
+        keep_block_ids: Sequence[int],
+    ) -> PrefixCacheEntryState:
+        """Move a cache-owned entry boundary to a page-aligned prefix.
+
+        The tail entry loses cache ownership; the kept prefix node becomes the
+        cache-owned entry (or keeps its existing compatible ownership when a
+        shorter nested snapshot already covers the prefix).
+        """
+
+        token_tuple = tuple(int(token) for token in tokens)
+        keep_tuple = tuple(int(token) for token in keep_tokens)
+        block_tuple = tuple(int(block_id) for block_id in keep_block_ids)
+        if (
+            not token_tuple
+            or len(token_tuple) % self.block_size != 0
+            or not keep_tuple
+            or len(keep_tuple) % self.block_size != 0
+            or len(keep_tuple) >= len(token_tuple)
+            or token_tuple[: len(keep_tuple)] != keep_tuple
+        ):
+            raise ValueError("split prefix must be a non-empty page-aligned strict prefix")
+        if len(block_tuple) != len(keep_tuple) // self.block_size:
+            raise ValueError("split prefix block ids must cover the exact token boundary")
+        if any(block_id < 0 for block_id in block_tuple):
+            raise ValueError("block ids must be non-negative")
+        node = self._node_for_tokens(token_tuple)
+        if node is None or not node.cache_owned:
+            raise KeyError("no cache-owned prefix entry for tokens")
+        if node.block_ids[: len(block_tuple)] != block_tuple:
+            raise ValueError("live prefix cache entry has conflicting block ids")
+        prefix_node = self._root
+        for token in keep_tuple:
+            child = prefix_node.children.get(token)
+            if child is None:
+                child = _RadixNode()
+                prefix_node.children[token] = child
+            prefix_node = child
+        if prefix_node.live and prefix_node.block_ids != block_tuple:
+            raise ValueError("live prefix cache entry has conflicting block ids")
+        node.cache_owned = False
+        node.eviction_state = "resident" if node.owner_request_ids else "empty"
+        if not node.owner_request_ids:
+            node.block_ids = ()
+        if not prefix_node.block_ids:
+            prefix_node.block_ids = block_tuple
+        prefix_node.cache_owned = True
+        prefix_node.eviction_state = "resident"
+        return _entry_state_from_node(keep_tuple, prefix_node)
+
     def entry_state(self, tokens: Iterable[int]) -> PrefixCacheEntryState:
         """Return pointer-independent state for an exact live prefix entry."""
 

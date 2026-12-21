@@ -211,6 +211,28 @@ def test_radix_cache_retained_entry_survives_request_cancel_until_eviction() -> 
     assert cache.match([1, 2, 9]).hit is False
 
 
+def test_radix_cache_split_entry_keeps_prefix_and_clears_tail() -> None:
+    cache = RadixCache(block_size=2)
+    cache.insert(1, [1, 2, 3, 4, 5, 6], [10, 11, 12])
+    cache.retain_entry([1, 2, 3, 4, 5, 6], [10, 11, 12])
+    cache.cancel(1)
+
+    state = cache.split_entry([1, 2, 3, 4, 5, 6], [1, 2, 3, 4], [10, 11])
+    assert state.matched_tokens == (1, 2, 3, 4)
+    assert state.block_ids == (10, 11)
+    assert state.cache_owned is True
+    assert state.owner_request_ids == ()
+    match = cache.match([1, 2, 3, 4, 5, 6, 7])
+    assert match.hit is True
+    assert match.matched_tokens == (1, 2, 3, 4)
+    assert match.block_ids == (10, 11)
+    assert match.remaining_tokens == (5, 6, 7)
+    with pytest.raises(KeyError):
+        cache.entry_state([1, 2, 3, 4, 5, 6])
+    with pytest.raises(ValueError, match="page-aligned"):
+        cache.split_entry([1, 2, 3, 4], [1, 2, 3], [10])
+
+
 def test_radix_cache_entry_state_is_pointer_independent_kvtc_guardrail() -> None:
     cache = RadixCache(block_size=2)
     cache.insert(1, [1, 2, 3, 4], [10, 11])

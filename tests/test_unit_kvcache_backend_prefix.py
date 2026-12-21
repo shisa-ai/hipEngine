@@ -318,10 +318,159 @@ def test_pressure_evicts_cache_before_fit_aware_admission_rejects_live_work() ->
         max_new_tokens=1,
     )
     assert manager.plan_admission((pending,), max_items=1) == (2,)
-    assert cache.snapshot()["pressure_evictions"] == 1
-    assert cache.snapshot()["cached_pages"] == 0
+    stats = cache.snapshot()
+    assert stats["pressure_evictions"] == 1
+    assert stats["partial_evictions"] == 1
+    assert stats["partial_evicted_pages"] == 1
+    assert stats["cached_pages"] == 1
+    hit = cache.lookup(scope, (1, 2, 3, 4))
+    assert hit.hit and hit.snapshot is not None
+    assert hit.snapshot.matched_tokens == (1, 2)
+    assert hit.remaining_tokens == (3, 4)
     assert backend.has_request(2)
     manager.rollback_admission(pending)
+    assert backend.pool.free_pages == backend.pool.page_capacity - 1
+    cache.assert_conserved()
+
+
+def test_pressure_partial_tail_eviction_keeps_long_prefix_and_conserves_pages() -> None:
+    backend = _backend(pages=10, block_size=2, suffix="partial-tail")
+    scope = _scope(backend)
+    cache = _cache(backend, max_cached_pages=10)
+    _request, snapshot = _publish_and_reclaim(
+        cache,
+        scope,
+        backend,
+        1,
+        (1, 2, 3, 4, 5, 6, 7, 8),
+    )
+    assert snapshot is not None and len(snapshot.page_ids) == 4
+    assert backend.pool.free_pages == 6
+    assert cache.evict_for_pressure(7) == 1
+    assert backend.pool.free_pages == 7
+    stats = cache.snapshot()
+    assert stats["cached_pages"] == 3
+    assert stats["pressure_evictions"] == 1
+    assert stats["partial_evictions"] == 1
+    assert stats["partial_evicted_pages"] == 1
+    hit = cache.lookup(scope, (1, 2, 3, 4, 5, 6, 7, 8, 99))
+    assert hit.hit and hit.snapshot is not None
+    assert hit.snapshot.matched_tokens == (1, 2, 3, 4, 5, 6)
+    assert hit.snapshot.page_ids == snapshot.page_ids[:3]
+    assert hit.remaining_tokens == (7, 8, 99)
+    assert cache.evict(snapshot) is False
+    cache.assert_conserved()
+
+    assert cache.evict_for_pressure(8) == 1
+    assert cache.snapshot()["cached_pages"] == 2
+    assert cache.snapshot()["partial_evictions"] == 2
+    assert cache.evict_for_pressure(10) == 2
+    assert cache.snapshot()["cached_pages"] == 0
+    assert backend.pool.free_pages == 10
+    cache.assert_conserved()
+
+
+def test_pressure_partial_tail_eviction_preserves_long_prefix_under_small_shortfall() -> None:
+    block_size = 256
+    leaf_pages = 128
+    backend = _backend(pages=leaf_pages + 12, block_size=block_size, suffix="partial-32k")
+    scope = _scope(backend)
+    cache = _cache(backend, max_cached_pages=leaf_pages + 12)
+    tokens = tuple(range(leaf_pages * block_size))
+    _request, snapshot = _publish_and_reclaim(cache, scope, backend, 1, tokens)
+    assert snapshot is not None and len(snapshot.page_ids) == leaf_pages
+    assert backend.pool.free_pages == 12
+
+    # A 5-page (1,280-token) shortfall trims only those five pages off the 128-page
+    # leaf instead of dropping the whole 32,768-token conversation.
+    assert cache.evict_for_pressure(17) == 5
+    stats = cache.snapshot()
+    assert stats["partial_evictions"] == 1
+    assert stats["partial_evicted_pages"] == 5
+    assert stats["cached_pages"] == 123
+    assert backend.pool.free_pages == 17
+    hit = cache.lookup(scope, tokens + (999999,))
+    assert hit.hit and hit.snapshot is not None
+    assert hit.snapshot.matched_tokens == tokens[: 123 * block_size]
+    assert len(hit.snapshot.matched_tokens) == 31_488
+    assert hit.remaining_tokens == (*tokens[123 * block_size :], 999999)
+    cache.assert_conserved()
+
+
+def test_pressure_partial_tail_eviction_merges_into_shorter_nested_snapshot() -> None:
+    now = [1.0]
+    backend = _backend(pages=10, block_size=2, suffix="partial-merge")
+    scope = _scope(backend)
+    cache = _cache(backend, max_cached_pages=10, clock=lambda: now[0])
+    _request, shorter = _publish_and_reclaim(
+        cache,
+        scope,
+        backend,
+        1,
+        (1, 2, 3, 4),
+    )
+    assert shorter is not None
+    request, _claims, lease = _reserve(
+        backend,
+        2,
+        (1, 2, 3, 4, 5, 6),
+        prefix=shorter,
+    )
+    now[0] = 2.0
+    longer = cache.publish(scope, lease, request.prompt_tokens)
+    backend.reclaim(lease)
+    assert longer is not None and longer.page_ids[:2] == shorter.page_ids
+    now[0] = 3.0
+    assert cache.lookup(scope, (1, 2, 3, 4)).snapshot.snapshot_id == shorter.snapshot_id
+    assert backend.pool.free_pages == 7
+
+    # The longer snapshot is now the LRU victim; trimming its one-page tail
+    # lands on the existing shorter snapshot instead of duplicating that key.
+    assert cache.evict_for_pressure(8) == 1
+    stats = cache.snapshot()
+    assert stats["entries"] == 1
+    assert stats["cached_pages"] == 2
+    assert stats["partial_evictions"] == 1
+    hit = cache.lookup(scope, (1, 2, 3, 4, 5, 6))
+    assert hit.hit and hit.snapshot is not None
+    assert hit.snapshot.snapshot_id == shorter.snapshot_id
+    assert hit.snapshot.matched_tokens == (1, 2, 3, 4)
+    assert hit.remaining_tokens == (5, 6)
+    assert cache.evict(longer) is False
+    cache.assert_conserved()
+
+
+def test_partial_pressure_eviction_transfers_live_shared_ownership_without_leaks() -> None:
+    backend = _backend(pages=8, block_size=2, suffix="partial-shared")
+    scope = _scope(backend)
+    cache = _cache(backend, max_cached_pages=8)
+    _request, snapshot = _publish_and_reclaim(
+        cache,
+        scope,
+        backend,
+        1,
+        (1, 2, 3, 4),
+    )
+    assert snapshot is not None
+    hit = cache.lookup(scope, (1, 2, 3, 4, 5))
+    request, _claims, lease = _reserve(
+        backend,
+        2,
+        (1, 2, 3, 4, 5),
+        prefix=hit.snapshot,
+    )
+    assert request.request_id == 2
+    free_before = backend.pool.free_pages
+    # Shared pages remain active on the lease; pressure trims the tail and then
+    # releases the snapshot when active references prevent any page from
+    # becoming free, transferring cache ownership to the live lease.
+    cache.evict_for_pressure(free_before + 1)
+    stats = cache.snapshot()
+    assert stats["partial_evictions"] == 1
+    assert stats["pressure_evictions"] == 2
+    assert stats["cached_pages"] == 0
+    assert backend.ledger.owner_claims(lease.lease_id).units_by_pool()["kv.k_payload.pages"] == 4
+    backend.reclaim(lease)
     assert backend.pool.free_pages == backend.pool.page_capacity
     cache.assert_conserved()
 
