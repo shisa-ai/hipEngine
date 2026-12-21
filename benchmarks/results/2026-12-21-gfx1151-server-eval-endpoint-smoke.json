@@ -1,0 +1,79 @@
+{
+  "kind": "gfx1151_server_eval_endpoint_smoke",
+  "schema_version": 1,
+  "date": "2026-12-21",
+  "host": {
+    "hostname": "gfx1151",
+    "backend": "hip_gfx1151"
+  },
+  "model": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+  "served_model_name": "qwen38",
+  "command": "python3 -m hipengine.server --model /models/gguf/Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 --served-model-name qwen38 --port 18080 --metrics prometheus --no-startup-chat-smoke --no-startup-scratch-probe --max-context-tokens 1024 --ready-file /tmp/hipengine_eval_ready",
+  "request": {
+    "path": "/v1/hipengine/eval",
+    "items": [
+      {
+        "id": "paris",
+        "prompt_ids": [
+          760,
+          6511,
+          314,
+          9338,
+          369
+        ],
+        "gold_ids": [
+          11751,
+          13
+        ]
+      }
+    ],
+    "top_logprobs": 2
+  },
+  "response": {
+    "object": "hipengine.eval",
+    "model": "qwen38",
+    "kind": "hipengine_teacher_forced_eval",
+    "schema_version": 1,
+    "top_logprobs": 2,
+    "items": [
+      {
+        "id": "paris",
+        "prompt_tokens": 5,
+        "gold_tokens": 2,
+        "nll_mean": 0.34251772007557824,
+        "per_token_nll": [
+          0.39524727372880314,
+          0.28978816642235333
+        ],
+        "top1_matches": 2,
+        "top1_agreement": 1.0,
+        "finite": true
+      }
+    ],
+    "summary": {
+      "items": 1,
+      "gold_tokens": 2,
+      "nll_mean": 0.34251772007557824,
+      "perplexity": 1.4084893119781559,
+      "top1_matches": 2,
+      "top1_agreement": 1.0,
+      "finite": true
+    }
+  },
+  "other_endpoints": {
+    "/health": {
+      "status": 200,
+      "bytes": 60
+    },
+    "/ready": {
+      "status": 200,
+      "bytes": 5016,
+      "ready": true
+    },
+    "/metrics": {
+      "status": 200,
+      "bytes": 21215
+    }
+  },
+  "notes": "Single-request smoke with startup chat/scratch smoke disabled; HTTP endpoint through live EngineService; no concurrent traffic."
+}
