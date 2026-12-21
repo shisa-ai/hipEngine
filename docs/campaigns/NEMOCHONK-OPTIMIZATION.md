@@ -51,7 +51,7 @@ until its acceptance evidence is recorded.
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; 4096 prefill panel MoE ~501 ms; XOR-swizzled tiles, pre-gather and scale planes remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products, rows_tile=128 and 16384 chunk landed; remaining: projection mapping and operator coverage |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
-| P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange + sparse-attention Q fragment hoist landed; Bc=128 register-K WMMA attention remains |
+| P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange + sparse-attention Q fragment hoist + Bc=128 register-K WMMA sparse attention landed; long-context 32K qualification and remaining attention/indexer items |
 | P1-4 serving/cache/concurrency | open | Suffix index, disk cache, scheduler policies |
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
@@ -470,9 +470,9 @@ both **fewer bytes** and **more bytes/s**.
   logits.
 - **Attention/indexer:** hipEngine's dense FP8 WMMA attention is ~125 ms at
   4096 (~4%; 2026-12-19 dense MQA prefill entry in `benchmarks/EXPERIMENTS.md`);
-  faf's Bc=128 register-K
-  kernel and Crucible's WMMA-emulated FP8 panel indexer are faster and scale
-  better to long context.
+  the sparse path now uses a Bc=128 register-K WMMA kernel, while the dense
+  path and Crucible's WMMA-emulated FP8 panel indexer remain open for
+  long-context scaling.
 
 ### 4.3 MTP and serving
 
@@ -1085,7 +1085,13 @@ a 12-float lane stride with float4 loads/stores, reduced router top-k to
 warp-0 register selection (1.25 -> 1.13 ms/layer prefill), and hoisted the
 constant Q WMMA fragments out of the sparse attention batch loop (attention
 microbench 6.66 -> 6.16 ms/layer); combined prefill 4K/16K improved
-2361.2 -> 2393.8 / 2342.0 -> 2377.0 tok/s.
+2361.2 -> 2393.8 / 2342.0 -> 2377.0 tok/s. 2026-12-21: adapted faf's Bc=128
+register-K WMMA v2 sparse attention (FP16 operands matching the decoded FP8
+cache, padded Q/P LDS strides to remove bank conflicts); local sparse attention
+microbench (16384 tokens, topk 2048, 16 heads x 256 dim, gfx1151) median
+56.66 -> 45.56 ms, and full `tests/test_gpu_nemochonk.py` passed. Real-checkpoint
+prefill single run 4096/16384 = 2392/2485 tok/s; chunk equivalence at
+2048/4096/8184 passed (`--check chunk`).
 
 - Adopt faf's Bc=128 register-K WMMA v2 prefill (zero K LDS, direct register K
   with prefetch, streaming index loads, ≤24 KiB LDS, 2 workgroups/CU) and
