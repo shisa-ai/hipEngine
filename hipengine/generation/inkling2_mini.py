@@ -27,6 +27,13 @@ class Inkling2ReferenceGenerator:
     prefill_block_width = 1
     supports_thinking_budget = False
     chat_template_reasoning_effort = True
+    reasoning_parser_name = tool_parser_name = "inkling2_messages"
+
+    @property
+    def chat_tool_parser(self):
+        from hipengine.chat.inkling2 import Inkling2ChatParser
+
+        return Inkling2ChatParser()
 
     def _chat_template(self) -> str:
         cached = getattr(self, "_cached_chat_template", None)
@@ -95,7 +102,10 @@ class Inkling2ReferenceGenerator:
     def tokenize(self, text):
         return tuple(self.tokenizer.encode(text, add_special_tokens=False).ids)
 
-    def detokenize(self, token_ids, *, skip_special=True):
+    def detokenize(self, token_ids, *, skip_special=False):
+        # Chat parsing reads the message and content markers; see
+        # hipengine/chat/inkling2.py.  Callers that want plain text pass
+        # skip_special=True.
         return self.tokenizer.decode(list(token_ids), skip_special_tokens=skip_special)
 
     def count_tokens(self, text):

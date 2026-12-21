@@ -816,3 +816,38 @@ def test_json_forcing_is_skipped_inside_reasoning_without_phase_tracking():
         _laguna_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400, "enable_thinking": False}
     )
     assert _sampling(engine).json_object_close_forcing is True
+
+
+_INKLING2_REPLY = (
+    "<|message_model|><|content_thinking|>Capital of Australia: Canberra.<|end_message|>"
+    "<|message_model|><|content_text|>Canberra.<|end_message|><|content_model_end_sampling|>"
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_inkling2_thinking_channel_is_split_into_reasoning(stream):
+    # Live gfx1151 (Inkling-2-Mini UD-Q4_K_M): the channel markers were
+    # dropped and the thinking text was returned as content.
+    engine = RecordingEngine(_inkling2_target(), reply=_INKLING2_REPLY)
+    config = ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    body = {"model": "fake-model", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "capital of Australia?"}]}
+    if stream:
+        body.update(stream=True, stream_options={"include_usage": True})
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    if stream:
+        events = _stream_events(response)
+        reasoning = "".join(
+            (e["choices"][0]["delta"].get("reasoning_content") or "") for e in events if e.get("choices")
+        )
+        content = "".join(
+            (e["choices"][0]["delta"].get("content") or "") for e in events if e.get("choices")
+        )
+    else:
+        message = response.json()["choices"][0]["message"]
+        reasoning, content = message.get("reasoning_content") or "", message.get("content") or ""
+    assert reasoning == "Capital of Australia: Canberra."
+    assert content == "Canberra."

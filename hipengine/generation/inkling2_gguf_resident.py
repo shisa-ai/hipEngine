@@ -15,7 +15,7 @@ class _Row:
     request: object
     prompt: tuple[int, ...]
     sampling: RowSamplingState
-    decoder: DecodeStream = field(default_factory=lambda: DecodeStream(skip_special_tokens=True))
+    decoder: DecodeStream = field(default_factory=lambda: DecodeStream(skip_special_tokens=False))
     generated: list[int] = field(default_factory=list)
     published: str = ""
     submitted: int = 0
