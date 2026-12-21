@@ -17,7 +17,8 @@ Status by area (2026-12-22):
 | Inkling 2 Mini | Channel parsing (`c71c6f82f`), off by template plus token suppression (`5aa3699fa`), native message grammar for JSON, choice, regex and tools (`98d0ac6fa`, `acfde764f`). Speculative (DSpark) grammar is refused explicitly |
 | Muse 1.0 | Live mapping established as an engine-supported scale |
 | NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
-| Qwen3.8-27B, Flash-Next, Hy4, Gemma 4 | Live coverage outstanding (weights being fetched) |
+| Qwen3.8-27B | Live probe ✅ after the MTP JSON-forcing fix |
+| Flash-Next, Hy4, Gemma 4 | Live coverage outstanding (weights being fetched) |
 | Laguna | Excluded by the lead; the local artifact is Q8_0 |
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
@@ -509,10 +510,19 @@ from source or template, not measured.
 
 - **Template**: `low`, `medium`, `xhigh`; `high`→`xhigh`; default `xhigh`;
   `enable_thinking=false` pre-closes.
-- **Current behavior**: generic Qwen-style renderer; template never reached.
-- **Decided**: add a model-owned renderer from the embedded template, gated
-  on Tier A and Tier C; mapping as Flash-Next.
-- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+- **Live, 2026-12-22** (gfx1151, `Qwen3.8-27B-Q4_K_M.gguf` @`65ca473`,
+  `max_tokens` 2048): the capability report carries the template's levels and
+  template off. Default, `high` and `xhigh` give identical results; off gives
+  0 reasoning. Easy probe prompts reason briefly at every level; on the
+  held-out rate-limiter task completion grows `low` 1835 < `medium` 3508 <
+  `xhigh` 3738 tokens.
+- **Fixed**: the automatic MTP route relaxed the thinking budget, and with it
+  the phase tracker that keeps JSON-object forcing out of the
+  template-opened `<think>`; JSON was forced from the first token and failed
+  the schema at every reasoning-on level. The budget is now kept for JSON
+  forcing; the request stays on MTP (acceptance 0.59) and matches the
+  non-MTP answer. Probe 6/7 → 7/7 per level.
+- **Status**: Tier C ✅.
 
 ### NemoChonk
 

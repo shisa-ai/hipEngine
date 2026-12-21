@@ -334,7 +334,9 @@ When MTP is explicitly selected, the default **hint** policy
 (`--speculative-mtp-thinking hint`, env
 `HIPENGINE_SPECULATIVE_MTP_THINKING=hint`) keeps reasoning hints in the rendered
 prompt but relaxes host-sampler enforcement, so the request can remain
-raw-greedy-compatible. The complete typed plan and target capacity still apply;
+raw-greedy-compatible. A request with JSON-object close forcing keeps its budget
+under either policy: the budget's phase tracker is what keeps the forced JSON
+out of an open reasoning block. The complete typed plan and target capacity still apply;
 prompt length alone is not an MTP qualification gate.
 Responses that realize MTP report `thinking_policy` and
 `thinking_controls="prompt_hint_only"`. Set `--speculative-mtp-thinking hard`

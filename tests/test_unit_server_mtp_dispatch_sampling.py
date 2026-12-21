@@ -76,3 +76,21 @@ def test_a_request_without_enforcement_is_returned_unchanged() -> None:
     params = SamplingParams(temperature=0.7)
     assert _mtp_dispatch_sampling(params, thinking_policy="hard") is params
     assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
+
+
+def test_hint_keeps_the_budget_when_json_forcing_needs_its_phase() -> None:
+    # Live gfx1151 Qwen3.8-27B: a JSON-schema request on the automatic MTP
+    # route had its budget relaxed, which also dropped the reasoning-phase
+    # tracker that keeps JSON forcing out of the template-opened <think>.
+    # JSON was forced from token 0 and failed the schema (17 tokens), while
+    # the same request without MTP reasoned and answered valid JSON.
+    params = _budget(json_object_close_forcing=True)
+    assert relax_thinking_budget_for_mtp(params) is params
+    assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
+
+
+def test_hint_still_relaxes_without_an_answer_phase_constraint() -> None:
+    # Validate the other side: the same budget without a phase-dependent
+    # constraint is still relaxed for the raw-argmax route.
+    params = _budget(json_object_close_forcing=False)
+    assert relax_thinking_budget_for_mtp(params).thinking_hard_token_cap is None
