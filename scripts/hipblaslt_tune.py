@@ -143,6 +143,7 @@ def tune_shape(
     rotation_mb: int,
     flush_mb: int,
     min_gain: float,
+    weight_layout: str = "tn",
 ) -> dict | None:
     import numpy as np
 
@@ -153,6 +154,7 @@ def tune_shape(
         workspace_nbytes,
         ab_type=HIP_R_16F,
         cd_type=HIP_R_32F,
+        weight_layout=weight_layout,
     )
     algorithms = [
         algorithm
@@ -258,6 +260,7 @@ def tune_shape(
             "cd_type": int(HIP_R_32F),
             "workspace_nbytes": int(workspace_nbytes),
             "workspace_size": int(best.workspace_size),
+            "weight_layout": str(weight_layout),
             "algorithm_index": int(best_index),
             "algo_data": bytes(best.algo.data).hex(),
             "measured_ms": round(float(best_ms), 6),
@@ -281,8 +284,14 @@ def _load_existing(path: Path) -> dict:
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
         return {"schema": TUNING_SCHEMA_VERSION, "targets": []}
-    if not isinstance(raw, dict) or raw.get("schema") != TUNING_SCHEMA_VERSION:
+    if not isinstance(raw, dict) or raw.get("schema") not in (1, TUNING_SCHEMA_VERSION):
         return {"schema": TUNING_SCHEMA_VERSION, "targets": []}
+    raw["schema"] = TUNING_SCHEMA_VERSION
+    for target in raw.get("targets", []):
+        if isinstance(target, dict):
+            for entry in target.get("entries", []):
+                if isinstance(entry, dict):
+                    entry.setdefault("weight_layout", "tn")
     return raw
 
 
@@ -297,6 +306,7 @@ def main() -> int:
     parser.add_argument("--rotation-mb", type=int, default=512)
     parser.add_argument("--flush-mb", type=int, default=64)
     parser.add_argument("--min-gain", type=float, default=1.05)
+    parser.add_argument("--weight-layout", choices=("tn", "nn"), default="tn")
     parser.add_argument("--output", type=Path, default=TUNING_TABLE_PATH)
     args = parser.parse_args()
 
@@ -346,6 +356,7 @@ def main() -> int:
         existing["targets"].append(target)
     entries_by_key = {
         (
+            str(entry.get("weight_layout", "tn")),
             int(entry["rows"]),
             int(entry["in_features"]),
             int(entry["out_features"]),
@@ -360,7 +371,15 @@ def main() -> int:
     started = time.perf_counter()
     tuned = 0
     for rows, in_features, out_features, workspace in ordered_shapes:
-        key = (rows, in_features, out_features, HIP_R_16F, HIP_R_32F, workspace)
+        key = (
+            args.weight_layout,
+            rows,
+            in_features,
+            out_features,
+            HIP_R_16F,
+            HIP_R_32F,
+            workspace,
+        )
         entry = tune_shape(
             runtime,
             library,
@@ -374,6 +393,7 @@ def main() -> int:
             rotation_mb=args.rotation_mb,
             flush_mb=args.flush_mb,
             min_gain=args.min_gain,
+            weight_layout=args.weight_layout,
         )
         if entry is None:
             entries_by_key.pop(key, None)

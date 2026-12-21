@@ -235,7 +235,14 @@ class Yue2ArRuntime:
         def fp16_copy(bits: np.ndarray) -> DeviceBuffer:
             if not use_fp16:
                 return keep(_alloc(8))
-            return keep(_upload(bf16_bits_to_fp16_bits(bits)))
+            array = np.asarray(bits)
+            if array.ndim == 2:
+                # Store the prefill-only FP16 copy transposed and contiguous
+                # [in, out] so hipBLASLt runs the NN kernel family.
+                array = np.ascontiguousarray(array.T)
+            elif array.ndim != 1:
+                raise ValueError("YuE2 prefill weights must be rank-2")
+            return keep(_upload(bf16_bits_to_fp16_bits(array)))
 
         self.layers: list[_LayerBuffers] = []
         for layer in weights.layers:
@@ -827,7 +834,9 @@ class Yue2ArRuntime:
             shape = (rows, inputs, outputs)
             if shape in self._lt_problems:
                 continue
-            problem = self._lt.problem(rows, inputs, outputs, 0)
+            problem = self._lt.problem(
+                rows, inputs, outputs, 0, weight_layout="nn"
+            )
             self._lt_problems[shape] = problem
             self._lt_algos[shape] = problem.fast_algorithm()
 

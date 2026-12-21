@@ -1,10 +1,70 @@
 {
-  "schema": 1,
+  "schema": 2,
   "targets": [
     {
       "arch": "gfx1151",
       "compute_units": 40,
       "entries": [
+        {
+          "ab_type": 2,
+          "algo_data": "e2090000000000000000000000000000",
+          "algorithm_index": 8,
+          "baseline_ms": 0.034905,
+          "cd_type": 0,
+          "gain": 1.1253,
+          "in_features": 1536,
+          "measured_ms": 0.031018,
+          "out_features": 256,
+          "rows": 89,
+          "weight_layout": "nn",
+          "workspace_nbytes": 0,
+          "workspace_size": 0
+        },
+        {
+          "ab_type": 2,
+          "algo_data": "e0090000000000000000000000000000",
+          "algorithm_index": 5,
+          "baseline_ms": 0.330341,
+          "cd_type": 0,
+          "gain": 1.055,
+          "in_features": 1536,
+          "measured_ms": 0.313108,
+          "out_features": 8960,
+          "rows": 89,
+          "weight_layout": "nn",
+          "workspace_nbytes": 0,
+          "workspace_size": 0
+        },
+        {
+          "ab_type": 2,
+          "algo_data": "e3090000000000000000000000000000",
+          "algorithm_index": 6,
+          "baseline_ms": 0.106921,
+          "cd_type": 0,
+          "gain": 1.493,
+          "in_features": 2048,
+          "measured_ms": 0.071615,
+          "out_features": 1024,
+          "rows": 128,
+          "weight_layout": "nn",
+          "workspace_nbytes": 0,
+          "workspace_size": 0
+        },
+        {
+          "ab_type": 2,
+          "algo_data": "e0090000000000000000000000000000",
+          "algorithm_index": 6,
+          "baseline_ms": 0.122591,
+          "cd_type": 0,
+          "gain": 1.247,
+          "in_features": 3584,
+          "measured_ms": 0.098305,
+          "out_features": 512,
+          "rows": 445,
+          "weight_layout": "nn",
+          "workspace_nbytes": 0,
+          "workspace_size": 0
+        },
         {
           "ab_type": 2,
           "algo_data": "f8090000000000000000000000000000",
@@ -16,6 +76,7 @@
           "measured_ms": 0.02104,
           "out_features": 256,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -30,6 +91,7 @@
           "measured_ms": 0.076864,
           "out_features": 1536,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -44,6 +106,7 @@
           "measured_ms": 0.351699,
           "out_features": 8960,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -58,6 +121,7 @@
           "measured_ms": 0.131286,
           "out_features": 1024,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -72,6 +136,7 @@
           "measured_ms": 0.709489,
           "out_features": 6144,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -86,6 +151,7 @@
           "measured_ms": 0.496931,
           "out_features": 2048,
           "rows": 1,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -100,6 +166,7 @@
           "measured_ms": 0.026369,
           "out_features": 256,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -114,6 +181,7 @@
           "measured_ms": 0.073137,
           "out_features": 1536,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -128,6 +196,7 @@
           "measured_ms": 0.357108,
           "out_features": 8960,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -142,6 +211,7 @@
           "measured_ms": 0.141465,
           "out_features": 1024,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -156,6 +226,7 @@
           "measured_ms": 0.274995,
           "out_features": 2048,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -170,6 +241,7 @@
           "measured_ms": 0.696384,
           "out_features": 6144,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -184,6 +256,7 @@
           "measured_ms": 0.488515,
           "out_features": 2048,
           "rows": 8,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -198,6 +271,7 @@
           "measured_ms": 0.118181,
           "out_features": 1536,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -212,6 +286,7 @@
           "measured_ms": 0.351739,
           "out_features": 8960,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -226,6 +301,7 @@
           "measured_ms": 0.182782,
           "out_features": 1024,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -240,6 +316,7 @@
           "measured_ms": 0.327814,
           "out_features": 2048,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -254,6 +331,7 @@
           "measured_ms": 0.722152,
           "out_features": 6144,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -268,6 +346,7 @@
           "measured_ms": 0.163707,
           "out_features": 1024,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -282,6 +361,7 @@
           "measured_ms": 0.572753,
           "out_features": 6144,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -296,6 +376,7 @@
           "measured_ms": 0.710691,
           "out_features": 9216,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -310,6 +391,7 @@
           "measured_ms": 0.519934,
           "out_features": 2048,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -324,6 +406,7 @@
           "measured_ms": 0.758059,
           "out_features": 3072,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -338,6 +421,7 @@
           "measured_ms": 0.588342,
           "out_features": 3072,
           "rows": 16,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -352,6 +436,7 @@
           "measured_ms": 0.122149,
           "out_features": 1536,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -366,6 +451,7 @@
           "measured_ms": 0.363561,
           "out_features": 8960,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -380,6 +466,7 @@
           "measured_ms": 0.147236,
           "out_features": 1024,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -394,6 +481,7 @@
           "measured_ms": 0.751327,
           "out_features": 6144,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -408,6 +496,7 @@
           "measured_ms": 0.148959,
           "out_features": 1024,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -422,6 +511,7 @@
           "measured_ms": 0.593391,
           "out_features": 6144,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -436,6 +526,7 @@
           "measured_ms": 0.740066,
           "out_features": 9216,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -450,6 +541,7 @@
           "measured_ms": 0.570629,
           "out_features": 2048,
           "rows": 32,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -464,6 +556,7 @@
           "measured_ms": 0.141104,
           "out_features": 1536,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -478,6 +571,7 @@
           "measured_ms": 0.397024,
           "out_features": 8960,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -492,6 +586,7 @@
           "measured_ms": 0.222497,
           "out_features": 1024,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -506,6 +601,7 @@
           "measured_ms": 0.396623,
           "out_features": 2048,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -520,6 +616,7 @@
           "measured_ms": 0.632825,
           "out_features": 6144,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -534,6 +631,7 @@
           "measured_ms": 0.050735,
           "out_features": 48,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -548,6 +646,7 @@
           "measured_ms": 0.082154,
           "out_features": 72,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -562,6 +661,7 @@
           "measured_ms": 0.137097,
           "out_features": 1024,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -576,6 +676,7 @@
           "measured_ms": 0.777176,
           "out_features": 6144,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -590,6 +691,7 @@
           "measured_ms": 0.91299,
           "out_features": 9216,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -604,6 +706,7 @@
           "measured_ms": 0.678431,
           "out_features": 2048,
           "rows": 64,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -618,6 +721,7 @@
           "measured_ms": 0.420547,
           "out_features": 8960,
           "rows": 89,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -632,6 +736,7 @@
           "measured_ms": 0.422191,
           "out_features": 8960,
           "rows": 121,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -646,6 +751,7 @@
           "measured_ms": 0.427521,
           "out_features": 8960,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -660,6 +766,7 @@
           "measured_ms": 0.250349,
           "out_features": 1024,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -674,6 +781,7 @@
           "measured_ms": 0.394138,
           "out_features": 2048,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -688,6 +796,7 @@
           "measured_ms": 0.847908,
           "out_features": 6144,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -702,6 +811,7 @@
           "measured_ms": 0.03202,
           "out_features": 48,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -716,6 +826,7 @@
           "measured_ms": 0.033984,
           "out_features": 72,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -730,6 +841,7 @@
           "measured_ms": 0.763069,
           "out_features": 6144,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -744,6 +856,7 @@
           "measured_ms": 1.078781,
           "out_features": 9216,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -758,6 +871,7 @@
           "measured_ms": 1.253388,
           "out_features": 3072,
           "rows": 128,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -772,6 +886,7 @@
           "measured_ms": 0.227626,
           "out_features": 1024,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -786,6 +901,7 @@
           "measured_ms": 0.347811,
           "out_features": 2048,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -800,6 +916,7 @@
           "measured_ms": 0.828672,
           "out_features": 6144,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -814,6 +931,7 @@
           "measured_ms": 0.046968,
           "out_features": 72,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -828,6 +946,7 @@
           "measured_ms": 0.979795,
           "out_features": 6144,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -842,6 +961,7 @@
           "measured_ms": 1.307528,
           "out_features": 9216,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -856,6 +976,7 @@
           "measured_ms": 0.887421,
           "out_features": 2048,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -870,6 +991,7 @@
           "measured_ms": 1.3028,
           "out_features": 3072,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -884,6 +1006,7 @@
           "measured_ms": 1.400343,
           "out_features": 3072,
           "rows": 256,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -898,6 +1021,7 @@
           "measured_ms": 0.047609,
           "out_features": 256,
           "rows": 512,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         },
@@ -912,6 +1036,7 @@
           "measured_ms": 0.554679,
           "out_features": 2048,
           "rows": 512,
+          "weight_layout": "tn",
           "workspace_nbytes": 0,
           "workspace_size": 0
         }

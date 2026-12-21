@@ -36,6 +36,7 @@ class _Problem:
         self.ab_type = 2
         self.cd_type = 0
         self.workspace_nbytes = workspace_nbytes
+        self.weight_layout = "tn"
         self._algos = algos
         self.maximum = None
 
@@ -55,6 +56,7 @@ def _write_table(path: Path, *, arch="gfx1151", cu=40, version=100500, entries=N
                 "cd_type": 0,
                 "workspace_nbytes": 0,
                 "workspace_size": 0,
+                "weight_layout": "tn",
                 "algo_data": "aa" * 16,
             }
         ]
@@ -116,6 +118,7 @@ def test_lookup_rejects_shape_dtype_workspace_and_algo_data_mismatch(tmp_path) -
             "cd_type": 0,
             "workspace_nbytes": 0,
             "workspace_size": 16,
+            "weight_layout": "tn",
             "algo_data": "aa" * 16,
         }
     ]
@@ -127,6 +130,34 @@ def test_lookup_rejects_shape_dtype_workspace_and_algo_data_mismatch(tmp_path) -
     _write_table(table)
     clear_table_cache()
     assert lookup_tuned_algorithm(_Problem([_Algo(b"\xbb" * 16)]), table_path=table) is None
+
+
+def test_lookup_distinguishes_tn_and_nn_weight_layout(tmp_path) -> None:
+    table = tmp_path / "table.json"
+    _write_table(table)
+    clear_table_cache()
+    problem = _Problem([_Algo(b"\xaa" * 16)])
+    assert lookup_tuned_algorithm(problem, table_path=table) is not None
+    problem.weight_layout = "nn"
+    assert lookup_tuned_algorithm(problem, table_path=table) is None
+    entries = [
+        {
+            "rows": 121,
+            "in_features": 1536,
+            "out_features": 8960,
+            "ab_type": 2,
+            "cd_type": 0,
+            "workspace_nbytes": 0,
+            "workspace_size": 0,
+            "weight_layout": "nn",
+            "algo_data": "aa" * 16,
+        }
+    ]
+    _write_table(table, entries=entries)
+    clear_table_cache()
+    assert lookup_tuned_algorithm(problem, table_path=table) is not None
+    problem.weight_layout = "tn"
+    assert lookup_tuned_algorithm(problem, table_path=table) is None
 
 
 def test_malformed_or_missing_table_fails_closed(tmp_path) -> None:
@@ -177,7 +208,8 @@ def test_shipped_table_has_valid_target_and_entries() -> None:
         assert version > 0
         assert entries
         for key, entry in entries.items():
-            rows, in_features, out_features, ab_type, cd_type, workspace_nbytes = key
+            weight_layout, rows, in_features, out_features, ab_type, cd_type, workspace_nbytes = key
+            assert weight_layout in ("tn", "nn")
             assert min(rows, in_features, out_features) > 0
             assert ab_type >= 0 and cd_type >= 0 and workspace_nbytes >= 0
             assert len(entry["algo_data"]) == 16

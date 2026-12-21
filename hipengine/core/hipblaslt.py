@@ -8,11 +8,15 @@ HIP_R_32F = 0
 HIP_R_16F = 2
 HIP_R_16BF = 6
 HIPBLAS_COMPUTE_32F = 2
+HIPBLAS_OP_N = 111
 HIPBLAS_OP_T = 112
 HIPBLASLT_ORDER_COL = 0
 HIPBLASLT_MATRIX_LAYOUT_ORDER = 3
 HIPBLASLT_MATMUL_DESC_TRANSA = 0
+HIPBLASLT_MATMUL_DESC_TRANSB = 1
 HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1
+WEIGHT_LAYOUT_TN = "tn"
+WEIGHT_LAYOUT_NN = "nn"
 HIPBLAS_STATUS_SUCCESS = 0
 
 #: Fallback position in the zero-workspace heuristic list when no versioned
@@ -64,6 +68,7 @@ class HipblasLt:
         *,
         ab_type: int = HIP_R_16F,
         cd_type: int = HIP_R_32F,
+        weight_layout: str = WEIGHT_LAYOUT_TN,
     ) -> "HipblasLtProblem":
         problem = HipblasLtProblem(
             self,
@@ -73,6 +78,7 @@ class HipblasLt:
             workspace_nbytes,
             ab_type=ab_type,
             cd_type=cd_type,
+            weight_layout=weight_layout,
         )
         self._problems.append(problem)
         return problem
@@ -210,7 +216,13 @@ class HipblasLt:
 
 
 class HipblasLtProblem:
-    """Column-major descriptor view over row-major ``X @ weight.T`` storage."""
+    """Column-major descriptor view over row-major projection storage.
+
+    ``weight_layout="tn"`` (the default) expects a row-major ``[out, in]``
+    weight and computes ``X @ weight.T``.  ``weight_layout="nn"`` expects a
+    pretransposed contiguous row-major ``[in, out]`` weight and computes
+    ``X @ weight_t``; both return the same row-major ``[rows, out]`` result.
+    """
 
     def __init__(
         self,
@@ -222,11 +234,15 @@ class HipblasLtProblem:
         *,
         ab_type: int = HIP_R_16F,
         cd_type: int = HIP_R_32F,
+        weight_layout: str = WEIGHT_LAYOUT_TN,
     ) -> None:
         if min(rows, in_features, out_features) <= 0:
             raise ValueError("hipBLASLt dimensions must be positive")
         if workspace_nbytes < 0:
             raise ValueError("hipBLASLt workspace_nbytes must be non-negative")
+        layout = str(weight_layout).lower()
+        if layout not in (WEIGHT_LAYOUT_TN, WEIGHT_LAYOUT_NN):
+            raise ValueError("weight_layout must be 'tn' or 'nn'")
         self.owner = owner
         self.rows = int(rows)
         self.in_features = int(in_features)
@@ -234,6 +250,7 @@ class HipblasLtProblem:
         self.workspace_nbytes = int(workspace_nbytes)
         self.ab_type = int(ab_type)
         self.cd_type = int(cd_type)
+        self.weight_layout = layout
         self.matmul_desc = ctypes.c_void_p()
         self.preference = ctypes.c_void_p()
         self.layouts: list[ctypes.c_void_p] = []
@@ -247,22 +264,44 @@ class HipblasLtProblem:
             ),
             "hipblasLtMatmulDescCreate",
         )
-        transpose = ctypes.c_int(HIPBLAS_OP_T)
+        trans_a = ctypes.c_int(
+            HIPBLAS_OP_T if layout == WEIGHT_LAYOUT_TN else HIPBLAS_OP_N
+        )
         owner._check(
             library.hipblasLtMatmulDescSetAttribute(
                 self.matmul_desc,
                 HIPBLASLT_MATMUL_DESC_TRANSA,
-                ctypes.byref(transpose),
-                ctypes.sizeof(transpose),
+                ctypes.byref(trans_a),
+                ctypes.sizeof(trans_a),
             ),
             "hipblasLtMatmulDescSetAttribute(TRANSA)",
         )
-        self.a = self._layout(
-            self.ab_type,
-            self.in_features,
-            self.out_features,
-            self.in_features,
+        trans_b = ctypes.c_int(HIPBLAS_OP_N)
+        owner._check(
+            library.hipblasLtMatmulDescSetAttribute(
+                self.matmul_desc,
+                HIPBLASLT_MATMUL_DESC_TRANSB,
+                ctypes.byref(trans_b),
+                ctypes.sizeof(trans_b),
+            ),
+            "hipblasLtMatmulDescSetAttribute(TRANSB)",
         )
+        if layout == WEIGHT_LAYOUT_TN:
+            self.a = self._layout(
+                self.ab_type,
+                self.in_features,
+                self.out_features,
+                self.in_features,
+            )
+        else:
+            # Row-major [in, out] contiguous is column-major [out, in] with
+            # leading dimension out.
+            self.a = self._layout(
+                self.ab_type,
+                self.out_features,
+                self.in_features,
+                self.out_features,
+            )
         self.b = self._layout(
             self.ab_type,
             self.in_features,
@@ -376,6 +415,11 @@ class HipblasLtProblem:
         *,
         stream: int = 0,
     ) -> None:
+        """Launch the projection.
+
+        For ``weight_layout="tn"`` ``weight_ptr`` is row-major ``[out, in]``;
+        for ``weight_layout="nn"`` it is row-major ``[in, out]`` contiguous.
+        """
         alpha = ctypes.c_float(1.0)
         beta = ctypes.c_float(0.0)
         code = self.owner.library.hipblasLtMatmul(

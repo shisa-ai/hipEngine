@@ -73,3 +73,12 @@ def test_transcript_preserves_assistant_in_content():
 ])
 def test_malformed_output_is_not_success(text):
     assert parse_transcript(text) is None
+
+
+def test_prefill_weight_fp16_is_transposed_contiguous():
+    host = np.arange(6, dtype=np.float32).reshape(2, 3)  # [out, in]
+    converted = q._prefill_weight_fp16(host)
+    expected = q._bf16_bits_to_fp16_bits(q.f32_to_bf16_bits(host)).T
+    assert converted.shape == (3, 2)
+    assert converted.flags.c_contiguous
+    np.testing.assert_array_equal(converted, expected)

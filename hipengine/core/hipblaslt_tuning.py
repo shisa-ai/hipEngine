@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 TUNING_TABLE_PATH = Path(__file__).with_name("hipblaslt_tuning.json")
-TUNING_SCHEMA_VERSION = 1
+TUNING_SCHEMA_VERSION = 2
 
 
 @lru_cache(maxsize=1)
@@ -49,8 +49,13 @@ def _entry_key(
     ab_type: int,
     cd_type: int,
     workspace_nbytes: int,
-) -> tuple[int, int, int, int, int, int]:
+    weight_layout: str = "tn",
+) -> tuple[str, int, int, int, int, int, int]:
+    layout = str(weight_layout).lower()
+    if layout not in ("tn", "nn"):
+        raise ValueError("weight_layout must be 'tn' or 'nn'")
     return (
+        layout,
         int(rows),
         int(in_features),
         int(out_features),
@@ -66,7 +71,7 @@ def _load_table(path: str) -> dict[tuple[str, int, int], dict[tuple[int, ...], d
         raw = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return {}
-    if not isinstance(raw, dict) or int(raw.get("schema", -1)) != TUNING_SCHEMA_VERSION:
+    if not isinstance(raw, dict) or int(raw.get("schema", -1)) not in (1, TUNING_SCHEMA_VERSION):
         return {}
     targets: dict[tuple[str, int, int], dict[tuple[int, ...], dict[str, Any]]] = {}
     raw_targets = raw.get("targets")
@@ -98,6 +103,7 @@ def _load_table(path: str) -> dict[tuple[str, int, int], dict[tuple[int, ...], d
                     entry["ab_type"],
                     entry["cd_type"],
                     entry.get("workspace_nbytes", 0),
+                    entry.get("weight_layout", "tn"),
                 )
                 data = bytes.fromhex(str(entry["algo_data"]))
                 workspace_size = int(entry["workspace_size"])
@@ -165,6 +171,7 @@ def lookup_tuned_algorithm(
         problem.ab_type,
         problem.cd_type,
         problem.workspace_nbytes,
+        getattr(problem, "weight_layout", "tn"),
     )
     entry = entries.get(key)
     if entry is None:

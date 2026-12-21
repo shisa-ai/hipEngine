@@ -371,7 +371,13 @@ class Yue2NarRuntime:
             return keep(_upload(np.ascontiguousarray(host)))
 
         def fp16(bits: np.ndarray) -> DeviceBuffer:
-            return upload(bf16_bits_to_fp16_bits(bits))
+            array = np.asarray(bits)
+            if array.ndim == 2:
+                # Pretransposed contiguous [in, out] for the NN hipBLASLt route.
+                array = np.ascontiguousarray(array.T)
+            elif array.ndim != 1:
+                raise ValueError("YuE2 NAR prefill weights must be rank-2")
+            return upload(bf16_bits_to_fp16_bits(array))
 
         self.layers: list[_NarLayerWeights] = []
         for layer in weights.layers:
@@ -557,7 +563,9 @@ class Yue2NarRuntime:
         for key in keys:
             if key[0] == 0 or key in self.ar._lt_problems:
                 continue
-            problem = self._lt.problem(key[0], key[1], key[2], 0)
+            problem = self._lt.problem(
+                key[0], key[1], key[2], 0, weight_layout="nn"
+            )
             self.ar._lt_problems[key] = problem
             self.ar._lt_algos[key] = problem.fast_algorithm()
         self._prepared.update(counts)

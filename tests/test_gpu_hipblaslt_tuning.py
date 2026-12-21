@@ -53,7 +53,7 @@ def test_shipped_tuning_entries_are_executable_and_operator_exact() -> None:
         checked = 0
         reference_checked = 0
         for key in sorted(entries):
-            rows, in_features, out_features, ab_type, cd_type, workspace_nbytes = key
+            weight_layout, rows, in_features, out_features, ab_type, cd_type, workspace_nbytes = key
             problem = owner.problem(
                 rows,
                 in_features,
@@ -61,6 +61,7 @@ def test_shipped_tuning_entries_are_executable_and_operator_exact() -> None:
                 workspace_nbytes,
                 ab_type=ab_type,
                 cd_type=cd_type,
+                weight_layout=weight_layout,
             )
             buffers = []
             try:
@@ -73,9 +74,12 @@ def test_shipped_tuning_entries_are_executable_and_operator_exact() -> None:
                 default = problem.algorithm(4)
 
                 x_host = rng.normal(0.0, 0.2, (rows, in_features)).astype(np.float16)
-                weight_host = rng.normal(0.0, 0.2, (out_features, in_features)).astype(
-                    np.float16
+                weight_shape = (
+                    (out_features, in_features)
+                    if weight_layout == "tn"
+                    else (in_features, out_features)
                 )
+                weight_host = rng.normal(0.0, 0.2, weight_shape).astype(np.float16)
                 x = malloc(x_host.nbytes, runtime=runtime)
                 weight = malloc(weight_host.nbytes, runtime=runtime)
                 tuned_out = malloc(rows * out_features * 4, runtime=runtime)
@@ -119,8 +123,13 @@ def test_shipped_tuning_entries_are_executable_and_operator_exact() -> None:
                 assert np.all(np.isfinite(default_values))
                 assert _rel_l2(tuned_values, default_values) <= 2.0e-3
                 if reference_checked < 4 and rows * in_features * out_features <= 20_000_000:
+                    reference_weight = (
+                        weight_host.astype(np.float64).T
+                        if weight_layout == "tn"
+                        else weight_host.astype(np.float64)
+                    )
                     reference = (
-                        x_host.astype(np.float64) @ weight_host.astype(np.float64).T
+                        x_host.astype(np.float64) @ reference_weight
                     ).astype(np.float32)
                     assert _rel_l2(tuned_values.reshape(rows, out_features), reference) <= 2.0e-3
                     reference_checked += 1

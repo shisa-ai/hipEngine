@@ -46,8 +46,12 @@ from hipengine.core.hipblaslt import HipblasLt, HIP_R_16F
 
 
 def _prefill_gemm_lt(runner, x16_ptr, w16_ptr, out_f32_ptr, rows, in_features, out_features):
-    """fp16-in/f32-out hipBLASLt GEMM (fp32 accumulate; same arithmetic class as
-    the WMMA chain, which stages fp16 operands with f32 accumulation)."""
+    """fp16-in/f32-out hipBLASLt NN GEMM (fp32 accumulate).
+
+    The prefill-only FP16 weights are stored pretransposed contiguous
+    ``[in, out]``; the NN layout selects a different kernel family than the
+    row-major TN path while keeping the same arithmetic class.
+    """
     shape = (rows,in_features,out_features)
     problem = runner._lt_problems[shape]
     problem.launch(runner._lt_algos[shape], x16_ptr, w16_ptr, out_f32_ptr, stream=0)
@@ -57,6 +61,17 @@ def _bf16_bits_to_fp16_bits(host_bf16: np.ndarray) -> np.ndarray:
     """bf16 bit patterns -> fp16 bit patterns (exact numeric value)."""
     f32 = (np.asarray(host_bf16, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
     return np.ascontiguousarray(f32.astype(np.float16).view(np.uint16))
+
+
+def _prefill_weight_fp16(host_weight: np.ndarray) -> np.ndarray:
+    """Convert a row-major ``[out, in]`` weight to contiguous FP16 ``[in, out]``."""
+    array = np.asarray(host_weight, dtype=np.float32)
+    if array.ndim == 2:
+        fp16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(array))
+        return np.ascontiguousarray(fp16.T)
+    if array.ndim != 1:
+        raise ValueError("VibeVoice prefill weights must be rank-2")
+    return _bf16_bits_to_fp16_bits(f32_to_bf16_bits(array))
 
 
 def _upload(host: np.ndarray) -> DeviceBuffer:
@@ -206,13 +221,13 @@ class VibevoiceQwen2Runtime:
         self._lt_algos: dict[tuple[int, int, int], object] = {}
         kv_bytes = max_context * kv_heads * head_dim * 2
         for layer in weights.layers:
-            q_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.q_weight, dtype=np.float32).reshape(-1)))
-            k_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.k_weight, dtype=np.float32).reshape(-1)))
-            v_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.v_weight, dtype=np.float32).reshape(-1)))
-            o_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.o_weight, dtype=np.float32).reshape(-1)))
-            gate_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.gate_proj, dtype=np.float32).reshape(-1)))
-            up_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.up_proj, dtype=np.float32).reshape(-1)))
-            down_w16 = _bf16_bits_to_fp16_bits(f32_to_bf16_bits(np.asarray(layer.down_proj, dtype=np.float32).reshape(-1)))
+            q_w16 = _prefill_weight_fp16(layer.q_weight)
+            k_w16 = _prefill_weight_fp16(layer.k_weight)
+            v_w16 = _prefill_weight_fp16(layer.v_weight)
+            o_w16 = _prefill_weight_fp16(layer.o_weight)
+            gate_w16 = _prefill_weight_fp16(layer.gate_proj)
+            up_w16 = _prefill_weight_fp16(layer.up_proj)
+            down_w16 = _prefill_weight_fp16(layer.down_proj)
             self.layers.append(
                 _LayerBuffers(
                     input_ln=keep(_upload(f32_to_bf16_bits(layer.input_layernorm))),
@@ -430,7 +445,9 @@ class VibevoiceQwen2Runtime:
             shape=(rows,inputs,outputs)
             if shape in self._lt_problems:
                 continue
-            problem=self._lt.problem(rows,inputs,outputs,0)
+            problem=self._lt.problem(
+                rows,inputs,outputs,0,weight_layout="nn"
+            )
             self._lt_problems[shape]=problem
             self._lt_algos[shape]=problem.fast_algorithm()
 

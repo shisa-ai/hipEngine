@@ -67,7 +67,7 @@ artifact is not counted as an integration.
 | --- | --- | --- |
 | HIP runtime, ROCr-facing APIs, native `hipcc`, and HIP graphs | **Actively used.** The torch-free runtime owns raw pointers, streams, events, graph capture/replay, native gfx1100/gfx1151 builds, and cached shared-object loading. | Continue version-pinned upgrade tests; do not replace native code objects with the currently problematic generic SPIR-V path. |
 | TheRock / ROCm SDK wheel layout | **Partially used.** Scripts resolve TheRock roots and architecture-specific libraries, including the SDK ROCTx library. | There is no single normalized benchmark manifest capturing SDK version, targets, package lock, driver, compiler, profiler, SMI, and memory policy together. |
-| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings, shape-qualified heuristic schedules, and versioned per-shape override tables exist (`hipengine/core/hipblaslt_tuning.py` + `.json`, `hipengine/core/rocblas_tuning.py` + `.json`, `scripts/hipblaslt_tune.py`, `scripts/rocblas_tune.py`). hipBLASLt entries store 16-byte algorithm data; rocBLAS entries store solution indices validated against `rocblas_gemm_ex_get_solutions`. Both are keyed by gfx arch, CU count, library version, shape and dtypes (hipBLASLt also workspace ceiling) and fall back to normal dispatch. | The official `hipblaslt-bench` client and global `HIPBLASLT_TUNING_*` files are not used; retune and extend both tables with the in-tree tuners after ROCm/library upgrades, and qualify new architectures/routes before adding entries. |
+| rocBLAS and hipBLASLt | **Actively used.** Direct `ctypes` bindings, shape-qualified heuristic schedules, and versioned per-shape override tables exist (`hipengine/core/hipblaslt_tuning.py` + `.json`, `hipengine/core/rocblas_tuning.py` + `.json`, `scripts/hipblaslt_tune.py`, `scripts/rocblas_tune.py`). hipBLASLt entries store 16-byte algorithm data; rocBLAS entries store solution indices validated against `rocblas_gemm_ex_get_solutions`. Both are keyed by gfx arch, CU count, library version, shape and dtypes; hipBLASLt also keys the workspace ceiling and `weight_layout` (`tn` row-major `[out,in]` or `nn` pretransposed row-major `[in,out]`) and falls back to normal dispatch. | The official `hipblaslt-bench` client and global `HIPBLASLT_TUNING_*` files are not used; retune and extend both tables with the in-tree tuners after ROCm/library upgrades, and qualify new architectures/routes before adding entries. |
 | `rocprofv3`, HIP traces, and ROCTx selected regions | **Actively used.** Cached final-child kernel/HIP traces, selected regions, resource rows, and compact summaries are established evidence paths. | Counter discovery with `rocprofv3-avail`, a standard architecture-qualified counter set, and repeatable counter-to-bottleneck reports are absent. |
 | AOTriton | **Selectively used.** A versioned runtime is retained for separately gated prefill attention paths. | This does not provide AITER, CK, rocWMMA, `KVLiveSpans` compatibility, or general framework integration. Each target/shape remains separately gated. |
 | AMD matrix instructions | **Actively used through handwritten HIP/compiler builtins.** hipEngine has in-tree gfx11 WMMA kernels. | This is not an integration of the rocWMMA header library; there are no rocWMMA includes or calls in the production tree. |
@@ -82,7 +82,7 @@ should remain deferred under the current architecture and hardware.
 | Surface not currently integrated | Evidence of current state | Disposition / next gate |
 | --- | --- | --- |
 | Reproducible ROCm platform manifest | TheRock paths are resolved in several scripts, but no helper captures `rocm_sdk version`, `rocm_sdk targets`, package set, driver/compiler/profiler versions, AMD SMI state, and GTT policy as one normalized record. | **P0 adopt.** Add a read-only helper or common artifact section with negligible benchmark overhead. |
-| Offline GEMM library tuners | The in-tree `scripts/hipblaslt_tune.py` and `scripts/rocblas_tune.py` enumerate accepted candidates, time them with rotating/flushed buffers and write validated per-shape tables consumed by `HipblasLtProblem.fast_algorithm()`/`tuned_algorithm()` and `Rocblas._gemm_ex_rowmajor_nt_fp16()`; no `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. | Keep tables qualified by gfx target, CU count, library version, shape and dtypes; retune on ROCm/library upgrades and add entries only for measured production descriptors. |
+| Offline GEMM library tuners | The in-tree `scripts/hipblaslt_tune.py` and `scripts/rocblas_tune.py` enumerate accepted candidates, time them with rotating/flushed buffers and write validated per-shape tables consumed by `HipblasLtProblem.fast_algorithm()`/`tuned_algorithm()` and `Rocblas._gemm_ex_rowmajor_nt_fp16()`; `scripts/hipblaslt_tune.py --weight-layout nn` tunes pretransposed weights; no `hipblaslt-bench`, `HIPBLASLT_TUNING_FILE`, or `HIPBLASLT_TUNING_OVERRIDE_FILE` use exists. | Keep tables qualified by gfx target, CU count, library version, shape, dtypes and layout; retune on ROCm/library upgrades and add entries only for measured production descriptors. |
 | `rocprofv3-avail` and standardized hardware counters | No scripted counter-availability query or retained common counter bundle exists. Existing profiling is predominantly kernel/HIP/marker tracing. | **P0 adopt/pilot.** Enumerate on each exact agent, collect the smallest question-specific set, and never use profiler-perturbed throughput as a performance claim. |
 | TraceLens | No code, script, dependency, or report artifact uses it. | **P0 isolated offline pilot.** Run it in a disposable environment against a copy of an existing gfx11 ROCprof JSON/PFTrace; retain only if it preserves kernel identity and adds actionable attribution. |
 | Automated AMD SMI provenance | No production or benchmark script invokes `amd-smi`; current hardware metadata is assembled through other/manual paths. | **P0 adopt for read-only metadata.** Capture clocks, power, temperature, throttling, memory, and `node --gtt` where available. Keep privileged mutations separate. |
@@ -801,19 +801,25 @@ supported algorithm than the current fixed heuristic position.
 - Gate exact outputs and model correctness.
 - Reject any global override not qualified by library build and target.
 
-**Status (2026-12-20):** implemented for gfx1151 / 40 CUs / hipBLASLt 1.5.0
+**Status (2026-12-21):** implemented for gfx1151 / 40 CUs / hipBLASLt 1.5.0
 (`100500`) with `scripts/hipblaslt_tune.py` and the checked-in
-`hipengine/core/hipblaslt_tuning.json` table (65 entries across VibeVoice, YuE2
-and Laguna F16 production shapes; Q6 planar production shapes fell back to the
-measured index-4 heuristic). Entries store the 16-byte
-`hipblasLtMatmulAlgo_t` data and are accepted only when the running library
-returns the same algorithm; a missing/mismatched table falls back to
+`hipengine/core/hipblaslt_tuning.json` table (69 entries: 65 TN + 4 NN across
+VibeVoice, YuE2, Q6 planar and Laguna F16 production shapes; Q6 planar
+production shapes otherwise fall back to the measured index-4 heuristic).
+Schema 2 adds `weight_layout` to the key (`tn` row-major `[out,in]` or `nn`
+pretransposed row-major `[in,out]`); schema-1 tables load as TN. Entries store
+the 16-byte `hipblasLtMatmulAlgo_t` data and are accepted only when the running
+library returns the same algorithm; a missing/mismatched table falls back to
 `FAST_ALGORITHM_INDEX`. No global `HIPBLASLT_TUNING_*` override is set.
 Measured on gfx1151: VibeVoice Qwen2 batched prefill 316.8 -> 116.0 ms
 (2.73x); Q6 planar full-GEMM 512x17408x5120 21.2 -> 6.5 ms (3.26x); YuE2 AR
 64-row prefill 162.9 -> 151.0 ms (-7.3%); the Qwen3.8-27B Q4_K_M route does
-not call hipBLASLt and was unchanged. Add gfx1100 entries only by running the
-tuner on that device.
+not call hipBLASLt and was unchanged. On 2026-12-21 the NN layout was added:
+Yue2 AR prefill rows128 98.56 -> 53.64 ms (1.84x) and VibeVoice ASR prefill
+rows89 117.23 -> 109.02 ms (1.08x), with YuE2 18-case replay, VibeVoice ASR/TTS
+oracle tests and the YuE2 NAR/e2e gates passing; prefill-only FP16 copies are
+stored transposed, so no extra twin weight memory is allocated. Add gfx1100
+entries only by running the tuner on that device.
 
 The same mechanism is extended to rocBLAS row-major NT FP16 projections with
 `scripts/rocblas_tune.py` and `hipengine/core/rocblas_tuning.json` (215
