@@ -428,13 +428,21 @@ GGUF_DENSE_PAIR_SILU_NATIVE_DECODE_POLICIES = {
         ),
         **{
             (rows, 5_120, 17_408): (
-                "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
+                "dense_dual_q8_1x2_rowtile8_interleaved_dp4a_bf16_bf16_out"
+                if rows == 4
+                else "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
             )
             # rowtile8 instantiates ROW_TILE 2..8 in one launch; c>8 chunks
             # into <=8-row groups at the dispatch site. The decode regime goes
             # to rows 511 so no gate/up concurrency silently falls to WMMA;
             # c>=512 routes to the existing WMMA prefill owner before this
-            # policy is consulted.
+            # policy is consulted. Row 4 uses the interleaved Q8_1x2
+            # activation layout: the GEMV leaf measured +10.6% on real
+            # Qwen3.8-27B Q4_K_S gate/up and the DFlash2 rows4 verify measured
+            # 144.2 ms vs 155.6 ms (bit-identical hidden states/taps). Rows
+            # 2/3/5..8 keep row-major: rows 2/3/8 were neutral or slower in
+            # the leaf screen, and rows 5..7 would pad the workspace to eight
+            # rows for only a small leaf gain.
             for rows in range(2, 512)
         },
     },

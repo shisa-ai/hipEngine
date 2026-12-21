@@ -5535,7 +5535,7 @@ void q4_k_qmicro_t16_dense_dual_q8_1x2_split_weight_dp4a_silu_gemv_kernel(
 // traversal serves all rows without changing any row's dp4a/FMA/reduction tree.
 // ROW_TILE is instantiated for 2..8 so any small decode batch (c<=8) shares one
 // weight traversal; c>8 chunks into <=8-row groups at the dispatch site.
-template <typename scalar_t, int ROW_TILE>
+template <typename scalar_t, int ROW_TILE, bool interleaved_activations = false>
 __global__ __launch_bounds__(128, 1)
 void q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_gemv_kernel(
     const gguf_q8_1_block* __restrict__ xq,
@@ -5595,19 +5595,87 @@ void q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_gemv_kernel(
     int q8_sum1[ROW_TILE];
     float xd0[ROW_TILE];
     float xd1[ROW_TILE];
+    if constexpr (!interleaved_activations) {
 #pragma unroll
-    for (int row = 0; row < ROW_TILE; ++row) {
-      const int64_t q8_row_offset = row * q8_blocks_per_row;
-      const gguf_q8_1_block* __restrict__ xb0 =
-          xq + q8_row_offset + q8_index;
-      const gguf_q8_1_block* __restrict__ xb1 =
-          xq + q8_plane_stride + q8_row_offset + q8_index;
-      x_pack0[row] = *reinterpret_cast<const uint32_t*>(xb0->qs + lane4);
-      x_pack1[row] = *reinterpret_cast<const uint32_t*>(xb1->qs + lane4);
-      q8_sum0[row] = t16_dp4a_u8_s8(0x01010101u, x_pack0[row], 0);
-      q8_sum1[row] = t16_dp4a_u8_s8(0x01010101u, x_pack1[row], 0);
-      xd0[row] = static_cast<float>(xb0->d);
-      xd1[row] = static_cast<float>(xb1->d);
+      for (int row = 0; row < ROW_TILE; ++row) {
+        const int64_t q8_row_offset = row * q8_blocks_per_row;
+        const gguf_q8_1_block* __restrict__ xb0 =
+            xq + q8_row_offset + q8_index;
+        const gguf_q8_1_block* __restrict__ xb1 =
+            xq + q8_plane_stride + q8_row_offset + q8_index;
+        x_pack0[row] = *reinterpret_cast<const uint32_t*>(xb0->qs + lane4);
+        x_pack1[row] = *reinterpret_cast<const uint32_t*>(xb1->qs + lane4);
+        q8_sum0[row] = t16_dp4a_u8_s8(0x01010101u, x_pack0[row], 0);
+        q8_sum1[row] = t16_dp4a_u8_s8(0x01010101u, x_pack1[row], 0);
+        xd0[row] = static_cast<float>(xb0->d);
+        xd1[row] = static_cast<float>(xb1->d);
+      }
+    } else {
+      // Interleaved layout (see gguf_quantize_q8_1x2_interleaved_kernel):
+      // one four-byte chunk of every layout row is contiguous per lane, then
+      // the per-row FP32 scales. Row 4 loads one uint4/float4 per plane; rows
+      // 5..8 load two. The layout rows are 4 for ROW_TILE <= 4 and 8 above.
+      constexpr int kLayoutRows = ROW_TILE <= 4 ? 4 : 8;
+      constexpr int kBlockBytes = 36 * kLayoutRows;
+      const int64_t q8_plane_stride_bytes =
+          q8_blocks_per_row * kBlockBytes;
+      const uint8_t* __restrict__ xb0 =
+          reinterpret_cast<const uint8_t*>(xq) + q8_index * kBlockBytes;
+      const uint8_t* __restrict__ xb1 = xb0 + q8_plane_stride_bytes;
+      const int chunk = lane4 >> 2;
+      if constexpr (ROW_TILE == 4) {
+        const uint4 p0 = *reinterpret_cast<const uint4*>(xb0 + chunk * 16);
+        const uint4 p1 = *reinterpret_cast<const uint4*>(xb1 + chunk * 16);
+        const float4 d0 = *reinterpret_cast<const float4*>(xb0 + 128);
+        const float4 d1 = *reinterpret_cast<const float4*>(xb1 + 128);
+        x_pack0[0] = p0.x; x_pack1[0] = p1.x; xd0[0] = d0.x; xd1[0] = d1.x;
+        x_pack0[1] = p0.y; x_pack1[1] = p1.y; xd0[1] = d0.y; xd1[1] = d1.y;
+        x_pack0[2] = p0.z; x_pack1[2] = p1.z; xd0[2] = d0.z; xd1[2] = d1.z;
+        x_pack0[3] = p0.w; x_pack1[3] = p1.w; xd0[3] = d0.w; xd1[3] = d1.w;
+      } else if constexpr (ROW_TILE == 2 || ROW_TILE == 3) {
+        const uint2 p0 = *reinterpret_cast<const uint2*>(xb0 + chunk * 16);
+        const uint2 p1 = *reinterpret_cast<const uint2*>(xb1 + chunk * 16);
+        const float2 d0 = *reinterpret_cast<const float2*>(xb0 + 128);
+        const float2 d1 = *reinterpret_cast<const float2*>(xb1 + 128);
+        x_pack0[0] = p0.x; x_pack1[0] = p1.x; xd0[0] = d0.x; xd1[0] = d1.x;
+        x_pack0[1] = p0.y; x_pack1[1] = p1.y; xd0[1] = d0.y; xd1[1] = d1.y;
+        if constexpr (ROW_TILE == 3) {
+          x_pack0[2] = *reinterpret_cast<const uint32_t*>(xb0 + chunk * 16 + 8);
+          x_pack1[2] = *reinterpret_cast<const uint32_t*>(xb1 + chunk * 16 + 8);
+          xd0[2] = *reinterpret_cast<const float*>(xb0 + 128 + 8);
+          xd1[2] = *reinterpret_cast<const float*>(xb1 + 128 + 8);
+        }
+      } else {
+        const uint4 p0lo = *reinterpret_cast<const uint4*>(xb0 + chunk * 32);
+        const uint4 p0hi = *reinterpret_cast<const uint4*>(xb0 + chunk * 32 + 16);
+        const uint4 p1lo = *reinterpret_cast<const uint4*>(xb1 + chunk * 32);
+        const uint4 p1hi = *reinterpret_cast<const uint4*>(xb1 + chunk * 32 + 16);
+        const float4 d0lo = *reinterpret_cast<const float4*>(xb0 + 256);
+        const float4 d0hi = *reinterpret_cast<const float4*>(xb0 + 272);
+        const float4 d1lo = *reinterpret_cast<const float4*>(xb1 + 256);
+        const float4 d1hi = *reinterpret_cast<const float4*>(xb1 + 272);
+        x_pack0[0] = p0lo.x; x_pack1[0] = p1lo.x; xd0[0] = d0lo.x; xd1[0] = d1lo.x;
+        x_pack0[1] = p0lo.y; x_pack1[1] = p1lo.y; xd0[1] = d0lo.y; xd1[1] = d1lo.y;
+        x_pack0[2] = p0lo.z; x_pack1[2] = p1lo.z; xd0[2] = d0lo.z; xd1[2] = d1lo.z;
+        x_pack0[3] = p0lo.w; x_pack1[3] = p1lo.w; xd0[3] = d0lo.w; xd1[3] = d1lo.w;
+        if constexpr (ROW_TILE >= 5) {
+          x_pack0[4] = p0hi.x; x_pack1[4] = p1hi.x; xd0[4] = d0hi.x; xd1[4] = d1hi.x;
+        }
+        if constexpr (ROW_TILE >= 6) {
+          x_pack0[5] = p0hi.y; x_pack1[5] = p1hi.y; xd0[5] = d0hi.y; xd1[5] = d1hi.y;
+        }
+        if constexpr (ROW_TILE >= 7) {
+          x_pack0[6] = p0hi.z; x_pack1[6] = p1hi.z; xd0[6] = d0hi.z; xd1[6] = d1hi.z;
+        }
+        if constexpr (ROW_TILE >= 8) {
+          x_pack0[7] = p0hi.w; x_pack1[7] = p1hi.w; xd0[7] = d0hi.w; xd1[7] = d1hi.w;
+        }
+      }
+#pragma unroll
+      for (int row = 0; row < ROW_TILE; ++row) {
+        q8_sum0[row] = t16_dp4a_u8_s8(0x01010101u, x_pack0[row], 0);
+        q8_sum1[row] = t16_dp4a_u8_s8(0x01010101u, x_pack1[row], 0);
+      }
     }
 
     const int group_lane_base = wave_lane & ~7;
@@ -8677,6 +8745,52 @@ int launch_q4_qmicro_dense_dual_q8_1x2_split_weight_dp4a_silu(
 }
 
 template <typename scalar_t>
+int launch_q4_qmicro_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu(
+    const void* xq,
+    const void* tiles_a,
+    const void* tiles_b,
+    void* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (!xq || !tiles_a || !tiles_b || !out || rows < 2 || rows > 8 ||
+      in_features <= 0 || out_features <= 0 ||
+      (in_features % QK_K) != 0 ||
+      (out_features % T16_COLS) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t q8_blocks_per_row = in_features / Q8_1_BLOCK;
+  const dim3 block(128);
+  const dim3 grid(static_cast<unsigned int>(out_features / 8));
+#define Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(N)                         \
+  case N:                                                                    \
+    hipLaunchKernelGGL(                                                       \
+        (q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_gemv_kernel<  \
+            scalar_t, N, true>),                                              \
+        grid, block, 0, stream,                                               \
+        reinterpret_cast<const gguf_q8_1_block*>(xq),                        \
+        reinterpret_cast<const uint8_t*>(tiles_a),                           \
+        reinterpret_cast<const uint8_t*>(tiles_b),                           \
+        reinterpret_cast<scalar_t*>(out),                                    \
+        in_features, out_features, q8_blocks_per_row);                       \
+    break
+  switch (rows) {
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(2);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(3);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(4);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(5);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(6);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(7);
+    Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE(8);
+    default:
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+#undef Q4_QMICRO_Q8X2_ROWTILE8_INTERLEAVED_CASE
+  return static_cast<int>(hipGetLastError());
+}
+
+template <typename scalar_t>
 int launch_q4_qmicro_dense_dual_q8_1x2_rowtile8_dp4a_silu(
     const void* xq,
     const void* tiles_a,
@@ -9304,6 +9418,20 @@ hipengine_gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_gemv_bf16_bf
     int64_t out_features,
     hipStream_t stream) {
   return launch_q4_qmicro_dense_dual_q8_1x2_rowtile8_dp4a_silu<uint16_t>(
+      xq, tiles_a, tiles_b, out, rows, in_features, out_features, stream);
+}
+
+extern "C" int
+hipengine_gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu_gemv_bf16_bf16_out(
+    const void* xq,
+    const void* tiles_a,
+    const void* tiles_b,
+    void* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q4_qmicro_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu<uint16_t>(
       xq, tiles_a, tiles_b, out, rows, in_features, out_features, stream);
 }
 

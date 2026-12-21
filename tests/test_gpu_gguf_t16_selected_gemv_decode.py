@@ -28,6 +28,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_pack8_rowtile_bf16_bf16_out,
     gguf_q4_k_quantize_bf16_q8_1,
     gguf_q4_k_quantize_bf16_q8_1x2,
+    gguf_q4_k_quantize_bf16_q8_1x2_interleaved,
     gguf_q4_k_selected_dual_gemv_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
@@ -3798,6 +3799,99 @@ def test_qmicro_q4_dense_dual_q8_1x2_shared_rowbatch_matches_serial_c1_bits(
         q4_library,
     )
     np.testing.assert_array_equal(batched, serial)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6, 7, 8])
+def test_qmicro_q4_dense_dual_q8_1x2_interleaved_activations_bit_exact(
+    rows,
+    t16_selected_library,
+    q4_library,
+) -> None:
+    base_fn = getattr(
+        selected_t16_mod,
+        "gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_bf16_bf16_out",
+    )
+    interleaved_fn = getattr(
+        selected_t16_mod,
+        "gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu_bf16_bf16_out",
+    )
+    rng = np.random.default_rng(20261221 + rows)
+    in_features, out_features = 1024, 512
+    raw_a = make_q4_k_weight(out_features, in_features)
+    raw_b = np.roll(raw_a, shift=13, axis=0).copy()
+    tiles_a = repack_gguf_q4_k_tile16_qmicro(raw_a[None, ...]).tiles
+    tiles_b = repack_gguf_q4_k_tile16_qmicro(raw_b[None, ...]).tiles
+    x_bf16 = _f32_to_bf16_u16(
+        rng.normal(0.0, 0.3, size=(rows, in_features)).astype(np.float32)
+    )
+    layout_rows = 4 if rows <= 4 else 8
+
+    x_buf = malloc(x_bf16.nbytes)
+    copy_host_to_device(x_buf, host_array_ptr(x_bf16), x_bf16.nbytes)
+    ta_buf = malloc(tiles_a.nbytes)
+    copy_host_to_device(ta_buf, host_array_ptr(tiles_a), tiles_a.nbytes)
+    tb_buf = malloc(tiles_b.nbytes)
+    copy_host_to_device(tb_buf, host_array_ptr(tiles_b), tiles_b.nbytes)
+    xq_buf = malloc(2 * layout_rows * (in_features // 32) * 36)
+    base_out = np.zeros((rows, out_features), dtype=np.uint16)
+    interleaved_out = np.zeros_like(base_out)
+    base_buf = malloc(base_out.nbytes)
+    interleaved_buf = malloc(interleaved_out.nbytes)
+    try:
+        gguf_q4_k_quantize_bf16_q8_1x2(
+            x_buf.ptr,
+            xq_buf.ptr,
+            rows,
+            in_features,
+            library=q4_library,
+        )
+        base_fn(
+            xq_buf.ptr,
+            ta_buf.ptr,
+            tb_buf.ptr,
+            base_buf.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=t16_selected_library,
+        )
+        copy_device_to_host(host_array_ptr(base_out), base_buf, base_out.nbytes)
+
+        gguf_q4_k_quantize_bf16_q8_1x2_interleaved(
+            x_buf.ptr,
+            xq_buf.ptr,
+            rows,
+            layout_rows,
+            in_features,
+            library=q4_library,
+        )
+        interleaved_fn(
+            xq_buf.ptr,
+            ta_buf.ptr,
+            tb_buf.ptr,
+            interleaved_buf.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=t16_selected_library,
+        )
+        copy_device_to_host(
+            host_array_ptr(interleaved_out),
+            interleaved_buf,
+            interleaved_out.nbytes,
+        )
+        np.testing.assert_array_equal(interleaved_out, base_out)
+    finally:
+        for buf in (
+            x_buf,
+            ta_buf,
+            tb_buf,
+            xq_buf,
+            base_buf,
+            interleaved_buf,
+        ):
+            free(buf)
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")

@@ -10,6 +10,9 @@ from hipengine.kernels.registry import KernelKey
 BACKEND = "hip_gfx1100"
 Q8_1_VARIANT = "dense_dual_q8_1x2_dp4a_bf16_bf16_out"
 QMICRO_ROWTILE = "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
+QMICRO_INTERLEAVED = (
+    "dense_dual_q8_1x2_rowtile8_interleaved_dp4a_bf16_bf16_out"
+)
 
 Q4_T16_DECODE = KernelKey(
     BACKEND,
@@ -450,6 +453,71 @@ def test_pair_silu_plan_qmicro_chunk_boundaries(rows, chunks, monkeypatch):
     )
     assert plan.operation == "qmicro_q8x2_rowbatch"
     assert plan.chunks == chunks
+
+
+@pytest.mark.parametrize(("rows", "layout_rows"), ((4, 4), (5, 8), (7, 8)))
+def test_pair_silu_plan_qmicro_interleaved_quantizes_layout(
+    rows, layout_rows, monkeypatch
+):
+    weight_a = _Weight("a", "gguf_q4_k_qmicro_t16_v1")
+    weight_b = _Weight("b", "gguf_q4_k_qmicro_t16_v1")
+    _patch(
+        monkeypatch,
+        dispatch_a=_dispatch(Q4_QMICRO_DECODE),
+        dispatch_b=_dispatch(Q4_QMICRO_DECODE),
+        _native_batch_decode_session_enabled=True,
+    )
+
+    plan = _resolve(
+        weight_a,
+        weight_b,
+        rows=rows,
+        registered_decode_variant=QMICRO_INTERLEAVED,
+        q8_1_workspace_ptr=900,
+    )
+    assert plan.operation == "qmicro_q8x2_rowbatch"
+    assert plan.chunks == ((rows, 0),)
+    events = []
+    monkeypatch.setattr(
+        gguf_linear_module,
+        "gguf_q4_k_quantize_bf16_q8_1x2_interleaved",
+        lambda *args, **kwargs: events.append(("interleaved", args, kwargs)),
+    )
+    assert _execute(
+        plan,
+        weight_a,
+        weight_b,
+        events=events,
+        monkeypatch=monkeypatch,
+        q8_1_workspace_ptr=900,
+    )
+    assert events[0] == (
+        "interleaved",
+        (100, 900, rows, layout_rows, 5120),
+        {"stream": 7, "library": None, "runtime": "runtime-sentinel"},
+    )
+    assert events[1][0] == "call"
+    assert events[1][2][0:7] == (900, 14, 114, 200, rows, 5120, 17408)
+
+
+def test_pair_silu_plan_qmicro_interleaved_rejects_rows_above_eight(monkeypatch):
+    weight_a = _Weight("a", "gguf_q4_k_qmicro_t16_v1")
+    weight_b = _Weight("b", "gguf_q4_k_qmicro_t16_v1")
+    _patch(
+        monkeypatch,
+        dispatch_a=_dispatch(Q4_QMICRO_DECODE),
+        dispatch_b=_dispatch(Q4_QMICRO_DECODE),
+        _native_batch_decode_session_enabled=True,
+    )
+    plan = _resolve(
+        weight_a,
+        weight_b,
+        rows=9,
+        registered_decode_variant=QMICRO_INTERLEAVED,
+        q8_1_workspace_ptr=900,
+    )
+    assert plan.operation is None
+    assert plan.fallback_reason == "qmicro_interleaved_rows_out_of_range"
 
 
 def test_pair_silu_plan_prefill_chunk_boundary(monkeypatch):

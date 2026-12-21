@@ -92,6 +92,7 @@ from hipengine.loading.qwen35_gguf_materialize import (
     Qwen35GGUFResidentLayerWeights,
 )
 from hipengine.runtime.gguf_linear import (
+    dense_pair_silu_q8_1_layout_rows,
     launch_gguf_linear,
     launch_gguf_linear_pair,
     launch_gguf_linear_pair_concat,
@@ -502,7 +503,7 @@ def run_post_attention_ffn_rows(
     )
     dense_q8_1_workspace_ptr = ops.optional_q8_1_workspace_ptr(
         scratch,
-        rows,
+        dense_pair_silu_q8_1_layout_rows(rows, dense_decode_variant),
         geometry.hidden_size,
         enabled=(
             dense_decode_variant
@@ -510,6 +511,7 @@ def run_post_attention_ffn_rows(
                 "dense_dual_q8_1x2_dp4a_bf16_bf16_out",
                 "dense_dual_q8_1x2_split_weight_dp4a_bf16_bf16_out",
                 "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out",
+                "dense_dual_q8_1x2_rowtile8_interleaved_dp4a_bf16_bf16_out",
             }
         ),
         planes=2,

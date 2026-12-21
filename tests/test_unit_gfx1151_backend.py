@@ -2352,11 +2352,14 @@ def test_gfx1151_backend_admits_dense_q5_t16_ssm_out_and_08b_roles() -> None:
             ),
             **{
                 (rows, 5_120, 17_408): (
-                    "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
+                    "dense_dual_q8_1x2_rowtile8_interleaved_dp4a_bf16_bf16_out"
+                    if rows == 4
+                    else "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
                 )
                 # rowtile8 chunks c>8 at the dispatch site; the decode regime
                 # goes to rows 511 so no gate/up concurrency falls to WMMA.
                 # c>=512 routes to the WMMA prefill owner before this policy.
+                # Row 4 uses the interleaved Q8_1x2 activation layout.
                 for rows in range(2, 512)
             },
         },

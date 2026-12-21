@@ -58,6 +58,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_pack8_rowtile_bf16_bf16_out,
     gguf_q4_k_quantize_bf16_q8_1,
     gguf_q4_k_quantize_bf16_q8_1x2,
+    gguf_q4_k_quantize_bf16_q8_1x2_interleaved,
     register_gguf_q4_k_gemv_kernels,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
@@ -1348,13 +1349,37 @@ _Q4_T16_DENSE_PAIR_SILU_SPLIT_WEIGHT_VARIANT = (
 _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_VARIANT = (
     "dense_dual_q8_1x2_rowtile8_dp4a_bf16_bf16_out"
 )
+_Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT = (
+    "dense_dual_q8_1x2_rowtile8_interleaved_dp4a_bf16_bf16_out"
+)
 _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_VARIANTS = frozenset(
     {
         _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_VARIANT,
         _Q4_T16_DENSE_PAIR_SILU_SPLIT_WEIGHT_VARIANT,
         _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_VARIANT,
+        _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT,
     }
 )
+
+
+def dense_pair_silu_q8_1_layout_rows(
+    rows: int,
+    variant: str | None,
+) -> int:
+    """Return the q8_1 activation workspace row count for a pair variant.
+
+    The interleaved rowtile layout packs four rows per block for rows 2..4 and
+    eight rows per block for rows 5..8; every other Q8_1x2 owner uses the
+    row-major layout with exactly ``rows`` rows.
+    """
+
+    if (
+        variant
+        == _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT
+        and rows > 4
+    ):
+        return 8
+    return int(rows)
 _PACK8_EXACT_PREFILL_MIN_ROWS = 512
 _ROWTILE_SUPPORTED_PREFILL_VARIANTS = frozenset(
     {"prefill_bf16_bf16_out", "prefill_bf16_f32_out", "prefill_f32_f32_out"}
@@ -8911,9 +8936,21 @@ def _resolve_gguf_linear_pair_silu_plan(
             and use_gemv
             and dense_pair_quant == "gguf_q4_k_qmicro_t16_v1"
             and registered_decode_variant
-            == _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_VARIANT
+            in {
+                _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_VARIANT,
+                _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT,
+            }
         )
         if qmicro_q8x2_rowbatch:
+            if (
+                registered_decode_variant
+                == _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT
+                and rows > 8
+            ):
+                return _plan(
+                    None,
+                    fallback_reason="qmicro_interleaved_rows_out_of_range",
+                )
             fused_key = KernelKey(
                 resolved_backend,
                 "linear_pair_silu",
@@ -9682,17 +9719,33 @@ def _execute_gguf_linear_pair_silu_plan(
             if libraries is None or plan.q8_1_library_key is None
             else libraries.get(plan.q8_1_library_key)
         )
+        interleaved_activations = (
+            pair_key.variant
+            == _Q4_T16_DENSE_PAIR_SILU_Q8_1X2_ROWTILE8_INTERLEAVED_VARIANT
+        )
         for chunk_rows, row_base in plan.chunks:
             x_chunk = int(x_ptr) + row_base * in_features * 2
-            gguf_q4_k_quantize_bf16_q8_1x2(
-                x_chunk,
-                int(q8_1_workspace_ptr),
-                chunk_rows,
-                in_features,
-                stream=stream,
-                library=q4_library,
-                runtime=runtime,
-            )
+            if interleaved_activations:
+                gguf_q4_k_quantize_bf16_q8_1x2_interleaved(
+                    x_chunk,
+                    int(q8_1_workspace_ptr),
+                    chunk_rows,
+                    4 if chunk_rows <= 4 else 8,
+                    in_features,
+                    stream=stream,
+                    library=q4_library,
+                    runtime=runtime,
+                )
+            else:
+                gguf_q4_k_quantize_bf16_q8_1x2(
+                    x_chunk,
+                    int(q8_1_workspace_ptr),
+                    chunk_rows,
+                    in_features,
+                    stream=stream,
+                    library=q4_library,
+                    runtime=runtime,
+                )
             fn(
                 int(q8_1_workspace_ptr),
                 tiles_a_ptr,

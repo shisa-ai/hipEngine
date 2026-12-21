@@ -1656,6 +1656,80 @@ int launch_gguf_quantize_q8_1(
   return static_cast<int>(hipGetLastError());
 }
 
+// Interleaved activation layout for the rowtile Q8_1x2 dp4a owner.
+//
+// Row-major Q8_1 blocks place each row's 32 quantized bytes in a separate
+// 36-byte struct. The rowtile kernel reads the same four-byte chunk of every
+// row at each lane, so row-major costs one global load per row per plane and
+// cannot use vector loads across rows. This layout groups one four-byte chunk
+// of every row in the launch's layout_rows (4 or 8) contiguously, followed by
+// the per-row FP32 dequant scales:
+//
+//   plane: [q8_index][chunk 0..7][row 0..layout_rows-1][4 bytes]
+//          then [q8_index][row 0..layout_rows-1][float scale]
+//
+// Each block is 36 * layout_rows bytes, matching the row-major plane stride.
+// The arithmetic is byte-identical to gguf_quantize_q8_1x2_kernel; only the
+// destination offsets differ. Padding rows >= rows are written as zeros so
+// vector loads of the full layout_rows group never read stale workspace.
+template <typename scalar_t>
+__launch_bounds__(32, 8)
+__global__ void gguf_quantize_q8_1x2_interleaved_kernel(
+    const scalar_t* __restrict__ x,
+    uint8_t* __restrict__ xq,
+    int rows,
+    int layout_rows,
+    int in_features,
+    int q8_blocks_per_row) {
+  const int q8_block = blockIdx.x;
+  const int row = blockIdx.y;
+  const int lane = threadIdx.x;
+  if (q8_block >= q8_blocks_per_row || row >= layout_rows ||
+      lane >= Q8_1_BLOCK) {
+    return;
+  }
+
+  const int k = q8_block * Q8_1_BLOCK + lane;
+  const float xv = (row < rows && k < in_features)
+      ? scalar_to_float<scalar_t>(x[static_cast<int64_t>(row) * in_features + k])
+      : 0.0f;
+  float amax0 = warp_reduce_max(fabsf(xv));
+  amax0 = __shfl(amax0, 0);
+  const float d0 = amax0 / 127.0f;
+  int q0 = (amax0 == 0.0f) ? 0 : static_cast<int>(roundf(xv / d0));
+  q0 = max(-128, min(127, q0));
+  const half_t d0_half = static_cast<half_t>(d0);
+  const float residual =
+      xv - static_cast<float>(d0_half) * static_cast<float>(q0);
+
+  float amax1 = warp_reduce_max(fabsf(residual));
+  amax1 = __shfl(amax1, 0);
+  const float d1 = amax1 / 127.0f;
+  int q1 = (amax1 == 0.0f)
+      ? 0
+      : static_cast<int>(roundf(residual / d1));
+  q1 = max(-128, min(127, q1));
+
+  const int64_t block_bytes = static_cast<int64_t>(36) * layout_rows;
+  const int64_t plane_stride = static_cast<int64_t>(q8_blocks_per_row) * block_bytes;
+  const int64_t block_offset = static_cast<int64_t>(q8_block) * block_bytes;
+  const int chunk = lane >> 2;
+  const int byte_in_chunk = lane & 3;
+  const int64_t qs_offset =
+      block_offset + static_cast<int64_t>(chunk) * layout_rows * 4 +
+      static_cast<int64_t>(row) * 4 + byte_in_chunk;
+  const int64_t d_offset =
+      block_offset + static_cast<int64_t>(layout_rows) * 32 +
+      static_cast<int64_t>(row) * 4;
+  xq[qs_offset] = static_cast<uint8_t>(q0);
+  xq[plane_stride + qs_offset] = static_cast<uint8_t>(q1);
+  if (lane == 0) {
+    *reinterpret_cast<float*>(xq + d_offset) = static_cast<float>(d0_half);
+    *reinterpret_cast<float*>(xq + plane_stride + d_offset) =
+        static_cast<float>(static_cast<half_t>(d1));
+  }
+}
+
 template <typename scalar_t>
 int launch_gguf_quantize_q8_1x2(
     const scalar_t* x,
@@ -1676,6 +1750,34 @@ int launch_gguf_quantize_q8_1x2(
       x,
       xq,
       static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(q8_blocks_per_row));
+  return static_cast<int>(hipGetLastError());
+}
+
+template <typename scalar_t>
+int launch_gguf_quantize_q8_1x2_interleaved(
+    const scalar_t* x,
+    void* xq,
+    int64_t rows,
+    int64_t layout_rows,
+    int64_t in_features,
+    hipStream_t stream) {
+  if (x == nullptr || xq == nullptr || rows <= 0 || layout_rows <= 0 ||
+      rows > layout_rows || (layout_rows != 4 && layout_rows != 8) ||
+      in_features <= 0 || (in_features % Q8_1_BLOCK) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t q8_blocks_per_row = in_features / Q8_1_BLOCK;
+  const dim3 block(Q8_1_BLOCK);
+  const dim3 grid(
+      static_cast<unsigned int>(q8_blocks_per_row),
+      static_cast<unsigned int>(layout_rows));
+  gguf_quantize_q8_1x2_interleaved_kernel<scalar_t><<<grid, block, 0, stream>>>(
+      x,
+      reinterpret_cast<uint8_t*>(xq),
+      static_cast<int>(rows),
+      static_cast<int>(layout_rows),
       static_cast<int>(in_features),
       static_cast<int>(q8_blocks_per_row));
   return static_cast<int>(hipGetLastError());
@@ -3329,6 +3431,17 @@ extern "C" int hipengine_gguf_q4_k_quantize_bf16_q8_1x2(
     hipStream_t stream) {
   return launch_gguf_quantize_q8_1x2<uint16_t>(
       x, reinterpret_cast<gguf_q8_1_block*>(xq), rows, in_features, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_quantize_bf16_q8_1x2_interleaved(
+    const uint16_t* x,
+    void* xq,
+    int64_t rows,
+    int64_t layout_rows,
+    int64_t in_features,
+    hipStream_t stream) {
+  return launch_gguf_quantize_q8_1x2_interleaved<uint16_t>(
+      x, xq, rows, layout_rows, in_features, stream);
 }
 
 extern "C" int hipengine_gguf_q4_k_quantize_f32_q8_1(
