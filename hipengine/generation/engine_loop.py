@@ -2834,17 +2834,22 @@ class ResidentEngineLoop:
             )
             if not callable(needs_activation):
                 needs_activation = None
+            quantum = getattr(self.runner, "prefill_quantum", None)
+            if not callable(quantum):
+                quantum = None
             if packed_prefill_rows > 1:
                 prefill = self.scheduler.next_prefill_batch_work(
                     chunk_size=self.prefill_chunk_size,
                     max_rows=packed_prefill_rows,
                     ready=ready,
                     needs_activation=needs_activation,
+                    quantum=quantum,
                 )
             else:
                 prefill = self.scheduler.next_prefill_work(
                     chunk_size=self.prefill_chunk_size,
                     ready=ready,
+                    quantum=quantum,
                 )
             if prefill is None and decode is not None:
                 events.extend(self._run_decode(decode))
@@ -2854,10 +2859,12 @@ class ResidentEngineLoop:
                     prefill = self.scheduler.next_prefill_batch_work(
                         chunk_size=self.prefill_chunk_size,
                         max_rows=packed_prefill_rows,
+                        quantum=quantum,
                     )
                 else:
                     prefill = self.scheduler.next_prefill_work(
-                        chunk_size=self.prefill_chunk_size
+                        chunk_size=self.prefill_chunk_size,
+                        quantum=quantum,
                     )
             assert prefill is not None
             events.extend(self._run_prefill(prefill))

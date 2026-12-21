@@ -1062,3 +1062,66 @@ def test_host_park_budget_env_override(monkeypatch) -> None:
     monkeypatch.setenv("HIPENGINE_PREFIX_HOST_PARK_BYTES", "-1")
     with pytest.raises(ValueError):
         default_host_park_limit_bytes()
+
+
+def _serving_capacity(monkeypatch, *, prefix_cache, chunk=64, capacity=3):
+    from tests._qwen4_exp_c1_control import select_request_owned_c1
+    select_request_owned_c1(monkeypatch)
+    arena = _Arena(1 << 24)
+    primary = _ArenaRunner(arena)
+    primary.prefill_chunk_size = chunk
+    generator = Qwen4ExpGGUFTextGenerator(
+        model_path="unused.gguf", weight_index=SimpleNamespace(),
+        model_plugin=SimpleNamespace(), tokenizer=_Tokenizer(), runner=primary,
+    )
+    generator._resident = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(
+        "hipengine.generation.qwen4_exp_gguf.Qwen4ExpGGUFResidentModelRunner",
+        lambda *args, **kwargs: _ArenaRunner(arena),
+    )
+    driver = SubmitPollTextGenerator(
+        generator,
+        config=EngineLoopConfig(max_active_requests=capacity, max_prefill_chunk_tokens=chunk,
+                                prefix_cache=prefix_cache),
+    )
+    return driver, generator
+
+
+@pytest.mark.parametrize("shared_len,reused", [(64, 64), (512, 512)])
+def test_empty_cache_shared_prefix_cohort_admits_one_representative_and_reuses_prefix(
+    monkeypatch,
+    shared_len,
+    reused,
+) -> None:
+    shared = "A" * shared_len
+    prompts = (shared + "b" * 16, shared + "c" * 16, shared + "d" * 16)
+    results = {}
+    for mode in ("off", "radix"):
+        driver, generator = _serving_capacity(monkeypatch, prefix_cache=mode)
+        native = generator._resident_model_runner
+        try:
+            request = GenerationRequest(
+                prompts=prompts,
+                max_tokens=2,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            outputs = driver.generate_detailed(request)
+            observability = native.observability_snapshot()["prefix_cache"]
+        finally:
+            driver.close()
+        results[mode] = (outputs, observability)
+    cold, _ = results["off"]
+    warm, observability = results["radix"]
+    assert [output.generated_token_ids for output in warm] == [
+        output.generated_token_ids for output in cold
+    ]
+    blocks = [output.telemetry.diagnostics["prefix_cache"] for output in warm]
+    assert blocks[0]["reused_tokens"] == 0
+    assert blocks[1]["reused_tokens"] == reused
+    assert blocks[2]["reused_tokens"] == reused
+    assert blocks[1]["executed_prefill_tokens"] == 16
+    assert blocks[2]["executed_prefill_tokens"] == 16
+    assert blocks[1]["source"] == "checkpoint"
+    assert observability["mode"] == "radix"

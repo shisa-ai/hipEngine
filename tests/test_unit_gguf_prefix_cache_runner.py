@@ -71,6 +71,7 @@ class _FakePrefixSession:
         self.prefill_batch_kwargs: list[dict] = []
         self.step_calls: list[tuple[int, int, int]] = []
         self.clone_calls: list[tuple[int, int]] = []
+        self.current_clone_calls: list[tuple[int, int]] = []
         self.snapshot_capture_calls: list[int] = []
         self.snapshot_clone_calls: list[tuple[int, int]] = []
         self.snapshots: list[_FakePrefixSnapshot] = []
@@ -110,6 +111,17 @@ class _FakePrefixSession:
         ]
         self.position = int(source.position)
         self.clone_calls.append((int(source.slot_id), int(source.position)))
+        return 384
+
+    def clone_current_state_from(self, source, *, position: int | None = None, stream: int = 0):
+        assert stream == 0
+        boundary = int(source.position if position is None else position)
+        assert boundary == int(source.position)
+        assert int(self.position) == 0
+        assert self.allocation is not None and source.allocation is not None
+        assert set(self.allocation.block_ids).isdisjoint(source.allocation.block_ids)
+        self.position = boundary
+        self.current_clone_calls.append((int(source.slot_id), boundary))
         return 384
 
     def capture_prefix_state_snapshot(self, *, position: int | None = None):
@@ -2617,4 +2629,141 @@ def test_in_kernel_snapshot_accepts_boundary_at_chunk_end() -> None:
     assert continued_session.snapshot_capture_calls == [256]
     assert tuple(runner._prefix_state_snapshots) == (prefix, continued_prompt[:512])
     runner.rollback_admission(SimpleNamespace(request_id=42))
+    runner.close()
+
+
+def _cohort_pending(prompts: tuple[tuple[int, ...], ...]) -> tuple:
+    from hipengine.generation.batch_scheduler import RequestState
+
+    return tuple(
+        RequestState.from_tokens(index + 1, prompt, max_new_tokens=4)
+        for index, prompt in enumerate(prompts)
+    )
+
+
+def test_shared_prefix_cohort_short_prefix_clones_current_state_into_private_peers() -> None:
+    owner = _FakePrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=3,
+            kv_pool_initial_pages=6,
+            kv_pool_low_water_pages=6,
+            kv_pool_high_water_pages=6,
+            kv_pool_chunk_pages=6,
+            prefix_cache="radix",
+        )
+    )
+    shared = tuple(range(1, 65))
+    prompts = (shared + (901, 902), shared + (911, 912), shared + (921, 922))
+    request = GenerationRequest(
+        prompts=prompts,
+        max_tokens=4,
+        temperature=0.0,
+        top_p=1.0,
+        ignore_eos=True,
+    )
+    runner.register_batch((1, 2, 3), request, prompt_rows=prompts)
+    pending = _cohort_pending(prompts)
+
+    selected = runner.plan_admission(pending, max_items=3)
+    assert selected == (1,)
+    representative = runner._rows[1]
+    assert representative.cohort_prefix_target == 64
+    assert runner.prefill_quantum(pending[0], 256) == 64
+    runner.reserve_admission(SimpleNamespace(request_id=1))
+    representative.prefill_tokens_seen = 64
+    representative.lease.session.position = 64
+    assert runner.prefill_quantum(pending[0], 256) == 256
+
+    selected = runner.plan_admission(pending[1:], max_items=2)
+    assert selected == (2, 3)
+    for request_id in (2, 3):
+        runner.reserve_admission(SimpleNamespace(request_id=request_id))
+        peer = runner._rows[request_id]
+        assert peer.prefix_reused_tokens == 64
+        assert peer.prefix_source_request_id == 1
+        assert peer.prefix_source_kind == "active_current"
+        assert peer.kv_allocation.reused_block_ids == ()
+        assert peer.lease.session.current_clone_calls == [
+            (representative.lease.session.slot_id, 64)
+        ]
+        assert peer.lease.session.position == 64
+    assert runner._prefix_cache_observability()["cohort_prefix_sources"] == 1
+    assert runner._prefix_cache_observability()["cohort_prefix_reuses"] == 2
+    assert runner._prefix_cache_observability()["cohort_prefix_reused_tokens"] == 128
+    runner.close()
+
+
+def test_shared_prefix_cohort_aligned_prefix_shares_kv_pages() -> None:
+    owner = _FakePrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=2)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=2,
+            kv_pool_initial_pages=8,
+            kv_pool_low_water_pages=8,
+            kv_pool_high_water_pages=8,
+            kv_pool_chunk_pages=8,
+            prefix_cache="radix",
+        )
+    )
+    shared = tuple(range(1, 257))
+    prompts = (shared + (901, 902, 903), shared + (911, 912, 913))
+    request = GenerationRequest(
+        prompts=prompts,
+        max_tokens=4,
+        temperature=0.0,
+        top_p=1.0,
+        ignore_eos=True,
+    )
+    runner.register_batch((1, 2), request, prompt_rows=prompts)
+    pending = _cohort_pending(prompts)
+    assert runner.plan_admission(pending, max_items=2) == (1,)
+    representative = runner._rows[1]
+    assert representative.cohort_prefix_target == 256
+    runner.reserve_admission(SimpleNamespace(request_id=1))
+    representative.prefill_tokens_seen = 256
+    representative.lease.session.position = 256
+    assert runner.plan_admission(pending[1:], max_items=1) == (2,)
+    runner.reserve_admission(SimpleNamespace(request_id=2))
+    peer = runner._rows[2]
+    shared_page = representative.kv_allocation.block_ids[0]
+    assert peer.kv_allocation.reused_block_ids == (shared_page,)
+    assert runner.kv_pool.refcount(shared_page) == 2
+    assert peer.lease.session.clone_calls == [
+        (representative.lease.session.slot_id, 256)
+    ]
+    assert peer.prefix_reused_tokens == 256
+    assert peer.prefix_source_kind == "active_current"
+    runner.close()
+
+
+def test_shared_prefix_cohort_leaves_divergent_pending_rows_admitted() -> None:
+    owner = _FakePrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=2)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=2,
+            kv_pool_initial_pages=6,
+            kv_pool_low_water_pages=6,
+            kv_pool_high_water_pages=6,
+            kv_pool_chunk_pages=6,
+            prefix_cache="radix",
+        )
+    )
+    first = tuple(range(1, 81))
+    second = tuple(range(1001, 1081))
+    request = GenerationRequest(
+        prompts=(first, second),
+        max_tokens=4,
+        temperature=0.0,
+        top_p=1.0,
+        ignore_eos=True,
+    )
+    runner.register_batch((1, 2), request, prompt_rows=(first, second))
+    pending = _cohort_pending((first, second))
+    assert runner.plan_admission(pending, max_items=2) == (1, 2)
+    assert runner._rows[1].cohort_prefix_target == 0
+    assert runner._rows[2].cohort_prefix_target == 0
     runner.close()

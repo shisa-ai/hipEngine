@@ -499,7 +499,7 @@ class Qwen4ExpPrefixCache:
             matched = max(matched, common)
             if common != depth or depth >= length:
                 continue
-            if chunk_grid is not None:
+            if chunk_grid is not None and snapshot.kind != "cohort":
                 stride, final_split = chunk_grid
                 if depth > final_split or (depth != final_split and depth % stride):
                     boundary_mismatch = True
@@ -519,6 +519,32 @@ class Qwen4ExpPrefixCache:
         best.last_used = self._tick()
         self._lineage_last_used[best.lineage] = best.last_used
         return PrefixLookup(best, matched, None)
+
+    def has_cohort_prefix(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        depth: int,
+        need_draft: bool,
+    ) -> bool:
+        """Whether a usable checkpoint covers the cohort boundary without counting a lookup."""
+
+        if self.closed:
+            return False
+        minimum = int(depth)
+        prompt = np.asarray(prompt_ids, dtype=np.int64)
+        length = int(prompt.size)
+        if minimum <= 0 or length <= minimum:
+            return False
+        for snapshot in (*self._snapshots, *self._parked):
+            snapshot_depth = int(snapshot.depth)
+            if snapshot_depth < minimum or snapshot_depth >= length:
+                continue
+            if need_draft and not snapshot.has_draft:
+                continue
+            if bool(np.array_equal(prompt[:snapshot_depth], snapshot.tokens[:snapshot_depth])):
+                return True
+        return False
 
     # -- restore ----------------------------------------------------------
 

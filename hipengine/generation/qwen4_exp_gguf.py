@@ -21,6 +21,11 @@ from hipengine.generation.sampling import (
 )
 from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP, _RequestRetired
+from hipengine.generation.prefix_cohort import (
+    MIN_COHORT_PREFIX_TOKENS,
+    cohort_prefix_target,
+    longest_common_prefix,
+)
 from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
 from hipengine.generation.qwen4_exp_ar_batch import (
     QWEN4_EXP_DEFAULT_REQUEST_CAPACITY,
@@ -1087,6 +1092,7 @@ class _Qwen4ExpServingRow:
     prefix_targets: list = field(default_factory=list)
     prefix_last_capture: int = 0
     prefix_captures: int = 0
+    cohort_prefix_target: int = 0
 
     @property
     def controlled(self):
@@ -1412,6 +1418,88 @@ class Qwen4ExpResidentServingRunner(
             )
         )
 
+    def _cohort_eligible_row(self, row) -> bool:
+        return bool(
+            self._prefix is not None
+            and self._prefix_unsupported is None
+            and row is not None
+            and int(row.request.max_tokens) > 0
+            and not row.mtp_budget
+            and row.draft is None
+            and not bool(getattr(row.request, "speculative_mtp", False))
+            and not bool(getattr(row.request, "speculative_mtp_automatic", False))
+            and len(row.prompt_ids) > MIN_COHORT_PREFIX_TOKENS
+        )
+
+    def _cohort_snapshot_ready(self, row, target: int) -> bool:
+        cache = self._prefix
+        if cache is None or target < MIN_COHORT_PREFIX_TOKENS:
+            return False
+        return bool(
+            cache.has_cohort_prefix(
+                row.prompt_ids,
+                depth=target,
+                need_draft=row.draft is not None,
+            )
+        )
+
+    def _cohort_source_pending_for(self, row) -> bool:
+        prompt = row.prompt_ids
+        for source in tuple(self._rows.values()):
+            if source.request_id == row.request_id:
+                continue
+            target = int(getattr(source, "cohort_prefix_target", 0))
+            if target < MIN_COHORT_PREFIX_TOKENS or target >= len(prompt):
+                continue
+            if len(source.prompt_ids) <= target:
+                continue
+            if tuple(prompt[:target]) != tuple(source.prompt_ids[:target]):
+                continue
+            if self._cohort_snapshot_ready(row, target):
+                continue
+            if source.runner is not None and int(source.prefill_tokens_seen) < target:
+                return True
+        return False
+
+    def _cohort_peer_targets(self, row, pending, held: set[int]):
+        prompt = row.prompt_ids
+        if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
+            return None
+        best_target = 0
+        candidates = []
+        for request in pending:
+            oid = int(request.request_id)
+            if oid == int(row.request_id) or oid in held:
+                continue
+            other = self._rows.get(oid)
+            if not self._cohort_eligible_row(other):
+                continue
+            candidates.append(other)
+            shared = longest_common_prefix(prompt, other.prompt_ids)
+            target = cohort_prefix_target(
+                shared,
+                min_prompt_length=min(len(prompt), len(other.prompt_ids)),
+            )
+            # Flash-Next's wide QSA prefill route tiles at 512 rows. A
+            # 256-token boundary between 256 and 511 would split a wide prompt
+            # into a 256-row prefix plus a slow short tail; align page-sized
+            # cohort checkpoints to the 512-row tile instead.
+            if target >= 256:
+                target = (target // 512) * 512
+            if target > best_target:
+                best_target = target
+        if best_target <= 0:
+            return None
+        peers = {
+            int(other.request_id)
+            for other in candidates
+            if len(other.prompt_ids) > best_target
+            and tuple(other.prompt_ids[:best_target]) == tuple(prompt[:best_target])
+        }
+        if not peers:
+            return None
+        return int(best_target), peers
+
     def plan_admission(self, pending, *, max_items: int):
         """Admit, in arrival order, the rows the free owners can hold now.
 
@@ -1419,6 +1507,9 @@ class Qwen4ExpResidentServingRunner(
         batch slot and the pool blocks its extent holds; it gives the staging
         runner back after its import. Admission stops at the first row that
         does not fit, so a large request is not starved by smaller arrivals.
+        A simultaneous shared-prefix cohort admits one representative first;
+        its peers stay pending until the representative checkpoints the shared
+        boundary, then restore from that snapshot.
         """
 
         owner = self._ar_batch
@@ -1426,13 +1517,40 @@ class Qwen4ExpResidentServingRunner(
         drafts = len(self._available_drafts)
         slots = 0 if owner is None else owner.free_slot_count
         blocks = 0 if owner is None else owner.free_block_count
+        pending_rows = tuple(pending)
         selected: list[int] = []
-        for request in tuple(pending)[: int(max_items)]:
+        held: set[int] = set()
+        for request in pending_rows:
+            if len(selected) >= int(max_items):
+                break
             request_id = int(request.request_id)
+            if request_id in held:
+                continue
             row = self._rows.get(request_id)
             if row is None or int(row.request.max_tokens) == 0:
                 selected.append(request_id)
                 continue
+            if self._cohort_eligible_row(row):
+                target = int(getattr(row, "cohort_prefix_target", 0))
+                if target > 0 and self._cohort_snapshot_ready(row, target):
+                    pass
+                elif self._cohort_source_pending_for(row):
+                    held.add(request_id)
+                    continue
+                else:
+                    peer_plan = self._cohort_peer_targets(row, pending_rows, held)
+                    if peer_plan is not None:
+                        new_target, peer_ids = peer_plan
+                        row.cohort_prefix_target = int(new_target)
+                        for peer_id in peer_ids:
+                            peer = self._rows.get(peer_id)
+                            if peer is not None:
+                                peer.cohort_prefix_target = int(new_target)
+                        held.update(peer_ids)
+                    elif target > 0:
+                        row.cohort_prefix_target = 0
+            elif int(getattr(row, "cohort_prefix_target", 0)) > 0:
+                row.cohort_prefix_target = 0
             if runners <= 0:
                 break
             if row.mtp_budget:

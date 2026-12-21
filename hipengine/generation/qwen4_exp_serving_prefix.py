@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from hipengine.kvcache import resolve_prefix_cache_mode
+from hipengine.generation.prefix_cohort import MIN_COHORT_PREFIX_TOKENS
 from hipengine.runtime.qwen4_exp_prefix_cache import (
     MIN_BRANCH_SUFFIX_TOKENS,
     MIN_CAPTURE_SPACING_TOKENS,
@@ -79,7 +80,12 @@ class Qwen4ExpServingPrefix:
         plan_grid = getattr(row.runner, "prefill_chunk_grid", None)
         grid = plan_grid(length) if callable(plan_grid) else None
         restored = 0
-        if length <= MIN_PREFIX_TOKENS:
+        cohort_target = int(getattr(row, "cohort_prefix_target", 0))
+        cohort_short_ok = (
+            cohort_target >= MIN_COHORT_PREFIX_TOKENS
+            and length > cohort_target
+        )
+        if length <= MIN_PREFIX_TOKENS and not cohort_short_ok:
             row.prefix_reason = "prompt_too_short"
         else:
             started = time.perf_counter()
@@ -89,7 +95,10 @@ class Qwen4ExpServingPrefix:
             snapshot = lookup.snapshot
             if snapshot is None:
                 row.prefix_reason = lookup.reason
-            elif snapshot.depth < MIN_PREFIX_TOKENS:
+            elif snapshot.depth < MIN_PREFIX_TOKENS and not (
+                snapshot.kind == "cohort"
+                and snapshot.depth >= MIN_COHORT_PREFIX_TOKENS
+            ):
                 row.prefix_reason = "cached_prefix_too_short"
             else:
                 source = (
@@ -122,6 +131,12 @@ class Qwen4ExpServingPrefix:
         row.prefix_last_capture = restored
         targets = [(target, length - 1, "grid") for target in capture_targets(length, chunk)
                    if target > restored + MIN_CAPTURE_SPACING_TOKENS // 2]
+        if (
+            cohort_target >= MIN_COHORT_PREFIX_TOKENS
+            and cohort_target < length
+            and cohort_target > restored
+        ):
+            targets.append((cohort_target, cohort_target, "cohort"))
         matched = int(getattr(row, "prefix_matched_tokens", 0))
         if grid is not None:
             if grid[1] > restored:
@@ -152,6 +167,10 @@ class Qwen4ExpServingPrefix:
         """Stop at a known branch point rather than checkpointing past it."""
         start = row.prefill_tokens_seen
         for earliest, depth, kind in row.prefix_targets:
+            if kind == "cohort":
+                if start < depth < start + length:
+                    return depth - start
+                continue
             if kind != "divergence" or not start < depth < start + length:
                 continue
             # The row-split recurrence cycles through three four-token windows.
@@ -182,9 +201,16 @@ class Qwen4ExpServingPrefix:
             due = [target for target in row.prefix_targets if target[0] <= depth]
             row.prefix_targets = [target for target in row.prefix_targets if target[0] > depth]
             hits = [target for target in due if depth <= target[1]]
-            if hits and depth - row.prefix_last_capture >= MIN_CAPTURE_SPACING_TOKENS:
+            if hits and (
+                hits[-1][2] == "cohort"
+                or depth - row.prefix_last_capture >= MIN_CAPTURE_SPACING_TOKENS
+            ):
                 kind = hits[-1][2]
-        if kind is None or depth < MIN_PREFIX_TOKENS or depth <= row.prefix_last_capture:
+        if kind is None or depth <= row.prefix_last_capture:
+            return
+        if depth < MIN_PREFIX_TOKENS and not (
+            kind == "cohort" and depth >= MIN_COHORT_PREFIX_TOKENS
+        ):
             return
         draft = row.draft if row.draft is not None and row.previous_hidden is not None else None
         try:

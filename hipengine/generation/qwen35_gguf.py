@@ -52,6 +52,17 @@ from hipengine.generation.packed_decode_ownership import (
     flush_packed_decode_owners,
     flush_packed_decode_owners_if_chunk_changed,
 )
+from hipengine.generation.prefix_cohort import (
+    MIN_COHORT_PREFIX_TOKENS,
+    cohort_prefix_target,
+    longest_common_prefix,
+)
+
+# A short-prefix cohort clones the representative's recurrent/conv state into
+# each peer.  Keep the clone cost below a conservative one MiB per avoided
+# prefill token; otherwise the packed full-prompt route is cheaper.  Page-
+# aligned prefixes share KV pages and skip this short-prefix estimate.
+_COHORT_CLONE_BYTES_PER_REUSED_TOKEN = 1 << 20
 from hipengine.generation.constraints import token_sequence_state_for_tokens
 from hipengine.generation.deadline import (
     GenerationCancelled,
@@ -7040,6 +7051,7 @@ class _GGUFResidentLoopRow:
     prefix_snapshot_hit: bool = False
     prefix_admission_fallback: bool = False
     prefix_fallback_reason: str | None = None
+    cohort_prefix_target: int = 0
     mtp2_candidate_budget: int = 0
     mtp2_requested_budget: int = 0
     mtp2_prompt_streaming: bool = False
@@ -7244,6 +7256,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._prefix_snapshot_evictions = 0
         self._prefix_snapshot_captures = 0
         self._prefix_snapshot_capture_bytes = 0
+        self._cohort_prefix_sources = 0
+        self._cohort_prefix_reuses = 0
+        self._cohort_prefix_reused_tokens = 0
         self._prefix_usable_hits = 0
         self._prefix_unusable_hits = 0
         self._prefix_contiguous_admissions = 0
@@ -8079,6 +8094,195 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         self._finalize_c1_shadow_bundle(bundle, reason=str(reason))
 
+    def plan_admission(self, pending, *, max_items: int):
+        """Admit one representative per shared-prefix pending cohort first.
+
+        A cache-only path misses a simultaneous empty-cache burst because every
+        row is admitted before any checkpoint exists. Keep the later rows of a
+        cohort pending while one representative prefills to the shared target;
+        the next admission tick can then clone that state into the peers.
+        Unrelated requests continue to fill the remaining admission budget.
+        """
+
+        pending_rows = tuple(pending)
+        limit = max(0, int(max_items))
+        if limit <= 0 or not pending_rows:
+            return ()
+        if self._kv_pool is None or getattr(self, "_prefix_cache", None) is None:
+            return tuple(int(request.request_id) for request in pending_rows[:limit])
+        selected: list[int] = []
+        held: set[int] = set()
+        for request in pending_rows:
+            if len(selected) >= limit:
+                break
+            rid = int(request.request_id)
+            if rid in held:
+                continue
+            row = self._rows.get(rid)
+            if (
+                row is None
+                or int(row.request.max_tokens) <= 0
+                or row.lease is not None
+                or row.kv_allocation is not None
+                or not self._prefix_reuse_supported(row)
+            ):
+                selected.append(rid)
+                continue
+            if self._active_cohort_prefix_source(row) is not None:
+                selected.append(rid)
+                continue
+            if self._cohort_source_pending_for(row):
+                held.add(rid)
+                continue
+            peer_plan = self._cohort_peer_targets(row, pending_rows, held)
+            if peer_plan is not None:
+                target, peer_ids = peer_plan
+                row.cohort_prefix_target = int(target)
+                self._cohort_prefix_sources += 1
+                selected.append(rid)
+                held.update(peer_ids)
+                continue
+            selected.append(rid)
+        return tuple(selected)
+
+    def prefill_quantum(self, request: RequestState, cap: int) -> int:
+        """Stop a cohort representative exactly on its shared-prefix target."""
+
+        row = self._rows.get(int(request.request_id))
+        if row is None:
+            return int(cap)
+        target = int(getattr(row, "cohort_prefix_target", 0))
+        if target > 0 and not row.prefix_reused_tokens:
+            seen = int(row.prefill_tokens_seen)
+            if seen < target:
+                return min(int(cap), target - seen)
+        return int(cap)
+
+    @staticmethod
+    def _cohort_state_clone_estimate(session: Any) -> int:
+        scratch = getattr(session, "scratch", None)
+        if scratch is None:
+            return 0
+        total = 0
+        for name in ("layer_conv_states", "layer_recurrent_states"):
+            for buffer in getattr(scratch, name, ()) or ():
+                if buffer is not None:
+                    total += int(getattr(buffer, "nbytes", 0))
+        return total
+
+    def _cohort_peer_targets(
+        self,
+        row: _GGUFResidentLoopRow,
+        pending,
+        held: set[int],
+    ) -> tuple[int, set[int]] | None:
+        prompt = row.prompt_ids
+        if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
+            return None
+        best_target = 0
+        candidates: list[_GGUFResidentLoopRow] = []
+        for request in pending:
+            oid = int(request.request_id)
+            if oid == int(row.request_id) or oid in held:
+                continue
+            other = self._rows.get(oid)
+            if (
+                other is None
+                or int(other.request.max_tokens) <= 0
+                or other.lease is not None
+                or other.kv_allocation is not None
+                or not self._prefix_reuse_supported(other)
+            ):
+                continue
+            candidates.append(other)
+            shared = longest_common_prefix(prompt, other.prompt_ids)
+            target = cohort_prefix_target(
+                shared,
+                min_prompt_length=min(len(prompt), len(other.prompt_ids)),
+            )
+            if target > best_target:
+                best_target = target
+        if best_target <= 0:
+            return None
+        if best_target % 256 != 0:
+            probe = self._available[-1].session if self._available else None
+            estimate = 0 if probe is None else self._cohort_state_clone_estimate(probe)
+            if estimate > best_target * _COHORT_CLONE_BYTES_PER_REUSED_TOKEN:
+                return None
+        peers = {
+            int(other.request_id)
+            for other in candidates
+            if len(other.prompt_ids) > best_target
+            and tuple(other.prompt_ids[:best_target]) == tuple(prompt[:best_target])
+        }
+        if not peers:
+            return None
+        return int(best_target), peers
+
+    def _cohort_source_pending_for(self, row: _GGUFResidentLoopRow) -> bool:
+        prompt = row.prompt_ids
+        for source in tuple(self._rows.values()):
+            if source.request_id == row.request_id:
+                continue
+            target = int(getattr(source, "cohort_prefix_target", 0))
+            if target < MIN_COHORT_PREFIX_TOKENS or target >= len(prompt):
+                continue
+            if len(source.prompt_ids) <= target:
+                continue
+            if tuple(prompt[:target]) != tuple(source.prompt_ids[:target]):
+                continue
+            if source.lease is None or source.kv_allocation is None:
+                continue
+            position = int(getattr(source.lease.session, "position", -1))
+            if 0 <= position < target:
+                return True
+        return False
+
+    def _active_cohort_prefix_source(
+        self,
+        row: _GGUFResidentLoopRow,
+    ) -> _GGUFPrefixReuseSource | None:
+        if getattr(self, "_prefix_cache", None) is None:
+            return None
+        if not self._prefix_reuse_supported(row):
+            return None
+        prompt = row.prompt_ids
+        if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
+            return None
+        for source in tuple(self._rows.values()):
+            if source.request_id == row.request_id:
+                continue
+            target = int(getattr(source, "cohort_prefix_target", 0))
+            if target < MIN_COHORT_PREFIX_TOKENS or target >= len(prompt):
+                continue
+            if len(source.prompt_ids) <= target:
+                continue
+            if tuple(prompt[:target]) != tuple(source.prompt_ids[:target]):
+                continue
+            if source.lease is None or source.kv_allocation is None:
+                continue
+            session = source.lease.session
+            if int(getattr(session, "position", -1)) != target:
+                continue
+            if self._processed_tokens(source) != tuple(source.prompt_ids[:target]):
+                continue
+            if target % 256 == 0:
+                prefix_pages = target // 256
+                block_ids = tuple(
+                    int(block_id)
+                    for block_id in source.kv_allocation.block_ids[:prefix_pages]
+                )
+                if len(block_ids) != prefix_pages:
+                    continue
+            else:
+                block_ids = ()
+            return _GGUFPrefixReuseSource(
+                matched_tokens=tuple(source.prompt_ids[:target]),
+                block_ids=block_ids,
+                source_row=source,
+            )
+        return None
+
     def reserve_admission(self, request: RequestState) -> None:
         """Reserve and bind real device KV before scheduler slot publication."""
 
@@ -8124,6 +8328,81 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         start = time.perf_counter()
         prefix_source = self._prefix_source_for(row)
         self._prefix_phase_add("admission_lookup", start)
+        if prefix_source is not None and len(prefix_source.matched_tokens) % 256 != 0:
+            matched_tokens = prefix_source.matched_tokens
+            source_row = prefix_source.source_row
+            if source_row is None or source_row.lease is None:
+                prefix_source = None
+            else:
+                start = time.perf_counter()
+                try:
+                    allocation = pool.allocate(
+                        row.request_id,
+                        pages,
+                        now_seconds=time.monotonic(),
+                        require_contiguous=False,
+                    )
+                except MemoryError as exc:
+                    stats = pool.stats
+                    raise GenerationAdmissionRejected(
+                        str(exc),
+                        resource="device_kv_pool",
+                        request_id=int(row.request_id),
+                        requested_units=pages,
+                        current_units=int(stats.current_pages),
+                        capacity_units=(
+                            int(pool.high_water_pages)
+                            if pool.high_water_pages is not None
+                            else None
+                        ),
+                    ) from exc
+                try:
+                    lease.session.bind_device_kv_allocation(pool, allocation)
+                except Exception:
+                    pool.release(row.request_id, now_seconds=time.monotonic())
+                    raise
+                self._prefix_phase_add("admission_pool", start)
+                try:
+                    restore_start = time.perf_counter()
+                    cloned_bytes = int(
+                        lease.session.clone_current_state_from(
+                            source_row.lease.session,
+                            position=len(matched_tokens),
+                        )
+                    )
+                    self._prefix_phase_add("admission_restore_state", restore_start)
+                except Exception:
+                    if getattr(lease.session, "device_kv_allocation", None) is not None or getattr(
+                        lease.session, "allocation", None
+                    ) is not None:
+                        lease.session.unbind_device_kv_allocation()
+                    pool.release(row.request_id, now_seconds=time.monotonic())
+                    raise
+                if not self._available or self._available[-1] is not lease:
+                    lease.session.invalidate_device_kv_graphs()
+                    lease.session.unbind_device_kv_allocation()
+                    pool.release(row.request_id, now_seconds=time.monotonic())
+                    raise RuntimeError("GGUF available-session order changed during cohort admission")
+                self._available.pop()
+                row.lease = lease
+                row.kv_allocation = allocation
+                row.prefix_matched_tokens = len(matched_tokens)
+                row.prefix_reused_tokens = len(matched_tokens)
+                row.prefix_source_request_id = int(source_row.request_id)
+                row.prefix_source_kind = "active_current"
+                row.prefix_state_clone_bytes = cloned_bytes
+                row.prefix_snapshot_hit = False
+                row.prefix_fallback_reason = None
+                self._prefix_usable_hits += 1
+                self._prefix_reused_tokens += len(matched_tokens)
+                self._prefix_state_clone_bytes += cloned_bytes
+                self._cohort_prefix_reuses += 1
+                self._cohort_prefix_reused_tokens += len(matched_tokens)
+                refresh_start = time.perf_counter()
+                self._refresh_prefix_cache(row)
+                self._prefix_phase_add("admission_refresh", refresh_start)
+                self._sample_kv_hip_memory()
+                return
         if prefix_source is not None:
             matched_tokens = prefix_source.matched_tokens
             prefix_pages = len(matched_tokens) // 256
@@ -8228,6 +8507,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     if prefix_source.snapshot is not None
                     else "active_current"
                 )
+                if row.prefix_source_kind == "active_current":
+                    self._cohort_prefix_reuses += 1
+                    self._cohort_prefix_reused_tokens += len(matched_tokens)
                 row.prefix_state_clone_bytes = cloned_bytes
                 row.prefix_snapshot_hit = prefix_source.snapshot is not None
                 row.prefix_fallback_reason = None
@@ -8318,6 +8600,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if not self._prefix_reuse_supported(row):
             self._note_prefix_fallback(row, "sampling_unsupported")
             return None
+        cohort_source = self._active_cohort_prefix_source(row)
+        if cohort_source is not None:
+            row.prefix_eligible = True
+            row.prefix_lookup = True
+            return cohort_source
         if len(row.prompt_ids) <= 256:
             self._note_prefix_fallback(row, "prompt_too_short")
             return None
@@ -8711,6 +8998,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "phase_ms": dict(getattr(self, "_prefix_phase_ms", {})),
             "phase_calls": dict(getattr(self, "_prefix_phase_calls", {})),
             "snapshot_bytes": snapshot_bytes,
+            "cohort_prefix_sources": int(getattr(self, "_cohort_prefix_sources", 0)),
+            "cohort_prefix_reuses": int(getattr(self, "_cohort_prefix_reuses", 0)),
+            "cohort_prefix_reused_tokens": int(
+                getattr(self, "_cohort_prefix_reused_tokens", 0)
+            ),
             "provider_checkpoint_device_bytes": provider_device_bytes,
             "provider_checkpoint_host_bytes": provider_host_bytes,
             "retained_checkpoint_owner_device_bytes": retained_owner_bytes,

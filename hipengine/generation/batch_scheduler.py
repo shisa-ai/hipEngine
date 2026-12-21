@@ -1220,12 +1220,15 @@ class ResidentBatchScheduler:
         *,
         chunk_size: int,
         ready: Callable[[int], bool] | None = None,
+        quantum: Callable[[RequestState, int], int] | None = None,
     ) -> WorkItem | None:
         """Emit one legacy FCFS prefill chunk and advance its prompt cursor.
 
         ``ready`` lets the runner defer a row whose first chunk would forfeit
         state it cannot recover (an MTP prompt activation held by another
         request). A deferred row keeps its cursor, so no prompt work is lost.
+        ``quantum`` may shorten one row's chunk to land on a shared-prefix
+        boundary without changing the configured chunk budget.
         """
 
         if chunk_size <= 0:
@@ -1235,7 +1238,17 @@ class ResidentBatchScheduler:
                 continue
             request = self.active_batch.requests[request_id]
             if request.remaining_prefill > 0:
-                return self._take_prefill_work(request_id, chunk_size=chunk_size)
+                limit = int(chunk_size)
+                if quantum is not None:
+                    limit = quantum(request, limit)
+                    if not 0 < int(limit) <= int(chunk_size):
+                        raise ValueError(
+                            "prefill quantum must be positive and within the chunk budget"
+                        )
+                return self._take_prefill_work(
+                    request_id,
+                    chunk_size=int(limit),
+                )
         return None
 
     def next_round_robin_prefill_work(
@@ -1259,15 +1272,17 @@ class ResidentBatchScheduler:
                 continue
             if ready is not None and not ready(request.request_id):
                 continue
+            limit = int(chunk_size)
             if quantum is not None:
                 limit = quantum(request, chunk_size)
-                if not 0 < limit <= chunk_size:
-                    raise ValueError("prefill quantum must be positive and within the chunk budget")
-                chunk_size = limit
+                if not 0 < int(limit) <= int(chunk_size):
+                    raise ValueError(
+                        "prefill quantum must be positive and within the chunk budget"
+                    )
             self._prefill_round_robin_slot = (slot + 1) % self.capacity
             return self._take_prefill_work(
                 request.request_id,
-                chunk_size=chunk_size,
+                chunk_size=int(limit),
             )
         return None
 
@@ -1300,6 +1315,7 @@ class ResidentBatchScheduler:
         max_rows: int,
         ready: Callable[[int], bool] | None = None,
         needs_activation: Callable[[int], bool] | None = None,
+        quantum: Callable[[RequestState, int], int] | None = None,
     ) -> WorkItem | None:
         """Emit one stable multi-request prefill quantum.
 
@@ -1323,6 +1339,7 @@ class ResidentBatchScheduler:
         if chunk_size <= 0 or max_rows <= 0:
             raise ValueError("chunk_size/max_rows must be positive")
         selected: list[int] = []
+        limits: dict[int, int] = {}
         claim_taken = False
         for request_id in self.active_batch.active_request_ids:
             request = self.active_batch.requests[request_id]
@@ -1330,12 +1347,20 @@ class ResidentBatchScheduler:
                 continue
             if ready is not None and not ready(request_id):
                 continue
+            limit = int(chunk_size)
+            if quantum is not None:
+                limit = int(quantum(request, chunk_size))
+                if not 0 < limit <= int(chunk_size):
+                    raise ValueError(
+                        "prefill quantum must be positive and within the chunk budget"
+                    )
             if needs_activation is not None and needs_activation(request_id):
                 if claim_taken:
                     continue
                 # A short prompt releases its claim before the next row runs;
                 # a chunked opener retains it, excluding every later opener.
-                claim_taken = request.remaining_prefill > int(chunk_size)
+                claim_taken = request.remaining_prefill > limit
+            limits[request_id] = limit
             selected.append(request_id)
             if len(selected) >= int(max_rows):
                 break
@@ -1346,7 +1371,7 @@ class ResidentBatchScheduler:
         slots: list[int] = []
         for request_id in selected:
             request = self.active_batch.requests[request_id]
-            updated, chunk = request.take_prefill(int(chunk_size))
+            updated, chunk = request.take_prefill(int(limits[request_id]))
             self.active_batch.update_request(updated)
             self._update_kv_pages(updated)
             chunks.append(chunk)
