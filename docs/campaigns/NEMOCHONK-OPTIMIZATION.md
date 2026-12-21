@@ -45,23 +45,25 @@ until its acceptance evidence is recorded.
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk and Q8 G32 router gate (decode rows <= 8) landed default-on; add Q8_G64 indexer/target head and full operator rows |
 | P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen with G32 Q5 coarse table landed default-on; Q4 coarse rejected (survivor explosion); two-stage/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
-| P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
+| P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; scalar 8-token chunked WY/UT rejected (56.5 vs 17.3 ms/layer); WMMA WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
-| P1-3 attention/indexer | partial | Panel index scoring + radix top-k landed; Bc=128 register-K WMMA attention remains |
+| P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange landed; Bc=128 register-K WMMA attention remains |
 | P1-4 serving/cache/concurrency | open | Suffix index, disk cache, scheduler policies |
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1721.9/2361.2/2342.0 tok/s (final combined median of 3 after
-BN384 panels, prefill reduction cleanup, and double-buffered packed tile
-products) (16K indexer score 1454 -> 169 ms, top-k 805 -> 70 ms, MoE W2
-1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms, single-request chunk
-16384);
-decode on the 5-token/24-token bench: AR 47.20 tok/s and MTP
-depth 1/2/3/adaptive 62.03/62.75/61.40/61.99 tok/s all token-matching AR
-(isolated runs reached AR 47.39 and adaptive 63.15; run-to-run spread ~1-2%).
+512/4096/16384 = 1725.4/2372.5/2357.4 tok/s (final combined median of 3 after
+BN384 panels, prefill reduction cleanup, double-buffered packed tile products,
+vectorized wide read/write, padded WMMA attention score exchange, and router
+top-k barrier reduction) (16K indexer score 1454 -> 169 ms, top-k 805 -> 70 ms,
+MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms, single-request
+chunk 16384);
+decode on the 5-token/24-token bench: AR 47.68 tok/s and MTP
+depth 1/2/3/adaptive 61.75/62.55/61.56/62.40 tok/s all token-matching AR
+(isolated runs reached AR 47.39 and adaptive 63.15 before this batch; run-to-run
+spread ~1-2%).
 Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
 screen + packed trunk):
 ΔNLL +0.00393 mean (limit +0.005), categories max +0.01280 (limit +0.02),
@@ -898,7 +900,10 @@ not a model-identity or fixture gate).
 
 ### P0-4. Replace sequential GDP prefill with chunked WY/UT WMMA or a fused scan
 
-**Status:** open. **Depends on:** Phase 0 profile of GDP share.
+**Status:** partial. **Depends on:** Phase 0 profile of GDP share. A scalar
+8-token chunked WY/UT prototype was validated (rel L2 3.6e-9) but measured
+56.5 ms/layer vs 17.3 ms/layer for rowsplit due to extra M/P dot work and LDS
+traffic; deleted 2026-12-21. Remaining paths are WMMA WY/UT or a fused scan.
 
 **Adopt.** faf's `gdp_wy_wmma_prefill` (BT=10, 510-token strips sized for the
 32 MiB MALL, `half-u` F16 hi+lo on U/PU/K^T U) and/or Crucible's
@@ -1053,7 +1058,10 @@ radix top-k, prefix-chunk skipping, and a combined MoE W1/W2 panel launch
 landed 2026-12-21: 16K prefill 1596 -> 2111 tok/s, indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, sparse WMMA attention 808 -> 542 ms with pre-decoded FP8 KV
 scratch, single-request chunk 16384 (workspace 6.86 GiB). Bc=128 register-K
-WMMA attention remains.
+WMMA attention remains. 2026-12-21: padded the WMMA partial-score exchange to
+a 12-float lane stride with float4 loads/stores and reduced router top-k to
+warp-0 register selection (1.25 -> 1.13 ms/layer prefill); combined prefill
+4K/16K improved 2361.2 -> 2372.5 / 2342.0 -> 2357.4 tok/s.
 
 - Adopt faf's Bc=128 register-K WMMA v2 prefill (zero K LDS, direct register K
   with prefetch, streaming index loads, ≤24 KiB LDS, 2 workgroups/CU) and
