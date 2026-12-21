@@ -6213,6 +6213,14 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
             if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
             else ()
         )
+        reasoning_off_suppress_token_ids = (
+            _reasoning_off_suppress_token_ids(
+                request, engine, prepared_thinking=prepared_thinking,
+                chat_default_max_tokens=config.chat_default_max_tokens,
+            )
+            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
+            else ()
+        )
         forced_tool_token_ids, strict_tool_schema_prefix_anchored = (
             _required_tool_sampling_forced_prefix(request, engine)
             if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
@@ -6253,6 +6261,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 (
                     *(int(token) for token in (request.suppress_token_ids or ())),
                     *no_tool_suppress_token_ids,
+                    *reasoning_off_suppress_token_ids,
                 )
             )
         )
@@ -14239,6 +14248,42 @@ def _thinking_budget_sampling_kwargs(
         "thinking_hard_token_cap": cap,
         "thinking_soft_close_window": min(int(thinking.soft_close_window or 0), cap),
     }
+
+
+def _reasoning_off_suppress_token_ids(
+    request: ChatCompletionRequest,
+    engine: Any,
+    *,
+    prepared_thinking: _ThinkingControl | None,
+    chat_default_max_tokens: int | None,
+) -> tuple[int, ...]:
+    """Tokens that open a reasoning block, suppressed while reasoning is off.
+
+    A model whose off level is only a hint (Inkling 2 at effort 0 still opens
+    its thinking channel) declares ``reasoning_off_suppress_markers``; each
+    marker must be one token.
+    """
+
+    target = _model_chat_protocol_target(engine)
+    markers = tuple(getattr(target, "reasoning_off_suppress_markers", ()) or ())
+    if not markers:
+        return ()
+    thinking = _request_thinking_control(
+        request, engine, chat_default_max_tokens=chat_default_max_tokens,
+        prepared=prepared_thinking,
+    )
+    if thinking.enabled is not False and thinking.effective_enabled is not False:
+        return ()
+    token_ids: list[int] = []
+    for marker in markers:
+        ids = _tokenize_text(engine, str(marker))
+        if len(ids) != 1:
+            raise OpenAIHTTPError(
+                500, f"reasoning-off marker {marker!r} is not a single token",
+                code="server_error",
+            )
+        token_ids.append(int(ids[0]))
+    return tuple(token_ids)
 
 
 def _no_tool_sampling_suppress_token_ids(

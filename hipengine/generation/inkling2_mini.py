@@ -28,6 +28,9 @@ class Inkling2ReferenceGenerator:
     supports_thinking_budget = False
     chat_template_reasoning_effort = True
     reasoning_parser_name = tool_parser_name = "inkling2_messages"
+    # Effort 0 ("none") is a hint: live on gfx1151 the model still opened its
+    # thinking channel on 6/6 probe prompts.  Off suppresses the channel.
+    reasoning_off_suppress_markers = ("<|content_thinking|>",)
 
     @property
     def chat_tool_parser(self):

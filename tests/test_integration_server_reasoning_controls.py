@@ -161,8 +161,8 @@ def _nemochonk_target():
     return target
 
 
-def _post(target, body, *, stream: bool = False):
-    engine = RecordingEngine(target)
+def _post(target, body, *, stream: bool = False, engine_type=None):
+    engine = (engine_type or RecordingEngine)(target)
     config = ServerConfig(
         model="fake-path",
         served_model_name="fake-model",
@@ -334,7 +334,9 @@ def test_inkling2_effort_map_off_and_budget_rejected():
     assert response.status_code == 200, response.text
     assert "EFFORT=max" in _prompt_text(engine)
 
-    engine, response = _post(_inkling2_target(), {"reasoning_effort": "none"})
+    engine, response = _post(
+        _inkling2_target(), {"reasoning_effort": "none"}, engine_type=_SingleTokenMarkerEngine
+    )
     assert response.status_code == 200, response.text
     assert "EFFORT=none" in _prompt_text(engine)
 
@@ -851,3 +853,37 @@ def test_inkling2_thinking_channel_is_split_into_reasoning(stream):
         reasoning, content = message.get("reasoning_content") or "", message.get("content") or ""
     assert reasoning == "Capital of Australia: Canberra."
     assert content == "Canberra."
+
+
+class _SingleTokenMarkerEngine(RecordingEngine):
+    def tokenize(self, text: str) -> list[int]:
+        return [77] if text == "<|content_thinking|>" else [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("body", "suppressed"),
+    [
+        ({}, False),
+        ({"reasoning_effort": "minimal"}, False),
+        ({"reasoning_effort": "none"}, True),
+        ({"enable_thinking": False}, True),
+        ({"reasoning": {"effort": "off"}}, True),
+    ],
+)
+def test_inkling2_off_suppresses_thinking_channel(body, suppressed):
+    # Effort 0 is only a hint to the model; off suppresses the channel.
+    engine = _SingleTokenMarkerEngine(_inkling2_target())
+    config = ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    request = {"model": "fake-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+    request.update(body)
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post("/v1/chat/completions", json=request)
+    assert response.status_code == 200, response.text
+    assert (77 in _sampling(engine).suppress_token_ids) is suppressed
+
+
+def test_reasoning_off_marker_must_be_one_token():
+    engine, response = _post(_inkling2_target(), {"reasoning_effort": "none"})
+    assert response.status_code == 500
+    assert "single token" in response.json()["error"]["message"]
