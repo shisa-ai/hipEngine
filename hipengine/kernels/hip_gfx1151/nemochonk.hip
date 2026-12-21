@@ -1116,7 +1116,15 @@ template <int LANES>
 __device__ inline float gdp_rs_group_sum(float value) {
 #pragma unroll
   for (int d = 1; d < LANES; d <<= 1) {
-    value += __shfl_xor_sync(0xffffffffffffffffULL, value, d);
+    value += __shfl_xor(value, d, 32);
+  }
+  return value;
+}
+
+__device__ inline float gdp_rs_warp_sum(float value) {
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    value += __shfl_xor(value, d, 32);
   }
   return value;
 }
@@ -1243,13 +1251,13 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
   const auto commit_window = [&](const GdpRowsplitWindow<HOUSEHOLDER>& r,
                                  int lds) {
     float qsum = gdp_rs_dot4(r.q, r.q);
-    qsum = warp_sum(qsum);
+    qsum = gdp_rs_warp_sum(qsum);
     s_qk[lds][warp][0][qk_slot] =
         gdp_rs_scale4(r.q, rsqrtf(qsum + 1e-6f) * qk_scale);
 #pragma unroll
     for (int h = 0; h < HOUSEHOLDER; ++h) {
       float ksum = gdp_rs_dot4(r.k[h], r.k[h]);
-      ksum = warp_sum(ksum);
+      ksum = gdp_rs_warp_sum(ksum);
       s_qk[lds][warp][1 + h][qk_slot] =
           gdp_rs_scale4(r.k[h], rsqrtf(ksum + 1e-6f));
       s_v[lds][warp][h][lane] = r.v[h];
