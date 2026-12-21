@@ -2822,7 +2822,7 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   __shared__ nemo_attn_half_t k_tile[kKBatch][kStride];
   __shared__ nemo_attn_half_t v_tile[kKBatch][kStride];
   __shared__ float partial_scores[kDimGroups][32][8];
-  __shared__ int64_t row_tile[kKBatch];
+  __shared__ int64_t row_tile[2][kKBatch];
 
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -2849,36 +2849,39 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   float running_max = -INFINITY;
   float running_sum = 0.0f;
 
-  for (int base = 0; base < total; base += kKBatch) {
-    if (tid < kKBatch) {
-      const int pos = base + tid;
-      int64_t row = -1;
-      if (sparse) {
-        if (pos < topk) {
-          const int idx = irow[pos];
-          if constexpr (Decoded) {
-            if (idx >= 0 && idx < live) row = idx;
-          } else {
-            if (idx >= 0) {
-              row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
-            }
+  const auto load_row = [&](int pos) -> int64_t {
+    int64_t row = -1;
+    if (sparse) {
+      if (pos < topk) {
+        const int idx = irow[pos];
+        if constexpr (Decoded) {
+          if (idx >= 0 && idx < live) row = idx;
+        } else {
+          if (idx >= 0) {
+            row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
           }
         }
-      } else if (pos < total) {
-        if constexpr (Decoded) {
-          row = pos;
-        } else {
-          row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
-        }
       }
-      row_tile[tid] = row;
+    } else if (pos < total) {
+      if constexpr (Decoded) {
+        row = pos;
+      } else {
+        row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+      }
     }
-    __syncthreads();
+    return row;
+  };
+  if (tid < kKBatch) row_tile[0][tid] = load_row(tid);
+  __syncthreads();
+  int batch_idx = 0;
+  for (int base = 0; base < total; base += kKBatch, ++batch_idx) {
+    const int cur = batch_idx & 1;
+    if (tid < kKBatch) row_tile[cur ^ 1][tid] = load_row(base + kKBatch + tid);
 
     for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
       const int key = chunk / kChunksPerKey;
       const int dim = (chunk - key * kChunksPerKey) * 8;
-      const int64_t row = row_tile[key];
+      const int64_t row = row_tile[cur][key];
       nemo_attn_half_t* kd = &k_tile[key][dim];
       nemo_attn_half_t* vd = &v_tile[key][dim];
       if (row >= 0) {
@@ -2927,7 +2930,7 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const int key = 2 * e + lane_hi;
-      const bool visible = row_tile[key] >= 0;
+      const bool visible = row_tile[cur][key] >= 0;
       const float s = visible ? total_scores[e] * scale : -INFINITY;
       total_scores[e] = s;
       local_max = fmaxf(local_max, s);
