@@ -25,6 +25,7 @@ class _Row:
     logits: object = None
     output: GenerationOutput | None = None
     sampler: object = None
+    grammar: object = None
 
     def release(self):
         if self.sampler is not None:
@@ -64,7 +65,8 @@ class Inkling2ResidentRunner:
             if rid in self.rows or rid in self.outputs:
                 raise ValueError(f"Inkling 2 request {rid} is already registered")
             self.rows[rid] = _Row(request, prompt, RowSamplingState(
-                prompt_tokens=prompt, seed=row_seed_for_index(request, i), row_index=i))
+                prompt_tokens=prompt, seed=row_seed_for_index(request, i), row_index=i),
+                grammar=self.generator._grammar_session(request))
 
     def bind_request_lifetime(self, request_ids, request):
         for rid in request_ids:
@@ -90,7 +92,7 @@ class Inkling2ResidentRunner:
             if getattr(model, 'resident_decode', False):
                 plan = plan_sampler(row.request, native_gpu_available=True)
                 # Bounded top-k was slower than host selection on the packed head.
-                if (plan.mode is SamplingMode.GPU_SAMPLE and not plan.active_processors
+                if (plan.mode is SamplingMode.GPU_SAMPLE and not plan.active_processors and row.grammar is None
                         and not row.request.top_k and not row.request.logprobs and not row.request.top_logprobs):
                     row.sampler = model.projection.new_sampler()
 
@@ -137,7 +139,7 @@ class Inkling2ResidentRunner:
         greedy = getattr(self.generator.model, 'decode_greedy', None)
         if (len(stepped) == 1 and greedy is not None
                 and plan_sampler(stepped[0].request).mode is SamplingMode.GREEDY_FAST
-                and stepped[0].sampling.peek_forced_token() is None):
+                and stepped[0].sampling.peek_forced_token() is None and stepped[0].grammar is None):
             logits = self.generator.model.decode_rows([(stepped[0].session, stepped[0].generated[-1])], greedy=True)
         else:
             logits = self.generator.model.decode_rows([(row.session, row.generated[-1]) for row in stepped])
@@ -147,8 +149,13 @@ class Inkling2ResidentRunner:
 
     def _decode(self, rid, row):
         if isinstance(row.logits, int):
+            if row.grammar is not None:
+                raise RuntimeError("Inkling 2 grammar rows must not take the device greedy route")
             token, mode = row.logits, SamplingMode.GREEDY_FAST
             row.sampling.observe(token)
+        elif row.grammar is not None:
+            sampled = self.generator._select_with_grammar(row.logits, row.request, row.sampling, row.grammar)
+            token, mode = sampled.token_id, sampled.mode
         elif row.sampler is not None:
             sampled = self.generator.model.projection.sample_capped(row.sampler, row.logits, row.request, row.sampling)
             token, mode = sampled.token_id, sampled.mode

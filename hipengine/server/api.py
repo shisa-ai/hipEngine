@@ -14362,6 +14362,11 @@ def _grammar_sampling_spec(request, engine, *, prepared_thinking: _ThinkingContr
             spec = {"format":grammar_format,"tools":tools,
                     "mode":"required" if mode in {"required","function"} else "auto",
                     "name":name,"answer":spec,"parallel":request.parallel_tool_calls is not False}
+    envelope = getattr(target, "grammar_envelope", None)
+    if spec is not None and envelope and spec.get("format") != envelope:
+        # Models whose output is framed (message headers, channels) own the
+        # framing; the requested format becomes the answer inside it.
+        spec = {"format": str(envelope), "answer": spec}
     if spec is not None:
         thinking_markers = getattr(target, "grammar_thinking_markers", None)
         special_ids = getattr(target, "grammar_special_token_ids", None)
@@ -16633,6 +16638,10 @@ def _json_object_close_forcing_for_phase(
     """
 
     if not _json_object_close_forcing(request):
+        return False
+    if not getattr(_model_chat_protocol_target(engine), "supports_json_object_close_forcing", True):
+        # The generator enforces JSON another way (its output grammar) or not
+        # at all; the answer is validated after generation either way.
         return False
     if not isinstance(request, ChatCompletionRequest) or thinking_budget:
         return True

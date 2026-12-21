@@ -96,6 +96,9 @@ class MuseGlimmerGGUFGenerator:
     vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
+    # No text-level JSON-object closer: JSON answers are validated after
+    # generation, the same with reasoning on or off.
+    supports_json_object_close_forcing = False
     supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH

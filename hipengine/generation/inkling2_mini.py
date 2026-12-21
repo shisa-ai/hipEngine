@@ -7,6 +7,8 @@ import re
 from collections import deque
 from dataclasses import replace
 
+import numpy as np
+
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
@@ -31,6 +33,58 @@ class Inkling2ReferenceGenerator:
     # Effort 0 ("none") is a hint: live on gfx1151 the model still opened its
     # thinking channel on 6/6 probe prompts.  Off suppresses the channel.
     reasoning_off_suppress_markers = ("<|content_thinking|>",)
+    # Constrained output runs through an llguidance grammar in Inkling's
+    # message framing (hipengine/generation/grammar.py, inkling2_messages):
+    # JSON schema, regex, choice and tool calls.  The text-level JSON-object
+    # closer does not know the message headers, so it is never requested.
+    supports_grammar = True
+    supports_json_object_close_forcing = False
+    model_owned_tool_grammar = True
+    model_owned_tool_grammar_format = grammar_envelope = "inkling2_messages"
+
+    @property
+    def grammar_special_token_ids(self):
+        names = {
+            "message_model": "<|message_model|>",
+            "end_message": "<|end_message|>",
+            "content_thinking": "<|content_thinking|>",
+            "content_text": "<|content_text|>",
+            "content_tool_json": "<|content_invoke_tool_json|>",
+        }
+        ids = {role: self.tokenizer.token_to_id(token) for role, token in names.items()}
+        missing = [names[role] for role, token_id in ids.items() if token_id is None]
+        if missing:
+            raise ValueError("Inkling 2 tokenizer is missing grammar control tokens: " + ", ".join(missing))
+        return {role: int(token_id) for role, token_id in ids.items()}
+
+    @property
+    def grammar_tokenizer(self):
+        cached = getattr(self, "_grammar_tokenizer", None)
+        if cached is None:
+            from hipengine.generation.grammar import make_tokenizer
+
+            cached = self._grammar_tokenizer = make_tokenizer(self.tokenizer, eos_token=self.eos_token_id)
+        return cached
+
+    def _grammar_session(self, request):
+        if request.grammar is None:
+            return None
+        from hipengine.generation.grammar import GrammarSession
+
+        return GrammarSession(self.grammar_tokenizer, request.grammar)
+
+    @staticmethod
+    def _select_with_grammar(logits, request, state, grammar):
+        """Mask with the request grammar, select, and advance the matcher."""
+
+        if grammar is None:
+            return select_token(logits, request, state)
+        scores = grammar.mask_logits(logits)
+        sampled = select_token(scores, request, state)
+        if not np.isfinite(scores[int(sampled.token_id)]):
+            raise ValueError("Inkling 2 selected a token outside the output grammar")
+        grammar.accept_token(int(sampled.token_id))
+        return sampled
 
     @property
     def chat_tool_parser(self):
@@ -205,7 +259,7 @@ class Inkling2ReferenceGenerator:
     @staticmethod
     def _validate_request(request, *, speculative=False):
         unsupported = (
-            (request.grammar is not None, "grammar"),
+            (speculative and request.grammar is not None, "grammar with speculative decoding"),
             (request.tool_call_constraint is not None, "tool_call_constraint"),
             (request.json_object_close_forcing, "json_object_close_forcing"),
             (request.thinking_hard_token_cap is not None or request.thinking_close_token_ids, "thinking budget"),
@@ -335,13 +389,14 @@ class Inkling2ReferenceGenerator:
                             raise_if_generation_deadline_expired(request)
                             draft.append({boundary: hidden[i] for boundary, hidden in captured.items()})
             state = RowSamplingState(prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row)
+            grammar = self._grammar_session(request)
             if packed:
                 proposed, accepted, blocks = self._verify_packed(
                     session, draft, drafter, request, state, logits, taps, generated, emit,
                 )
             for i in range(0 if packed else request.max_tokens):
                 raise_if_generation_deadline_expired(request)
-                sampled = select_token(logits, request, state)
+                sampled = self._select_with_grammar(logits, request, state, grammar)
                 token = sampled.token_id
                 if candidates:
                     if candidates.popleft() == token:

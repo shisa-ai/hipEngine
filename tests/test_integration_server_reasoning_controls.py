@@ -540,7 +540,7 @@ _QWEN35_MESSAGES_TEMPLATE = """\
     ("make_target", "attr"),
     [
         (_qwen35_target, "tokenizer"),
-        (_inkling2_target, None),
+        (_laguna_target, "tokenizer"),
     ],
 )
 @pytest.mark.parametrize("with_system", [False, True])
@@ -571,7 +571,8 @@ def test_model_owned_renderer_keeps_structured_output_instructions(
     assert response.status_code == 200, response.text
     prompt = _prompt_text(engine)
     assert "Return only JSON that satisfies this JSON schema" in prompt
-    assert prompt.count("<|im_start|>system") == 1
+    # One system message, whatever the model's framing.
+    assert prompt.count("<|im_start|>system") + prompt.count("<system>") == 1
     if with_system:
         assert "Be brief.\n\nReturn only JSON" in prompt
 
@@ -945,3 +946,43 @@ def test_omission_gets_the_default_level_host_budget():
     # Off installs nothing.
     _engine, _ = _post(_qwen36_target(), {"max_tokens": 400, "enable_thinking": False})
     assert _sampling(_engine).thinking_hard_token_cap is None
+
+
+def _inkling2_grammar_target():
+    target = _inkling2_target()
+    ids = iter(range(200001, 200100))
+    names = {}
+    target.tokenizer = SimpleNamespace(token_to_id=lambda token: names.setdefault(token, next(ids)))
+    target._grammar_tokenizer = object()  # validation is stubbed by captured_grammar
+    return target
+
+
+@pytest.mark.parametrize("body", [{}, {"reasoning_effort": "none"}])
+def test_inkling2_json_uses_its_message_grammar_with_reasoning_on_or_off(body, captured_grammar):
+    # Review: JSON worked with reasoning on (validated afterwards) but was a
+    # 400 with reasoning off, because the generator refuses the text-level
+    # JSON-object closer. Both now use the Inkling message grammar.
+    engine, response = _post(
+        _inkling2_grammar_target(), {"response_format": _JSON_FORMAT, **body},
+        engine_type=_SingleTokenMarkerEngine,
+    )
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert sampling.json_object_close_forcing is False
+    spec = captured_grammar[-1]
+    assert spec["format"] == "inkling2_messages"
+    assert spec["answer"]["format"] == "json_schema"
+    assert spec["reasoning_open"] is (body == {})
+
+
+def test_inkling2_tools_use_its_message_grammar(captured_grammar):
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    engine, response = _post(
+        _inkling2_grammar_target(), {"tools": tools, "tool_choice": "required"},
+        engine_type=_SingleTokenMarkerEngine,
+    )
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).tool_call_constraint is None
+    spec = captured_grammar[-1]
+    assert spec["format"] == "inkling2_messages"
+    assert spec["mode"] == "required" and spec["tools"] == tools
