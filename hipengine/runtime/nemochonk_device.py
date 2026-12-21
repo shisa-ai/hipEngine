@@ -67,6 +67,14 @@ from hipengine.kernels.hip_gfx1151.nemochonk_expand import (
     nemochonk_bf16_tile_product_packed_act,
     nemochonk_lowp_expand,
 )
+from hipengine.kernels.hip_gfx1151.nemochonk_index import (
+    INDEX_PANEL_BYTES,
+    INDEX_PANEL_KEYS,
+    nemochonk_index_pack_key_panels,
+    nemochonk_index_pack_query_panels,
+    nemochonk_index_panel_scores,
+    nemochonk_index_topk,
+)
 from hipengine.kvcache.spans import KVLiveSpans
 from hipengine.loading.nemochonk import (
     NemochonkWeightError,
@@ -2076,6 +2084,17 @@ class NemochonkDeviceRunner:
         )
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
+        if self.fp8_indexer:
+            query_panels = (max_score_rows + 3) // 4
+            key_panels = (INDEX_PANEL_KEYS + 15) // 16
+            self.ws["index_query_panels"] = self.allocator.alloc(
+                max(1, query_panels) * INDEX_PANEL_BYTES
+            )
+            self.ws["index_key_panels"] = self.allocator.alloc(
+                key_panels * INDEX_PANEL_BYTES
+            )
+            self._alloc_f32("index_query_weights", max_score_rows * spec.index_n_heads)
+            self._alloc_f32("index_key_scales", INDEX_PANEL_KEYS)
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
@@ -3050,10 +3069,10 @@ class NemochonkDeviceRunner:
         spec = self.spec
         block_spec = spec.blocks[block]
         indices_ptr = self.ws["indices"]
+        if start_pos + tokens <= spec.index_topk:
+            self.glue.prefix_indices(indices_ptr, tokens, start_pos, spec.index_topk)
+            return indices_ptr
         if not block_spec.has_indexer:
-            if start_pos + tokens <= spec.index_topk:
-                self.glue.prefix_indices(indices_ptr, tokens, start_pos, spec.index_topk)
-                return indices_ptr
             raise NemochonkCapabilityMiss(
                 "sparse MQA block without its own indexer cannot serve context > topk"
             )
@@ -3077,6 +3096,14 @@ class NemochonkDeviceRunner:
         for offset in range(0, tokens, chunk):
             rows = min(chunk, tokens - offset)
             row_start = start_pos + offset
+            if row_start + rows <= spec.index_topk:
+                self.glue.prefix_indices(
+                    indices_ptr + offset * spec.index_topk * 4,
+                    rows,
+                    row_start,
+                    spec.index_topk,
+                )
+                continue
             normed_chunk = normed_ptr + offset * spec.hidden_size * 2
             self.glue.layer_norm(
                 normed_chunk,
@@ -3092,23 +3119,67 @@ class NemochonkDeviceRunner:
                 spec.hidden_size, idx_width,
             )
             if self.fp8_indexer:
-                self.glue.indexer_score_fp8_paged(
-                    self.ws["idx_q"],
-                    layer.idx_cache,
-                    layer.idx_scales,
-                    self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
-                    self.ws["scores"],
-                    rows,
-                    row_start,
-                    spec.index_n_heads,
-                    spec.index_head_dim,
-                    self.context_length,
-                    weights_scale,
-                    spec.dsa_fp8_indexer_q_amax_floor,
-                    spans,
-                    block_shift,
-                    max_pages,
-                )
+                weights_chunk = self.ws["idx_weights"] + offset * spec.index_n_heads * 2
+                if (
+                    spec.index_n_heads == 4
+                    and spec.index_head_dim == 128
+                    and rows >= 8
+                ):
+                    block_table, live_counts = self.glue._span_ptrs(spans)
+                    nemochonk_index_pack_query_panels(
+                        self.ws["idx_q"],
+                        weights_chunk,
+                        self.ws["index_query_panels"],
+                        self.ws["index_query_weights"],
+                        rows,
+                        weights_scale,
+                        spec.dsa_fp8_indexer_q_amax_floor,
+                    )
+                    key_end = min(self.context_length, row_start + rows)
+                    for win_start in range(0, key_end, INDEX_PANEL_KEYS):
+                        win_end = min(win_start + INDEX_PANEL_KEYS, key_end)
+                        nemochonk_index_pack_key_panels(
+                            layer.idx_cache,
+                            layer.idx_scales,
+                            block_table,
+                            live_counts,
+                            self.ws["index_key_panels"],
+                            self.ws["index_key_scales"],
+                            win_start,
+                            win_end,
+                            block_shift,
+                            max_pages,
+                        )
+                        nemochonk_index_panel_scores(
+                            self.ws["index_query_weights"],
+                            self.ws["index_key_panels"],
+                            self.ws["index_query_panels"],
+                            self.ws["index_key_scales"],
+                            self.ws["scores"],
+                            rows,
+                            row_start,
+                            self.context_length,
+                            win_start,
+                            win_end,
+                        )
+                else:
+                    self.glue.indexer_score_fp8_paged(
+                        self.ws["idx_q"],
+                        layer.idx_cache,
+                        layer.idx_scales,
+                        weights_chunk,
+                        self.ws["scores"],
+                        rows,
+                        row_start,
+                        spec.index_n_heads,
+                        spec.index_head_dim,
+                        self.context_length,
+                        weights_scale,
+                        spec.dsa_fp8_indexer_q_amax_floor,
+                        spans,
+                        block_shift,
+                        max_pages,
+                    )
             else:
                 self.glue.indexer_score_paged(
                     self.ws["idx_q"],
@@ -3125,14 +3196,24 @@ class NemochonkDeviceRunner:
                     block_shift,
                     max_pages,
                 )
-            self.glue.indexer_topk(
-                self.ws["scores"],
-                indices_ptr + offset * spec.index_topk * 4,
-                rows,
-                row_start,
-                self.context_length,
-                spec.index_topk,
-            )
+            if spec.index_topk <= 2048:
+                nemochonk_index_topk(
+                    self.ws["scores"],
+                    indices_ptr + offset * spec.index_topk * 4,
+                    rows,
+                    row_start,
+                    self.context_length,
+                    spec.index_topk,
+                )
+            else:
+                self.glue.indexer_topk(
+                    self.ws["scores"],
+                    indices_ptr + offset * spec.index_topk * 4,
+                    rows,
+                    row_start,
+                    self.context_length,
+                    spec.index_topk,
+                )
         return indices_ptr
 
     def _run_mqa_attention(

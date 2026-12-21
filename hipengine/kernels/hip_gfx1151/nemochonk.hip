@@ -4128,8 +4128,8 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
   }
 }
 
-template <bool Accum, int Threads, int M>
-__global__ void __launch_bounds__(Threads) nemochonk_moe_panel_kernel_m(
+template <bool Accum, int Threads>
+__global__ void __launch_bounds__(Threads) nemochonk_moe_panel_kernel(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ scale,
@@ -4149,22 +4149,29 @@ __global__ void __launch_bounds__(Threads) nemochonk_moe_panel_kernel_m(
   const int task = static_cast<int>(blockIdx.y);
   if (task >= chunk_count[0]) return;
   const int32_t rows = chunk_rows[task];
-  if (rows <= 0 || rows > M) return;
-  if constexpr (M > 16) {
-    if (rows <= M - 16) return;
-  }
+  if (rows <= 0 || rows > 128) return;
   const int32_t start = chunk_start[task];
   const int expert = chunk_expert[task];
   __shared__ typename NemoPanelStageSelect<Accum>::type stages[2];
-  if constexpr (Accum) {
-    nemochonk_moe_panel_w2_body<M>(
-        x, w, scale, sorted_orig, sorted_weights, out_f32,
-        start, rows, expert, k, n, slots, stages);
-  } else {
-    nemochonk_moe_panel_w1_body<M>(
-        x, w, scale, sorted_rows, activation, out_bf16,
-        start, rows, expert, k, n, slots, stages);
+#define NEMO_PANEL_BODY(M)                                                     \
+  if constexpr (Accum) {                                                       \
+    nemochonk_moe_panel_w2_body<M>(                                            \
+        x, w, scale, sorted_orig, sorted_weights, out_f32,                     \
+        start, rows, expert, k, n, slots, stages);                             \
+  } else {                                                                     \
+    nemochonk_moe_panel_w1_body<M>(                                            \
+        x, w, scale, sorted_rows, activation, out_bf16,                        \
+        start, rows, expert, k, n, slots, stages);                             \
   }
+  if (rows <= 16) { NEMO_PANEL_BODY(16); }
+  else if (rows <= 32) { NEMO_PANEL_BODY(32); }
+  else if (rows <= 48) { NEMO_PANEL_BODY(48); }
+  else if (rows <= 64) { NEMO_PANEL_BODY(64); }
+  else if (rows <= 80) { NEMO_PANEL_BODY(80); }
+  else if (rows <= 96) { NEMO_PANEL_BODY(96); }
+  else if (rows <= 112) { NEMO_PANEL_BODY(112); }
+  else { NEMO_PANEL_BODY(128); }
+#undef NEMO_PANEL_BODY
 }
 
 __global__ void nemochonk_init_activation_table_kernel(
@@ -4309,20 +4316,10 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_relu2(
   }
   const dim3 grid(static_cast<unsigned>((n + 255) / 256),
                   static_cast<unsigned>(max_chunks), 1);
-#define NEMO_LAUNCH_PANEL_W1(M)                                                \
-  nemochonk_moe_panel_kernel_m<false, 256, M><<<grid, 256, 0, stream>>>(       \
-      routed_in, w, scale, sorted_tokens, nullptr, nullptr, activation,        \
-      chunk_expert, chunk_start, chunk_rows, chunk_count, pair_hidden,         \
-      nullptr, k, n, slots)
-  NEMO_LAUNCH_PANEL_W1(16);
-  NEMO_LAUNCH_PANEL_W1(32);
-  NEMO_LAUNCH_PANEL_W1(48);
-  NEMO_LAUNCH_PANEL_W1(64);
-  NEMO_LAUNCH_PANEL_W1(80);
-  NEMO_LAUNCH_PANEL_W1(96);
-  NEMO_LAUNCH_PANEL_W1(112);
-  NEMO_LAUNCH_PANEL_W1(128);
-#undef NEMO_LAUNCH_PANEL_W1
+  nemochonk_moe_panel_kernel<false, 256><<<grid, 256, 0, stream>>>(
+      routed_in, w, scale, sorted_tokens, nullptr, nullptr, activation,
+      chunk_expert, chunk_start, chunk_rows, chunk_count, pair_hidden,
+      nullptr, k, n, slots);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -4349,20 +4346,10 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_accum(
   }
   const dim3 grid(static_cast<unsigned>((n + 127) / 128),
                   static_cast<unsigned>(max_chunks), 1);
-#define NEMO_LAUNCH_PANEL_W2(M)                                                \
-  nemochonk_moe_panel_kernel_m<true, 128, M><<<grid, 128, 0, stream>>>(        \
-      pair_hidden, w, scale, nullptr, sorted_orig, sorted_weights, nullptr,    \
-      chunk_expert, chunk_start, chunk_rows, chunk_count, nullptr,             \
-      pair_accum, k, n, slots)
-  NEMO_LAUNCH_PANEL_W2(16);
-  NEMO_LAUNCH_PANEL_W2(32);
-  NEMO_LAUNCH_PANEL_W2(48);
-  NEMO_LAUNCH_PANEL_W2(64);
-  NEMO_LAUNCH_PANEL_W2(80);
-  NEMO_LAUNCH_PANEL_W2(96);
-  NEMO_LAUNCH_PANEL_W2(112);
-  NEMO_LAUNCH_PANEL_W2(128);
-#undef NEMO_LAUNCH_PANEL_W2
+  nemochonk_moe_panel_kernel<true, 128><<<grid, 128, 0, stream>>>(
+      pair_hidden, w, scale, nullptr, sorted_orig, sorted_weights, nullptr,
+      chunk_expert, chunk_start, chunk_rows, chunk_count, nullptr,
+      pair_accum, k, n, slots);
   return static_cast<int>(hipGetLastError());
 }
 

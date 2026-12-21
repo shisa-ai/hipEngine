@@ -455,6 +455,26 @@ def test_device_indexer_topk_stable_ties_and_prefix(tmp_path: Path):
             selected = np.argsort(-scores[r, :16], kind="stable")[:topk]
             selected.sort()
             np.testing.assert_array_equal(got[r], selected)
+        from hipengine.kernels.hip_gfx1151.nemochonk_index import nemochonk_index_topk
+
+        for start_pos in (6, 15):
+            nemochonk_index_topk(scores_p, indices_p, rows, start_pos, capacity, topk)
+            runner.runtime.stream_synchronize(0)
+            runner.runtime.memcpy(
+                got.ctypes.data, indices_p, got.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            for r in range(rows):
+                pos = start_pos + r
+                if pos + 1 <= topk:
+                    expected = np.array(
+                        [i if i <= pos else -1 for i in range(topk)], dtype=np.int32
+                    )
+                else:
+                    selected = np.argsort(-scores[r, : pos + 1], kind="stable")[:topk]
+                    selected.sort()
+                    expected = np.full(topk, -1, dtype=np.int32)
+                    expected[: len(selected)] = selected
+                np.testing.assert_array_equal(got[r], expected)
         # Prefix positions shorter than topk fill 0..pos and pad with -1.
         runner.glue.prefix_indices(indices_p, 1, 2, topk)
         runner.runtime.stream_synchronize(0)
@@ -518,6 +538,40 @@ def test_device_sparse_boundary_chunked_and_flash_matches_reference(tmp_path: Pa
         second = runner.forward(tokens[8:], all_logits=True)
         ref_first = ref.forward(tokens[:8])
         ref_second = ref.forward(tokens[8:])
+        np.testing.assert_allclose(first, ref_first, atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(second, ref_second, atol=3e-5, rtol=3e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_fp8_panel_indexer_matches_reference(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(
+        tmp_path,
+        "M*",
+        context_length=128,
+        index_heads=4,
+        index_head_dim=128,
+        fp8_indexer=True,
+        index_topk=8,
+    )
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 30))
+        runner.reset()
+        device = runner.forward(tokens, all_logits=True)
+        ref.reset()
+        reference = ref.forward(tokens)
+        np.testing.assert_allclose(device, reference, atol=3e-5, rtol=3e-5)
+
+        runner.reset()
+        ref.reset()
+        first = runner.forward(tokens[:12], all_logits=True)
+        second = runner.forward(tokens[12:], all_logits=True)
+        ref_first = ref.forward(tokens[:12])
+        ref_second = ref.forward(tokens[12:])
         np.testing.assert_allclose(first, ref_first, atol=3e-5, rtol=3e-5)
         np.testing.assert_allclose(second, ref_second, atol=3e-5, rtol=3e-5)
     finally:
