@@ -3238,6 +3238,12 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   };
   if (tid < kKBatch) row_tile[0][tid] = load_row(tid);
   __syncthreads();
+  nemo_attn_half16_t q_frag[kDimTilesPerWave];
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+    const int tile = dim_group * kDimTilesPerWave + dt;
+    __builtin_memcpy(&q_frag[dt], &q_tile[lane_lo][tile * 16], sizeof(nemo_attn_half16_t));
+  }
   int batch_idx = 0;
   for (int base = 0; base < total; base += kKBatch, ++batch_idx) {
     const int cur = batch_idx & 1;
@@ -3275,9 +3281,7 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
       const int tile = dim_group * kDimTilesPerWave + dt;
       nemo_attn_half16_t k_frag;
       __builtin_memcpy(&k_frag, &k_tile[lane_lo][tile * 16], sizeof(k_frag));
-      nemo_attn_half16_t q_frag;
-      __builtin_memcpy(&q_frag, &q_tile[lane_lo][tile * 16], sizeof(q_frag));
-      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
+      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag[dt], scores);
     }
     *reinterpret_cast<float4*>(&partial_scores[dim_group][lane][0]) =
         make_float4(scores[0], scores[1], scores[2], scores[3]);
