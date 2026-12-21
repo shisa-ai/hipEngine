@@ -443,6 +443,13 @@ class NemochonkGlue:
             (accum, out, tokens, top_k, width),
         )
 
+    def grouped_reduce_rms_norm(self, accum, weight, out, tokens, top_k, width, eps):
+        self._call(
+            "hipengine_nemochonk_grouped_reduce_rms_norm_bf16",
+            (_V, _V, _V, _I, _I, _I, _F),
+            (accum, weight, out, tokens, top_k, width, eps),
+        )
+
     def mxfp4_gemv(self, x, w, scale, out, k, n):
         self._call(
             "hipengine_nemochonk_mxfp4_gemv_bf16",

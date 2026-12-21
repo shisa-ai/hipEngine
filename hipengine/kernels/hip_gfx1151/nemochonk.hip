@@ -4865,6 +4865,37 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
   }
 }
 
+__global__ void nemochonk_grouped_reduce_rms_norm_bf16_kernel(
+    const float* accum, const float* weight, uint16_t* out, int tokens, int top_k,
+    int width, float eps) {
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float partial[33];
+  const int64_t base = static_cast<int64_t>(t) * top_k * width;
+  float vals[4];
+  int slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    float sum = 0.0f;
+    for (int s = 0; s < top_k; ++s) {
+      sum += accum[base + static_cast<int64_t>(s) * width + d];
+    }
+    vals[slot] = bf16_to_f32(f32_to_bf16(sum));
+  }
+  float square_sum = 0.0f;
+  slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    const float v = vals[slot];
+    square_sum += v * v;
+  }
+  const float variance = block_sum(square_sum, partial) / static_cast<float>(width);
+  const float inv = rsqrtf(variance + eps);
+  uint16_t* orow = out + static_cast<int64_t>(t) * width;
+  slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    orow[d] = f32_to_bf16(vals[slot] * inv * weight[d]);
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // Exact greedy LM-head screening
@@ -6357,4 +6388,15 @@ extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum
   }
   NEMO_LAUNCH_1D(nemochonk_grouped_reduce_f32_to_bf16_kernel, tokens, NEMO_BLOCK, accum, out, tokens,
                  top_k, width);
+}
+
+extern "C" int hipengine_nemochonk_grouped_reduce_rms_norm_bf16(
+    const float* accum, const float* weight, uint16_t* out, int tokens, int top_k,
+    int width, float eps, hipStream_t stream) {
+  if (tokens <= 0 || top_k <= 0 || width <= 0 || width > NEMO_BLOCK * 4 ||
+      accum == nullptr || weight == nullptr || out == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  NEMO_LAUNCH_1D(nemochonk_grouped_reduce_rms_norm_bf16_kernel, tokens, NEMO_BLOCK,
+                 accum, weight, out, tokens, top_k, width, eps);
 }

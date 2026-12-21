@@ -144,13 +144,46 @@ def _run_mxfp4_dedup_small(
         expert_hidden,
         latent,
     )
-    glue.grouped_reduce(
-        ws["pair_accum"],
-        ws["routed_latent"],
-        tokens,
-        top_k,
-        latent,
-    )
+
+
+def _reduce_moe_output(
+    glue: Any,
+    ws: dict[str, int],
+    accum_ptr: int,
+    norm_weight_ptr: int,
+    tokens: int,
+    top_k: int,
+    latent: int,
+    eps: float,
+) -> None:
+    """Sum top-k routed accumulators and RMS-normalize the routed latent."""
+
+    if latent <= 1024:
+        glue.grouped_reduce_rms_norm(
+            accum_ptr,
+            norm_weight_ptr,
+            ws["routed_latent_norm"],
+            tokens,
+            top_k,
+            latent,
+            eps,
+        )
+    else:
+        glue.grouped_reduce(
+            accum_ptr,
+            ws["routed_latent"],
+            tokens,
+            top_k,
+            latent,
+        )
+        glue.rms_norm(
+            ws["routed_latent"],
+            norm_weight_ptr,
+            ws["routed_latent_norm"],
+            tokens,
+            latent,
+            eps,
+        )
 
 
 def _w8_trunk_key(key: str) -> bool:
@@ -4014,6 +4047,7 @@ class NemochonkDeviceRunner:
                     1 if spec.router_bias_space == "logit" else 0,
                     spec.routed_scale,
                 )
+                moe_accum_ptr = self.ws["pair_accum"]
                 if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
@@ -4053,13 +4087,7 @@ class NemochonkDeviceRunner:
                         expert_hidden,
                         latent,
                     )
-                    self.glue.grouped_reduce(
-                        self.ws["grouped_accum"],
-                        self.ws["routed_latent"],
-                        tokens,
-                        top_k,
-                        latent,
-                    )
+                    moe_accum_ptr = self.ws["grouped_accum"]
                 else:
                     pairs = tokens * top_k
                     self.glue.sort_pairs_by_expert(
@@ -4152,18 +4180,13 @@ class NemochonkDeviceRunner:
                             pairs,
                             max_chunks,
                         )
-                    self.glue.grouped_reduce(
-                        self.ws["pair_accum"],
-                        self.ws["routed_latent"],
-                        tokens,
-                        top_k,
-                        latent,
-                    )
-                self.glue.rms_norm(
-                    self.ws["routed_latent"],
+                _reduce_moe_output(
+                    self.glue,
+                    self.ws,
+                    moe_accum_ptr,
                     w.ptr(f"b{b}.routed_norm"),
-                    self.ws["routed_latent_norm"],
                     tokens,
+                    top_k,
                     latent,
                     spec.rms_norm_eps,
                 )
@@ -4829,6 +4852,7 @@ class NemochonkDeviceRunner:
                     # the sorted path; its per-pair accumulation is bitwise
                     # equal to grouped MoE.
                     use_grouped_moe = False
+                moe_accum_ptr = self.ws["pair_accum"]
                 if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
@@ -4868,13 +4892,7 @@ class NemochonkDeviceRunner:
                         expert_hidden,
                         latent,
                     )
-                    self.glue.grouped_reduce(
-                        self.ws["grouped_accum"],
-                        self.ws["routed_latent"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                    )
+                    moe_accum_ptr = self.ws["grouped_accum"]
                 else:
                     pairs = total_tokens * top_k
                     self.glue.sort_pairs_by_expert(
@@ -4967,18 +4985,13 @@ class NemochonkDeviceRunner:
                             pairs,
                             max_chunks,
                         )
-                    self.glue.grouped_reduce(
-                        self.ws["pair_accum"],
-                        self.ws["routed_latent"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                    )
-                self.glue.rms_norm(
-                    self.ws["routed_latent"],
+                _reduce_moe_output(
+                    self.glue,
+                    self.ws,
+                    moe_accum_ptr,
                     w.ptr(f"b{b}.routed_norm"),
-                    self.ws["routed_latent_norm"],
                     total_tokens,
+                    top_k,
                     latent,
                     spec.rms_norm_eps,
                 )
@@ -6315,6 +6328,7 @@ class NemochonkMTPDeviceRunner:
                     1 if spec.router_bias_space == "logit" else 0,
                     spec.routed_scale,
                 )
+                moe_accum_ptr = self.ws["pair_accum"]
                 if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
@@ -6354,13 +6368,7 @@ class NemochonkMTPDeviceRunner:
                         expert_hidden,
                         latent,
                     )
-                    self.glue.grouped_reduce(
-                        self.ws["grouped_accum"],
-                        self.ws["routed_latent"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                    )
+                    moe_accum_ptr = self.ws["grouped_accum"]
                 else:
                     pairs = total_tokens * top_k
                     self.glue.sort_pairs_by_expert(
@@ -6421,18 +6429,13 @@ class NemochonkMTPDeviceRunner:
                         pairs,
                         max_chunks,
                     )
-                    self.glue.grouped_reduce(
-                        self.ws["pair_accum"],
-                        self.ws["routed_latent"],
-                        total_tokens,
-                        top_k,
-                        latent,
-                    )
-                self.glue.rms_norm(
-                    self.ws["routed_latent"],
+                _reduce_moe_output(
+                    self.glue,
+                    self.ws,
+                    moe_accum_ptr,
                     w.ptr("mtp.routed_norm"),
-                    self.ws["routed_latent_norm"],
                     total_tokens,
+                    top_k,
                     latent,
                     spec.rms_norm_eps,
                 )
@@ -6755,6 +6758,7 @@ class NemochonkMTPDeviceRunner:
                 1 if spec.router_bias_space == "logit" else 0,
                 spec.routed_scale,
             )
+            moe_accum_ptr = self.ws["pair_accum"]
             if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                 _run_mxfp4_dedup_small(
                     self.glue,
@@ -6794,13 +6798,7 @@ class NemochonkMTPDeviceRunner:
                     expert_hidden,
                     latent,
                 )
-                self.glue.grouped_reduce(
-                    self.ws["grouped_accum"],
-                    self.ws["routed_latent"],
-                    tokens,
-                    top_k,
-                    latent,
-                )
+                moe_accum_ptr = self.ws["grouped_accum"]
             else:
                 pairs = tokens * top_k
                 self.glue.sort_pairs_by_expert(
@@ -6861,16 +6859,15 @@ class NemochonkMTPDeviceRunner:
                     pairs,
                     max_chunks,
                 )
-                self.glue.grouped_reduce(
-                    self.ws["pair_accum"],
-                    self.ws["routed_latent"],
-                    tokens,
-                    top_k,
-                    latent,
-                )
-            self.glue.rms_norm(
-                self.ws["routed_latent"], w.ptr("mtp.routed_norm"),
-                self.ws["routed_latent_norm"], tokens, latent, spec.rms_norm_eps,
+            _reduce_moe_output(
+                self.glue,
+                self.ws,
+                moe_accum_ptr,
+                w.ptr("mtp.routed_norm"),
+                tokens,
+                top_k,
+                latent,
+                spec.rms_norm_eps,
             )
             self._gemm_bf16(
                 self.ws["routed_latent_norm"], w.ptr("mtp.routed_up"),
