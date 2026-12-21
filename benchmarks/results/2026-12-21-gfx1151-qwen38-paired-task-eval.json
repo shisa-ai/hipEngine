@@ -1,0 +1,308 @@
+{
+  "kind": "gfx1151_paired_task_eval_demo",
+  "schema_version": 1,
+  "date": "2026-12-21",
+  "host": {
+    "hostname": "gfx1151",
+    "backend": "hip_gfx1151"
+  },
+  "source_artifact": "benchmarks/results/2026-12-21-gfx1151-qwen38-reasoning-length-probe.json",
+  "source_head": "6cdb86302",
+  "tool_commit": "6412795ad",
+  "rows": [
+    {
+      "id": "divisors-s1",
+      "category": "math",
+      "candidate_pass": true,
+      "reference_pass": false,
+      "candidate_tokens": 881,
+      "reference_tokens": 1024,
+      "candidate_seconds": 82.41259995196015,
+      "reference_seconds": 88.5892631886527,
+      "candidate_timeout": false,
+      "reference_timeout": true
+    },
+    {
+      "id": "divisors-s2",
+      "category": "math",
+      "candidate_pass": true,
+      "reference_pass": false,
+      "candidate_tokens": 805,
+      "reference_tokens": 1024,
+      "candidate_seconds": 75.36793506797403,
+      "reference_seconds": 89.00349543150514,
+      "candidate_timeout": false,
+      "reference_timeout": true
+    },
+    {
+      "id": "modpow-s1",
+      "category": "math",
+      "candidate_pass": true,
+      "reference_pass": true,
+      "candidate_tokens": 194,
+      "reference_tokens": 532,
+      "candidate_seconds": 18.48750334698707,
+      "reference_seconds": 46.002305433154106,
+      "candidate_timeout": false,
+      "reference_timeout": false
+    },
+    {
+      "id": "modpow-s2",
+      "category": "math",
+      "candidate_pass": true,
+      "reference_pass": true,
+      "candidate_tokens": 292,
+      "reference_tokens": 633,
+      "candidate_seconds": 27.468883274123073,
+      "reference_seconds": 54.48107017111033,
+      "candidate_timeout": false,
+      "reference_timeout": false
+    }
+  ],
+  "report": {
+    "kind": "hipengine_paired_task_eval",
+    "schema_version": 1,
+    "candidate": "q4_k_m",
+    "reference": "q4_k_s",
+    "group_by": "category",
+    "categories": [
+      "math"
+    ],
+    "rows": 4,
+    "scored_rows": 2,
+    "arms": {
+      "q4_k_m": {
+        "rows": 4,
+        "answered_rows": 4,
+        "timeouts": 0,
+        "answered_passes": 4,
+        "answered_pass_rate": 1.0,
+        "answered_wilson95": [
+          0.5101091635454027,
+          1.0
+        ],
+        "all_rows_passes": 4,
+        "all_rows_pass_rate": 1.0,
+        "all_rows_wilson95": [
+          0.5101091635454027,
+          1.0
+        ]
+      },
+      "q4_k_s": {
+        "rows": 4,
+        "answered_rows": 2,
+        "timeouts": 2,
+        "answered_passes": 2,
+        "answered_pass_rate": 1.0,
+        "answered_wilson95": [
+          0.34238022750665303,
+          1.0
+        ],
+        "all_rows_passes": 2,
+        "all_rows_pass_rate": 0.5,
+        "all_rows_wilson95": [
+          0.15003898915214947,
+          0.8499610108478506
+        ]
+      }
+    },
+    "paired": {
+      "n": 2,
+      "both_pass": 2,
+      "both_fail": 0,
+      "candidate_only_pass": 0,
+      "reference_only_pass": 0,
+      "candidate_minus_reference": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "mcnemar_exact_p": 1.0,
+      "significant_95": false
+    },
+    "timeouts": {
+      "candidate": 0,
+      "reference": 2,
+      "both": 0,
+      "candidate_only": 0,
+      "reference_only": 2
+    },
+    "token_ratio": {
+      "rows": 2,
+      "median": 0.4129785363883643,
+      "total_ratio": 0.4171673819742489
+    },
+    "time_ratio": {
+      "rows": 2,
+      "median": 0.45303671796111744,
+      "total_ratio": 0.457353132742087
+    },
+    "decode_tok_s_median": {
+      "q4_k_m": 10.561892463061628,
+      "q4_k_s": 11.591676146997312
+    },
+    "warnings": [
+      "timeout rows are excluded from paired scoring; report their counts beside accuracy",
+      "paired sample has only 2 scored rows; intervals are wide and descriptive"
+    ],
+    "by_category": {
+      "math": {
+        "rows": 4,
+        "scored_rows": 2,
+        "arms": {
+          "q4_k_m": {
+            "rows": 4,
+            "answered_rows": 4,
+            "timeouts": 0,
+            "answered_passes": 4,
+            "answered_pass_rate": 1.0,
+            "answered_wilson95": [
+              0.5101091635454027,
+              1.0
+            ],
+            "all_rows_passes": 4,
+            "all_rows_pass_rate": 1.0,
+            "all_rows_wilson95": [
+              0.5101091635454027,
+              1.0
+            ]
+          },
+          "q4_k_s": {
+            "rows": 4,
+            "answered_rows": 2,
+            "timeouts": 2,
+            "answered_passes": 2,
+            "answered_pass_rate": 1.0,
+            "answered_wilson95": [
+              0.34238022750665303,
+              1.0
+            ],
+            "all_rows_passes": 2,
+            "all_rows_pass_rate": 0.5,
+            "all_rows_wilson95": [
+              0.15003898915214947,
+              0.8499610108478506
+            ]
+          }
+        },
+        "paired": {
+          "n": 2,
+          "both_pass": 2,
+          "both_fail": 0,
+          "candidate_only_pass": 0,
+          "reference_only_pass": 0,
+          "candidate_minus_reference": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "mcnemar_exact_p": 1.0,
+          "significant_95": false
+        },
+        "timeouts": {
+          "candidate": 0,
+          "reference": 2,
+          "both": 0,
+          "candidate_only": 0,
+          "reference_only": 2
+        },
+        "token_ratio": {
+          "rows": 2,
+          "median": 0.4129785363883643,
+          "total_ratio": 0.4171673819742489
+        },
+        "time_ratio": {
+          "rows": 2,
+          "median": 0.45303671796111744,
+          "total_ratio": 0.457353132742087
+        },
+        "decode_tok_s_median": {
+          "q4_k_m": 10.561892463061628,
+          "q4_k_s": 11.591676146997312
+        },
+        "warnings": [
+          "timeout rows are excluded from paired scoring; report their counts beside accuracy",
+          "paired sample has only 2 scored rows; intervals are wide and descriptive"
+        ]
+      }
+    }
+  },
+  "truncation_as_failure_sensitivity": {
+    "note": "same rows with the two truncated Q4_K_S runs scored as failures instead of timeouts",
+    "paired": {
+      "n": 4,
+      "both_pass": 2,
+      "both_fail": 0,
+      "candidate_only_pass": 2,
+      "reference_only_pass": 0,
+      "candidate_minus_reference": 0.5,
+      "ci95": [
+        0.010009003864986488,
+        0.9899909961350135
+      ],
+      "mcnemar_exact_p": 0.5,
+      "significant_95": false
+    },
+    "arms": {
+      "q4_k_m": {
+        "rows": 4,
+        "answered_rows": 4,
+        "timeouts": 0,
+        "answered_passes": 4,
+        "answered_pass_rate": 1.0,
+        "answered_wilson95": [
+          0.5101091635454027,
+          1.0
+        ],
+        "all_rows_passes": 4,
+        "all_rows_pass_rate": 1.0,
+        "all_rows_wilson95": [
+          0.5101091635454027,
+          1.0
+        ]
+      },
+      "q4_k_s": {
+        "rows": 4,
+        "answered_rows": 4,
+        "timeouts": 0,
+        "answered_passes": 2,
+        "answered_pass_rate": 0.5,
+        "answered_wilson95": [
+          0.15003898915214947,
+          0.8499610108478506
+        ],
+        "all_rows_passes": 2,
+        "all_rows_pass_rate": 0.5,
+        "all_rows_wilson95": [
+          0.15003898915214947,
+          0.8499610108478506
+        ]
+      }
+    },
+    "warnings": [
+      "paired sample has only 4 scored rows; intervals are wide and descriptive"
+    ]
+  },
+  "reference_noise_q4_k_m_seed1_vs_seed2": {
+    "kind": "hipengine_reference_noise",
+    "schema_version": 1,
+    "rows": 2,
+    "flipped_rows": [],
+    "flip_count": 0,
+    "flip_rate": 0.0,
+    "paired": {
+      "n": 2,
+      "both_pass": 2,
+      "both_fail": 0,
+      "candidate_only_pass": 0,
+      "reference_only_pass": 0,
+      "candidate_minus_reference": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "mcnemar_exact_p": 1.0,
+      "significant_95": false
+    }
+  }
+}
