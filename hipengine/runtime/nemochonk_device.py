@@ -3849,11 +3849,6 @@ class NemochonkDeviceRunner:
                     conv_snap if save_snapshots else 0,
                     tokens if save_snapshots else 0,
                 )
-                self._copy_rows(
-                    self.ws["gdp_in"], in_rows, self.ws["gdp_gate"],
-                    spec.gdp_output_dim, tokens, spec.gdp_output_dim,
-                    spec.gdp_conv_dim,
-                )
                 decay_beta_rows = (
                     spec.gdp_v_heads + spec.gdp_v_heads * spec.gdp_num_householder
                 )
@@ -3888,13 +3883,14 @@ class NemochonkDeviceRunner:
                     self.glue.gdp_recurrence(*recurrence_args)
                 self.glue.group_rms_norm_gated(
                     self.ws["gdp_core"],
-                    self.ws["gdp_gate"],
+                    self.ws["gdp_in"] + spec.gdp_conv_dim * 2,
                     w.ptr(f"b{b}.gdp_o_norm"),
                     self.ws["gdp_gated"],
                     tokens,
                     spec.gdp_v_heads,
                     spec.gdp_v_head_dim,
                     spec.rms_norm_eps,
+                    gate_stride=in_rows,
                 )
                 self._gemm_bf16(
                     self.ws["gdp_gated"], w.ptr(f"b{b}.gdp_o_proj"),
@@ -4629,11 +4625,6 @@ class NemochonkDeviceRunner:
                     self.ws["normed"], w.ptr(f"b{b}.gdp_decay_beta"),
                     self.ws["decay_beta"], total_tokens, hidden, decay_beta_rows,
                 )
-                self._copy_rows(
-                    self.ws["gdp_in"], in_rows, self.ws["gdp_gate"],
-                    spec.gdp_output_dim, total_tokens, spec.gdp_output_dim,
-                    spec.gdp_conv_dim,
-                )
                 for slot, _ids, start_pos, rows, row_offset in parsed:
                     state = self._state_slots[slot]
                     conv_history, gdp_state, conv_snap, state_snap = state["gdp"][b]
@@ -4677,13 +4668,14 @@ class NemochonkDeviceRunner:
                         self.glue.gdp_recurrence(*recurrence_args)
                 self.glue.group_rms_norm_gated(
                     self.ws["gdp_core"],
-                    self.ws["gdp_gate"],
+                    self.ws["gdp_in"] + spec.gdp_conv_dim * 2,
                     w.ptr(f"b{b}.gdp_o_norm"),
                     self.ws["gdp_gated"],
                     total_tokens,
                     spec.gdp_v_heads,
                     spec.gdp_v_head_dim,
                     spec.rms_norm_eps,
+                    gate_stride=in_rows,
                 )
                 self._gemm_bf16(
                     self.ws["gdp_gated"], w.ptr(f"b{b}.gdp_o_proj"),

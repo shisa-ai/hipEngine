@@ -76,11 +76,11 @@ class NemochonkGlue:
             (x, weight, out, rows, hidden, eps),
         )
 
-    def group_rms_norm_gated(self, x, gate, weight, out, rows, heads, head_dim, eps):
+    def group_rms_norm_gated(self, x, gate, weight, out, rows, heads, head_dim, eps, gate_stride=0):
         self._call(
             "hipengine_nemochonk_group_rms_norm_gated_bf16",
-            (_V, _V, _V, _V, _I, _I, _I, _F),
-            (x, gate, weight, out, rows, heads, head_dim, eps),
+            (_V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (x, gate, weight, out, rows, heads, head_dim, int(gate_stride), eps),
         )
 
     def layer_norm(self, x, weight, bias, out, rows, width, eps):

@@ -506,15 +506,18 @@ __global__ void nemochonk_rms_norm_bf16_kernel(const uint16_t* x, const float* w
 
 __global__ void nemochonk_group_rms_norm_gated_bf16_kernel(const uint16_t* x, const uint16_t* gate,
                                                            const float* weight, uint16_t* out, int rows, int heads,
-                                                           int head_dim, float eps) {
+                                                           int head_dim, int gate_stride, float eps) {
   const int row = blockIdx.x / heads;
   const int head = blockIdx.x % heads;
   const int tid = threadIdx.x;
   __shared__ float partial[33];
   const int64_t base = (static_cast<int64_t>(row) * heads + head) * head_dim;
+  const int64_t gate_base = gate_stride > 0
+      ? static_cast<int64_t>(row) * gate_stride + head * head_dim
+      : base;
   if (head_dim == 64) {
     const int d = tid;
-    const float gv = bf16_to_f32(gate[base + d]);
+    const float gv = bf16_to_f32(gate[gate_base + d]);
     const float v = bf16_to_f32(x[base + d]) * (gv * sigmoidf_n(gv));
     const float variance = block_sum(v * v, partial) / 64.0f;
     const float inv = rsqrtf(variance + eps);
@@ -523,14 +526,14 @@ __global__ void nemochonk_group_rms_norm_gated_bf16_kernel(const uint16_t* x, co
   }
   float sum = 0.0f;
   for (int d = tid; d < head_dim; d += blockDim.x) {
-    const float v = bf16_to_f32(x[base + d]) * (bf16_to_f32(gate[base + d]) *
-                                                  sigmoidf_n(bf16_to_f32(gate[base + d])));
+    const float v = bf16_to_f32(x[base + d]) * (bf16_to_f32(gate[gate_base + d]) *
+                                                  sigmoidf_n(bf16_to_f32(gate[gate_base + d])));
     sum += v * v;
   }
   const float variance = block_sum(sum, partial) / static_cast<float>(head_dim);
   const float inv = rsqrtf(variance + eps);
   for (int d = tid; d < head_dim; d += blockDim.x) {
-    const float gv = bf16_to_f32(gate[base + d]);
+    const float gv = bf16_to_f32(gate[gate_base + d]);
     const float v = bf16_to_f32(x[base + d]) * (gv * sigmoidf_n(gv));
     out[base + d] = f32_to_bf16(v * inv * weight[head * head_dim + d]);
   }
@@ -5443,11 +5446,13 @@ extern "C" int hipengine_nemochonk_rms_norm_bf16(const uint16_t* x, const float*
 
 extern "C" int hipengine_nemochonk_group_rms_norm_gated_bf16(const uint16_t* x, const uint16_t* gate,
                                                              const float* weight, uint16_t* out, int rows,
-                                                             int heads, int head_dim, float eps,
-                                                             hipStream_t stream) {
-  if (rows <= 0 || heads <= 0 || head_dim <= 0) return static_cast<int>(hipErrorInvalidValue);
+                                                             int heads, int head_dim, int gate_stride,
+                                                             float eps, hipStream_t stream) {
+  if (rows <= 0 || heads <= 0 || head_dim <= 0 || gate_stride < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
   NEMO_LAUNCH_1D(nemochonk_group_rms_norm_gated_bf16_kernel, rows * heads, 64, x, gate, weight, out, rows, heads,
-                 head_dim, eps);
+                 head_dim, gate_stride, eps);
 }
 
 extern "C" int hipengine_nemochonk_layer_norm_bf16(const uint16_t* x, const float* weight, const float* bias,
