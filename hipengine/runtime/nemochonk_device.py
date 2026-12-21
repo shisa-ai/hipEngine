@@ -2805,7 +2805,7 @@ class NemochonkDeviceRunner:
             rows,
             inter,
             hidden,
-            rows_tile=256,
+            rows_tile=128,
             runtime=self.runtime,
         )
         return True
@@ -2873,7 +2873,7 @@ class NemochonkDeviceRunner:
                     rows,
                     in_features,
                     out_features,
-                    rows_tile=256,
+                    rows_tile=128,
                     runtime=self.runtime,
                 )
                 return
