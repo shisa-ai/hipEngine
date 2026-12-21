@@ -97,6 +97,47 @@ def test_dense_ffn_capability_ignores_unfamiliar_quant_stamps_and_admits_moe():
     assert resolve() == 65544
 
 
+def test_eager_native_row_views_build_short_context_views(monkeypatch):
+    """Short-context eager verify uses per-row views for the staged chain."""
+    from hipengine.runtime import qwen35_gguf_runner as runner
+
+    calls = []
+    bulk = SimpleNamespace(rows=4)
+    views = tuple(object() for _ in range(4))
+
+    class BulkScratch:
+        rows = 4
+
+        def for_chunk(self, start, rows, *, total_tokens, runtime, stream):
+            calls.append((int(start), int(rows), int(total_tokens)))
+            return bulk
+
+    session = object.__new__(runner.Qwen35GGUFResidentSession)
+    session.kv_storage_dtype = DType.BF16
+    session._bulk_prefill_scratch = BulkScratch()
+    session.scratch = SimpleNamespace(max_positions=64)
+    monkeypatch.setattr(
+        runner,
+        "_use_gguf_full_attention_split_decode",
+        lambda context: int(context) >= 1024,
+    )
+    monkeypatch.setattr(
+        native_cycle_mod,
+        "_dynamic_native_decode_row_scratches",
+        lambda owner, scratch, *, rows, start_position, context_limit: views,
+    )
+    got, limit = session._eager_native_row_views(
+        rows=4,
+        start_position=8,
+        span_end=12,
+        runtime=object(),
+        stream=0,
+    )
+    assert got is views
+    assert limit == 12
+    assert calls == [(8, 4, 12)]
+
+
 def test_allocated_capacity_bounds_native_target_even_when_default_exceeds_it():
     session = _capacity_bound_session(1024, 1024)
     assert native_cycle_mod.native_target_context_limit(

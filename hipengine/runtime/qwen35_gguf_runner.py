@@ -21420,7 +21420,10 @@ class Qwen35GGUFResidentSession:
         bulk scratch, so the views can be built directly: each row points at one
         entry of the bulk scratch's per-row position/context arrays and at the
         resident page table, which is what makes page indirection follow the
-        target slot instead of the bulk scratch's synthetic 0..N table.
+        target slot instead of the bulk scratch's synthetic 0..N table.  Short
+        contexts use the same views so the staged chain can batch projections
+        and head norm/rotary while each row selects the scalar short-context
+        attention leaf.
 
         Returns ``(views, context_limit)`` or ``(None, None)`` when the layout is
         unavailable, in which case the caller keeps the scalar row-wise owner.
@@ -21437,13 +21440,6 @@ class Qwen35GGUFResidentSession:
             return None, None
         context_limit = int(span_end)
         if context_limit <= int(start_position):
-            return None, None
-        if (
-            self.kv_storage_dtype != DType.INT8_PER_TOKEN_HEAD
-            and not _use_gguf_full_attention_split_decode(context_limit)
-        ):
-            # Short context already batches rows through the shared-cache owner,
-            # which needs no per-row views.
             return None, None
         if int(self.scratch.max_positions) < context_limit:
             return None, None
