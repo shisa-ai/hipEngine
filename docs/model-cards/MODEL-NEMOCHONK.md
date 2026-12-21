@@ -514,13 +514,14 @@ block reports `ar_output_tokens_in_cycles`, `first_fallback_position` and
 
 Canonical llama.cpp-compatible `scripts/mtp-bench.py` prompt-suite results
 (`--mode server`, 9 prompts, `max_tokens=192`, context 8192, explicit
-`speculative_mtp`, capacity 1, default radix prefix cache) are committed in
-`benchmarks/results/2026-12-19-nemochonk-mtp-bench-full-mtp.json` and
-`...-ar.json`. MTP generated 1,551 tokens in 47.54 s (**32.62 tok/s**) versus
-AR 1,551 tokens in 57.86 s (**26.81 tok/s**, 1.22x), accepting 903 of 1,910
-drafts (47.28%); every prompt was faster under MTP (1.02x-1.51x). Three
-prompts stopped early on EOS (`summarize` 112, `translation` 106,
-`qa_factual` 181 tokens); the rest reached the 192-token limit.
+`speculative_mtp`, capacity 1, default radix prefix cache) were refreshed on
+`b32440dd1` in `benchmarks/results/2026-12-22-nemochonk-mtp-bench-full-mtp.json`
+and `...-ar.json`. MTP generated 1,529 tokens in 28.59 s (**53.47 tok/s**)
+versus AR 1,529 tokens in 34.62 s (**44.16 tok/s**, 1.21x), accepting 909 of
+1,825 drafts (49.81%); every prompt was faster under MTP (1.02x-1.44x), and AR
+and MTP token IDs match per prompt. Outputs differ from the earlier
+`2026-12-19-nemochonk-mtp-bench-full-{ar,mtp}.json` run (1,551 tokens, AR
+26.81 tok/s, MTP 32.62 tok/s), which is retained as history.
 
 Rejected MTP policy experiments (recorded in `benchmarks/EXPERIMENTS.md`):
 draft-confidence gating from the fused W8 draft head's top-1 logit (mixed
