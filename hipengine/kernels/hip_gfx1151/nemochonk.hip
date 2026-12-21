@@ -323,6 +323,50 @@ __device__ __forceinline__ void mxfp4_warp_dot_two_rows_packed(
   }
 }
 
+// Eight output rows per warp, four lanes per row.  At a fixed K strip the
+// 32 lanes read 32 consecutive 4-byte words from the strip-major
+// [expert][strip][row][16B] bank, so the weight read is one coalesced 128B
+// transaction instead of eight scattered 16B groups.
+__device__ __forceinline__ float mxfp4_lane_row_dot_packed(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    int expert, int row, int k, int n, int sub) {
+  const int strips = k >> 5;
+  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
+  float acc = 0.0f;
+#pragma unroll 4
+  for (int strip = 0; strip < strips; ++strip) {
+    const int64_t row_base = (expert_strip + strip) * n;
+    const uint32_t p = *reinterpret_cast<const uint32_t*>(
+        w + (row_base + row) * 16 + (sub << 2));
+    const float sc = e8m0_value(scale[row_base + row]);
+    const int c0 = (strip << 5) + (sub << 3);
+    const uint4 raw = *reinterpret_cast<const uint4*>(x + c0);
+    const float x0 = bf16_to_f32(static_cast<uint16_t>(raw.x));
+    const float x1 = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));
+    const float x2 = bf16_to_f32(static_cast<uint16_t>(raw.y));
+    const float x3 = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));
+    const float x4 = bf16_to_f32(static_cast<uint16_t>(raw.z));
+    const float x5 = bf16_to_f32(static_cast<uint16_t>(raw.z >> 16));
+    const float x6 = bf16_to_f32(static_cast<uint16_t>(raw.w));
+    const float x7 = bf16_to_f32(static_cast<uint16_t>(raw.w >> 16));
+    const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+    float block = 0.0f;
+    block = fmaf(e2m1_value(b0 & 0x0F), x0, block);
+    block = fmaf(e2m1_value(b0 >> 4), x1, block);
+    block = fmaf(e2m1_value(b1 & 0x0F), x2, block);
+    block = fmaf(e2m1_value(b1 >> 4), x3, block);
+    block = fmaf(e2m1_value(b2 & 0x0F), x4, block);
+    block = fmaf(e2m1_value(b2 >> 4), x5, block);
+    block = fmaf(e2m1_value(b3 & 0x0F), x6, block);
+    block = fmaf(e2m1_value(b3 >> 4), x7, block);
+    acc = fmaf(sc, block, acc);
+  }
+  return acc;
+}
+
 // One warp per output row; each lane owns four consecutive columns (two
 // packed bytes), so weight and activation loads are coalesced across the
 // warp and no shared-memory reduction is needed.
@@ -3552,25 +3596,54 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   }
 }
 
-__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(const uint16_t* x, const uint8_t* w,
-                                                          const uint8_t* scale,
-                                                          const int32_t* selected,
-                                                          const float* weights, float* accum,
-                                                          int tokens, int top_k, int k, int n) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
+__global__ void nemochonk_mxfp4_grouped_relu2_1row_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, uint16_t* out, int tokens, int top_k, int k, int n,
+    float clamp_scale) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
   const int slot = blockIdx.y;
   const int t = blockIdx.z;
-  const int lane = threadIdx.x & 31;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
-  float acc0, acc1;
-  mxfp4_warp_dot_two_rows_packed<false>(
-      x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, lane,
-      acc0, acc1);
-  const float total0 = warp_sum(acc0);
-  if (lane == 0) {
-    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total0);
+  float acc = 0.0f;
+  if (row < n) {
+    acc = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, sub);
+  }
+  acc += __shfl_xor(acc, 1, 32);
+  acc += __shfl_xor(acc, 2, 32);
+  if (sub == 0 && row < n) {
+    const float rounded = bf16_round(acc);
+    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+    const float relu = clamped > 0.f ? clamped : 0.f;
+    out[static_cast<int64_t>(pair) * n + row] = f32_to_bf16(relu * relu);
+  }
+}
+
+__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, const float* weights, float* accum,
+    int tokens, int top_k, int k, int n) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
+  const int slot = blockIdx.y;
+  const int t = blockIdx.z;
+  const int pair = t * top_k + slot;
+  const int expert = selected[pair];
+  float acc = 0.0f;
+  if (row < n) {
+    acc = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, sub);
+  }
+  acc += __shfl_xor(acc, 1, 32);
+  acc += __shfl_xor(acc, 2, 32);
+  if (sub == 0 && row < n) {
+    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(acc);
   }
 }
 
@@ -4500,7 +4573,7 @@ __global__ void nemochonk_screen_pack_kernel(
   }
 }
 
-template <int Rows>
+template <int Rows, int V>
 __global__ void nemochonk_screen_coarse_kernel(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ codes,
@@ -4509,64 +4582,108 @@ __global__ void nemochonk_screen_coarse_kernel(
     int rows,
     int hidden,
     int vocab) {
-  const int v = blockIdx.x;
-  if (v >= vocab) return;
+  const int v0 = blockIdx.x * V;
+  if (v0 >= vocab) return;
   const int tid = threadIdx.x;
   const int row_base = blockIdx.y * Rows;
-  const uint8_t* crow = codes + static_cast<size_t>(v) * hidden;
-  const float scale = scales[v];
-  float acc[Rows];
+  float scale[V];
+  const uint8_t* crow[V];
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  for (int vv = 0; vv < V; ++vv) {
+    const int v = v0 + vv;
+    if (v < vocab) {
+      crow[vv] = codes + static_cast<size_t>(v) * hidden;
+      scale[vv] = scales[v];
+    } else {
+      crow[vv] = nullptr;
+      scale[vv] = 0.0f;
+    }
+  }
+  float acc[Rows][V];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) acc[r][vv] = 0.0f;
+  }
   const int vec_stride = 256 * 8;
   const int main_end = (hidden / vec_stride) * vec_stride;
   for (int k = tid * 8; k < main_end; k += vec_stride) {
-    uint64_t packed = 0;
-    __builtin_memcpy(&packed, crow + k, sizeof(packed));
-    float wv[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int q = static_cast<int>(
-          static_cast<int8_t>((packed >> (j * 8)) & 255u));
-      wv[j] = static_cast<float>(q) * scale;
-    }
+    uint16_t xv[Rows][8];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
       const uint16_t* xp =
           x + static_cast<size_t>(row_base + r) * hidden + k;
-      uint16_t xv[8];
-      __builtin_memcpy(xv, xp, sizeof(xv));
+      __builtin_memcpy(xv[r], xp, sizeof(xv[r]));
+    }
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) {
+      if (crow[vv] == nullptr) continue;
+      uint64_t packed = 0;
+      __builtin_memcpy(&packed, crow[vv] + k, sizeof(packed));
+      const float sc = scale[vv];
+      float wv[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        acc[r] = fmaf(bf16_to_f32(xv[j]), wv[j], acc[r]);
+        const int q = static_cast<int>(
+            static_cast<int8_t>((packed >> (j * 8)) & 255u));
+        wv[j] = static_cast<float>(q) * sc;
+      }
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[r][vv] = fmaf(bf16_to_f32(xv[r][j]), wv[j], acc[r][vv]);
+        }
       }
     }
   }
   for (int k = main_end + tid; k < hidden; k += 256) {
-    const float wv = static_cast<float>(
-        static_cast<int8_t>(crow[k])) * scale;
+    uint16_t xv[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-      const uint16_t* xp =
-          x + static_cast<size_t>(row_base + r) * hidden + k;
-      acc[r] = fmaf(bf16_to_f32(xp[0]), wv, acc[r]);
+      xv[r] = x[static_cast<size_t>(row_base + r) * hidden + k];
+    }
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) {
+      if (crow[vv] == nullptr) continue;
+      const float wv = static_cast<float>(
+          static_cast<int8_t>(crow[vv][k])) * scale[vv];
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        acc[r][vv] = fmaf(bf16_to_f32(xv[r]), wv, acc[r][vv]);
+      }
     }
   }
-  __shared__ float sdata[Rows][256];
+  __shared__ float sdata[Rows][V][256];
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) sdata[r][tid] = acc[r];
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) sdata[r][vv][tid] = acc[r][vv];
+  }
   __syncthreads();
   for (int s = 128; s > 0; s >>= 1) {
     if (tid < s) {
 #pragma unroll
-      for (int r = 0; r < Rows; ++r) sdata[r][tid] += sdata[r][tid + s];
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int vv = 0; vv < V; ++vv) {
+          sdata[r][vv][tid] += sdata[r][vv][tid + s];
+        }
+      }
     }
     __syncthreads();
   }
   if (tid == 0) {
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-      coarse[static_cast<size_t>(row_base + r) * vocab + v] = sdata[r][0];
+#pragma unroll
+      for (int vv = 0; vv < V; ++vv) {
+        const int v = v0 + vv;
+        if (v < vocab) {
+          coarse[static_cast<size_t>(row_base + r) * vocab + v] =
+              sdata[r][vv][0];
+        }
+      }
     }
   }
 }
@@ -4806,9 +4923,9 @@ extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
   const int shards = vocab < 64 ? vocab : 64;
 #define NEMO_SCREEN_COARSE(R)                                                  \
   hipLaunchKernelGGL(                                                          \
-      (nemochonk_screen_coarse_kernel<R>),                                     \
-      dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0, stream, x,      \
-      codes, scales, coarse, rows, hidden, vocab)
+      (nemochonk_screen_coarse_kernel<R, 4>),                                  \
+      dim3(static_cast<unsigned>((vocab + 3) / 4)), dim3(NEMO_BLOCK), 0,       \
+      stream, x, codes, scales, coarse, rows, hidden, vocab)
   switch (rows) {
     case 1: NEMO_SCREEN_COARSE(1); break;
     case 2: NEMO_SCREEN_COARSE(2); break;
@@ -4928,7 +5045,7 @@ extern "C" int hipengine_nemochonk_wide_write_bf16(
       return static_cast<int>(hipErrorInvalidValue);
     }
   }
-  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, NEMO_BLOCK, streams, update, extra_update,
+  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, 1024, streams, update, extra_update,
                  write_logit, retention_logit, max_forget, out, rows, hidden, stream_count,
                  has_extra, next_read_logit, next_norm_weight, next_normed,
                  next_shortcut_logit, next_shortcut_norm_weight, next_shortcut_normed, eps);
@@ -5698,6 +5815,10 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_relu2(const uint16_t* x, const 
       out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  if (tokens == 1) {
+    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_1row_kernel, (n + 31) / 32, top_k, tokens, 128,
+                   x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale);
+  }
   NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_kernel, (n + 7) / 8, top_k, tokens, 128, x, w, scale,
                  selected, out, tokens, top_k, k, n, clamp_scale);
 }
@@ -5712,8 +5833,8 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (tokens == 1) {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 3) / 4, top_k, tokens, 128, x, w,
-                   scale, selected, weights, accum, tokens, top_k, k, n);
+    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 31) / 32, top_k, tokens, 128, x,
+                   w, scale, selected, weights, accum, tokens, top_k, k, n);
   } else {
     NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w,
                    scale, selected, weights, accum, tokens, top_k, k, n);
