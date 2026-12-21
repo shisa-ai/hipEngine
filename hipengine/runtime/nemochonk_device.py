@@ -102,6 +102,55 @@ class NemochonkDeviceError(RuntimeError):
 NEMO_SORTED_MOE_EXACT_CHUNK_ROWS = 16
 NEMO_SORTED_MOE_WMMA_CHUNK_ROWS = 64
 NEMO_SORTED_MOE_PANEL_CHUNK_ROWS = 128
+NEMO_DEDUP_MOE_MAX_TOKENS = 8
+
+
+def _run_mxfp4_dedup_small(
+    glue: Any,
+    ws: dict[str, int],
+    bank_w1: int,
+    bank_s1: int,
+    bank_w2: int,
+    bank_s2: int,
+    tokens: int,
+    top_k: int,
+    latent: int,
+    expert_hidden: int,
+    clamp_scale: float,
+) -> None:
+    """Group small verification batches by expert and reuse decoded weights."""
+
+    pairs = tokens * top_k
+    glue.mxfp4_dedup_relu2(
+        ws["routed_in"],
+        bank_w1,
+        bank_s1,
+        ws["router_ids"],
+        ws["pair_hidden"],
+        pairs,
+        top_k,
+        latent,
+        expert_hidden,
+        clamp_scale,
+    )
+    glue.mxfp4_dedup_accum(
+        ws["pair_hidden"],
+        bank_w2,
+        bank_s2,
+        ws["router_ids"],
+        ws["router_weights"],
+        ws["pair_accum"],
+        pairs,
+        expert_hidden,
+        latent,
+    )
+    glue.grouped_reduce(
+        ws["pair_accum"],
+        ws["routed_latent"],
+        tokens,
+        top_k,
+        latent,
+    )
 
 
 def _w8_trunk_key(key: str) -> bool:
@@ -3939,7 +3988,21 @@ class NemochonkDeviceRunner:
                     1 if spec.router_bias_space == "logit" else 0,
                     spec.routed_scale,
                 )
-                if tokens <= self.GROUPED_MAX_TOKENS:
+                if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                    _run_mxfp4_dedup_small(
+                        self.glue,
+                        self.ws,
+                        bank_w1,
+                        bank_s1,
+                        bank_w2,
+                        bank_s2,
+                        tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                elif tokens <= self.GROUPED_MAX_TOKENS:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
                         bank_w1,
@@ -4740,7 +4803,21 @@ class NemochonkDeviceRunner:
                     # the sorted path; its per-pair accumulation is bitwise
                     # equal to grouped MoE.
                     use_grouped_moe = False
-                if use_grouped_moe:
+                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                    _run_mxfp4_dedup_small(
+                        self.glue,
+                        self.ws,
+                        bank_w1,
+                        bank_s1,
+                        bank_w2,
+                        bank_s2,
+                        total_tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                elif use_grouped_moe:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
                         bank_w1,
@@ -6194,7 +6271,21 @@ class NemochonkMTPDeviceRunner:
                     1 if spec.router_bias_space == "logit" else 0,
                     spec.routed_scale,
                 )
-                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                    _run_mxfp4_dedup_small(
+                        self.glue,
+                        self.ws,
+                        bank_w1,
+                        bank_s1,
+                        bank_w2,
+                        bank_s2,
+                        total_tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                elif total_tokens <= self.GROUPED_MAX_TOKENS:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
                         bank_w1,
@@ -6620,7 +6711,21 @@ class NemochonkMTPDeviceRunner:
                 1 if spec.router_bias_space == "logit" else 0,
                 spec.routed_scale,
             )
-            if tokens <= self.GROUPED_MAX_TOKENS:
+            if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                _run_mxfp4_dedup_small(
+                    self.glue,
+                    self.ws,
+                    bank_w1,
+                    bank_s1,
+                    bank_w2,
+                    bank_s2,
+                    tokens,
+                    top_k,
+                    latent,
+                    expert_hidden,
+                    spec.activation_clamp_scale,
+                )
+            elif tokens <= self.GROUPED_MAX_TOKENS:
                 self.glue.mxfp4_grouped_relu2(
                     self.ws["routed_in"],
                     bank_w1,

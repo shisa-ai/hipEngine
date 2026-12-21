@@ -44,7 +44,7 @@ until its acceptance evidence is recorded.
 | Phase 0 baseline freeze | partial | Clean-tree model-quality gate PASS (`2026-12-21`); fresh baseline bench + 18-prompt task battery remain |
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk landed default-on; add Q8_G64 router/indexer/target head and full operator rows |
 | P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen landed default-on; Q4 coarse rejected (survivor explosion); Q8_G64/PCA shortlist remains |
-| P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget landed default-on; calibrated cost gate, tree masks and admission evidence remain |
+| P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
@@ -54,11 +54,13 @@ until its acceptance evidence is recorded.
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1701.4/2233.0/2198.2 tok/s (median of 3 after BN384 panels) (16K indexer score 1454 -> 169 ms,
+512/4096/16384 = 1707.4/2248.4/2222.5 tok/s (median of 3 after BN384 panels
+and prefill reduction cleanup) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
-AR/MTP not remeasured after the indexer slice, prior row AR 35.65 tok/s and MTP
-depth 1/2/3/adaptive 51.28/51.71/56.54/50.61 tok/s all token-matching AR. Packed trunk quality gate:
+decode on the 5-token/24-token bench: AR 44.22 tok/s and MTP
+depth 1/2/3/adaptive 58.48/59.06/59.02/59.55 tok/s all token-matching AR.
+Packed trunk quality gate:
 ΔNLL +0.00447 mean, categories max +0.01758, retrieval 16/16, deterministic
 and finite; production quality gate rerun pending after the next arithmetic
 slice. The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),

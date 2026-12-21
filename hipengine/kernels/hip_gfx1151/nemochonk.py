@@ -349,6 +349,22 @@ class NemochonkGlue:
             (x, w, scale, selected, weights, accum, tokens, top_k, k, n),
         )
 
+    def mxfp4_dedup_relu2(self, x, w, scale, selected, out, pairs, top_k, k,
+                           n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_mxfp4_dedup_relu2",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale),
+        )
+
+    def mxfp4_dedup_accum(self, x, w, scale, selected, weights, accum, pairs,
+                           k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_dedup_accum",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (x, w, scale, selected, weights, accum, pairs, k, n),
+        )
+
     def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
                              expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
                              chunk_expert, chunk_start, chunk_rows, chunk_count,
