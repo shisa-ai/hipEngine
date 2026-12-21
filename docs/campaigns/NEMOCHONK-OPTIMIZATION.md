@@ -54,14 +54,14 @@ until its acceptance evidence is recorded.
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1725.4/2372.5/2357.4 tok/s (final combined median of 3 after
+512/4096/16384 = 1725.2/2393.8/2377.0 tok/s (final combined median of 3 after
 BN384 panels, prefill reduction cleanup, double-buffered packed tile products,
-vectorized wide read/write, padded WMMA attention score exchange, and router
-top-k barrier reduction) (16K indexer score 1454 -> 169 ms, top-k 805 -> 70 ms,
-MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms, single-request
-chunk 16384);
-decode on the 5-token/24-token bench: AR 47.68 tok/s and MTP
-depth 1/2/3/adaptive 61.75/62.55/61.56/62.40 tok/s all token-matching AR
+vectorized wide read/write, padded WMMA attention score exchange, router top-k
+barrier reduction, and sparse-attention Q fragment hoist) (16K indexer score
+1454 -> 169 ms, top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA
+attention 808 -> 542 ms, single-request chunk 16384);
+decode on the 5-token/24-token bench: AR 47.64 tok/s and MTP
+depth 1/2/3/adaptive 61.80/62.49/61.51/62.33 tok/s all token-matching AR
 (isolated runs reached AR 47.39 and adaptive 63.15 before this batch; run-to-run
 spread ~1-2%).
 Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
@@ -1059,9 +1059,11 @@ landed 2026-12-21: 16K prefill 1596 -> 2111 tok/s, indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, sparse WMMA attention 808 -> 542 ms with pre-decoded FP8 KV
 scratch, single-request chunk 16384 (workspace 6.86 GiB). Bc=128 register-K
 WMMA attention remains. 2026-12-21: padded the WMMA partial-score exchange to
-a 12-float lane stride with float4 loads/stores and reduced router top-k to
-warp-0 register selection (1.25 -> 1.13 ms/layer prefill); combined prefill
-4K/16K improved 2361.2 -> 2372.5 / 2342.0 -> 2357.4 tok/s.
+a 12-float lane stride with float4 loads/stores, reduced router top-k to
+warp-0 register selection (1.25 -> 1.13 ms/layer prefill), and hoisted the
+constant Q WMMA fragments out of the sparse attention batch loop (attention
+microbench 6.66 -> 6.16 ms/layer); combined prefill 4K/16K improved
+2361.2 -> 2393.8 / 2342.0 -> 2377.0 tok/s.
 
 - Adopt faf's Bc=128 register-K WMMA v2 prefill (zero K LDS, direct register K
   with prefetch, streaming index loads, ≤24 KiB LDS, 2 workgroups/CU) and
