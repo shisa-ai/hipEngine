@@ -7,12 +7,16 @@ owns: Audit, decided policy and validation process for standard reasoning on/off
 Last updated: 2026-12-22
 
 Status: **implemented; live-verified on Qwen3.6, Qwen4, Inkling 2 Mini,
-Muse 1.0/1.5 and NemoChonk; Tier E run on Qwen4 and NemoChonk.** Fixes from
-live probes: Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object
-forcing inside open reasoning (`c44046545`), Inkling channel parsing
-(`c71c6f82f`) and off suppression (`5aa3699fa`), omission equal to the default
-level (`73ea92b15`). Not live-checked here: Qwen3.8-27B, Flash-Next and Hy4
-(no weights on this host), Laguna (local artifact is Q8_0), Gemma 4.
+Muse 1.0/1.5 and NemoChonk; Tier E task battery on Qwen4 and NemoChonk; route
+comparison on Qwen4 and Qwen3.6.** Fixes from live probes and review:
+Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object forcing
+inside open reasoning (`c44046545`), Inkling channel parsing (`c71c6f82f`),
+off suppression (`5aa3699fa`) and its capability report (`2e24e9eef`),
+Inkling constrained output grammar (`98d0ac6fa`), omission equal to the
+default level (`73ea92b15`), reasoning-on budget for on/off templates
+(`8cf5c7eb5`), `allow_unbounded` as a cap modifier only (`8932bb020`). Not
+live-checked here: Qwen3.8-27B, Flash-Next and Hy4 (no weights on this host),
+Laguna (skipped by the lead; local artifact is Q8_0), Gemma 4.
 
 This is a campaign record, not a binding contract. The durable contract lives
 in a reference document and the model cards once each model is done; see
@@ -223,6 +227,10 @@ validation. hipEngine therefore passes any non-disable name through, so
 `bogus` renders `Reasoning strength: bogus.`. The valid name set cannot come
 from the template; it must come from the model card and a live probe.
 
+**Resolved 2026-12-22**: names outside `low`/`medium`/`high`/`xhigh` return
+400, and the live probe confirms that set; see
+[Muse 1.0 probes](#muse-glimmer-10-probes).
+
 ### 9. `usage` omits reasoning tokens on plain answers
 
 Through `hipengine serve` on Muse 1.5, a non-streaming answer with
@@ -334,6 +342,12 @@ When a model's no-control behavior changes (see
 NLL and task battery) and any published benchmark rows measured with the old
 default, and check which controls the bench and battery harnesses send.
 
+The gold-text NLL gate (`scripts/quality_gate.py`) renders with
+`enable_thinking=False` and compares production to strict on the same prompt,
+so a change to the no-control default does not move it; it is not rerun for
+default changes. Tier E status below therefore names its parts: task battery,
+route comparison (sampler and MTP route per arm), and published rows.
+
 ## Comparators
 
 | Comparator | Location | Use it for |
@@ -386,7 +400,7 @@ match.
 | Model | Artifact / source evidence | Native reasoning control |
 | --- | --- | --- |
 | Muse Glimmer 1.5 | Embedded GGUF template (`reasoning_effort_map`); model card; `hipengine/chat/muse_glimmer.py` | Strength `low=8`, `medium=32`, `high=256`, `xhigh=512`; default `xhigh`; no off mode; template raises on other values |
-| Muse Glimmer 1.0 30B | Local `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` template | Reads `reasoning_strength` directly, default `high`; no map or validation; level names and off behavior need a live probe |
+| Muse Glimmer 1.0 30B | Local `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` template | Reads `reasoning_strength` directly, default `high`; no map or validation. Live probe: `low` < `medium` < `high` < `xhigh`; no string disables reasoning |
 | Qwen4-35B-A3B | Local Qwen4 GGUF template; `tests/fixtures/qwen4exp_chat_template.jinja` is the Flash-Next template | `xhigh`, `high`, `low`, `off`; default `high` |
 | Qwen3.8-Flash-Next | `tests/fixtures/qwen4exp_chat_template.jinja`; local Qwen3.8-Flash-Next GGUF | `xhigh`, `medium`, `low`; `high` remaps to `xhigh`; default `xhigh` |
 | Qwen3.8-27B | Local Qwen3.8-27B GGUF template | `low`, `medium`, `xhigh`; `high` remaps to `xhigh`; default `xhigh`; `enable_thinking=false` pre-closes |
@@ -471,8 +485,8 @@ from source or template, not measured.
 - **Live evidence**: [Qwen4 probes](#qwen4-35b-probes). The default JSON-schema
   request failed until `c44046545` (JSON-object forcing ran inside the open
   reasoning block).
-- **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅; Tier C ✅; Tier E ✅
-  (task battery, below).
+- **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅; Tier C ✅; Tier E:
+  task battery ✅, route comparison ✅; published rows not rerun.
 
 ### Qwen3.8-Flash-Next (Qwen4Exp)
 
@@ -506,7 +520,8 @@ from source or template, not measured.
   `max_tokens`.
 - **Historical numbers**: published NemoChonk benchmark and MTP rows up to
   v0.10.1 (`176b9cefb`) were measured at the old default, `low`.
-- **Status**: Tier B ✅; Tier C ✅; Tier E ✅.
+- **Status**: Tier B ✅; Tier C ✅; Tier E: task battery ✅; route comparison
+  and published MTP rows not rerun (rows labeled as measured at `low`).
 
 ### Gemma 4
 
@@ -546,18 +561,24 @@ from source or template, not measured.
   hint: the model still opened its thinking channel on 6/6 prompts. Off now
   also suppresses `<|content_thinking|>` (`5aa3699fa`) and gives 0 reasoning.
   The thinking channel was returned as content until `c71c6f82f`.
-- **Open**: constrained decoding (grammar, JSON-object forcing, tool-call
-  constraint) is not implemented on the Inkling generator: tool requests and
-  JSON with reasoning off return 400; JSON with reasoning on is validated
-  after generation.
+- **Off mechanism**: template `none` plus token suppression; capabilities
+  report `off_mechanism: template_and_token_suppression`,
+  `native_off_guaranteed: false` (`2e24e9eef`).
+- **Constrained output** (`98d0ac6fa`): JSON schema, regex, choice and tool
+  calls run through an `inkling2_messages` llguidance grammar in the model's
+  message framing, with reasoning on or off. Live: all probe requests 200;
+  tool calls at every level; JSON valid with reasoning off. With reasoning
+  off and `tool_choice=auto` the model answers in text rather than calling;
+  `required` and named choice call the tool.
 - **Status**: Tier A ✅ (HF parity); Tier B ✅; Tier C ✅.
 
 ### Generic path: Qwen3.5, Qwen3.6, Ornith, Maple, LlamaDense
 
 - **Qwen3.5 / Qwen3.6 GGUF**: render the embedded template (binary); the
   completion starts inside `<think>` and is split by `ChatMLThinkReasoningParser`
-  (`48890ecbc`). Levels are host budgets only. See
-  [Qwen3.6 probes](#qwen36-35b-probes).
+  (`48890ecbc`). Levels are host budgets only; reasoning on without a
+  level (omission or `enable_thinking=true`) uses the `high` budget
+  (`8cf5c7eb5`). See [Qwen3.6 probes](#qwen36-35b-probes).
 - **Current behavior (others)**: pre-closed `<think>` for off; levels are
   prompt hints plus host budget defaults; unknown values become "concise".
 - **Decided**: keep the generic renderer only where Tier A parity with the
@@ -613,7 +634,7 @@ Artifacts: `benchmarks/results/2026-12-22-gfx1151-reasoning-controls-*.json`.
 
 ### Qwen3.6-35B probes
 
-`unsloth` Qwen3.6-35B-A3B UD-Q4_K_XL, `max_tokens` 2048, before `c44046545`.
+`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (the MTP GGUF), `max_tokens` 2048, before `c44046545`.
 
 | Control | Reasoning chars | Correct | Failures |
 | --- | --- | --- | --- |
@@ -649,14 +670,16 @@ budget while explicit levels do.
 
 ### Inkling 2 Mini probes
 
-`Inkling-2-Mini-UD-Q4_K_M.gguf`, `--kv-storage auto`, `max_tokens` 2048. Tool
-prompts return 400 (no tool-call constraint on this generator).
+`Inkling-2-Mini-UD-Q4_K_M.gguf`, `--kv-storage auto`, `max_tokens` 2048. Until
+`98d0ac6fa`, tool prompts returned 400 (no tool-call constraint on this
+generator).
 
 | Control | Before `c71c6f82f` | After |
 | --- | --- | --- |
 | default, each level | 4/6; 0 reasoning chars (thinking returned as content; JSON and choice failed validation) | 6/6 at every level; median 194–428 chars |
 | `none` / `enable_thinking=false` | thinking text in content | 4/5, median 234 reasoning chars: effort 0 still reasons |
 | same, after `5aa3699fa` | | 4/5, 0 reasoning chars; "is 91 prime" answers "yes" |
+| all controls, after `98d0ac6fa` (grammar) | | every request 200; default/`low`/`high` 7/7 including tool calls and JSON; off 5/7 (0 reasoning; JSON valid; `tool_choice=auto` answered in text; "is 91 prime" → yes). Off with `required` or named tool choice calls the tool |
 
 ### Muse Glimmer 1.0 probes
 
@@ -710,6 +733,35 @@ padding test, a rate-limiter test disagrees with its window boundary, and a
 test helper misses `typing.Sequence`. Rerunning the Qwen4 default arm after
 `73ea92b15` (omission gets the `high` host budget) gave byte-identical answers
 on all 18 cases; no case reached the budget.
+
+### Route comparison
+
+`73ea92b15` and `8cf5c7eb5` give the default a host budget, which is a
+sampler-policy change, not only a template one. Four arms per model (default,
+explicit native default, the same with `allow_unbounded`, off), four battery
+prompts plus one JSON-schema prompt, `max_tokens` 8192. Artifact:
+`benchmarks/results/2026-12-22-gfx1151-reasoning-default-routes.json`.
+
+| Model | Arm | Sampler route | MTP | Tokens vs explicit default | Decode tok/s (4 prose/code prompts) |
+| --- | --- | --- | --- | --- | --- |
+| Qwen4-35B | default | `greedy_speculative_mtp` | used, acceptance 0.41–0.78 | identical | 44.6–73.3 |
+| Qwen4-35B | explicit `high` | same | same acceptance | — | 44.8–71.0 |
+| Qwen4-35B | `high` + unbounded | same | same acceptance | identical | 43.1–66.2 |
+| Qwen4-35B | off | same | used, 0.41–0.79 | fewer tokens | 37.4–65.4 |
+| Qwen3.6-35B | default | `processed_argmax` | not promoted (auto) | identical on repeat (see note) | 51.8–55.0 |
+| Qwen3.6-35B | explicit `high` | `processed_argmax` | not promoted | — | 49.2–51.7 |
+| Qwen3.6-35B | on + unbounded | `processed_argmax` | not promoted | identical | 48.4–50.4 |
+| Qwen3.6-35B | off | `greedy_fast` | not promoted | fewer tokens | 46.5–52.2 |
+
+JSON-schema requests take `grammar_greedy` (Qwen4) or `processed_argmax`
+(Qwen3.6) in every arm. The host budget changes neither Qwen4's route nor its
+MTP acceptance. On Qwen3.6 it moves reasoning-on requests from `greedy_fast`
+to host-processed `processed_argmax`, with no decode-rate loss measured here.
+Note: the Qwen3.6 default arm ran first for each prompt and gave different
+greedy output from explicit `high` (code: 3605 vs 3970 tokens) with identical
+sampling parameters and prompt; repeated default requests afterwards matched
+`high` token for token. Same-request greedy output varies with server history
+on that route; this is a determinism issue outside reasoning controls.
 
 Reading: on this battery the reasoning defaults cost 1.8–3× wall time and
 tokens with no measured quality gain. The defaults follow the lead's decision

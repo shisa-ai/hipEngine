@@ -45,9 +45,10 @@ thinking channel on 6/6 probe prompts, so off also suppresses the
 the thinking channel to `reasoning_content`, text parts to `content` and
 `<|content_invoke_tool_json|>` parts to tool calls. Thinking budgets are
 unsupported and explicit budget fields return a parameter-specific HTTP 400
-before sampling. Grammar, JSON-object forcing and tool-call constraints are
-not implemented on this generator: tool requests return 400, and JSON output
-is validated after generation when reasoning is on. See
+before sampling. Structured output (JSON schema, regex, choice) and tool calls
+are constrained by an llguidance grammar in Inkling's message framing, with
+reasoning on or off; speculative (DSpark) requests refuse a grammar. The
+capability report marks off as `template_and_token_suppression`. See
 [Reasoning controls](../reference/REASONING-CONTROLS.md).
 
 ## Optional DSpark verification
