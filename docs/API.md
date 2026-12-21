@@ -2170,7 +2170,19 @@ model id and should not be used to infer that eager warmup has completed.
 `GET /ready` is the readiness probe for local harnesses and process managers. It
 returns HTTP 200 with `ready=true` when startup is ready and the loaded engine
 service can accept work. It returns HTTP 503 with `ready=false` when either
-condition fails. The payload includes non-sensitive
+condition fails. Readiness is published after the required stages (engine
+creation, resident preparation, raw warmup, scratch probe, the optional
+free-memory guard, and ready-file publication). The bounded chat smoke and the
+speculative MTP smoke run after readiness: their `startup.checks` entries start
+as `pending`, update to `passed` or `failed` when finished, and fill
+`startup.last_timings_s.chat_smoke_s` / `mtp_smoke_s`; `startup_total_s` is the
+time to readiness, not the time those background checks finish. While a
+deferred smoke is pending, `/ready` answers from static metric defaults instead
+of queueing its live-loop probe behind the busy driver. A failed deferred chat
+smoke, or an MTP smoke that closes the engine service, records `startup.error`
+and makes `/ready` return 503 (and removes the ready file); a healthy-engine MTP
+smoke failure remains a recorded `failed` check because the AR fallback still
+serves. The payload includes non-sensitive
 diagnostics for model loaded state, eager warmup completion, last startup timing,
 configured/effective context, KV policy/capacity estimate, artifact SHA-256 and
 artifact/backend/target/quant/layout/scale capability decision when approximate
@@ -2197,6 +2209,14 @@ ends with a non-zero exit so a supervisor can act on the failure. A process left
 listening with nothing behind it answers every request with 503 and puts the
 reason somewhere only `/ready` can find it. Raw exception text is kept in server
 logs, not the readiness payload.
+
+A process supervisor can also wait on a ready file instead of polling. Pass
+`--ready-file PATH` (or `HIPENGINE_READY_FILE`): stale files are removed when
+startup begins, the file is created atomically by writing a temporary sibling
+and renaming it once readiness is published, and it is removed on shutdown or a
+startup/deferred-smoke failure. `hipengine serve` publishes the file only after
+uvicorn has bound its listening socket; an embedded `create_app()` publishes it
+from the lifespan.
 
 For engines exposing service health, the `service` object reports
 `accepting_requests`, `driver_alive`, `closing`, `closed`, and `failure`

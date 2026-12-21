@@ -60,9 +60,11 @@ context with the production path and measured transient scratch peak."
 2. **Added a bounded startup gate.** Startup now keeps the legacy raw warmup but
    also runs:
    - `prepare_request_scratch(max_prompt_tokens=context-1, max_new_tokens=0)`;
-   - a bounded `hello` chat smoke through the generation batcher;
    - optional `--startup-min-free-mib` / `HIPENGINE_STARTUP_MIN_FREE_MIB` guard;
-   - `/ready` startup checks and memory samples.
+   - `/ready` startup checks and memory samples;
+   - a bounded `hello` chat smoke and speculative MTP smoke through the
+     generation batcher, run after readiness and reported as `pending` ->
+     `passed`/`failed` in `startup.checks`.
 
 3. **Made memory logging actionable.** Per-stage memory samples are retained in
    `/ready` and debug logs, but normal startup emits one info-level summary:
@@ -620,12 +622,14 @@ Current P0 startup now:
 - keeps the raw warmup as a cheap decode-path check;
 - probes `max_prompt_tokens=context-1`, `max_new_tokens=0`, `max_batch_size=1`
   through the backend `prepare_request_scratch` hook;
-- runs a bounded `hello` chat smoke through the generation batcher using
-  `max_tokens=eager_load_max_tokens` (default `1`) so startup never decodes until
-  the context limit;
+- runs bounded `hello` (default `1` token) and speculative MTP (`8` tokens)
+  chat smokes through the generation batcher after readiness so neither decodes
+  to the context limit;
 - records GPU memory snapshots before prepare, after prepare, after raw warmup,
-  after scratch probe, after chat smoke, and at the optional guard point;
-- fails startup when the scratch probe or `--startup-min-free-mib` guard fails.
+  after scratch probe, after each background smoke, and at the optional guard
+  point;
+- fails startup when the scratch probe fails, and marks readiness not ready if
+  the `--startup-min-free-mib` guard fails before or after deferred smoke.
 
 Still open: auto-reduce context when `--max-context-tokens` is omitted and the
 scratch probe rejects the KV-only auto-selected context. Today that case fails
