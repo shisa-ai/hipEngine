@@ -3773,7 +3773,6 @@ class NemochonkDeviceRunner:
                 )
                 if (
                     tokens >= self.GDP_PREFILL_MIN_TOKENS
-                    and not self._exact_arithmetic
                     and spec.gdp_num_householder <= self.GDP_PREFILL_MAX_HOUSEHOLDER
                 ):
                     self.glue.gdp_recurrence_prefill(*recurrence_args)
@@ -4559,7 +4558,6 @@ class NemochonkDeviceRunner:
                     )
                     if (
                         rows >= self.GDP_PREFILL_MIN_TOKENS
-                        and not self._exact_arithmetic
                         and spec.gdp_num_householder <= self.GDP_PREFILL_MAX_HOUSEHOLDER
                     ):
                         self.glue.gdp_recurrence_prefill(*recurrence_args)

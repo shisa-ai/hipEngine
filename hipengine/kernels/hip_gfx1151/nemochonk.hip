@@ -5815,12 +5815,8 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_relu2(const uint16_t* x, const 
       out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if (tokens == 1) {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_1row_kernel, (n + 31) / 32, top_k, tokens, 128,
-                   x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale);
-  }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_kernel, (n + 7) / 8, top_k, tokens, 128, x, w, scale,
-                 selected, out, tokens, top_k, k, n, clamp_scale);
+  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_1row_kernel, (n + 31) / 32, top_k, tokens, 128,
+                 x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale);
 }
 
 extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const uint8_t* w,
@@ -5832,13 +5828,8 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
       weights == nullptr || accum == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if (tokens == 1) {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 31) / 32, top_k, tokens, 128, x,
-                   w, scale, selected, weights, accum, tokens, top_k, k, n);
-  } else {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w,
-                   scale, selected, weights, accum, tokens, top_k, k, n);
-  }
+  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 31) / 32, top_k, tokens, 128, x,
+                 w, scale, selected, weights, accum, tokens, top_k, k, n);
 }
 
 extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
