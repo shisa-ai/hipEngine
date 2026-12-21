@@ -1,0 +1,102 @@
+{
+  "kind": "teacher_mass_buckets_synthetic_demo",
+  "schema_version": 1,
+  "date": "2026-12-21",
+  "host": "cpu_reference synthetic (not GPU)",
+  "tool_commit": "9f2ef0c40",
+  "fixture": {
+    "vocab_size": 8,
+    "top_k": 4,
+    "sequences": 2,
+    "rows": 8,
+    "confident_teacher_mass": 0.9999999999999674,
+    "masked_teacher_mass": 0.5000000000000001,
+    "high_mass_threshold": 0.995
+  },
+  "candidate_a": {
+    "all_positions": {
+      "rows": 8,
+      "mean_kl_topk_nats": 0.43043170267646536,
+      "top1_agreement_pct": 100.0
+    },
+    "high_mass_positions": {
+      "rows": 4,
+      "mean_kl_topk_nats": 0.0025406195637235523,
+      "mean_nll_nats": 0.38931759294407736,
+      "top1_agreement_pct": 100.0,
+      "mean_teacher_mass": 0.9999999999999672
+    },
+    "high_mass_sequences": {
+      "sequence_ids": [
+        "confident"
+      ],
+      "rows": 4,
+      "mean_kl_topk_nats": 0.0025406195637235523,
+      "mean_nll_nats": 0.38931759294407736,
+      "top1_agreement_pct": 100.0,
+      "mean_teacher_mass": 0.9999999999999672
+    },
+    "prompt_mask": {
+      "prompt_positions": {
+        "rows": 2,
+        "mean_kl_topk_nats": 0.8583227857892072,
+        "mean_nll_nats": 0.04608711325824988,
+        "top1_agreement_pct": 100.0,
+        "mean_teacher_mass": 0.5000000000000001
+      },
+      "non_prompt_positions": {
+        "rows": 6,
+        "mean_kl_topk_nats": 0.28780134163888477,
+        "mean_nll_nats": 0.27490743304880155,
+        "top1_agreement_pct": 100.0,
+        "mean_teacher_mass": 0.8333333333333116
+      },
+      "unmasked_rows": 0
+    }
+  },
+  "candidate_b": {
+    "all_positions": {
+      "rows": 8,
+      "mean_kl_topk_nats": 0.03330275638189735,
+      "top1_agreement_pct": 100.0
+    },
+    "high_mass_positions": {
+      "rows": 4,
+      "mean_kl_topk_nats": 0.0666055127637947,
+      "mean_nll_nats": 0.22192655131743774,
+      "top1_agreement_pct": 100.0,
+      "mean_teacher_mass": 0.9999999999999672
+    },
+    "high_mass_sequences": {
+      "sequence_ids": [
+        "confident"
+      ],
+      "rows": 4,
+      "mean_kl_topk_nats": 0.0666055127637947,
+      "mean_nll_nats": 0.22192655131743774,
+      "top1_agreement_pct": 100.0,
+      "mean_teacher_mass": 0.9999999999999672
+    },
+    "prompt_mask": {
+      "prompt_positions": {
+        "rows": 2,
+        "mean_kl_topk_nats": 0.0,
+        "mean_nll_nats": 2.0794415416798357,
+        "top1_agreement_pct": 100.0,
+        "mean_teacher_mass": 0.5000000000000001
+      },
+      "non_prompt_positions": {
+        "rows": 6,
+        "mean_kl_topk_nats": 0.04440367517586313,
+        "mean_nll_nats": 0.8410982147715704,
+        "top1_agreement_pct": 100.0,
+        "mean_teacher_mass": 0.8333333333333116
+      },
+      "unmasked_rows": 0
+    }
+  },
+  "ranking": {
+    "all_positions_prefers": "candidate_b",
+    "high_mass_sequences_prefers": "candidate_a"
+  }
+}
