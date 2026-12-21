@@ -733,6 +733,93 @@ __global__ void nemochonk_copy_rows_bf16_kernel(const uint16_t* src, int64_t src
 // GDP mixer
 // ---------------------------------------------------------------------------
 
+// Four-channel vectorized path for the production kernel_size=4 GDP
+// convolution. Each thread owns four adjacent channels so every token row
+// load/store is an 8-byte vector transaction instead of four 2-byte scalar
+// transactions; arithmetic and BF16 rounding match the scalar kernel.
+__global__ void nemochonk_gdp_conv_vec4_bf16_kernel(
+    const uint16_t* __restrict__ mixed,
+    const uint16_t* __restrict__ conv_weight,
+    uint16_t* __restrict__ history,
+    uint16_t* __restrict__ out,
+    int tokens,
+    int conv_dim,
+    int mixed_stride,
+    int chunk_tokens) {
+  const int d0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x)) * 4;
+  if (d0 >= conv_dim) return;
+  const int t0 = static_cast<int>(blockIdx.y) * chunk_tokens;
+  if (t0 >= tokens) return;
+  const int t1 = min(tokens, t0 + chunk_tokens);
+  float win[4][4];
+  float wgt[4][4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      wgt[k][c] = bf16_to_f32(conv_weight[(d0 + c) * 4 + k]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int p = t0 - 3 + j;
+    const uint16_t* h = p >= 0
+        ? mixed + static_cast<int64_t>(p) * mixed_stride + d0
+        : history + static_cast<int64_t>(j) * conv_dim + d0;
+    const uint32_t pair0 = *reinterpret_cast<const uint32_t*>(h);
+    const uint32_t pair1 = *reinterpret_cast<const uint32_t*>(h + 2);
+    win[j][0] = bf16_to_f32(static_cast<uint16_t>(pair0 & 0xffffu));
+    win[j][1] = bf16_to_f32(static_cast<uint16_t>(pair0 >> 16));
+    win[j][2] = bf16_to_f32(static_cast<uint16_t>(pair1 & 0xffffu));
+    win[j][3] = bf16_to_f32(static_cast<uint16_t>(pair1 >> 16));
+  }
+  for (int t = t0; t < t1; ++t) {
+    const uint16_t* src = mixed + static_cast<int64_t>(t) * mixed_stride + d0;
+    const uint32_t pair0 = *reinterpret_cast<const uint32_t*>(src);
+    const uint32_t pair1 = *reinterpret_cast<const uint32_t*>(src + 2);
+    const float cur[4] = {
+        bf16_to_f32(static_cast<uint16_t>(pair0 & 0xffffu)),
+        bf16_to_f32(static_cast<uint16_t>(pair0 >> 16)),
+        bf16_to_f32(static_cast<uint16_t>(pair1 & 0xffffu)),
+        bf16_to_f32(static_cast<uint16_t>(pair1 >> 16)),
+    };
+    uint16_t bits[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      float raw = 0.0f;
+      raw += win[0][c] * wgt[0][c];
+      raw += win[1][c] * wgt[1][c];
+      raw += win[2][c] * wgt[2][c];
+      raw += cur[c] * wgt[3][c];
+      const float silu = raw * sigmoidf_n(raw);
+      bits[c] = f32_to_bf16(silu);
+      win[0][c] = win[1][c];
+      win[1][c] = win[2][c];
+      win[2][c] = cur[c];
+    }
+    uint16_t* dst = out + static_cast<int64_t>(t) * conv_dim + d0;
+    const uint32_t op0 = static_cast<uint32_t>(bits[0]) |
+        (static_cast<uint32_t>(bits[1]) << 16);
+    const uint32_t op1 = static_cast<uint32_t>(bits[2]) |
+        (static_cast<uint32_t>(bits[3]) << 16);
+    *reinterpret_cast<uint32_t*>(dst) = op0;
+    *reinterpret_cast<uint32_t*>(dst + 2) = op1;
+  }
+  if (t1 == tokens) {
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      uint16_t* h = history + static_cast<int64_t>(j) * conv_dim + d0;
+      const uint32_t hp0 = static_cast<uint32_t>(f32_to_bf16(win[j][0])) |
+          (static_cast<uint32_t>(f32_to_bf16(win[j][1])) << 16);
+      const uint32_t hp1 = static_cast<uint32_t>(f32_to_bf16(win[j][2])) |
+          (static_cast<uint32_t>(f32_to_bf16(win[j][3])) << 16);
+      *reinterpret_cast<uint32_t*>(h) = hp0;
+      *reinterpret_cast<uint32_t*>(h + 2) = hp1;
+    }
+  }
+}
+
 // Token-chunked causal depthwise convolution. Each block covers one channel
 // tile and a token slice with a kernel_size-1 halo, so the token dimension
 // spreads across blocks instead of serializing per channel.
@@ -5137,9 +5224,18 @@ extern "C" int hipengine_nemochonk_gdp_conv_bf16(const uint16_t* mixed, const ui
       mixed_stride < conv_dim) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  const int blocks = (conv_dim + NEMO_BLOCK - 1) / NEMO_BLOCK;
   const int chunk_tokens = 256;
   const int chunks = (tokens + chunk_tokens - 1) / chunk_tokens;
+  if (kernel_size == 4 && history_snapshots == nullptr &&
+      (conv_dim % 4) == 0 && (mixed_stride % 4) == 0) {
+    const int blocks = (conv_dim / 4 + NEMO_BLOCK - 1) / NEMO_BLOCK;
+    hipLaunchKernelGGL(nemochonk_gdp_conv_vec4_bf16_kernel,
+                       dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(chunks), 1),
+                       dim3(NEMO_BLOCK, 1, 1), 0, stream, mixed, conv_weight, history, out,
+                       tokens, conv_dim, mixed_stride, chunk_tokens);
+    return static_cast<int>(hipGetLastError());
+  }
+  const int blocks = (conv_dim + NEMO_BLOCK - 1) / NEMO_BLOCK;
   hipLaunchKernelGGL(nemochonk_gdp_conv_bf16_kernel,
                      dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(chunks), 1),
                      dim3(NEMO_BLOCK, 1, 1), 0, stream, mixed, conv_weight, history, out, tokens,
