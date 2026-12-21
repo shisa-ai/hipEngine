@@ -1,10 +1,33 @@
-{#- Reduced Muse Glimmer 1.5 template: the reasoning-effort lines are copied
-    from the GGUF-embedded template; the layout around them is trimmed. -#}
+{#- Reduced Muse Glimmer 1.5 template: the reasoning-effort lines and the
+    esc/render_content macros are copied from the GGUF-embedded template; the
+    layout around them is trimmed. -#}
 {%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
 {%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
 {%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
     {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
 {%- endif -%}
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
 {{- bos_token -}}
 {{- '<|start|>system<|message|>Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.<|eot|>' -}}
 {%- for message in messages -%}
@@ -18,7 +41,7 @@
         {%- endfor -%}
         {%- endgeneration %}
     {%- else -%}
-        {{- '<|start|>' ~ message['role'] ~ '<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+        {{- '<|start|>' ~ message['role'] ~ '<|message|>' ~ render_content(message['content']) ~ '<|eot|>' -}}
     {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}

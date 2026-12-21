@@ -840,6 +840,12 @@ class LLM:
         return self._generator_vision_declaration("vision_uses_chat_template")
 
     @property
+    def vision_chat_media_parts(self) -> bool:
+        """Whether the chat template renders media markers from typed parts."""
+
+        return self._generator_vision_declaration("vision_chat_media_parts")
+
+    @property
     def vision_prompt_marker(self) -> str:
         """Prompt text the wrapped generator wants where its media sits."""
 

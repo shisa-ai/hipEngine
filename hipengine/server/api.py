@@ -8206,10 +8206,18 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 cancellation_token=control.cancellation_token,
             )
             if bool(getattr(engine, 'vision_uses_chat_template', False)):
-                chat_request = _chat_request_with_messages(request, [ChatMessage(role='user', content=prompt)])
+                content = (
+                    _chat_media_placeholder_parts(request.messages[0])
+                    if getattr(engine, 'vision_chat_media_parts', False) else prompt
+                )
+                chat_request = _chat_request_with_messages(request, [ChatMessage(role='user', content=content)])
                 prompt, thinking = _render_chat_prompt_for_request(
                     chat_request, chat_default_max_tokens=config.chat_default_max_tokens,
                     engine=engine, max_context_tokens=effective_max_context_tokens(engine),
+                    # The media route admits one user message and no tools, so
+                    # there is no transcript; the text-only ChatML check would
+                    # reject the typed media parts.
+                    validate_tool_transcript=isinstance(content, str),
                 )
                 if _request_completion_cap(chat_request) is None:
                     counter = getattr(engine, 'count_multimodal_tokens', None)
@@ -15032,6 +15040,28 @@ def _effective_session_cache_action(
     if reason in _SESSION_UNSAFE_VISIBLE_REASONS or synthetic_tokens > 0:
         return "append_prompt_only"
     return requested_action
+
+
+def _chat_media_placeholder_parts(message: Any) -> list[dict[str, str]]:
+    """The user message's parts in order, media reduced to typed placeholders.
+
+    For an engine whose chat template renders its own media marker from a
+    typed part (``vision_chat_media_parts``). Passing a marker inside text
+    instead would be escaped by a template that neutralises control tokens in
+    user text. The decoded media travels separately, in the same order.
+    """
+
+    content = message.get("content") if isinstance(message, Mapping) else getattr(message, "content", None)
+    parts: list[dict[str, str]] = []
+    for part in content or ():
+        kind = str(part.get("type", ""))
+        if kind == "text":
+            parts.append({"type": "text", "text": str(part.get("text", ""))})
+        elif kind in {"image_url", "input_image"}:
+            parts.append({"type": "image"})
+        elif kind == "video_frames":
+            parts.append({"type": "video"})
+    return parts
 
 
 def _chat_request_with_messages(

@@ -90,6 +90,9 @@ class MuseGlimmerGGUFGenerator:
     chat_template_family = "muse-glimmer"
     vision_prompt_marker = "<|patch|>"
     vision_uses_chat_template = True
+    # The embedded template emits <|patch|> for typed image parts and escapes
+    # control tokens in user text, so the server passes parts, not markers.
+    vision_chat_media_parts = True
     vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
