@@ -3186,7 +3186,7 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   __shared__ nemo_attn_half_t q_tile[kHeads][kStride];
   __shared__ nemo_attn_half_t k_tile[kKBatch][kStride];
   __shared__ nemo_attn_half_t v_tile[kKBatch][kStride];
-  __shared__ float partial_scores[kDimGroups][32][8];
+  __shared__ float partial_scores[kDimGroups][32][12];
   __shared__ int64_t row_tile[2][kKBatch];
 
   const int t = static_cast<int>(blockIdx.x);
@@ -3279,17 +3279,24 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
       __builtin_memcpy(&q_frag, &q_tile[lane_lo][tile * 16], sizeof(q_frag));
       scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
     }
-    *reinterpret_cast<nemo_attn_f32x8_t*>(&partial_scores[dim_group][lane][0]) = scores;
+    *reinterpret_cast<float4*>(&partial_scores[dim_group][lane][0]) =
+        make_float4(scores[0], scores[1], scores[2], scores[3]);
+    *reinterpret_cast<float4*>(&partial_scores[dim_group][lane][4]) =
+        make_float4(scores[4], scores[5], scores[6], scores[7]);
     __syncthreads();
 
-    nemo_attn_f32x8_t total_scores = nemo_attn_zero_f32x8();
+    float4 total0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 total1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int g = 0; g < kDimGroups; ++g) {
-      const nemo_attn_f32x8_t other =
-          *reinterpret_cast<const nemo_attn_f32x8_t*>(&partial_scores[g][lane][0]);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) total_scores[e] += other[e];
+      const float4 o0 = *reinterpret_cast<const float4*>(&partial_scores[g][lane][0]);
+      const float4 o1 = *reinterpret_cast<const float4*>(&partial_scores[g][lane][4]);
+      total0.x += o0.x; total0.y += o0.y; total0.z += o0.z; total0.w += o0.w;
+      total1.x += o1.x; total1.y += o1.y; total1.z += o1.z; total1.w += o1.w;
     }
+    nemo_attn_f32x8_t total_scores = {
+        total0.x, total0.y, total0.z, total0.w,
+        total1.x, total1.y, total1.z, total1.w};
 
     float local_max = -INFINITY;
 #pragma unroll
