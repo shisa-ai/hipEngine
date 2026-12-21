@@ -118,6 +118,19 @@ from hipengine.benchmark.noise_probe import (
     resolution_probe,
     sigma_for_energy_fraction,
 )
+from hipengine.benchmark.reasoning_length import (
+    KIND as REASONING_LENGTH_PROBE_KIND,
+    SCHEMA_VERSION as REASONING_LENGTH_PROBE_SCHEMA_VERSION,
+    analyze_run,
+    answer_matches,
+    compare_builds,
+    completion_token_count,
+    count_wait,
+    effective_speed,
+    run_probe,
+    split_reasoning,
+    summarize_records,
+)
 from hipengine.benchmark.speculative import (
     D2HCounts,
     SpeculativeBenchmarkModels,
@@ -129,6 +142,17 @@ from hipengine.benchmark.speculative import (
 )
 
 __all__ = [
+    "REASONING_LENGTH_PROBE_KIND",
+    "REASONING_LENGTH_PROBE_SCHEMA_VERSION",
+    "analyze_run",
+    "answer_matches",
+    "compare_builds",
+    "completion_token_count",
+    "count_wait",
+    "effective_speed",
+    "run_probe",
+    "split_reasoning",
+    "summarize_records",
     "NOISE_PROBE_KIND",
     "amplification_trace",
     "inject_row_noise",
