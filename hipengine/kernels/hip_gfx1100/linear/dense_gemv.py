@@ -20,6 +20,15 @@ _ARGTYPES_DENSE_GEMV_FP8 = (
     ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
     ctypes.c_void_p,                                          # stream
 )
+_ARGTYPES_DENSE_GEMV_CODED = (
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,  # x, packed, base
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # exception arrays
+    ctypes.c_void_p, ctypes.c_int64,  # chunk bitmap, bitmap bytes
+    ctypes.c_int64,  # exception count
+    ctypes.c_void_p,  # out
+    ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
+    ctypes.c_void_p,  # stream
+)
 _ARGTYPES_DENSE_GEMV_RESIDUAL = (
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # x, weight, residual, out
     ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,  # rows, in_features, out_features, threads
@@ -55,6 +64,8 @@ _SOURCE = Path(__file__).with_name("dense_gemv.hip")
 _OUTPUT_NAME = "dense_gemv.so"
 _SYMBOL_FP8_OUT_BF16 = "hipengine_dense_gemv_fp8_out_bf16"
 _SYMBOL_FP8_OUT_F32 = "hipengine_dense_gemv_fp8_out_f32"
+_SYMBOL_CODED_OUT_BF16 = "hipengine_dense_gemv_coded_out_bf16"
+_SYMBOL_CODED_OUT_F32 = "hipengine_dense_gemv_coded_out_f32"
 _SYMBOL_BF16_OUT = "hipengine_dense_gemv_out_bf16"
 _SYMBOL_BF16_OUT_ROWTILE2 = "hipengine_dense_gemv_out_bf16_rowtile2"
 _SYMBOL_BF16_F32_OUT = "hipengine_dense_gemv_bf16_f32_out"
@@ -221,6 +232,106 @@ def dense_gemv_fp8_out_f32(
     err = fn(
         x_ptr, weight_ptr, scale_ptr, out_ptr,
         rows, in_features, out_features, threads, stream,
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_coded_out_bf16(
+    x_ptr: int,
+    packed_ptr: int,
+    base: int,
+    exception_offsets_ptr: int,
+    exception_positions_ptr: int,
+    exception_bits_ptr: int,
+    chunk_bitmap_ptr: int,
+    bitmap_bytes: int,
+    exception_count: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Lossless 12-bit BF16 GEMV into BF16 output."""
+
+    _check_shape(rows, in_features, out_features, threads)
+    if in_features % 8 != 0:
+        raise ValueError("coded 12-bit GEMV requires in_features to be a multiple of 8")
+    if base < 0 or base + 7 > 127:
+        raise ValueError("coded 12-bit GEMV base must satisfy 0 <= base <= 120")
+    if exception_count < 0:
+        raise ValueError("exception_count must be non-negative")
+    if exception_count > 0 and (
+        not (exception_offsets_ptr and exception_positions_ptr and exception_bits_ptr)
+        or not chunk_bitmap_ptr
+        or bitmap_bytes <= 0
+    ):
+        raise ValueError("exception arrays and chunk bitmap are required when exception_count is positive")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_CODED_OUT_BF16, _ARGTYPES_DENSE_GEMV_CODED, ctypes.c_int
+    )
+    err = fn(
+        x_ptr, packed_ptr, base,
+        exception_offsets_ptr, exception_positions_ptr, exception_bits_ptr,
+        chunk_bitmap_ptr, bitmap_bytes,
+        exception_count, out_ptr, rows, in_features, out_features, threads, stream,
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_coded_out_f32(
+    x_ptr: int,
+    packed_ptr: int,
+    base: int,
+    exception_offsets_ptr: int,
+    exception_positions_ptr: int,
+    exception_bits_ptr: int,
+    chunk_bitmap_ptr: int,
+    bitmap_bytes: int,
+    exception_count: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Lossless 12-bit BF16 GEMV into FP32 output."""
+
+    _check_shape(rows, in_features, out_features, threads)
+    if in_features % 8 != 0:
+        raise ValueError("coded 12-bit GEMV requires in_features to be a multiple of 8")
+    if base < 0 or base + 7 > 127:
+        raise ValueError("coded 12-bit GEMV base must satisfy 0 <= base <= 120")
+    if exception_count < 0:
+        raise ValueError("exception_count must be non-negative")
+    if exception_count > 0 and (
+        not (exception_offsets_ptr and exception_positions_ptr and exception_bits_ptr)
+        or not chunk_bitmap_ptr
+        or bitmap_bytes <= 0
+    ):
+        raise ValueError("exception arrays and chunk bitmap are required when exception_count is positive")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_CODED_OUT_F32, _ARGTYPES_DENSE_GEMV_CODED, ctypes.c_int
+    )
+    err = fn(
+        x_ptr, packed_ptr, base,
+        exception_offsets_ptr, exception_positions_ptr, exception_bits_ptr,
+        chunk_bitmap_ptr, bitmap_bytes,
+        exception_count, out_ptr, rows, in_features, out_features, threads, stream,
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))

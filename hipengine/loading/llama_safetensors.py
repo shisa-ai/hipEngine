@@ -6,6 +6,11 @@ Two storage formats are read:
 * ``F8_E4M3`` weights paired with a ``weight_scale`` tensor, as written by
   ``compressed-tensors`` for per-output-channel float-quantized checkpoints.
 
+Plain BF16/F16/F32 dense linear weights also retain a lossless 12-bit packed
+stream plus an exact exception trailer alongside their BF16 shadow when the
+matrix's escape share is within the codec limit; the shadow remains the wide
+prefill and fallback path.
+
 The float8 path dequantizes once at load (``weight * scale`` in FP32, rounded to
 BF16) and keeps the BF16 shadow resident for large-batch prefill. Dense linear
 projections also retain the raw E4M3FN codes and FP32 row scales for the skinny
@@ -47,6 +52,7 @@ from hipengine.models.llama import (
     LlamaSpec,
     parse_llama_spec,
 )
+from hipengine.quant.bf16_12bit import encode_bf16_12bit
 
 #: Source dtypes this loader can convert to a BF16 runtime tensor.
 _PLAIN_SOURCE_DTYPES = frozenset({"BF16", "F16", "F32"})
@@ -140,6 +146,28 @@ class LlamaFp8Weight:
 
 
 @dataclass(frozen=True)
+class LlamaCodedWeight:
+    """Lossless 12-bit BF16 storage for one dense linear projection.
+
+    The packed stream holds the raw low byte and a 4-bit sign/exponent-window
+    code per weight; the exception arrays patch out-of-window weights with
+    their original BF16 bits before the FMA. The BF16 shadow stays resident for
+    wide prefill and as the fallback when a matrix is not worth coding.
+    """
+
+    packed: Tensor
+    base: int
+    rows: int
+    cols: int
+    exception_offsets: Tensor
+    exception_positions: Tensor | None
+    exception_bits: Tensor | None
+    chunk_bitmap: Tensor | None
+    bitmap_bytes: int
+    exception_count: int
+
+
+@dataclass(frozen=True)
 class LlamaLayerWeights:
     attn_norm: Tensor
     q_proj: Tensor
@@ -157,6 +185,13 @@ class LlamaLayerWeights:
     gate_proj_fp8: LlamaFp8Weight | None = None
     up_proj_fp8: LlamaFp8Weight | None = None
     down_proj_fp8: LlamaFp8Weight | None = None
+    q_proj_coded: LlamaCodedWeight | None = None
+    k_proj_coded: LlamaCodedWeight | None = None
+    v_proj_coded: LlamaCodedWeight | None = None
+    o_proj_coded: LlamaCodedWeight | None = None
+    gate_proj_coded: LlamaCodedWeight | None = None
+    up_proj_coded: LlamaCodedWeight | None = None
+    down_proj_coded: LlamaCodedWeight | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +209,8 @@ class LlamaLoadedModel:
     checkpoint_sha256: str
     fp8_weights: dict[str, LlamaFp8Weight] = field(default_factory=dict)
     lm_head_fp8: LlamaFp8Weight | None = None
+    coded_weights: dict[str, LlamaCodedWeight] = field(default_factory=dict)
+    lm_head_coded: LlamaCodedWeight | None = None
 
     @property
     def hidden_size(self) -> int:
@@ -368,6 +405,7 @@ def materialize_llama_weights(
     allocations: dict[str, DeviceTensorAllocation] = {}
     storage_formats: dict[str, str] = {}
     fp8_weights: dict[str, LlamaFp8Weight] = {}
+    coded_weights: dict[str, LlamaCodedWeight] = {}
     total = len(planned)
     try:
         for position, source in enumerate(planned, start=1):
@@ -382,7 +420,87 @@ def materialize_llama_weights(
             )
             allocations[source.runtime_name] = allocation
             storage_formats[source.runtime_name] = source.storage
+            coded_matrix = None
+            if (
+                codes is None
+                and scales is None
+                and not source.is_norm_weight
+                and len(source.info.shape) == 2
+                and source.runtime_name not in _NON_LINEAR_FP8_NAMES
+            ):
+                coded_matrix = encode_bf16_12bit(host)
             del host
+            if coded_matrix is not None:
+                coded_name = f"{source.runtime_name}#coded"
+                offsets_name = f"{source.runtime_name}#coded_exc_offsets"
+                packed_allocation = load_host_array_to_device_as_dtype(
+                    coded_name,
+                    coded_matrix.packed,
+                    DType.INT8,
+                    source_dtype="I8",
+                    device=device,
+                    runtime=runtime,
+                )
+                allocations[coded_name] = packed_allocation
+                offsets_allocation = load_host_array_to_device_as_dtype(
+                    offsets_name,
+                    coded_matrix.exception_offsets,
+                    DType.INT32,
+                    source_dtype="I32",
+                    device=device,
+                    runtime=runtime,
+                )
+                allocations[offsets_name] = offsets_allocation
+                positions_tensor = None
+                bits_tensor = None
+                bitmap_tensor = None
+                bitmap_bytes = int(coded_matrix.chunk_bitmap.shape[1])
+                if coded_matrix.exception_count > 0:
+                    positions_name = f"{source.runtime_name}#coded_exc_positions"
+                    bits_name = f"{source.runtime_name}#coded_exc_bits"
+                    bitmap_name = f"{source.runtime_name}#coded_exc_bitmap"
+                    positions_allocation = load_host_array_to_device_as_dtype(
+                        positions_name,
+                        coded_matrix.exception_positions,
+                        DType.INT32,
+                        source_dtype="I32",
+                        device=device,
+                        runtime=runtime,
+                    )
+                    allocations[positions_name] = positions_allocation
+                    bits_allocation = load_host_array_to_device_as_dtype(
+                        bits_name,
+                        coded_matrix.exception_bits,
+                        DType.INT16,
+                        source_dtype="I16",
+                        device=device,
+                        runtime=runtime,
+                    )
+                    allocations[bits_name] = bits_allocation
+                    bitmap_allocation = load_host_array_to_device_as_dtype(
+                        bitmap_name,
+                        coded_matrix.chunk_bitmap,
+                        DType.INT8,
+                        source_dtype="I8",
+                        device=device,
+                        runtime=runtime,
+                    )
+                    allocations[bitmap_name] = bitmap_allocation
+                    positions_tensor = positions_allocation.tensor
+                    bits_tensor = bits_allocation.tensor
+                    bitmap_tensor = bitmap_allocation.tensor
+                coded_weights[source.runtime_name] = LlamaCodedWeight(
+                    packed=packed_allocation.tensor,
+                    base=int(coded_matrix.base),
+                    rows=int(coded_matrix.rows),
+                    cols=int(coded_matrix.cols),
+                    exception_offsets=offsets_allocation.tensor,
+                    exception_positions=positions_tensor,
+                    exception_bits=bits_tensor,
+                    chunk_bitmap=bitmap_tensor,
+                    bitmap_bytes=bitmap_bytes,
+                    exception_count=int(coded_matrix.exception_count),
+                )
             if codes is not None and scales is not None:
                 codes_name = f"{source.runtime_name}#fp8"
                 scale_name = f"{source.runtime_name}#fp8_scale"
@@ -439,6 +557,13 @@ def materialize_llama_weights(
             gate_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.gate_proj.weight"),
             up_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.up_proj.weight"),
             down_proj_fp8=fp8_weights.get(f"model.layers.{layer}.mlp.down_proj.weight"),
+            q_proj_coded=coded_weights.get(f"model.layers.{layer}.self_attn.q_proj.weight"),
+            k_proj_coded=coded_weights.get(f"model.layers.{layer}.self_attn.k_proj.weight"),
+            v_proj_coded=coded_weights.get(f"model.layers.{layer}.self_attn.v_proj.weight"),
+            o_proj_coded=coded_weights.get(f"model.layers.{layer}.self_attn.o_proj.weight"),
+            gate_proj_coded=coded_weights.get(f"model.layers.{layer}.mlp.gate_proj.weight"),
+            up_proj_coded=coded_weights.get(f"model.layers.{layer}.mlp.up_proj.weight"),
+            down_proj_coded=coded_weights.get(f"model.layers.{layer}.mlp.down_proj.weight"),
         )
         for layer in range(spec.num_hidden_layers)
     )
@@ -454,6 +579,8 @@ def materialize_llama_weights(
         checkpoint_sha256=llama_checkpoint_sha256(index),
         fp8_weights=fp8_weights,
         lm_head_fp8=fp8_weights.get(lm_head_name),
+        coded_weights=coded_weights,
+        lm_head_coded=coded_weights.get(lm_head_name),
     )
 
 
@@ -465,6 +592,10 @@ def llama_load_provenance(loaded: LlamaLoadedModel, index: WeightIndex) -> dict[
         "runtime_quant": "bf16",
         "source_storage_formats": formats,
         "weight_only_fp8_tensors": sorted(loaded.fp8_weights),
+        "coded_12bit_tensors": sorted(loaded.coded_weights),
+        "coded_12bit_exception_count": sum(
+            coded.exception_count for coded in loaded.coded_weights.values()
+        ),
         "source_dtypes": sorted({info.dtype for info in index.tensors.values()}),
         "checkpoint_sha256": loaded.checkpoint_sha256,
         "config": {
@@ -483,6 +614,7 @@ def llama_load_provenance(loaded: LlamaLoadedModel, index: WeightIndex) -> dict[
 
 
 __all__ = [
+    "LlamaCodedWeight",
     "LlamaFp8Weight",
     "LlamaLayerWeights",
     "LlamaLoadedModel",

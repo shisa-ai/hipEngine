@@ -56,11 +56,12 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
 from hipengine.kernels.hip_gfx1100.rotary.dense_rope import (
     dense_rope_positions_bf16_inplace,
 )
+from hipengine.loading.llama_safetensors import LlamaLoadedModel
+from hipengine.quant.bf16_12bit import MAX_ESCAPE_FRACTION
 from hipengine.runtime.llama_prefill import LlamaPrefillRunner
 
 if TYPE_CHECKING:
     from hipengine.kvcache.dms_capture import DMSCaptureSink
-    from hipengine.loading.llama_safetensors import LlamaLoadedModel
     from hipengine.models.llama import LlamaSpec
 
 
@@ -162,6 +163,18 @@ def resident_weight_bytes(weight_index: object) -> int:
             total += count * (_BF16_NBYTES + 1)
         else:
             total += count * _BF16_NBYTES
+            if (
+                len(info.shape) == 2
+                and str(name) != "model.embed_tokens.weight"
+                and int(info.shape[1]) % 8 == 0
+            ):
+                rows, cols = int(info.shape[0]), int(info.shape[1])
+                chunks = cols // 8
+                # Conservative coded 12-bit trailer: packed stream, exception
+                # offsets/bitmap, and up to the accepted escape share.
+                total += rows * chunks * 12
+                total += (rows + 1) * 4 + rows * ((chunks + 7) // 8)
+                total += int(count * MAX_ESCAPE_FRACTION) * 6
     return total
 
 
@@ -504,14 +517,17 @@ class LlamaDenseRunner(LlamaPrefillRunner):
             )
             self._gemv(
                 scratch.norm.ptr, weights.q_proj, weights.q_proj_fp8,
+                weights.q_proj_coded,
                 scratch.query.ptr, 1, spec.hidden_size, spec.q_width,
             )
             self._gemv(
                 scratch.norm.ptr, weights.k_proj, weights.k_proj_fp8,
+                weights.k_proj_coded,
                 scratch.key.ptr, 1, spec.hidden_size, spec.kv_width,
             )
             self._gemv(
                 scratch.norm.ptr, weights.v_proj, weights.v_proj_fp8,
+                weights.v_proj_coded,
                 scratch.value.ptr, 1, spec.hidden_size, spec.kv_width,
             )
             dense_rope_positions_bf16_inplace(
@@ -557,6 +573,7 @@ class LlamaDenseRunner(LlamaPrefillRunner):
             )
             self._gemv(
                 scratch.attention.ptr, weights.o_proj, weights.o_proj_fp8,
+                weights.o_proj_coded,
                 scratch.projection.ptr, 1, spec.q_width, spec.hidden_size,
             )
             gguf_bf16_add(
@@ -578,10 +595,12 @@ class LlamaDenseRunner(LlamaPrefillRunner):
             )
             self._gemv(
                 scratch.norm.ptr, weights.gate_proj, weights.gate_proj_fp8,
+                weights.gate_proj_coded,
                 scratch.gate.ptr, 1, spec.hidden_size, spec.intermediate_size,
             )
             self._gemv(
                 scratch.norm.ptr, weights.up_proj, weights.up_proj_fp8,
+                weights.up_proj_coded,
                 scratch.up.ptr, 1, spec.hidden_size, spec.intermediate_size,
             )
             silu_mul_separate_out_bf16(
@@ -594,6 +613,7 @@ class LlamaDenseRunner(LlamaPrefillRunner):
             )
             self._gemv(
                 scratch.activation.ptr, weights.down_proj, weights.down_proj_fp8,
+                weights.down_proj_coded,
                 scratch.projection.ptr, 1, spec.intermediate_size, spec.hidden_size,
             )
             gguf_bf16_add(
@@ -617,6 +637,7 @@ class LlamaDenseRunner(LlamaPrefillRunner):
             scratch.norm.ptr,
             self.loaded.lm_head,
             self.loaded.lm_head_fp8,
+            self.loaded.lm_head_coded,
             decode.logits.ptr,
             1,
             spec.hidden_size,

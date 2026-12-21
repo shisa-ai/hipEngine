@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.dtype import DType
+from hipengine.quant.bf16_12bit import MAX_ESCAPE_FRACTION
 from hipengine.loading.llama_safetensors import (
     fp8_e4m3fn_to_float32,
     plan_llama_tensor_sources,
@@ -146,10 +147,19 @@ def test_resident_weight_bytes_counts_fp8_codes_scales_and_shadow() -> None:
         dtypes={"model.layers.0.mlp.gate_proj.weight": "F8_E4M3"},
     )
     shape = fp8_index.tensors["model.layers.0.mlp.gate_proj.weight"].shape
-    elements = int(shape[0]) * int(shape[1])
+    rows, cols = int(shape[0]), int(shape[1])
+    elements = rows * cols
+    chunks = cols // 8
+    coded_extra = (
+        rows * chunks * 12
+        + (rows + 1) * 4
+        + rows * ((chunks + 7) // 8)
+        + int(elements * MAX_ESCAPE_FRACTION) * 6
+    )
     delta = resident_weight_bytes(fp8_index) - resident_weight_bytes(bf16_index)
-    # One extra code byte per element plus one FP32 scale per output channel.
-    assert delta == elements + int(shape[0]) * 4
+    # FP8 adds one code byte per element plus FP32 scales; it does not carry the
+    # 12-bit coded trailer that the BF16 entry conservatively estimates.
+    assert delta == elements + rows * 4 - coded_extra
 
 
 def test_missing_tensor_is_a_named_capability_miss() -> None:

@@ -301,6 +301,163 @@ __global__ void dense_gemv_fp8_out_kernel(
   }
 }
 
+// Lossless fixed-length 12-bit BF16 decode. Each 8-weight chunk is 12 bytes:
+// four raw low bytes, four more raw low bytes, then eight 4-bit sign+offset
+// codes (low nibble first). A 4-bit code selects an offset into the per-matrix
+// 8-value exponent-high window; out-of-window weights are patched from the
+// exact exception trailer before the FMA so accumulation order matches plain
+// BF16 GEMV.
+__device__ inline void dense_coded_decode8(
+    uint32_t low0,
+    uint32_t low1,
+    uint32_t codes,
+    uint32_t base4,
+    uint16_t bits[8]) {
+  const uint32_t even_offset = codes & 0x07070707U;
+  const uint32_t even_sign = (codes & 0x08080808U) << 4;
+  const uint32_t odd_offset = (codes >> 4) & 0x07070707U;
+  const uint32_t odd_sign = codes & 0x80808080U;
+  const uint32_t even_high = (even_sign | even_offset) + base4;
+  const uint32_t odd_high = (odd_sign | odd_offset) + base4;
+  const uint32_t high_first = __byte_perm(even_high, odd_high, 0x5140);
+  const uint32_t high_second = __byte_perm(even_high, odd_high, 0x7362);
+  const uint32_t r0 = __byte_perm(low0, high_first, 0x5140);
+  const uint32_t r1 = __byte_perm(low0, high_first, 0x7362);
+  const uint32_t r2 = __byte_perm(low1, high_second, 0x5140);
+  const uint32_t r3 = __byte_perm(low1, high_second, 0x7362);
+  bits[0] = static_cast<uint16_t>(r0 & 0xFFFFU);
+  bits[1] = static_cast<uint16_t>(r0 >> 16);
+  bits[2] = static_cast<uint16_t>(r1 & 0xFFFFU);
+  bits[3] = static_cast<uint16_t>(r1 >> 16);
+  bits[4] = static_cast<uint16_t>(r2 & 0xFFFFU);
+  bits[5] = static_cast<uint16_t>(r2 >> 16);
+  bits[6] = static_cast<uint16_t>(r3 & 0xFFFFU);
+  bits[7] = static_cast<uint16_t>(r3 >> 16);
+}
+
+__device__ inline uint16_t dense_coded_decode_one(
+    const uint8_t* __restrict__ row_packed,
+    int64_t col,
+    uint32_t base) {
+  const int64_t chunk = col >> 3;
+  const int j = static_cast<int>(col & 7);
+  const uint8_t* p = row_packed + chunk * 12;
+  const uint32_t low = static_cast<uint32_t>(p[j]);
+  const uint32_t code_byte = static_cast<uint32_t>(p[8 + (j >> 1)]);
+  const uint32_t code = (code_byte >> ((j & 1) * 4)) & 0x0FU;
+  const uint32_t high = ((code & 0x8U) << 4) | (base + (code & 0x7U));
+  return static_cast<uint16_t>((high << 8) | low);
+}
+
+template <typename out_t, bool kHasExceptions>
+__global__ void dense_gemv_coded_out_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ packed,
+    int64_t base,
+    const int32_t* __restrict__ exception_offsets,
+    const int32_t* __restrict__ exception_positions,
+    const uint16_t* __restrict__ exception_bits,
+    const uint8_t* __restrict__ chunk_bitmap,
+    int64_t bitmap_bytes,
+    out_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  const int64_t out_col = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int64_t x_base = row * in_features;
+  const int64_t packed_row_bytes = (in_features / 8) * 12;
+  const uint8_t* __restrict__ row_packed = packed + out_col * packed_row_bytes;
+  const uint32_t base_u = static_cast<uint32_t>(base);
+  const uint32_t base4 = base_u * 0x01010101U;
+  const int32_t exc_begin = kHasExceptions ? exception_offsets[out_col] : 0;
+  const int32_t exc_end = kHasExceptions ? exception_offsets[out_col + 1] : 0;
+  const uint8_t* __restrict__ row_bitmap =
+      kHasExceptions ? chunk_bitmap + out_col * bitmap_bytes : nullptr;
+  float acc = 0.0f;
+  const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+  const int64_t main_end = (in_features / vec_stride) * vec_stride;
+  for (int64_t k_base = static_cast<int64_t>(tid) * 8;
+       k_base < main_end;
+       k_base += vec_stride) {
+    const uint8_t* p = row_packed + (k_base / 8) * 12;
+    uint32_t low0;
+    uint32_t low1;
+    uint32_t codes;
+    __builtin_memcpy(&low0, p, sizeof(uint32_t));
+    __builtin_memcpy(&low1, p + 4, sizeof(uint32_t));
+    __builtin_memcpy(&codes, p + 8, sizeof(uint32_t));
+    uint16_t wbits[8];
+    dense_coded_decode8(low0, low1, codes, base4, wbits);
+    if constexpr (kHasExceptions) {
+      const int64_t chunk = k_base >> 3;
+      if ((row_bitmap[chunk >> 3] >> (chunk & 7)) & 1U) {
+        for (int32_t e = exc_begin; e < exc_end; ++e) {
+          const int32_t pos = exception_positions[e];
+          if (pos < k_base) {
+            continue;
+          }
+          if (pos >= k_base + 8) {
+            break;
+          }
+          wbits[pos - k_base] = exception_bits[e];
+        }
+      }
+    }
+    bf16x8_t xv;
+    __builtin_memcpy(&xv, x + x_base + k_base, sizeof(xv));
+    float xf[8];
+    float wf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      xf[i] = bf16_bits_to_float(xv[i]);
+      wf[i] = bf16_bits_to_float(wbits[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc = fmaf(xf[i], wf[i], acc);
+    }
+  }
+  for (int64_t in_col = main_end + tid;
+       in_col < in_features;
+       in_col += blockDim.x) {
+    uint16_t wbits = dense_coded_decode_one(row_packed, in_col, base_u);
+    if constexpr (kHasExceptions) {
+      const int64_t chunk = in_col >> 3;
+      if ((row_bitmap[chunk >> 3] >> (chunk & 7)) & 1U) {
+        for (int32_t e = exc_begin; e < exc_end; ++e) {
+          const int32_t pos = exception_positions[e];
+          if (pos == in_col) {
+            wbits = exception_bits[e];
+            break;
+          }
+          if (pos > in_col) {
+            break;
+          }
+        }
+      }
+    }
+    acc = fmaf(
+        bf16_bits_to_float(x[x_base + in_col]),
+        bf16_bits_to_float(wbits),
+        acc);
+  }
+
+  __shared__ float sdata[256];
+  sdata[tid] = acc;
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      sdata[tid] += sdata[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out[row * out_features + out_col] = float_to_scalar<out_t>(sdata[0]);
+  }
+}
+
 // Four waves retain the same 256 virtual partitions with only two partials per
 // physical thread. The register add is the original s=128 step; LDS preserves
 // s=64 and s=32 before the exact first-wave shuffle tree.
@@ -2171,6 +2328,144 @@ extern "C" int hipengine_dense_gemv_fp8_out_f32(
       rows,
       in_features,
       out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_coded_out_bf16(
+    const uint16_t* x,
+    const uint8_t* packed,
+    int64_t base,
+    const int32_t* exception_offsets,
+    const int32_t* exception_positions,
+    const uint16_t* exception_bits,
+    const uint8_t* chunk_bitmap,
+    int64_t bitmap_bytes,
+    int64_t exception_count,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (x == nullptr || packed == nullptr || out == nullptr ||
+      rows <= 0 || in_features <= 0 || out_features <= 0 ||
+      (in_features & 7) != 0 || !valid_threads(threads) ||
+      base < 0 || base + 7 > 127 || exception_count < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (exception_count > 0 &&
+      (exception_offsets == nullptr || exception_positions == nullptr ||
+       exception_bits == nullptr || chunk_bitmap == nullptr || bitmap_bytes <= 0)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (exception_count == 0) {
+    hipLaunchKernelGGL(
+        (dense_gemv_coded_out_kernel<uint16_t, false>),
+        dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        packed,
+        base,
+        exception_offsets,
+        exception_positions,
+        exception_bits,
+        chunk_bitmap,
+        bitmap_bytes,
+        out,
+        rows,
+        in_features,
+        out_features);
+  } else {
+    hipLaunchKernelGGL(
+        (dense_gemv_coded_out_kernel<uint16_t, true>),
+        dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        packed,
+        base,
+        exception_offsets,
+        exception_positions,
+        exception_bits,
+        chunk_bitmap,
+        bitmap_bytes,
+        out,
+        rows,
+        in_features,
+        out_features);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_coded_out_f32(
+    const uint16_t* x,
+    const uint8_t* packed,
+    int64_t base,
+    const int32_t* exception_offsets,
+    const int32_t* exception_positions,
+    const uint16_t* exception_bits,
+    const uint8_t* chunk_bitmap,
+    int64_t bitmap_bytes,
+    int64_t exception_count,
+    float* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (x == nullptr || packed == nullptr || out == nullptr ||
+      rows <= 0 || in_features <= 0 || out_features <= 0 ||
+      (in_features & 7) != 0 || !valid_threads(threads) ||
+      base < 0 || base + 7 > 127 || exception_count < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (exception_count > 0 &&
+      (exception_offsets == nullptr || exception_positions == nullptr ||
+       exception_bits == nullptr || chunk_bitmap == nullptr || bitmap_bytes <= 0)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (exception_count == 0) {
+    hipLaunchKernelGGL(
+        (dense_gemv_coded_out_kernel<float, false>),
+        dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        packed,
+        base,
+        exception_offsets,
+        exception_positions,
+        exception_bits,
+        chunk_bitmap,
+        bitmap_bytes,
+        out,
+        rows,
+        in_features,
+        out_features);
+  } else {
+    hipLaunchKernelGGL(
+        (dense_gemv_coded_out_kernel<float, true>),
+        dim3(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        packed,
+        base,
+        exception_offsets,
+        exception_positions,
+        exception_bits,
+        chunk_bitmap,
+        bitmap_bytes,
+        out,
+        rows,
+        in_features,
+        out_features);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
