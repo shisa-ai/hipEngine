@@ -58,8 +58,8 @@ until its acceptance evidence is recorded.
 and prefill reduction cleanup) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
-decode on the 5-token/24-token bench: AR 47.39 tok/s and MTP
-depth 1/2/3/adaptive 61.63/62.50/61.60/62.32 tok/s all token-matching AR.
+decode on the 5-token/24-token bench: AR 47.35 tok/s and MTP
+depth 1/2/3/adaptive 62.09/63.33/62.60/63.15 tok/s all token-matching AR.
 Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
 screen + packed trunk):
 ΔNLL +0.00393 mean (limit +0.005), categories max +0.01280 (limit +0.02),

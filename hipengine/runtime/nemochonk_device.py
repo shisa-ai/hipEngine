@@ -5236,7 +5236,10 @@ class NemochonkMTPDeviceRunner:
         self._draft_band_tail_count = 0
         vocab = int(self.spec.vocab_size)
         hidden = int(self.spec.hidden_size)
-        prefix = 32768
+        # Prefix rows get full Q4 draft scores; the remaining 32-ID bands use
+        # the prior target row's band winner. 4096 halves draft-head traffic
+        # versus 32768 with the same acceptance on the prompt battery.
+        prefix = 4096
         if (
             int(bits) == 4
             and vocab > prefix
