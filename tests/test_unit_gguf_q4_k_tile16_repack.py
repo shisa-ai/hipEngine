@@ -15,6 +15,7 @@ from hipengine.quant.gguf_q4_k import (
     GGUF_Q4_K_TILE16_QMICRO_META_OFFSET,
     GGUF_Q4_K_TILE16_QMICRO_Q_OFFSET,
     interleave_gguf_q4_k_tile16_dual,
+    repack_gguf_q4_k_pack8,
     repack_gguf_q4_k_tile16,
     repack_gguf_q4_k_tile16_lite,
     repack_gguf_q4_k_tile16_qmicro,
@@ -265,3 +266,49 @@ def test_q4_k_tile16_repack_validates_shape() -> None:
         )
     with pytest.raises(ValueError, match="multiple of 144"):
         repack_gguf_q4_k_tile16(np.zeros((1, 16, 145), dtype=np.uint8))
+
+def test_q4_k_pack8_repack_matches_scalar_reference_across_row_chunk() -> None:
+    from hipengine.quant.gguf import unpack_q4_k_scale_min
+    from hipengine.quant.gguf_q4_k import awq_pack8_shift_for_lane
+
+    out_features = 1032  # 129 packs: crosses the 128-pack internal chunk.
+    blocks_per_row = 1
+    rng = np.random.default_rng(1032)
+    raw = rng.integers(
+        0,
+        256,
+        size=(out_features, blocks_per_row * GGUF_Q4_K_BLOCK_BYTES),
+        dtype=np.uint8,
+    )
+    blocks = raw.reshape(out_features, blocks_per_row, GGUF_Q4_K_BLOCK_BYTES)
+    blocks[..., 0:2] = np.full(
+        (out_features, blocks_per_row), 0.125, dtype=np.float16
+    ).view(np.uint8).reshape(out_features, blocks_per_row, 2)
+    blocks[..., 2:4] = np.full(
+        (out_features, blocks_per_row), 0.25, dtype=np.float16
+    ).view(np.uint8).reshape(out_features, blocks_per_row, 2)
+
+    packed = repack_gguf_q4_k_pack8(raw)
+
+    out_packed = out_features // 8
+    expected_qweight = np.zeros((out_packed, blocks_per_row * 256), dtype=np.uint32)
+    expected_scales = np.empty((blocks_per_row * 8, out_features), dtype=np.float32)
+    expected_mins = np.empty((blocks_per_row * 8, out_features), dtype=np.float32)
+    for out_col in range(out_features):
+        lane = out_col & 7
+        out_pack = out_col >> 3
+        shift = awq_pack8_shift_for_lane(lane)
+        raw_blocks = blocks[out_col]
+        d = raw_blocks[:, 0:2].copy().view(np.float16).astype(np.float32).reshape(-1)
+        dmin = raw_blocks[:, 2:4].copy().view(np.float16).astype(np.float32).reshape(-1)
+        sc, minv = unpack_q4_k_scale_min(raw_blocks[:, 4:16])
+        expected_scales[:, out_col] = (d[:, None] * sc.astype(np.float32)).reshape(-1)
+        expected_mins[:, out_col] = (dmin[:, None] * minv.astype(np.float32)).reshape(-1)
+        qs = raw_blocks[:, 16:144].reshape(blocks_per_row, 4, 1, 32)
+        q_groups = (qs >> np.array([0, 4], dtype=np.uint8).reshape(1, 1, 2, 1)) & np.uint8(0x0F)
+        q_values = q_groups.reshape(blocks_per_row, 256).astype(np.uint32).reshape(-1)
+        expected_qweight[out_pack] |= q_values << np.uint32(shift)
+
+    np.testing.assert_array_equal(packed.qweight.view(np.uint8), expected_qweight.view(np.uint8))
+    np.testing.assert_array_equal(packed.scales.view(np.uint8), expected_scales.view(np.uint8))
+    np.testing.assert_array_equal(packed.mins.view(np.uint8), expected_mins.view(np.uint8))

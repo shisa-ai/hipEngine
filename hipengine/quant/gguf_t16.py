@@ -78,6 +78,234 @@ GGUF_Q8_0_QK = 32
 GGUF_Q8_0_T16_D_OFFSET = 0
 GGUF_Q8_0_T16_Q_OFFSET = GGUF_Q8_0_T16_D_OFFSET + GGUF_T16_COLS * 2
 GGUF_Q8_0_T16_BLOCK_BYTES = GGUF_Q8_0_T16_Q_OFFSET + GGUF_Q8_0_QK * GGUF_T16_COLS
+# Bit-transpose table for the Q5_K QH plane.  A pair of packed column bytes
+# maps to the two 8-bit subblock outputs contributed by those columns, so the
+# QH permutation needs four lookups per column group instead of eight scalar
+# shift/mask passes.  The table is 512 KiB and read-only after import.
+_BIT_SPREAD = np.zeros(256, dtype=np.uint64)
+for _spread_value in range(256):
+    _spread_bits = 0
+    for _spread_sb in range(8):
+        if (_spread_value >> _spread_sb) & 1:
+            _spread_bits |= 1 << (8 * _spread_sb)
+    _BIT_SPREAD[_spread_value] = _spread_bits
+_BIT_SPREAD_PAIR = (
+    _BIT_SPREAD[:, None] | (_BIT_SPREAD[None, :] << np.uint64(1))
+).ravel()
+
+
+def _write_q5_k_scale_min_planes(
+    dst: np.ndarray,
+    cols: np.ndarray,
+    *,
+    experts: int,
+    chunk_tiles: int,
+    blocks_per_row: int,
+    scale_offset: int,
+    q_offset: int,
+) -> None:
+    """Expand a chunk's packed Q5_K scale/min metadata into tile planes."""
+
+    meta = cols[..., 4:16].reshape(
+        experts,
+        chunk_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        3,
+        4,
+    )
+    d = meta[..., 0, :]
+    m = meta[..., 1, :]
+    md = meta[..., 2, :]
+    sm = dst[..., scale_offset:q_offset].reshape(
+        experts,
+        chunk_tiles,
+        blocks_per_row,
+        2,
+        GGUF_Q5_K_SUBBLOCKS,
+        GGUF_T16_COLS,
+    )
+    sm[..., 0, 0:4, :] = (d & np.uint8(0x3F)).transpose(0, 1, 3, 4, 2)
+    sm[..., 0, 4:8, :] = (
+        (md & np.uint8(0x0F)) | ((d >> np.uint8(2)) & np.uint8(0x30))
+    ).transpose(0, 1, 3, 4, 2)
+    sm[..., 1, 0:4, :] = (m & np.uint8(0x3F)).transpose(0, 1, 3, 4, 2)
+    sm[..., 1, 4:8, :] = (
+        (md >> np.uint8(4)) | ((m >> np.uint8(2)) & np.uint8(0x30))
+    ).transpose(0, 1, 3, 4, 2)
+
+
+def _write_q5_k_qmicro_records(
+    dst: np.ndarray,
+    cols: np.ndarray,
+    *,
+    experts: int,
+    chunk_tiles: int,
+    blocks_per_row: int,
+    meta_offset: int,
+    q_offset: int,
+) -> None:
+    """Pack a chunk's Q5_K qmicro scale/min records directly."""
+
+    meta = cols[..., 4:16].reshape(
+        experts,
+        chunk_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        3,
+        4,
+    )
+    d = meta[..., 0, :]
+    m = meta[..., 1, :]
+    md = meta[..., 2, :]
+    scales = np.empty(
+        (
+            experts,
+            chunk_tiles,
+            GGUF_T16_COLS,
+            blocks_per_row,
+            GGUF_Q5_K_SUBBLOCKS,
+        ),
+        dtype=np.uint8,
+    )
+    mins = np.empty_like(scales)
+    scales[..., 0:4] = d & np.uint8(0x3F)
+    scales[..., 4:8] = (
+        (md & np.uint8(0x0F)) | ((d >> np.uint8(2)) & np.uint8(0x30))
+    )
+    mins[..., 0:4] = m & np.uint8(0x3F)
+    mins[..., 4:8] = (
+        (md >> np.uint8(4)) | ((m >> np.uint8(2)) & np.uint8(0x30))
+    )
+    coeffs = np.stack((scales, mins), axis=-2).transpose(0, 1, 3, 4, 5, 2)
+    quartets = coeffs.reshape(
+        experts,
+        chunk_tiles,
+        blocks_per_row,
+        2,
+        GGUF_Q5_K_SUBBLOCKS,
+        GGUF_T16_COLS // 4,
+        4,
+    ).astype(np.uint32)
+    words = (
+        quartets[..., 0]
+        | (quartets[..., 1] << np.uint32(6))
+        | (quartets[..., 2] << np.uint32(12))
+        | (quartets[..., 3] << np.uint32(18))
+    )
+    records = dst[..., meta_offset:q_offset].reshape(
+        experts,
+        chunk_tiles,
+        blocks_per_row,
+        2,
+        GGUF_Q5_K_SUBBLOCKS,
+        GGUF_T16_COLS // 4,
+        3,
+    )
+    records[..., 0] = words.astype(np.uint8)
+    records[..., 1] = (words >> np.uint32(8)).astype(np.uint8)
+    records[..., 2] = (words >> np.uint32(16)).astype(np.uint8)
+
+
+def _write_q5_k_ql_region(
+    dst: np.ndarray,
+    cols: np.ndarray,
+    *,
+    experts: int,
+    chunk_tiles: int,
+    blocks_per_row: int,
+    ql_offset: int,
+    qh_offset: int,
+) -> None:
+    """Pack a chunk's Q5_K low-nibble plane directly into tile order."""
+
+    ql6 = cols[..., 48:176].reshape(
+        experts,
+        chunk_tiles,
+        GGUF_T16_COLS // 2,
+        2,
+        blocks_per_row,
+        4,
+        GGUF_Q5_K_SUBBLOCK,
+    )
+    c0 = ql6[:, :, :, 0]
+    c1 = ql6[:, :, :, 1]
+    lo = (c0 & np.uint8(0x0F)) | (
+        (c1 & np.uint8(0x0F)) << np.uint8(4)
+    )
+    hi = (c0 >> np.uint8(4)) | (c1 & np.uint8(0xF0))
+    ql_view = dst[..., ql_offset:qh_offset].reshape(
+        experts,
+        chunk_tiles,
+        blocks_per_row,
+        GGUF_Q5_K_SUBBLOCKS,
+        GGUF_Q5_K_SUBBLOCK,
+        GGUF_T16_COLS // 2,
+    )
+    ql_view[:, :, :, 0::2, :, :] = lo.transpose(0, 1, 3, 4, 5, 2)
+    ql_view[:, :, :, 1::2, :, :] = hi.transpose(0, 1, 3, 4, 5, 2)
+
+
+def _write_q5_k_qh_region(
+    dst: np.ndarray,
+    cols: np.ndarray,
+    *,
+    experts: int,
+    chunk_tiles: int,
+    blocks_per_row: int,
+    qh_offset: int,
+) -> None:
+    """Transpose a chunk's Q5_K high-bit plane with the pair lookup table."""
+
+    qh_view = dst[..., qh_offset:].reshape(
+        experts,
+        chunk_tiles,
+        blocks_per_row,
+        GGUF_Q5_K_SUBBLOCKS,
+        GGUF_Q5_K_SUBBLOCK,
+        GGUF_T16_COLS // 8,
+    )
+    qh_cols = cols[..., 16:48].reshape(
+        experts,
+        chunk_tiles,
+        GGUF_T16_COLS // 8,
+        8,
+        blocks_per_row,
+        GGUF_Q5_K_SUBBLOCK,
+    )
+    for group_idx in range(GGUF_T16_COLS // 8):
+        group = qh_cols[:, :, group_idx]
+        acc = np.zeros(
+            (experts, chunk_tiles, blocks_per_row, GGUF_Q5_K_SUBBLOCK),
+            dtype=np.uint64,
+        )
+        for col in range(0, 8, 2):
+            idx = (
+                group[:, :, col].astype(np.uint16) << np.uint16(8)
+            ) | group[:, :, col + 1].astype(np.uint16)
+            acc |= (
+                _BIT_SPREAD_PAIR[idx.ravel()]
+                .reshape(experts, chunk_tiles, blocks_per_row, GGUF_Q5_K_SUBBLOCK)
+                << np.uint64(col)
+            )
+        out = acc.view(np.uint8).reshape(
+            experts,
+            chunk_tiles,
+            blocks_per_row,
+            GGUF_Q5_K_SUBBLOCK,
+            8,
+        )
+        qh_view[:, :, :, :, :, group_idx] = out.transpose(0, 1, 2, 4, 3)
+
+
+def _tile_chunks(out_tiles: int, chunk_tiles: int):
+    if chunk_tiles >= out_tiles:
+        yield 0, out_tiles
+        return
+    for start in range(0, out_tiles, chunk_tiles):
+        yield start, min(out_tiles, start + chunk_tiles)
+
+
 
 @dataclass(frozen=True)
 class GGUFQ5KT16Quant:
@@ -465,53 +693,65 @@ def repack_gguf_q5_k_tile16(raw_qweight: Any) -> GGUFQ5KTile16:
         shape=Q5_K_T16_SHAPE,
     )
     out_tiles = out_features // GGUF_T16_COLS
-    blocks = raw.reshape(experts, out_features, blocks_per_row, GGUF_Q5_K_BLOCK_BYTES)
-    tiles = np.empty((experts, out_tiles, blocks_per_row, GGUF_Q5_K_T16_BLOCK_BYTES), dtype=np.uint8)
-    col_bits8 = np.arange(8, dtype=np.uint16).reshape(1, 1, 1, 1, 1, 8)
+    blocks = raw.reshape(
+        experts,
+        out_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        GGUF_Q5_K_BLOCK_BYTES,
+    )
+    tiles = np.empty(
+        (experts, out_tiles, blocks_per_row, GGUF_Q5_K_T16_BLOCK_BYTES),
+        dtype=np.uint8,
+    )
 
-    for out_tile in range(out_tiles):
-        cols = blocks[:, out_tile * GGUF_T16_COLS : (out_tile + 1) * GGUF_T16_COLS]
-        dst = tiles[:, out_tile]
+    for tile_start, tile_end in _tile_chunks(out_tiles, 2):
+        chunk_tiles = tile_end - tile_start
+        cols = blocks[:, tile_start:tile_end]
+        dst = tiles[:, tile_start:tile_end]
         dst[..., GGUF_Q5_K_T16_D_OFFSET:GGUF_Q5_K_T16_DMIN_OFFSET] = (
-            cols[..., 0:2].transpose(0, 2, 1, 3).reshape(experts, blocks_per_row, GGUF_T16_COLS * 2)
+            cols[..., 0:2]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
         )
         dst[..., GGUF_Q5_K_T16_DMIN_OFFSET:GGUF_Q5_K_T16_SCALE_OFFSET] = (
-            cols[..., 2:4].transpose(0, 2, 1, 3).reshape(experts, blocks_per_row, GGUF_T16_COLS * 2)
+            cols[..., 2:4]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
         )
-        sc, mn = unpack_q4_k_scale_min(cols[..., 4:16].reshape(-1, 12))
-        sc = sc.reshape(experts, GGUF_T16_COLS, blocks_per_row, GGUF_Q5_K_SUBBLOCKS)
-        mn = mn.reshape(experts, GGUF_T16_COLS, blocks_per_row, GGUF_Q5_K_SUBBLOCKS)
-        dst[..., GGUF_Q5_K_T16_SCALE_OFFSET:GGUF_Q5_K_T16_MIN_OFFSET] = (
-            sc.transpose(0, 2, 3, 1).reshape(experts, blocks_per_row, GGUF_Q5_K_SUBBLOCKS * GGUF_T16_COLS)
+        _write_q5_k_scale_min_planes(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            scale_offset=GGUF_Q5_K_T16_SCALE_OFFSET,
+            q_offset=GGUF_Q5_K_T16_QL_OFFSET,
         )
-        dst[..., GGUF_Q5_K_T16_MIN_OFFSET:GGUF_Q5_K_T16_QL_OFFSET] = (
-            mn.transpose(0, 2, 3, 1).reshape(experts, blocks_per_row, GGUF_Q5_K_SUBBLOCKS * GGUF_T16_COLS)
+        _write_q5_k_ql_region(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            ql_offset=GGUF_Q5_K_T16_QL_OFFSET,
+            qh_offset=GGUF_Q5_K_T16_QH_OFFSET,
         )
-
-        ql_pairs = cols[..., 48:176].reshape(experts, GGUF_T16_COLS, blocks_per_row, 4, GGUF_Q5_K_SUBBLOCK)
-        ql = np.empty((experts, GGUF_T16_COLS, blocks_per_row, GGUF_Q5_K_SUBBLOCKS, GGUF_Q5_K_SUBBLOCK), dtype=np.uint8)
-        for sb in range(GGUF_Q5_K_SUBBLOCKS):
-            packed = ql_pairs[..., sb >> 1, :]
-            ql[..., sb, :] = ((packed >> np.uint8(4)) if (sb & 1) else packed) & np.uint8(0x0F)
-        ql_tile = ql.transpose(0, 2, 3, 4, 1)
-        ql_packed_cols = (ql_tile[..., 0::2] & np.uint8(0x0F)) | ((ql_tile[..., 1::2] & np.uint8(0x0F)) << np.uint8(4))
-        dst[..., GGUF_Q5_K_T16_QL_OFFSET:GGUF_Q5_K_T16_QH_OFFSET] = ql_packed_cols.reshape(
-            experts,
-            blocks_per_row,
-            GGUF_Q5_K_SUBBLOCKS * GGUF_Q5_K_SUBBLOCK * (GGUF_T16_COLS // 2),
-        )
-
-        qh_raw = cols[..., 16:48]
-        qh = ((qh_raw[:, :, :, None, :] >> np.arange(8, dtype=np.uint8).reshape(1, 1, 1, 8, 1)) & np.uint8(0x01))
-        qh_tile = qh.transpose(0, 2, 3, 4, 1).astype(np.uint16, copy=False)
-        qh_packed_cols = ((qh_tile.reshape(experts, blocks_per_row, GGUF_Q5_K_SUBBLOCKS, GGUF_Q5_K_SUBBLOCK, 2, 8) & np.uint16(1)) << col_bits8).sum(axis=-1).astype(np.uint8)
-        dst[..., GGUF_Q5_K_T16_QH_OFFSET:] = qh_packed_cols.reshape(
-            experts,
-            blocks_per_row,
-            GGUF_Q5_K_SUBBLOCKS * GGUF_Q5_K_SUBBLOCK * (GGUF_T16_COLS // 8),
+        _write_q5_k_qh_region(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            qh_offset=GGUF_Q5_K_T16_QH_OFFSET,
         )
 
-    return GGUFQ5KTile16(tiles=tiles, experts=experts, out_features=out_features, in_features=blocks_per_row * QK_K)
+    return GGUFQ5KTile16(
+        tiles=tiles,
+        experts=experts,
+        out_features=out_features,
+        in_features=blocks_per_row * QK_K,
+    )
 
 
 def unpack_gguf_q5_k_tile16(packed: GGUFQ5KTile16 | np.ndarray, *, out_features: int | None = None) -> np.ndarray:
@@ -646,7 +886,81 @@ def convert_gguf_q5_k_tile16_to_qmicro(
 def repack_gguf_q5_k_qmicro_tile16(raw_qweight: Any) -> GGUFQ5KQMicroTile16:
     """Repack raw Q5_K experts into byte-neutral qmicro T16 tiles."""
 
-    return convert_gguf_q5_k_tile16_to_qmicro(repack_gguf_q5_k_tile16(raw_qweight))
+    raw, experts, out_features, _bytes_per_row, blocks_per_row = _as_expert_raw(
+        raw_qweight,
+        shape=Q5_K_T16_SHAPE,
+    )
+    out_tiles = out_features // GGUF_T16_COLS
+    blocks = raw.reshape(
+        experts,
+        out_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        GGUF_Q5_K_BLOCK_BYTES,
+    )
+    tiles = np.empty(
+        (
+            experts,
+            out_tiles,
+            blocks_per_row,
+            GGUF_Q5_K_QMICRO_T16_BLOCK_BYTES,
+        ),
+        dtype=np.uint8,
+    )
+
+    for tile_start, tile_end in _tile_chunks(out_tiles, 2):
+        chunk_tiles = tile_end - tile_start
+        cols = blocks[:, tile_start:tile_end]
+        dst = tiles[:, tile_start:tile_end]
+        dst[
+            ...,
+            GGUF_Q5_K_QMICRO_T16_D_OFFSET:GGUF_Q5_K_QMICRO_T16_DMIN_OFFSET,
+        ] = (
+            cols[..., 0:2]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
+        )
+        dst[
+            ...,
+            GGUF_Q5_K_QMICRO_T16_DMIN_OFFSET:GGUF_Q5_K_QMICRO_T16_META_OFFSET,
+        ] = (
+            cols[..., 2:4]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
+        )
+        _write_q5_k_qmicro_records(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            meta_offset=GGUF_Q5_K_QMICRO_T16_META_OFFSET,
+            q_offset=GGUF_Q5_K_QMICRO_T16_QL_OFFSET,
+        )
+        _write_q5_k_ql_region(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            ql_offset=GGUF_Q5_K_QMICRO_T16_QL_OFFSET,
+            qh_offset=GGUF_Q5_K_QMICRO_T16_QH_OFFSET,
+        )
+        _write_q5_k_qh_region(
+            dst,
+            cols,
+            experts=experts,
+            chunk_tiles=chunk_tiles,
+            blocks_per_row=blocks_per_row,
+            qh_offset=GGUF_Q5_K_QMICRO_T16_QH_OFFSET,
+        )
+
+    return GGUFQ5KQMicroTile16(
+        tiles=tiles,
+        experts=experts,
+        out_features=out_features,
+        in_features=blocks_per_row * QK_K,
+    )
 
 
 def unpack_gguf_q5_k_qmicro_tile16(
@@ -880,41 +1194,105 @@ def repack_gguf_q6_k_tile16(raw_qweight: Any) -> GGUFQ6KTile16:
         shape=Q6_K_T16_SHAPE,
     )
     out_tiles = out_features // GGUF_T16_COLS
-    blocks = raw.reshape(experts, out_features, blocks_per_row, GGUF_Q6_K_BLOCK_BYTES)
-    tiles = np.empty((experts, out_tiles, blocks_per_row, GGUF_Q6_K_T16_BLOCK_BYTES), dtype=np.uint8)
-    col_bits4 = (2 * np.arange(4, dtype=np.uint16)).reshape(1, 1, 1, 1, 4)
+    blocks = raw.reshape(
+        experts,
+        out_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        GGUF_Q6_K_BLOCK_BYTES,
+    )
+    tiles = np.empty(
+        (experts, out_tiles, blocks_per_row, GGUF_Q6_K_T16_BLOCK_BYTES),
+        dtype=np.uint8,
+    )
 
-    for out_tile in range(out_tiles):
-        cols = blocks[:, out_tile * GGUF_T16_COLS : (out_tile + 1) * GGUF_T16_COLS]
-        dst = tiles[:, out_tile]
+    for tile_start, tile_end in _tile_chunks(out_tiles, 64):
+        chunk_tiles = tile_end - tile_start
+        cols = blocks[:, tile_start:tile_end]
+        dst = tiles[:, tile_start:tile_end]
         dst[..., GGUF_Q6_K_T16_D_OFFSET:GGUF_Q6_K_T16_SCALE_OFFSET] = (
-            cols[..., 208:210].transpose(0, 2, 1, 3).reshape(experts, blocks_per_row, GGUF_T16_COLS * 2)
+            cols[..., 208:210]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
         )
         dst[..., GGUF_Q6_K_T16_SCALE_OFFSET:GGUF_Q6_K_T16_QL_OFFSET] = (
-            cols[..., 192:208].transpose(0, 2, 3, 1).reshape(experts, blocks_per_row, GGUF_Q6_K_GROUPS * GGUF_T16_COLS)
+            cols[..., 192:208]
+            .transpose(0, 1, 3, 4, 2)
+            .reshape(
+                experts,
+                chunk_tiles,
+                blocks_per_row,
+                GGUF_Q6_K_GROUPS * GGUF_T16_COLS,
+            )
         )
 
-        ql_raw = cols[..., 0:128].reshape(experts, GGUF_T16_COLS, blocks_per_row, 2, 1, 64)
-        ql = ((ql_raw >> np.array([0, 4], dtype=np.uint8).reshape(1, 1, 1, 1, 2, 1)) & np.uint8(0x0F)).reshape(
-            experts, GGUF_T16_COLS, blocks_per_row, QK_K
-        )
-        ql_tile = ql.transpose(0, 2, 3, 1)
-        ql_packed_cols = (ql_tile[..., 0::2] & np.uint8(0x0F)) | ((ql_tile[..., 1::2] & np.uint8(0x0F)) << np.uint8(4))
-        dst[..., GGUF_Q6_K_T16_QL_OFFSET:GGUF_Q6_K_T16_QH_OFFSET] = ql_packed_cols.reshape(
+        ql6 = cols[..., 0:128].reshape(
             experts,
+            chunk_tiles,
+            GGUF_T16_COLS // 2,
+            2,
             blocks_per_row,
-            QK_K * (GGUF_T16_COLS // 2),
+            2,
+            64,
         )
-
-        qh_raw = cols[..., 128:192].reshape(experts, GGUF_T16_COLS, blocks_per_row, 2, 1, 32)
-        qh = ((qh_raw >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 1, 1, 4, 1)) & np.uint8(0x03)).reshape(
-            experts, GGUF_T16_COLS, blocks_per_row, QK_K
+        c0 = ql6[:, :, :, 0]
+        c1 = ql6[:, :, :, 1]
+        ql_view = dst[..., GGUF_Q6_K_T16_QL_OFFSET:GGUF_Q6_K_T16_QH_OFFSET].reshape(
+            experts,
+            chunk_tiles,
+            blocks_per_row,
+            4,
+            64,
+            GGUF_T16_COLS // 2,
         )
-        qh_tile = qh.transpose(0, 2, 3, 1).astype(np.uint16, copy=False)
-        qh_packed_cols = ((qh_tile.reshape(experts, blocks_per_row, QK_K, 4, 4) & np.uint16(0x03)) << col_bits4).sum(axis=-1).astype(np.uint8)
-        dst[..., GGUF_Q6_K_T16_QH_OFFSET:] = qh_packed_cols.reshape(experts, blocks_per_row, QK_K * (GGUF_T16_COLS // 4))
+        for group_idx in range(2):
+            lo = (c0[..., group_idx, :] & np.uint8(0x0F)) | (
+                (c1[..., group_idx, :] & np.uint8(0x0F)) << np.uint8(4)
+            )
+            hi = (c0[..., group_idx, :] >> np.uint8(4)) | (
+                c1[..., group_idx, :] & np.uint8(0xF0)
+            )
+            ql_view[:, :, :, 2 * group_idx, :, :] = lo.transpose(
+                0, 1, 3, 4, 2
+            )
+            ql_view[:, :, :, 2 * group_idx + 1, :, :] = hi.transpose(
+                0, 1, 3, 4, 2
+            )
 
-    return GGUFQ6KTile16(tiles=tiles, experts=experts, out_features=out_features, in_features=blocks_per_row * QK_K)
+        qh6 = cols[..., 128:192].reshape(
+            experts,
+            chunk_tiles,
+            4,
+            4,
+            blocks_per_row,
+            2,
+            32,
+        )
+        qh_view = dst[..., GGUF_Q6_K_T16_QH_OFFSET:].reshape(
+            experts,
+            chunk_tiles,
+            blocks_per_row,
+            2,
+            4,
+            32,
+            4,
+        )
+        for part in range(4):
+            vals = (qh6 >> np.uint8(2 * part)) & np.uint8(0x03)
+            packed = (
+                vals[..., 0, :, :, :]
+                | (vals[..., 1, :, :, :] << np.uint8(2))
+                | (vals[..., 2, :, :, :] << np.uint8(4))
+                | (vals[..., 3, :, :, :] << np.uint8(6))
+            )
+            qh_view[:, :, :, :, part, :, :] = packed.transpose(0, 1, 3, 4, 5, 2)
+
+    return GGUFQ6KTile16(
+        tiles=tiles,
+        experts=experts,
+        out_features=out_features,
+        in_features=blocks_per_row * QK_K,
+    )
 
 
 def unpack_gguf_q6_k_tile16(packed: GGUFQ6KTile16 | np.ndarray, *, out_features: int | None = None) -> np.ndarray:
@@ -977,6 +1355,147 @@ def unpack_gguf_q6_k_tile16(packed: GGUFQ6KTile16 | np.ndarray, *, out_features:
     return blocks.reshape(experts, inferred_out, blocks_per_row * GGUF_Q6_K_BLOCK_BYTES)
 
 
+def _repack_gguf_q6_k_records(
+    raw_qweight: Any,
+    *,
+    planar: bool,
+) -> GGUFQ6KTile16:
+    """Repack raw Q6_K bytes directly into interleaved or planar qmicro tiles."""
+
+    raw, experts, out_features, _bytes_per_row, blocks_per_row = _as_expert_raw(
+        raw_qweight,
+        shape=Q6_K_T16_SHAPE,
+    )
+    out_tiles = out_features // GGUF_T16_COLS
+    blocks = raw.reshape(
+        experts,
+        out_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        GGUF_Q6_K_BLOCK_BYTES,
+    )
+    tiles = np.empty(
+        (experts, out_tiles, blocks_per_row, GGUF_Q6_K_T16_BLOCK_BYTES),
+        dtype=np.uint8,
+    )
+
+    for tile_start, tile_end in _tile_chunks(out_tiles, 64):
+        chunk_tiles = tile_end - tile_start
+        cols = blocks[:, tile_start:tile_end]
+        dst = tiles[:, tile_start:tile_end]
+        dst[..., GGUF_Q6_K_T16_D_OFFSET:GGUF_Q6_K_T16_SCALE_OFFSET] = (
+            cols[..., 208:210]
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(experts, chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
+        )
+        dst[..., GGUF_Q6_K_T16_SCALE_OFFSET:GGUF_Q6_K_T16_QL_OFFSET] = (
+            cols[..., 192:208]
+            .transpose(0, 1, 3, 4, 2)
+            .reshape(
+                experts,
+                chunk_tiles,
+                blocks_per_row,
+                GGUF_Q6_K_GROUPS * GGUF_T16_COLS,
+            )
+        )
+        records = dst[..., GGUF_Q6_K_T16_QMICRO_OFFSET:].reshape(
+            experts,
+            chunk_tiles,
+            blocks_per_row,
+            8,
+            4,
+            8,
+            GGUF_Q6_K_T16_QMICRO_RECORD_BYTES,
+        )
+        if planar:
+            rec_ql = records[..., 0:8].reshape(
+                experts, chunk_tiles, blocks_per_row, 8, 4, 8, 2, 4
+            )
+        else:
+            rec_ql = records[..., 0:8].reshape(
+                experts, chunk_tiles, blocks_per_row, 8, 4, 8, 4, 2
+            )
+        ql_raw = cols[..., 0:128].reshape(
+            experts,
+            chunk_tiles,
+            GGUF_T16_COLS,
+            blocks_per_row,
+            2,
+            64,
+        )
+        qh_raw = cols[..., 128:192].reshape(
+            experts,
+            chunk_tiles,
+            GGUF_T16_COLS,
+            blocks_per_row,
+            2,
+            32,
+        )
+        for a_idx in range(8):
+            group_idx = a_idx >> 2
+            nibble_shift = 4 * ((a_idx >> 1) & 1)
+            k_base = (a_idx & 1) * 32
+            qla = ql_raw[:, :, :, :, group_idx, k_base : k_base + 32].reshape(
+                experts,
+                chunk_tiles,
+                GGUF_T16_COLS // 2,
+                2,
+                blocks_per_row,
+                8,
+                4,
+            )
+            c0 = qla[:, :, :, 0]
+            c1 = qla[:, :, :, 1]
+            packed = (c0 >> np.uint8(nibble_shift)) & np.uint8(0x0F)
+            packed |= (
+                (c1 >> np.uint8(nibble_shift)) & np.uint8(0x0F)
+            ) << np.uint8(4)
+            packed = packed.reshape(
+                experts,
+                chunk_tiles,
+                GGUF_T16_COLS // 4,
+                2,
+                blocks_per_row,
+                8,
+                4,
+            ).transpose(0, 1, 4, 2, 3, 5, 6)
+            if planar:
+                rec_ql[:, :, :, a_idx, :, :, :] = packed.transpose(
+                    0, 1, 2, 3, 5, 4, 6
+                )
+            else:
+                rec_ql[:, :, :, a_idx, :, :, :] = packed.transpose(
+                    0, 1, 2, 3, 5, 6, 4
+                )
+
+            qha = qh_raw[:, :, :, :, group_idx, :].reshape(
+                experts,
+                chunk_tiles,
+                GGUF_T16_COLS // 4,
+                4,
+                blocks_per_row,
+                8,
+                4,
+            )
+            vals = (qha >> np.uint8(2 * (a_idx & 3))) & np.uint8(0x03)
+            packed_qh = (
+                vals[:, :, :, 0]
+                | (vals[:, :, :, 1] << np.uint8(2))
+                | (vals[:, :, :, 2] << np.uint8(4))
+                | (vals[:, :, :, 3] << np.uint8(6))
+            )
+            records[..., 8:12][:, :, :, a_idx, :, :, :] = packed_qh.transpose(
+                0, 1, 3, 2, 4, 5
+            )
+
+    return GGUFQ6KTile16(
+        tiles=tiles,
+        experts=experts,
+        out_features=out_features,
+        in_features=blocks_per_row * QK_K,
+    )
+
+
 def repack_gguf_q6_k_tile16_qmicro(raw_qweight: Any) -> GGUFQ6KTile16:
     """Repack Q6T16 with each K4/column-quartet payload in one 12-byte record.
 
@@ -986,9 +1505,7 @@ def repack_gguf_q6_k_tile16_qmicro(raw_qweight: Any) -> GGUFQ6KTile16:
     aligned dword loads.  The layout remains byte-neutral with raw Q6_K.
     """
 
-    return convert_gguf_q6_k_tile16_to_qmicro(
-        repack_gguf_q6_k_tile16(raw_qweight)
-    )
+    return _repack_gguf_q6_k_records(raw_qweight, planar=False)
 
 
 def convert_gguf_q6_k_tile16_to_qmicro(
@@ -1139,9 +1656,7 @@ def repack_gguf_q6_k_tile16_qmicro_planar(
     three prefill inputs directly loadable as aligned dwords.
     """
 
-    return convert_gguf_q6_k_tile16_to_qmicro_planar(
-        repack_gguf_q6_k_tile16(raw_qweight)
-    )
+    return _repack_gguf_q6_k_records(raw_qweight, planar=True)
 
 
 def convert_gguf_q6_k_tile16_to_qmicro_planar(
@@ -1149,23 +1664,70 @@ def convert_gguf_q6_k_tile16_to_qmicro_planar(
 ) -> GGUFQ6KTile16:
     """Convert existing Q6T16 tiles to byte-neutral planar qmicro records."""
 
-    interleaved = convert_gguf_q6_k_tile16_to_qmicro(packed)
-    tiles = interleaved.tiles.copy()
+    if isinstance(packed, GGUFQ6KTile16):
+        legacy_tiles = np.asarray(packed.tiles, dtype=np.uint8)
+        expected_out = packed.out_features
+    else:
+        legacy_tiles = np.asarray(packed, dtype=np.uint8)
+        expected_out = None
+    if (
+        legacy_tiles.ndim != 4
+        or legacy_tiles.shape[-1] != GGUF_Q6_K_T16_BLOCK_BYTES
+    ):
+        raise ValueError(
+            "tiles must have shape "
+            "[experts, out_tiles16, blocks_per_row, 3360]"
+        )
+    experts, out_tiles, blocks_per_row, _ = legacy_tiles.shape
+    out_features = int(out_tiles) * GGUF_T16_COLS
+    if expected_out is not None and int(expected_out) != out_features:
+        raise ValueError(
+            f"out_features mismatch: expected {expected_out}, "
+            f"tile layout implies {out_features}"
+        )
+    tiles = np.empty_like(legacy_tiles)
+    tiles[..., :GGUF_Q6_K_T16_QMICRO_OFFSET] = legacy_tiles[
+        ..., :GGUF_Q6_K_T16_QMICRO_OFFSET
+    ]
+    ql = legacy_tiles[
+        ..., GGUF_Q6_K_T16_QL_OFFSET:GGUF_Q6_K_T16_QH_OFFSET
+    ].reshape(
+        experts,
+        out_tiles,
+        blocks_per_row,
+        8,
+        8,
+        4,
+        4,
+        2,
+    )
+    qh = legacy_tiles[..., GGUF_Q6_K_T16_QH_OFFSET:].reshape(
+        experts,
+        out_tiles,
+        blocks_per_row,
+        8,
+        8,
+        4,
+        4,
+    )
     records = tiles[..., GGUF_Q6_K_T16_QMICRO_OFFSET:].reshape(
-        *tiles.shape[:-1],
+        experts,
+        out_tiles,
+        blocks_per_row,
         8,
         4,
         8,
         GGUF_Q5_K_QMICRO_PLANAR_T16_RECORD_BYTES,
     )
-    ql = records[..., :8].copy()
-    records[..., :4] = ql[..., 0::2]
-    records[..., 4:8] = ql[..., 1::2]
+    records[..., 0:8].reshape(
+        experts, out_tiles, blocks_per_row, 8, 4, 8, 2, 4
+    )[:] = ql.transpose(0, 1, 2, 3, 6, 4, 7, 5)
+    records[..., 8:] = qh.transpose(0, 1, 2, 3, 6, 4, 5)
     return GGUFQ6KTile16(
         tiles=tiles,
-        experts=interleaved.experts,
-        out_features=interleaved.out_features,
-        in_features=interleaved.in_features,
+        experts=int(experts),
+        out_features=out_features,
+        in_features=int(blocks_per_row) * QK_K,
     )
 
 
@@ -1215,20 +1777,37 @@ def repack_gguf_q8_0_tile16(raw_qweight: Any) -> GGUFQ80Tile16:
         shape=Q8_0_T16_SHAPE,
     )
     out_tiles = out_features // GGUF_T16_COLS
-    blocks = raw.reshape(out_features, blocks_per_row, GGUF_Q8_0_BLOCK_BYTES)
-    tiles = np.empty((out_tiles, blocks_per_row, GGUF_Q8_0_T16_BLOCK_BYTES), dtype=np.uint8)
+    blocks = raw.reshape(
+        out_tiles,
+        GGUF_T16_COLS,
+        blocks_per_row,
+        GGUF_Q8_0_BLOCK_BYTES,
+    )
+    tiles = np.empty(
+        (out_tiles, blocks_per_row, GGUF_Q8_0_T16_BLOCK_BYTES),
+        dtype=np.uint8,
+    )
 
-    for out_tile in range(out_tiles):
-        cols = blocks[out_tile * GGUF_T16_COLS : (out_tile + 1) * GGUF_T16_COLS]
-        dst = tiles[out_tile]
+    for tile_start, tile_end in _tile_chunks(out_tiles, 8):
+        chunk_tiles = tile_end - tile_start
+        cols = blocks[tile_start:tile_end]
+        dst = tiles[tile_start:tile_end]
         dst[..., GGUF_Q8_0_T16_D_OFFSET:GGUF_Q8_0_T16_Q_OFFSET] = (
-            cols[..., 0:2].transpose(1, 0, 2).reshape(blocks_per_row, GGUF_T16_COLS * 2)
+            cols[..., 0:2]
+            .transpose(0, 2, 1, 3)
+            .reshape(chunk_tiles, blocks_per_row, GGUF_T16_COLS * 2)
         )
         dst[..., GGUF_Q8_0_T16_Q_OFFSET:] = (
-            cols[..., 2:34].transpose(1, 2, 0).reshape(blocks_per_row, GGUF_Q8_0_QK * GGUF_T16_COLS)
+            cols[..., 2:34]
+            .transpose(0, 2, 3, 1)
+            .reshape(chunk_tiles, blocks_per_row, GGUF_Q8_0_QK * GGUF_T16_COLS)
         )
 
-    return GGUFQ80Tile16(tiles=tiles, out_features=out_features, in_features=blocks_per_row * GGUF_Q8_0_QK)
+    return GGUFQ80Tile16(
+        tiles=tiles,
+        out_features=out_features,
+        in_features=blocks_per_row * GGUF_Q8_0_QK,
+    )
 
 
 def unpack_gguf_q8_0_tile16(packed: GGUFQ80Tile16 | np.ndarray, *, out_features: int | None = None) -> np.ndarray:

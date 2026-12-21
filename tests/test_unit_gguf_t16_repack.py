@@ -258,3 +258,40 @@ def test_t16_unpack_rejects_out_feature_mismatch(raw: np.ndarray, repack, unpack
 
     with pytest.raises(ValueError, match="out_features mismatch"):
         unpack(packed.tiles, out_features=32)
+
+def test_q5_k_tile16_repack_crosses_tile_chunks_and_roundtrips() -> None:
+    raw = _raw_q5_k_bytes(experts=2, out_features=64, blocks_per_row=2)
+
+    for repack, unpack in (
+        (repack_gguf_q5_k_tile16, unpack_gguf_q5_k_tile16),
+        (repack_gguf_q5_k_qmicro_tile16, unpack_gguf_q5_k_qmicro_tile16),
+    ):
+        packed = repack(raw)
+        assert packed.tiles.shape[1] == 4
+        np.testing.assert_array_equal(unpack(packed), raw)
+
+
+def test_q6_k_qmicro_repack_crosses_tile_chunks_and_roundtrips() -> None:
+    raw = _raw_q6_k_bytes(experts=1, out_features=16 * 65, blocks_per_row=1)
+
+    for repack, unpack in (
+        (repack_gguf_q6_k_tile16, unpack_gguf_q6_k_tile16),
+        (repack_gguf_q6_k_tile16_qmicro, unpack_gguf_q6_k_tile16_qmicro),
+        (
+            repack_gguf_q6_k_tile16_qmicro_planar,
+            unpack_gguf_q6_k_tile16_qmicro_planar,
+        ),
+    ):
+        packed = repack(raw)
+        assert packed.tiles.shape[1] == 65
+        np.testing.assert_array_equal(unpack(packed), raw)
+
+
+def test_q8_0_tile16_repack_crosses_tile_chunks_and_roundtrips() -> None:
+    raw = _raw_q8_0_bytes(out_features=16 * 9, blocks_per_row=2)
+
+    packed = repack_gguf_q8_0_tile16(raw)
+    restored = unpack_gguf_q8_0_tile16(packed)
+
+    assert packed.tiles.shape == (9, 2, GGUF_Q8_0_T16_BLOCK_BYTES)
+    np.testing.assert_array_equal(restored, raw)
