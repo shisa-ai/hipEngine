@@ -6,6 +6,26 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.10.1 - 2026-12-21
+
+### Highlights
+
+- **Radeon 8060S:** [NemoChonk Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) is much faster on Strix Halo. On the 512-input/129-output release workload, prompt processing rose from 897.2 to 1378.3 tok/s (+53.6%) and text generation from 27.8 to 44.6 tok/s (+60.6%). On the 24-token benchmark, 4096/16384-token prefill reached 2378.4/2363.9 tok/s and adaptive MTP reached 61.9 tok/s (v0.10.0: 32.9). The production quality gate passed with ΔNLL +0.00393 nats/token and 16/16 retrieval. [Release results](benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json) · [Prefill/MTP bench](benchmarks/results/2026-12-21-nemochonk-gfx1151-bench.json) · [Quality gate](benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
+- **Strix Halo:** split sparse decode is enabled for Qwen4, and IQ4_XS grouped gate/up prefill is enabled for Qwen3.6 and Ornith.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.10.1
+```
+
+### NemoChonk changes
+
+- Load-time Q4/Q5/Q6 G32 dense trunk packing, Q8 G32 router gate, exact Q5 G32 target screen, and Q4 MTP draft head.
+- Sorted MXFP4 panel MoE prefill, panel index scoring and radix top-k, pre-decoded FP8 KV WMMA attention, and 16K single-request prefill chunks.
+- Lossless suffix lookup drafting and faster MTP verification. MTP remains opt-in for serving; benchmark MTP arms matched AR token IDs.
+- The wide-residual vectorization was reverted because its reduction order changed RMSNorm results; the production quality gate passed on the final tree.
+
 ## v0.10.0 - 2026-12-20
 
 ### Models and serving

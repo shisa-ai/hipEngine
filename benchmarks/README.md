@@ -1,13 +1,14 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-20 UTC**
+Last updated: **2026-12-21 UTC**
 
 [W7900 ROCm 10.2 rates and commands](results/2026-12-20-gfx1100-therock102/README.md)
 
 ## Strix Halo release measurements
 
 The [plain runs](results/2026-12-20-gfx1151-release/README.md) on Ryzen AI Max+ 395,
-Radeon 8060S and ROCm 10.2.0 used `1293eb9f9` except NemoChonk (`02c87b724`)
+Radeon 8060S and ROCm 10.2.0 used `1293eb9f9` except NemoChonk (refreshed for
+v0.10.1 at `42ea8031c`; see [NemoChonk refresh](results/2026-12-21-nemochonk-gfx1151/README.md))
 and PARO (`17ea42394`). One request, 4,096 context, prefix cache off:
 `LLM.generate_detailed()` generated 129 greedy tokens from 512 inputs.
 Prefill includes the first output. Rates are medians over four categories,
@@ -19,6 +20,18 @@ used a separate streaming test. With two candidates, pooled decode rose from
 67.71 to 70.68 tok/s and whole-call throughput from 64.88 to 66.27 tok/s.
 Median time to first token rose from 96 to 131 ms. The earlier comparisons below keep their original
 hosts and protocols. They are not controlled comparisons with this release.
+
+### NemoChonk v0.10.1 refresh
+
+[NemoChonk release results](results/2026-12-21-nemochonk-gfx1151-release.json) on
+the same 512-input/129-output workload measured **1378.3 tok/s prefill** and
+**44.6 tok/s decode** at `42ea8031c` (v0.10.0: 897.2 / 27.8). The
+[24-token benchmark](results/2026-12-21-nemochonk-gfx1151-bench.json) measured
+1730.8 / 2378.4 / 2363.9 tok/s prefill at 512 / 4096 / 16384 tokens, 47.15 tok/s
+AR decode, and 61.90 tok/s adaptive MTP (depth 2: 62.19). All MTP arms matched
+AR token IDs. The [production quality gate](results/2026-12-21-nemochonk-quality-gate-v0101.json)
+passed with ΔNLL +0.00393 nats/token and 16/16 retrieval. [Full report and
+commands](results/2026-12-21-nemochonk-gfx1151/README.md).
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
@@ -739,7 +752,7 @@ using matched runs in the benchmark report, not adjacent columns.
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **613.5** | **13.9** | 36.7 (DFlash2) |
-| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **897.2** | **27.8** | 32.9 |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1378.3** | **44.6** | 61.9 |
 | Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1990.6** | **68.6** | 61.6 |
 | Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2031.7** | **68.5** | — |
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1818.6** | **60.8** | 68.3 |

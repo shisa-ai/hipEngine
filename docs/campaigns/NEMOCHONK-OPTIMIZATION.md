@@ -55,24 +55,24 @@ until its acceptance evidence is recorded.
 | P1-4 serving/cache/concurrency | open | Suffix index, disk cache, scheduler policies |
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
-**Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1733.2/2413.9/2396.7 tok/s (final combined median of 3 after
-BN384 panels, prefill reduction cleanup, double-buffered packed tile products,
-128-row packed tile products, vectorized wide read/write, padded WMMA attention
-score exchange, router top-k barrier reduction, and sparse-attention Q fragment
-hoist) (16K indexer score 1454 -> 169 ms, top-k 805 -> 70 ms, MoE W2
-1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms, single-request chunk
-16384);
-decode on the 5-token/24-token bench: AR 47.64 tok/s and MTP
-depth 1/2/3/adaptive 61.70/62.53/61.60/62.42 tok/s all token-matching AR
-(isolated runs reached AR 47.39 and adaptive 63.15 before this batch; run-to-run
-spread ~1-2%).
-Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
-screen + packed trunk):
+**Measured progress (2026-12-21, gfx1151, pinned checkpoint):** release
+512-input/129-output workload prefill/decode = 1378.3/44.6 tok/s (v0.10.0
+baseline 897.2/27.8). Prefill 512/4096/16384 =
+1730.8/2378.4/2363.9 tok/s (final combined median of 3 after BN384 panels,
+prefill reduction cleanup, double-buffered packed tile products, 128-row packed
+tile products, padded WMMA attention score exchange, router top-k barrier
+reduction, and sparse-attention Q fragment hoist) (16K indexer score 1454 ->
+169 ms, top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention
+808 -> 542 ms, single-request chunk 16384);
+decode on the 5-token/24-token bench: AR 47.15 tok/s and MTP
+depth 1/2/3/adaptive 61.16/62.19/61.14/61.90 tok/s all token-matching AR
+(run-to-run spread ~1-2%).
+Production quality gate on clean tree `42ea8031c` (Q8 router gate + Q5 exact
+screen + packed trunk, after reverting the wide residual vectorization):
 ΔNLL +0.00393 mean (limit +0.005), categories max +0.01280 (limit +0.02),
 retrieval 16/16 both arms, deterministic, finite, structured-output/tool-schema
 probes pass; artifact
-[`benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json`](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json).
+[`benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json`](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json).
 The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),
 sparse MQA attention (0.81 s), GDP recurrence (0.70 s), decode traffic/fusion,
 and MTP draft/suffix work. Current 4096-token stage profile (event sum
@@ -80,10 +80,12 @@ and MTP draft/suffix work. Current 4096-token stage profile (event sum
 ~205 ms (near 40 TFLOP/s BF16 tile-product rate), GDP recurrence 150 ms,
 sparse attention 101 ms, wide_write 71 ms, routed down/up 59 ms, gdp_conv
 44 ms, o_proj/qkv/attn_o 79 ms, indexer score/topk 11 ms. Recent rejected
-probes: 2-token MoE dedup was neutral in a controlled A/B (24.52 vs 24.49 ms
-for 2-row target forward), GDP LANES=4 rowsplit was slower (23.1 vs 17.3 ms
-per 16K layer), and the 128-row packed activation tile was slower; all are
-reverted and recorded in `benchmarks/EXPERIMENTS.md`.
+probes: wide residual read/write vectorization changed the RMSNorm reduction
+order and failed the quality gate on mixed_ja_en (ΔNLL +0.02757 vs +0.02
+limit; revert restored +0.01228), 2-token MoE dedup was neutral in a controlled
+A/B (24.52 vs 24.49 ms for 2-row target forward), GDP LANES=4 rowsplit was
+slower (23.1 vs 17.3 ms per 16K layer), and the 128-row packed activation tile
+was slower; all are reverted and recorded in `benchmarks/EXPERIMENTS.md`.
 
 **Normative reading.** [`OPTIMIZATION.md`](../OPTIMIZATION.md) (the loop),
 [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §4 (operator and

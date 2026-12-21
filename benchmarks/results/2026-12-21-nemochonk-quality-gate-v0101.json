@@ -1,0 +1,304 @@
+{
+  "kind": "hipengine_nemochonk_quality_gate",
+  "schema_version": 1,
+  "created_at": "2026-12-21T12:34:29.297491+00:00",
+  "command": [
+    "nemochonk_quality_gate.py",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--output",
+    "/tmp/nemo_quality_gate_v0101_fixed.json"
+  ],
+  "source": {
+    "head": "42ea8031c30a0e072acc54c8a116a08193e4bf30",
+    "tracked_clean": true
+  },
+  "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos"
+  },
+  "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+  "corpora": {
+    "benchmarks/prompts/quality-gate-gold-v1.jsonl": "384f4a213023bac15c617b330418683f496ddefe009b7c4ff421abacc7d0ab81",
+    "benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl": "5fa44488321b39911854ee46581c56ebfbdd105a01d02789b8bec797bf383ba1"
+  },
+  "reference": {
+    "requested_profile": "strict",
+    "profile": "strict",
+    "source_profile": "strict",
+    "fell_back_to_strict": false,
+    "manifest_sha256": "nemochonk-strict",
+    "strict_manifest_sha256": "nemochonk-strict",
+    "model": "nemochonk",
+    "backend": "hip_gfx1151",
+    "quant": "mxfp4_mxfp8_bf16"
+  },
+  "candidate": {
+    "requested_profile": "default",
+    "profile": "production",
+    "source_profile": "default",
+    "fell_back_to_strict": false,
+    "manifest_sha256": "nemochonk-default",
+    "strict_manifest_sha256": "nemochonk-strict",
+    "model": "nemochonk",
+    "backend": "hip_gfx1151",
+    "quant": "mxfp4_mxfp8_bf16"
+  },
+  "identical_plans": false,
+  "elapsed_seconds": 356.4,
+  "limit": null,
+  "passed": true,
+  "checks": {
+    "gold_nll_mean": true,
+    "gold_nll_categories": true,
+    "retrieval": true,
+    "determinism": true,
+    "finite": true,
+    "structured_output_tool_schema": true
+  },
+  "limits": {
+    "mean_delta_nll_max": 0.005,
+    "category_delta_nll_max": 0.02
+  },
+  "delta_nll_mean": 0.003934897792459789,
+  "perplexity_ratio": 1.003942649667055,
+  "delta_nll_by_category": {
+    "code": -0.0021579173760932877,
+    "general_en": 0.005475199716680055,
+    "general_ja": 0.012801465412424237,
+    "long_retrieval": -0.020356491188240244,
+    "mixed_ja_en": 0.012282559352248238
+  },
+  "failing_categories": [],
+  "retrieval": {
+    "reference_correct": 16,
+    "candidate_correct": 16,
+    "items": [
+      "long_retrieval_en_p8192",
+      "long_retrieval_ja_p8192",
+      "long_retrieval_en_p16384",
+      "long_retrieval_ja_p16384"
+    ]
+  },
+  "determinism": {
+    "repeats": 1,
+    "mismatches": []
+  },
+  "gold_tokens": 3267,
+  "diagnostics": {
+    "top1_agreement": 0.9589837771655954
+  },
+  "items": [
+    {
+      "id": "code_merge_intervals",
+      "category": "code",
+      "tokens": 301,
+      "reference_nll_mean": 0.23508050763108726,
+      "candidate_nll_mean": 0.24267241473708887,
+      "delta_nll_mean": 0.007591907106001655
+    },
+    {
+      "id": "code_topological_sort",
+      "category": "code",
+      "tokens": 354,
+      "reference_nll_mean": 0.21445263098699266,
+      "candidate_nll_mean": 0.21147849577202857,
+      "delta_nll_mean": -0.0029741352149641616
+    },
+    {
+      "id": "code_lru_cache",
+      "category": "code",
+      "tokens": 346,
+      "reference_nll_mean": 0.19430084085463795,
+      "candidate_nll_mean": 0.1862076582353733,
+      "delta_nll_mean": -0.008093182619264621
+    },
+    {
+      "id": "code_markdown_table",
+      "category": "code",
+      "tokens": 335,
+      "reference_nll_mean": 0.31669727180122037,
+      "candidate_nll_mean": 0.3127717297086703,
+      "delta_nll_mean": -0.003925542092550024
+    },
+    {
+      "id": "general_en_plan",
+      "category": "general_en",
+      "tokens": 408,
+      "reference_nll_mean": 1.2953950370025336,
+      "candidate_nll_mean": 1.2948687341254412,
+      "delta_nll_mean": -0.0005263028770921862
+    },
+    {
+      "id": "general_en_explain",
+      "category": "general_en",
+      "tokens": 387,
+      "reference_nll_mean": 1.3912350566760932,
+      "candidate_nll_mean": 1.4030374219179902,
+      "delta_nll_mean": 0.011802365241897301
+    },
+    {
+      "id": "general_ja_plan",
+      "category": "general_ja",
+      "tokens": 369,
+      "reference_nll_mean": 1.0530608401715407,
+      "candidate_nll_mean": 1.0676048176243398,
+      "delta_nll_mean": 0.014543977452798906
+    },
+    {
+      "id": "general_ja_explain",
+      "category": "general_ja",
+      "tokens": 407,
+      "reference_nll_mean": 1.2494620940624575,
+      "candidate_nll_mean": 1.2606837389763599,
+      "delta_nll_mean": 0.011221644913902727
+    },
+    {
+      "id": "mixed_ja_en_translate",
+      "category": "mixed_ja_en",
+      "tokens": 100,
+      "reference_nll_mean": 0.7032190644110774,
+      "candidate_nll_mean": 0.7043188668565699,
+      "delta_nll_mean": 0.001099802445492476
+    },
+    {
+      "id": "mixed_ja_en_review",
+      "category": "mixed_ja_en",
+      "tokens": 169,
+      "reference_nll_mean": 1.4349626046380894,
+      "candidate_nll_mean": 1.4538621799114948,
+      "delta_nll_mean": 0.018899575273405488
+    },
+    {
+      "id": "long_retrieval_en_p8192",
+      "category": "long_retrieval",
+      "tokens": 23,
+      "reference_nll_mean": 0.3658088156118488,
+      "candidate_nll_mean": 0.34422628750370177,
+      "delta_nll_mean": -0.021582528108147127,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_ja_p8192",
+      "category": "long_retrieval",
+      "tokens": 22,
+      "reference_nll_mean": 0.34490271212594964,
+      "candidate_nll_mean": 0.2619507652864305,
+      "delta_nll_mean": -0.08295194683951915,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_en_p16384",
+      "category": "long_retrieval",
+      "tokens": 23,
+      "reference_nll_mean": 0.3764773802813233,
+      "candidate_nll_mean": 0.3886544503800497,
+      "delta_nll_mean": 0.012177070098726527,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_ja_p16384",
+      "category": "long_retrieval",
+      "tokens": 23,
+      "reference_nll_mean": 0.27695378756191585,
+      "candidate_nll_mean": 0.28516368610783893,
+      "delta_nll_mean": 0.008209898545923196,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "not_covered": [
+    "ownership (EXECUTION-PROFILES section 3 surfaces under dynamic scenarios)",
+    "task battery beyond long retrieval (code execution, structured output, tool schemas)",
+    "structured-output and tool-schema generation (request/render wiring only; task battery separate)"
+  ],
+  "structured_output_tool_schema": {
+    "coverage": "supported request/render probes and named refusal probe",
+    "all_passed": true,
+    "probes": [
+      {
+        "task": "structured_output_json_object",
+        "prompt": "Return a JSON object with one key.",
+        "expected": "supported",
+        "passed": true,
+        "refused": false,
+        "error_type": null,
+        "message": null,
+        "evidence": "json_object close forcing wired to RowSamplingState"
+      },
+      {
+        "task": "grammar_constrained_json",
+        "prompt": "Return JSON matching a schema.",
+        "expected": "supported",
+        "passed": true,
+        "refused": false,
+        "error_type": null,
+        "message": null,
+        "evidence": "GrammarSession constructed for json_schema"
+      },
+      {
+        "task": "tool_call_constraint_required",
+        "prompt": "Call the search tool with query 'hipengine'.",
+        "expected": "refused",
+        "passed": true,
+        "refused": true,
+        "error_type": "NotImplementedError",
+        "message": "the NemoChonk path does not implement: tool-call constraints",
+        "evidence": null
+      },
+      {
+        "task": "tool_schema_rendering",
+        "prompt": "Use the search tool schema to answer.",
+        "expected": "supported",
+        "passed": true,
+        "refused": false,
+        "error_type": null,
+        "message": null,
+        "evidence": "AVAILABLE_TOOLS prompt rendered with tool schema"
+      }
+    ]
+  }
+}

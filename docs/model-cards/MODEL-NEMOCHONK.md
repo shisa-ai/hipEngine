@@ -403,14 +403,28 @@ libraries, 2026-12-18) against the pinned snapshot above:
 
 ### Measured throughput
 
-For current single-request rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements).
-With one resident slot the scheduler now processes up to 2,048 prompt tokens
-per chunk. With more slots it keeps 512-token chunks so requests can take turns.
+For current release-workload rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements)
+and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochonk-gfx1151/README.md).
+With one resident slot the scheduler processes up to 16,384 prompt tokens per
+chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
-The [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
-below times the whole request after load, not just decode. It uses the prompt
-`"The capital of France is"` and 24 greedy outputs, median of three runs.
-Acceptance on this one prompt does not predict mixed-batch speed.
+Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):
+
+| Workload | Rate |
+| --- | ---: |
+| Release workload, 512 input / 129 output | 1378.3 tok/s prefill, 44.6 tok/s decode |
+| 24-token bench prefill, 512 / 4096 / 16384 tokens | 1730.8 / 2378.4 / 2363.9 tok/s |
+| 24-token bench AR decode | 47.15 tok/s |
+| MTP depth 1 / 2 / 3 / adaptive | 61.16 / 62.19 / 61.14 / 61.90 tok/s |
+
+The [24-token benchmark](../../benchmarks/results/2026-12-21-nemochonk-gfx1151-bench.json)
+times the whole request after load, not just decode, with prompt
+`"The capital of France is"`, 24 greedy outputs and median of three runs. All
+MTP arms matched AR token IDs. The [production quality gate](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
+passed with ΔNLL +0.00393 nats/token and 16/16 retrieval.
+
+Historical 2026-12-19 [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
+for comparison:
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |

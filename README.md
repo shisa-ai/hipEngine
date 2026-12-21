@@ -4,9 +4,8 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.10.0.** Run Mistral 5 Nano (NemoChonk) with images and tools on Strix Halo,
-use Muse Glimmer 1.5, and process long prompts faster on selected Qwen and Gemma models.
-See the [release notes](CHANGELOG.md#v0100---2026-12-20) for scope and limitations.
+**Current release: v0.10.1.** Run Mistral 5 Nano (NemoChonk) much faster on Strix Halo, use split sparse decode on Qwen4, and get faster long-prompt prefill on Qwen3.6 and Ornith.
+See the [release notes](CHANGELOG.md#v0101---2026-12-21) for scope and limitations.
 
 ## Why use hipEngine?
 
@@ -138,7 +137,7 @@ using matched runs in the benchmark report, not adjacent columns.
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **613.5** | **13.9** | 36.7 (DFlash2) |
-| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **897.2** | **27.8** | 32.9 |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1378.3** | **44.6** | 61.9 |
 | Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1990.6** | **68.6** | 61.6 |
 | Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2031.7** | **68.5** | — |
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1818.6** | **60.8** | 68.3 |
