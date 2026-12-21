@@ -61,6 +61,7 @@ from hipengine.kernels.hip_gfx1100.sampling import (
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
     sample_topk_temperature_f32_rows_i32,
+    topk_sampler_scratch_bytes,
 )
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_f32_multi_row,
@@ -10853,6 +10854,12 @@ class Qwen35ParoResidentSession:
             if top_k > 0:
                 top_p_buf = self._native_sampler_cached_scalar(("top_p",), top_p, np.float32) if uses_probability_filter else None
                 min_p_buf = self._native_sampler_cached_scalar(("min_p",), min_p, np.float32) if uses_probability_filter else None
+                topk_scratch_bytes = topk_sampler_scratch_bytes(1, self.vocab_size, top_k)
+                topk_scratch = (
+                    self._native_sampler_buffer("_native_sampler_topk_scratch", topk_scratch_bytes)
+                    if topk_scratch_bytes > 0
+                    else None
+                )
                 sample_topk_temperature_f32_rows_i32(
                     logits_ptr,
                     temperature_buf.ptr,
@@ -10868,6 +10875,8 @@ class Qwen35ParoResidentSession:
                     min_ps_f32_ptr=None if min_p_buf is None else min_p_buf.ptr,
                     out_indices_i64_ptr=self.lm_out_index.ptr,
                     out_values_f32_ptr=self.lm_out_value.ptr,
+                    scratch_ptr=None if topk_scratch is None else topk_scratch.ptr,
+                    scratch_bytes=0 if topk_scratch is None else topk_scratch.nbytes,
                     step_index=state.step_index,
                     threads=128,
                     library=library,

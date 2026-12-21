@@ -41,6 +41,7 @@ from hipengine.kernels.hip_gfx1100.sampling import (
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
     sample_topk_temperature_f32_rows_i32,
+    topk_sampler_scratch_bytes,
 )
 
 
@@ -341,6 +342,12 @@ class NativeSamplerWorkspace:
                 if uses_filter
                 else None
             )
+            topk_scratch_bytes = topk_sampler_scratch_bytes(rows, self.vocab_size, top_k)
+            topk_scratch = (
+                self._buffer("topk_sampler_scratch", topk_scratch_bytes)
+                if topk_scratch_bytes > 0
+                else None
+            )
             sample_topk_temperature_f32_rows_i32(
                 logits_ptr,
                 temperatures.ptr,
@@ -356,6 +363,8 @@ class NativeSamplerWorkspace:
                 min_ps_f32_ptr=None if min_p_buf is None else min_p_buf.ptr,
                 out_indices_i64_ptr=committed_indices,
                 out_values_f32_ptr=committed_values,
+                scratch_ptr=None if topk_scratch is None else topk_scratch.ptr,
+                scratch_bytes=0 if topk_scratch is None else topk_scratch.nbytes,
                 step_index=step_index,
                 threads=128,
                 stream=stream,

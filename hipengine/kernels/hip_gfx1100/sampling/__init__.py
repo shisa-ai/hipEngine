@@ -12,6 +12,8 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
     sample_topk_temperature_f32_rows_i32,
+    topk_partition_blocks_per_row,
+    topk_sampler_scratch_bytes,
 )
 
 __all__ = [
@@ -26,4 +28,6 @@ __all__ = [
     "sample_temperature_top_logprobs_f32_rows_i32",
     "sample_top_p_temperature_f32_rows_i32",
     "sample_topk_temperature_f32_rows_i32",
+    "topk_partition_blocks_per_row",
+    "topk_sampler_scratch_bytes",
 ]

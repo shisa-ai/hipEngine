@@ -104,109 +104,31 @@ __device__ inline void write_sampler_commit(
   }
 }
 
-__device__ inline void write_sampler_top_logprob_empty(
-    int32_t* __restrict__ out_top_indices,
-    float* __restrict__ out_top_logprobs,
-    int64_t top_out_base,
-    int32_t top_logprobs) {
-  if (out_top_indices == nullptr || out_top_logprobs == nullptr) {
-    return;
-  }
-  for (int32_t pos = 0; pos < top_logprobs; ++pos) {
-    out_top_indices[top_out_base + pos] = -1;
-    out_top_logprobs[top_out_base + pos] = kNegInf;
-  }
-}
-
-__device__ inline void write_sampler_top_logprob_argmax(
-    int32_t* __restrict__ out_top_indices,
-    float* __restrict__ out_top_logprobs,
-    int64_t top_out_base,
-    int32_t top_logprobs,
-    int32_t index) {
-  if (out_top_indices == nullptr || out_top_logprobs == nullptr) {
-    return;
-  }
-  for (int32_t pos = 0; pos < top_logprobs; ++pos) {
-    out_top_indices[top_out_base + pos] = pos == 0 ? index : -1;
-    out_top_logprobs[top_out_base + pos] = pos == 0 ? 0.0f : kNegInf;
-  }
-}
-
-__global__ void sampler_topk_temperature_rows_i32_kernel(
-    const float* __restrict__ logits,
+__device__ inline void sampler_topk_finalize_row(
     const float* __restrict__ temperatures,
-    const uint64_t* __restrict__ row_seeds,
     const float* __restrict__ top_ps,
     const float* __restrict__ min_ps,
+    const uint64_t* __restrict__ row_seeds,
     int32_t* __restrict__ out_indices,
     float* __restrict__ out_logprobs,
     int32_t* __restrict__ out_top_indices,
     float* __restrict__ out_top_logprobs,
     int64_t* __restrict__ out_indices_i64_commit,
     float* __restrict__ out_values_f32_commit,
-    int64_t rows,
+    int64_t row,
     int64_t vocab_size,
     int32_t top_k,
-    uint64_t step_index) {
-  extern __shared__ unsigned char shared_raw[];
-  float* shared_values = reinterpret_cast<float*>(shared_raw);
-  int32_t* shared_indices = reinterpret_cast<int32_t*>(shared_values + static_cast<int64_t>(blockDim.x) * top_k);
-
-  const int tid = threadIdx.x;
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
-  if (row >= rows) {
-    return;
-  }
-  const int top_count = min(top_k, static_cast<int32_t>(vocab_size));
-  const int64_t logits_base = row * vocab_size;
-
-  float local_values[kMaxSamplerTopK];
-  int32_t local_indices[kMaxSamplerTopK];
-  for (int pos = 0; pos < kMaxSamplerTopK; ++pos) {
-    local_values[pos] = kNegInf;
-    local_indices[pos] = INT32_MAX;
-  }
-
-  auto consume_topk = [&](int64_t i, float value) {
-    if (isfinite(value)) {
-      insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_count);
-    }
-  };
-  scan_strided4(logits + logits_base, tid, vocab_size, blockDim.x, consume_topk);
-
-  for (int pos = 0; pos < top_count; ++pos) {
-    const int64_t off = static_cast<int64_t>(tid) * top_k + pos;
-    shared_values[off] = local_values[pos];
-    shared_indices[off] = local_indices[pos];
-  }
-  __syncthreads();
-
-  if (tid != 0) {
-    return;
-  }
-
-  float final_values[kMaxSamplerTopK];
-  int32_t final_indices[kMaxSamplerTopK];
+    uint64_t step_index,
+    const float* final_values,
+    const int32_t* final_indices) {
+  const int32_t top_count = min(top_k, static_cast<int32_t>(vocab_size));
+  const int64_t top_out_base = row * static_cast<int64_t>(top_k);
   float candidate_logprobs[kMaxSamplerTopK];
   float candidate_weights[kMaxSamplerTopK];
   for (int pos = 0; pos < kMaxSamplerTopK; ++pos) {
-    final_values[pos] = kNegInf;
-    final_indices[pos] = INT32_MAX;
     candidate_logprobs[pos] = kNegInf;
     candidate_weights[pos] = 0.0f;
   }
-
-  for (int thread = 0; thread < blockDim.x; ++thread) {
-    for (int pos = 0; pos < top_count; ++pos) {
-      const int64_t off = static_cast<int64_t>(thread) * top_k + pos;
-      if (shared_indices[off] != INT32_MAX) {
-        insert_topk_pair(shared_values[off], shared_indices[off], final_values, final_indices, top_count);
-      }
-    }
-  }
-
-  const int64_t top_out_base = row * static_cast<int64_t>(top_k);
   if (final_indices[0] == INT32_MAX) {
     out_indices[row] = -1;
     if (out_logprobs != nullptr) {
@@ -349,6 +271,347 @@ __global__ void sampler_topk_temperature_rows_i32_kernel(
       out_top_logprobs[top_out_base + pos] = valid ? candidate_logprobs[pos] : kNegInf;
     }
   }
+}
+
+__device__ inline void write_sampler_top_logprob_empty(
+    int32_t* __restrict__ out_top_indices,
+    float* __restrict__ out_top_logprobs,
+    int64_t top_out_base,
+    int32_t top_logprobs) {
+  if (out_top_indices == nullptr || out_top_logprobs == nullptr) {
+    return;
+  }
+  for (int32_t pos = 0; pos < top_logprobs; ++pos) {
+    out_top_indices[top_out_base + pos] = -1;
+    out_top_logprobs[top_out_base + pos] = kNegInf;
+  }
+}
+
+__device__ inline void write_sampler_top_logprob_argmax(
+    int32_t* __restrict__ out_top_indices,
+    float* __restrict__ out_top_logprobs,
+    int64_t top_out_base,
+    int32_t top_logprobs,
+    int32_t index) {
+  if (out_top_indices == nullptr || out_top_logprobs == nullptr) {
+    return;
+  }
+  for (int32_t pos = 0; pos < top_logprobs; ++pos) {
+    out_top_indices[top_out_base + pos] = pos == 0 ? index : -1;
+    out_top_logprobs[top_out_base + pos] = pos == 0 ? 0.0f : kNegInf;
+  }
+}
+
+constexpr int kTopkPass1Threads = 256;
+constexpr int kTopkLocalCapacity = 16;
+constexpr int kTopkMaxBlocksPerRow = 64;
+
+__global__ void sampler_topk_partition_rows_kernel(
+    const float* __restrict__ logits,
+    int64_t rows,
+    int64_t vocab_size,
+    int32_t top_k,
+    int32_t blocks_per_row,
+    float* __restrict__ part_values,
+    int32_t* __restrict__ part_indices) {
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.y);
+  const int block = static_cast<int>(blockIdx.x);
+  if (row >= rows || block >= blocks_per_row) {
+    return;
+  }
+  const int32_t top_count = min(top_k, static_cast<int32_t>(vocab_size));
+  const int64_t chunk = (vocab_size + blocks_per_row - 1) / blocks_per_row;
+  const int64_t begin = static_cast<int64_t>(block) * chunk;
+  const int64_t end = min(vocab_size, begin + chunk);
+  const int64_t logits_base = row * vocab_size;
+
+  float local_values[kTopkLocalCapacity];
+  int32_t local_indices[kTopkLocalCapacity];
+  for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+    local_values[pos] = kNegInf;
+    local_indices[pos] = INT32_MAX;
+  }
+  int slot = 0;
+  for (int64_t i = begin + tid; i < end; i += blockDim.x) {
+    const float value = logits[logits_base + i];
+    if (isfinite(value)) {
+      if (slot < kTopkLocalCapacity) {
+        local_values[slot] = value;
+        local_indices[slot] = static_cast<int32_t>(i);
+        ++slot;
+      }
+    }
+  }
+
+  __shared__ float warp_values[kTopkPass1Threads];
+  __shared__ int32_t warp_indices[kTopkPass1Threads];
+  __shared__ int32_t block_index;
+  const int lane = tid % warpSize;
+  const int warp = tid / warpSize;
+  const int num_warps = blockDim.x / warpSize;
+  const int64_t part_base =
+      (row * static_cast<int64_t>(blocks_per_row) + block) * static_cast<int64_t>(top_count);
+
+  for (int32_t k = 0; k < top_count; ++k) {
+    float best_v = kNegInf;
+    int32_t best_i = INT32_MAX;
+    for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+      if (better_pair_i32(local_values[pos], local_indices[pos], best_v, best_i)) {
+        best_v = local_values[pos];
+        best_i = local_indices[pos];
+      }
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+      const float other_v = __shfl_down_sync(0xffffffffULL, best_v, offset);
+      const int32_t other_i = __shfl_down_sync(0xffffffffULL, best_i, offset);
+      if (better_pair_i32(other_v, other_i, best_v, best_i)) {
+        best_v = other_v;
+        best_i = other_i;
+      }
+    }
+    if (lane == 0) {
+      warp_values[warp] = best_v;
+      warp_indices[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float merged_v = kNegInf;
+      int32_t merged_i = INT32_MAX;
+      for (int w = 0; w < num_warps; ++w) {
+        if (better_pair_i32(warp_values[w], warp_indices[w], merged_v, merged_i)) {
+          merged_v = warp_values[w];
+          merged_i = warp_indices[w];
+        }
+      }
+      block_index = merged_i;
+      part_values[part_base + k] = merged_v;
+      part_indices[part_base + k] = merged_i;
+    }
+    __syncthreads();
+    const int32_t winner_i = block_index;
+    if (winner_i != INT32_MAX) {
+      for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+        if (local_indices[pos] == winner_i) {
+          local_values[pos] = kNegInf;
+          local_indices[pos] = INT32_MAX;
+        }
+      }
+    }
+  }
+}
+
+__global__ void sampler_topk_merge_rows_kernel(
+    const float* __restrict__ part_values,
+    const int32_t* __restrict__ part_indices,
+    const float* __restrict__ temperatures,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ min_ps,
+    const uint64_t* __restrict__ row_seeds,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_logprobs,
+    int32_t* __restrict__ out_top_indices,
+    float* __restrict__ out_top_logprobs,
+    int64_t* __restrict__ out_indices_i64_commit,
+    float* __restrict__ out_values_f32_commit,
+    int64_t rows,
+    int64_t vocab_size,
+    int32_t top_k,
+    int32_t blocks_per_row,
+    uint64_t step_index) {
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int32_t top_count = min(top_k, static_cast<int32_t>(vocab_size));
+  const int candidate_count = blocks_per_row * top_count;
+  const int64_t part_base = row * static_cast<int64_t>(candidate_count);
+
+  float local_values[kTopkLocalCapacity];
+  int32_t local_indices[kTopkLocalCapacity];
+  for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+    local_values[pos] = kNegInf;
+    local_indices[pos] = INT32_MAX;
+  }
+  int slot = 0;
+  for (int pos = tid; pos < candidate_count; pos += blockDim.x) {
+    if (slot < kTopkLocalCapacity) {
+      local_values[slot] = part_values[part_base + pos];
+      local_indices[slot] = part_indices[part_base + pos];
+      ++slot;
+    }
+  }
+
+  __shared__ float warp_values[kTopkPass1Threads];
+  __shared__ int32_t warp_indices[kTopkPass1Threads];
+  __shared__ int32_t block_index;
+  __shared__ float final_values[kMaxSamplerTopK];
+  __shared__ int32_t final_indices[kMaxSamplerTopK];
+  const int lane = tid % warpSize;
+  const int warp = tid / warpSize;
+  const int num_warps = blockDim.x / warpSize;
+  if (tid == 0) {
+    for (int pos = 0; pos < kMaxSamplerTopK; ++pos) {
+      final_values[pos] = kNegInf;
+      final_indices[pos] = INT32_MAX;
+    }
+  }
+
+  for (int32_t k = 0; k < top_count; ++k) {
+    float best_v = kNegInf;
+    int32_t best_i = INT32_MAX;
+    for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+      if (better_pair_i32(local_values[pos], local_indices[pos], best_v, best_i)) {
+        best_v = local_values[pos];
+        best_i = local_indices[pos];
+      }
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+      const float other_v = __shfl_down_sync(0xffffffffULL, best_v, offset);
+      const int32_t other_i = __shfl_down_sync(0xffffffffULL, best_i, offset);
+      if (better_pair_i32(other_v, other_i, best_v, best_i)) {
+        best_v = other_v;
+        best_i = other_i;
+      }
+    }
+    if (lane == 0) {
+      warp_values[warp] = best_v;
+      warp_indices[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float merged_v = kNegInf;
+      int32_t merged_i = INT32_MAX;
+      for (int w = 0; w < num_warps; ++w) {
+        if (better_pair_i32(warp_values[w], warp_indices[w], merged_v, merged_i)) {
+          merged_v = warp_values[w];
+          merged_i = warp_indices[w];
+        }
+      }
+      block_index = merged_i;
+      final_values[k] = merged_v;
+      final_indices[k] = merged_i;
+    }
+    __syncthreads();
+    const int32_t winner_i = block_index;
+    if (winner_i != INT32_MAX) {
+      for (int pos = 0; pos < kTopkLocalCapacity; ++pos) {
+        if (local_indices[pos] == winner_i) {
+          local_values[pos] = kNegInf;
+          local_indices[pos] = INT32_MAX;
+        }
+      }
+    }
+  }
+
+  if (tid == 0) {
+    sampler_topk_finalize_row(
+        temperatures,
+        top_ps,
+        min_ps,
+        row_seeds,
+        out_indices,
+        out_logprobs,
+        out_top_indices,
+        out_top_logprobs,
+        out_indices_i64_commit,
+        out_values_f32_commit,
+        row,
+        vocab_size,
+        top_k,
+        step_index,
+        final_values,
+        final_indices);
+  }
+}
+
+__global__ void sampler_topk_temperature_rows_i32_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ temperatures,
+    const uint64_t* __restrict__ row_seeds,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ min_ps,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_logprobs,
+    int32_t* __restrict__ out_top_indices,
+    float* __restrict__ out_top_logprobs,
+    int64_t* __restrict__ out_indices_i64_commit,
+    float* __restrict__ out_values_f32_commit,
+    int64_t rows,
+    int64_t vocab_size,
+    int32_t top_k,
+    uint64_t step_index) {
+  extern __shared__ unsigned char shared_raw[];
+  float* shared_values = reinterpret_cast<float*>(shared_raw);
+  int32_t* shared_indices = reinterpret_cast<int32_t*>(shared_values + static_cast<int64_t>(blockDim.x) * top_k);
+
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int top_count = min(top_k, static_cast<int32_t>(vocab_size));
+  const int64_t logits_base = row * vocab_size;
+
+  float local_values[kMaxSamplerTopK];
+  int32_t local_indices[kMaxSamplerTopK];
+  for (int pos = 0; pos < kMaxSamplerTopK; ++pos) {
+    local_values[pos] = kNegInf;
+    local_indices[pos] = INT32_MAX;
+  }
+
+  auto consume_topk = [&](int64_t i, float value) {
+    if (isfinite(value)) {
+      insert_topk_pair(value, static_cast<int32_t>(i), local_values, local_indices, top_count);
+    }
+  };
+  scan_strided4(logits + logits_base, tid, vocab_size, blockDim.x, consume_topk);
+
+  for (int pos = 0; pos < top_count; ++pos) {
+    const int64_t off = static_cast<int64_t>(tid) * top_k + pos;
+    shared_values[off] = local_values[pos];
+    shared_indices[off] = local_indices[pos];
+  }
+  __syncthreads();
+
+  if (tid != 0) {
+    return;
+  }
+
+  float final_values[kMaxSamplerTopK];
+  int32_t final_indices[kMaxSamplerTopK];
+  for (int pos = 0; pos < kMaxSamplerTopK; ++pos) {
+    final_values[pos] = kNegInf;
+    final_indices[pos] = INT32_MAX;
+  }
+
+  for (int thread = 0; thread < blockDim.x; ++thread) {
+    for (int pos = 0; pos < top_count; ++pos) {
+      const int64_t off = static_cast<int64_t>(thread) * top_k + pos;
+      if (shared_indices[off] != INT32_MAX) {
+        insert_topk_pair(shared_values[off], shared_indices[off], final_values, final_indices, top_count);
+      }
+    }
+  }
+
+  sampler_topk_finalize_row(
+      temperatures,
+      top_ps,
+      min_ps,
+      row_seeds,
+      out_indices,
+      out_logprobs,
+      out_top_indices,
+      out_top_logprobs,
+      out_indices_i64_commit,
+      out_values_f32_commit,
+      row,
+      vocab_size,
+      top_k,
+      step_index,
+      final_values,
+      final_indices);
 }
 
 __global__ void sampler_temperature_rows_i32_kernel(
@@ -1771,9 +2034,12 @@ extern "C" int hipengine_sampler_topk_temperature_f32_rows_i32(
     float* out_top_logprobs,
     int64_t* out_indices_i64_commit,
     float* out_values_f32_commit,
+    float* topk_part_values,
+    int32_t* topk_part_indices,
     int64_t rows,
     int64_t vocab_size,
     int64_t top_k,
+    int64_t blocks_per_row,
     uint64_t step_index,
     int64_t threads,
     hipStream_t stream) {
@@ -1784,6 +2050,56 @@ extern "C" int hipengine_sampler_topk_temperature_f32_rows_i32(
       !valid_threads(threads)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  const int64_t top_count = top_k < vocab_size ? top_k : vocab_size;
+  const int64_t max_blocks = (vocab_size + (kTopkPass1Threads * kTopkLocalCapacity) - 1) /
+      (kTopkPass1Threads * kTopkLocalCapacity);
+  const bool use_multi_block = topk_part_values != nullptr && topk_part_indices != nullptr &&
+      blocks_per_row > 0 && blocks_per_row <= kTopkMaxBlocksPerRow && max_blocks <= kTopkMaxBlocksPerRow &&
+      blocks_per_row == max_blocks;
+  if (use_multi_block) {
+    hipLaunchKernelGGL(
+        sampler_topk_partition_rows_kernel,
+        dim3(static_cast<unsigned int>(blocks_per_row), static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(kTopkPass1Threads)),
+        0,
+        stream,
+        logits,
+        rows,
+        vocab_size,
+        static_cast<int32_t>(top_k),
+        static_cast<int32_t>(blocks_per_row),
+        topk_part_values,
+        topk_part_indices);
+    const int part_err = static_cast<int>(hipGetLastError());
+    if (part_err != static_cast<int>(hipSuccess)) {
+      return part_err;
+    }
+    hipLaunchKernelGGL(
+        sampler_topk_merge_rows_kernel,
+        dim3(static_cast<unsigned int>(rows)),
+        dim3(static_cast<unsigned int>(kTopkPass1Threads)),
+        0,
+        stream,
+        topk_part_values,
+        topk_part_indices,
+        temperatures,
+        top_ps,
+        min_ps,
+        row_seeds,
+        out_indices,
+        out_logprobs,
+        out_top_indices,
+        out_top_logprobs,
+        out_indices_i64_commit,
+        out_values_f32_commit,
+        rows,
+        vocab_size,
+        static_cast<int32_t>(top_k),
+        static_cast<int32_t>(blocks_per_row),
+        step_index);
+    return static_cast<int>(hipGetLastError());
+  }
+  (void)top_count;
   const unsigned int t = static_cast<unsigned int>(threads);
   const size_t smem = static_cast<size_t>(threads) * static_cast<size_t>(top_k) * (sizeof(float) + sizeof(int32_t));
   hipLaunchKernelGGL(

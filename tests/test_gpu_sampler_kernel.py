@@ -18,6 +18,7 @@ from hipengine.kernels.hip_gfx1100.sampling import (
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
     sample_topk_temperature_f32_rows_i32,
+    topk_sampler_scratch_bytes,
 )
 from hipengine.kernels.registry import resolve
 
@@ -160,6 +161,16 @@ def test_sampler_wrapper_validates_shapes_before_loading_hip() -> None:
         sample_topk_temperature_f32_rows_i32(0, 0, 0, 0, None, None, None, rows=1, vocab_size=16, top_k=4, threads=256)
     with pytest.raises(ValueError, match="step_index"):
         sample_topk_temperature_f32_rows_i32(0, 0, 0, 0, None, None, None, rows=1, vocab_size=16, top_k=4, step_index=-1)
+    with pytest.raises(ValueError, match="scratch_ptr"):
+        sample_topk_temperature_f32_rows_i32(
+            0, 0, 0, 0, None, None, None, rows=1, vocab_size=16, top_k=4,
+            scratch_ptr=1, scratch_bytes=topk_sampler_scratch_bytes(1, 16, 4),
+        )
+    with pytest.raises(ValueError, match="scratch_bytes"):
+        sample_topk_temperature_f32_rows_i32(
+            0, 0, 0, 0, None, None, None, rows=1, vocab_size=16, top_k=4,
+            scratch_ptr=8, scratch_bytes=topk_sampler_scratch_bytes(1, 16, 4) - 1,
+        )
 
 
 def test_native_sampler_route_falls_back_to_host_for_forced_tokens() -> None:
@@ -1884,3 +1895,101 @@ def test_topk_temperature_sampler_matches_cpu_reference_and_is_deterministic(
     finally:
         for buf in reversed(bufs):
             free(buf)
+
+@pytest.mark.skipif(not _has_gfx1100(), reason="gfx1100 HIP runtime not available")
+def test_topk_multiblock_matches_single_block_reference(hip_test_target_arch) -> None:
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.backends import hip_target_arch_environment
+    from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+
+    compiler_file = os.environ.get("HIPENGINE_COMPILER_VERSION_FILE")
+    compiler_version = pathlib.Path(compiler_file).read_text(encoding="utf-8") if compiler_file else None
+    with hip_target_arch_environment(hip_test_target_arch):
+        lib = build_sampler(load=True, compiler_version=compiler_version)
+
+    rng = np.random.default_rng(0xB10C)
+    for vocab_size in (257, 5000, 248320):
+        rows, top_k, step_index = 3, 16, 11
+        logits = (rng.standard_normal((rows, vocab_size), dtype=np.float32) * np.float32(1.5)).astype(np.float32)
+        logits[0, 3] = np.float32(10.0)
+        logits[0, 7] = np.float32(10.0)
+        logits[1, 20] = np.float32(6.0)
+        logits[2, 5] = np.float32(np.nan)
+        logits[2, 6] = np.float32(-np.inf)
+        temperatures = np.array([0.7, 1.0, 1.8], dtype=np.float32)
+        seeds = np.array([0x1234_5678, 0xCAFE_BABE, 0xDEAD_BEEF_1234], dtype=np.uint64)
+        top_ps = np.array([0.95, 0.8, 1.0], dtype=np.float32)
+        min_ps = np.array([0.0, 0.02, 0.0], dtype=np.float32)
+        scratch_bytes = topk_sampler_scratch_bytes(rows, vocab_size, top_k)
+        assert scratch_bytes > 0
+        bufs = []
+
+        def upload(array: np.ndarray):
+            arr = np.ascontiguousarray(array)
+            buf = malloc(max(arr.nbytes, 4))
+            bufs.append(buf)
+            copy_host_to_device(buf, host_array_ptr(arr), arr.nbytes)
+            return buf
+
+        def alloc(nbytes: int):
+            buf = malloc(max(nbytes, 4))
+            bufs.append(buf)
+            return buf
+
+        def download(buf, shape, dtype):
+            out = np.empty(shape, dtype=dtype)
+            copy_device_to_host(host_array_ptr(out), buf, out.nbytes)
+            return out
+
+        try:
+            logits_d = upload(logits)
+            temperatures_d = upload(temperatures)
+            seeds_d = upload(seeds)
+            top_ps_d = upload(top_ps)
+            min_ps_d = upload(min_ps)
+            scratch = alloc(scratch_bytes)
+            outputs = []
+            for use_scratch in (False, True):
+                selected_d = alloc(rows * np.dtype(np.int32).itemsize)
+                selected_logprobs_d = alloc(rows * np.dtype(np.float32).itemsize)
+                top_indices_d = alloc(rows * top_k * np.dtype(np.int32).itemsize)
+                top_logprobs_d = alloc(rows * top_k * np.dtype(np.float32).itemsize)
+                commit_indices_d = alloc(rows * np.dtype(np.int64).itemsize)
+                commit_values_d = alloc(rows * np.dtype(np.float32).itemsize)
+                sample_topk_temperature_f32_rows_i32(
+                    logits_d.ptr,
+                    temperatures_d.ptr,
+                    seeds_d.ptr,
+                    selected_d.ptr,
+                    selected_logprobs_d.ptr,
+                    top_indices_d.ptr,
+                    top_logprobs_d.ptr,
+                    rows,
+                    vocab_size,
+                    top_k,
+                    top_ps_f32_ptr=top_ps_d.ptr,
+                    min_ps_f32_ptr=min_ps_d.ptr,
+                    out_indices_i64_ptr=commit_indices_d.ptr,
+                    out_values_f32_ptr=commit_values_d.ptr,
+                    scratch_ptr=scratch.ptr if use_scratch else None,
+                    scratch_bytes=scratch_bytes if use_scratch else 0,
+                    step_index=step_index,
+                    threads=128,
+                    library=lib,
+                )
+                outputs.append((
+                    download(selected_d, (rows,), np.int32),
+                    download(selected_logprobs_d, (rows,), np.float32),
+                    download(top_indices_d, (rows, top_k), np.int32),
+                    download(top_logprobs_d, (rows, top_k), np.float32),
+                    download(commit_indices_d, (rows,), np.int64),
+                    download(commit_values_d, (rows,), np.float32),
+                ))
+            for single, multi in zip(outputs[0], outputs[1], strict=True):
+                if single.dtype.kind in {"i", "u"}:
+                    assert np.array_equal(single, multi)
+                else:
+                    np.testing.assert_allclose(single, multi, rtol=0, atol=0, equal_nan=True)
+        finally:
+            for buf in reversed(bufs):
+                free(buf)

@@ -599,6 +599,34 @@ def sample_temperature_top_logprobs_f32_rows_i32(
         runtime.check(int(err))
 
 
+_TOPK_PARTITION_THREADS = 256
+_TOPK_LOCAL_CAPACITY = 16
+_TOPK_MAX_BLOCKS_PER_ROW = 64
+
+
+def topk_partition_blocks_per_row(vocab_size: int) -> int:
+    """Blocks per row for the multi-block top-k path, or 0 for fallback."""
+    if int(vocab_size) <= 0:
+        return 0
+    blocks = (int(vocab_size) + _TOPK_PARTITION_THREADS * _TOPK_LOCAL_CAPACITY - 1) // (
+        _TOPK_PARTITION_THREADS * _TOPK_LOCAL_CAPACITY
+    )
+    return blocks if 0 < blocks <= _TOPK_MAX_BLOCKS_PER_ROW else 0
+
+
+def topk_sampler_scratch_bytes(rows: int, vocab_size: int, top_k: int) -> int:
+    """Caller-owned scratch bytes for multi-block top-k; 0 means fallback."""
+    _check_rows_vocab(rows, vocab_size)
+    _check_topk(top_k)
+    if int(rows) > 65535:
+        return 0
+    blocks = topk_partition_blocks_per_row(vocab_size)
+    if blocks == 0:
+        return 0
+    top_count = min(int(top_k), int(vocab_size))
+    return int(rows) * blocks * top_count * (ctypes.sizeof(ctypes.c_float) + ctypes.sizeof(ctypes.c_int32))
+
+
 def sample_topk_temperature_f32_rows_i32(
     logits_f32_ptr: int,
     temperatures_f32_ptr: int,
@@ -615,6 +643,8 @@ def sample_topk_temperature_f32_rows_i32(
     min_ps_f32_ptr: int | None = None,
     out_indices_i64_ptr: int | None = None,
     out_values_f32_ptr: int | None = None,
+    scratch_ptr: int | None = None,
+    scratch_bytes: int = 0,
     step_index: int = 0,
     threads: int = 128,
     stream: int = 0,
@@ -635,6 +665,10 @@ def sample_topk_temperature_f32_rows_i32(
     - ``out_logprobs_f32[rows]`` receives selected logprobs when non-null.
     - ``out_top_indices_i32[rows, top_k]`` receives sorted candidate ids when non-null.
     - ``out_top_logprobs_f32[rows, top_k]`` receives candidate logprobs when non-null.
+
+    When ``scratch_ptr`` is supplied and ``topk_sampler_scratch_bytes`` is nonzero,
+    a multi-block partition/merge kernel pair extracts the same exact top-k
+    order across the vocabulary; otherwise the single-block kernel runs.
     """
 
     _check_rows_vocab(rows, vocab_size)
@@ -642,6 +676,19 @@ def sample_topk_temperature_f32_rows_i32(
     _check_threads(threads)
     if step_index < 0:
         raise ValueError("step_index must be non-negative")
+    required_scratch = topk_sampler_scratch_bytes(rows, vocab_size, top_k)
+    blocks_per_row = topk_partition_blocks_per_row(vocab_size) if required_scratch > 0 else 0
+    part_values_ptr: int | None = None
+    part_indices_ptr: int | None = None
+    if scratch_ptr is not None and required_scratch > 0:
+        if int(scratch_ptr) == 0 or int(scratch_ptr) % 8 != 0:
+            raise ValueError("scratch_ptr must be a nonzero 8-byte-aligned device pointer")
+        if int(scratch_bytes) < required_scratch:
+            raise ValueError("scratch_bytes is too small for top-k partition scratch")
+        top_count = min(int(top_k), int(vocab_size))
+        part_bytes = int(rows) * blocks_per_row * top_count * ctypes.sizeof(ctypes.c_float)
+        part_values_ptr = int(scratch_ptr)
+        part_indices_ptr = int(scratch_ptr) + part_bytes
     library = library or build_sampler(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_TOPK_TEMPERATURE)
@@ -657,9 +704,12 @@ def sample_topk_temperature_f32_rows_i32(
         ctypes.c_void_p,  # out top logprobs f32 (nullable)
         ctypes.c_void_p,  # out selected indices i64 commit (nullable)
         ctypes.c_void_p,  # out selected logits f32 commit (nullable)
+        ctypes.c_void_p,  # topk partition values f32 scratch (nullable)
+        ctypes.c_void_p,  # topk partition indices i32 scratch (nullable)
         ctypes.c_int64,   # rows
         ctypes.c_int64,   # vocab size
         ctypes.c_int64,   # top k
+        ctypes.c_int64,   # blocks per row (0 disables multi-block)
         ctypes.c_uint64,  # step index
         ctypes.c_int64,   # threads
         ctypes.c_void_p,  # stream
@@ -677,9 +727,12 @@ def sample_topk_temperature_f32_rows_i32(
         ctypes.c_void_p(out_top_logprobs_f32_ptr) if out_top_logprobs_f32_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(out_indices_i64_ptr) if out_indices_i64_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(out_values_f32_ptr) if out_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(part_values_ptr) if part_values_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(part_indices_ptr) if part_indices_ptr is not None else ctypes.c_void_p(),
         ctypes.c_int64(rows),
         ctypes.c_int64(vocab_size),
         ctypes.c_int64(top_k),
+        ctypes.c_int64(blocks_per_row),
         ctypes.c_uint64(step_index),
         ctypes.c_int64(threads),
         ctypes.c_void_p(stream),
