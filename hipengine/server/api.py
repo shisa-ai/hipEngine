@@ -17710,6 +17710,10 @@ def _reasoning_initially_open_for_prompt(
 ) -> bool:
     target = _model_chat_protocol_target(engine)
     parser = getattr(target, "chat_reasoning_parser", None)
+    source_text = getattr(prompt, "source_text", None)
+    if isinstance(source_text, str):
+        # Prepared prompts carry the exact rendered text; no decode needed.
+        prompt = source_text
     if not isinstance(prompt, str):
         ids_detector = getattr(parser, "initially_open_ids", None)
         if callable(ids_detector):

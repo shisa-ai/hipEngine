@@ -109,3 +109,24 @@ def test_task_gate_rejects_truncation_even_with_http_success(tmp_path, monkeypat
     report = json.loads(path.read_text())
     assert report['truncated_count'] == report['error_count'] == 0
     assert report['review']['status'] == 'pending'
+
+
+def test_task_gate_merges_and_records_request_controls(tmp_path, monkeypatch):
+    sent = []
+
+    def post(self, url, *, json):
+        sent.append(json)
+        return httpx.Response(200, json={'choices': [{
+            'finish_reason': 'stop', 'message': {'content': 'answer'}}]})
+
+    monkeypatch.setattr(httpx.Client, 'post', post)
+    path = tmp_path / 'report.json'
+    args = ['--output', str(path), '--ids', 'code_merge_intervals',
+            '--request-json', '{"enable_thinking": false}']
+    assert task_gate(args) == 0
+    assert sent[0]['enable_thinking'] is False
+    assert json.loads(path.read_text())['request_extra'] == {'enable_thinking': False}
+    # Without the option the request carries no reasoning control.
+    assert task_gate(['--output', str(path), '--ids', 'code_merge_intervals']) == 0
+    assert 'enable_thinking' not in sent[-1]
+    assert json.loads(path.read_text())['request_extra'] == {}

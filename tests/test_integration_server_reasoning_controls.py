@@ -697,3 +697,63 @@ def test_agreeing_budget_synonyms_and_distinct_budget_kinds_are_accepted():
     )
     assert response.status_code == 200, response.text
     assert _sampling(engine).thinking_hard_token_cap == 96
+
+
+_QWEN36_OPEN_THINK_TEMPLATE = """\
+{%- for message in messages %}<|im_start|>{{ message['role'] }}
+{{ message['content'] }}<|im_end|>
+{% endfor %}<|im_start|>assistant
+{% if enable_thinking is defined and enable_thinking is false %}<think>
+
+</think>
+
+{% else %}<think>
+{% endif %}"""
+
+
+def _qwen36_target():
+    target = object.__new__(Qwen35GGUFBringupGenerator)
+    target.tokenizer = SimpleNamespace(chat_template=_QWEN36_OPEN_THINK_TEMPLATE)
+    return target
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_template_opened_think_block_is_split_into_reasoning(stream):
+    # The embedded template ends the prompt with "<think>\n", so the
+    # completion starts inside the block and never emits the opening tag.
+    target = _qwen36_target()
+    engine = RecordingEngine(target, reply="Canberra is the capital.</think>\n\nCanberra.")
+    config = ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    body = {"model": "fake-model", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "capital of Australia?"}]}
+    if stream:
+        body.update(stream=True, stream_options={"include_usage": True})
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think>\n")
+    if stream:
+        events = _stream_events(response)
+        reasoning = "".join(
+            (e["choices"][0]["delta"].get("reasoning_content") or "") for e in events if e.get("choices")
+        )
+        content = "".join(
+            (e["choices"][0]["delta"].get("content") or "") for e in events if e.get("choices")
+        )
+    else:
+        message = response.json()["choices"][0]["message"]
+        reasoning, content = message.get("reasoning_content") or "", message.get("content") or ""
+    assert reasoning.strip() == "Canberra is the capital."
+    assert content.strip() == "Canberra."
+
+
+def test_template_closed_think_block_leaves_content_alone():
+    target = _qwen36_target()
+    engine = RecordingEngine(target, reply="Canberra.")
+    engine_, response = _post(target, {"enable_thinking": False})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine_).endswith("</think>\n\n")
+    message = response.json()["choices"][0]["message"]
+    assert message["content"] == "answer"
+    assert not message.get("reasoning_content")

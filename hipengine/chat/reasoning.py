@@ -501,7 +501,31 @@ def template_reasoning_spec(template: str | None) -> ReasoningControlSpec | None
     return probe_template_reasoning_spec(template, parse_template_reasoning_spec(template))
 
 
+class ChatMLThinkReasoningParser:
+    """Reasoning state for ChatML templates whose prompt may open ``<think>``.
+
+    Qwen3.x embedded templates end the generation prompt with ``<think>\n``
+    when reasoning is on, so the completion starts inside the block and never
+    emits the opening tag. The server asks this parser whether the prompt's
+    last assistant turn left a block open.
+    """
+
+    def __init__(self, decode: Any | None = None) -> None:
+        self._decode = decode
+
+    def initially_open(self, prompt: Any) -> bool:
+        text = str(getattr(prompt, "source_text", prompt))
+        assistant = text.rsplit("<|im_start|>assistant", 1)[-1]
+        return assistant.rfind("<think>") > assistant.rfind("</think>")
+
+    def initially_open_ids(self, ids: Iterable[int]) -> bool:
+        if self._decode is None:
+            return False
+        return self.initially_open(self._decode(tuple(int(token) for token in ids)))
+
+
 __all__ = [
+    "ChatMLThinkReasoningParser",
     "REASONING_OFF_VALUES",
     "ReasoningControlError",
     "ReasoningControlSpec",

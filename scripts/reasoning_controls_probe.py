@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Live reasoning-control probe against any OpenAI-compatible chat server.
 
-Sends one small battery (fact, arithmetic, code, tool call, multi-turn with
-prior reasoning) under each reasoning control and records what the model
+Sends one small battery (fact, arithmetic, code, tool call, JSON schema,
+guided choice, multi-turn with prior reasoning) under each reasoning control
+and records what the model
 actually did: HTTP status and error field, completion and reasoning size,
 whether the answer is right, whether the tool was called, and latency.
 
@@ -49,6 +50,17 @@ _WEATHER_TOOL = {
     },
 }
 
+def _json_capital(content: str) -> str | None:
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return str(value.get("capital", "")).strip().lower() if isinstance(value, dict) else None
+
+
 BATTERY: dict[str, dict[str, Any]] = {
     "fact": {
         "messages": [{"role": "user", "content": "What is the capital of Australia? Answer in one sentence."}],
@@ -69,6 +81,25 @@ BATTERY: dict[str, dict[str, Any]] = {
             call.get("name") == "get_weather" and "osaka" in str(call.get("arguments", "")).lower()
             for call in calls
         ),
+    },
+    # Constrained output: the reasoning phase must close before the
+    # constrained answer (grammar models) or the instructions must still
+    # reach the prompt (prompt-only models).
+    "json": {
+        "messages": [{"role": "user", "content": "Give the capital of Japan and its population in millions as JSON."}],
+        "request": {"response_format": {"type": "json_schema", "json_schema": {
+            "name": "city", "schema": {
+                "type": "object",
+                "properties": {"capital": {"type": "string"}, "population_millions": {"type": "number"}},
+                "required": ["capital", "population_millions"],
+            },
+        }}},
+        "expect": lambda content, calls: _json_capital(content) == "tokyo",
+    },
+    "choice": {
+        "messages": [{"role": "user", "content": "Is 91 a prime number? Answer yes or no."}],
+        "request": {"guided_choice": ["yes", "no"]},
+        "expect": lambda content, calls: content.strip().lower() == "no",
     },
     "multiturn": {
         "messages": [
@@ -194,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             if "tools" in case:
                 body["tools"] = case["tools"]
+            body.update(case.get("request", {}))
             row = _row(control, prompt, *_post(url, body, args.timeout))
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
