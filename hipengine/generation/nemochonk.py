@@ -298,9 +298,10 @@ class NemochonkGenerator:
     # expert weight reads, grouping and matrix-core launches; concurrent fair
     # serving keeps the 512-token chunk that matches the prior production path.
     # LLM applies the single-request override only when resident capacity is
-    # one.
+    # one. 16384 matches the 32 MiB decoded KV window and the 32K context
+    # workspace; larger single requests still split at the runner max_tokens.
     engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
-    single_request_max_prefill_chunk_tokens = 4096
+    single_request_max_prefill_chunk_tokens = 16384
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
     vision_media_input = "items"

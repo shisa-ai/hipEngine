@@ -1250,14 +1250,14 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
         assert generator.engine_loop_config_defaults == {
             "max_prefill_chunk_tokens": 512
         }
-        assert generator.single_request_max_prefill_chunk_tokens == 4096
+        assert generator.single_request_max_prefill_chunk_tokens == 16384
         base = EngineLoopConfig()
         concurrent = _engine_loop_config_with_generator_defaults(base, generator)
         assert concurrent.max_prefill_chunk_tokens == 512
         single = _apply_single_request_prefill_chunk_default(
             concurrent, generator, resident_capacity=1
         )
-        assert single.max_prefill_chunk_tokens == 4096
+        assert single.max_prefill_chunk_tokens == 16384
         assert (
             _apply_single_request_prefill_chunk_default(
                 concurrent, generator, resident_capacity=2
