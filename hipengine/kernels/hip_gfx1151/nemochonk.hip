@@ -689,17 +689,29 @@ __global__ void nemochonk_copy_rows_bf16_kernel(const uint16_t* src, int64_t src
 // GDP mixer
 // ---------------------------------------------------------------------------
 
+// Token-chunked causal depthwise convolution. Each block covers one channel
+// tile and a token slice with a kernel_size-1 halo, so the token dimension
+// spreads across blocks instead of serializing per channel.
 __global__ void nemochonk_gdp_conv_bf16_kernel(const uint16_t* mixed, const uint16_t* conv_weight,
                                                uint16_t* history, uint16_t* out, int tokens, int conv_dim,
                                                int kernel_size, int mixed_stride,
-                                               uint16_t* history_snapshots, int snapshot_tokens) {
+                                               uint16_t* history_snapshots, int snapshot_tokens,
+                                               int chunk_tokens) {
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= conv_dim) return;
+  const int t0 = static_cast<int>(blockIdx.y) * chunk_tokens;
+  if (t0 >= tokens) return;
+  const int t1 = min(tokens, t0 + chunk_tokens);
   float window[NEMO_CONV_MAX_KERNEL];
   float wgt[NEMO_CONV_MAX_KERNEL];
-  for (int j = 0; j < kernel_size - 1; ++j) window[j] = bf16_to_f32(history[static_cast<int64_t>(j) * conv_dim + d]);
+  for (int j = 0; j < kernel_size - 1; ++j) {
+    const int p = t0 - (kernel_size - 1) + j;
+    window[j] = bf16_to_f32(
+        p >= 0 ? mixed[static_cast<int64_t>(p) * mixed_stride + d]
+               : history[static_cast<int64_t>(j) * conv_dim + d]);
+  }
   for (int k = 0; k < kernel_size; ++k) wgt[k] = bf16_to_f32(conv_weight[static_cast<int64_t>(d) * kernel_size + k]);
-  for (int t = 0; t < tokens; ++t) {
+  for (int t = t0; t < t1; ++t) {
     window[kernel_size - 1] = bf16_to_f32(mixed[static_cast<int64_t>(t) * mixed_stride + d]);
     float raw = 0.0f;
     for (int k = 0; k < kernel_size; ++k) raw += window[k] * wgt[k];
@@ -713,8 +725,10 @@ __global__ void nemochonk_gdp_conv_bf16_kernel(const uint16_t* mixed, const uint
       }
     }
   }
-  for (int j = 0; j < kernel_size - 1; ++j) {
-    history[static_cast<int64_t>(j) * conv_dim + d] = f32_to_bf16(window[j]);
+  if (t1 == tokens) {
+    for (int j = 0; j < kernel_size - 1; ++j) {
+      history[static_cast<int64_t>(j) * conv_dim + d] = f32_to_bf16(window[j]);
+    }
   }
 }
 
@@ -952,7 +966,10 @@ __device__ inline float4 gdp_rs_scale4(float4 v, float s) {
 }
 
 __device__ inline float gdp_rs_dot4(float4 a, float4 b) {
-  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  float acc = a.x * b.x;
+  acc = fmaf(a.y, b.y, acc);
+  acc = fmaf(a.z, b.z, acc);
+  return fmaf(a.w, b.w, acc);
 }
 
 __device__ inline float4 gdp_rs_load_bf16x4(const uint16_t* p) {
@@ -1152,10 +1169,10 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
         const float delta = (value - mem) * s_beta[lds][tl][h];
 #pragma unroll
         for (int i = 0; i < kVec; ++i) {
-          s[i].x += delta * kc[i].x;
-          s[i].y += delta * kc[i].y;
-          s[i].z += delta * kc[i].z;
-          s[i].w += delta * kc[i].w;
+          s[i].x = fmaf(delta, kc[i].x, s[i].x);
+          s[i].y = fmaf(delta, kc[i].y, s[i].y);
+          s[i].z = fmaf(delta, kc[i].z, s[i].z);
+          s[i].w = fmaf(delta, kc[i].w, s[i].w);
         }
       }
       const float4* q4 = s_qk[lds][tl][0];
@@ -4975,8 +4992,14 @@ extern "C" int hipengine_nemochonk_gdp_conv_bf16(const uint16_t* mixed, const ui
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int blocks = (conv_dim + NEMO_BLOCK - 1) / NEMO_BLOCK;
-  NEMO_LAUNCH_1D(nemochonk_gdp_conv_bf16_kernel, blocks, NEMO_BLOCK, mixed, conv_weight, history, out, tokens,
-                 conv_dim, kernel_size, mixed_stride, history_snapshots, snapshot_tokens);
+  const int chunk_tokens = 256;
+  const int chunks = (tokens + chunk_tokens - 1) / chunk_tokens;
+  hipLaunchKernelGGL(nemochonk_gdp_conv_bf16_kernel,
+                     dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(chunks), 1),
+                     dim3(NEMO_BLOCK, 1, 1), 0, stream, mixed, conv_weight, history, out, tokens,
+                     conv_dim, kernel_size, mixed_stride, history_snapshots, snapshot_tokens,
+                     chunk_tokens);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_gdp_recurrence_bf16(
