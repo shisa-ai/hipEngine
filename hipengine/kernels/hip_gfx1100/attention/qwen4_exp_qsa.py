@@ -1195,6 +1195,46 @@ def qwen4_exp_qsa_pool_norm_rope_f32(
     )
 
 
+_ARGS_SCORE_H4_D128_REG = (
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int64, ctypes.c_int64,
+    ctypes.c_void_p,
+)
+
+
+def qwen4_exp_qsa_score_h4_d128_reg_f32(
+    queries_ptr: int,
+    pooled_keys_ptr: int,
+    scores_ptr: int,
+    query_count: int,
+    blocks: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Register-resident exact QSA block scores for 1-4 query rows.
+
+    Four index heads of 128 dimensions with one to four queries run an
+    eight-block-per-warp register-resident kernel; each score keeps the parent's
+    sequential per-head dot order and head-tree sum, so outputs are bit-identical
+    to :func:`qwen4_exp_qsa_score_f32` with ``parent=True``.
+    """
+
+    if not 1 <= query_count <= 4 or blocks <= 0:
+        raise ValueError("query_count must be 1..4 and blocks must be positive")
+    library = library or build_qwen4_exp_qsa(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library,
+        "hipengine_qwen4_exp_qsa_score_h4_d128_reg_f32",
+        _ARGS_SCORE_H4_D128_REG,
+        ctypes.c_int,
+    )
+    _check_launch(runtime, fn(
+        queries_ptr, pooled_keys_ptr, scores_ptr, query_count, blocks, stream))
+
+
 def qwen4_exp_qsa_score_f32(
     queries_ptr: int,
     pooled_keys_ptr: int,
@@ -1211,9 +1251,10 @@ def qwen4_exp_qsa_score_f32(
 ) -> None:
     """Compute ReLU-per-index-head QSA block scores.
 
-    Four heads of 128 dimensions with at least 16 queries run the tiled
-    kernel, which is bit-identical to the pair-per-workgroup parent;
-    ``parent=True`` launches the parent on any geometry for parity tests.
+    Four heads of 128 dimensions with one to four queries run the
+    register-resident rows kernel and at least 16 queries run the tiled kernel,
+    both bit-identical to the pair-per-workgroup parent; ``parent=True``
+    launches the parent on any geometry for parity tests.
     """
 
     if query_count <= 0 or blocks <= 0 or heads <= 0 or index_dim <= 0:
@@ -1702,6 +1743,7 @@ __all__ = [
     "qwen4_exp_qsa_norm_mrope_rows_f32",
     "qwen4_exp_qsa_pool_norm_rope_f32",
     "qwen4_exp_qsa_score_f32",
+    "qwen4_exp_qsa_score_h4_d128_reg_f32",
     "qwen4_exp_qsa_score_rows_f32",
     "qwen4_exp_qsa_score_rows_wmma_f16_f32",
     "qwen4_exp_qsa_gate_context_strided_f32",

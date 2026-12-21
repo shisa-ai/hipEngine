@@ -1436,6 +1436,77 @@ __global__ __launch_bounds__(256) void qsa_score_h4_d128_tiled_f32_kernel(
   scores[query * blocks + block] = lane0 * rsqrtf(static_cast<float>(kDim));
 }
 
+// Eight-block-per-warp register-resident sibling of qsa_score_f32_kernel for
+// four index heads of 128 dimensions and one to four query rows. Each lane owns
+// one (block, head) pair, so all 32 lanes are active; a warp covers eight pooled
+// key blocks. The query and key tiles are staged once per CTA in padded LDS.
+// Each head's dot product keeps the parent's sequential dimension order and the
+// head sum keeps the parent's tree order ((h0+h2)+(h1+h3)) through two
+// shuffles, so scores are bit-identical to the parent.
+template <int NQ>
+__global__ __launch_bounds__(128) void qsa_score_h4_d128_reg_rows_f32_kernel(
+    const float* __restrict__ queries,
+    const float* __restrict__ pooled_keys,
+    float* __restrict__ scores,
+    int64_t blocks) {
+  constexpr int kHeads = 4;
+  constexpr int kDim = 128;
+  constexpr int kHeadStride = kDim + 1;
+  constexpr int kQueryWidth = kHeads * kHeadStride;
+  constexpr int kWarps = 4;
+  constexpr int kBlocksPerWarp = 8;
+  constexpr int kBlocksPerCta = kWarps * kBlocksPerWarp;
+  __shared__ float query_tile[NQ * kQueryWidth];
+  __shared__ float key_tile[kBlocksPerCta * kHeadStride];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int local_block = lane >> 2;
+  const int head = lane & 3;
+  for (int index = tid; index < NQ * kHeads * kDim; index += 128) {
+    const int query = index / (kHeads * kDim);
+    const int within = index % (kHeads * kDim);
+    const int q_head = within / kDim;
+    const int dimension = within % kDim;
+    query_tile[query * kQueryWidth + q_head * kHeadStride + dimension] =
+        queries[index];
+  }
+  const int64_t block_base = static_cast<int64_t>(blockIdx.x) * kBlocksPerCta;
+  for (int index = tid; index < kBlocksPerCta * kDim; index += 128) {
+    const int block_in_cta = index / kDim;
+    const int64_t block = block_base + block_in_cta;
+    key_tile[block_in_cta * kHeadStride + index % kDim] = block < blocks
+        ? pooled_keys[block * kDim + index % kDim] : 0.0f;
+  }
+  __syncthreads();
+  const int64_t block = block_base + warp * kBlocksPerWarp + local_block;
+  const float* k = key_tile + (warp * kBlocksPerWarp + local_block) * kHeadStride;
+  float acc[NQ];
+#pragma unroll
+  for (int query = 0; query < NQ; ++query) {
+    acc[query] = 0.0f;
+  }
+  if (block < blocks) {
+    for (int dimension = 0; dimension < kDim; ++dimension) {
+      const float key = k[dimension];
+#pragma unroll
+      for (int query = 0; query < NQ; ++query) {
+        const float q = query_tile[query * kQueryWidth + head * kHeadStride + dimension];
+        acc[query] += q * key;
+      }
+    }
+  }
+#pragma unroll
+  for (int query = 0; query < NQ; ++query) {
+    const float value = fmaxf(acc[query], 0.0f);
+    const float pair = value + __shfl_xor_sync(0xffffffffULL, value, 2);
+    const float total = pair + __shfl_xor_sync(0xffffffffULL, pair, 1);
+    if (head == 0 && block < blocks) {
+      scores[query * blocks + block] = total * rsqrtf(static_cast<float>(kDim));
+    }
+  }
+}
+
 // Prefill sibling of qsa_score_h4_d128_tiled_f32_kernel. A workgroup owns 16
 // query rows, stages them once and walks the key blocks in tiles of 16, so a
 // query row is read from global memory once instead of once per key tile.
@@ -2851,6 +2922,45 @@ extern "C" int hipengine_qwen4_exp_qsa_pool_norm_rope_f32(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hipengine_qwen4_exp_qsa_score_h4_d128_reg_f32(
+    const void* queries,
+    const void* pooled_keys,
+    void* scores,
+    int64_t query_count,
+    int64_t blocks,
+    hipStream_t stream) {
+  if (!queries || !pooled_keys || !scores || query_count <= 0 ||
+      query_count > 4 || blocks <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const uint32_t grid = static_cast<uint32_t>((blocks + 31) / 32);
+  switch (query_count) {
+    case 1:
+      hipLaunchKernelGGL((qsa_score_h4_d128_reg_rows_f32_kernel<1>), dim3(grid), dim3(128), 0, stream,
+          static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+          static_cast<float*>(scores), blocks);
+      break;
+    case 2:
+      hipLaunchKernelGGL((qsa_score_h4_d128_reg_rows_f32_kernel<2>), dim3(grid), dim3(128), 0, stream,
+          static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+          static_cast<float*>(scores), blocks);
+      break;
+    case 3:
+      hipLaunchKernelGGL((qsa_score_h4_d128_reg_rows_f32_kernel<3>), dim3(grid), dim3(128), 0, stream,
+          static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+          static_cast<float*>(scores), blocks);
+      break;
+    case 4:
+      hipLaunchKernelGGL((qsa_score_h4_d128_reg_rows_f32_kernel<4>), dim3(grid), dim3(128), 0, stream,
+          static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
+          static_cast<float*>(scores), blocks);
+      break;
+    default:
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int hipengine_qwen4_exp_qsa_score_f32(
     const void* queries,
     const void* pooled_keys,
@@ -2863,6 +2973,10 @@ extern "C" int hipengine_qwen4_exp_qsa_score_f32(
   if (!queries || !pooled_keys || !scores || query_count <= 0 || blocks <= 0 ||
       heads <= 0 || index_dim <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (heads == 4 && index_dim == 128 && query_count <= 4) {
+    return hipengine_qwen4_exp_qsa_score_h4_d128_reg_f32(
+        queries, pooled_keys, scores, query_count, blocks, stream);
   }
   if (heads == 4 && index_dim == 128 && query_count >= 16) {
     hipLaunchKernelGGL(
