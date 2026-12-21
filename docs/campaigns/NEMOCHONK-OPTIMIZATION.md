@@ -41,7 +41,7 @@ until its acceptance evidence is recorded.
 
 | Item | Status | Next checkpoint |
 | --- | --- | --- |
-| Phase 0 baseline freeze | open | Fresh baseline bench + model-quality gate on current `main` |
+| Phase 0 baseline freeze | partial | Clean-tree model-quality gate PASS (`2026-12-21`); fresh baseline bench + 18-prompt task battery remain |
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk landed default-on; add Q8_G64 router/indexer/target head and full operator rows |
 | P0-2 low-traffic heads | partial | Q4 G32 draft head landed default-on; exact target-screen reduction remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget landed default-on; calibrated cost gate, tree masks and admission evidence remain |

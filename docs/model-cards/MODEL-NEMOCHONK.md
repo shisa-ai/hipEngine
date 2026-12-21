@@ -637,9 +637,11 @@ elementwise/normalization glue.
   tokens, 16/16 retrieval on both arms, and historical named refusals for the
   structured-output/tool-schema probes; constrained JSON, guided formats and
   Mistral tool calls are now implemented and real-checkpoint qualified above.
-  The current combined stack quality/retrieval rerun passed with combined
-  ΔNLL -0.00176 over 3,267 tokens, category deltas within limits, 16/16
-  retrieval on both arms and 0.9783 top-1 agreement (diagnostic).
+  The current combined stack quality/retrieval rerun
+  (`benchmarks/results/2026-12-21-nemochonk-quality-gate.json`) passed with
+  combined ΔNLL +0.00474 over 3,267 tokens, category deltas within limits,
+  16/16 retrieval on both arms, 0.9584 top-1 agreement (diagnostic), and all
+  structured-output/tool-schema request/render wiring probes passing.
   No installed llama.cpp, Gufo or vLLM engine
   supports the snapshot on this host, so the measured throughput numbers above
   are a hipEngine bring-up baseline, not a published cross-engine result.
