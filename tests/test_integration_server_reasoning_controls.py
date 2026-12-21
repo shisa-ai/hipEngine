@@ -830,12 +830,8 @@ def test_json_forcing_starts_after_template_opened_reasoning(make_target, captur
     sampling = _sampling(engine)
     assert sampling.json_object_close_forcing is True
     assert sampling.thinking_close_token_ids == (1, 2, 3)
-    if make_target is _qwen36_target:
-        # Binary template: the phase tracker caps at the generation budget.
-        assert sampling.thinking_hard_token_cap == 400 - 3
-    else:
-        # Effort-scale template: the default level's budget tracks the phase.
-        assert sampling.thinking_hard_token_cap is not None
+    # The default reasoning budget tracks the phase.
+    assert sampling.thinking_hard_token_cap is not None
     # Reasoning off: the answer starts at token 0 and needs no tracker.
     engine, response = _post(
         make_target(), {"response_format": _JSON_FORMAT, "max_tokens": 400, "enable_thinking": False}
@@ -936,6 +932,16 @@ def test_omission_gets_the_default_level_host_budget():
     for name in ("thinking_close_token_ids", "thinking_hard_token_cap", "thinking_soft_close_window"):
         assert getattr(omitted, name) == getattr(explicit, name), name
     assert omitted.thinking_hard_token_cap is not None
-    # A binary template has no level, so omission stays budget-free.
-    _engine, _ = _post(_qwen36_target(), {"max_tokens": 400})
+    # An on/off template has no level: "on" uses the high budget, whether
+    # by omission on a default-on template or explicitly.
+    _engine, _ = _post(_qwen36_target(), {"max_tokens": 400, "reasoning_effort": "high"})
+    high = _sampling(_engine)
+    for body in ({}, {"enable_thinking": True}):
+        _engine, _ = _post(_qwen36_target(), {"max_tokens": 400, **body})
+        on = _sampling(_engine)
+        for name in ("thinking_close_token_ids", "thinking_hard_token_cap", "thinking_soft_close_window"):
+            assert getattr(on, name) == getattr(high, name), (body, name)
+    assert high.thinking_hard_token_cap is not None
+    # Off installs nothing.
+    _engine, _ = _post(_qwen36_target(), {"max_tokens": 400, "enable_thinking": False})
     assert _sampling(_engine).thinking_hard_token_cap is None

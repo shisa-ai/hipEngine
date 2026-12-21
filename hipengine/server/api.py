@@ -1345,6 +1345,7 @@ _THINKING_EFFORT_DEFAULTS: dict[str, dict[str, int]] = {
     "max": {"hard_think_cap": 32768, "soft_close_window": 2048, "min_answer_tokens": 4096},
 }
 _THINKING_BUDGET_UNSET = object()
+_BINARY_ON_BUDGET_EFFORT = "high"
 
 
 def _thinking_effort_defaults_capability() -> dict[str, dict[str, int]]:
@@ -11023,6 +11024,11 @@ def _thinking_control_from_request(
             # Omission renders the template's default level; give it that
             # level's host budget too, so it matches the explicit request.
             budget_effort = spec.default_level
+        elif budget_effort is None and effective_enabled is True and spec is not None and spec.is_binary:
+            # An on/off template has no level. "On" (omission on a default-on
+            # template, or an explicit on) uses the high budget, so reasoning
+            # is closed before max_tokens and an answer still fits.
+            budget_effort = _BINARY_ON_BUDGET_EFFORT
         if not apply_effort_defaults:
             hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
                 generation_budget=None if generation_budget is None else int(generation_budget),
