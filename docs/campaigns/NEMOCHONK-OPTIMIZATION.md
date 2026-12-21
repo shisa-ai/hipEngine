@@ -60,10 +60,13 @@ top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
 decode on the 5-token/24-token bench: AR 47.03 tok/s and MTP
 depth 1/2/3/adaptive 61.22/62.15/61.27/61.98 tok/s all token-matching AR.
-Packed trunk quality gate:
-ΔNLL +0.00447 mean, categories max +0.01758, retrieval 16/16, deterministic
-and finite; production quality gate rerun pending after the next arithmetic
-slice. The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),
+Production quality gate on clean tree `c3716c46f` (Q8 router gate + Q5 exact
+screen + packed trunk):
+ΔNLL +0.00393 mean (limit +0.005), categories max +0.01280 (limit +0.02),
+retrieval 16/16 both arms, deterministic, finite, structured-output/tool-schema
+probes pass; artifact
+[`benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json`](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json).
+The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),
 sparse MQA attention (0.81 s), GDP recurrence (0.70 s), decode traffic/fusion,
 and MTP draft/suffix work.
 
