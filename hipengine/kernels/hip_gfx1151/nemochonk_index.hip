@@ -18,7 +18,7 @@ struct alignas(16) IndexPanel {
 
 __device__ __forceinline__ float warp_max32(float x) {
 #pragma unroll
-  for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffffffffffULL, x, d, 32));
+  for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor(x, d, 32));
   return x;
 }
 

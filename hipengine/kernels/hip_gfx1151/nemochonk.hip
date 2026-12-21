@@ -51,15 +51,17 @@ __device__ inline float sigmoidf_n(float x) {
 }
 
 __device__ inline float warp_sum(float value) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    value += __shfl_xor(value, offset, NEMO_WAVE);
   }
   return value;
 }
 
 __device__ inline float warp_max(float value) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    const float other = __shfl_xor(value, offset, NEMO_WAVE);
     value = other > value ? other : value;
   }
   return value;
@@ -510,6 +512,15 @@ __global__ void nemochonk_group_rms_norm_gated_bf16_kernel(const uint16_t* x, co
   const int tid = threadIdx.x;
   __shared__ float partial[33];
   const int64_t base = (static_cast<int64_t>(row) * heads + head) * head_dim;
+  if (head_dim == 64) {
+    const int d = tid;
+    const float gv = bf16_to_f32(gate[base + d]);
+    const float v = bf16_to_f32(x[base + d]) * (gv * sigmoidf_n(gv));
+    const float variance = block_sum(v * v, partial) / 64.0f;
+    const float inv = rsqrtf(variance + eps);
+    out[base + d] = f32_to_bf16(v * inv * weight[head * 64 + d]);
+    return;
+  }
   float sum = 0.0f;
   for (int d = tid; d < head_dim; d += blockDim.x) {
     const float v = bf16_to_f32(x[base + d]) * (bf16_to_f32(gate[base + d]) *
@@ -612,6 +623,10 @@ __global__ void nemochonk_wide_write_bf16_kernel(
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   __shared__ float partial[33];
+  __shared__ float shared_writes[8];
+  __shared__ float shared_retentions[8];
+  __shared__ float shared_next_factors[8];
+  __shared__ float shared_next_shortcut_factors[8];
   const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
   const int64_t urow = static_cast<int64_t>(row) * hidden;
   uint16_t* next_row = next_normed == nullptr
@@ -622,16 +637,27 @@ __global__ void nemochonk_wide_write_bf16_kernel(
                                     : next_shortcut_normed + static_cast<int64_t>(row) * hidden;
   const bool has_next = next_row != nullptr;
   const bool has_next_shortcut = next_shortcut_row != nullptr;
+  if (tid < stream_count) {
+    const int s = tid;
+    shared_writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
+    shared_retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
+    if (has_next) shared_next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    if (has_next_shortcut) {
+      shared_next_shortcut_factors[s] =
+          bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+    }
+  }
+  __syncthreads();
   float writes[8];
   float retentions[8];
   float next_factors[8];
   float next_shortcut_factors[8];
   for (int s = 0; s < stream_count; ++s) {
-    writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
-    retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
-    if (has_next) next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    writes[s] = shared_writes[s];
+    retentions[s] = shared_retentions[s];
+    if (has_next) next_factors[s] = shared_next_factors[s];
     if (has_next_shortcut) {
-      next_shortcut_factors[s] = bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+      next_shortcut_factors[s] = shared_next_shortcut_factors[s];
     }
   }
   float sum = 0.0f;
@@ -3547,9 +3573,10 @@ __global__ void nemochonk_concat_two_bf16_kernel(const uint16_t* a, const uint16
 // ---------------------------------------------------------------------------
 
 __device__ inline void warp_argmax(float& value, int& index) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
-    const int other_index = __shfl_xor_sync(0xffffffffffffffffULL, index, offset);
+    const float other = __shfl_xor(value, offset, NEMO_WAVE);
+    const int other_index = __shfl_xor(index, offset, NEMO_WAVE);
     if (other > value || (other == value && other_index < index)) {
       value = other;
       index = other_index;
