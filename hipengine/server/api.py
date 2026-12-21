@@ -208,6 +208,7 @@ from hipengine.server.readiness import (
     build_readiness_payload,
     readiness_http_status,
 )
+from hipengine.server.ready_file import clear_ready_file, publish_ready_file
 from hipengine.speculative.accounting import span_accounting
 from hipengine.speculative.policy import (
     DEFAULT_AUTO_DEPTH_POLICY,
@@ -409,6 +410,7 @@ class ServerConfig:
     quant: str = "auto"
     served_model_name: str | None = None
     api_key: str | None = None
+    ready_file: str | None = None
     eager_load: bool = True
     eager_load_prompt: str = "one two three four"
     eager_load_max_tokens: int = 1
@@ -4715,13 +4717,22 @@ class StartupFailure(RuntimeError):
         self.cause = cause
 
 
-def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
+def create_app(
+    config: ServerConfig,
+    *,
+    llm: Any | None = None,
+    manage_ready_file: bool = True,
+) -> FastAPI:
     """Create a FastAPI app for OpenAI-compatible local inference.
 
     ``llm`` is injectable for tests and must expose ``generate(prompts,
     sampling_params)``.  Startup eagerly warms the configured model by default;
     disabling ``ServerConfig.eager_load`` keeps construction lazy until the first
     generation request.
+
+    ``manage_ready_file=False`` leaves the ready-file signal to the process
+    entry point, which publishes it only after uvicorn has bound its listening
+    socket; embedded and test apps keep the default lifespan-owned lifecycle.
     """
 
     app = FastAPI(title="hipEngine OpenAI-compatible API", version="0.2.1")
@@ -4732,6 +4743,14 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
     app.state.hipengine_effective_max_context_tokens = config.max_context_tokens
     app.state.hipengine_prefix_cache_mode = prefix_cache_mode
     app.state.hipengine_server_metrics = _ServerMetrics()
+    app.state.hipengine_startup_tasks = set()
+    app.state.hipengine_startup_smoke_tokens = set()
+    app.state.hipengine_shutdown_requested = False
+    ready_file_path = (
+        None
+        if not manage_ready_file or not config.ready_file
+        else Path(config.ready_file).expanduser()
+    )
     app.state.hipengine_readiness = _ReadinessState(
         ready=not bool(config.eager_load),
         status="ready" if not bool(config.eager_load) else "starting",
@@ -5295,11 +5314,12 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         stage: str,
         guidance: str,
         timings: Mapping[str, float | None] | None = None,
+        warmup_complete: bool = False,
     ) -> None:
         readiness.ready = False
         readiness.status = "error"
         readiness.model_loaded = app.state.hipengine_llm is not None
-        readiness.warmup_complete = False
+        readiness.warmup_complete = bool(warmup_complete)
         readiness.startup_error = {
             "stage": stage,
             "type": type(exc).__name__,
@@ -5347,6 +5367,28 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 timings=timings,
             )
             raise StartupFailure(stage, guidance, exc) from exc
+
+        def publish_ready_signal() -> None:
+            try:
+                publish_ready_file(ready_file_path)
+            except OSError as exc:
+                fail_startup(
+                    "ready_file",
+                    exc,
+                    guidance="Check the --ready-file path and its directory permissions.",
+                    timings=dict(readiness.last_startup_timings),
+                )
+            if ready_file_path is not None:
+                _LOGGER.info("READY_FILE: path=%s", ready_file_path)
+
+        try:
+            clear_ready_file(ready_file_path)
+        except OSError as exc:
+            fail_startup(
+                "ready_file",
+                exc,
+                guidance="Check the --ready-file path and its directory permissions.",
+            )
         max_tokens = max(1, int(config.eager_load_max_tokens))
         if not config.eager_load:
             max_context = configured_max_context_tokens()
@@ -5381,6 +5423,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 "chat_smoke_s": None,
                 "startup_total_s": round(startup_total_s, 6),
             }
+            publish_ready_signal()
             _LOGGER.info("LOAD_TIMING: eager_load=False startup_total_s=%.3f", startup_total_s)
             _log_pending_mtp_config(config)
             _LOGGER.info("hipEngine is ready (lazy load).")
@@ -5514,6 +5557,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     "song_session_s": round(song_session_s, 6),
                     "startup_total_s": round(startup_total_s, 6),
                 }
+                publish_ready_signal()
                 _LOGGER.info(
                     "LOAD_TIMING: model=%s surfaces=%s song_session_s=%.3f "
                     "startup_total_s=%.3f",
@@ -5752,133 +5796,12 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         scratch_probe_s = time.perf_counter() - scratch_probe_started
         _record_startup_memory_snapshot(startup_memory, "after_scratch_probe")
 
-        chat_smoke_s: float | None = None
         if config.startup_chat_smoke:
-            smoke_started = time.perf_counter()
-            smoke_request = ChatCompletionRequest(
-                model=config.model_id,
-                messages=[ChatMessage(role="user", content="hello")],
-                temperature=0.0,
-                top_p=1.0,
-                max_tokens=max_tokens,
-            )
-            async with session_lock:
-                smoke_prompt = chat_prompt_for_request(smoke_request, engine)
-                smoke_sampling = sampling_params(smoke_request, (smoke_prompt,), engine)
-                smoke_prompt_tokens = _count_tokens_for_admission(engine, smoke_prompt)
-                _validate_context_budget(effective_max_context_tokens(engine), engine, (smoke_prompt,), smoke_sampling)
-            _LOGGER.info(
-                "WARMUP_CHAT: prompt_tokens=%d max_tokens=%d",
-                smoke_prompt_tokens,
-                int(smoke_sampling.max_tokens),
-            )
-            await generation_batcher.submit((smoke_prompt,), smoke_sampling, detailed=True)
-            chat_smoke_s = time.perf_counter() - smoke_started
-            startup_checks["chat_smoke"] = {
-                "enabled": True,
-                "status": "passed",
-                "prompt_tokens": int(smoke_prompt_tokens),
-                "max_tokens": int(smoke_sampling.max_tokens),
-            }
-            _record_startup_memory_snapshot(startup_memory, "after_chat_smoke")
+            startup_checks["chat_smoke"] = {"enabled": True, "status": "pending"}
         else:
             startup_checks["chat_smoke"] = {"enabled": False, "status": "disabled"}
-
-        # The chat smoke above runs the route a request without `speculative_mtp`
-        # resolves to, which is not the route an explicit MTP request runs. Warm the
-        # speculative path too, so the first user request that asks for MTP by name
-        # does not pay for kernels, scratch, and draft state nothing has touched yet.
-        mtp_smoke_s: float | None = None
         if config.startup_chat_smoke and mtp_route_enabled:
-            mtp_smoke_started = time.perf_counter()
-            mtp_smoke_request = ChatCompletionRequest(
-                model=config.model_id,
-                messages=[
-                    ChatMessage(role="user", content=_startup_mtp_smoke_prompt(config.eager_load_prompt))
-                ],
-                temperature=0.0,
-                top_p=1.0,
-                max_tokens=_STARTUP_MTP_SMOKE_MAX_TOKENS,
-                speculative_mtp=True,
-            )
-            try:
-                async with session_lock:
-                    mtp_smoke_prompt = chat_prompt_for_request(mtp_smoke_request, engine)
-                    mtp_smoke_sampling = sampling_params(mtp_smoke_request, (mtp_smoke_prompt,), engine)
-                    mtp_smoke_prompt_tokens = _count_tokens_for_admission(engine, mtp_smoke_prompt)
-                    _validate_context_budget(
-                        effective_max_context_tokens(engine), engine, (mtp_smoke_prompt,), mtp_smoke_sampling
-                    )
-                    # Resolve the route exactly as a served request does, so the warmup
-                    # runs the route an explicit MTP request would take here -- and so a
-                    # route this server would refuse fails the warmup the same way.
-                    mtp_smoke_route, mtp_smoke_route_decision = _generation_route_for_request(
-                        config,
-                        mtp_smoke_request,
-                        engine=engine,
-                        sampling=mtp_smoke_sampling,
-                        prompts=(mtp_smoke_prompt,),
-                    )
-                _LOGGER.info(
-                    "WARMUP_SPECULATIVE_MTP: route=%s prompt_tokens=%d max_tokens=%d",
-                    mtp_smoke_route,
-                    mtp_smoke_prompt_tokens,
-                    int(mtp_smoke_sampling.max_tokens),
-                )
-                warmup_result = await generation_batcher.submit(
-                    (mtp_smoke_prompt,),
-                    mtp_smoke_sampling,
-                    detailed=True,
-                    include_batch_metadata=True,
-                    route=mtp_smoke_route,
-                    route_decision=mtp_smoke_route_decision,
-                )
-            except Exception as exc:
-                # A speculative warmup failure is not a serving failure: the route
-                # has its own decline-and-fall-back path, and the request that would
-                # have paid this cost still runs. Report it and stay ready.
-                mtp_smoke_s = time.perf_counter() - mtp_smoke_started
-                startup_checks["mtp_smoke"] = {
-                    "enabled": True,
-                    "status": "failed",
-                    "exception_type": type(exc).__name__,
-                }
-                # A declined speculative route is recoverable; an execution
-                # failure that closed the engine is not. Announcing "ready"
-                # over a closed engine turns every request into a 503.
-                mtp_smoke_health = _engine_service_health(engine)
-                if mtp_smoke_health is not None and not bool(
-                    mtp_smoke_health.get("accepting_requests", True)
-                ):
-                    _LOGGER.error(
-                        "WARMUP_SPECULATIVE_MTP: failed and closed the engine: %s", exc
-                    )
-                    fail_startup(
-                        "mtp_smoke",
-                        exc,
-                        guidance=(
-                            "Lower --max-context-tokens or --max-active-requests, "
-                            "or pass --speculative-mtp-serving off."
-                        ),
-                        timings={
-                            "engine_create_s": round(engine_create_s, 6),
-                            "resident_prepare_s": round(resident_prepare_s, 6),
-                            "warmup_s": round(warmup_s, 6),
-                            "mtp_smoke_s": round(mtp_smoke_s, 6),
-                        },
-                    )
-                _LOGGER.warning("WARMUP_SPECULATIVE_MTP: failed; serving continues", exc_info=True)
-            else:
-                mtp_smoke_s = time.perf_counter() - mtp_smoke_started
-                startup_checks["mtp_smoke"] = {
-                    "enabled": True,
-                    "status": "passed",
-                    "route": str(mtp_smoke_route),
-                    "realized_route": _warmup_realized_route(warmup_result),
-                    "prompt_tokens": int(mtp_smoke_prompt_tokens),
-                    "max_tokens": int(mtp_smoke_sampling.max_tokens),
-                }
-                _record_startup_memory_snapshot(startup_memory, "after_mtp_smoke")
+            startup_checks["mtp_smoke"] = {"enabled": True, "status": "pending"}
         elif config.startup_chat_smoke:
             startup_checks["mtp_smoke"] = {
                 "enabled": False,
@@ -5898,15 +5821,25 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         readiness.status = "ready"
         readiness.model_loaded = True
         readiness.warmup_complete = True
+        readiness.last_startup_checks = dict(startup_checks)
+        readiness.last_startup_memory = dict(startup_memory)
         readiness.last_startup_timings = {
             "engine_create_s": round(engine_create_s, 6),
             "resident_prepare_s": round(resident_prepare_s, 6),
             "warmup_s": round(warmup_s, 6),
             "scratch_probe_s": None if scratch_probe_s is None else round(scratch_probe_s, 6),
-            "chat_smoke_s": None if chat_smoke_s is None else round(chat_smoke_s, 6),
-            "mtp_smoke_s": None if mtp_smoke_s is None else round(mtp_smoke_s, 6),
+            "chat_smoke_s": None,
+            "mtp_smoke_s": None,
             "startup_total_s": round(startup_total_s, 6),
         }
+        publish_ready_signal()
+
+        def deferred_smoke_label(name: str) -> str:
+            check = startup_checks.get(name)
+            if isinstance(check, Mapping) and check.get("status") == "pending":
+                return "deferred"
+            return "skipped"
+
         _LOGGER.info(
             "LOAD_TIMING: model=%s engine_create_s=%.3f resident_prepare_s=%.3f warmup_s=%.3f scratch_probe_s=%s chat_smoke_s=%s mtp_smoke_s=%s startup_total_s=%.3f",
             config.model_id,
@@ -5914,8 +5847,8 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
             resident_prepare_s,
             warmup_s,
             "skipped" if scratch_probe_s is None else f"{scratch_probe_s:.3f}",
-            "skipped" if chat_smoke_s is None else f"{chat_smoke_s:.3f}",
-            "skipped" if mtp_smoke_s is None else f"{mtp_smoke_s:.3f}",
+            deferred_smoke_label("chat_smoke"),
+            deferred_smoke_label("mtp_smoke"),
             startup_total_s,
         )
         _log_pretty_startup_summary(
@@ -5928,16 +5861,321 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         # became resident. Kept so eager startup reports the effective state on
         # every path that reaches readiness.
         log_effective_mtp_once(app.state.hipengine_llm)
+
+        async def run_deferred_startup_smoke() -> None:
+            def update_check(name: str, payload: dict[str, Any]) -> None:
+                startup_checks[name] = payload
+                readiness.last_startup_checks = dict(startup_checks)
+
+            def update_timing(name: str, seconds: float) -> None:
+                timings = dict(readiness.last_startup_timings)
+                timings[name] = round(seconds, 6)
+                readiness.last_startup_timings = timings
+
+            def record_memory(stage: str) -> None:
+                _record_startup_memory_snapshot(startup_memory, stage)
+                readiness.last_startup_memory = dict(startup_memory)
+
+            def fail_deferred(stage: str, exc: BaseException, *, guidance: str) -> None:
+                _LOGGER.error("STARTUP_SMOKE: %s failed after readiness: %s", stage, exc)
+                for name in ("mtp_smoke", "chat_smoke"):
+                    check = startup_checks.get(name)
+                    if isinstance(check, Mapping) and check.get("status") == "pending":
+                        update_check(
+                            name,
+                            {
+                                "enabled": True,
+                                "status": "skipped",
+                                "reason": f"{stage}_failed",
+                            },
+                        )
+                mark_startup_failed(
+                    readiness,
+                    exc,
+                    startup_started=startup_started,
+                    stage=stage,
+                    guidance=guidance,
+                    timings=dict(readiness.last_startup_timings),
+                    warmup_complete=True,
+                )
+                clear_ready_file(ready_file_path)
+
+            def log_smoke_summary() -> None:
+                timings = readiness.last_startup_timings
+                chat_value = timings.get("chat_smoke_s")
+                mtp_value = timings.get("mtp_smoke_s")
+                _LOGGER.info(
+                    "STARTUP_SMOKE: model=%s chat_smoke_s=%s mtp_smoke_s=%s",
+                    config.model_id,
+                    "skipped" if chat_value is None else f"{float(chat_value):.3f}",
+                    "skipped" if mtp_value is None else f"{float(mtp_value):.3f}",
+                )
+                _log_startup_memory_summary(startup_memory, startup_checks)
+
+            try:
+                if app.state.hipengine_shutdown_requested:
+                    return
+                # Warm the speculative route first: it is the long pole on
+                # production models, and queueing it ahead of user requests keeps
+                # a first MTP request from paying the warmup a second time.
+                if config.startup_chat_smoke and mtp_route_enabled:
+                    mtp_smoke_started = time.perf_counter()
+                    mtp_token = GenerationCancellationToken()
+                    app.state.hipengine_startup_smoke_tokens.add(mtp_token)
+                    try:
+                        mtp_smoke_request = ChatCompletionRequest(
+                            model=config.model_id,
+                            messages=[
+                                ChatMessage(
+                                    role="user",
+                                    content=_startup_mtp_smoke_prompt(config.eager_load_prompt),
+                                )
+                            ],
+                            temperature=0.0,
+                            top_p=1.0,
+                            max_tokens=_STARTUP_MTP_SMOKE_MAX_TOKENS,
+                            speculative_mtp=True,
+                        )
+                        async with session_lock:
+                            mtp_smoke_prompt = chat_prompt_for_request(mtp_smoke_request, engine)
+                            mtp_smoke_sampling = replace(
+                                sampling_params(mtp_smoke_request, (mtp_smoke_prompt,), engine),
+                                cancellation_token=mtp_token,
+                            )
+                            mtp_smoke_prompt_tokens = _count_tokens_for_admission(engine, mtp_smoke_prompt)
+                            _validate_context_budget(
+                                effective_max_context_tokens(engine),
+                                engine,
+                                (mtp_smoke_prompt,),
+                                mtp_smoke_sampling,
+                            )
+                            # Resolve the route exactly as a served request does, so
+                            # the warmup runs the route an explicit MTP request would
+                            # take here -- and so a route this server would refuse
+                            # fails the warmup the same way.
+                            mtp_smoke_route, mtp_smoke_route_decision = _generation_route_for_request(
+                                config,
+                                mtp_smoke_request,
+                                engine=engine,
+                                sampling=mtp_smoke_sampling,
+                                prompts=(mtp_smoke_prompt,),
+                            )
+                        _LOGGER.info(
+                            "WARMUP_SPECULATIVE_MTP: route=%s prompt_tokens=%d max_tokens=%d",
+                            mtp_smoke_route,
+                            mtp_smoke_prompt_tokens,
+                            int(mtp_smoke_sampling.max_tokens),
+                        )
+                        warmup_result = await generation_batcher.submit(
+                            (mtp_smoke_prompt,),
+                            mtp_smoke_sampling,
+                            detailed=True,
+                            include_batch_metadata=True,
+                            route=mtp_smoke_route,
+                            route_decision=mtp_smoke_route_decision,
+                        )
+                    except Exception as exc:
+                        mtp_smoke_s = time.perf_counter() - mtp_smoke_started
+                        update_timing("mtp_smoke_s", mtp_smoke_s)
+                        if app.state.hipengine_shutdown_requested:
+                            update_check(
+                                "mtp_smoke",
+                                {
+                                    "enabled": True,
+                                    "status": "cancelled",
+                                    "reason": "server_shutdown",
+                                },
+                            )
+                            return
+                        # A speculative warmup failure is not a serving failure:
+                        # the route has its own decline-and-fall-back path, and the
+                        # request that would have paid this cost still runs. Report
+                        # it and stay ready unless the engine actually closed.
+                        update_check(
+                            "mtp_smoke",
+                            {
+                                "enabled": True,
+                                "status": "failed",
+                                "exception_type": type(exc).__name__,
+                            },
+                        )
+                        mtp_smoke_health = _engine_service_health(engine)
+                        if mtp_smoke_health is not None and not bool(
+                            mtp_smoke_health.get("accepting_requests", True)
+                        ):
+                            _LOGGER.error(
+                                "WARMUP_SPECULATIVE_MTP: failed and closed the engine: %s",
+                                exc,
+                            )
+                            fail_deferred(
+                                "mtp_smoke",
+                                exc,
+                                guidance=(
+                                    "Lower --max-context-tokens or --max-active-requests, "
+                                    "or pass --speculative-mtp-serving off."
+                                ),
+                            )
+                            return
+                        _LOGGER.warning(
+                            "WARMUP_SPECULATIVE_MTP: failed; serving continues",
+                            exc_info=True,
+                        )
+                    else:
+                        mtp_smoke_s = time.perf_counter() - mtp_smoke_started
+                        update_timing("mtp_smoke_s", mtp_smoke_s)
+                        update_check(
+                            "mtp_smoke",
+                            {
+                                "enabled": True,
+                                "status": "passed",
+                                "route": str(mtp_smoke_route),
+                                "realized_route": _warmup_realized_route(warmup_result),
+                                "prompt_tokens": int(mtp_smoke_prompt_tokens),
+                                "max_tokens": int(mtp_smoke_sampling.max_tokens),
+                            },
+                        )
+                        record_memory("after_mtp_smoke")
+                    finally:
+                        app.state.hipengine_startup_smoke_tokens.discard(mtp_token)
+
+                if config.startup_chat_smoke:
+                    if app.state.hipengine_shutdown_requested:
+                        update_check(
+                            "chat_smoke",
+                            {
+                                "enabled": True,
+                                "status": "cancelled",
+                                "reason": "server_shutdown",
+                            },
+                        )
+                        return
+                    smoke_started = time.perf_counter()
+                    chat_token = GenerationCancellationToken()
+                    app.state.hipengine_startup_smoke_tokens.add(chat_token)
+                    try:
+                        smoke_request = ChatCompletionRequest(
+                            model=config.model_id,
+                            messages=[ChatMessage(role="user", content="hello")],
+                            temperature=0.0,
+                            top_p=1.0,
+                            max_tokens=max_tokens,
+                        )
+                        async with session_lock:
+                            smoke_prompt = chat_prompt_for_request(smoke_request, engine)
+                            smoke_sampling = replace(
+                                sampling_params(smoke_request, (smoke_prompt,), engine),
+                                cancellation_token=chat_token,
+                            )
+                            smoke_prompt_tokens = _count_tokens_for_admission(engine, smoke_prompt)
+                            _validate_context_budget(
+                                effective_max_context_tokens(engine),
+                                engine,
+                                (smoke_prompt,),
+                                smoke_sampling,
+                            )
+                        _LOGGER.info(
+                            "WARMUP_CHAT: prompt_tokens=%d max_tokens=%d",
+                            smoke_prompt_tokens,
+                            int(smoke_sampling.max_tokens),
+                        )
+                        await generation_batcher.submit(
+                            (smoke_prompt,), smoke_sampling, detailed=True
+                        )
+                    except Exception as exc:
+                        chat_smoke_s = time.perf_counter() - smoke_started
+                        update_timing("chat_smoke_s", chat_smoke_s)
+                        if app.state.hipengine_shutdown_requested:
+                            update_check(
+                                "chat_smoke",
+                                {
+                                    "enabled": True,
+                                    "status": "cancelled",
+                                    "reason": "server_shutdown",
+                                },
+                            )
+                            return
+                        update_check(
+                            "chat_smoke",
+                            {
+                                "enabled": True,
+                                "status": "failed",
+                                "exception_type": type(exc).__name__,
+                            },
+                        )
+                        _LOGGER.exception("WARMUP_CHAT: failed after readiness")
+                        fail_deferred(
+                            "chat_smoke",
+                            exc,
+                            guidance="Check the chat template/tokenizer and server logs.",
+                        )
+                        return
+                    else:
+                        chat_smoke_s = time.perf_counter() - smoke_started
+                        update_timing("chat_smoke_s", chat_smoke_s)
+                        update_check(
+                            "chat_smoke",
+                            {
+                                "enabled": True,
+                                "status": "passed",
+                                "prompt_tokens": int(smoke_prompt_tokens),
+                                "max_tokens": int(smoke_sampling.max_tokens),
+                            },
+                        )
+                        record_memory("after_chat_smoke")
+                    finally:
+                        app.state.hipengine_startup_smoke_tokens.discard(chat_token)
+
+                if (
+                    readiness.ready
+                    and config.startup_min_free_mib is not None
+                    and not app.state.hipengine_shutdown_requested
+                ):
+                    guard_memory = _device_memory_snapshot()
+                    if guard_memory is not None:
+                        startup_memory["guard"] = guard_memory
+                        readiness.last_startup_memory = dict(startup_memory)
+                    try:
+                        _startup_free_memory_guard(
+                            memory=guard_memory, min_free_mib=config.startup_min_free_mib
+                        )
+                    except Exception as exc:
+                        fail_deferred(
+                            "startup_free_memory",
+                            exc,
+                            guidance="Lower --startup-min-free-mib or free GPU memory.",
+                        )
+            finally:
+                log_smoke_summary()
+
         _LOGGER.info("hipEngine is ready.")
+        if config.startup_chat_smoke:
+            smoke_task = asyncio.create_task(run_deferred_startup_smoke())
+            app.state.hipengine_startup_tasks.add(smoke_task)
+            smoke_task.add_done_callback(app.state.hipengine_startup_tasks.discard)
+            # Let the deferred task enqueue its first smoke item before the
+            # lifespan returns, so it is ordered before a client request that
+            # arrives as soon as the port opens.
+            await asyncio.sleep(0)
 
     async def shutdown_model() -> None:
         readiness: _ReadinessState = app.state.hipengine_readiness
+        app.state.hipengine_shutdown_requested = True
+        clear_ready_file(ready_file_path)
+        for token in tuple(app.state.hipengine_startup_smoke_tokens):
+            token.cancel(FinishDetails(reason="cancelled", cancelled=True))
         shutdown_result = await model_lifecycle.shutdown(
             readiness=readiness,
             generation_batcher=generation_batcher,
             engine_getter=lambda: getattr(app.state, "hipengine_llm", None),
             close_runner=run_in_threadpool,
         )
+        startup_tasks = tuple(app.state.hipengine_startup_tasks)
+        if startup_tasks:
+            _done, pending = await asyncio.wait(startup_tasks, timeout=1.0)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         app.state.hipengine_shutdown = shutdown_result
         model_lifecycle.mark_stopped(readiness)
 
@@ -7056,9 +7294,16 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         effective_context = getattr(app.state, "hipengine_effective_max_context_tokens", None)
         service_health = _engine_service_health(engine)
         service_ready = _service_health_accepts_requests(service_health)
-        if service_ready:
+        deferred_smoke_pending = any(
+            isinstance(check, Mapping) and check.get("status") == "pending"
+            for check in readiness.last_startup_checks.values()
+        )
+        if service_ready and not deferred_smoke_pending:
             # Probing the live loop touches engine state, so keep it off the
-            # event loop like the rest of the readiness work.
+            # event loop like the rest of the readiness work. While deferred
+            # startup smoke owns the driver, answer from the static defaults
+            # instead of queueing the probe behind it: readiness must stay a
+            # cheap observation even when the engine is busy.
             live_snapshot = await asyncio.to_thread(_live_loop_snapshot, engine) or {}
             graph = deepcopy(_live_graph_metric_values(engine, live_snapshot=live_snapshot))
             pool = deepcopy(_live_pool_metric_values(engine, live_snapshot=live_snapshot))

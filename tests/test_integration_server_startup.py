@@ -108,6 +108,29 @@ from tests.support.server_api_fakes import (
 )
 
 
+def _wait_for_startup_checks(
+    client: TestClient,
+    *,
+    timeout: float = 2.0,
+    predicate: Any | None = None,
+) -> dict[str, Any]:
+    """Poll ``/ready`` until deferred startup smoke checks settle."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        body = client.get("/ready").json()
+        checks = body.get("startup", {}).get("checks", {})
+        pending = any(
+            isinstance(check, dict) and check.get("status") == "pending"
+            for check in checks.values()
+        )
+        if not pending or (predicate is not None and predicate(body)):
+            return body
+        if time.monotonic() >= deadline:
+            return body
+        time.sleep(0.01)
+
+
 def test_unprepared_engine_logs_no_mtp_state_yet(caplog) -> None:
     """A loading engine says nothing about MTP; the resolved line carries it.
 
@@ -340,6 +363,7 @@ def test_server_eager_loads_model_on_startup(caplog) -> None:
 
     with TestClient(app) as client:
         response = client.get("/v1/models")
+        _wait_for_startup_checks(client)
 
     assert response.status_code == 200
     assert "Config: model=fake-path" in caplog.text
@@ -611,8 +635,13 @@ def test_startup_scratch_probe_retries_at_width_one_before_failing_startup() -> 
     ]
 
 
-def test_startup_warms_the_speculative_mtp_route_before_ready() -> None:
-    """The chat smoke runs the default route; an explicit MTP request runs another."""
+def test_startup_warms_the_speculative_mtp_route_after_ready() -> None:
+    """The chat smoke runs the default route; an explicit MTP request runs another.
+
+    Readiness is published after the required warmup, while both route smokes
+    finish in the background; a client that waits for the checks still sees the
+    same warmed MTP route.
+    """
 
     fake = SpeculativeMTPFakeLLM()
     config = ServerConfig(
@@ -624,7 +653,7 @@ def test_startup_warms_the_speculative_mtp_route_before_ready() -> None:
     app = create_app(config, llm=fake)
 
     with TestClient(app) as client:
-        body = client.get("/ready").json()
+        body = _wait_for_startup_checks(client)
 
     check = body["startup"]["checks"]["mtp_smoke"]
     assert check["status"] == "passed"
@@ -678,10 +707,8 @@ def test_startup_mtp_warmup_failure_keeps_the_server_ready() -> None:
     app = create_app(config, llm=fake)
 
     with TestClient(app) as client:
-        response = client.get("/ready")
+        body = _wait_for_startup_checks(client)
 
-    assert response.status_code == 200
-    body = response.json()
     assert body["ready"] is True
     check = body["startup"]["checks"]["mtp_smoke"]
     assert check["enabled"] is True
@@ -689,11 +716,13 @@ def test_startup_mtp_warmup_failure_keeps_the_server_ready() -> None:
     assert isinstance(check["exception_type"], str) and check["exception_type"]
 
 
-def test_startup_mtp_warmup_failure_that_closes_the_engine_ends_startup() -> None:
-    """A warmup that closed the engine must not announce ready over 503s.
+def test_startup_mtp_warmup_failure_that_closes_the_engine_marks_readiness_error() -> None:
+    """A deferred warmup that closed the engine must not leave readiness green.
 
-    On a 24 GB card the MTP warmup could OOM, close the engine service, and the
-    server still printed ``hipEngine ready`` while every request returned 503.
+    On a 24 GB card the MTP warmup could OOM and close the engine service.
+    Readiness is signaled before the deferred warmup runs, so the failure is
+    recorded on ``/ready`` (and the ready file removed) instead of leaving a
+    process that advertises ready while every request returns 503.
     """
 
     class EngineClosingMTPFakeLLM(SpeculativeMTPFakeLLM):
@@ -721,12 +750,156 @@ def test_startup_mtp_warmup_failure_that_closes_the_engine_ends_startup() -> Non
     )
     app = create_app(config, llm=fake)
 
+    with TestClient(app) as client:
+        body = _wait_for_startup_checks(
+            client,
+            predicate=lambda payload: (
+                payload.get("startup", {}).get("checks", {}).get("mtp_smoke", {}).get("status")
+                == "failed"
+            ),
+        )
+
+    assert body["ready"] is False
+    assert body["startup"]["error"]["stage"] == "mtp_smoke"
+    assert "--speculative-mtp-serving off" in body["startup"]["error"]["guidance"]
+    check = body["startup"]["checks"]["mtp_smoke"]
+    assert check["enabled"] is True
+    assert check["status"] == "failed"
+    assert any("startup mtp_smoke failed" in item for item in body["diagnostics"])
+
+
+def test_ready_is_cheap_while_deferred_smoke_runs_and_ready_file_tracks_lifecycle(
+    tmp_path: Path,
+) -> None:
+    class BlockingMTPFakeLLM(SpeculativeMTPFakeLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.snapshot_calls = 0
+
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            self.entered.set()
+            assert self.release.wait(timeout=5.0)
+            return super().generate_speculative_mtp_detailed(prompts, sampling_params)
+
+        def live_loop_snapshot(self) -> dict[str, Any]:
+            self.snapshot_calls += 1
+            return {}
+
+    ready_path = tmp_path / "server.ready"
+    ready_path.write_text("stale\n", encoding="utf-8")
+    fake = BlockingMTPFakeLLM()
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            speculative_mtp_serving="opt_in",
+            max_active_requests=4,
+            ready_file=str(ready_path),
+        ),
+        llm=fake,
+    )
+
+    with TestClient(app) as client:
+        assert fake.entered.wait(timeout=2.0), "deferred MTP smoke did not start"
+        snapshot_calls_before = fake.snapshot_calls
+        started = time.monotonic()
+        response = client.get("/ready")
+        elapsed = time.monotonic() - started
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ready"] is True
+        assert body["startup"]["checks"]["mtp_smoke"]["status"] == "pending"
+        assert body["startup"]["checks"]["chat_smoke"]["status"] == "pending"
+        assert elapsed < 0.5, f"/ready waited behind deferred smoke: {elapsed:.3f}s"
+        assert fake.snapshot_calls == snapshot_calls_before
+        assert ready_path.read_text(encoding="utf-8") == "ready\n"
+
+        fake.release.set()
+        body = _wait_for_startup_checks(client)
+        assert body["startup"]["checks"]["mtp_smoke"]["status"] == "passed"
+        assert body["startup"]["checks"]["chat_smoke"]["status"] == "passed"
+        assert body["startup"]["last_timings_s"]["mtp_smoke_s"] is not None
+        assert body["startup"]["last_timings_s"]["chat_smoke_s"] is not None
+        assert fake.snapshot_calls > snapshot_calls_before
+
+    assert not ready_path.exists()
+
+
+def test_startup_chat_smoke_failure_after_readiness_marks_error(tmp_path: Path) -> None:
+    class FailingChatFakeLLM(FakeLLM):
+        def generate_detailed(self, prompts, sampling_params):
+            if prompts and str(prompts[0]).startswith("<|im_start|>"):
+                raise RuntimeError("chat smoke failed")
+            return super().generate_detailed(prompts, sampling_params)
+
+    ready_path = tmp_path / "server.ready"
+    fake = FailingChatFakeLLM(outputs=["warm"])
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            ready_file=str(ready_path),
+        ),
+        llm=fake,
+    )
+
+    with TestClient(app) as client:
+        body = _wait_for_startup_checks(
+            client,
+            predicate=lambda payload: (
+                payload.get("startup", {}).get("checks", {}).get("chat_smoke", {}).get("status")
+                == "failed"
+            ),
+        )
+        assert not ready_path.exists()
+
+    assert body["ready"] is False
+    assert body["status"] == "error"
+    assert body["startup"]["error"]["stage"] == "chat_smoke"
+    assert any("startup chat_smoke failed" in item for item in body["diagnostics"])
+    assert body["startup"]["checks"]["chat_smoke"]["status"] == "failed"
+
+
+def test_failed_startup_removes_stale_ready_file(tmp_path: Path) -> None:
+    ready_path = tmp_path / "server.ready"
+    ready_path.write_text("stale\n", encoding="utf-8")
+    fake = ScratchProbeFailureFakeLLM(outputs=["warm"])
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            ready_file=str(ready_path),
+        ),
+        llm=fake,
+    )
+
+    with pytest.raises(StartupFailure):
+        with TestClient(app):
+            pass
+
+    assert not ready_path.exists()
+
+
+def test_unwritable_ready_file_ends_startup(tmp_path: Path) -> None:
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            eager_load=False,
+            ready_file=str(occupied),
+        ),
+        llm=FakeLLM(),
+    )
+
     with pytest.raises(StartupFailure) as raised:
         with TestClient(app):
             pass
 
-    assert raised.value.stage == "mtp_smoke"
-    assert "--speculative-mtp-serving off" in raised.value.guidance
+    assert raised.value.stage == "ready_file"
 
 
 def test_lazy_server_passes_max_active_requests_to_llm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1009,6 +1182,7 @@ def test_health_and_ready_report_eager_startup_diagnostics() -> None:
 
     with TestClient(app) as client:
         health = client.get("/health")
+        body = _wait_for_startup_checks(client)
         ready = client.get("/ready")
 
     assert health.status_code == 200
@@ -1018,7 +1192,6 @@ def test_health_and_ready_report_eager_startup_diagnostics() -> None:
         "model": "fake-model",
     }
     assert ready.status_code == 200
-    body = ready.json()
     assert body["object"] == "hipengine.readiness"
     assert body["ready"] is True
     assert body["status"] == "ready"

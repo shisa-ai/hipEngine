@@ -300,6 +300,7 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
     monkeypatch.delenv("HIPENGINE_MAX_CHAT_SESSIONS", raising=False)
     monkeypatch.delenv("HIPENGINE_REPLAY_DIR", raising=False)
     monkeypatch.delenv("HIPENGINE_REPLAY_REDACTION", raising=False)
+    monkeypatch.delenv("HIPENGINE_READY_FILE", raising=False)
     monkeypatch.delenv("HIPENGINE_INFO", raising=False)
     default_args = build_parser().parse_args(["--model", "fake-path"])
     assert default_args.backend == "auto"
@@ -319,6 +320,7 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
     assert default_args.max_chat_sessions is None
     assert default_args.replay_dir is None
     assert default_args.replay_redaction == "hash"
+    assert default_args.ready_file is None
 
     monkeypatch.setenv("HIPENGINE_METRICS", "prometheus")
     monkeypatch.setenv("HIPENGINE_PREFIX_CACHE", "radix")
@@ -336,6 +338,7 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
     monkeypatch.setenv("HIPENGINE_MAX_CHAT_SESSIONS", "5")
     monkeypatch.setenv("HIPENGINE_REPLAY_DIR", "/tmp/hipengine-replay")
     monkeypatch.setenv("HIPENGINE_REPLAY_REDACTION", "none")
+    monkeypatch.setenv("HIPENGINE_READY_FILE", "/tmp/hipengine-env.ready")
     monkeypatch.setenv("HIPENGINE_INFO", "1")
     env_args = build_parser().parse_args(["--model", "fake-path"])
     assert env_args.metrics == "prometheus"
@@ -355,6 +358,7 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
     assert env_args.max_chat_sessions == 5
     assert env_args.replay_dir == "/tmp/hipengine-replay"
     assert env_args.replay_redaction == "none"
+    assert env_args.ready_file == "/tmp/hipengine-env.ready"
 
     cli_args = build_parser().parse_args(
         [
@@ -384,6 +388,8 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
             "/tmp/hipengine-cli-replay",
             "--replay-redaction",
             "hash",
+            "--ready-file",
+            "/tmp/hipengine-cli.ready",
             "--startup-chat-smoke",
             "--startup-scratch-probe",
             "--startup-min-free-mib",
@@ -403,6 +409,7 @@ def test_metrics_prefix_cache_and_generation_batch_cli_env_defaults(monkeypatch)
     assert cli_args.chat_default_max_tokens == 123
     assert cli_args.replay_dir == "/tmp/hipengine-cli-replay"
     assert cli_args.replay_redaction == "hash"
+    assert cli_args.ready_file == "/tmp/hipengine-cli.ready"
     assert cli_args.startup_chat_smoke is True
     assert cli_args.startup_scratch_probe is True
     assert cli_args.startup_min_free_mib == 256

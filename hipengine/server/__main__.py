@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from collections.abc import Sequence
+from pathlib import Path
 
 from hipengine.execution_profiles import EXECUTION_PROFILE_ENV, ExecutionProfile
 from hipengine.kvcache import (
@@ -15,6 +16,7 @@ from hipengine.kvcache import (
 from hipengine.kvcache.dms_config import DMSConfig
 from hipengine.server.api import ServerConfig, create_app
 from hipengine.server.log_style import COLOR_MODES, build_log_config
+from hipengine.server.ready_file import clear_ready_file, publish_ready_file
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
 
 
@@ -176,6 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--api-key",
         default=os.environ.get("HIPENGINE_API_KEY"),
         help="Optional bearer token; defaults to HIPENGINE_API_KEY",
+    )
+    parser.add_argument(
+        "--ready-file",
+        default=os.environ.get("HIPENGINE_READY_FILE") or None,
+        help=(
+            "Atomically create this path once the server is ready and remove it "
+            "on shutdown (env HIPENGINE_READY_FILE; default: disabled)"
+        ),
     )
     parser.add_argument(
         "--eager-load",
@@ -511,6 +521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ar_stream_decode=args.ar_stream_decode,
         served_model_name=args.served_model_name,
         api_key=args.api_key,
+        ready_file=args.ready_file,
         eager_load=args.eager_load,
         eager_load_prompt=args.eager_load_prompt,
         eager_load_max_tokens=args.eager_load_max_tokens,
@@ -550,18 +561,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         vision_max_pixels=args.vision_max_pixels,
         vision_max_image_bytes=args.vision_max_image_bytes,
     )
-    app = create_app(config)
+    ready_file_path = None if not config.ready_file else Path(config.ready_file).expanduser()
+    clear_ready_file(ready_file_path)
+    app = create_app(config, manage_ready_file=False)
     try:
         import uvicorn
     except Exception as exc:  # pragma: no cover - dependency guard
         raise RuntimeError("uvicorn is required; reinstall hipengine with its default dependencies") from exc
-    uvicorn.run(
+
+    class _ReadyFileServer(uvicorn.Server):
+        """Publish the ready file only after the listening socket exists."""
+
+        async def startup(self, sockets=None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started:
+                publish_ready_file(ready_file_path)
+
+        async def shutdown(self, sockets=None) -> None:
+            try:
+                await super().shutdown(sockets=sockets)
+            finally:
+                clear_ready_file(ready_file_path)
+
+    server_config = uvicorn.Config(
         app,
         host=args.host,
         port=args.port,
         log_level=args.log_level,
         log_config=build_log_config(mode=args.log_color),
     )
+    server = _ReadyFileServer(config=server_config)
+    try:
+        server.run()
+    finally:
+        clear_ready_file(ready_file_path)
+    if not server.started:
+        raise SystemExit(3)
     return 0
 
 
