@@ -2,6 +2,8 @@
 
 from hipengine.kernels.hip_gfx1100.sampling.sampler import (
     apply_processors_f32_rows,
+    apply_processors_inplace_f32_rows,
+    restore_processors_inplace_f32_rows,
     build_sampler,
     plan_sampler_build,
     register_sampler_kernels,
@@ -13,6 +15,8 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
 
 __all__ = [
     "apply_processors_f32_rows",
+    "apply_processors_inplace_f32_rows",
+    "restore_processors_inplace_f32_rows",
     "build_sampler",
     "plan_sampler_build",
     "register_sampler_kernels",

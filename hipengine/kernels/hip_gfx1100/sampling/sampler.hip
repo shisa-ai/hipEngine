@@ -849,6 +849,28 @@ __global__ void sampler_top_p_temperature_rows_i32_kernel(
   write_sampler_commit(out_indices_i64_commit, out_values_f32_commit, row, selected_index, selected_logit);
 }
 
+__device__ inline float sampler_apply_history_penalties(
+    float value,
+    float repetition_penalty,
+    float presence_penalty,
+    float frequency_penalty,
+    int32_t count) {
+  if (repetition_penalty != 1.0f) {
+    if (value < 0.0f) {
+      value *= repetition_penalty;
+    } else {
+      value /= repetition_penalty;
+    }
+  }
+  if (presence_penalty != 0.0f) {
+    value -= presence_penalty;
+  }
+  if (frequency_penalty != 0.0f) {
+    value -= frequency_penalty * static_cast<float>(count);
+  }
+  return value;
+}
+
 __global__ void sampler_apply_processors_rows_kernel(
     const float* __restrict__ logits,
     float* __restrict__ processed,
@@ -900,21 +922,9 @@ __global__ void sampler_apply_processors_rows_kernel(
     if (token < 0 || static_cast<int64_t>(token) >= vocab_size) {
       continue;
     }
-    float value = processed[base + token];
-    if (repetition_penalty != 1.0f) {
-      if (value < 0.0f) {
-        value *= repetition_penalty;
-      } else {
-        value /= repetition_penalty;
-      }
-    }
-    if (presence_penalty != 0.0f) {
-      value -= presence_penalty;
-    }
-    if (frequency_penalty != 0.0f) {
-      value -= frequency_penalty * static_cast<float>(history_counts[item]);
-    }
-    processed[base + token] = value;
+    processed[base + token] = sampler_apply_history_penalties(
+        processed[base + token], repetition_penalty, presence_penalty,
+        frequency_penalty, history_counts[item]);
   }
   __syncthreads();
 
@@ -936,6 +946,167 @@ __global__ void sampler_apply_processors_rows_kernel(
         static_cast<int64_t>(eos_token) < vocab_size) {
       processed[base + eos_token] = -INFINITY;
     }
+  }
+}
+
+// Sparse in-place processor: touches only CSR-listed tokens instead of copying
+// the full vocabulary. All original values are saved before any mutation so
+// overlapping or duplicate entries restore the exact input row afterwards.
+__global__ void sampler_apply_processors_inplace_rows_kernel(
+    float* __restrict__ logits,
+    const int32_t* __restrict__ bias_offsets,
+    const int32_t* __restrict__ bias_token_ids,
+    const float* __restrict__ bias_values,
+    float* __restrict__ saved_bias_values,
+    const int32_t* __restrict__ history_offsets,
+    const int32_t* __restrict__ history_token_ids,
+    const int32_t* __restrict__ history_counts,
+    float* __restrict__ saved_history_values,
+    const float* __restrict__ repetition_penalties,
+    const float* __restrict__ presence_penalties,
+    const float* __restrict__ frequency_penalties,
+    const int32_t* __restrict__ suppress_offsets,
+    const int32_t* __restrict__ suppress_token_ids,
+    float* __restrict__ saved_suppress_values,
+    const int32_t* __restrict__ min_tokens,
+    const int32_t* __restrict__ eos_token_ids,
+    const uint64_t* __restrict__ step_indices,
+    float* __restrict__ saved_eos_values,
+    int64_t rows,
+    int64_t vocab_size) {
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int64_t base = row * vocab_size;
+  const int32_t bias_begin = bias_offsets[row];
+  const int32_t bias_end = bias_offsets[row + 1];
+  const int32_t history_begin = history_offsets[row];
+  const int32_t history_end = history_offsets[row + 1];
+  const int32_t suppress_begin =
+      (suppress_offsets != nullptr && suppress_token_ids != nullptr) ? suppress_offsets[row] : 0;
+  const int32_t suppress_end =
+      (suppress_offsets != nullptr && suppress_token_ids != nullptr) ? suppress_offsets[row + 1] : 0;
+  const bool suppress_eos = tid == 0 && min_tokens != nullptr && eos_token_ids != nullptr &&
+      step_indices != nullptr && min_tokens[row] > 0 &&
+      step_indices[row] < static_cast<uint64_t>(min_tokens[row]) && eos_token_ids[row] >= 0 &&
+      static_cast<int64_t>(eos_token_ids[row]) < vocab_size;
+
+  // Save every touched entry before applying any update.
+  for (int32_t item = bias_begin + tid; item < bias_end; item += blockDim.x) {
+    const int32_t token = bias_token_ids[item];
+    if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+      saved_bias_values[item] = logits[base + token];
+    }
+  }
+  for (int32_t item = history_begin + tid; item < history_end; item += blockDim.x) {
+    const int32_t token = history_token_ids[item];
+    if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+      saved_history_values[item] = logits[base + token];
+    }
+  }
+  if (suppress_offsets != nullptr && suppress_token_ids != nullptr) {
+    for (int32_t item = suppress_begin + tid; item < suppress_end; item += blockDim.x) {
+      const int32_t token = suppress_token_ids[item];
+      if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+        saved_suppress_values[item] = logits[base + token];
+      }
+    }
+  }
+  if (suppress_eos) {
+    saved_eos_values[row] = logits[base + eos_token_ids[row]];
+  }
+  __syncthreads();
+
+  for (int32_t item = bias_begin + tid; item < bias_end; item += blockDim.x) {
+    const int32_t token = bias_token_ids[item];
+    if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+      logits[base + token] += bias_values[item];
+    }
+  }
+  __syncthreads();
+
+  const float repetition_penalty = repetition_penalties[row];
+  const float presence_penalty = presence_penalties[row];
+  const float frequency_penalty = frequency_penalties[row];
+  for (int32_t item = history_begin + tid; item < history_end; item += blockDim.x) {
+    const int32_t token = history_token_ids[item];
+    if (token < 0 || static_cast<int64_t>(token) >= vocab_size) {
+      continue;
+    }
+    logits[base + token] = sampler_apply_history_penalties(
+        logits[base + token], repetition_penalty, presence_penalty,
+        frequency_penalty, history_counts[item]);
+  }
+  __syncthreads();
+
+  if (suppress_offsets != nullptr && suppress_token_ids != nullptr) {
+    for (int32_t item = suppress_begin + tid; item < suppress_end; item += blockDim.x) {
+      const int32_t token = suppress_token_ids[item];
+      if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+        logits[base + token] = -INFINITY;
+      }
+    }
+  }
+  if (suppress_eos) {
+    logits[base + eos_token_ids[row]] = -INFINITY;
+  }
+}
+
+__global__ void sampler_restore_processors_inplace_rows_kernel(
+    float* __restrict__ logits,
+    const int32_t* __restrict__ bias_offsets,
+    const int32_t* __restrict__ bias_token_ids,
+    const float* __restrict__ saved_bias_values,
+    const int32_t* __restrict__ history_offsets,
+    const int32_t* __restrict__ history_token_ids,
+    const float* __restrict__ saved_history_values,
+    const int32_t* __restrict__ suppress_offsets,
+    const int32_t* __restrict__ suppress_token_ids,
+    const float* __restrict__ saved_suppress_values,
+    const int32_t* __restrict__ min_tokens,
+    const int32_t* __restrict__ eos_token_ids,
+    const uint64_t* __restrict__ step_indices,
+    const float* __restrict__ saved_eos_values,
+    int64_t rows,
+    int64_t vocab_size) {
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int64_t base = row * vocab_size;
+  const int32_t bias_begin = bias_offsets[row];
+  const int32_t bias_end = bias_offsets[row + 1];
+  for (int32_t item = bias_begin + tid; item < bias_end; item += blockDim.x) {
+    const int32_t token = bias_token_ids[item];
+    if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+      logits[base + token] = saved_bias_values[item];
+    }
+  }
+  const int32_t history_begin = history_offsets[row];
+  const int32_t history_end = history_offsets[row + 1];
+  for (int32_t item = history_begin + tid; item < history_end; item += blockDim.x) {
+    const int32_t token = history_token_ids[item];
+    if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+      logits[base + token] = saved_history_values[item];
+    }
+  }
+  if (suppress_offsets != nullptr && suppress_token_ids != nullptr) {
+    const int32_t suppress_begin = suppress_offsets[row];
+    const int32_t suppress_end = suppress_offsets[row + 1];
+    for (int32_t item = suppress_begin + tid; item < suppress_end; item += blockDim.x) {
+      const int32_t token = suppress_token_ids[item];
+      if (token >= 0 && static_cast<int64_t>(token) < vocab_size) {
+        logits[base + token] = saved_suppress_values[item];
+      }
+    }
+  }
+  if (tid == 0 && min_tokens != nullptr && eos_token_ids != nullptr && step_indices != nullptr &&
+      min_tokens[row] > 0 && step_indices[row] < static_cast<uint64_t>(min_tokens[row]) &&
+      eos_token_ids[row] >= 0 && static_cast<int64_t>(eos_token_ids[row]) < vocab_size) {
+    logits[base + eos_token_ids[row]] = saved_eos_values[row];
   }
 }
 
@@ -1252,6 +1423,127 @@ extern "C" int hipengine_sampler_apply_processors_f32_rows(
       min_tokens,
       eos_token_ids,
       step_indices,
+      rows,
+      vocab_size);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_sampler_apply_processors_inplace_f32_rows(
+    float* logits,
+    const int32_t* bias_offsets,
+    const int32_t* bias_token_ids,
+    const float* bias_values,
+    float* saved_bias_values,
+    const int32_t* history_offsets,
+    const int32_t* history_token_ids,
+    const int32_t* history_counts,
+    float* saved_history_values,
+    const float* repetition_penalties,
+    const float* presence_penalties,
+    const float* frequency_penalties,
+    const int32_t* suppress_offsets,
+    const int32_t* suppress_token_ids,
+    float* saved_suppress_values,
+    const int32_t* min_tokens,
+    const int32_t* eos_token_ids,
+    const uint64_t* step_indices,
+    float* saved_eos_values,
+    int64_t rows,
+    int64_t vocab_size,
+    int64_t threads,
+    hipStream_t stream) {
+  if (logits == nullptr || bias_offsets == nullptr || history_offsets == nullptr ||
+      repetition_penalties == nullptr || presence_penalties == nullptr || frequency_penalties == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const bool has_min_token_processor = min_tokens != nullptr || eos_token_ids != nullptr || step_indices != nullptr;
+  if (has_min_token_processor && (min_tokens == nullptr || eos_token_ids == nullptr || step_indices == nullptr ||
+      saved_eos_values == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows <= 0 || vocab_size <= 0 || vocab_size > INT32_MAX || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      sampler_apply_processors_inplace_rows_kernel,
+      dim3(static_cast<unsigned int>(rows)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      logits,
+      bias_offsets,
+      bias_token_ids,
+      bias_values,
+      saved_bias_values,
+      history_offsets,
+      history_token_ids,
+      history_counts,
+      saved_history_values,
+      repetition_penalties,
+      presence_penalties,
+      frequency_penalties,
+      suppress_offsets,
+      suppress_token_ids,
+      saved_suppress_values,
+      min_tokens,
+      eos_token_ids,
+      step_indices,
+      saved_eos_values,
+      rows,
+      vocab_size);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_sampler_restore_processors_inplace_f32_rows(
+    float* logits,
+    const int32_t* bias_offsets,
+    const int32_t* bias_token_ids,
+    const float* saved_bias_values,
+    const int32_t* history_offsets,
+    const int32_t* history_token_ids,
+    const float* saved_history_values,
+    const int32_t* suppress_offsets,
+    const int32_t* suppress_token_ids,
+    const float* saved_suppress_values,
+    const int32_t* min_tokens,
+    const int32_t* eos_token_ids,
+    const uint64_t* step_indices,
+    const float* saved_eos_values,
+    int64_t rows,
+    int64_t vocab_size,
+    int64_t threads,
+    hipStream_t stream) {
+  if (logits == nullptr || bias_offsets == nullptr || history_offsets == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const bool has_min_token_processor = min_tokens != nullptr || eos_token_ids != nullptr || step_indices != nullptr;
+  if (has_min_token_processor && (min_tokens == nullptr || eos_token_ids == nullptr || step_indices == nullptr ||
+      saved_eos_values == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows <= 0 || vocab_size <= 0 || vocab_size > INT32_MAX || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      sampler_restore_processors_inplace_rows_kernel,
+      dim3(static_cast<unsigned int>(rows)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      logits,
+      bias_offsets,
+      bias_token_ids,
+      saved_bias_values,
+      history_offsets,
+      history_token_ids,
+      saved_history_values,
+      suppress_offsets,
+      suppress_token_ids,
+      saved_suppress_values,
+      min_tokens,
+      eos_token_ids,
+      step_indices,
+      saved_eos_values,
       rows,
       vocab_size);
   return static_cast<int>(hipGetLastError());

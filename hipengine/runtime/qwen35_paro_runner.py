@@ -54,8 +54,9 @@ from hipengine.kernels.hip_gfx1100.attention.aotriton_wrap import build_aotriton
 from hipengine.kernels.hip_gfx1100.convert import fp16_to_bf16, fp16_to_bf16_strided_rows
 from hipengine.kernels.hip_gfx1100.norm import paro_rmsnorm_out_bf16, paro_rmsnorm_out_fp16
 from hipengine.kernels.hip_gfx1100.sampling import (
-    apply_processors_f32_rows,
+    apply_processors_inplace_f32_rows,
     build_sampler,
+    restore_processors_inplace_f32_rows,
     sample_temperature_f32_rows_i32,
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
@@ -10814,158 +10815,164 @@ class Qwen35ParoResidentSession:
         if state.has_forced_tokens:
             return self._sample_from_hidden_host(hidden, params, state)
         self._project_logits_device_from_hidden(hidden)
-        logits_ptr = self._native_sampler_logits_ptr(params, state)
-        library = self._native_sampler_library_handle()
-        temperature_buf = self._native_sampler_cached_scalar(
-            ("temperature",),
-            float(getattr(params, "temperature", 0.0)),
-            np.float32,
-        )
-        seed_buf = self._native_sampler_cached_scalar(
-            ("seed",),
-            int(state.seed) & ((1 << 64) - 1),
-            np.uint64,
-        )
-        out_indices = self._native_sampler_buffer("_native_sampler_out_indices_i32", DType.INT32.itemsize)
-        out_logprobs = self._native_sampler_buffer("_native_sampler_out_logprobs_f32", DType.FP32.itemsize)
-        top_k = int(getattr(params, "top_k", 0))
-        top_p = float(getattr(params, "top_p", 1.0))
-        min_p = float(getattr(params, "min_p", 0.0))
-        requested_top_logprobs = int(getattr(params, "top_logprobs", 0))
-        if requested_top_logprobs > 0 and top_k > 0 and requested_top_logprobs > top_k:
-            raise RuntimeError("native bounded top_logprobs require top_logprobs <= top_k")
-        out_top_indices = None
-        out_top_logprobs = None
-        top_logprobs_width = top_k if top_k > 0 else requested_top_logprobs
-        if requested_top_logprobs > 0:
-            out_top_indices = self._native_sampler_buffer(
-                "_native_sampler_top_indices_i32",
-                top_logprobs_width * DType.INT32.itemsize,
+        logits_ptr, restore_logits = self._native_sampler_logits_ptr(params, state)
+        restored = False
+        try:
+            library = self._native_sampler_library_handle()
+            temperature_buf = self._native_sampler_cached_scalar(
+                ("temperature",),
+                float(getattr(params, "temperature", 0.0)),
+                np.float32,
             )
-            out_top_logprobs = self._native_sampler_buffer(
-                "_native_sampler_top_logprobs_f32",
-                top_logprobs_width * DType.FP32.itemsize,
+            seed_buf = self._native_sampler_cached_scalar(
+                ("seed",),
+                int(state.seed) & ((1 << 64) - 1),
+                np.uint64,
             )
-        uses_probability_filter = top_p < 1.0 or min_p > 0.0
-        if top_k > 0:
-            top_p_buf = self._native_sampler_cached_scalar(("top_p",), top_p, np.float32) if uses_probability_filter else None
-            min_p_buf = self._native_sampler_cached_scalar(("min_p",), min_p, np.float32) if uses_probability_filter else None
-            sample_topk_temperature_f32_rows_i32(
-                logits_ptr,
-                temperature_buf.ptr,
-                seed_buf.ptr,
-                out_indices.ptr,
-                out_logprobs.ptr,
-                None if out_top_indices is None else out_top_indices.ptr,
-                None if out_top_logprobs is None else out_top_logprobs.ptr,
-                1,
-                self.vocab_size,
-                top_k,
-                top_ps_f32_ptr=None if top_p_buf is None else top_p_buf.ptr,
-                min_ps_f32_ptr=None if min_p_buf is None else min_p_buf.ptr,
-                out_indices_i64_ptr=self.lm_out_index.ptr,
-                out_values_f32_ptr=self.lm_out_value.ptr,
-                step_index=state.step_index,
-                threads=128,
-                library=library,
-                runtime=self.runtime,
-            )
-        elif uses_probability_filter:
-            top_p_buf = self._native_sampler_cached_scalar(("top_p",), top_p, np.float32)
-            min_p_buf = self._native_sampler_cached_scalar(("min_p",), min_p, np.float32)
-            retained_counts = self._native_sampler_buffer("_native_sampler_retained_counts_i32", DType.INT32.itemsize)
-            sample_top_p_temperature_f32_rows_i32(
-                logits_ptr,
-                temperature_buf.ptr,
-                top_p_buf.ptr,
-                min_p_buf.ptr,
-                seed_buf.ptr,
-                out_indices.ptr,
-                out_logprobs.ptr,
-                retained_counts.ptr,
-                1,
-                self.vocab_size,
-                out_top_indices_i32_ptr=None if out_top_indices is None else out_top_indices.ptr,
-                out_top_logprobs_f32_ptr=None if out_top_logprobs is None else out_top_logprobs.ptr,
-                top_logprobs=requested_top_logprobs,
-                out_indices_i64_ptr=self.lm_out_index.ptr,
-                out_values_f32_ptr=self.lm_out_value.ptr,
-                step_index=state.step_index,
-                threads=128,
-                library=library,
-                runtime=self.runtime,
-            )
-        else:
-            sample_temperature_f32_rows_i32(
-                logits_ptr,
-                temperature_buf.ptr,
-                seed_buf.ptr,
-                out_indices.ptr,
-                out_logprobs.ptr,
-                1,
-                self.vocab_size,
-                out_indices_i64_ptr=self.lm_out_index.ptr,
-                out_values_f32_ptr=self.lm_out_value.ptr,
-                step_index=state.step_index,
-                threads=128,
-                library=library,
-                runtime=self.runtime,
-            )
+            out_indices = self._native_sampler_buffer("_native_sampler_out_indices_i32", DType.INT32.itemsize)
+            out_logprobs = self._native_sampler_buffer("_native_sampler_out_logprobs_f32", DType.FP32.itemsize)
+            top_k = int(getattr(params, "top_k", 0))
+            top_p = float(getattr(params, "top_p", 1.0))
+            min_p = float(getattr(params, "min_p", 0.0))
+            requested_top_logprobs = int(getattr(params, "top_logprobs", 0))
+            if requested_top_logprobs > 0 and top_k > 0 and requested_top_logprobs > top_k:
+                raise RuntimeError("native bounded top_logprobs require top_logprobs <= top_k")
+            out_top_indices = None
+            out_top_logprobs = None
+            top_logprobs_width = top_k if top_k > 0 else requested_top_logprobs
             if requested_top_logprobs > 0:
-                sample_temperature_top_logprobs_f32_rows_i32(
+                out_top_indices = self._native_sampler_buffer(
+                    "_native_sampler_top_indices_i32",
+                    top_logprobs_width * DType.INT32.itemsize,
+                )
+                out_top_logprobs = self._native_sampler_buffer(
+                    "_native_sampler_top_logprobs_f32",
+                    top_logprobs_width * DType.FP32.itemsize,
+                )
+            uses_probability_filter = top_p < 1.0 or min_p > 0.0
+            if top_k > 0:
+                top_p_buf = self._native_sampler_cached_scalar(("top_p",), top_p, np.float32) if uses_probability_filter else None
+                min_p_buf = self._native_sampler_cached_scalar(("min_p",), min_p, np.float32) if uses_probability_filter else None
+                sample_topk_temperature_f32_rows_i32(
                     logits_ptr,
                     temperature_buf.ptr,
-                    out_top_indices.ptr,
-                    out_top_logprobs.ptr,
+                    seed_buf.ptr,
+                    out_indices.ptr,
+                    out_logprobs.ptr,
+                    None if out_top_indices is None else out_top_indices.ptr,
+                    None if out_top_logprobs is None else out_top_logprobs.ptr,
                     1,
                     self.vocab_size,
-                    requested_top_logprobs,
+                    top_k,
+                    top_ps_f32_ptr=None if top_p_buf is None else top_p_buf.ptr,
+                    min_ps_f32_ptr=None if min_p_buf is None else min_p_buf.ptr,
+                    out_indices_i64_ptr=self.lm_out_index.ptr,
+                    out_values_f32_ptr=self.lm_out_value.ptr,
+                    step_index=state.step_index,
                     threads=128,
                     library=library,
                     runtime=self.runtime,
                 )
-        self.runtime.device_synchronize()
-        index_i32 = np.empty((1,), dtype=np.int32)
-        logprob_host = np.empty((1,), dtype=np.float32)
-        copy_device_to_host(host_array_ptr(index_i32), out_indices, runtime=self.runtime)
-        copy_device_to_host(host_array_ptr(logprob_host), out_logprobs, runtime=self.runtime)
-        token_id = int(index_i32[0])
-        if token_id < 0 or token_id >= self.vocab_size:
-            raise RuntimeError(f"native sampler selected invalid token id {token_id}")
-        value_host = np.empty((1,), dtype=np.float32)
-        copy_device_to_host(host_array_ptr(value_host), self.lm_out_value, runtime=self.runtime)
-        top_logprobs: tuple[tuple[int, float], ...] = ()
-        if requested_top_logprobs > 0 and out_top_indices is not None and out_top_logprobs is not None:
-            top_indices_host = np.empty((top_logprobs_width,), dtype=np.int32)
-            top_logprobs_host = np.empty((top_logprobs_width,), dtype=np.float32)
-            copy_device_to_host(host_array_ptr(top_indices_host), out_top_indices, runtime=self.runtime)
-            copy_device_to_host(host_array_ptr(top_logprobs_host), out_top_logprobs, runtime=self.runtime)
-            pairs: list[tuple[int, float]] = []
-            for candidate_id, candidate_logprob in zip(top_indices_host, top_logprobs_host, strict=True):
-                if len(pairs) >= requested_top_logprobs:
-                    break
-                token = int(candidate_id)
-                logprob = float(candidate_logprob)
-                if token < 0 or token >= self.vocab_size or not np.isfinite(logprob):
-                    continue
-                pairs.append((token, logprob))
-            top_logprobs = tuple(pairs)
-        state.observe(token_id)
-        return Qwen35ParoAutoregressiveStepResult(
-            token_id=token_id,
-            token_text=_decode_token_cached(self.tokenizer, token_id),
-            logit=float(value_host[0]),
-            logprob=float(logprob_host[0]),
-            top_logprobs=top_logprobs,
-        )
+            elif uses_probability_filter:
+                top_p_buf = self._native_sampler_cached_scalar(("top_p",), top_p, np.float32)
+                min_p_buf = self._native_sampler_cached_scalar(("min_p",), min_p, np.float32)
+                retained_counts = self._native_sampler_buffer("_native_sampler_retained_counts_i32", DType.INT32.itemsize)
+                sample_top_p_temperature_f32_rows_i32(
+                    logits_ptr,
+                    temperature_buf.ptr,
+                    top_p_buf.ptr,
+                    min_p_buf.ptr,
+                    seed_buf.ptr,
+                    out_indices.ptr,
+                    out_logprobs.ptr,
+                    retained_counts.ptr,
+                    1,
+                    self.vocab_size,
+                    out_top_indices_i32_ptr=None if out_top_indices is None else out_top_indices.ptr,
+                    out_top_logprobs_f32_ptr=None if out_top_logprobs is None else out_top_logprobs.ptr,
+                    top_logprobs=requested_top_logprobs,
+                    out_indices_i64_ptr=self.lm_out_index.ptr,
+                    out_values_f32_ptr=self.lm_out_value.ptr,
+                    step_index=state.step_index,
+                    threads=128,
+                    library=library,
+                    runtime=self.runtime,
+                )
+            else:
+                sample_temperature_f32_rows_i32(
+                    logits_ptr,
+                    temperature_buf.ptr,
+                    seed_buf.ptr,
+                    out_indices.ptr,
+                    out_logprobs.ptr,
+                    1,
+                    self.vocab_size,
+                    out_indices_i64_ptr=self.lm_out_index.ptr,
+                    out_values_f32_ptr=self.lm_out_value.ptr,
+                    step_index=state.step_index,
+                    threads=128,
+                    library=library,
+                    runtime=self.runtime,
+                )
+                if requested_top_logprobs > 0:
+                    sample_temperature_top_logprobs_f32_rows_i32(
+                        logits_ptr,
+                        temperature_buf.ptr,
+                        out_top_indices.ptr,
+                        out_top_logprobs.ptr,
+                        1,
+                        self.vocab_size,
+                        requested_top_logprobs,
+                        threads=128,
+                        library=library,
+                        runtime=self.runtime,
+                    )
+            if restore_logits is not None:
+                restore_logits()
+                restored = True
+            self.runtime.device_synchronize()
+            index_i32 = np.empty((1,), dtype=np.int32)
+            logprob_host = np.empty((1,), dtype=np.float32)
+            copy_device_to_host(host_array_ptr(index_i32), out_indices, runtime=self.runtime)
+            copy_device_to_host(host_array_ptr(logprob_host), out_logprobs, runtime=self.runtime)
+            token_id = int(index_i32[0])
+            if token_id < 0 or token_id >= self.vocab_size:
+                raise RuntimeError(f"native sampler selected invalid token id {token_id}")
+            value_host = np.empty((1,), dtype=np.float32)
+            copy_device_to_host(host_array_ptr(value_host), self.lm_out_value, runtime=self.runtime)
+            top_logprobs: tuple[tuple[int, float], ...] = ()
+            if requested_top_logprobs > 0 and out_top_indices is not None and out_top_logprobs is not None:
+                top_indices_host = np.empty((top_logprobs_width,), dtype=np.int32)
+                top_logprobs_host = np.empty((top_logprobs_width,), dtype=np.float32)
+                copy_device_to_host(host_array_ptr(top_indices_host), out_top_indices, runtime=self.runtime)
+                copy_device_to_host(host_array_ptr(top_logprobs_host), out_top_logprobs, runtime=self.runtime)
+                pairs: list[tuple[int, float]] = []
+                for candidate_id, candidate_logprob in zip(top_indices_host, top_logprobs_host, strict=True):
+                    if len(pairs) >= requested_top_logprobs:
+                        break
+                    token = int(candidate_id)
+                    logprob = float(candidate_logprob)
+                    if token < 0 or token >= self.vocab_size or not np.isfinite(logprob):
+                        continue
+                    pairs.append((token, logprob))
+                top_logprobs = tuple(pairs)
+            state.observe(token_id)
+            return Qwen35ParoAutoregressiveStepResult(
+                token_id=token_id,
+                token_text=_decode_token_cached(self.tokenizer, token_id),
+                logit=float(value_host[0]),
+                logprob=float(logprob_host[0]),
+                top_logprobs=top_logprobs,
+            )
+        except BaseException:
+            if restore_logits is not None and not restored:
+                restore_logits()
+                self.runtime.device_synchronize()
+            raise
 
-    def _native_sampler_logits_ptr(self, params: Any, state: RowSamplingState) -> int:
+    def _native_sampler_logits_ptr(self, params: Any, state: RowSamplingState) -> tuple[int, Any | None]:
         if not _native_sampler_needs_processors(params):
-            return int(self.lm_logits.ptr)
-        processed = self._native_sampler_buffer(
-            "_native_sampler_processed_logits",
-            self.vocab_size * DType.FP32.itemsize,
-        )
+            return int(self.lm_logits.ptr), None
         bias_pairs = normalize_logit_bias_pairs(getattr(params, "logit_bias", None))
         for token_id, _bias in bias_pairs:
             if int(token_id) >= self.vocab_size:
@@ -11053,30 +11060,104 @@ class Qwen35ParoResidentSession:
             float(getattr(params, "frequency_penalty", 0.0)),
             np.float32,
         )
-        apply_processors_f32_rows(
-            self.lm_logits.ptr,
-            processed.ptr,
-            bias_offsets.ptr,
-            None if bias_ids is None else bias_ids.ptr,
-            None if bias_values is None else bias_values.ptr,
-            history_offsets.ptr,
-            None if history_ids is None else history_ids.ptr,
-            None if history_counts is None else history_counts.ptr,
-            repetition.ptr,
-            presence.ptr,
-            frequency.ptr,
+        saved_bias_buf = (
+            self._native_sampler_buffer(
+                "_native_sampler_saved_bias_f32",
+                len(bias_pairs) * DType.FP32.itemsize,
+            )
+            if bias_pairs
+            else None
+        )
+        saved_history_buf = (
+            self._native_sampler_buffer(
+                "_native_sampler_saved_history_f32",
+                len(history_pairs) * DType.FP32.itemsize,
+            )
+            if history_pairs
+            else None
+        )
+        saved_suppress_buf = (
+            self._native_sampler_buffer(
+                "_native_sampler_saved_suppress_f32",
+                len(suppress_ids) * DType.FP32.itemsize,
+            )
+            if suppress_ids
+            else None
+        )
+        saved_eos_buf = (
+            self._native_sampler_buffer("_native_sampler_saved_eos_f32", DType.FP32.itemsize)
+            if min_tokens > 0
+            else None
+        )
+        bias_offsets_ptr = int(bias_offsets.ptr)
+        bias_ids_ptr = None if bias_ids is None else int(bias_ids.ptr)
+        bias_values_ptr = None if bias_values is None else int(bias_values.ptr)
+        saved_bias_ptr = None if saved_bias_buf is None else int(saved_bias_buf.ptr)
+        history_offsets_ptr = int(history_offsets.ptr)
+        history_ids_ptr = None if history_ids is None else int(history_ids.ptr)
+        history_counts_ptr = None if history_counts is None else int(history_counts.ptr)
+        saved_history_ptr = None if saved_history_buf is None else int(saved_history_buf.ptr)
+        suppress_offsets_ptr = int(suppress_offsets.ptr)
+        suppress_ids_ptr = None if suppress_ids_buf is None else int(suppress_ids_buf.ptr)
+        saved_suppress_ptr = None if saved_suppress_buf is None else int(saved_suppress_buf.ptr)
+        min_tokens_ptr = None if min_tokens_buf is None else int(min_tokens_buf.ptr)
+        eos_ptr = None if eos_token_ids_buf is None else int(eos_token_ids_buf.ptr)
+        step_ptr = None if step_indices_buf is None else int(step_indices_buf.ptr)
+        saved_eos_ptr = None if saved_eos_buf is None else int(saved_eos_buf.ptr)
+        library = self._native_sampler_library_handle()
+        runtime = self.runtime
+        logits_ptr = int(self.lm_logits.ptr)
+        apply_processors_inplace_f32_rows(
+            logits_ptr,
+            bias_offsets_ptr,
+            bias_ids_ptr,
+            bias_values_ptr,
+            saved_bias_ptr,
+            history_offsets_ptr,
+            history_ids_ptr,
+            history_counts_ptr,
+            saved_history_ptr,
+            int(repetition.ptr),
+            int(presence.ptr),
+            int(frequency.ptr),
             1,
             self.vocab_size,
-            suppress_offsets_i32_ptr=suppress_offsets.ptr,
-            suppress_token_ids_i32_ptr=None if suppress_ids_buf is None else suppress_ids_buf.ptr,
-            min_tokens_i32_ptr=None if min_tokens_buf is None else min_tokens_buf.ptr,
-            eos_token_ids_i32_ptr=None if eos_token_ids_buf is None else eos_token_ids_buf.ptr,
-            step_indices_u64_ptr=None if step_indices_buf is None else step_indices_buf.ptr,
+            suppress_offsets_i32_ptr=suppress_offsets_ptr,
+            suppress_token_ids_i32_ptr=suppress_ids_ptr,
+            saved_suppress_values_f32_ptr=saved_suppress_ptr,
+            min_tokens_i32_ptr=min_tokens_ptr,
+            eos_token_ids_i32_ptr=eos_ptr,
+            step_indices_u64_ptr=step_ptr,
+            saved_eos_values_f32_ptr=saved_eos_ptr,
             threads=128,
-            library=self._native_sampler_library_handle(),
-            runtime=self.runtime,
+            library=library,
+            runtime=runtime,
         )
-        return int(processed.ptr)
+
+        def restore_logits() -> None:
+            restore_processors_inplace_f32_rows(
+                logits_ptr,
+                bias_offsets_ptr,
+                bias_ids_ptr,
+                saved_bias_ptr,
+                history_offsets_ptr,
+                history_ids_ptr,
+                saved_history_ptr,
+                1,
+                self.vocab_size,
+                suppress_offsets_i32_ptr=suppress_offsets_ptr,
+                suppress_token_ids_i32_ptr=suppress_ids_ptr,
+                saved_suppress_values_f32_ptr=saved_suppress_ptr,
+                min_tokens_i32_ptr=min_tokens_ptr,
+                eos_token_ids_i32_ptr=eos_ptr,
+                step_indices_u64_ptr=step_ptr,
+                saved_eos_values_f32_ptr=saved_eos_ptr,
+                threads=128,
+                library=library,
+                runtime=runtime,
+            )
+
+        return logits_ptr, restore_logits
 
     def _native_sampler_library_handle(self):
         library = self._native_sampler_library

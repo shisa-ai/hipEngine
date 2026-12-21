@@ -34,7 +34,8 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
     sample_sorted_f32_rows_i32,
 )
 from hipengine.kernels.hip_gfx1100.sampling import (
-    apply_processors_f32_rows,
+    apply_processors_inplace_f32_rows,
+    restore_processors_inplace_f32_rows,
     sample_temperature_f32_rows_i32,
     sample_temperature_top_logprobs_f32_rows_i32,
     sample_top_p_temperature_f32_rows_i32,
@@ -217,23 +218,30 @@ class NativeSamplerWorkspace:
                     "native sampler does not admit dynamic forced-token queues"
                 )
 
-        processed_ptr = self._processed_logits_ptr_rows(
+        sample_logits_ptr, restore_logits = self._prepare_logits_rows(
             int(logits_f32_ptr),
             params_tuple,
             state_tuple,
             stream=int(stream),
         )
-        return self._sample_stochastic_rows(
-            processed_ptr,
-            params_tuple,
-            state_tuple,
-            top_k=next(iter(top_ks)),
-            requested_top=next(iter(top_logprobs)),
-            step_index=next(iter(step_indices)),
-            out_indices_i64_ptr=out_indices_i64_ptr,
-            out_values_f32_ptr=out_values_f32_ptr,
-            stream=int(stream),
-        )
+        try:
+            return self._sample_stochastic_rows(
+                sample_logits_ptr,
+                params_tuple,
+                state_tuple,
+                top_k=next(iter(top_ks)),
+                requested_top=next(iter(top_logprobs)),
+                step_index=next(iter(step_indices)),
+                out_indices_i64_ptr=out_indices_i64_ptr,
+                out_values_f32_ptr=out_values_f32_ptr,
+                restore_logits=restore_logits,
+                stream=int(stream),
+            )
+        except BaseException:
+            if restore_logits is not None:
+                restore_logits()
+                self._synchronize(int(stream))
+            raise
 
     def close(self) -> None:
         if self.closed:
@@ -256,6 +264,7 @@ class NativeSamplerWorkspace:
         step_index: int,
         out_indices_i64_ptr: int | None,
         out_values_f32_ptr: int | None,
+        restore_logits: Any | None = None,
         stream: int,
     ) -> tuple[SampleResult, ...]:
         rows = len(params_rows)
@@ -422,6 +431,8 @@ class NativeSamplerWorkspace:
                     runtime=self.runtime,
                 )
 
+        if restore_logits is not None:
+            restore_logits()
         self._synchronize(stream)
         selected_ids = self._read_pointer(
             out_indices.ptr,
@@ -536,22 +547,18 @@ class NativeSamplerWorkspace:
         self._last_selection = {"scope": scope, **selection, "rows": rows}
         return tuple(results)
 
-    def _processed_logits_ptr_rows(
+    def _prepare_logits_rows(
         self,
         logits_ptr: int,
         params_rows: tuple[Any, ...],
         states: tuple[RowSamplingState, ...],
         *,
         stream: int,
-    ) -> int:
+    ) -> tuple[int, Any | None]:
         if not any(_needs_processors(params) for params in params_rows):
-            return int(logits_ptr)
+            return int(logits_ptr), None
 
         rows = len(params_rows)
-        processed = self._buffer(
-            "processed_logits",
-            rows * self.vocab_size * DType.FP32.itemsize,
-        )
         bias_rows = tuple(
             normalize_logit_bias_pairs(getattr(params, "logit_bias", None))
             for params in params_rows
@@ -682,36 +689,110 @@ class NativeSamplerWorkspace:
             if has_min_tokens
             else None
         )
+        saved_bias_buf = (
+            self._buffer("processor_saved_bias_f32", int(bias_ids.size) * DType.FP32.itemsize)
+            if bias_ids.size > 0
+            else None
+        )
+        saved_history_buf = (
+            self._buffer(
+                "processor_saved_history_f32",
+                int(history_ids.size) * DType.FP32.itemsize,
+            )
+            if history_ids.size > 0
+            else None
+        )
+        saved_suppress_buf = (
+            self._buffer(
+                "processor_saved_suppress_f32",
+                int(suppress_ids.size) * DType.FP32.itemsize,
+            )
+            if suppress_ids.size > 0
+            else None
+        )
+        saved_eos_buf = (
+            self._buffer("processor_saved_eos_f32", rows * DType.FP32.itemsize)
+            if has_min_tokens
+            else None
+        )
+        bias_offsets_ptr = int(bias_offsets_buf.ptr)
+        bias_ids_ptr = None if bias_ids_buf is None else int(bias_ids_buf.ptr)
+        bias_values_ptr = None if bias_values_buf is None else int(bias_values_buf.ptr)
+        saved_bias_ptr = None if saved_bias_buf is None else int(saved_bias_buf.ptr)
+        history_offsets_ptr = int(history_offsets_buf.ptr)
+        history_ids_ptr = None if history_ids_buf is None else int(history_ids_buf.ptr)
+        history_counts_ptr = (
+            None if history_counts_buf is None else int(history_counts_buf.ptr)
+        )
+        saved_history_ptr = (
+            None if saved_history_buf is None else int(saved_history_buf.ptr)
+        )
+        suppress_offsets_ptr = int(suppress_offsets_buf.ptr)
+        suppress_ids_ptr = None if suppress_ids_buf is None else int(suppress_ids_buf.ptr)
+        saved_suppress_ptr = (
+            None if saved_suppress_buf is None else int(saved_suppress_buf.ptr)
+        )
+        min_tokens_ptr = None if min_tokens_buf is None else int(min_tokens_buf.ptr)
+        eos_ptr = None if eos_buf is None else int(eos_buf.ptr)
+        step_ptr = None if step_buf is None else int(step_buf.ptr)
+        saved_eos_ptr = None if saved_eos_buf is None else int(saved_eos_buf.ptr)
+        library = self.sampler_library
+        runtime = self.runtime
+        logits_ptr_int = int(logits_ptr)
 
-        apply_processors_f32_rows(
-            int(logits_ptr),
-            processed.ptr,
-            bias_offsets_buf.ptr,
-            None if bias_ids_buf is None else bias_ids_buf.ptr,
-            None if bias_values_buf is None else bias_values_buf.ptr,
-            history_offsets_buf.ptr,
-            None if history_ids_buf is None else history_ids_buf.ptr,
-            None if history_counts_buf is None else history_counts_buf.ptr,
-            repetition_buf.ptr,
-            presence_buf.ptr,
-            frequency_buf.ptr,
+        apply_processors_inplace_f32_rows(
+            logits_ptr_int,
+            bias_offsets_ptr,
+            bias_ids_ptr,
+            bias_values_ptr,
+            saved_bias_ptr,
+            history_offsets_ptr,
+            history_ids_ptr,
+            history_counts_ptr,
+            saved_history_ptr,
+            int(repetition_buf.ptr),
+            int(presence_buf.ptr),
+            int(frequency_buf.ptr),
             rows,
             self.vocab_size,
-            suppress_offsets_i32_ptr=suppress_offsets_buf.ptr,
-            suppress_token_ids_i32_ptr=(
-                None if suppress_ids_buf is None else suppress_ids_buf.ptr
-            ),
-            min_tokens_i32_ptr=(
-                None if min_tokens_buf is None else min_tokens_buf.ptr
-            ),
-            eos_token_ids_i32_ptr=None if eos_buf is None else eos_buf.ptr,
-            step_indices_u64_ptr=None if step_buf is None else step_buf.ptr,
+            suppress_offsets_i32_ptr=suppress_offsets_ptr,
+            suppress_token_ids_i32_ptr=suppress_ids_ptr,
+            saved_suppress_values_f32_ptr=saved_suppress_ptr,
+            min_tokens_i32_ptr=min_tokens_ptr,
+            eos_token_ids_i32_ptr=eos_ptr,
+            step_indices_u64_ptr=step_ptr,
+            saved_eos_values_f32_ptr=saved_eos_ptr,
             threads=128,
             stream=stream,
-            library=self.sampler_library,
-            runtime=self.runtime,
+            library=library,
+            runtime=runtime,
         )
-        return int(processed.ptr)
+
+        def restore_logits() -> None:
+            restore_processors_inplace_f32_rows(
+                logits_ptr_int,
+                bias_offsets_ptr,
+                bias_ids_ptr,
+                saved_bias_ptr,
+                history_offsets_ptr,
+                history_ids_ptr,
+                saved_history_ptr,
+                rows,
+                self.vocab_size,
+                suppress_offsets_i32_ptr=suppress_offsets_ptr,
+                suppress_token_ids_i32_ptr=suppress_ids_ptr,
+                saved_suppress_values_f32_ptr=saved_suppress_ptr,
+                min_tokens_i32_ptr=min_tokens_ptr,
+                eos_token_ids_i32_ptr=eos_ptr,
+                step_indices_u64_ptr=step_ptr,
+                saved_eos_values_f32_ptr=saved_eos_ptr,
+                threads=128,
+                stream=stream,
+                library=library,
+                runtime=runtime,
+            )
+
+        return logits_ptr_int, restore_logits
 
     def _alloc(self, nbytes: int) -> DeviceBuffer:
         buffer = malloc(max(4, int(nbytes)), runtime=self.runtime)

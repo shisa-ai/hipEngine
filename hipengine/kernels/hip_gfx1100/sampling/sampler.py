@@ -12,6 +12,8 @@ from hipengine.kernels.registry import KernelKey, register
 _SOURCE = Path(__file__).with_name("sampler.hip")
 _OUTPUT_NAME = "sampler.so"
 _SYMBOL_PROCESSORS = "hipengine_sampler_apply_processors_f32_rows"
+_SYMBOL_PROCESSORS_INPLACE = "hipengine_sampler_apply_processors_inplace_f32_rows"
+_SYMBOL_RESTORE_PROCESSORS_INPLACE = "hipengine_sampler_restore_processors_inplace_f32_rows"
 _SYMBOL_TEMPERATURE = "hipengine_sampler_temperature_f32_rows_i32"
 _SYMBOL_TEMPERATURE_TOP_LOGPROBS = "hipengine_sampler_temperature_top_logprobs_f32_rows_i32"
 _SYMBOL_TOPP_TEMPERATURE = "hipengine_sampler_top_p_temperature_f32_rows_i32"
@@ -138,6 +140,181 @@ def apply_processors_f32_rows(
         ctypes.c_void_p(min_tokens_i32_ptr) if min_tokens_i32_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(eos_token_ids_i32_ptr) if eos_token_ids_i32_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(step_indices_u64_ptr) if step_indices_u64_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(vocab_size),
+        ctypes.c_int64(threads),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def apply_processors_inplace_f32_rows(
+    logits_f32_ptr: int,
+    bias_offsets_i32_ptr: int,
+    bias_token_ids_i32_ptr: int | None,
+    bias_values_f32_ptr: int | None,
+    saved_bias_values_f32_ptr: int | None,
+    history_offsets_i32_ptr: int,
+    history_token_ids_i32_ptr: int | None,
+    history_counts_i32_ptr: int | None,
+    saved_history_values_f32_ptr: int | None,
+    repetition_penalties_f32_ptr: int,
+    presence_penalties_f32_ptr: int,
+    frequency_penalties_f32_ptr: int,
+    rows: int,
+    vocab_size: int,
+    *,
+    suppress_offsets_i32_ptr: int | None = None,
+    suppress_token_ids_i32_ptr: int | None = None,
+    saved_suppress_values_f32_ptr: int | None = None,
+    min_tokens_i32_ptr: int | None = None,
+    eos_token_ids_i32_ptr: int | None = None,
+    step_indices_u64_ptr: int | None = None,
+    saved_eos_values_f32_ptr: int | None = None,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Apply sparse sampler processors in place and save touched originals.
+
+    This is the sparse alternative to :func:`apply_processors_f32_rows`: it
+    touches only CSR-listed bias, history, suppression, and min-token EOS
+    entries instead of copying the full vocabulary. Saved values let the
+    caller restore the exact input logits with
+    :func:`restore_processors_inplace_f32_rows` after sampling. The operation
+    order and arithmetic are identical to the full-copy processor. Non-finite
+    entries are left non-finite (the samplers skip all non-finite logits);
+    callers must restore before exposing raw logits.
+    """
+
+    _check_rows_vocab(rows, vocab_size)
+    _check_threads(threads)
+    library = library or build_sampler(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_PROCESSORS_INPLACE)
+    fn.argtypes = [
+        ctypes.c_void_p,  # logits f32
+        ctypes.c_void_p,  # bias offsets i32 [rows+1]
+        ctypes.c_void_p,  # bias token ids i32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # bias values f32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # saved bias values f32 (nullable when empty)
+        ctypes.c_void_p,  # history offsets i32 [rows+1]
+        ctypes.c_void_p,  # history token ids i32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # history counts i32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # saved history values f32 (nullable when empty)
+        ctypes.c_void_p,  # repetition penalties f32 [rows]
+        ctypes.c_void_p,  # presence penalties f32 [rows]
+        ctypes.c_void_p,  # frequency penalties f32 [rows]
+        ctypes.c_void_p,  # suppress offsets i32 [rows+1] (nullable)
+        ctypes.c_void_p,  # suppress token ids i32 (nullable)
+        ctypes.c_void_p,  # saved suppress values f32 (nullable)
+        ctypes.c_void_p,  # min tokens i32 [rows] (nullable)
+        ctypes.c_void_p,  # eos token ids i32 [rows] (nullable)
+        ctypes.c_void_p,  # step indices u64 [rows] (nullable)
+        ctypes.c_void_p,  # saved eos values f32 [rows] (nullable)
+        ctypes.c_int64,   # rows
+        ctypes.c_int64,   # vocab size
+        ctypes.c_int64,   # threads
+        ctypes.c_void_p,  # stream
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(logits_f32_ptr),
+        ctypes.c_void_p(bias_offsets_i32_ptr),
+        ctypes.c_void_p(bias_token_ids_i32_ptr) if bias_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(bias_values_f32_ptr) if bias_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_bias_values_f32_ptr) if saved_bias_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(history_offsets_i32_ptr),
+        ctypes.c_void_p(history_token_ids_i32_ptr) if history_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(history_counts_i32_ptr) if history_counts_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_history_values_f32_ptr) if saved_history_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(repetition_penalties_f32_ptr),
+        ctypes.c_void_p(presence_penalties_f32_ptr),
+        ctypes.c_void_p(frequency_penalties_f32_ptr),
+        ctypes.c_void_p(suppress_offsets_i32_ptr) if suppress_offsets_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(suppress_token_ids_i32_ptr) if suppress_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_suppress_values_f32_ptr) if saved_suppress_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(min_tokens_i32_ptr) if min_tokens_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(eos_token_ids_i32_ptr) if eos_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(step_indices_u64_ptr) if step_indices_u64_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_eos_values_f32_ptr) if saved_eos_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(vocab_size),
+        ctypes.c_int64(threads),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def restore_processors_inplace_f32_rows(
+    logits_f32_ptr: int,
+    bias_offsets_i32_ptr: int,
+    bias_token_ids_i32_ptr: int | None,
+    saved_bias_values_f32_ptr: int | None,
+    history_offsets_i32_ptr: int,
+    history_token_ids_i32_ptr: int | None,
+    saved_history_values_f32_ptr: int | None,
+    rows: int,
+    vocab_size: int,
+    *,
+    suppress_offsets_i32_ptr: int | None = None,
+    suppress_token_ids_i32_ptr: int | None = None,
+    saved_suppress_values_f32_ptr: int | None = None,
+    min_tokens_i32_ptr: int | None = None,
+    eos_token_ids_i32_ptr: int | None = None,
+    step_indices_u64_ptr: int | None = None,
+    saved_eos_values_f32_ptr: int | None = None,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Restore logits touched by :func:`apply_processors_inplace_f32_rows`."""
+
+    _check_rows_vocab(rows, vocab_size)
+    _check_threads(threads)
+    library = library or build_sampler(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_RESTORE_PROCESSORS_INPLACE)
+    fn.argtypes = [
+        ctypes.c_void_p,  # logits f32
+        ctypes.c_void_p,  # bias offsets i32 [rows+1]
+        ctypes.c_void_p,  # bias token ids i32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # saved bias values f32 (nullable when empty)
+        ctypes.c_void_p,  # history offsets i32 [rows+1]
+        ctypes.c_void_p,  # history token ids i32 (nullable when offsets are empty)
+        ctypes.c_void_p,  # saved history values f32 (nullable when empty)
+        ctypes.c_void_p,  # suppress offsets i32 [rows+1] (nullable)
+        ctypes.c_void_p,  # suppress token ids i32 (nullable)
+        ctypes.c_void_p,  # saved suppress values f32 (nullable)
+        ctypes.c_void_p,  # min tokens i32 [rows] (nullable)
+        ctypes.c_void_p,  # eos token ids i32 [rows] (nullable)
+        ctypes.c_void_p,  # step indices u64 [rows] (nullable)
+        ctypes.c_void_p,  # saved eos values f32 [rows] (nullable)
+        ctypes.c_int64,   # rows
+        ctypes.c_int64,   # vocab size
+        ctypes.c_int64,   # threads
+        ctypes.c_void_p,  # stream
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(logits_f32_ptr),
+        ctypes.c_void_p(bias_offsets_i32_ptr),
+        ctypes.c_void_p(bias_token_ids_i32_ptr) if bias_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_bias_values_f32_ptr) if saved_bias_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(history_offsets_i32_ptr),
+        ctypes.c_void_p(history_token_ids_i32_ptr) if history_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_history_values_f32_ptr) if saved_history_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(suppress_offsets_i32_ptr) if suppress_offsets_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(suppress_token_ids_i32_ptr) if suppress_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_suppress_values_f32_ptr) if saved_suppress_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(min_tokens_i32_ptr) if min_tokens_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(eos_token_ids_i32_ptr) if eos_token_ids_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(step_indices_u64_ptr) if step_indices_u64_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(saved_eos_values_f32_ptr) if saved_eos_values_f32_ptr is not None else ctypes.c_void_p(),
         ctypes.c_int64(rows),
         ctypes.c_int64(vocab_size),
         ctypes.c_int64(threads),

@@ -9,7 +9,9 @@ import pytest
 
 from hipengine.kernels.hip_gfx1100.sampling import (
     apply_processors_f32_rows,
+    apply_processors_inplace_f32_rows,
     plan_sampler_build,
+    restore_processors_inplace_f32_rows,
     register_sampler_kernels,
     sample_temperature_f32_rows_i32,
     sample_temperature_top_logprobs_f32_rows_i32,
@@ -101,6 +103,18 @@ def test_sampler_mtp_topk_key_satisfies_runtime_optimization_preflight() -> None
 def test_sampler_wrapper_validates_shapes_before_loading_hip() -> None:
     with pytest.raises(ValueError, match="rows"):
         apply_processors_f32_rows(0, 0, 0, None, None, 0, None, None, 0, 0, 0, rows=0, vocab_size=16)
+    with pytest.raises(ValueError, match="rows"):
+        apply_processors_inplace_f32_rows(0, 0, None, None, None, 0, None, None, None, 0, 0, 0, rows=0, vocab_size=16)
+    with pytest.raises(ValueError, match="vocab_size"):
+        apply_processors_inplace_f32_rows(0, 0, None, None, None, 0, None, None, None, 0, 0, 0, rows=1, vocab_size=0)
+    with pytest.raises(ValueError, match="threads"):
+        apply_processors_inplace_f32_rows(0, 0, None, None, None, 0, None, None, None, 0, 0, 0, rows=1, vocab_size=16, threads=256)
+    with pytest.raises(ValueError, match="rows"):
+        restore_processors_inplace_f32_rows(0, 0, None, None, 0, None, None, rows=0, vocab_size=16)
+    with pytest.raises(ValueError, match="vocab_size"):
+        restore_processors_inplace_f32_rows(0, 0, None, None, 0, None, None, rows=1, vocab_size=0)
+    with pytest.raises(ValueError, match="threads"):
+        restore_processors_inplace_f32_rows(0, 0, None, None, 0, None, None, rows=1, vocab_size=16, threads=256)
     with pytest.raises(ValueError, match="vocab_size"):
         apply_processors_f32_rows(0, 0, 0, None, None, 0, None, None, 0, 0, 0, rows=1, vocab_size=0)
     with pytest.raises(ValueError, match="threads"):
@@ -474,6 +488,231 @@ def test_logits_processors_match_host_order(hip_test_target_arch) -> None:
             free(buf)
 
 
+@pytest.mark.skipif(not _has_gfx1100(), reason="gfx1100 HIP runtime not available")
+def test_inplace_sparse_processors_match_copy_path_and_restore(hip_test_target_arch) -> None:
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.backends import hip_target_arch_environment
+    from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+    from hipengine.kernels.hip_gfx1100.sampling.sampler import (
+        fast_sampler_scratch_bytes,
+        sample_sorted_f32_rows_i32,
+    )
+
+    rng = np.random.default_rng(20261221)
+    rows, vocab_size = 3, 96
+    logits = rng.standard_normal((rows, vocab_size)).astype(np.float32)
+    # Overlap bias/history/suppress/eos and duplicate suppression entries.
+    bias_offsets = np.array([0, 3, 3, 5], dtype=np.int32)
+    bias_token_ids = np.array([0, 7, 11, 1, 4], dtype=np.int32)
+    bias_values = np.array([1.5, -0.25, 0.5, 2.0, -1.0], dtype=np.float32)
+    history_offsets = np.array([0, 4, 4, 8], dtype=np.int32)
+    history_token_ids = np.array([0, 3, 7, 20, 1, 4, 9, 40], dtype=np.int32)
+    history_counts = np.array([2, 1, 3, 1, 2, 1, 4, 1], dtype=np.int32)
+    repetition_penalties = np.array([1.3, 1.0, 1.2], dtype=np.float32)
+    presence_penalties = np.array([0.4, 0.0, -0.2], dtype=np.float32)
+    frequency_penalties = np.array([0.1, 0.0, 0.3], dtype=np.float32)
+    suppress_offsets = np.array([0, 3, 4, 7], dtype=np.int32)
+    suppress_token_ids = np.array([7, 7, 11, 1, 4, 4, 9], dtype=np.int32)
+    min_tokens = np.array([3, 0, 2], dtype=np.int32)
+    eos_token_ids = np.array([4, 0, 7], dtype=np.int32)
+    step_indices = np.array([1, 0, 0], dtype=np.uint64)
+    expected = _cpu_process_reference(
+        logits,
+        bias_offsets,
+        bias_token_ids,
+        bias_values,
+        history_offsets,
+        history_token_ids,
+        history_counts,
+        repetition_penalties,
+        presence_penalties,
+        frequency_penalties,
+        suppress_offsets=suppress_offsets,
+        suppress_token_ids=suppress_token_ids,
+        min_tokens=min_tokens,
+        eos_token_ids=eos_token_ids,
+        step_indices=step_indices,
+    )
+    compiler_file = os.environ.get("HIPENGINE_COMPILER_VERSION_FILE")
+    compiler_version = pathlib.Path(compiler_file).read_text(encoding="utf-8") if compiler_file else None
+    with hip_target_arch_environment(hip_test_target_arch):
+        lib = build_sampler(load=True, compiler_version=compiler_version)
+    bufs = []
+
+    def upload(array: np.ndarray):
+        arr = np.ascontiguousarray(array)
+        buf = malloc(max(arr.nbytes, 4))
+        bufs.append(buf)
+        copy_host_to_device(buf, host_array_ptr(arr), arr.nbytes)
+        return buf
+
+    def alloc(nbytes: int):
+        buf = malloc(max(int(nbytes), 4))
+        bufs.append(buf)
+        return buf
+
+    try:
+        logits_copy_d = upload(logits)
+        processed_d = alloc(logits.nbytes)
+        logits_inplace_d = upload(logits)
+        bias_offsets_d = upload(bias_offsets)
+        bias_ids_d = upload(bias_token_ids)
+        bias_values_d = upload(bias_values)
+        history_offsets_d = upload(history_offsets)
+        history_ids_d = upload(history_token_ids)
+        history_counts_d = upload(history_counts)
+        repetition_d = upload(repetition_penalties)
+        presence_d = upload(presence_penalties)
+        frequency_d = upload(frequency_penalties)
+        suppress_offsets_d = upload(suppress_offsets)
+        suppress_ids_d = upload(suppress_token_ids)
+        min_tokens_d = upload(min_tokens)
+        eos_token_ids_d = upload(eos_token_ids)
+        step_indices_d = upload(step_indices)
+        saved_bias_d = alloc(bias_token_ids.nbytes)
+        saved_history_d = alloc(history_token_ids.nbytes)
+        saved_suppress_d = alloc(suppress_token_ids.nbytes)
+        saved_eos_d = alloc(rows * 4)
+        apply_processors_f32_rows(
+            logits_copy_d.ptr,
+            processed_d.ptr,
+            bias_offsets_d.ptr,
+            bias_ids_d.ptr,
+            bias_values_d.ptr,
+            history_offsets_d.ptr,
+            history_ids_d.ptr,
+            history_counts_d.ptr,
+            repetition_d.ptr,
+            presence_d.ptr,
+            frequency_d.ptr,
+            rows,
+            vocab_size,
+            suppress_offsets_i32_ptr=suppress_offsets_d.ptr,
+            suppress_token_ids_i32_ptr=suppress_ids_d.ptr,
+            min_tokens_i32_ptr=min_tokens_d.ptr,
+            eos_token_ids_i32_ptr=eos_token_ids_d.ptr,
+            step_indices_u64_ptr=step_indices_d.ptr,
+            threads=128,
+            library=lib,
+        )
+        apply_processors_inplace_f32_rows(
+            logits_inplace_d.ptr,
+            bias_offsets_d.ptr,
+            bias_ids_d.ptr,
+            bias_values_d.ptr,
+            saved_bias_d.ptr,
+            history_offsets_d.ptr,
+            history_ids_d.ptr,
+            history_counts_d.ptr,
+            saved_history_d.ptr,
+            repetition_d.ptr,
+            presence_d.ptr,
+            frequency_d.ptr,
+            rows,
+            vocab_size,
+            suppress_offsets_i32_ptr=suppress_offsets_d.ptr,
+            suppress_token_ids_i32_ptr=suppress_ids_d.ptr,
+            saved_suppress_values_f32_ptr=saved_suppress_d.ptr,
+            min_tokens_i32_ptr=min_tokens_d.ptr,
+            eos_token_ids_i32_ptr=eos_token_ids_d.ptr,
+            step_indices_u64_ptr=step_indices_d.ptr,
+            saved_eos_values_f32_ptr=saved_eos_d.ptr,
+            threads=128,
+            library=lib,
+        )
+        observed_old = np.empty_like(logits)
+        observed_inplace = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(observed_old), processed_d, observed_old.nbytes)
+        copy_device_to_host(host_array_ptr(observed_inplace), logits_inplace_d, observed_inplace.nbytes)
+        np.testing.assert_array_equal(observed_old, expected)
+        np.testing.assert_array_equal(observed_inplace, expected)
+
+        temperatures = np.array([0.8, 1.0, 0.7], dtype=np.float32)
+        top_ps = np.array([0.9, 0.85, 0.95], dtype=np.float32)
+        min_ps = np.array([0.05, 0.0, 0.1], dtype=np.float32)
+        seeds = np.array([11, 22, 33], dtype=np.uint64)
+        temps_d = upload(temperatures)
+        top_ps_d = upload(top_ps)
+        min_ps_d = upload(min_ps)
+        seeds_d = upload(seeds)
+        scratch_bytes = fast_sampler_scratch_bytes(rows, vocab_size)
+        scratch_d = alloc(scratch_bytes)
+        old_out = [alloc(rows * 4) for _ in range(3)]
+        new_out = [alloc(rows * 4) for _ in range(3)]
+        old_commit_i = alloc(rows * 8)
+        new_commit_i = alloc(rows * 8)
+        old_commit_v = alloc(rows * 4)
+        new_commit_v = alloc(rows * 4)
+        old_top_i = alloc(rows * 5 * 4)
+        new_top_i = alloc(rows * 5 * 4)
+        old_top_v = alloc(rows * 5 * 4)
+        new_top_v = alloc(rows * 5 * 4)
+        for idx_d, logits_ptr in ((old_out, processed_d.ptr), (new_out, logits_inplace_d.ptr)):
+            sample_sorted_f32_rows_i32(
+                logits_ptr,
+                temps_d.ptr,
+                top_ps_d.ptr,
+                min_ps_d.ptr,
+                seeds_d.ptr,
+                idx_d[0].ptr,
+                idx_d[1].ptr,
+                idx_d[2].ptr,
+                rows,
+                vocab_size,
+                scratch_ptr=scratch_d.ptr,
+                scratch_bytes=scratch_bytes,
+                out_top_indices_i32_ptr=(old_top_i.ptr if idx_d is old_out else new_top_i.ptr),
+                out_top_logprobs_f32_ptr=(old_top_v.ptr if idx_d is old_out else new_top_v.ptr),
+                top_logprobs=5,
+                out_indices_i64_ptr=(old_commit_i.ptr if idx_d is old_out else new_commit_i.ptr),
+                out_values_f32_ptr=(old_commit_v.ptr if idx_d is old_out else new_commit_v.ptr),
+                step_index=7,
+                library=lib,
+            )
+        # Compare all sampler outputs exactly.
+        for old_buf, new_buf, dtype, count in (
+            (old_out[0], new_out[0], np.int32, rows),
+            (old_out[1], new_out[1], np.float32, rows),
+            (old_out[2], new_out[2], np.int32, rows),
+            (old_commit_i, new_commit_i, np.int64, rows),
+            (old_commit_v, new_commit_v, np.float32, rows),
+            (old_top_i, new_top_i, np.int32, rows * 5),
+            (old_top_v, new_top_v, np.float32, rows * 5),
+        ):
+            a = np.empty(count, dtype=dtype)
+            b = np.empty(count, dtype=dtype)
+            copy_device_to_host(host_array_ptr(a), old_buf, a.nbytes)
+            copy_device_to_host(host_array_ptr(b), new_buf, b.nbytes)
+            np.testing.assert_array_equal(a, b)
+
+        restore_processors_inplace_f32_rows(
+            logits_inplace_d.ptr,
+            bias_offsets_d.ptr,
+            bias_ids_d.ptr,
+            saved_bias_d.ptr,
+            history_offsets_d.ptr,
+            history_ids_d.ptr,
+            saved_history_d.ptr,
+            rows,
+            vocab_size,
+            suppress_offsets_i32_ptr=suppress_offsets_d.ptr,
+            suppress_token_ids_i32_ptr=suppress_ids_d.ptr,
+            saved_suppress_values_f32_ptr=saved_suppress_d.ptr,
+            min_tokens_i32_ptr=min_tokens_d.ptr,
+            eos_token_ids_i32_ptr=eos_token_ids_d.ptr,
+            step_indices_u64_ptr=step_indices_d.ptr,
+            saved_eos_values_f32_ptr=saved_eos_d.ptr,
+            threads=128,
+            library=lib,
+        )
+        restored = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(restored), logits_inplace_d, restored.nbytes)
+        np.testing.assert_array_equal(restored.view(np.uint32), logits.view(np.uint32))
+    finally:
+        for buf in reversed(bufs):
+            free(buf)
+
+
 def _request_params(**overrides):
     values = {
         "temperature": 1.0,
@@ -501,7 +740,7 @@ def test_gguf_native_sampler_workspace_batches_supported_rows_and_fails_closed(
     hip_test_target_arch,
 ) -> None:
     from hipengine.core.hip import get_hip_runtime
-    from hipengine.core.memory import copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
     from hipengine.generation.sampling import RowSamplingState, select_token
     from hipengine.kernels.backends import hip_target_arch_environment
     from hipengine.kernels.hip_gfx1100.sampling import build_sampler
@@ -615,6 +854,9 @@ def test_gguf_native_sampler_workspace_batches_supported_rows_and_fails_closed(
         np.testing.assert_allclose(actual.logprob, expected.logprob, rtol=0, atol=2e-5)
         assert actual_state.generated_tokens == expected_state.generated_tokens
         assert actual_state.step_index == expected_state.step_index == 2
+        restored_logits = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(restored_logits), logits_buf, restored_logits.nbytes)
+        np.testing.assert_array_equal(restored_logits.view(np.uint32), logits.view(np.uint32))
 
         full_filter = _request_params(
             temperature=0.9,
@@ -718,6 +960,9 @@ def test_c1_paro_native_sampler_route_matches_cpu_reference_and_updates_state(
             copy_host_to_device(session.lm_logits, host_array_ptr(logits), logits.nbytes, runtime=runtime)
             session.configure_native_sampler(params, state)
             result = session._sample_from_hidden(SimpleNamespace())
+            restored_logits = np.empty_like(logits)
+            copy_device_to_host(host_array_ptr(restored_logits), session.lm_logits, restored_logits.nbytes, runtime=runtime)
+            np.testing.assert_array_equal(restored_logits.view(np.uint32), logits.view(np.uint32))
             observed_index = np.empty((1,), dtype=np.int64)
             observed_value = np.empty((1,), dtype=np.float32)
             copy_device_to_host(host_array_ptr(observed_index), session.lm_out_index, runtime=runtime)
