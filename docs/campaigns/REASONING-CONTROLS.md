@@ -1,21 +1,46 @@
 ---
 status: current
-owns: Audit and proposed plan for standard reasoning on/off/level controls across served chat models, the per-model mapping matrix, and the documentation scope.
+owns: Audit, decided policy and validation process for standard reasoning on/off/level controls across served chat models; per-model profiles, mapping matrix, verification status and documentation scope.
 ---
 # Reasoning controls across served models
 
 Last updated: 2026-12-22
 
-Status: **Muse rendering shipped; shared normalization proposed.** `ab299ead0`
-supersedes the strength-zero workaround in `152dca026`. Muse uses the embedded
-GGUF template when present and rejects explicit off with HTTP 400. On 1.5,
-`low` still reasons. The local 1.0 template reads `reasoning_strength` directly
-and defaults to `high`; its live level/off behavior still needs a probe. The
-cross-model mappings below need lead review.
+Status: **policy decided (lead, 2026-12-22); Muse shipped; other models
+pending.** The open decisions in the first draft are resolved under
+[Decisions](#decisions). Muse Glimmer renders its embedded GGUF template and
+rejects off with HTTP 400 (`ab299ead0`, image parts fixed in `4d3bb7727`); it
+superseded the strength-zero workaround in `152dca026`. Every other model is
+unverified against the process below.
 
-This is a campaign/proposal record, not a binding contract. The durable
-contract after approval should live in a reference document and in the model
-cards, as described under [Documentation](#documentation).
+This is a campaign record, not a binding contract. The durable contract lives
+in a reference document and the model cards once each model is done; see
+[Documentation](#documentation).
+
+## What the Muse work taught us
+
+The Muse bug was reported as "`enable_thinking=false` is ignored". The real
+causes were broader, and they apply to every model here:
+
+1. **The prompt was wrong before any mapping ran.** hipEngine rendered Muse
+   1.5 with a hand transcription of the 1.0 template: wrong system identity
+   and knowledge cutoff, no `commentary` recipient, a different tool section,
+   and the strength line in the wrong place. Fixing the reasoning map on top
+   of that would have left the model running on a prompt it was not trained
+   on. Template parity comes first.
+2. **A template value is not proof of behavior.** `Reasoning strength: 0.`
+   looked like a natural off switch. On real weights it reasoned like `low`.
+   Removing the reasoning channel from the prompt made it reason more. Only a
+   live probe settles what a control does.
+3. **Forcing an unsupported mode costs something.** Blocking the reasoning
+   header at decode removed reasoning but stopped the model calling tools.
+   Respect what the model supports; reject the rest.
+4. **Real templates escape control tokens in user text.** Any server path
+   that writes markers into message text (the media route did) breaks once
+   the real template renders it. Pass structured parts instead.
+5. **The template advertises output channels the parser must handle.** Muse
+   1.5 sends progress updates to `commentary`; the old parser treated that as a
+   malformed tool call and failed the request.
 
 ## Problem
 
@@ -24,17 +49,50 @@ The OpenAI-compatible surface accepts several spellings of the same control:
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 - `enable_thinking`: boolean
 - `thinking` / `reasoning`: object or string forms, including `type`,
-  `enabled`, and `effort`
-- `chat_template_kwargs.enable_thinking`, `chat_template_kwargs.reasoning_effort` and
-  `chat_template_kwargs.reasoning_strength`
+  `enabled`, `effort` and `budget_tokens`
+- `chat_template_kwargs.enable_thinking`, `chat_template_kwargs.reasoning_effort`,
+  `chat_template_kwargs.reasoning_strength` and `chat_template_kwargs.thinking_budget`
 
 The server collapses these into a `_ThinkingControl`. Model-owned renderers
 then receive `enable_thinking` and, depending on the renderer, either
-`reasoning_effort` or `reasoning_strength`. That translation is currently
-inconsistent across models: some models receive a value their template does not
-understand, some silently ignore a level, some map `none` to a still-thinking
-mode, and most model-owned renderers receive `enable_thinking=False` when the client
-sent no reasoning control at all.
+`reasoning_effort` or `reasoning_strength`. That translation is inconsistent
+across models: some receive a value their template does not understand, some
+silently ignore a level, some map `none` to a still-thinking mode, several
+bypass their trained template, and most model-owned renderers receive
+`enable_thinking=False` when the client sent no reasoning control at all.
+
+## Policy
+
+Decided 2026-12-22. These rules replace the "proposed" rules of the first draft.
+
+1. **The model's own template and model card are the specification.** A
+   model-owned renderer renders the embedded (or checkpoint) chat template; a
+   hand transcription is only a fallback for an artifact without one. Native
+   levels, the default, off support and system-prompt precedence come from
+   that template and the vendor documentation, confirmed by a live probe.
+2. **No control means the template default.** A request without any
+   reasoning field renders exactly what HF `apply_chat_template` renders with
+   no reasoning variables. Changing a model's current default is gated; see
+   [Default changes](#default-changes).
+3. **Standard levels round to the nearest native level, visibly.** Native
+   names pass through. A standard name the model lacks resolves to the nearest
+   native level, and the response reports the resolved level in its
+   `hipengine` block. An off request never rounds to an on level.
+4. **Off only where the model has it.** A model with a native off mode
+   receives it. A model without one returns HTTP 400 naming the field, stating
+   that the model has no off mode, and listing the supported levels.
+5. **Contradictory controls are a 400.** Equivalent controls are accepted.
+   Controls that disagree about on/off, or name different efforts, return 400
+   naming both fields. An explicit disable is never silently re-enabled.
+   Gufo implements the same rule.
+6. **Errors name the field the client sent** (`thinking.effort`, not the
+   normalized `reasoning_effort`). Renderer errors use `ChatRequestError`.
+7. **Capability, not identity.** Supported levels come from the template
+   (trial-render each standard name, as llama.cpp does) or from a generator
+   declaration where the template does not validate. No per-model-name
+   tables in dispatch code.
+8. **No mapping claim without a live probe** on real weights through
+   `hipengine serve`.
 
 ## Current findings
 
@@ -50,18 +108,17 @@ Effects by model:
 
 - **Gemma 4**: renders the empty thought channel; thinking is off by default.
 - **Qwen4-35B / Flash-Next**: renders `Reasoning effort is set to off.`; thinking
-  is off by default.
+  is off by default. Their templates default to on (`high` / `xhigh`), as do
+  llama.cpp and Gufo.
 - **Laguna S 2.1**: renders the pre-closed `</think>` marker; thinking is off by
-  default.
-- **Hy4 Flash**: renders `no_think`; thinking is off by default.
+  default. The template default is on.
+- **Hy4 Flash**: renders `no_think`; thinking is off by default. The model
+  default is `high`.
 - **NemoChonk**: selects `reasoning_effort: "low"` instead of the model default
   `high`.
 - **Muse Glimmer**: leaves the effort unset. The 1.5 template defaults to
   `xhigh` unless system instructions already specify `Reasoning strength:`.
   Such instructions also override a request-level effort.
-
-Gemma 4 needs a default policy decision: its embedded template defaults to off,
-but its direct hipEngine renderer defaults to on.
 
 ### 2. Disable values collide with template validation
 
@@ -77,7 +134,8 @@ Omit the effort for both templates when disabling.
 
 The server can also overwrite an explicit disable during normalization. With
 Muse 1.5, `enable_thinking=false` plus `thinking.enabled=true` renders strength
-`512`. For `thinking.type=disabled` alone the server returns 400 but names
+`512`; `reasoning_effort=none` plus `thinking: {enabled: true, effort: low}`
+renders `8`. For `thinking.type=disabled` alone the server returns 400 but names
 `enable_thinking`, not the submitted field.
 
 ### 3. Standard levels are passed through without per-model normalization
@@ -106,6 +164,7 @@ Muse 1.5, `enable_thinking=false` plus `thinking.enabled=true` renders strength
   LlamaDense): disables with a pre-closed `<think>` block; any other effort is
   a soft prompt hint plus, where the generator supports it, host token-budget
   defaults. Unknown effort strings are accepted and treated as "concise".
+  Whether the hints change reasoning length at all is unmeasured.
 
 ### 4. Thinking-budget capability declaration is incomplete
 
@@ -121,34 +180,223 @@ but its model card lists thinking budgets as unsupported.
 
 The flag suppresses effort-derived defaults, not explicit fields. In a mock
 Muse HTTP request, `thinking_token_budget` reached sampling as a hard cap,
-while `soft_close_window` alone produced no cap or close tokens. A direct
-generator rejection test does not establish the HTTP response for either.
+while `soft_close_window` alone produced no cap or close tokens, and
+`chat_template_kwargs.thinking_budget: "512"` returned 200 at the default
+strength. A direct generator rejection test does not establish the HTTP
+response for any of these.
+
+### 5. A numeric effort in a nested field becomes `low`
+
+The top-level `reasoning_effort` is schema-validated as a string (a number
+returns 422). Nested fields are not: `_maybe_effort` converts any number up to
+1024 to `low` (a budget-to-effort heuristic). Measured with the Muse 1.5 HTTP
+test harness: `chat_template_kwargs.reasoning_effort: 512` and
+`thinking.effort: 512` both render `Reasoning strength: 8.`, while the string
+`"512"` renders `512`. A number in an effort field must either be rejected or
+mean the same thing as its string form.
+
+### 6. Jinja renderers outside Muse return 500 for template errors
+
+The Qwen4Exp, Gemma 4 and Hy4 renderers turn the template's
+`raise_exception` into a plain `ValueError`, which the server reports as 500.
+Muse raises `ChatRequestError` (400 with `param`). Switch the others.
+
+### 7. Several models do not render their trained template
+
+Measured for Muse before `ab299ead0`; stated from code for the rest:
+
+- **Qwen3.8-27B** and **Inkling 2 Mini**: generic Qwen-style renderer; the
+  embedded templates (with native levels) are never reached.
+- **Gemma 4**: the direct renderer defaults thinking on; the embedded template
+  defaults off.
+- **LlamaDense, Maple, Ornith, Qwen3.5, Qwen3.6**: generic ChatML renderer on
+  the server path; parity with their embedded templates is unmeasured.
+
+Each is the same class of defect as Muse. Parity is step zero for every model.
+
+### 8. Muse Glimmer 1.0 accepts any strength string
+
+The local 1.0 template (`Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf`) reads
+`reasoning_strength` directly, defaults to `high`, and has no map or
+validation. hipEngine therefore passes any non-disable name through, so
+`bogus` renders `Reasoning strength: bogus.`. The valid name set cannot come
+from the template; it must come from the model card and a live probe.
+
+### 9. `usage` omits reasoning tokens on plain answers
+
+Through `hipengine serve` on Muse 1.5, a non-streaming answer with
+`reasoning_content` returned `usage.completion_tokens_details.reasoning_tokens`
+as null. The server fills it only on tool-call responses
+(`_enrich_chat_tool_finish_details`). Clients that meter or cap reasoning get
+nothing; the probe script falls back to counting reasoning characters.
+
+## How to establish what a model supports
+
+Run this per model. The output is the model's profile below and, once
+implemented, a "Reasoning controls" section in its model card.
+
+1. **Collect the sources.** Extract the chat template from the artifact
+   (`scan_gguf(path).metadata["tokenizer.chat_template"]`, or the checkpoint's
+   `chat_template.jinja` / tokenizer config). Read the vendor model card and
+   reasoning docs. Note the artifact path and revision.
+2. **Answer the profile questions from the template**, citing lines:
+   - Which reasoning variables does it read (`enable_thinking`,
+     `reasoning_effort`, `reasoning_strength`, others)?
+   - Which values does it accept, and what does it do with others (raise,
+     ignore, pass through)? Trial-render every standard name and every disable
+     alias, as llama.cpp's capability probe does.
+   - What is the default with no variable set?
+   - Is there an off mode, and how is it expressed (variable, pre-closed
+     block, prompt line)?
+   - Can a system or developer message override the request-level control?
+   - Does it replay earlier reasoning from history, and under what rule?
+   - Which output channels or markers can the model emit (reasoning, tool
+     calls, commentary or other recipients)?
+   - Does it escape control tokens in user text, and how are media parts
+     rendered?
+3. **Prove render parity.** Our renderer's output must equal HF
+   `render_jinja_template` byte for byte over the request matrix in
+   [Tier A](#tier-a-render-parity-cpu). Fix parity before mapping.
+4. **Check the comparators.** Send the same request bodies to llama.cpp
+   (`/apply-template`, then generation) and, where it serves the family,
+   Gufo. Record where they agree and where they do not, and why.
+5. **Probe live.** Run `scripts/reasoning_controls_probe.py` through
+   `hipengine serve` on the real weights ([Tier C](#tier-c-live-behavior-probe-gpu)).
+   Levels must order reasoning length; off must give zero reasoning or a
+   400; answers and tool calls must stay correct.
+6. **Decide the mapping** from steps 2–5 under the [Policy](#policy), and
+   record it in the profile with the evidence.
+7. **Implement, test, document**: capability declarations or template-derived
+   levels, Tier B tests, the model card section, and a
+   `benchmarks/EXPERIMENTS.md` row for any rejected control candidate.
+
+## Validation tiers
+
+### Tier A: render parity (CPU)
+
+For each model with a template, compare our renderer to
+`transformers.utils.chat_template_utils.render_jinja_template` (available in
+the therock environment, transformers 4.57.3) over:
+
+- controls: none; each standard level; each disable alias;
+  `enable_thinking` true and false;
+- conversation shapes: single user turn; system or developer message,
+  including one that sets its own reasoning level; tools (plain and, where
+  supported, namespaced); assistant history with reasoning, tool calls and
+  tool results; image parts; user text containing literal control tokens.
+
+Pass: byte-identical prompts. Muse 1.5 passes on 12 cases (efforts × tools ×
+two conversations).
+
+### Tier B: HTTP contract (CPU)
+
+Table-driven integration tests with a fake generator and the real template
+(a local GGUF when present, otherwise a reduced fixture copied from it):
+
+- status and `error.param` for every control, alias, conflict, unknown value,
+  numeric value, and explicit budget field;
+- the rendered marker or strength for each accepted control;
+- parsed `reasoning_content`, `content` and `tool_calls` for each output
+  channel, streaming and non-streaming, including markers split across
+  chunks;
+- media requests rendering native markers in place.
+
+### Tier C: live behavior probe (GPU)
+
+```bash
+hipengine serve --model <artifact> --served-model-name <name> --port 8711
+python3 scripts/reasoning_controls_probe.py --base-url http://127.0.0.1:8711 \
+    --model <name> --levels <native levels, lowest first> --out <artifact.json>
+```
+
+Greedy, five prompts (fact, arithmetic, code, tool call, multi-turn with prior
+reasoning) per control. Pass: reasoning length does not fall as the level
+rises; off controls return 400 (no off mode) or give zero reasoning (native
+off); answers and the tool call are correct at every accepted level; the
+no-control run matches the template default. The script warns on the first
+two. Record the result in the profile and the run in `benchmarks/EXPERIMENTS.md`
+when it decides a mapping. About 5–15 minutes per model on gfx1151.
+
+### Tier D: cross-engine
+
+Run Tier C against llama.cpp (`--jinja`) and, where applicable, Gufo on the
+same weights, and compare llama.cpp `/apply-template` output with ours for the
+Tier A bodies. Differences are explained, not necessarily fixed: llama.cpp
+passes `reasoning_effort` through unchanged and ignores `enable_thinking`
+where a template does not read it, so it is a rendering reference, not an
+error-policy reference.
+
+### Tier E: quality gate on default changes
+
+When a model's no-control behavior changes (see
+[Default changes](#default-changes)), rerun its model-quality gate (gold-text
+NLL and task battery) and any published benchmark rows measured with the old
+default, and check which controls the bench and battery harnesses send.
+
+## Comparators
+
+| Comparator | Location | Use it for |
+| --- | --- | --- |
+| HF `render_jinja_template` | therock env, transformers 4.57.3 | Byte parity of rendered prompts |
+| llama.cpp server | `~/llama.cpp/llama.cpp-hip` (`/apply-template`, `caps.reasoning_effort_levels`) | Rendering for the same request body; which levels a template accepts; parsed `reasoning_content` / `tool_calls` |
+| Gufo | `~/gufo-src` @ `9cad139`, `src/cli/serve/openai_chat.cpp`, `src/models/qwen/chat_template.cpp` | Request semantics: 400 on on/off disagreement and on disagreeing efforts, unknown effort rejected, Qwen mapping `minimal`/`low`→`low`, `medium`→`medium`, `high`/`xhigh`/`max`→`xhigh`, default `xhigh` |
+| Vendor model cards and docs | per model | Intended levels where the template does not validate (NemoChonk, Hy4, Muse 1.0) |
+| Real-weight probe | `scripts/reasoning_controls_probe.py` | Whether a control does what the mapping claims |
+
+## Watch for
+
+- **Default changes are user-visible.** See [Default changes](#default-changes).
+- **Server-written text.** Never pass markers inside message text to a
+  template that escapes them. Server-inserted system messages (the
+  grammar / `response_format` prompt is inserted at index 0) shift which
+  message a template treats as the instructions, and where it looks for a
+  system-set reasoning level.
+- **System-prompt precedence.** Muse lets a `Reasoning strength:` line in the
+  system prompt override the request. Check each template and document it.
+- **Reasoning replay in history.** Templates differ on whether earlier
+  reasoning is re-rendered (Gufo has a `preserve_thinking` option). Parity
+  tests need multi-turn history with reasoning and tool calls.
+- **Output channels.** Every channel or recipient the template advertises
+  needs parser coverage, streaming included. Visible segments must not run
+  together, and private reasoning must never reach `content`.
+- **Speculative and MTP paths.** Check the reasoning parser's initial state
+  and that budgets or forced tokens behave the same with drafting on.
+- **Numeric values.** A number in an effort field must not change meaning
+  (finding 5).
+- **Shared-file contention.** `hipengine/server/api.py` is high-traffic;
+  coordinate before large edits.
+
+## Default changes
+
+Policy 2 means a request without controls gets the template default. Today
+that would switch Qwen4-35B, Qwen3.8-Flash-Next, Laguna and Hy4 from thinking
+off to thinking on, and NemoChonk from `low` to `high`. This is the correct
+parity fix, but it changes latency and output for every client that sends no
+control, and existing benchmark and quality-gate numbers may have been
+measured under the old default.
+
+Before switching a model: check which controls `scripts/` bench and battery
+harnesses send, run Tier E, and state the change in the changelog and model
+card. Gemma 4 keeps off (its template default); its direct renderer changes to
+match.
 
 ## Capability evidence
 
 | Model | Artifact / source evidence | Native reasoning control |
 | --- | --- | --- |
-| Muse Glimmer 1.5 | Embedded GGUF template (`reasoning_effort_map`); `hipengine/chat/muse_glimmer.py` | Numeric strength `low=8`, `medium=32`, `high=256`, `xhigh=512`; default `xhigh`; no off mode |
-| Muse Glimmer 1.0 30B | Local `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` template; `muse_reasoning_effort` and `render_muse_glimmer_template` | Template reads `reasoning_strength` directly and defaults to `high`; no effort map or value validation. hipEngine currently rejects off; native level names and off behavior need a live 1.0 probe. |
+| Muse Glimmer 1.5 | Embedded GGUF template (`reasoning_effort_map`); model card; `hipengine/chat/muse_glimmer.py` | Strength `low=8`, `medium=32`, `high=256`, `xhigh=512`; default `xhigh`; no off mode; template raises on other values |
+| Muse Glimmer 1.0 30B | Local `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` template | Reads `reasoning_strength` directly, default `high`; no map or validation; level names and off behavior need a live probe |
 | Qwen4-35B-A3B | Local Qwen4 GGUF template; `tests/fixtures/qwen4exp_chat_template.jinja` is the Flash-Next template | `xhigh`, `high`, `low`, `off`; default `high` |
 | Qwen3.8-Flash-Next | `tests/fixtures/qwen4exp_chat_template.jinja`; local Qwen3.8-Flash-Next GGUF | `xhigh`, `medium`, `low`; `high` remaps to `xhigh`; default `xhigh` |
 | Qwen3.8-27B | Local Qwen3.8-27B GGUF template | `low`, `medium`, `xhigh`; `high` remaps to `xhigh`; default `xhigh`; `enable_thinking=false` pre-closes |
 | Qwen3.5 / Qwen3.6 | Local GGUF templates | `enable_thinking` only |
 | NemoChonk | `/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json` `model_settings_builder`; checkpoint README; Mistral reasoning docs | `low`, `high`, `max`; default `high`; no off mode |
-| Gemma 4 | Local Gemma 4 GGUF template; `hipengine/chat/gemma4.py` | `enable_thinking` only; template default false, hipEngine renderer default true |
+| Gemma 4 | Local Gemma 4 GGUF template; `hipengine/chat/gemma4.py` | `enable_thinking` only; template default false, hipEngine direct renderer default true |
 | Laguna S 2.1 | Local Laguna GGUF template; `hipengine/chat/poolside_v1.py` | `enable_thinking` only; template default true |
 | Hy4 Flash | Hy4 upstream `finetune` README and model card; `hipengine/generation/hy4_gguf.py` | `reasoning_effort` `high` or `no_think`; default `high` |
 | Inkling 2 Mini | Local `Inkling-2-Mini-UD-Q4_K_M.gguf` template | Numeric effort map covering `none` through `max`; default `high` (`0.9`) |
 | Generic Qwen-style path | `hipengine/server/api.py` `render_chat_prompt` | Pre-closed `<think>` for off; prompt hint plus host budget for levels |
 | LlamaDense | Checkpoint ChatML template; `hipengine/tokenization/llama_dense.py` | Template may use `enable_thinking`; no effort scale |
-
-**Why Muse 1.5 rejects off.** In the [1.5 reasoning-off probe](../../benchmarks/EXPERIMENTS.md)
-(2026-12-22, UD-Q4_K_XL, gfx1151, five greedy prompts), strength zero still
-produced 9–64 reasoning tokens. Removing the strength line and `self` produced
-52–310. Blocking `=self` eliminated reasoning on those prompts but lost the
-weather tool call. None of these is a supported off mode. The probe did not
-test 1.0; the 1.0 template has no map or validation, so its off behavior must
-be measured before the current 400 is treated as a 1.0 capability claim.
 
 External evidence used for the two non-template cases:
 
@@ -159,216 +407,299 @@ External evidence used for the two non-template cases:
 - Tencent Hy4 documentation: Hy4 accepts only `no_think` and `high`; other
   values raise an error.
 - oMLX issue #6607 records the same NemoChonk aliasing problem: generic levels
-  reached `[MODEL_SETTINGS]` unchanged. Its proposed fix aliases off/minimal to
-  `low`, medium to `high`, and xhigh to `max`, but that is a UI convenience
-  choice; it still leaves reasoning on for `off`.
+  reached `[MODEL_SETTINGS]` unchanged. Its fix aliases off/minimal to `low`,
+  which leaves reasoning on for `off`; this campaign rejects that.
 
-## Proposed mapping
+## Model profiles
 
-The proposed rule is: normalize standard request values to the model's native
-control; never silently downgrade a request for a capability the model lacks.
-When the model cannot represent the requested mode, return HTTP 400 naming the
-supported values and the missing capability.
+Status per tier: ✅ done, ⚠️ partial, ❌ not done, n/a. "From code" means read
+from source or template, not measured.
 
-Disable aliases are `none`, `off`, `disabled`, `disable`, `0`, `false`,
-`nothink`, and `no_think`. Standard non-disable levels are `minimal`, `low`,
-`medium`, `high`, `xhigh`, and `max`.
+### Muse Glimmer 1.5 (30B, UD-Q4_K_XL)
 
-| Model | Disable (`none` / off / `enable_thinking=false`) | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | Default (no control) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Muse Glimmer 1.5 | **400: no off mode** | `8` | `8` | `32` | `256` | `512` | `512` | `512` (`xhigh`) |
-| Muse Glimmer 1.0 30B | **TBD: probe 1.0 off** (current code returns 400) | verify | verify | verify | verify | verify | verify | `high` (confirmed template default) |
-| Qwen4-35B-A3B | `off` | `low` | `low` | `high` | `high` | `xhigh` | `xhigh` | `high` |
-| Qwen3.8-Flash-Next | `enable_thinking=false` | `low` | `low` | `medium` | `xhigh` | `xhigh` | `xhigh` | `xhigh` |
-| NemoChonk | **400: no off mode** | `low` | `low` | `high` | `high` | `max` | `max` | `high` |
-| Gemma 4 | `enable_thinking=false` | on | on | on | on | on | on | on |
-| Laguna S 2.1 | `enable_thinking=false` | on | on | on | on | on | on | on |
-| Hy4 Flash | `no_think` | `high` | `high` | `high` | `high` | `high` | `high` | `high` |
-| Inkling 2 Mini | `none` (`0.0`) | `minimal` (`0.1`) | `low` (`0.2`) | `medium` (`0.7`) | `high` (`0.9`) | `xhigh` (`0.99`) | `max` (`0.99`) | `high` (`0.9`) |
-| Qwen3.5 / Qwen3.6 generic | pre-closed `<think>` | hint | hint | hint | hint | hint | hint | thinking on |
-| Qwen3.8-27B generic (current) | pre-closed `<think>` | hint | hint | hint | hint | hint | hint | thinking on |
-| Ornith / Maple / LlamaDense generic | pre-closed `<think>` | hint | hint | hint | hint | hint | hint | thinking on |
+- **Template**: embedded GGUF template, rendered with Jinja since
+  `ab299ead0`. Reads `reasoning_effort` (also bound as `reasoning_strength`);
+  accepts `low`/`medium`/`high`/`xhigh` and raises otherwise; default
+  `xhigh` (strength 512).
+- **Off**: none. The reasoning recipient `self` is always offered.
+- **System override**: a system or developer message containing
+  `reasoning strength:` suppresses the request-level line (template rule,
+  same in HF and llama.cpp).
+- **History**: every assistant message's `reasoning_content` is replayed as a
+  `to=self` message.
+- **Output channels**: `self` (reasoning), `commentary` (visible progress
+  updates), a tool name (ATEM call), `user` (final answer).
+- **Escaping and media**: `<|` in user text becomes `< |`; typed image parts
+  render `<|patch|>`.
+- **Mapping (shipped)**: native names pass; `minimal`→`low`, `max`→`xhigh`;
+  numeric strength strings map to their name; off aliases,
+  `enable_thinking=false` and `thinking.type=disabled` return 400; unknown
+  values return 400. Resolved-level reporting is not yet implemented.
+- **Live evidence** (gfx1151, greedy): see [Muse 1.5 probes](#muse-15-probes).
+- **Status**: Tier A ✅ (12 cases vs HF); Tier B ⚠️ (Muse tests cover levels,
+  off, unknown, commentary, images; conflicts, nested numerics, budgets and
+  streaming commentary pending); Tier C ✅ (default, all four levels, off,
+  tools); Tier D ❌; model card ❌.
 
-Notes:
+### Muse Glimmer 1.0 (30B)
 
-- **Gemma 4, Laguna, Hy4**: these models have only two modes. A level request
-  enables thinking; it cannot select a finer level. The mapping is documented as
-  on/off, not as a silent level downgrade.
-- **NemoChonk**: `low` is the minimum native mode and still reasons. Mapping
-  `none`/`off` to `low` would repeat the Muse bug: the user asks for off and
-  still gets reasoning. The proposal is a named 400 instead.
-- **Qwen4-35B medium**: the native template has no `medium`; `high` is the
-  nearest upper level, matching the oMLX Qwen4/NemoChonk alias convention. The
-  alternative is to reject `medium`; this needs a decision.
-- **Qwen4Exp / Qwen3.8-27B**: `high` is natively remapped to `xhigh` by the
-  templates. Normalizing explicitly makes the mapping visible and lets the host
-  budget table use the resolved level.
-- **Generic Qwen-style path**: `minimal` and `low` map to the existing "very
-  brief" hint; `medium` to "concise"; `high`/`xhigh`/`max` to "focused but
-  complete", with the existing token-budget defaults. Unknown values should be
-  rejected before rendering instead of becoming "concise".
-- **Qwen3.8-27B**: the template's native `low`/`medium`/`xhigh` instructions are
-  not currently used because the Qwen35 generators use the generic renderer.
-  Adding a model-owned renderer is a separate decision; the generic mapping
-  remains valid until then.
+- **Template**: embedded GGUF template; reads `reasoning_strength` only, any
+  string, default `high`. Rendered with Jinja since `ab299ead0`
+  (untested on weights).
+- **Open**: which names the model was trained on, whether any value disables
+  reasoning, output channels (no `commentary` in the 1.0 recipient list, from
+  the transcription).
+- **Mapping (current)**: names pass through unvalidated; off returns 400.
+- **Next**: Tier A against the 1.0 template; Tier C over
+  `low,medium,high,xhigh,minimal,max` and `0`. Until then, decision 8 applies:
+  reject names outside the model card's set.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
 
-## Server-level changes proposed
+### Qwen4-35B-A3B
+
+- **Template**: embedded; `xhigh`/`high`/`low`/`off`, default `high`; rejects
+  `enable_thinking=false` combined with an effort (finding 2).
+- **Current behavior**: no-control requests render `off` (finding 1).
+- **Mapping (decided)**: `minimal`/`low`→`low`; `medium`→`high` (reported);
+  `high`; `xhigh`/`max`→`xhigh`; off→`off` with no effort passed; default
+  `high` after the default-change gate.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Qwen3.8-Flash-Next (Qwen4Exp)
+
+- **Template**: `tests/fixtures/qwen4exp_chat_template.jinja`; `xhigh`,
+  `medium`, `low`; `high`→`xhigh`; default `xhigh`; off via
+  `enable_thinking=false`.
+- **Current behavior**: no-control requests render off.
+- **Mapping (decided)**: `minimal`/`low`→`low`; `medium`; `high`/`xhigh`/`max`
+  →`xhigh` (matches Gufo); off→`enable_thinking=false`, no effort; default
+  `xhigh` after the gate.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Qwen3.8-27B
+
+- **Template**: `low`, `medium`, `xhigh`; `high`→`xhigh`; default `xhigh`;
+  `enable_thinking=false` pre-closes.
+- **Current behavior**: generic Qwen-style renderer; template never reached.
+- **Decided**: add a model-owned renderer from the embedded template, gated
+  on Tier A and Tier C; mapping as Flash-Next.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### NemoChonk
+
+- **Controls**: `[MODEL_SETTINGS]` `reasoning_effort` `low`/`high`/`max`,
+  default `high`; no off mode (`tekken.json`, README, Mistral docs).
+- **Current behavior**: no-control requests select `low`.
+- **Mapping (decided)**: `minimal`/`low`→`low`; `medium`/`high`→`high`
+  (reported); `xhigh`/`max`→`max` (reported); off→400; default `high` after
+  the gate.
+- **Open**: confirm live that `low` still reasons.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Gemma 4
+
+- **Template**: `enable_thinking` only; default off. The direct renderer
+  defaults on.
+- **Mapping (decided)**: any level→on; off→`enable_thinking=false`; default
+  off (template), direct renderer changed to match.
+- **Open**: confirm thinking budgets (generator references a sampler budget;
+  model card says unsupported); confirm off does not reopen reasoning.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Laguna S 2.1
+
+- **Template**: `enable_thinking` only; default on.
+- **Current behavior**: no-control requests render the pre-closed `</think>`.
+- **Mapping (decided)**: any level→on; off→`enable_thinking=false`; default on
+  after the gate.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Hy4 Flash
+
+- **Controls**: `reasoning_effort` `high` or `no_think`; other values raise
+  upstream; default `high`.
+- **Current behavior**: no-control requests render `no_think`.
+- **Mapping (decided)**: any level→`high`; off→`no_think`; default `high`
+  after the gate.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Inkling 2 Mini
+
+- **Template**: numeric effort map `none`(0.0) through `max`(0.99), default
+  `high` (0.9); the only served model whose template has every standard level.
+- **Current behavior**: generic renderer; template never reached; budgets
+  attach and are later rejected (finding 4).
+- **Decided**: add a model-owned renderer from the embedded template and
+  declare `supports_thinking_budget = False`. Confirm live that `none` (0.0)
+  really gives zero reasoning before mapping off to it.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+### Generic path: Qwen3.5, Qwen3.6, Ornith, Maple, LlamaDense
+
+- **Current behavior**: pre-closed `<think>` for off; levels are prompt hints
+  plus host budget defaults; unknown values become "concise".
+- **Decided**: keep the generic renderer only where Tier A parity with the
+  model's embedded template passes; otherwise render the template. Reject
+  unknown effort names. Probe whether hints change reasoning length; if they
+  do not, levels on this path are budget-only and documented as such.
+- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+
+## Muse 1.5 probes
+
+Real weights: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, gfx1151, greedy.
+
+**Off candidates** (2026-12-22, in-process `LLM.generate_detailed`, prompts
+rendered from the real template, max 512 tokens; reasoning tokens per prompt
+over fact/arith/code/tool/multi-turn):
+
+| Variant | Reasoning tokens | Notes |
+| --- | --- | --- |
+| Default (`xhigh`, 512) | 114–414 | All correct; tool prompt `self`→`commentary`→`get_weather` |
+| `low` (8) | 5–70 | All correct |
+| `Reasoning strength: 0.` | 9–64 | Same as `low`; not off |
+| No strength line, no `self` recipient | 52–310 | More than `low`; not off |
+| Block `=self` header token at decode | 0 | Plain answers correct; tool prompt answered "can't check" instead of calling the tool |
+
+Conclusion: no supported off mode; off returns 400. Recorded in
+`benchmarks/EXPERIMENTS.md`.
+
+**Levels through `hipengine serve`** (`scripts/reasoning_controls_probe.py`):
+2026-12-22, max 2048 tokens, five prompts per control. Reasoning is median
+characters of `reasoning_content` (per-prompt completion tokens in brackets).
+
+| Control | Status | Reasoning chars (median) | Completion tokens per prompt | Correct | Median s |
+| --- | --- | --- | --- | --- | --- |
+| none (default) | 200 | 791 | 332, 243, 456, 182, 206 | 5/5 | 17.8 |
+| `low` | 200 | 192 | 57, 73, 111, 72, 42 | 5/5 | 5.5 |
+| `medium` | 200 | 542 | 242, 159, 324, 90, 144 | 5/5 | 11.7 |
+| `high` | 200 | 791 | 325, 245, 452, 158, 206 | 5/5 | 17.9 |
+| `xhigh` | 200 | 791 | 332, 243, 456, 182, 206 | 5/5 | 17.7 |
+| `enable_thinking=false` | 400 (`param=enable_thinking`) | – | – | – | – |
+| `reasoning_effort=none` | 400 (`param=reasoning_effort`) | – | – | – | – |
+
+Levels order reasoning length; `high` and `xhigh` are nearly identical on
+these short prompts (a harder battery is needed to separate them); the default
+matches `xhigh` token for token; the tool call was made at every level.
+
+## Decisions
+
+Approved by the lead 2026-12-22.
+
+1. **NemoChonk off**: HTTP 400 naming `low`, `high`, `max`; no alias to `low`.
+2. **Qwen4-35B `medium`**: maps to `high`, reported in the response's
+   `hipengine` block.
+3. **Conflicting controls**: HTTP 400 naming both fields, including nested
+   conflicts. Equivalent controls are accepted.
+4. **Qwen3.8-27B**: model-owned renderer from the embedded template, gated on
+   Tier A and Tier C.
+5. **Inkling 2 Mini**: model-owned renderer from the embedded template;
+   declare thinking budgets unsupported.
+6. **LlamaDense / Maple / Ornith**: keep the generic renderer only where Tier A
+   parity with the embedded template passes.
+7. **Gemma 4 default**: the template default (off); the direct renderer
+   changes to match. General rule: no control means the template default
+   (Policy 2), subject to [Default changes](#default-changes).
+8. **Muse Glimmer 1.0**: probe first; until then reject names outside the
+   model card's set.
+9. **Capabilities endpoint**: publish a `reasoning_controls` block per loaded
+   model in `GET /v1/hipengine/capabilities` (native levels, standard-name
+   resolution, off support, default, budget support, system-override rule).
+
+## Server-level changes
 
 1. **Preserve omission.** Keep unset, enabled and disabled distinct until the
    model adapter selects its default. Do not pass `None` to a template that
    distinguishes an undefined variable from a supplied value.
 2. **Normalize disable before rendering.** For Qwen4Exp, pass
    `enable_thinking=False` without an effort. For Hy4, use `no_think`; for
-   Gemma/Laguna, use `enable_thinking=False`. Keep Muse's HTTP 400.
-3. **Validate efforts by capability.** Accept standard names and documented
-   adapter aliases. Keep Muse 1.5 numeric strength strings (`8`, `32`, `256`,
-   `512`) distinct from token budgets. Reject unknown values with HTTP 400
-   naming the submitted field and supported values.
-4. **Make conflicts explicit.** Decide whether `enable_thinking=false` plus a
-   non-off `reasoning_effort` is a 400 or whether disable wins. The proposal is
-   a 400 naming both fields, because silently discarding the effort hides a
-   client mistake. Check nested aliases before merging them into a single
-   value. Accept equivalent controls; do not silently re-enable thinking.
-5. **Normalize per model before budget defaults.** Resolve standard aliases to
-   the model's native level first, then apply the host thinking-budget table
-   from the resolved level. For example, if Qwen4-35B maps `medium` to `high`,
-   use the `high` budget rather than the `medium` budget.
-6. **Declare budget capability accurately.** Set
-   `supports_thinking_budget = False` on Inkling 2 unless thinking budgets are
-   implemented there. Keep the existing false declarations on Laguna,
-   LlamaDense, NemoChonk, and Muse. Reject unsupported explicit budget fields
-   at the HTTP boundary, including standalone hints, before building sampling
-   parameters.
-7. **Preserve error attribution.** `ab299ead0` added `ChatRequestError` in
-   `hipengine/chat/errors.py` and the HTTP 400 handler. Reuse it. Carry the
-   source field through normalization so `thinking.effort` and
-   `chat_template_kwargs.reasoning_effort` keep their original paths.
+   Gemma/Laguna, use `enable_thinking=False`. Keep Muse's and NemoChonk's 400.
+3. **Validate efforts by capability.** Derive native levels from the template
+   (trial render) or a generator declaration. Accept standard names and their
+   resolved aliases; reject unknown values with 400 naming the submitted field
+   and the supported values. Reject or string-normalize numeric efforts in
+   nested fields (finding 5).
+4. **Reject conflicts.** 400 naming both fields when controls disagree about
+   on/off or name different efforts; check nested aliases before merging.
+5. **Normalize per model before budget defaults.** Resolve the native level
+   first, then apply the host thinking-budget table from the resolved level.
+6. **Declare budget capability accurately and enforce it at the boundary.**
+   Set `supports_thinking_budget = False` on Inkling 2. When it is false,
+   reject explicit budget fields (including standalone hints and
+   `chat_template_kwargs.thinking_budget`) with a parameter-specific 400 before
+   building sampling parameters.
+7. **Preserve error attribution.** Carry the source field through
+   normalization; reuse `ChatRequestError` (`hipengine/chat/errors.py`) in
+   every Jinja renderer (finding 6).
+8. **Report the resolved level** in the response's `hipengine` block whenever
+   a standard name was rounded.
+9. **Report reasoning usage** in `usage.completion_tokens_details.reasoning_tokens`
+   on every response with reasoning, not only tool calls (finding 9).
 
-## Open decisions for review
+## Implementation plan
 
-1. **NemoChonk disable behavior.** Proposed: HTTP 400 naming `low`, `high`,
-   `max` and stating that NemoChonk has no off mode. Alternative: alias
-   `none`/`off` to `low` for client compatibility (oMLX does this). The first
-   follows the repository's "fail loudly instead of silent downgrade" rule.
-2. **Qwen4-35B `medium`.** Proposed: map to `high`. Alternative: HTTP 400
-   naming `low`, `high`, `xhigh`.
-3. **Conflict precedence.** Proposed: HTTP 400 for
-   `enable_thinking=false` plus a non-off effort. Alternative: disable wins
-   and the effort is dropped. Apply the same policy to nested conflicts.
-4. **Qwen3.8-27B rendering.** Proposed for this pass: keep the generic renderer
-   and document its prompt-hint/budget mapping. Alternative: add a model-owned
-   Qwen3.8 renderer that uses the embedded template's native
-   `low`/`medium`/`xhigh` instructions.
-5. **Inkling 2 renderer scope.** Proposed: add a model-owned renderer that uses
-   the embedded effort-map template, and declare budgets unsupported. This is
-   the only served chat model whose template already supports every standard
-   level but is currently bypassed.
-6. **LlamaDense / Maple / Ornith.** Proposed: keep the generic renderer and
-   document on/off plus soft hints; do not add per-model renderers in this
-   pass. LlamaDense direct `tokenize_chat` already uses its checkpoint template;
-   the server path uses the generic ChatML renderer.
-7. **Gemma 4 default.** The matrix proposes on to match the direct renderer.
-   Keeping the template and HTTP default off avoids changing existing requests.
-8. **Muse Glimmer 1.0 levels and off.** The local 1.0 template reads
-   `reasoning_strength` directly (default `high`) and accepts arbitrary strings.
-   Run a live 1.0 probe over `low`/`medium`/`high`/`xhigh`/`minimal`/`max`,
-   `0`, and off before deciding whether to alias standard levels, validate the
-   name set, or reject off. Current hipEngine passes non-disable names through
-   and rejects off with 400.
-9. **Capabilities endpoint.** Optional follow-up: publish a
-   `reasoning_controls` block per loaded model in
-   `GET /v1/hipengine/capabilities` (supported levels, off support, default,
-   budget support) so clients do not have to guess from model names. This is
-   not required for the mapping fix.
-
-## Implementation plan after approval
-
-1. **Server normalization layer.** Add the standard effort set, disable
-   detection, conflict validation, and a model-protocol hook for native level
-   mapping and default-on behavior. Keep `_ThinkingControl` as the internal
-   request state; add resolved native effort to the render path rather than
-   rewriting the public schema.
-2. **Per-model adapters.**
-   - Muse: the local 1.0 GGUF template is confirmed to read
-     `reasoning_strength` directly with default `high`; run the live 1.0
-     strength/off probe before assigning aliases. Compare both versions with
-     upstream rendering, including system overrides and assistant history with
-     tool calls.
-   - Qwen4Exp: normalize effort against the embedded template's allowed values
-     (`xhigh/high/low/off` vs `xhigh/medium/low`) and handle disable without a
-     conflict.
-   - NemoChonk: map `minimal`/`low`/`medium`/`high`/`xhigh`/`max` to
-     `low`/`high`/`max`; reject off; default `high`.
-   - Hy4: map disable to `no_think`, all levels to `high`; default `high`.
-   - Gemma 4 and Laguna: map disable to `enable_thinking=False`, all levels to
-     true; default on.
-   - Inkling 2: add embedded-template renderer and budget declaration if
-     approved.
-3. **Generic path.** Validate unknown effort names; keep the existing prompt
-   hints and token-budget defaults; ensure `supports_thinking_budget=False`
-   models do not receive budget fields.
-4. **Tests.** Add a table-driven unit test per model covering: default no
-   control, each standard level, disable aliases, `enable_thinking=false`,
-   conflicting controls, unknown value, and the rendered marker or model
-   setting. Add HTTP integration tests with fake model-owned renderers for
-   default-on, 400s, and budgets. Where local GGUF templates exist, assert the
-   rendered output against the real template fixture.
-   - For Muse 1.5, test `self → commentary → tool` with and without streaming.
-   - Preserve structured image parts through the HTTP route. With the real 1.5
-     template, flattening the image into text escapes `<|patch|>` as `< |patch|>`.
-     The backend then prepends the missing marker before the prompt. Check image
-     positions, message history and literal text escaping, not just marker count.
-5. **Validation.** Run the targeted unit/integration tests, `python3
-   scripts/docs/check_all.py`, and the narrowest relevant test tier. No GPU is
-   needed for the mapping tests; live generation smoke tests are optional and
-   only for models whose artifacts are present.
+0. **Parity harness.** A Tier A test helper that renders a request matrix
+   through our renderer and HF for any model with a local template; skip when
+   the artifact is absent. Run it on every model first and record results in
+   the profiles.
+1. **Renderers.** Model-owned renderers from the embedded template for
+   Qwen3.8-27B and Inkling 2; Gemma 4 direct-renderer default; generic-path
+   parity fixes found in step 0.
+2. **Server normalization** (Server-level changes 1–8), with the
+   capability-declared or template-derived level set per model.
+3. **Per-model adapters** as in the profiles.
+4. **Tests.** Tier B for every model.
+5. **Probes.** Tier C per model; Tier D for at least one model per template
+   family; EXPERIMENTS rows for rejected candidates.
+6. **Default changes** behind Tier E, one model at a time.
+7. **Capabilities endpoint and documentation.**
 
 ## Documentation
 
-The campaign doc is history and does not bind future work. After the mapping is
-approved and implemented, add durable documentation:
+After a model passes its tiers:
 
-- **`docs/reference/REASONING-CONTROLS.md`** (status `current`): canonical
-  request-field precedence, standard level set, per-model capability matrix,
-  default behavior, and 400 rules. Link it from `docs/API.md` and
-  `docs/MODELS.md`.
-- **Model cards:** add a short "Reasoning controls" section to existing cards:
-  - `docs/model-cards/MODEL-GEMMA4.md`
-  - `docs/model-cards/MODEL-NEMOCHONK.md`
-  - `docs/model-cards/MODEL-QWEN4-35B-A3B.md`
-  - `docs/model-cards/MODEL-INKLING2-MINI.md`
-- **New model cards for models currently lacking one:** at minimum Muse Glimmer
-  (30B and 1.5) and Qwen3.8-27B, since both are served chat models with
-  different reasoning scales. If the lead wants complete coverage, also add
-  compact cards for Laguna S 2.1, Hy4 Flash, Qwen3.5/3.6, Ornith, Maple, and
-  dense Llama.
-- **`docs/MODELS.md`:** add a "Reasoning controls" summary column or a short
-  section pointing to the reference matrix, and link the new model cards.
-- **`docs/API.md`:** replace the current Qwen-centric reasoning paragraphs with
-  a pointer to the reference contract and the model-specific exceptions
-  (NemoChonk no-off, Hy4 two-mode, Muse numeric scale).
+- **`docs/reference/REASONING-CONTROLS.md`** (status `current`): request-field
+  precedence, standard level set, resolution and conflict rules, 400 rules,
+  and the per-model matrix. Link it from `docs/API.md` and `docs/MODELS.md`.
+- **Model cards**: a "Reasoning controls" section per model with the profile
+  answers, the mapping, and the probe result (date, artifact, host). Existing
+  cards: `MODEL-GEMMA4.md`, `MODEL-NEMOCHONK.md`, `MODEL-QWEN4-35B-A3B.md`,
+  `MODEL-INKLING2-MINI.md`. New cards at minimum for Muse Glimmer (1.0 and
+  1.5) and Qwen3.8-27B; compact cards for Laguna S 2.1, Hy4 Flash,
+  Qwen3.5/3.6, Ornith, Maple and dense Llama if the lead wants full coverage.
+- **`docs/MODELS.md`**: a reasoning-controls column or section pointing to the
+  reference matrix.
+- **`docs/API.md`**: replace the Qwen-centric reasoning paragraphs with a
+  pointer to the reference contract and the model-specific exceptions.
 
 ## Evidence index
 
-Local code and fixtures:
+Local code, fixtures and tools:
 
 - `hipengine/server/api.py`: `_thinking_control_from_request`,
-  `_model_template_thinking_enabled`,
+  `_model_template_thinking_enabled`, `_maybe_effort`,
   `_render_chat_prompt_with_model_protocol`, `_THINKING_EFFORT_DEFAULTS`
 - `hipengine/chat/muse_glimmer.py`, `hipengine/chat/errors.py`,
   `hipengine/chat/qwen4_exp.py`, `hipengine/chat/gemma4.py`,
   `hipengine/chat/poolside_v1.py`
 - `hipengine/generation/{muse_glimmer_gguf,qwen4_exp_gguf,nemochonk,gemma4_gguf,laguna_gguf,hy4_gguf,inkling2_gguf}.py`
 - `hipengine/tokenization/{nemochonk,llama_dense,maple}.py`
-- `tests/fixtures/qwen4exp_chat_template.jinja`
-- `tests/fixtures/laguna_poolside_v1_template.json`
-- `tests/fixtures/muse_glimmer/reasoning_mini.jinja`
+- `scripts/reasoning_controls_probe.py`
+- `tests/fixtures/qwen4exp_chat_template.jinja`,
+  `tests/fixtures/laguna_poolside_v1_template.json`,
+  `tests/fixtures/muse_glimmer/reasoning_mini.jinja`
+- `tests/test_unit_muse_glimmer_chat.py`,
+  `tests/test_integration_server_muse_chat.py`
 - `worklog/entries/20261221T154721.501380Z-lhl-muse-reasoning-controls-41b188.md`
 - `benchmarks/EXPERIMENTS.md` Muse Glimmer reasoning-off row (2026-12-22)
 - Local GGUF templates inspected for Gemma 4, Qwen3.5, Qwen3.6, Qwen3.8-27B,
   Qwen4, Laguna, Inkling 2 Mini, and Muse Glimmer 1.0/1.5.
 - `/models/NemoChonk-Nano-95B-A7B-Preview/README.md` and `tekken.json`
   (`model_settings_builder.reasoning_effort`).
+- `~/llama.cpp/llama.cpp-hip`: `common/jinja/caps.cpp`
+  (`caps_apply_reasoning_effort`, level probe), `tools/server` `/apply-template`.
+- `~/gufo-src` @ `9cad139`: `src/cli/serve/openai_chat.cpp`
+  (`AssignReasoningEnabled`, `AssignReasoningEffort`),
+  `src/models/qwen/chat_template.cpp` (`ResolveQwenChatOptions`).
 
 External references:
 
