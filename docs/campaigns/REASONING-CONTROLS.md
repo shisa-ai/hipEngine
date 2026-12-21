@@ -10,8 +10,11 @@ Status: **policy decided (lead, 2026-12-22); Muse shipped; other models
 pending.** The open decisions in the first draft are resolved under
 [Decisions](#decisions). Muse Glimmer renders its embedded GGUF template and
 rejects off with HTTP 400 (`ab299ead0`, image parts fixed in `4d3bb7727`); it
-superseded the strength-zero workaround in `152dca026`. Every other model is
-unverified against the process below.
+superseded the strength-zero workaround in `152dca026`. The Muse 1.5 vision
+path is ready: adjacent media text is joined before escaping (`19246c949`) and
+images are Lanczos-resized to the projector's 28-pixel grid and 4,096-token
+limit (`b0accc757`, hardened in `16421b2e1`). Every other model is unverified
+against the process below.
 
 This is a campaign record, not a binding contract. The durable contract lives
 in a reference document and the model cards once each model is done; see
@@ -430,7 +433,14 @@ from source or template, not measured.
 - **Output channels**: `self` (reasoning), `commentary` (visible progress
   updates), a tool name (ATEM call), `user` (final answer).
 - **Escaping and media**: `<|` in user text becomes `< |`; typed image parts
-  render `<|patch|>`.
+  render `<|patch|>`. Vision is ready on real 1.5 weights: `19246c949` joins
+  adjacent text parts before escaping, and `b0accc757` Lanczos-resizes images
+  to the 28-pixel projector grid and 4,096-image-token cap (already-aligned
+  images bypass resizing; both fixes are default-on). Verified through
+  `hipengine serve` on gfx1151 with UD-Q4_K_XL and the matching projector at
+  `reasoning_effort=low`: 64×64 red, 84×84 aligned control, split literal
+  marker + 101×55 blue, mixed landscape/portrait, OCR on 357×99 (`MANGO 427`),
+  and 512×512 blue all returned 200 with the expected answer.
 - **Mapping (shipped)**: native names pass; `minimal`→`low`, `max`→`xhigh`;
   numeric strength strings map to their name; off aliases,
   `enable_thinking=false` and `thinking.type=disabled` return 400; unknown
@@ -711,3 +721,39 @@ External references:
   <https://github.com/jundot/omlx/issues/6607>
 - Tencent Hy4 `finetune` README (Hy4 accepts only `no_think` and `high`):
   <https://github.com/Tencent-Hunyuan/Hy4/tree/main/finetune>
+
+## Native setup vs hipEngine engine-level controls
+
+Two layers with different jobs:
+
+| Layer | Owns | Examples |
+| --- | --- | --- |
+| Model native setup | What the model was trained to understand | Template variables, native effort names, default mode, off mode, system-prompt precedence, reasoning replay, output channels |
+| hipEngine engine-level controls | Decode-time enforcement or steering layered on top | Tokenized thinking budget (hard cap, soft-close bias, forced close sequence, EOS suppression, answer reserve), effort-derived defaults, `logit_bias`, `suppress_token_ids`, `min_tokens`/EOS policy, stops, forced tokens, grammar/tool constraints |
+
+The native setup is the default and primary contract. No control means the
+template default; standard names resolve to native levels; off exists only
+where the model has it. Engine-level controls are optional and apply only when
+requested, or as effort-derived defaults on models whose generator declares
+`supports_thinking_budget=True`. They do not change the native mapping by
+default.
+
+Engine-level controls also cannot manufacture a native mode. Forced close or
+logit suppression on a model with no off mode is not an off mode: the Muse 1.5
+probe showed that blocking the `=self` header removed reasoning but also
+stopped the tool call. Current policy is therefore HTTP 400 for unsupported
+off, not a silent engine-side workaround. `supports_thinking_budget` is false
+on Laguna, LlamaDense, NemoChonk and Muse (Inkling 2 must declare it false);
+explicit budget fields on those models must return a parameter-specific 400
+before sampling rather than being partially applied.
+
+Mechanically, the shared `ThinkingBudgetState` tracks reasoning/answer tokens
+and close-sequence progress. `soft_close_window` adds a positive sparse logit
+bias ramp to the first close token before the hard cap; the hard cap queues and
+forces the full close sequence; EOS is masked during reasoning/closing; and
+`min_answer_tokens` reserves room for the final answer. General `logit_bias`
+is an additive token-id map, `suppress_token_ids` sets logits to `-inf`, and
+`min_tokens`/EOS suppression is separate. The native GPU sampler supports
+`logit_bias`, penalties, `suppress_token_ids` and `min_tokens`; a thinking
+budget is currently a native-sampler blocker and runs on the host or
+processed-argmax path. Token-string bias keys are not lowered.
