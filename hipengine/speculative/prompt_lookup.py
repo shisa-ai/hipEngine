@@ -48,9 +48,12 @@ the committed history is not supported and raises on the next ``propose``.
 
 from __future__ import annotations
 
+import json
 import operator
+import re
+import time
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 #: Context key width: the three tokens a proposal is looked up by.
 KEY_TOKENS = 3
@@ -68,6 +71,10 @@ RESUME_MIN_MATCH = 5
 RESUME_WINDOW = 512
 #: How far before the last copy's end a resumed copy may sit.
 RESUME_BACK = 8
+#: Prompt tokens considered when building shadow views.
+MAX_SHADOW_PROMPT_TOKENS = 32_768
+#: Minimum suffix match length for a shadow view proposal.
+SHADOW_MIN_MATCH = 10
 
 #: The C++ source keeps token ids in ``std::int32_t``; the same range is
 #: accepted here so this mirror cannot silently take wider ids.
@@ -121,6 +128,129 @@ def _as_tokens(committed: Sequence[int]) -> tuple[int, ...]:
     return tuple(tokens)
 
 
+def shadow_view_texts(prompt_text: str) -> tuple[tuple[str, str], ...]:
+    """Return JSON-escaped and +/- diff-prefixed renderings of prompt text.
+
+    Shadow views let a token-level lookup see copies whose token sequence is
+    transformed by an agent's output format: a JSON string escapes newlines,
+    quotes and backslashes, and a unified diff prefixes lines with ``+`` or a
+    space. Views are gated by prompt content so ordinary prose does not pay
+    tokenization cost or risk spurious matches from an unrelated format.
+    """
+
+    text = str(prompt_text)
+    if not text:
+        return ()
+    lower = text.lower()
+    lines = text.splitlines(keepends=True)
+    views: list[tuple[str, str]] = []
+
+    def mentions(words: tuple[str, ...]) -> bool:
+        pattern = r"(?<![a-z0-9])(" + "|".join(map(re.escape, words)) + r")(?![a-z0-9])"
+        return re.search(pattern, lower) is not None
+
+    json_like = mentions(
+        ("json", "jsonl", "tool_call", "write_file", "edit_file", "apply_patch")
+    )
+    if json_like:
+        views.append(("json", json.dumps(text, ensure_ascii=False)[1:-1]))
+    diff_like = mentions(
+        ("diff", "patch", "unified", "write_file", "edit_file", "apply_patch")
+    )
+    has_diff_markers = any(
+        line.startswith(("@@", "+++", "---")) for line in lines
+    )
+    if "\n" in text and (diff_like or has_diff_markers):
+        views.append(("plus", "".join("+" + line for line in lines)))
+        views.append(("space", "".join(" " + line for line in lines)))
+    return tuple(views)
+
+
+def _tokenizer_encode(tokenizer: Any, text: str) -> tuple[int, ...]:
+    try:
+        values = tokenizer.encode(text, add_special_tokens=False)
+    except TypeError:
+        values = tokenizer.encode(text)
+    return tuple(int(value) for value in values)
+
+
+def _tokenizer_decode(tokenizer: Any, tokens: Sequence[int]) -> str:
+    try:
+        return str(tokenizer.decode(tokens, skip_special=True))
+    except TypeError:
+        try:
+            return str(tokenizer.decode(tokens, skip_special_tokens=True))
+        except TypeError:
+            return str(tokenizer.decode(tokens))
+
+
+class _SuffixAutomaton:
+    """Linear-time suffix automaton over one shadow token view."""
+
+    __slots__ = ("_next", "_link", "_length", "_first_pos")
+
+    def __init__(self, tokens: Sequence[int]) -> None:
+        transitions: list[dict[int, int]] = [{}]
+        link = [-1]
+        length = [0]
+        first_pos = [-1]
+        last = 0
+        for position, token in enumerate(tokens):
+            cur = len(transitions)
+            transitions.append({})
+            length.append(length[last] + 1)
+            link.append(0)
+            first_pos.append(position)
+            state = last
+            while state != -1 and token not in transitions[state]:
+                transitions[state][token] = cur
+                state = link[state]
+            if state == -1:
+                link[cur] = 0
+            else:
+                nxt = transitions[state][token]
+                if length[state] + 1 == length[nxt]:
+                    link[cur] = nxt
+                else:
+                    clone = len(transitions)
+                    transitions.append(dict(transitions[nxt]))
+                    length.append(length[state] + 1)
+                    link.append(link[nxt])
+                    first_pos.append(first_pos[nxt])
+                    while state != -1 and transitions[state].get(token) == nxt:
+                        transitions[state][token] = clone
+                        state = link[state]
+                    link[nxt] = clone
+                    link[cur] = clone
+            last = cur
+        self._next = transitions
+        self._link = link
+        self._length = length
+        self._first_pos = first_pos
+
+    def longest_suffix(self, pattern: Sequence[int], max_length: int) -> tuple[int, int]:
+        """Return (match length, end index in view) of the longest suffix match."""
+
+        if max_length <= 0 or not pattern or len(self._next) == 1:
+            return 0, -1
+        state = 0
+        matched = 0
+        for token in pattern[-max_length:]:
+            while state != 0 and token not in self._next[state]:
+                state = self._link[state]
+                matched = self._length[state]
+            nxt = self._next[state].get(token)
+            if nxt is not None:
+                state = nxt
+                matched += 1
+            else:
+                state = 0
+                matched = 0
+        if matched == 0:
+            return 0, -1
+        return matched, self._first_pos[state]
+
+
 class PromptLookup:
     """One request's index over its own committed tokens.
 
@@ -128,10 +258,23 @@ class PromptLookup:
     request needs a new instance rather than a reset.
     """
 
-    def __init__(self, sampled: bool = False) -> None:
+    def __init__(
+        self, sampled: bool = False, *, shadow_tokenizer: Any | None = None
+    ) -> None:
         if not isinstance(sampled, bool):
             raise TypeError("sampled must be a bool")
+        if shadow_tokenizer is not None and not (
+            callable(getattr(shadow_tokenizer, "encode", None))
+            and callable(getattr(shadow_tokenizer, "decode", None))
+        ):
+            raise TypeError("shadow_tokenizer must expose encode() and decode()")
         self._sampled = sampled
+        self._shadow_tokenizer = shadow_tokenizer
+        self._shadow_built = False
+        self._shadow_views: tuple[tuple[str, tuple[int, ...]], ...] = ()
+        self._shadow_sams: tuple[_SuffixAutomaton, ...] = ()
+        self._shadow_build_ms = 0.0
+        self._shadow_hits = 0
         # Key -> end of its most recent occurrence; ``_previous[end]`` chains
         # earlier occurrences of the same key, newest first.
         self._heads: dict[tuple[int, ...], int] = {}
@@ -174,7 +317,7 @@ class PromptLookup:
 
         return self._match
 
-    def diagnostics(self) -> dict[str, int | bool]:
+    def diagnostics(self) -> dict[str, int | bool | float]:
         """Plain snapshot of this request's copy counters.
 
         ``calls`` counts completed :meth:`propose` calls (a rejected argument or
@@ -183,13 +326,18 @@ class PromptLookup:
         ``accepted_tokens`` sums :meth:`observe`'s accepted counts.
         """
 
-        return {
+        diagnostics: dict[str, int | bool | float] = {
             "calls": self._calls,
             "hit_cycles": self._hit_cycles,
             "proposed_tokens": self._proposed_tokens,
             "accepted_tokens": self._accepted_tokens,
             "sampled": self._sampled,
         }
+        if self._shadow_tokenizer is not None:
+            diagnostics["shadow_views"] = len(self._shadow_views)
+            diagnostics["shadow_hits"] = self._shadow_hits
+            diagnostics["shadow_build_ms"] = round(self._shadow_build_ms, 3)
+        return diagnostics
 
     def snapshot(self) -> PromptLookupSnapshot:
         """Capture this cycle's decision state without touching the index."""
@@ -262,6 +410,7 @@ class PromptLookup:
             self._request_start = len(tokens) - 1
             self._committed = tokens
             self._index(tokens, self._source_limit())
+            self._build_shadow_views(tokens[: self._request_start])
             self._pending = None
             self._match = None
             self._calls += 1
@@ -292,19 +441,39 @@ class PromptLookup:
         self._calls += 1
 
         match = self._find(tokens)
+        raw_count = (
+            min(budget, self.indexed_tokens - match.start)
+            if match is not None else 0
+        )
+        raw_valid = (
+            match is not None
+            and raw_count > 0
+            and not (require_full and raw_count != budget)
+        )
+        shadow = None
+        if self._shadow_sams:
+            shadow = self._find_shadow(
+                tokens, min_continuation=budget if require_full else 1
+            )
+        if shadow is not None and (not raw_valid or shadow[0] > match.length):
+            length, view_tokens, end, _name = shadow
+            count = min(budget, len(view_tokens) - end)
+            self._match = PromptLookupMatch(start=len(tokens), length=length)
+            self._pending = (-1, count)
+            self._hit_cycles += 1
+            self._proposed_tokens += count
+            self._shadow_hits += 1
+            return tuple(view_tokens[end : end + count])
+
         self._match = match
-        if match is None:
+        if not raw_valid:
             # Nothing was proposed, so there is no copy to resume or to observe.
             self._pending = None
             return ()
-        count = min(budget, self.indexed_tokens - match.start)
-        if count <= 0 or (require_full and count != budget):
-            self._pending = None
-            return ()
-        self._pending = (match.start, count)
+        self._pending = (match.start, raw_count)
         self._hit_cycles += 1
-        self._proposed_tokens += count
-        return tuple(tokens[match.start : match.start + count])
+        self._proposed_tokens += raw_count
+        return tuple(tokens[match.start : match.start + raw_count])
 
     def observe(self, accepted: int) -> None:
         """Attribute ``accepted`` verified tokens to the pending proposal.
@@ -328,10 +497,61 @@ class PromptLookup:
             raise ValueError("accepted must not exceed the proposed token count")
         self._pending = None
         self._accepted_tokens += kept
-        if 2 * kept < proposed:
+        if start < 0:
+            # Shadow-view proposals have no committed source index; they do
+            # not open the raw-copy resume window.
+            self._resume = None
+        elif 2 * kept < proposed:
             self._resume = None
         else:
             self._resume = start + kept
+
+    def _build_shadow_views(self, prompt_tokens: Sequence[int]) -> None:
+        if self._shadow_built:
+            return
+        self._shadow_built = True
+        tokenizer = self._shadow_tokenizer
+        if tokenizer is None or not prompt_tokens:
+            return
+        started = time.perf_counter()
+        prompt_slice = tuple(prompt_tokens[-MAX_SHADOW_PROMPT_TOKENS:])
+        text = _tokenizer_decode(tokenizer, prompt_slice)
+        views: list[tuple[str, tuple[int, ...]]] = []
+        for name, view_text in shadow_view_texts(text):
+            view_tokens = _tokenizer_encode(tokenizer, view_text)
+            if len(view_tokens) > MAX_SHADOW_PROMPT_TOKENS:
+                view_tokens = view_tokens[-MAX_SHADOW_PROMPT_TOKENS:]
+            if len(view_tokens) < SHADOW_MIN_MATCH + 1:
+                continue
+            views.append((name, view_tokens))
+        self._shadow_views = tuple(views)
+        self._shadow_sams = tuple(_SuffixAutomaton(tokens) for _, tokens in views)
+        self._shadow_build_ms = (time.perf_counter() - started) * 1000.0
+
+    def _find_shadow(
+        self, tokens: Sequence[int], *, min_continuation: int,
+    ) -> tuple[int, tuple[int, ...], int, str] | None:
+        request_start = self._request_start
+        if request_start is None or not self._shadow_sams:
+            return None
+        context = len(tokens)
+        available = context - min(context, request_start)
+        max_match = min(MAX_MATCH, available)
+        if max_match < SHADOW_MIN_MATCH:
+            return None
+        best: tuple[int, tuple[int, ...], int, str] | None = None
+        for (name, view_tokens), automaton in zip(
+            self._shadow_views, self._shadow_sams
+        ):
+            length, position = automaton.longest_suffix(tokens, max_match)
+            if length < SHADOW_MIN_MATCH:
+                continue
+            end = position + 1
+            if len(view_tokens) - end < min_continuation:
+                continue
+            if best is None or length > best[0]:
+                best = (length, view_tokens, end, name)
+        return best
 
     def _source_limit(self) -> int:
         if self._sampled:
@@ -409,6 +629,7 @@ __all__ = [
     "KEY_TOKENS",
     "MAX_CANDIDATES",
     "MAX_MATCH",
+    "MAX_SHADOW_PROMPT_TOKENS",
     "MAX_TOKEN_ID",
     "MIN_MATCH",
     "PromptLookup",
@@ -418,4 +639,6 @@ __all__ = [
     "RESUME_MIN_MATCH",
     "RESUME_WINDOW",
     "SAMPLED_MIN_MATCH",
+    "SHADOW_MIN_MATCH",
+    "shadow_view_texts",
 ]

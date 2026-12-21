@@ -275,7 +275,16 @@ class Qwen4ExpServingMixed:
                     if count and callable(getattr(row.draft, 'propose_lookup_chain', None)):
                         from hipengine.speculative.prompt_lookup import PromptLookup
                         if getattr(row, 'prompt_lookup', None) is None:
-                            row.prompt_lookup = PromptLookup(sampled=row.request.temperature > 0)
+                            shadow_tokenizer = getattr(self.generator, 'tokenizer', None)
+                            if not (
+                                callable(getattr(shadow_tokenizer, 'encode', None))
+                                and callable(getattr(shadow_tokenizer, 'decode', None))
+                            ):
+                                shadow_tokenizer = None
+                            row.prompt_lookup = PromptLookup(
+                                sampled=row.request.temperature > 0,
+                                shadow_tokenizer=shadow_tokenizer,
+                            )
                         copied = row.prompt_lookup.propose([*row.prompt_ids, *row.generated_ids], count, require_full=True)
                         if copied:
                             lookup_copies.add(row.request_id)

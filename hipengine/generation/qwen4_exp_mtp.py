@@ -355,7 +355,10 @@ class Qwen4ExpMTPTextProvider:
         committed_history = list(token_ids)
         committed_generated = 0
         from hipengine.speculative.prompt_lookup import PromptLookup
-        prompt_lookup = PromptLookup(sampled=request.temperature > 0)
+        prompt_lookup = PromptLookup(
+            sampled=request.temperature > 0,
+            shadow_tokenizer=self.target_generator.tokenizer,
+        )
         generated: list[int] = [select(result)]
         root_token = generated[0]
         root_hidden = result.hidden_seed

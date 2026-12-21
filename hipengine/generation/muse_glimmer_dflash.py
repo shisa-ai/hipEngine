@@ -273,7 +273,13 @@ class MuseGlimmerDFlashTextProvider:
         pending_root: int | None = None
 
         generated: list[int] = []
-        lookup = PromptLookup()
+        shadow_tokenizer = getattr(self.target, 'tokenizer', None)
+        if not (
+            callable(getattr(shadow_tokenizer, 'encode', None))
+            and callable(getattr(shadow_tokenizer, 'decode', None))
+        ):
+            shadow_tokenizer = None
+        lookup = PromptLookup(shadow_tokenizer=shadow_tokenizer)
         indexed = 0
         finish_reason = "length"
         eos_token_id: int | None = None
