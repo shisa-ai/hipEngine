@@ -12,8 +12,10 @@ MXFP4 routed experts (`production`); `strict` is the BF16 reference.
 
 This campaign plan is seeded by a read-only source review of the local
 reference clones `~/crucible-strix-halo` (`v0.51.3`, `b8d0cec`) and `~/faf`
-(`2.1.0`, `28882c0`). **No implementation work has landed yet.** No GPU runs,
-model downloads, or engine changes were made for the seed note.
+(`2.1.0`, `28882c0`). Implementation and benchmark work landed from
+2026-12-18 through 2026-12-21; the status board and measured progress below
+carry the current evidence. The seed review itself made no GPU runs, model
+downloads, or engine changes.
 
 Every Crucible and faf throughput number below is **author-reported** and uses
 that project's own prompts, packs, context settings and timing windows. The
@@ -46,10 +48,10 @@ until its acceptance evidence is recorded.
 | P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen with G32 Q5 coarse table landed default-on; Q4 coarse rejected (survivor explosion); two-stage/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; scalar 8-token chunked WY/UT rejected (56.5 vs 17.3 ms/layer); WMMA WY/UT or fused scan remains |
-| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
-| P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
+| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; 4096 prefill panel MoE ~501 ms; XOR-swizzled tiles, pre-gather and scale planes remain |
+| P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products, rows_tile=128 and 16384 chunk landed; remaining: projection mapping and operator coverage |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
-| P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange landed; Bc=128 register-K WMMA attention remains |
+| P1-3 attention/indexer | partial | Panel index scoring + radix top-k + padded WMMA score exchange + sparse-attention Q fragment hoist landed; Bc=128 register-K WMMA attention remains |
 | P1-4 serving/cache/concurrency | open | Suffix index, disk cache, scheduler policies |
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
@@ -73,7 +75,15 @@ probes pass; artifact
 [`benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json`](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json).
 The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),
 sparse MQA attention (0.81 s), GDP recurrence (0.70 s), decode traffic/fusion,
-and MTP draft/suffix work.
+and MTP draft/suffix work. Current 4096-token stage profile (event sum
+1.492 s, wall 1.70 s): gdp_in_proj 368 ms, panel MoE 501 ms, dense/shared pair
+~205 ms (near 40 TFLOP/s BF16 tile-product rate), GDP recurrence 150 ms,
+sparse attention 101 ms, wide_write 71 ms, routed down/up 59 ms, gdp_conv
+44 ms, o_proj/qkv/attn_o 79 ms, indexer score/topk 11 ms. Recent rejected
+probes: 2-token MoE dedup was neutral in a controlled A/B (24.52 vs 24.49 ms
+for 2-row target forward), GDP LANES=4 rowsplit was slower (23.1 vs 17.3 ms
+per 16K layer), and the 128-row packed activation tile was slower; all are
+reverted and recorded in `benchmarks/EXPERIMENTS.md`.
 
 **Normative reading.** [`OPTIMIZATION.md`](../OPTIMIZATION.md) (the loop),
 [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §4 (operator and
@@ -647,7 +657,9 @@ optional hardening.
 
 ### P0-1. Add a load-time low-bit packed trunk (Q4/Q5/Q6 G32 + Q8_G64)
 
-**Status:** open. **Depends on:** Phase 0 baseline.
+**Status:** partial. Q4/Q5/Q6 G32 dense trunk and Q8 G32 router gate (decode
+rows <= 8) landed default-on; Q8_G64 indexer/target head and full operator rows
+remain. **Depends on:** Phase 0 baseline.
 
 **Adopt.** Crucible's `ProjectionBits` mapping and `PackLowGroups`
 least-squares scale fit; faf's `Q8_G64` group layout and raw-code-in-LDS WMMA
@@ -904,7 +916,8 @@ not a model-identity or fixture gate).
 **Status:** partial. **Depends on:** Phase 0 profile of GDP share. A scalar
 8-token chunked WY/UT prototype was validated (rel L2 3.6e-9) but measured
 56.5 ms/layer vs 17.3 ms/layer for rowsplit due to extra M/P dot work and LDS
-traffic; deleted 2026-12-21. Remaining paths are WMMA WY/UT or a fused scan.
+traffic; deleted 2026-12-21. LANES=4 rowsplit was also rejected (23.1 vs
+17.3 ms/layer at 16K). Remaining paths are WMMA WY/UT or a fused scan.
 
 **Adopt.** faf's `gdp_wy_wmma_prefill` (BT=10, 510-token strips sized for the
 32 MiB MALL, `half-u` F16 hi+lo on U/PU/K^T U) and/or Crucible's
@@ -952,7 +965,11 @@ fallback registered and fast enough for bisection.
 
 ### P0-5. Overhaul MXFP4 MoE prefill kernels
 
-**Status:** open. **Depends on:** P0-4 or independent; profile first.
+**Status:** partial. Panel W1/W2 BN384 block384 kernels, activation LUT, W2
+strip-major repack and W1/W2 combined panel launches landed; current 4096
+prefill panel MoE is ~501 ms. XOR-swizzled tiles, tile-shape selection,
+pre-gather, scale planes and further gather work remain. **Depends on:** P0-4
+or independent; profile first.
 
 **Adopt.** faf's specialized XOR-swizzled WMMA tiles + Crucible's packed panel
 experts.
@@ -1000,7 +1017,9 @@ order; route grouping overhead at small T; preserving the strict fallback.
 
 ### P1-1. Packed-weight dense prefill and larger solo chunks
 
-**Status:** open. **Depends on:** P0-1 packed formats.
+**Status:** partial. Packed G32 expand/WMMA tile products, double-buffered
+packed tile products, rows_tile=128, and single-request chunk 16384 landed.
+**Depends on:** P0-1 packed formats.
 
 - Use the P0-1 packed formats in WMMA prefill panels (128/256-row tiles,
   double-buffered LDS stages, register fragment decode), and fuse gate/up +
