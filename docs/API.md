@@ -422,6 +422,11 @@ versions: the tokenizer, patch layout and image positions changed. For
 optional drafting, use the `dflash` provider below with the 1.5 DFlash2
 sidecar. The provider reads the draft architecture from the file.
 
+You do not need to align image dimensions yourself. The vision encoder uses
+Lanczos resizing to fit each image to the 28-pixel grid and 4,096-image-token
+limit before normalization. It skips resizing for aligned images within that
+limit. The server's input byte and pixel limits still apply before resizing.
+
 For text only, you can also load the original `Muse-Glimmer-1.5-30B-INT4`
 checkpoint directory without converting it to GGUF. To use DFlash2, pass the
 matching `Muse-Glimmer-1.5-30B-INT4-assistant` directory as `draft_model`

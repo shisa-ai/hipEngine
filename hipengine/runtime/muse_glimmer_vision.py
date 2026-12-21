@@ -99,9 +99,8 @@ class MuseGlimmerVisionRunner:
     def encode(self, pixels: np.ndarray, *, request=None) -> np.ndarray:
         """Encode one RGB uint8 image; returns projected rows [n_out, projection_dim].
 
-        Preprocessing replicates the mtmd muse-glimmer handler for grid-aligned
-        inputs; non-aligned inputs are refused until the Lanczos resize path
-        lands (named capability, not a silent downgrade).
+        Resize RGB pixels to the merged patch grid before normalization.
+        Already aligned images within the token budget bypass resampling.
         """
 
         from hipengine.generation.deadline import raise_if_generation_deadline_expired
@@ -114,16 +113,18 @@ class MuseGlimmerVisionRunner:
         if pixels.ndim != 3 or pixels.shape[2] != 3:
             raise ValueError('Muse Glimmer vision expects an HWC RGB image')
         h, w = pixels.shape[:2]
+        if not w or not h:
+            raise ValueError('Muse Glimmer vision expects a non-empty image')
         patch_hw = cfg.patch_size * cfg.spatial_merge_size
         tw, th = grid_size(w, h, patch_hw, cfg.max_image_tokens)
-        if (tw, th) != (w, h):
-            raise NotImplementedError(
-                f'Muse Glimmer vision bring-up implements grid-aligned images; '
-                f'{w}x{h} would resize to {tw}x{th} (Lanczos path pending)'
-            )
         if request is not None:
             raise_if_generation_deadline_expired(request)
-        return self.forward(normalize_pixels(pixels, cfg), (w // cfg.patch_size, h // cfg.patch_size))
+        if (tw, th) != (w, h):
+            from PIL import Image
+
+            pixels = np.asarray(Image.fromarray(pixels).resize((tw, th), Image.Resampling.LANCZOS))
+        grid = (tw // cfg.patch_size, th // cfg.patch_size)
+        return self.forward(normalize_pixels(pixels, cfg), grid, request=request)
 
     def forward(self, pixels_chw: np.ndarray, grid: tuple[int, int], *, request=None,
                 _debug_inject: dict | None = None) -> np.ndarray:
