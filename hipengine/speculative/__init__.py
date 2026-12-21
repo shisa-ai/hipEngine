@@ -9,6 +9,14 @@ from hipengine.speculative.adaptive_depth import (
     AdaptiveDepthConfig,
     AdaptiveDepthController,
 )
+from hipengine.speculative.draft_audit import (
+    AUDIT_SCHEMA as DRAFT_AUDIT_SCHEMA,
+    audit_draft_compatibility,
+    audit_target_checkpoint,
+    compare_tokenizer_snapshots,
+    find_draft_candidates,
+    search_hub_models,
+)
 from hipengine.speculative.buffers import (
     TargetVerifyBufferOwner,
     TargetVerifyBufferSpec,
@@ -279,6 +287,12 @@ __all__ = [
     "AdaptiveBudgetController",
     "AdaptiveBudgetDecision",
     "AdaptiveDepthController",
+    "DRAFT_AUDIT_SCHEMA",
+    "audit_draft_compatibility",
+    "audit_target_checkpoint",
+    "compare_tokenizer_snapshots",
+    "find_draft_candidates",
+    "search_hub_models",
     "TargetVerifyBufferOwner",
     "TargetVerifyBufferSpec",
     "TargetVerifyScratchHandle",
