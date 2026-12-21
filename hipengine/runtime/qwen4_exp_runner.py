@@ -11516,6 +11516,7 @@ class Qwen4ExpTokenResult:
     token_id: int
     logits: np.ndarray | None
     hidden_seeds: np.ndarray | None = None
+    native_sample: Any | None = None
 
     @property
     def hidden_seed(self) -> np.ndarray | None:
@@ -13289,6 +13290,116 @@ class Qwen4ExpGGUFResidentModelRunner:
         )
         return Qwen4ExpTokenResult(int(token[0]), None, hidden_seeds=hidden_seeds)
 
+    def _upload_grammar_mask_words(self, mask_words: np.ndarray):
+        arr = np.ascontiguousarray(mask_words, dtype=np.uint32).reshape(-1)
+        if arr.size == 0:
+            raise ValueError("grammar mask must be non-empty")
+        buf = getattr(self, "_grammar_mask_words_buf", None)
+        if buf is None or int(buf.nbytes) < int(arr.nbytes):
+            if buf is not None:
+                free(buf, runtime=self.runtime)
+            buf = malloc(max(4, int(arr.nbytes)), runtime=self.runtime)
+            self._grammar_mask_words_buf = buf
+        copy_host_array_to_device(buf, arr, runtime=self.runtime)
+        return buf
+
+    def sample_native_with_grammar(
+        self,
+        params: Any,
+        state: Any,
+        grammar_mask_words: np.ndarray,
+        *,
+        stream: int = 0,
+    ) -> Qwen4ExpTokenResult:
+        """Select from ``logits_buffer`` with a packed grammar bitmask.
+
+        Stochastic requests use the native GPU sampler with the mask folded
+        into its processor kernel; greedy requests apply the mask and argmax
+        on device. Only the selected token/logit/logprob/top candidates are
+        read back, not the full logits row.
+        """
+        if self.closed:
+            raise RuntimeError("Qwen4Exp resident runner is closed")
+        if self.logits_buffer is None:
+            raise RuntimeError("Qwen4Exp logits buffer is unavailable")
+        mask = np.ascontiguousarray(np.asarray(grammar_mask_words, dtype=np.uint32)).reshape(-1)
+        if mask.size == 0:
+            raise ValueError("grammar mask must be non-empty")
+        if int(mask.size) * 32 < int(self.config.vocab_size):
+            raise ValueError("grammar mask words do not cover the vocabulary")
+        if float(getattr(params, "temperature", 0.0)) > 0.0:
+            from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+            from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+            workspace = getattr(self, "_grammar_native_workspace_obj", None)
+            if workspace is None:
+                workspace = NativeSamplerWorkspace(
+                    runtime=self.runtime,
+                    vocab_size=int(self.config.vocab_size),
+                    sampler_library=build_sampler(load=True),
+                )
+                self._grammar_native_workspace_obj = workspace
+            sample = workspace.sample(
+                self.logits_buffer.ptr,
+                params,
+                state,
+                grammar_mask_words=mask,
+                stream=int(stream),
+            )
+            return Qwen4ExpTokenResult(int(sample.token_id), None, native_sample=sample)
+        from hipengine.generation.sampling import SampleResult, SamplingMode
+        from hipengine.kernels.hip_gfx1100.sampling import (
+            apply_grammar_mask_f32_rows,
+            build_sampler,
+        )
+
+        mask_buf = self._upload_grammar_mask_words(mask)
+        apply_grammar_mask_f32_rows(
+            self.logits_buffer.ptr,
+            mask_buf.ptr,
+            1,
+            int(self.config.vocab_size),
+            int(mask.size),
+            threads=128,
+            stream=int(stream),
+            library=build_sampler(load=True),
+            runtime=self.runtime,
+        )
+        argmax_f32(
+            self.logits_buffer.ptr,
+            self.argmax_block_values.ptr,
+            self.argmax_block_indices.ptr,
+            self.token_id_buffer.ptr,
+            self.argmax_value.ptr,
+            self.config.vocab_size,
+            stream=int(stream),
+            runtime=self.runtime,
+        )
+        token = np.empty(1, dtype=np.int64)
+        value = np.empty(1, dtype=np.float32)
+        copy_device_to_host(
+            host_array_ptr(token), self.token_id_buffer, token.nbytes, runtime=self.runtime
+        )
+        copy_device_to_host(
+            host_array_ptr(value), self.argmax_value, value.nbytes, runtime=self.runtime
+        )
+        token_id = int(token[0])
+        logit = float(value[0])
+        if token_id < 0 or token_id >= int(self.config.vocab_size) or not np.isfinite(logit):
+            raise ValueError("grammar and token controls allow no finite token")
+        state.observe(token_id)
+        sample = SampleResult(
+            token_id=token_id,
+            logit=logit,
+            logprob=None,
+            mode=SamplingMode.PROCESSED_ARGMAX,
+            candidate_count=1,
+            top_logprobs=(),
+            active_processors=(),
+            fast_path_blockers=(),
+        )
+        return Qwen4ExpTokenResult(token_id, None, native_sample=sample)
+
     def _prepare_decode_positions(self, position: int) -> None:
         """Batched set_position for every QSA state via one 8B-per-state H2D copy."""
         if self._shared_position_context is None or self._shared_position_context_host is None:
@@ -14498,6 +14609,14 @@ class Qwen4ExpGGUFResidentModelRunner:
         if getattr(self, '_verify_replay', None) is not None:
             self._verify_replay.close()
             self._verify_replay = None
+        grammar_workspace = getattr(self, "_grammar_native_workspace_obj", None)
+        if grammar_workspace is not None:
+            grammar_workspace.close()
+            self._grammar_native_workspace_obj = None
+        grammar_mask_buf = getattr(self, "_grammar_mask_words_buf", None)
+        if grammar_mask_buf is not None:
+            free(grammar_mask_buf, runtime=self.runtime)
+            self._grammar_mask_words_buf = None
         if self._target_verify_output is not None:
             self._target_verify_output.close()
             self._target_verify_output = None

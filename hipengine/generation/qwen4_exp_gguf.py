@@ -109,9 +109,58 @@ def _sampling_state(request, prompt_ids, row_index=0):
     )
 
 
-def _sampling_mode(request, grammar=None):
+def _native_grammar_eligible(request, grammar, sampling_state) -> bool:
+    """Whether a grammar row can select on GPU without full-logits readback."""
+    if grammar is None or sampling_state is None:
+        return False
+    if bool(getattr(request, "speculative_mtp", False)) or bool(
+        getattr(request, "speculative_mtp_automatic", False)
+    ):
+        return False
+    if getattr(sampling_state, "has_token_text_constraint", False):
+        return False
+    if getattr(sampling_state, "has_forced_tokens", False):
+        return False
+    if bool(getattr(request, "forced_tokens_pending", ())):
+        return False
+    if bool(getattr(request, "post_thinking_forced_tokens_pending", ())):
+        return False
+    if tuple(getattr(request, "force_sequence_completion_token_sequences", ()) or ()):
+        return False
+    from hipengine.generation.sampling import (
+        normalize_logit_bias_pairs,
+        supports_native_gpu_sampling,
+        thinking_budget_active,
+    )
+    if thinking_budget_active(request):
+        return False
+    if float(getattr(request, "temperature", 0.0)) > 0.0:
+        return bool(supports_native_gpu_sampling(request))
+    # Greedy native grammar selection applies only the grammar mask + argmax.
+    if bool(getattr(request, "logprobs", False)) or int(
+        getattr(request, "top_logprobs", 0) or 0
+    ) > 0:
+        return False
+    if normalize_logit_bias_pairs(getattr(request, "logit_bias", None)):
+        return False
+    if tuple(int(token) for token in (getattr(request, "suppress_token_ids", ()) or ())):
+        return False
+    if int(getattr(request, "min_tokens", 0) or 0) > 0:
+        return False
+    if float(getattr(request, "repetition_penalty", 1.0)) != 1.0:
+        return False
+    if float(getattr(request, "presence_penalty", 0.0)) != 0.0:
+        return False
+    if float(getattr(request, "frequency_penalty", 0.0)) != 0.0:
+        return False
+    return True
+
+
+def _sampling_mode(request, grammar=None, native_grammar=False):
     if grammar is not None:
-        return "grammar_greedy" if request.temperature == 0 else "grammar_host_logits_sample"
+        if request.temperature == 0:
+            return "grammar_gpu_greedy" if native_grammar else "grammar_greedy"
+        return "grammar_gpu_sample" if native_grammar else "grammar_host_logits_sample"
     mode = plan_sampler(request).mode
     return "greedy" if mode is SamplingMode.GREEDY_FAST else mode.value
 
@@ -559,6 +608,36 @@ class Qwen4ExpGGUFTextGenerator:
 
     def _controlled_token(self, result, request, grammar, sampling_state=None, token_logprobs=None):
         if sampling_state is not None:
+            native_sample = getattr(result, "native_sample", None)
+            if native_sample is not None:
+                import numpy as np
+
+                token_id = int(native_sample.token_id)
+                if grammar is not None:
+                    if not np.isfinite(native_sample.logit):
+                        raise ValueError("thinking close token violates output grammar")
+                    grammar.accept_token(token_id)
+                if sampling_state.has_token_text_constraint:
+                    raise RuntimeError("native grammar sample cannot satisfy text-keyed constraints")
+                if token_logprobs is not None and (request.logprobs or request.top_logprobs):
+                    if native_sample.logprob is None:
+                        raise RuntimeError("native grammar sample omitted requested logprobs")
+                    token_text = lambda token: self.tokenizer.decode((int(token),), skip_special=False)
+                    token_logprobs.append(TokenLogprob(
+                        token_id=token_id,
+                        token_text=token_text(token_id),
+                        logprob=float(native_sample.logprob),
+                        top_logprobs=tuple(
+                            (int(token), token_text(int(token)), float(logprob))
+                            for token, logprob in native_sample.top_logprobs
+                        ),
+                        token_bytes=token_bytes_for_id(self.tokenizer, token_id),
+                        top_token_bytes=tuple(
+                            token_bytes_for_id(self.tokenizer, int(token))
+                            for token, _logprob in native_sample.top_logprobs
+                        ),
+                    ))
+                return token_id
             params = request if request.eos_token_id is not None else replace(
                 request, eos_token_id=self.tokenizer.eos_token_id,
             )
@@ -810,15 +889,26 @@ class Qwen4ExpGGUFTextGenerator:
             sampling_state = _sampling_state(request, token_ids, row_index)
             token_logprobs: list[TokenLogprob] = []
             controlled = sampling_state is not None or grammar is not None or bool(request.suppress_token_ids or request.logit_bias)
+            native_grammar = (
+                _native_grammar_eligible(request, grammar, sampling_state)
+                and callable(getattr(self.runner, "sample_native_with_grammar", None))
+            )
             prefill_kwargs = _qwen4_exp_compact_prefill_kwargs()
             step_kwargs = _qwen4_exp_compact_step_kwargs()
-            if controlled:
+            if controlled and not native_grammar:
                 prefill_kwargs["capture_logits"] = True
                 step_kwargs.update(capture_logits=True,token_id_resident=False)
+            elif native_grammar:
+                prefill_kwargs["capture_logits"] = False
+                step_kwargs.update(capture_logits=False, token_id_resident=False)
             result = None if request.max_tokens == 0 else self.runner.prefill(
                 token_ids,
                 **prefill_kwargs,
             )
+            if native_grammar and result is not None:
+                result = self.runner.sample_native_with_grammar(
+                    request, sampling_state, grammar.compute_mask_words()
+                )
             raise_if_generation_deadline_expired(request)
             generated: list[int] = []
             finish = FinishDetails(reason="length", length_limit=request.max_tokens)
@@ -834,13 +924,21 @@ class Qwen4ExpGGUFTextGenerator:
                         token,
                         **step_kwargs,
                     )
+                    if native_grammar:
+                        result = self.runner.sample_native_with_grammar(
+                            request, sampling_state, grammar.compute_mask_words()
+                        )
             outputs.append(
                 GenerationOutput(
                     text=decode_generated_text(self.tokenizer, generated),
                     generated_token_ids=tuple(generated),
                     token_logprobs=tuple(token_logprobs),
                     finish_details=finish_details_with_sampling_state(
-                        replace(finish, sampler_mode=_sampling_mode(request, grammar)), sampling_state,
+                        replace(
+                            finish,
+                            sampler_mode=_sampling_mode(request, grammar, native_grammar),
+                        ),
+                        sampling_state,
                     ),
                 )
             )
@@ -1406,6 +1504,11 @@ class Qwen4ExpResidentServingRunner(
     def _batch_row(self, row) -> bool:
         """Whether ``row`` decodes in the shared batch once it is prefilled."""
 
+        if row.grammar is not None and not row.mtp_budget:
+            # Plain grammar rows select on their c1 runner with device masks;
+            # the shared AR batch has no grammar-mask sampling path. Grammar
+            # rows with an MTP provider keep their existing speculative route.
+            return False
         owner = self._ar_batch
         return bool(
             owner is not None and owner.fits(self._row_extent(row)) and (
@@ -1630,9 +1733,16 @@ class Qwen4ExpResidentServingRunner(
             raise RuntimeError("Qwen4Exp admitted row has no runner")
         if row.prefill_started_at is None:
             row.prefill_started_at = time.perf_counter()
+        native_grammar = (
+            not row.mtp_budget
+            and _native_grammar_eligible(row.request, row.grammar, row.sampling_state)
+            and callable(getattr(row.runner, "sample_native_with_grammar", None))
+        )
         prefill_kwargs = _qwen4_exp_compact_prefill_kwargs()
-        if row.controlled:
+        if row.controlled and not native_grammar:
             prefill_kwargs["capture_logits"] = True
+        elif native_grammar:
+            prefill_kwargs["capture_logits"] = False
         if row.mtp_budget:
             prefill_kwargs["capture_hidden_seeds"] = True
             if callable(getattr(row.draft, "prime_prompt_device_chunk", None)):
@@ -1678,6 +1788,10 @@ class Qwen4ExpResidentServingRunner(
         if rest:
             return self._prefill_row(row, rest)
         if row.prefill_tokens_seen == len(row.prompt_ids):
+            if native_grammar and row.runner is not None:
+                result = row.runner.sample_native_with_grammar(
+                    row.request, row.sampling_state, row.grammar.compute_mask_words()
+                )
             row.next_result = result
             self._import_ar_batch(row)
             row.prefill_completed_at = time.perf_counter()
@@ -1767,6 +1881,7 @@ class Qwen4ExpResidentServingRunner(
         # sampled first and then stepped once for the whole row set, so
         # publication waits until that single call returns.
         batched: list[tuple[int, _Qwen4ExpServingRow, int]] = []
+        pending_native_grammar: list[_Qwen4ExpServingRow] = []
         for request_id in work.request_ids:
             row = self._row(request_id)
             if self.request_cancel_reason(request_id) is not None:
@@ -1825,14 +1940,36 @@ class Qwen4ExpResidentServingRunner(
                 batched.append((len(generated) - 1, row, token))
                 continue
             if finish is None:
+                native_grammar = (
+                    not row.mtp_budget
+                    and _native_grammar_eligible(row.request, row.grammar, row.sampling_state)
+                    and callable(getattr(row.runner, "sample_native_with_grammar", None))
+                )
                 step_kwargs = _qwen4_exp_compact_step_kwargs()
                 if row.controlled:
-                    step_kwargs.update(capture_logits=True, token_id_resident=False)
+                    if native_grammar:
+                        step_kwargs.update(capture_logits=False, token_id_resident=False)
+                    else:
+                        step_kwargs.update(capture_logits=True, token_id_resident=False)
                 row.next_result = row.runner.step(token, **step_kwargs)
                 if self.request_cancel_reason(request_id) is not None:
                     row.generated_ids.pop()
                     continue
+                if native_grammar:
+                    pending_native_grammar.append(row)
             generated.append(self._published_token(row, token, finish))
+        if pending_native_grammar:
+            from hipengine.generation.grammar import compute_grammar_mask_words
+
+            masks = compute_grammar_mask_words(
+                row.grammar for row in pending_native_grammar
+            )
+            for row, mask in zip(pending_native_grammar, masks, strict=True):
+                if self.request_cancel_reason(row.request_id) is not None:
+                    continue
+                row.next_result = row.runner.sample_native_with_grammar(
+                    row.request, row.sampling_state, mask
+                )
         if batched:
             self._step_ar_batch([(row, token) for _, row, token in batched])
             for index, row, token in batched:
@@ -2148,7 +2285,14 @@ class Qwen4ExpResidentServingRunner(
         details = self._raw_finish(row)
         if details is None:
             return None
-        details = replace(details, sampler_mode=_sampling_mode(row.request, row.grammar))
+        native_grammar = (
+            getattr(getattr(row, "next_result", None), "native_sample", None) is not None
+            and row.grammar is not None
+        )
+        details = replace(
+            details,
+            sampler_mode=_sampling_mode(row.request, row.grammar, native_grammar),
+        )
         return finish_details_with_sampling_state(details, row.sampling_state)
 
     def _raw_finish(self, row: _Qwen4ExpServingRow) -> FinishDetails | None:

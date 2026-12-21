@@ -12,6 +12,20 @@ namespace {
 constexpr int kMaxSamplerTopK = 64;
 constexpr float kNegInf = -3.4028234663852886e+38F;
 
+__device__ inline void sampler_apply_grammar_mask_row(
+    float* __restrict__ logits_row,
+    const uint32_t* __restrict__ mask_words,
+    int64_t vocab_size,
+    int tid,
+    int stride) {
+  for (int64_t i = tid; i < vocab_size; i += stride) {
+    const uint32_t word = mask_words[i >> 5];
+    if (((word >> (i & 31)) & 1u) == 0u) {
+      logits_row[i] = -INFINITY;
+    }
+  }
+}
+
 // Issue four independent block-strided loads before running the body in the
 // original index order.  The ordered body preserves argmax tie-breaking and
 // per-thread FP accumulation; only the loads are batched.
@@ -972,6 +986,9 @@ __global__ void sampler_apply_processors_inplace_rows_kernel(
     const int32_t* __restrict__ eos_token_ids,
     const uint64_t* __restrict__ step_indices,
     float* __restrict__ saved_eos_values,
+    const uint32_t* __restrict__ grammar_mask_words,
+    const int32_t* __restrict__ grammar_mask_indices,
+    int64_t grammar_mask_words_per_row,
     int64_t rows,
     int64_t vocab_size) {
   const int tid = threadIdx.x;
@@ -1052,6 +1069,44 @@ __global__ void sampler_apply_processors_inplace_rows_kernel(
   if (suppress_eos) {
     logits[base + eos_token_ids[row]] = -INFINITY;
   }
+  if (grammar_mask_words != nullptr && grammar_mask_words_per_row > 0) {
+    __syncthreads();
+    const int32_t mask_index =
+        grammar_mask_indices != nullptr ? grammar_mask_indices[row] : static_cast<int32_t>(row);
+    if (mask_index >= 0) {
+      sampler_apply_grammar_mask_row(
+          logits + base,
+          grammar_mask_words + static_cast<int64_t>(mask_index) * grammar_mask_words_per_row,
+          vocab_size,
+          tid,
+          blockDim.x);
+    }
+  }
+}
+
+__global__ void sampler_apply_grammar_mask_rows_kernel(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ grammar_mask_words,
+    const int32_t* __restrict__ grammar_mask_indices,
+    int64_t grammar_mask_words_per_row,
+    int64_t rows,
+    int64_t vocab_size) {
+  const int tid = threadIdx.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int32_t mask_index =
+      grammar_mask_indices != nullptr ? grammar_mask_indices[row] : static_cast<int32_t>(row);
+  if (mask_index < 0) {
+    return;
+  }
+  sampler_apply_grammar_mask_row(
+      logits + row * vocab_size,
+      grammar_mask_words + static_cast<int64_t>(mask_index) * grammar_mask_words_per_row,
+      vocab_size,
+      tid,
+      blockDim.x);
 }
 
 __global__ void sampler_restore_processors_inplace_rows_kernel(
@@ -1448,6 +1503,9 @@ extern "C" int hipengine_sampler_apply_processors_inplace_f32_rows(
     const int32_t* eos_token_ids,
     const uint64_t* step_indices,
     float* saved_eos_values,
+    const uint32_t* grammar_mask_words,
+    const int32_t* grammar_mask_indices,
+    int64_t grammar_mask_words_per_row,
     int64_t rows,
     int64_t vocab_size,
     int64_t threads,
@@ -1459,6 +1517,10 @@ extern "C" int hipengine_sampler_apply_processors_inplace_f32_rows(
   const bool has_min_token_processor = min_tokens != nullptr || eos_token_ids != nullptr || step_indices != nullptr;
   if (has_min_token_processor && (min_tokens == nullptr || eos_token_ids == nullptr || step_indices == nullptr ||
       saved_eos_values == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if ((grammar_mask_words != nullptr && grammar_mask_words_per_row <= 0) ||
+      (grammar_mask_words == nullptr && grammar_mask_words_per_row != 0)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (rows <= 0 || vocab_size <= 0 || vocab_size > INT32_MAX || !valid_threads(threads)) {
@@ -1489,6 +1551,37 @@ extern "C" int hipengine_sampler_apply_processors_inplace_f32_rows(
       eos_token_ids,
       step_indices,
       saved_eos_values,
+      grammar_mask_words,
+      grammar_mask_indices,
+      grammar_mask_words_per_row,
+      rows,
+      vocab_size);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_sampler_apply_grammar_mask_f32_rows(
+    float* logits,
+    const uint32_t* grammar_mask_words,
+    const int32_t* grammar_mask_indices,
+    int64_t grammar_mask_words_per_row,
+    int64_t rows,
+    int64_t vocab_size,
+    int64_t threads,
+    hipStream_t stream) {
+  if (logits == nullptr || grammar_mask_words == nullptr || grammar_mask_words_per_row <= 0 ||
+      rows <= 0 || vocab_size <= 0 || vocab_size > INT32_MAX || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      sampler_apply_grammar_mask_rows_kernel,
+      dim3(static_cast<unsigned int>(rows)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      logits,
+      grammar_mask_words,
+      grammar_mask_indices,
+      grammar_mask_words_per_row,
       rows,
       vocab_size);
   return static_cast<int>(hipGetLastError());

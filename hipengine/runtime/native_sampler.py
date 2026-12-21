@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 import hashlib
 import json
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -34,6 +34,7 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
     sample_sorted_f32_rows_i32,
 )
 from hipengine.kernels.hip_gfx1100.sampling import (
+    apply_grammar_mask_f32_rows,
     apply_processors_inplace_f32_rows,
     restore_processors_inplace_f32_rows,
     sample_temperature_f32_rows_i32,
@@ -152,6 +153,7 @@ class NativeSamplerWorkspace:
         *,
         out_index_i64_ptr: int | None = None,
         out_value_f32_ptr: int | None = None,
+        grammar_mask_words: Any | None = None,
         stream: int = 0,
     ) -> SampleResult:
         """Select one supported stochastic row with tiny readback only."""
@@ -162,6 +164,7 @@ class NativeSamplerWorkspace:
             (state,),
             out_indices_i64_ptr=out_index_i64_ptr,
             out_values_f32_ptr=out_value_f32_ptr,
+            grammar_masks=None if grammar_mask_words is None else (grammar_mask_words,),
             stream=stream,
         )[0]
 
@@ -173,6 +176,7 @@ class NativeSamplerWorkspace:
         *,
         out_indices_i64_ptr: int | None = None,
         out_values_f32_ptr: int | None = None,
+        grammar_masks: Sequence[Any] | None = None,
         stream: int = 0,
     ) -> tuple[SampleResult, ...]:
         """Select contiguous rows in one native launch when their shape matches.
@@ -222,6 +226,7 @@ class NativeSamplerWorkspace:
             int(logits_f32_ptr),
             params_tuple,
             state_tuple,
+            grammar_masks=grammar_masks,
             stream=int(stream),
         )
         try:
@@ -553,12 +558,89 @@ class NativeSamplerWorkspace:
         params_rows: tuple[Any, ...],
         states: tuple[RowSamplingState, ...],
         *,
+        grammar_masks: Sequence[Any] | None = None,
         stream: int,
     ) -> tuple[int, Any | None]:
-        if not any(_needs_processors(params) for params in params_rows):
+        rows = len(params_rows)
+        needs_processors = any(_needs_processors(params) for params in params_rows)
+        grammar_mask_words: np.ndarray | None = None
+        grammar_mask_indices: np.ndarray | None = None
+        grammar_mask_words_per_row = 0
+        if grammar_masks is not None:
+            if len(grammar_masks) != rows:
+                raise ValueError("grammar_masks must align with sampler rows")
+            normalized: list[np.ndarray | None] = []
+            for mask in grammar_masks:
+                if mask is None:
+                    normalized.append(None)
+                    continue
+                arr = np.ascontiguousarray(np.asarray(mask, dtype=np.uint32))
+                if arr.ndim != 1 or arr.size == 0:
+                    raise ValueError("grammar mask must be a non-empty 1-D uint32 array")
+                if int(arr.size) * 32 < self.vocab_size:
+                    raise ValueError("grammar mask words do not cover the vocabulary")
+                if grammar_mask_words_per_row == 0:
+                    grammar_mask_words_per_row = int(arr.size)
+                elif int(arr.size) != grammar_mask_words_per_row:
+                    raise ValueError("grammar mask word counts must match across rows")
+                normalized.append(arr)
+            if grammar_mask_words_per_row > 0:
+                grammar_mask_words = np.zeros(
+                    (rows, grammar_mask_words_per_row), dtype=np.uint32
+                )
+                indices = np.full((rows,), -1, dtype=np.int32)
+                for row_index, arr in enumerate(normalized):
+                    if arr is not None:
+                        grammar_mask_words[row_index] = arr
+                        indices[row_index] = row_index
+                grammar_mask_words = grammar_mask_words.reshape(-1)
+                grammar_mask_indices = indices
+        if not needs_processors and grammar_mask_words is None:
             return int(logits_ptr), None
 
-        rows = len(params_rows)
+        library = self.sampler_library
+        runtime = self.runtime
+        grammar_mask_words_ptr = (
+            None
+            if grammar_mask_words is None
+            else int(self._upload("grammar_mask_words_u32", grammar_mask_words).ptr)
+        )
+        grammar_mask_indices_ptr = (
+            None
+            if grammar_mask_indices is None
+            else int(
+                self._cached_upload(
+                    ("grammar_mask_indices_i32", grammar_mask_indices.tobytes()),
+                    grammar_mask_indices,
+                ).ptr
+            )
+        )
+        if not needs_processors:
+            # Grammar-only rows skip the sparse processor metadata uploads.
+            sample_logits = self._buffer(
+                "grammar_sample_logits_f32",
+                rows * self.vocab_size * DType.FP32.itemsize,
+            )
+            runtime.memcpy(
+                int(sample_logits.ptr),
+                int(logits_ptr),
+                rows * self.vocab_size * DType.FP32.itemsize,
+                MemcpyKind.DEVICE_TO_DEVICE,
+            )
+            apply_grammar_mask_f32_rows(
+                int(sample_logits.ptr),
+                grammar_mask_words_ptr,
+                rows,
+                self.vocab_size,
+                grammar_mask_words_per_row,
+                grammar_mask_indices_i32_ptr=grammar_mask_indices_ptr,
+                threads=128,
+                stream=stream,
+                library=library,
+                runtime=runtime,
+            )
+            return int(sample_logits.ptr), None
+
         bias_rows = tuple(
             normalize_logit_bias_pairs(getattr(params, "logit_bias", None))
             for params in params_rows
@@ -736,9 +818,23 @@ class NativeSamplerWorkspace:
         eos_ptr = None if eos_buf is None else int(eos_buf.ptr)
         step_ptr = None if step_buf is None else int(step_buf.ptr)
         saved_eos_ptr = None if saved_eos_buf is None else int(saved_eos_buf.ptr)
-        library = self.sampler_library
-        runtime = self.runtime
         logits_ptr_int = int(logits_ptr)
+        # Grammar masks overwrite disallowed logits in place. Sample from a
+        # workspace copy so the caller's raw logits stay untouched without
+        # having to save every disallowed vocabulary entry.
+        copied_for_grammar = grammar_mask_words is not None
+        if copied_for_grammar:
+            sample_logits = self._buffer(
+                "grammar_sample_logits_f32",
+                rows * self.vocab_size * DType.FP32.itemsize,
+            )
+            runtime.memcpy(
+                int(sample_logits.ptr),
+                logits_ptr_int,
+                rows * self.vocab_size * DType.FP32.itemsize,
+                MemcpyKind.DEVICE_TO_DEVICE,
+            )
+            logits_ptr_int = int(sample_logits.ptr)
 
         apply_processors_inplace_f32_rows(
             logits_ptr_int,
@@ -762,6 +858,9 @@ class NativeSamplerWorkspace:
             eos_token_ids_i32_ptr=eos_ptr,
             step_indices_u64_ptr=step_ptr,
             saved_eos_values_f32_ptr=saved_eos_ptr,
+            grammar_mask_words_u32_ptr=grammar_mask_words_ptr,
+            grammar_mask_indices_i32_ptr=grammar_mask_indices_ptr,
+            grammar_mask_words_per_row=grammar_mask_words_per_row,
             threads=128,
             stream=stream,
             library=library,
@@ -792,7 +891,18 @@ class NativeSamplerWorkspace:
                 runtime=runtime,
             )
 
-        return logits_ptr_int, restore_logits
+        if copied_for_grammar:
+            return logits_ptr_int, None
+        has_saved_sparse_values = any(
+            saved is not None
+            for saved in (
+                saved_bias_buf,
+                saved_history_buf,
+                saved_suppress_buf,
+                saved_eos_buf,
+            )
+        )
+        return logits_ptr_int, (restore_logits if has_saved_sparse_values else None)
 
     def _alloc(self, nbytes: int) -> DeviceBuffer:
         buffer = malloc(max(4, int(nbytes)), runtime=self.runtime)

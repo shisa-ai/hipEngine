@@ -1,6 +1,7 @@
 """gfx1100 native sampler kernel wrappers."""
 
 from hipengine.kernels.hip_gfx1100.sampling.sampler import (
+    apply_grammar_mask_f32_rows,
     apply_processors_f32_rows,
     apply_processors_inplace_f32_rows,
     restore_processors_inplace_f32_rows,
@@ -14,6 +15,7 @@ from hipengine.kernels.hip_gfx1100.sampling.sampler import (
 )
 
 __all__ = [
+    "apply_grammar_mask_f32_rows",
     "apply_processors_f32_rows",
     "apply_processors_inplace_f32_rows",
     "restore_processors_inplace_f32_rows",

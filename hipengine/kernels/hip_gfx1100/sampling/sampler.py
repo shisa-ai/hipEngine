@@ -14,6 +14,7 @@ _OUTPUT_NAME = "sampler.so"
 _SYMBOL_PROCESSORS = "hipengine_sampler_apply_processors_f32_rows"
 _SYMBOL_PROCESSORS_INPLACE = "hipengine_sampler_apply_processors_inplace_f32_rows"
 _SYMBOL_RESTORE_PROCESSORS_INPLACE = "hipengine_sampler_restore_processors_inplace_f32_rows"
+_SYMBOL_APPLY_GRAMMAR_MASK = "hipengine_sampler_apply_grammar_mask_f32_rows"
 _SYMBOL_TEMPERATURE = "hipengine_sampler_temperature_f32_rows_i32"
 _SYMBOL_TEMPERATURE_TOP_LOGPROBS = "hipengine_sampler_temperature_top_logprobs_f32_rows_i32"
 _SYMBOL_TOPP_TEMPERATURE = "hipengine_sampler_top_p_temperature_f32_rows_i32"
@@ -172,6 +173,9 @@ def apply_processors_inplace_f32_rows(
     eos_token_ids_i32_ptr: int | None = None,
     step_indices_u64_ptr: int | None = None,
     saved_eos_values_f32_ptr: int | None = None,
+    grammar_mask_words_u32_ptr: int | None = None,
+    grammar_mask_indices_i32_ptr: int | None = None,
+    grammar_mask_words_per_row: int = 0,
     threads: int = 128,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
@@ -191,6 +195,8 @@ def apply_processors_inplace_f32_rows(
 
     _check_rows_vocab(rows, vocab_size)
     _check_threads(threads)
+    if grammar_mask_words_u32_ptr is not None and grammar_mask_words_per_row * 32 < vocab_size:
+        raise ValueError("grammar mask words do not cover the vocabulary")
     library = library or build_sampler(load=True)
     runtime = runtime or get_hip_runtime()
     fn = getattr(library, _SYMBOL_PROCESSORS_INPLACE)
@@ -214,6 +220,9 @@ def apply_processors_inplace_f32_rows(
         ctypes.c_void_p,  # eos token ids i32 [rows] (nullable)
         ctypes.c_void_p,  # step indices u64 [rows] (nullable)
         ctypes.c_void_p,  # saved eos values f32 [rows] (nullable)
+        ctypes.c_void_p,  # grammar mask words u32 (nullable)
+        ctypes.c_void_p,  # grammar mask indices i32 [rows] (nullable)
+        ctypes.c_int64,   # grammar mask words per row
         ctypes.c_int64,   # rows
         ctypes.c_int64,   # vocab size
         ctypes.c_int64,   # threads
@@ -240,6 +249,65 @@ def apply_processors_inplace_f32_rows(
         ctypes.c_void_p(eos_token_ids_i32_ptr) if eos_token_ids_i32_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(step_indices_u64_ptr) if step_indices_u64_ptr is not None else ctypes.c_void_p(),
         ctypes.c_void_p(saved_eos_values_f32_ptr) if saved_eos_values_f32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(grammar_mask_words_u32_ptr) if grammar_mask_words_u32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_void_p(grammar_mask_indices_i32_ptr) if grammar_mask_indices_i32_ptr is not None else ctypes.c_void_p(),
+        ctypes.c_int64(grammar_mask_words_per_row),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(vocab_size),
+        ctypes.c_int64(threads),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def apply_grammar_mask_f32_rows(
+    logits_f32_ptr: int,
+    grammar_mask_words_u32_ptr: int,
+    rows: int,
+    vocab_size: int,
+    grammar_mask_words_per_row: int,
+    *,
+    grammar_mask_indices_i32_ptr: int | None = None,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Set disallowed logits to -inf in place from packed uint32 bitmasks.
+
+    Bit ``i`` of word ``i // 32`` is 1 iff token ``i`` is allowed. Each row
+    selects its mask by ``grammar_mask_indices_i32_ptr[row]`` (or its row
+    index when indices are omitted); ``-1`` leaves the row unmasked.
+    """
+
+    _check_rows_vocab(rows, vocab_size)
+    _check_threads(threads)
+    if grammar_mask_words_per_row <= 0:
+        raise ValueError("grammar_mask_words_per_row must be positive")
+    if grammar_mask_words_per_row * 32 < vocab_size:
+        raise ValueError("grammar mask words do not cover the vocabulary")
+    library = library or build_sampler(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _SYMBOL_APPLY_GRAMMAR_MASK)
+    fn.argtypes = [
+        ctypes.c_void_p,  # logits f32
+        ctypes.c_void_p,  # mask words u32
+        ctypes.c_void_p,  # mask indices i32 (nullable)
+        ctypes.c_int64,   # words per row
+        ctypes.c_int64,   # rows
+        ctypes.c_int64,   # vocab size
+        ctypes.c_int64,   # threads
+        ctypes.c_void_p,  # stream
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(logits_f32_ptr),
+        ctypes.c_void_p(grammar_mask_words_u32_ptr),
+        ctypes.c_void_p(grammar_mask_indices_i32_ptr)
+        if grammar_mask_indices_i32_ptr is not None
+        else ctypes.c_void_p(),
+        ctypes.c_int64(grammar_mask_words_per_row),
         ctypes.c_int64(rows),
         ctypes.c_int64(vocab_size),
         ctypes.c_int64(threads),

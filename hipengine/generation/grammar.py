@@ -1,6 +1,7 @@
 """Torch-free, request-owned grammar masks applied before greedy selection."""
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import numpy as np
@@ -288,6 +289,21 @@ class GrammarSession:
         cloned.done = self.done
         return cloned
 
+    def compute_mask_words(self):
+        """Return the allowed-token bitmask as little-endian uint32 words.
+
+        Bit ``i`` of word ``i // 32`` is set iff token ``i`` is allowed by the
+        current matcher state. Does not consume a token or advance state.
+        """
+        allowed = np.frombuffer(self.matcher.compute_logit_bias(),dtype=np.uint8)
+        if self.matcher.is_error() or allowed.size == 0:
+            raise ValueError("grammar mask failed: "+self.matcher.get_error())
+        packed = np.packbits(allowed != 0, bitorder="little")
+        pad = (-int(packed.size)) % 4
+        if pad:
+            packed = np.pad(packed, (0, pad))
+        return packed.view(np.uint32).copy()
+
     def mask_logits(self, logits):
         """Return a masked copy without consuming a token or advancing state."""
         scores = np.asarray(logits,dtype=np.float32).copy()
@@ -314,6 +330,23 @@ class GrammarSession:
         token = int(np.argmax(scores))
         self.accept_token(token)
         return token
+
+
+def compute_grammar_mask_words(sessions):
+    """Compute per-row uint32 allowed-token masks, parallel for >2 rows.
+
+    Preserves input order and raises the first matcher error. One or two rows
+    stay serial to avoid thread-pool wake-up overhead, matching the source
+    guidance.
+    """
+    items = tuple(sessions)
+    if not items:
+        return ()
+    if len(items) <= 2:
+        return tuple(session.compute_mask_words() for session in items)
+    workers = min(32, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return tuple(pool.map(lambda session: session.compute_mask_words(), items))
 
 
 class _TekkenTokenizerAdapter:

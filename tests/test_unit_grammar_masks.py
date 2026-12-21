@@ -132,6 +132,42 @@ def test_xml_string_constraints_do_not_weaken_enums():
     assert "\\$" in _string_rule({"type":"string","pattern":r"\$"})
 
 
+def test_mask_words_pack_and_parallel_batch_preserve_order_and_errors():
+    from hipengine.generation.grammar import GrammarSession, compute_grammar_mask_words
+    spec = {"format": "json_schema", "value": {
+        "type": "object", "properties": {"x": {"const": 7}},
+        "required": ["x"], "additionalProperties": False,
+    }}
+    sessions = [GrammarSession(tokenizer(), spec) for _ in range(5)]
+    for session in sessions:
+        logits = np.zeros(261, np.float32)
+        logits[ord("{")] = 10
+        assert session.select(logits) == ord("{")
+    # A second state proves each row's mask is independent, not a shared mask.
+    logits = np.zeros(261, np.float32)
+    logits[ord('"')] = 10
+    assert sessions[1].select(logits) == ord('"')
+    words = sessions[0].compute_mask_words()
+    assert words.dtype == np.uint32 and words.size == 9
+    bits = np.unpackbits(words.view(np.uint8), bitorder="little")[:261]
+    host = (np.frombuffer(sessions[0].matcher.compute_logit_bias(), dtype=np.uint8) != 0).astype(np.uint8)
+    np.testing.assert_array_equal(bits, host)
+    assert not np.array_equal(sessions[0].compute_mask_words(), sessions[1].compute_mask_words())
+    batch = compute_grammar_mask_words(sessions)
+    assert len(batch) == len(sessions)
+    for session, actual in zip(sessions, batch, strict=True):
+        np.testing.assert_array_equal(actual, session.compute_mask_words())
+    serial = compute_grammar_mask_words(sessions[:2])
+    assert len(serial) == 2 and all(np.array_equal(a, b) for a, b in zip(serial, batch[:2], strict=True))
+
+    class Broken:
+        def compute_mask_words(self):
+            raise ValueError("bad matcher")
+
+    with pytest.raises(ValueError, match="bad matcher"):
+        compute_grammar_mask_words([sessions[0], sessions[1], Broken()])
+
+
 def test_controlled_runner_feeds_selected_token_not_raw_argmax(monkeypatch):
     from hipengine.generation.engine_loop import EngineLoopConfig,SubmitPollTextGenerator
     from hipengine.generation.registry import GenerationRequest
@@ -164,6 +200,162 @@ def test_controlled_runner_feeds_selected_token_not_raw_argmax(monkeypatch):
         assert calls[0][1]["token_id_resident"] is False
         assert calls[0][1]["capture_logits"] is True
         assert output[0].text == "42"
+    finally:
+        driver.close()
+
+
+def test_mask_words_match_host_allowed_sets_across_grammar_formats():
+    from hipengine.generation.grammar import GrammarSession
+    specs = (
+        {"format": "json_schema", "value": {
+            "type": "object", "properties": {"x": {"const": 7}},
+            "required": ["x"], "additionalProperties": False,
+        }},
+        {"format": "regex", "value": r"[0-9]{3}"},
+        {"format": "choice", "value": ["x", "yz"]},
+        {"format": "qwen4exp_tools", "mode": "required", "tools": [{
+            "type": "function", "function": {
+                "name": "ping", "parameters": {
+                    "type": "object", "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        }]},
+    )
+    for spec in specs:
+        session = GrammarSession(tokenizer(), spec)
+        host = np.isfinite(session.mask_logits(np.zeros(261, np.float32)))
+        words = session.compute_mask_words()
+        bits = np.unpackbits(words.view(np.uint8), bitorder="little")[:261]
+        np.testing.assert_array_equal(bits.astype(bool), host, err_msg=str(spec["format"]))
+        assert words.size == 9
+
+
+def test_native_gpu_grammar_route_uses_device_mask_and_skips_logits_readback(monkeypatch):
+    from hipengine.generation.registry import GenerationRequest
+    from tests.test_unit_qwen4_exp_resident_serving import _generator
+
+    generator = _generator()
+    accepted = []
+    sample_calls = []
+    prefill_kwargs = []
+    step_calls = []
+
+    class Matcher:
+        done = False
+
+        def compute_mask_words(self):
+            return np.asarray([0x00000001, 0x00000002], dtype=np.uint32)
+
+        def accept_token(self, token):
+            accepted.append(int(token))
+            self.done = len(accepted) >= 2
+
+    def prefill(tokens, **kwargs):
+        prefill_kwargs.append(dict(kwargs))
+        return SimpleNamespace(token_id=0)
+
+    def step(token, **kwargs):
+        step_calls.append((int(token), dict(kwargs)))
+        return SimpleNamespace(token_id=0)
+
+    def sample_native_with_grammar(request, state, words):
+        sample_calls.append((state.step_index, tuple(int(w) for w in words)))
+        token = 7 if len(sample_calls) == 1 else 8
+        state.observe(token)
+        return SimpleNamespace(
+            native_sample=SimpleNamespace(
+                token_id=token,
+                logit=1.5,
+                logprob=-0.25,
+                top_logprobs=((token, -0.25),),
+            )
+        )
+
+    monkeypatch.setattr(generator, "_grammar_session", lambda request: Matcher())
+    generator.runner.prefill = prefill
+    generator.runner.step = step
+    generator.runner.sample_native_with_grammar = sample_native_with_grammar
+    request = GenerationRequest(
+        prompts=("x",), max_tokens=2, temperature=0.0, top_p=1.0,
+        ignore_eos=False, grammar={"format": "choice", "value": ["x"]},
+    )
+    try:
+        output = generator.generate_detailed(request)[0]
+        assert output.generated_token_ids == (7, 8)
+        assert accepted == [7, 8]
+        assert prefill_kwargs[0]["capture_logits"] is False
+        assert step_calls[0][0] == 7
+        assert step_calls[0][1]["capture_logits"] is False
+        assert step_calls[0][1]["token_id_resident"] is False
+        assert [call[0] for call in sample_calls] == [0, 1]
+        assert all(call[1] == (1, 2) for call in sample_calls)
+    finally:
+        generator.close()
+
+
+def test_native_gpu_grammar_resident_serving_uses_device_mask(monkeypatch):
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from tests.test_unit_qwen4_exp_resident_serving import _generator
+
+    generator = _generator()
+    accepted = []
+    sample_calls = []
+    prefill_kwargs = []
+    step_calls = []
+
+    class Matcher:
+        done = False
+
+        def compute_mask_words(self):
+            return np.asarray([0x00000001, 0x00000002], dtype=np.uint32)
+
+        def accept_token(self, token):
+            accepted.append(int(token))
+            self.done = len(accepted) >= 2
+
+    def prefill_append(tokens, **kwargs):
+        prefill_kwargs.append(dict(kwargs))
+        return SimpleNamespace(token_id=0)
+
+    def step(token, **kwargs):
+        step_calls.append((int(token), dict(kwargs)))
+        return SimpleNamespace(token_id=0)
+
+    def sample_native_with_grammar(request, state, words):
+        sample_calls.append((state.step_index, tuple(int(w) for w in words)))
+        token = 7 if len(sample_calls) == 1 else 8
+        state.observe(token)
+        return SimpleNamespace(
+            native_sample=SimpleNamespace(
+                token_id=token,
+                logit=1.0,
+                logprob=-0.25,
+                top_logprobs=((token, -0.25),),
+            )
+        )
+
+    monkeypatch.setattr(generator, "_grammar_session", lambda request: Matcher())
+    generator.runner.prefill_append = prefill_append
+    generator.runner.step = step
+    generator.runner.sample_native_with_grammar = sample_native_with_grammar
+    driver = SubmitPollTextGenerator(generator, config=EngineLoopConfig(max_active_requests=1))
+    try:
+        output = driver.generate_detailed(
+            GenerationRequest(
+                prompts=("x",), max_tokens=2, temperature=0.0, top_p=1.0,
+                ignore_eos=False, grammar={"format": "choice", "value": ["x"]},
+            )
+        )[0]
+        assert output.generated_token_ids == (7, 8)
+        assert accepted == [7, 8]
+        assert prefill_kwargs[0]["capture_logits"] is False
+        assert step_calls[0][0] == 7
+        assert step_calls[0][1]["capture_logits"] is False
+        assert step_calls[0][1]["token_id_resident"] is False
+        assert [call[0] for call in sample_calls] == [0, 1]
+        assert all(call[1] == (1, 2) for call in sample_calls)
     finally:
         driver.close()
 

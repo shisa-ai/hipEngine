@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from hipengine.kernels.hip_gfx1100.sampling import (
+    apply_grammar_mask_f32_rows,
     apply_processors_f32_rows,
     apply_processors_inplace_f32_rows,
     plan_sampler_build,
@@ -115,6 +116,14 @@ def test_sampler_wrapper_validates_shapes_before_loading_hip() -> None:
         restore_processors_inplace_f32_rows(0, 0, None, None, 0, None, None, rows=1, vocab_size=0)
     with pytest.raises(ValueError, match="threads"):
         restore_processors_inplace_f32_rows(0, 0, None, None, 0, None, None, rows=1, vocab_size=16, threads=256)
+    with pytest.raises(ValueError, match="grammar_mask_words_per_row"):
+        apply_grammar_mask_f32_rows(0, 0, rows=1, vocab_size=16, grammar_mask_words_per_row=0)
+    with pytest.raises(ValueError, match="rows"):
+        apply_grammar_mask_f32_rows(0, 0, rows=0, vocab_size=16, grammar_mask_words_per_row=1)
+    with pytest.raises(ValueError, match="vocab_size"):
+        apply_grammar_mask_f32_rows(0, 0, rows=1, vocab_size=0, grammar_mask_words_per_row=1)
+    with pytest.raises(ValueError, match="cover the vocabulary"):
+        apply_grammar_mask_f32_rows(0, 0, rows=1, vocab_size=96, grammar_mask_words_per_row=2)
     with pytest.raises(ValueError, match="vocab_size"):
         apply_processors_f32_rows(0, 0, 0, None, None, 0, None, None, 0, 0, 0, rows=1, vocab_size=0)
     with pytest.raises(ValueError, match="threads"):
@@ -733,6 +742,163 @@ def _request_params(**overrides):
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+@pytest.mark.skipif(not _has_gfx1100(), reason="gfx1100 HIP runtime not available")
+def test_grammar_mask_kernel_and_native_sampler_match_host_masked_sampling(
+    hip_test_target_arch,
+) -> None:
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.generation.sampling import RowSamplingState, select_token
+    from hipengine.kernels.backends import hip_target_arch_environment
+    from hipengine.kernels.hip_gfx1100.sampling import build_sampler
+    from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+    def pack_mask(allowed: np.ndarray) -> np.ndarray:
+        packed = np.packbits(allowed != 0, bitorder="little")
+        pad = (-int(packed.size)) % 4
+        if pad:
+            packed = np.pad(packed, (0, pad))
+        return packed.view(np.uint32).copy()
+
+    vocab_size = 96
+    words_per_row = 3
+    logits = np.asarray(
+        [
+            [2.0, 0.5, 1.5, -2.0, 4.0, 3.0, -1.0, 2.5, *([-0.25] * (vocab_size - 8))],
+            [0.0, 3.0, 1.0, 2.0, -1.0, 4.0, 2.5, -2.0, *([-0.5] * (vocab_size - 8))],
+            [1.0, -1.0, 2.0, 0.0, 1.0, -2.0, 3.0, 0.5, *([-0.75] * (vocab_size - 8))],
+        ],
+        dtype=np.float32,
+    )
+    allowed_a = np.zeros(vocab_size, dtype=np.uint8)
+    allowed_a[[3, 7, 11, 20, 95]] = 1
+    allowed_b = np.zeros(vocab_size, dtype=np.uint8)
+    allowed_b[[1, 4, 6, 12, 33, 64, 88]] = 1
+    masks = np.stack([pack_mask(allowed_a), pack_mask(allowed_b)], axis=0)
+    assert masks.shape == (2, words_per_row)
+    compiler_file = os.environ.get("HIPENGINE_COMPILER_VERSION_FILE")
+    compiler_version = (
+        pathlib.Path(compiler_file).read_text(encoding="utf-8")
+        if compiler_file
+        else None
+    )
+    with hip_target_arch_environment(hip_test_target_arch):
+        sampler_library = build_sampler(load=True, compiler_version=compiler_version)
+    runtime = get_hip_runtime()
+    logits_buf = malloc(logits.nbytes, runtime=runtime)
+    masks_buf = malloc(masks.nbytes, runtime=runtime)
+    indices = np.asarray([1, -1, 0], dtype=np.int32)
+    indices_buf = malloc(indices.nbytes, runtime=runtime)
+    workspace = NativeSamplerWorkspace(
+        runtime=runtime,
+        vocab_size=vocab_size,
+        sampler_library=sampler_library,
+    )
+    try:
+        copy_host_to_device(logits_buf, host_array_ptr(logits), logits.nbytes, runtime=runtime)
+        copy_host_to_device(masks_buf, host_array_ptr(masks), masks.nbytes, runtime=runtime)
+        copy_host_to_device(indices_buf, host_array_ptr(indices), indices.nbytes, runtime=runtime)
+        apply_grammar_mask_f32_rows(
+            logits_buf.ptr,
+            masks_buf.ptr,
+            3,
+            vocab_size,
+            words_per_row,
+            grammar_mask_indices_i32_ptr=indices_buf.ptr,
+            library=sampler_library,
+            runtime=runtime,
+        )
+        masked = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(masked), logits_buf, masked.nbytes, runtime=runtime)
+        for row, allowed in enumerate((allowed_b, np.ones(vocab_size, dtype=np.uint8), allowed_a)):
+            np.testing.assert_array_equal(np.isfinite(masked[row]), allowed != 0)
+            finite = allowed != 0
+            np.testing.assert_array_equal(masked[row, finite], logits[row, finite])
+            assert np.all(masked[row, ~finite] == -np.inf)
+
+        # Workspace sampling: grammar mask plus processors, with input logits
+        # left bit-identical because the mask runs on a workspace copy.
+        copy_host_to_device(logits_buf, host_array_ptr(logits), logits.nbytes, runtime=runtime)
+        params = _request_params(
+            temperature=0.8,
+            top_k=4,
+            top_p=0.9,
+            min_p=0.05,
+            logit_bias=((7, 2.0), (20, -1.5)),
+            suppress_token_ids=(95,),
+            min_tokens=2,
+            eos_token_id=11,
+            repetition_penalty=1.15,
+            presence_penalty=0.2,
+            frequency_penalty=0.05,
+            logprobs=True,
+            top_logprobs=3,
+        )
+        host_state = RowSamplingState(
+            prompt_tokens=(7, 20, 7),
+            generated_tokens=(7,),
+            seed=1234,
+            step_index=2,
+        )
+        gpu_state = RowSamplingState(
+            prompt_tokens=(7, 20, 7),
+            generated_tokens=(7,),
+            seed=1234,
+            step_index=2,
+        )
+        host_logits = logits[0].copy()
+        host_logits[allowed_a == 0] = -np.inf
+        expected = select_token(host_logits, params, host_state)
+        actual = workspace.sample(
+            logits_buf.ptr,
+            params,
+            gpu_state,
+            grammar_mask_words=pack_mask(allowed_a),
+        )
+        assert actual.token_id == expected.token_id
+        np.testing.assert_allclose(actual.logit, expected.logit, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(actual.logprob, expected.logprob, rtol=0, atol=2e-5)
+        assert gpu_state.generated_tokens == host_state.generated_tokens
+        assert gpu_state.step_index == host_state.step_index == 3
+        restored = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(restored), logits_buf, restored.nbytes, runtime=runtime)
+        np.testing.assert_array_equal(restored.view(np.uint32), logits.view(np.uint32))
+
+        # Grammar mask without processors still preserves raw logits.
+        plain = _request_params(temperature=0.7, logprobs=True)
+        plain_state = RowSamplingState(prompt_tokens=(1,), seed=5, step_index=0)
+        plain_logits = logits[0].copy()
+        plain_logits[allowed_a == 0] = -np.inf
+        plain_expected = select_token(
+            plain_logits,
+            plain,
+            RowSamplingState(prompt_tokens=(1,), seed=5, step_index=0),
+        )
+        plain_actual = workspace.sample(
+            logits_buf.ptr,
+            plain,
+            plain_state,
+            grammar_mask_words=pack_mask(allowed_a),
+        )
+        assert plain_actual.token_id == plain_expected.token_id
+        np.testing.assert_allclose(plain_actual.logit, plain_expected.logit, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(plain_actual.logprob, plain_expected.logprob, rtol=0, atol=2e-5)
+        restored = np.empty_like(logits)
+        copy_device_to_host(host_array_ptr(restored), logits_buf, restored.nbytes, runtime=runtime)
+        np.testing.assert_array_equal(restored.view(np.uint32), logits.view(np.uint32))
+        with pytest.raises(ValueError, match="cover the vocabulary"):
+            workspace.sample(
+                logits_buf.ptr,
+                plain,
+                RowSamplingState(prompt_tokens=(1,), seed=5, step_index=0),
+                grammar_mask_words=np.asarray([1], dtype=np.uint32),
+            )
+    finally:
+        workspace.close()
+        for buf in (indices_buf, masks_buf, logits_buf):
+            free(buf, runtime=runtime)
 
 
 @pytest.mark.skipif(not _has_gfx1100(), reason="gfx1100 HIP runtime not available")
