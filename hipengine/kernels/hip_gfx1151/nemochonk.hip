@@ -3522,19 +3522,16 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   const int t = blockIdx.z;
   const int lane = threadIdx.x & 31;
   const int expert = selected[static_cast<int64_t>(t) * top_k + slot];
-  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-  const uint8_t* wrow = w + base_row * (k / 2);
-  const uint8_t* srow = scale + base_row * (k / 32);
   const bool valid1 = row + 1 < n;
   float acc0, acc1;
   if (valid1) {
-    mxfp4_warp_dot_two_rows<true>(
-        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<true>(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   } else {
-    mxfp4_warp_dot_two_rows<false>(
-        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<false>(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   }
   const float total0 = warp_sum(acc0);
   if (lane == 0) {
@@ -3677,8 +3674,7 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
   const bool active = row < n;
   const int worker = blockIdx.y;
   const int workers = gridDim.y;
-  const int half_bytes = k >> 1;
-  const int scale_row = k >> 5;
+  const int strips = k >> 5;
   const int num_chunks = chunk_count[0];
   for (int c = worker; c < num_chunks; c += workers) {
     const int expert = chunk_expert[c];
@@ -3686,9 +3682,7 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
     const int rows = chunk_rows[c];
     int tokens_local[NEMO_SORT_CHUNK_ROWS];
     for (int r = 0; r < rows; ++r) tokens_local[r] = sorted_tokens[start + r];
-    const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-    const uint8_t* wrow = active ? w + base_row * half_bytes : nullptr;
-    const uint8_t* srow = active ? scale + base_row * scale_row : nullptr;
+    const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
     float acc[NEMO_SORT_CHUNK_ROWS];
     for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
     for (int base = 0; base < k; base += 256) {
@@ -3707,9 +3701,12 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
       __syncthreads();
       const int col = base + (lane << 3);
       if (active && col + 8 <= k) {
-        const int byte_idx = (base >> 1) + (lane << 2);
-        const uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + byte_idx);
-        const float sc = e8m0_value(srow[col >> 5]);
+        const int strip = (base >> 5) + (lane >> 2);
+        const int byte_in_strip = (lane & 3) << 2;
+        const int64_t row_base = (expert_strip + strip) * n;
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(
+            w + (row_base + row) * 16 + byte_in_strip);
+        const float sc = e8m0_value(scale[row_base + row]);
         const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
         const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
         const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
@@ -3950,14 +3947,13 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   const int first = static_cast<int>(blockIdx.x) * 256;
   const int c0 = warp * 32 + (lane & 15);
   const int col = first + t;
-  const int half_bytes = k >> 1;
-  const int scale_row = k >> 5;
-  const int64_t base_row = static_cast<int64_t>(expert) * n;
+  const int strips = k >> 5;
+  const int64_t strip_stride = static_cast<int64_t>(strips) * n;
+  const uint8_t* __restrict__ wbase =
+      w + static_cast<int64_t>(expert) * strip_stride * 16;
+  const uint8_t* __restrict__ sbase =
+      scale + static_cast<int64_t>(expert) * strip_stride;
   const bool valid_col = col < n;
-  const uint8_t* __restrict__ wrow = valid_col
-      ? w + (base_row + col) * half_bytes : nullptr;
-  const uint8_t* __restrict__ srow = valid_col
-      ? scale + (base_row + col) * scale_row : nullptr;
   const uint16_t* src[loads];
 #pragma unroll
   for (int i = 0; i < loads; ++i) {
@@ -3977,7 +3973,8 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   }
   auto load_w = [&](int j, uint32_t (&wr)[4]) {
     if (valid_col) {
-      const uint8_t* p = wrow + (j >> 1);
+      const int strip = j >> 5;
+      const uint8_t* p = wbase + (static_cast<int64_t>(strip) * n + col) * 16;
       wr[0] = *reinterpret_cast<const uint32_t*>(p);
       wr[1] = *reinterpret_cast<const uint32_t*>(p + 4);
       wr[2] = *reinterpret_cast<const uint32_t*>(p + 8);
@@ -4001,7 +3998,8 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
                                bool prefetch) {
     NemoPanelW1Stage& stage = stages[(j >> 5) & 1];
     if (valid_col) {
-      const NemoBfTable lut(srow[j >> 5]);
+      const int strip = j >> 5;
+      const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
         uint32_t v[4];

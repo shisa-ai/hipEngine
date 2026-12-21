@@ -1150,34 +1150,36 @@ class NemochonkDeviceWeights:
                 self._reader.copy_to_device(
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
-        # W2 is consumed by strip-major panel/decode/exact kernels; repack it
-        # once at load so every K strip is read as one coalesced 16B block
-        # per output row.  Peak extra memory is one block's W2 bank; the
-        # row-major allocation is released immediately after the repack.
+        # W1 and W2 are consumed by strip-major panel/decode/exact kernels;
+        # repack each bank once at load so every K strip is read as one
+        # coalesced 16B block per output row.  Peak extra memory is one
+        # projection's bank; the row-major allocation is released immediately
+        # after the repack.
         from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
 
         glue = NemochonkGlue(self.target_arch, stream=0, runtime=self.runtime)
-        rows, cols, weight_bytes, scale_cols, scale_bytes, weight_ptr, scale_ptr, _ = (
-            layouts["w2"]
-        )
-        packed_weight = self.allocator.alloc(count * weight_bytes)
-        packed_scale = self.allocator.alloc(count * scale_bytes)
-        glue.repack_mxfp4_weights(
-            weight_ptr,
-            scale_ptr,
-            packed_weight,
-            packed_scale,
-            count,
-            rows,
-            cols * 2,
-        )
-        self.runtime.stream_synchronize(0)
-        self.allocator.free(weight_ptr)
-        self.allocator.free(scale_ptr)
-        self.ptrs[f"{key_prefix}.expert_w2"] = packed_weight
-        self.sizes[f"{key_prefix}.expert_w2"] = count * weight_bytes
-        self.ptrs[f"{key_prefix}.expert_w2_scale"] = packed_scale
-        self.sizes[f"{key_prefix}.expert_w2_scale"] = count * scale_bytes
+        for projection in ("w1", "w2"):
+            rows, cols, weight_bytes, scale_cols, scale_bytes, weight_ptr, scale_ptr, _ = (
+                layouts[projection]
+            )
+            packed_weight = self.allocator.alloc(count * weight_bytes)
+            packed_scale = self.allocator.alloc(count * scale_bytes)
+            glue.repack_mxfp4_weights(
+                weight_ptr,
+                scale_ptr,
+                packed_weight,
+                packed_scale,
+                count,
+                rows,
+                cols * 2,
+            )
+            self.runtime.stream_synchronize(0)
+            self.allocator.free(weight_ptr)
+            self.allocator.free(scale_ptr)
+            self.ptrs[f"{key_prefix}.expert_{projection}"] = packed_weight
+            self.sizes[f"{key_prefix}.expert_{projection}"] = count * weight_bytes
+            self.ptrs[f"{key_prefix}.expert_{projection}_scale"] = packed_scale
+            self.sizes[f"{key_prefix}.expert_{projection}_scale"] = count * scale_bytes
 
     def _shutdown_quant_pool(self) -> None:
         pool = self._quant_pool
@@ -1977,6 +1979,10 @@ class NemochonkDeviceRunner:
         self._lowp_pack_bytes = 0
         self._lowp_pack2_ptr = 0
         self._lowp_pack2_bytes = 0
+        # Retired scratch buffers stay allocated until reset so growing a
+        # scratch buffer mid-prefill never calls hipFree while the stream is
+        # busy (hipFree synchronizes and was draining ~0.5 s at 16K tokens).
+        self._lowp_retired: list[int] = []
         self._decode_batch_active = False
         self.max_prefix_entries = 4
         self._prefix_entries: list[_NemochonkPrefixEntry] = []
@@ -2552,9 +2558,17 @@ class NemochonkDeviceRunner:
         self.kv_store.reset_slot(int(slot))
 
     def reset(self) -> None:
+        self._release_lowp_retired()
         self.position = 0
         for slot in range(self.state_slots):
             self.reset_slot(slot)
+
+    def _release_lowp_retired(self) -> None:
+        if not self._lowp_retired:
+            return
+        for ptr in self._lowp_retired:
+            self.allocator.free(ptr)
+        self._lowp_retired.clear()
 
     def restore_gdp_snapshot(self, accepted_tokens: int, *, slot: int = 0) -> None:
         """Restore GDP conv/recurrence state to after ``accepted_tokens`` rows."""
@@ -2618,17 +2632,17 @@ class NemochonkDeviceRunner:
     ) -> tuple[int, int, int]:
         if expand_bytes > self._lowp_expand_bytes:
             if self._lowp_expand_ptr:
-                self.allocator.free(self._lowp_expand_ptr)
+                self._lowp_retired.append(self._lowp_expand_ptr)
             self._lowp_expand_ptr = self.allocator.alloc(expand_bytes)
             self._lowp_expand_bytes = int(expand_bytes)
         if pack_bytes > self._lowp_pack_bytes:
             if self._lowp_pack_ptr:
-                self.allocator.free(self._lowp_pack_ptr)
+                self._lowp_retired.append(self._lowp_pack_ptr)
             self._lowp_pack_ptr = self.allocator.alloc(pack_bytes)
             self._lowp_pack_bytes = int(pack_bytes)
         if pack2_bytes > self._lowp_pack2_bytes:
             if self._lowp_pack2_ptr:
-                self.allocator.free(self._lowp_pack2_ptr)
+                self._lowp_retired.append(self._lowp_pack2_ptr)
             self._lowp_pack2_ptr = self.allocator.alloc(pack2_bytes)
             self._lowp_pack2_bytes = int(pack2_bytes)
         return self._lowp_expand_ptr, self._lowp_pack_ptr, self._lowp_pack2_ptr
