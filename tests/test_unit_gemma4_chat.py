@@ -32,20 +32,19 @@ _TEMPLATE = (
 _MESSAGES = [{"role": "user", "content": "What is 2 + 2?"}]
 
 
-def test_thinking_is_enabled_by_default() -> None:
-    """Omitting the flag must not silently suppress reasoning.
-
-    The template's own default is ``false``, so a renderer that simply forwards
-    whatever the caller passed produces a non-reasoning prompt. This is the
-    regression that matters: the model still answers, just without thinking.
-    """
+def test_thinking_defaults_to_the_template_off_mode() -> None:
+    """No control follows the artifact template's own default (off)."""
 
     rendered = render_gemma4_chat(_TEMPLATE, _MESSAGES)
 
-    assert _THINK_MARKER in rendered, (
-        "the default rendering omitted the thinking marker, so reasoning was "
-        f"silently disabled: {rendered!r}"
-    )
+    assert _THINK_MARKER not in rendered
+    assert _EMPTY_THOUGHT_CHANNEL in rendered
+
+
+def test_thinking_can_be_enabled_explicitly() -> None:
+    rendered = render_gemma4_chat(_TEMPLATE, _MESSAGES, enable_thinking=True)
+
+    assert _THINK_MARKER in rendered
     assert _EMPTY_THOUGHT_CHANNEL not in rendered
 
 

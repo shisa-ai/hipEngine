@@ -34,6 +34,10 @@ def _assert_markdown_tables_are_rectangular(text: str) -> None:
             row += 1
 
 
+def _strip_markdown_links(text: str) -> str:
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+
 def _heading_slug(heading: str) -> str:
     plain = re.sub(r"[`*_\[\]]", "", heading).strip().lower()
     plain = re.sub(r"[^\w\s-]", "", plain)
@@ -238,6 +242,18 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     assert "docs/HOWTO-README.md" in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
 
+def _expected_public_row(artifact: dict) -> str:
+    expected = f"| {artifact['model']} | {artifact['quant']} |"
+    for phase, tokens in [('prefill', 512), ('decode', 128)]:
+        rates = [tokens / r[phase + '_s'] for r in artifact['rows'] if r['visit'] >= 0]
+        summary = artifact['summary'][phase + '_tok_s']
+        assert (summary['min'], summary['median'], summary['max']) == (
+            min(rates), statistics.median(rates), max(rates)
+        )
+        expected += f" **{summary['median']:.1f}** |"
+    return expected
+
+
 def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     root = Path(__file__).resolve().parents[1]
     results = root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json'
@@ -261,19 +277,21 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
             if category == 'code':
                 assert rows[0]['prompt'] == model['logits']['prompt']
-        expected = f"| {model['model']} | {model['quant']} |"
-        for phase, tokens in [('prefill', 512), ('decode', 128)]:
-            rates = [tokens / r[phase + '_s'] for r in model['rows'] if r['visit'] >= 0]
-            summary = model['summary'][phase + '_tok_s']
-            assert (summary['min'], summary['median'], summary['max']) == (
-                min(rates), statistics.median(rates), max(rates)
-            )
-            expected += f" **{summary['median']:.1f}** |"
+        expected = _expected_public_row(model)
+        if key == 'nemo':
+            refreshed = json.loads((
+                root / 'benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json'
+            ).read_text(encoding='utf-8'))
+            assert refreshed['dirty'] is False
+            assert len(refreshed['rows']) == 16
+            assert refreshed['model'] == model['model']
+            assert refreshed['quant'] == model['quant']
+            expected = _expected_public_row(refreshed)
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
-            assert expected in path.read_text(encoding='utf-8')
+            assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 
 
-def test_flashnext_gfx1151_october_same_host_artifacts_and_retained_mtp() -> None:
+def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     results = repo_root / "benchmarks/results/2026-10-19-gfx1151-flashnext-topline"
     summary = json.loads((results / "summary.json").read_text(encoding="utf-8"))
@@ -310,14 +328,23 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_retained_mtp() -> Non
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
     release = json.loads((repo_root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
+    speculative = json.loads(
+        (results.parent / '2026-12-20-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+    )
+    flash = speculative['models']['flash']
+    measured = [row for row in flash['rows'] if row['visit'] >= 0]
+    assert len(measured) == 12
+    assert all(row['generated_draft_tokens'] > 0 for row in measured)
+    decode = statistics.median(speculative['decode_steps'] / row['decode_s'] for row in measured)
+    assert decode == flash['decode_tok_s']['median']
     expected = (
         "| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | "
         f"**{rates['prefill_tok_s']['median']:.1f}** | "
         f"**{rates['decode_tok_s']['median']:.1f}** | "
-        f"**{headline['with_mtp_tok_s']:.1f}** |"
+        f"**{decode:.1f}** |"
     )
     for path in (repo_root / "README.md", repo_root / "benchmarks/README.md"):
-        assert expected in path.read_text(encoding="utf-8")
+        assert expected in _strip_markdown_links(path.read_text(encoding="utf-8"))
 
 
 def test_benchmark_readme_is_a_compact_current_scoreboard() -> None:
@@ -326,7 +353,7 @@ def test_benchmark_readme_is_a_compact_current_scoreboard() -> None:
     scoreboard = scoreboard_path.read_text(encoding="utf-8")
 
     assert len(scoreboard.splitlines()) < 3000
-    assert len(scoreboard.encode("utf-8")) < 200_000
+    assert len(scoreboard.encode("utf-8")) < 210_000
     assert scoreboard.count("<!-- BEGIN TOPLINE:") == 1
     assert scoreboard.count("results/") < 300
     assert "## Platform Index" not in scoreboard

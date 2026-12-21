@@ -433,6 +433,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
 
     registered = [key for key in registered if key.variant != backend.TILE256_VARIANT]
     assert registered == [
+        KernelKey("hip_gfx1151", "full_attn_prefill", "w4_paro", "flash_bf16_token_major"),
+        KernelKey("hip_gfx1151", "gdn_prefill_recurrent", "w4_paro", "fp16_rowsplit_segments"),
         KernelKey("hip_gfx1151", "router_logits", "f32", "f32_hidden_k2048_e256_vector_dpp_exact"),
         KernelKey("hip_gfx1151", "qsa_dense_prefill", "bf16_kv", "h256_head_pair_initial_spans_exact"),
         KernelKey("hip_gfx1151", "linear_pair", "f32", "gdn_coeff_pair_k2048_n32_f32_out"),
@@ -533,6 +535,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "qsa_sparse_attention", "bf16_kv", "strict_h256_head_quad_single_exp_rows_spans"),
         KernelKey("hip_gfx1151", "qsa_sparse_attention", "bf16_kv", "strict_h256_ordered_c1_device_count_spans"),
         KernelKey("hip_gfx1151", "qsa_sparse_attention", "bf16_kv", "strict_h256_ordered_dense_c1_live_count_spans"),
+        KernelKey("hip_gfx1151", "qsa_sparse_attention", "bf16_kv", "strict_ordered_three_pass_rows_spans"),
+        KernelKey("hip_gfx1151", "qsa_sparse_attention", "bf16_kv", "split_sparse_h256_fp32_rows"),
         KernelKey(
             "hip_gfx1151", "gdn_recurrence_norm_gate", "f32_state",
             "qwen4exp_gdn_tiled16_dpp_prefill",

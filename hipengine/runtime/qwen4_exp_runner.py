@@ -4283,7 +4283,7 @@ def run_qwen4_exp_gr_read(
         grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
             rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
         )
-        if (write_norm is not None and grid_k256 and 2 <= rows <= 4
+        if (write_norm is not None and grid_k256 and 1 <= rows <= 4
                 and scratch.barrier is not None):
             fused_key = KernelKey(
                 str(down_weight.backend), "gr_decode_fused",
@@ -5932,6 +5932,41 @@ def _qwen4_exp_q51_fold128_key(
     candidate = KernelKey(key.backend, key.layer, key.quant,
                           "selected_grouped_prefill_pair2_fold128_bf16_bf16_out")
     return candidate if is_registered(candidate) else key
+
+
+def _qwen4_exp_iq_grouped_gate_up_key(
+    *,
+    backend: str,
+    gate_quant: str,
+    up_quant: str,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    experts: int,
+    published: bool,
+) -> KernelKey | None:
+    """Select the grouped IQ dual gate/up owner when production publishes it.
+
+    The key is resolved through the registry rather than keyed on a quant name:
+    only the IQ prefill family carries the scalar dual grouped variant, and
+    strict/unpublished callers keep the selected-GEMV fallback.
+    """
+    if not published or rows < 16 or gate_quant != up_quant:
+        return None
+    if (
+        in_features <= 0
+        or in_features % 256 != 0
+        or out_features <= 0
+        or experts <= 0
+    ):
+        return None
+    key = KernelKey(
+        backend,
+        "moe_linear",
+        gate_quant,
+        "selected_dual_grouped_prefill_compact_bf16_bf16_out",
+    )
+    return key if is_registered(key) else None
 
 
 def _qwen4_exp_k_grouped_down_key(
@@ -8143,6 +8178,7 @@ def run_qwen4_exp_moe(
     routed_f16_work_queue: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
@@ -8323,6 +8359,7 @@ def run_qwen4_exp_moe(
                 routed_f16_work_queue=routed_f16_work_queue,
                 q4_pair_prefill=q4_pair_prefill,
                 q4_bundle_prefill=q4_bundle_prefill,
+                iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
                 q5k_row4_prefill=q5k_row4_prefill,
                 selected_down_decode_pack8=selected_down_decode_pack8,
                 q4_dp4a_decode_enabled=q4_dp4a_enabled,
@@ -8514,9 +8551,21 @@ def run_qwen4_exp_moe(
         and down_tile_max > 0
         and ffn % down_alignment == 0
     )
+    grouped_iq_gate_up_key = _qwen4_exp_iq_grouped_gate_up_key(
+        backend=backend,
+        gate_quant=weights["expert_gate"].spec.quant_key,
+        up_quant=weights["expert_up"].spec.quant_key,
+        rows=rows,
+        in_features=hidden,
+        out_features=ffn,
+        experts=experts,
+        published=iq_grouped_prefill_enabled,
+    )
     grouped_prefill = (
         routed_f16
-        or exact_grouped_down or exact_grouped_q4_gate or q5_k_iu8_exact or (
+        or exact_grouped_down or exact_grouped_q4_gate or q5_k_iu8_exact
+        or grouped_iq_gate_up_key is not None
+        or (
             production_grouped_moe
             and (
                 weights["expert_gate"].spec.quant_key,
@@ -8967,6 +9016,33 @@ def run_qwen4_exp_moe(
                     stream=stream,
                     runtime=active_runtime,
                 )
+            silu_mul_dual_out_bf16(
+                scratch.group_gate_up.ptr,
+                scratch.expert_intermediate.ptr,
+                rows=compact,
+                features=ffn,
+                stream=stream,
+                runtime=active_runtime,
+            )
+        elif grouped_iq_gate_up_key is not None:
+            resolve(
+                backend=grouped_iq_gate_up_key.backend,
+                layer=grouped_iq_gate_up_key.layer,
+                quant=grouped_iq_gate_up_key.quant,
+                variant=grouped_iq_gate_up_key.variant,
+            )(
+                scratch.expert_down.ptr,
+                scratch.group_expert_start.ptr,
+                weights["expert_gate"].allocation("raw").tensor.ptr,
+                weights["expert_up"].allocation("raw").tensor.ptr,
+                scratch.group_gate_up.ptr,
+                compact_rows=compact,
+                in_features=hidden,
+                out_features=ffn,
+                num_experts=experts,
+                stream=stream,
+                runtime=active_runtime,
+            )
             silu_mul_dual_out_bf16(
                 scratch.group_gate_up.ptr,
                 scratch.expert_intermediate.ptr,
@@ -9811,6 +9887,7 @@ def run_qwen4_exp_dense_qsa_layer(
     gr_dpp_reduction: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
@@ -9983,6 +10060,7 @@ def run_qwen4_exp_dense_qsa_layer(
         routed_f16_work_queue=routed_f16_work_queue,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
+        iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
         q5k_row4_prefill=q5k_row4_prefill,
         selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
@@ -10046,6 +10124,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     gr_dpp_reduction: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
@@ -10311,6 +10390,7 @@ def run_qwen4_exp_qsa_prefill_layer(
             routed_f16_work_queue=routed_f16_work_queue,
             q4_pair_prefill=q4_pair_prefill,
             q4_bundle_prefill=q4_bundle_prefill,
+            iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
             q5k_row4_prefill=q5k_row4_prefill,
             q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
             q4_dp4a_decode_layers=q4_dp4a_decode_layers,
@@ -10390,6 +10470,7 @@ def run_qwen4_exp_gdn_layer(
     gr_dpp_reduction: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
@@ -10693,6 +10774,7 @@ def run_qwen4_exp_gdn_layer(
         routed_f16_work_queue=routed_f16_work_queue,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
+        iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
         q5k_row4_prefill=q5k_row4_prefill,
         selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
@@ -11879,6 +11961,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     # unaffected. A diagnostic scope may outrank it.
     q4_out4: bool = True
     q4_bundle_prefill: bool = False
+    iq_grouped_prefill_enabled: bool = False
     q4_pair_prefill: bool = False
     q8_wave_scale_prefill: bool = False
     verify_gr_decode_rows: bool = False
@@ -13609,6 +13692,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_iu8_policy=self.gr_iu8_policy,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     rows=1, branches=cfg.residual_branch_count, hidden=cfg.hidden_size,
                     low_rank=cfg.residual_low_rank,
                     num_k_heads=cfg.gdn_group_count,
@@ -13677,6 +13761,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_dpp_reduction=self.gr_dpp_reduction,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     attention_state=self.attention_states[binding.qsa_state_index],
                     index_state=self.index_states[binding.qsa_state_index],
                     scratch=self.qsa_scratch,
@@ -14126,6 +14211,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_iu8_policy=self.gr_iu8_policy,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     rows=count,
                     branches=cfg.residual_branch_count,
                     hidden=cfg.hidden_size,
@@ -14206,6 +14292,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     gr_dpp_reduction=self.gr_dpp_reduction,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     attention_state=self.attention_states[binding.qsa_state_index],
                     index_state=self.index_states[binding.qsa_state_index],
                     scratch=self.qsa_prefill_scratch,

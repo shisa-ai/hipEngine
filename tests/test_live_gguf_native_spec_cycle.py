@@ -3343,6 +3343,34 @@ def _write_full_kv(session, values: tuple[np.ndarray, ...]) -> None:
 
 
 _MODEL = Path("/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+_ORNITH = Path("/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf")
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.skipif(not _ORNITH.exists(), reason=f"local GGUF fixture not found: {_ORNITH}")
+def test_pool_backed_moe_verify_matches_greedy_decode(hip_test_target_arch: str) -> None:
+    from contextlib import closing
+    from hipengine import LLM, SamplingParams
+
+    if hip_test_target_arch != "gfx1100":
+        pytest.skip("gfx1100 MoE production profile")
+    with closing(LLM(
+        str(_ORNITH), backend="hip_gfx1100", execution_profile="production",
+        max_sequence_length=4096, max_active_requests=1, prefix_cache="off",
+        speculative_mtp_serving="opt_in",
+    )) as llm:
+        for length in (64, 511, 512, 513, 1024):
+            prompt = list(range(100, 100 + length))
+            outputs = []
+            for mtp in (False, True, True):
+                params = SamplingParams(
+                    max_tokens=12, temperature=0, ignore_eos=True, speculative_mtp=mtp
+                )
+                result, = llm.generate_detailed([prompt], params)
+                if mtp:
+                    assert result.telemetry.diagnostics["specdec2_mtp2"]["cycles"] > 0
+                outputs.append(result.generated_token_ids)
+            assert outputs[0] == outputs[1] == outputs[2], length
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

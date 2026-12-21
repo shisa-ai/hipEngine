@@ -411,6 +411,8 @@ def test_streaming_chat_completion_returns_token_sse_and_usage() -> None:
         "prompt_tokens": fake.count_tokens(prompt),
         "completion_tokens": completion_tokens,
         "total_tokens": fake.count_tokens(prompt) + completion_tokens,
+        "reasoning_tokens": 2,
+        "completion_tokens_details": {"reasoning_tokens": 2},
     }
     assert fake.calls[0][1].max_tokens == 4096
 
@@ -678,6 +680,8 @@ def test_streaming_chat_completion_n_forwards_runtime_native_live_chunks() -> No
         "prompt_tokens": prompt_tokens,
         "completion_tokens": 2,
         "total_tokens": prompt_tokens + 2,
+        "reasoning_tokens": 1,
+        "completion_tokens_details": {"reasoning_tokens": 1},
     }
     assert len(fake.stream_many_calls) == 1
     assert fake.calls == []

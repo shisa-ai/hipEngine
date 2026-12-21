@@ -3859,6 +3859,30 @@ __global__ void qwen35_gdn_prefill_rmsnorm_gate_fp16_kernel(
     int64_t tokens,
     int64_t num_v_heads,
     int64_t head_v_dim) {
+#if defined(__gfx1151__)
+  if (head_v_dim == 128) {
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const int64_t base = (static_cast<int64_t>(blockIdx.x) * num_v_heads + blockIdx.y) * 128;
+    // Match the shared-memory tree, including rounding each square before addition.
+    float x[4], square[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      x[i] = recurrent[base + lane + 32 * i];
+      asm("v_mul_f32_e32 %0, %1, %1" : "=v"(square[i]) : "v"(x[i]));
+    }
+    float sum = (square[0] + square[2]) + (square[1] + square[3]);
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) sum += __shfl_down(sum, stride, 32);
+    const float inv = rsqrtf(__shfl(sum, 0, 32) / 128.0f + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = lane + 32 * i;
+      out[base + idx] = static_cast<half_t>(x[i] * inv * norm_weight[idx] * silu_f32(static_cast<float>(gate[base + idx])));
+    }
+    return;
+  }
+#endif
   extern __shared__ float partial[];
   const int64_t token = blockIdx.x;
   const int64_t v_head = blockIdx.y;
@@ -4159,6 +4183,13 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
   const float dt_bias_v = dt_bias[v_head];
   const int tid = static_cast<int>(threadIdx.x);
 
+  // Keep each four-column chain snapshot together until all reductions
+  // finish. The scalar loop otherwise issues four strided stores per key.
+#if defined(__gfx1151__) && defined(HIPENGINE_GDN_GROUPED_HEADS)
+  constexpr bool pack_snapshot = VTILE == 4 && __is_same(scalar_t, half_t);
+#else
+  constexpr bool pack_snapshot = false;
+#endif
   float ps_local[DK_PER_THREAD][VTILE];
   #pragma unroll
   for (int i = 0; i < DK_PER_THREAD; ++i) {
@@ -4217,12 +4248,22 @@ __global__ void qwen35_gdn_chain_recurrent_rmsnorm_gate_lowp_tloop_kernel(
         const int dk = tid * DK_PER_THREAD + i;
         const float new_state = ps_local[i][j] * decay + k_local[i] * k_scale * delta;
         ps_local[i][j] = new_state;
-        chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
+        if constexpr (!pack_snapshot) {
+          chain_recurrent_state[t * state_stride + state_head_base + dk * head_v_dim + dv_idx] = new_state;
+        }
         out_local += new_state * (q_local[i] * q_scale);
       }
       const float out_red = block_all_reduce_sum(out_local, lds, tid, BLOCK);
       if (tid == 0) {
         acc_buf[(t * num_v_heads + v_head) * head_v_dim + dv_idx] = out_red;
+      }
+    }
+    if constexpr (pack_snapshot) {
+#pragma unroll
+      for (int i = 0; i < DK_PER_THREAD; ++i) {
+        const int dk = tid * DK_PER_THREAD + i;
+        float* dst = chain_recurrent_state + t * state_stride + state_head_base + dk * head_v_dim + dv_base;
+        __builtin_memcpy(dst, ps_local[i], sizeof(ps_local[i]));
       }
     }
   }
@@ -6573,6 +6614,37 @@ extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_raw_scales_f32_bf16(
       head_v_dim);
   return static_cast<int>(hipGetLastError());
 }
+
+#if defined(HIPENGINE_GDN_GROUPED_HEADS)
+extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_compact_scales_f32_fp16(
+    const float* conv_out,
+    const half_t* a,
+    const half_t* b,
+    const float* dt_bias,
+    const float* a_log,
+    float* beta,
+    float* decay,
+    float* query_scale,
+    float* key_scale,
+    int64_t tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    hipStream_t stream) {
+  if (!valid_prefill_shape(tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim) ||
+      head_k_dim != 128 || head_v_dim != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int threads = 128;
+  hipLaunchKernelGGL(
+      (qwen35_linear_attn_prefill_prepare_compact_scales_kernel<half_t>),
+      dim3(tokens, num_v_heads), dim3(threads), 2 * threads * sizeof(float), stream,
+      conv_out, a, b, dt_bias, a_log, beta, decay, query_scale, key_scale,
+      tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+#endif
 
 extern "C" int hipengine_qwen35_linear_attn_prefill_prepare_compact_scales_f32_bf16(
     const float* conv_out,

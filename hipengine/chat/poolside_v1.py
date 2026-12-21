@@ -221,11 +221,16 @@ def render_poolside_v1_chat(
     messages: Sequence[Any],
     *,
     tools: Sequence[Any] | None = None,
-    enable_thinking: bool = False,
+    enable_thinking: bool | None = None,
     add_generation_prompt: bool = True,
 ) -> str:
-    """Render the frozen Laguna S 2.1 GGUF chat template exactly."""
+    """Render the frozen Laguna S 2.1 GGUF chat template exactly.
 
+    ``enable_thinking=None`` keeps the template default (on).
+    """
+
+    if enable_thinking is None:
+        enable_thinking = True
     remaining = list(messages)
     system_message = POOLSIDE_V1_DEFAULT_SYSTEM
     if remaining and _field(remaining[0], "role", "") == "system":

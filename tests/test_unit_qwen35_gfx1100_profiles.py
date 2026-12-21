@@ -40,7 +40,7 @@ _PROFILE_MATRIX = (
         "moe_production",
         QWEN36_MOE_GGUF_MODEL,
         "production",
-        (True, True, False),
+        (False, False, False),
     ),
 )
 _PROFILE_EXPECTED = {
@@ -121,7 +121,7 @@ def test_qwen36_dense_gfx1100_strict_profile_resolves_exact_c1_route(
     assert Q6_DP4A_GROUPED_ENV not in __import__("os").environ
 
 
-def test_qwen36_moe_gfx1100_strict_fallback_and_production_candidate(
+def test_qwen36_moe_gfx1100_production_matches_decode_precision_at_every_depth(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv(FP16_RECURRENT_STATE_ENV, "1")
@@ -149,14 +149,18 @@ def test_qwen36_moe_gfx1100_strict_fallback_and_production_candidate(
     strict_generator = strict.construct_generator(lambda: SimpleNamespace())
     generator = production.construct_generator(lambda: SimpleNamespace())
     assert production.manifest["graph_policy"] == (
-        "specdec2_moe_bulk_f32_k2_strict_k1_candidate"
+        "specdec2_moe_bf16_prefill_decode_precision_all_depths"
     )
     assert generator.execution_profile == "production"
+    from hipengine.generation.qwen35_gguf import _prefill_f16_staging_for
+
+    assert not _prefill_f16_staging_for(generator)
+    assert not _prefill_f16_staging_for(strict_generator)
     assert strict_generator.target_fp16_recurrent_state is False
     assert generator.target_fp16_recurrent_state is False
     assert __import__("os").environ[FP16_RECURRENT_STATE_ENV] == "1"
-    assert generator.target_verify_f32_residual is True
-    assert generator.target_verify_f32_post_norm is True
+    assert generator.target_verify_f32_residual is strict_generator.target_verify_f32_residual is False
+    assert generator.target_verify_f32_post_norm is strict_generator.target_verify_f32_post_norm is False
     assert generator.target_q4_t16_dual_silu_r28 is False
     assert __import__("os").environ[VERIFY_F32_RESIDUAL_ENV] == "0"
     assert __import__("os").environ[VERIFY_F32_POST_NORM_ENV] == "0"

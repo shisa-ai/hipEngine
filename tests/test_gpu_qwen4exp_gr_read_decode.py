@@ -133,7 +133,7 @@ def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, injec
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()
 
 
-@pytest.mark.parametrize('rows', [2, 3, 4])
+@pytest.mark.parametrize('rows', [1, 2, 3, 4])
 @pytest.mark.parametrize('inject', [True, False])
 @pytest.mark.parametrize('block_bf16', [False, True])
 def test_fused_write_norm_down_up_matches_chain(rows, inject, block_bf16):

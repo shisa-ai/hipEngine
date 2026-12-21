@@ -74,18 +74,19 @@ def test_qwen35_geometry_keys_describe_architecture_not_model_names() -> None:
     assert "Qwen3.8" not in repr(geometry)
 
 
+@pytest.mark.parametrize("backend", ["hip_gfx1100", "hip_gfx1151"])
 @pytest.mark.parametrize(
-    ("geometry", "expected"),
+    ("geometry", "gfx1100", "gfx1151"),
     [
-        (QWEN35_DENSE_H5120_GEOMETRY, 256),
-        (replace(QWEN35_DENSE_H5120_GEOMETRY, ssm_inner_size=4096), 1024),
-        (QWEN35_DENSE_H1024_GEOMETRY, 1024),
-        (QWEN35_MOE_H2048_E256_GEOMETRY, 2048),
-        (replace(QWEN35_MOE_H2048_E256_GEOMETRY, expert_count=128), 1024),
+        (QWEN35_DENSE_H5120_GEOMETRY, 256, 256),
+        (replace(QWEN35_DENSE_H5120_GEOMETRY, ssm_inner_size=4096), 256, 1024),
+        (QWEN35_DENSE_H1024_GEOMETRY, 256, 1024),
+        (QWEN35_MOE_H2048_E256_GEOMETRY, 512, 2048),
+        (replace(QWEN35_MOE_H2048_E256_GEOMETRY, expert_count=128), 256, 1024),
     ],
 )
-def test_gfx1151_q4_k_m_single_request_chunk_tracks_geometry(
-    monkeypatch, geometry: GGUFModelGeometry, expected: int,
+def test_q4_k_m_single_request_chunk_tracks_geometry(
+    monkeypatch, backend: str, geometry: GGUFModelGeometry, gfx1100: int, gfx1151: int,
 ) -> None:
     from hipengine.generation import EngineLoopConfig
     from hipengine.generation import qwen35_gguf as generation
@@ -97,9 +98,9 @@ def test_gfx1151_q4_k_m_single_request_chunk_tracks_geometry(
     info = generation.GGUFModelInfo(Path("renamed-finetune.gguf"), 3, 32, {}, (), 0)
     monkeypatch.setattr(generation.Qwen35GGUFTokenizer, "from_gguf_info", lambda _: object())
     monkeypatch.setattr(generation, "qwen35_gguf_config_from_metadata", lambda _: geometry)
-    generator = generation.make_qwen35_gguf_q4_k_m_generator_gfx1151(
-        model_path=info.path, weight_index=info, model_plugin=object(),
-    )
+    expected = gfx1100 if backend == "hip_gfx1100" else gfx1151
+    factory = generation._GGUF_GENERATOR_FACTORY_OVERRIDES[backend, "gguf_q4_k_m"]
+    generator = factory(model_path=info.path, weight_index=info, model_plugin=object())
     base = _engine_loop_config_with_generator_defaults(EngineLoopConfig(), generator, environ={})
     assert base.max_prefill_chunk_tokens == 256
     for capacity, size in ((1, expected), (2, 256), (8, 256)):

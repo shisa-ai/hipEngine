@@ -310,6 +310,7 @@ class Qwen4ExpGGUFTextGenerator:
         self.q4_exact_grouped_all = True
         self.q4_out4 = True
         self.q4_bundle_prefill = False
+        self.iq_grouped_prefill_enabled = False
         self.q4_pair_prefill = False
         self.q8_wave_scale_prefill = False
         self.gr_wave_scale = False
@@ -666,7 +667,20 @@ class Qwen4ExpGGUFTextGenerator:
             return sampled.token_id
         return int(result.token_id)
 
-    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=False,
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        template = getattr(self.tokenizer, "chat_template", "") or ""
+        spec = parse_template_reasoning_spec(template)
+        if spec is None:
+            return ReasoningControlSpec(
+                native_levels=(), supports_off=True, default_enabled=True
+            )
+        return spec
+
+    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=None,
                            add_generation_prompt=True, reasoning_effort=None):
         from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
         return render_qwen4_exp_chat(
@@ -1287,6 +1301,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.q8_dense_wide_policy = getattr(
         generator, "q8_dense_wide_policy", None)
     runner.q4_bundle_prefill = bool(getattr(generator, "q4_bundle_prefill", False))
+    runner.iq_grouped_prefill_enabled = bool(getattr(generator, "iq_grouped_prefill_enabled", False))
     runner.q4_pair_prefill = bool(getattr(generator, "q4_pair_prefill", False))
     runner.q8_wave_scale_prefill = bool(getattr(generator, "q8_wave_scale_prefill", False))
     runner.verify_gr_decode_rows = bool(getattr(generator, "verify_gr_decode_rows", False))

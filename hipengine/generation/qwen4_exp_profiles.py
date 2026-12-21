@@ -531,6 +531,13 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
             "bf16_kv",
         ),
         _selection(
+            "qsa_sparse_attention",
+            "sparse_h256_page256_rows_1_8",
+            QSA_ORDERED_ROWS_VARIANT,
+            QSA_ORDERED_ROWS_VARIANT,
+            "bf16_kv",
+        ),
+        _selection(
             "linear+gr_gated_mean",
             "qwen4exp_rows_gt256_gr_up",
             "coltile2_branch4_rowbatch4_f32_exact",
@@ -973,6 +980,13 @@ def _production_selections(
             "strict_spans",
             "bf16_kv",
             evidence=_QSA_ORDERED_DECODE_V2_EVIDENCE,
+        ),
+        _selection(
+            "qsa_sparse_attention",
+            "sparse_h256_page256_rows_1_8",
+            QSA_SPLIT_VARIANT,
+            QSA_ORDERED_ROWS_VARIANT,
+            "bf16_kv",
         ),
         _selection(
             "linear+gr_gated_mean",
@@ -2001,6 +2015,7 @@ def _bind(
     # out4 owner, and a diagnostic arm pins the strict base on its own runner.
     generator.q4_out4 = True
     generator.q4_bundle_prefill = production
+    generator.iq_grouped_prefill_enabled = production
     generator.q4_pair_prefill = production
     from hipengine.runtime.qwen4_exp_runner import ExpertGridPolicy, RawPrefillPolicy
     checked_q8 = any(
@@ -2099,6 +2114,7 @@ def _bind(
         runner.q4_exact_grouped_all = True
         runner.q4_out4 = True
         runner.q4_bundle_prefill = production
+        runner.iq_grouped_prefill_enabled = production
         runner.q4_pair_prefill = production
         runner.raw_prefill_policy = generator.raw_prefill_policy
         runner.expert_grid_policy = generator.expert_grid_policy
@@ -2268,8 +2284,7 @@ def _plan_selections(
             rows += (_selection(
                 'moe_linear', 'verify_rows_2_4_q5k_gate_up',
                 _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
-            ), _selection('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8',
-                          QSA_SPLIT_VARIANT, QSA_ORDERED_ROWS_VARIANT, 'bf16_kv'))
+            ),)
         # Both profiles use wide attention and the shape-guarded PLE and
         # indexer projections. Keep the generic dense projection unchanged.
         return tuple(
@@ -2378,8 +2393,7 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
         raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
     strict = _qwen4_35b_strict_selections() + (_selection(
         'moe_linear', 'verify_rows_2_4_q5k_gate_up', _Q5K_IU8, _Q5K_IU8, 'gguf_q5_k',
-    ), _selection('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8',
-                  QSA_ORDERED_ROWS_VARIANT, QSA_ORDERED_ROWS_VARIANT, 'bf16_kv'))
+    ),)
     _register_plans(backend, {QWEN4_35B_A3B_QUANT: strict}, None,
                     discrete=True, production_binder=_discrete_production_binder)
     return True

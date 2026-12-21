@@ -21,7 +21,9 @@ from typing import Any
 import numpy as np
 
 from hipengine.chat.muse_glimmer import (
-    MuseGlimmerReasoningParser, MuseGlimmerToolParser, render_muse_glimmer_chat,
+    MUSE_REASONING_OFF_VALUES, MuseGlimmerReasoningParser, MuseGlimmerToolParser,
+    muse_reasoning_effort,
+    render_muse_glimmer_chat, render_muse_glimmer_template,
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
@@ -88,9 +90,13 @@ class MuseGlimmerGGUFGenerator:
     chat_template_family = "muse-glimmer"
     vision_prompt_marker = "<|patch|>"
     vision_uses_chat_template = True
+    # The embedded template emits <|patch|> for typed image parts and escapes
+    # control tokens in user text, so the server passes parts, not markers.
+    vision_chat_media_parts = True
     vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
+    supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
 
@@ -311,13 +317,52 @@ class MuseGlimmerGGUFGenerator:
                 loader(src / "drafter.kv", tokens[:drafter_rows], start=int(meta.get('drafter_kv_start', 0)))
             return int(tokens.size)
 
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
+        spec = parse_template_reasoning_spec(template)
+        if spec is not None:
+            return spec
+        # Muse Glimmer 1.0's template reads reasoning_strength directly with
+        # default high and no map/validation. The four named levels are the
+        # model-card set; live probe still decides minimal/max/off.
+        return ReasoningControlSpec(
+            native_levels=("low", "medium", "high", "xhigh"),
+            supports_off=False,
+            default_level="high",
+            round_standard_levels=False,
+            system_override="system_message_reasoning_strength",
+        )
+
     def render_chat_prompt(
-        self, messages: Sequence[Any], *, tools=None, enable_thinking=True,
+        self, messages: Sequence[Any], *, tools=None, enable_thinking=None,
         add_generation_prompt=True, reasoning_strength=None,
     ) -> str:
-        # ATEM sizes reasoning rather than toggling it on/off.
+        """Render with the GGUF's embedded template.
+
+        ``reasoning_strength`` is a reasoning-effort name (the template maps it
+        to its numeric strength). ``enable_thinking`` is tri-state: ``None``
+        means the request did not say, ``False`` is an explicit disable, which
+        Muse cannot honor and therefore rejects.
+        """
+
+        template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
+        param = "reasoning_effort"
+        if enable_thinking is False and str(reasoning_strength or "").strip().lower() not in (
+            MUSE_REASONING_OFF_VALUES
+        ):
+            reasoning_strength, param = "none", "enable_thinking"
+        effort = muse_reasoning_effort(template, reasoning_strength, param=param)
+        if template:
+            return render_muse_glimmer_template(
+                template, messages, tools=tools, reasoning_effort=effort,
+                add_generation_prompt=add_generation_prompt,
+            )
         return render_muse_glimmer_chat(
-            messages, tools=tools, reasoning_strength=reasoning_strength,
+            messages, tools=tools, reasoning_strength=effort,
             add_generation_prompt=add_generation_prompt,
         )
 

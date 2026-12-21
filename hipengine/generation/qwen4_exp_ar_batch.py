@@ -659,7 +659,6 @@ def make_qwen4_exp_ar_batch_runner(
     capture_steps = getattr(generator, 'ar_step_capture_steps', None)
     if getattr(policy, 'split_sparse', False):
         batch.selection.split_sparse = True
-        capture_steps = 0
     if capture_steps is not None:
         from hipengine.runtime.qwen4_exp_step_replay import create_step_replay
         try:
@@ -684,6 +683,8 @@ def make_qwen4_exp_ar_batch_runner(
     # binder publishes 16/16 for the compact F16 Q4_K gate/up owner and
     # (64, 32) for the Q8_0 dense WMMA prefill, and ``None`` means the
     # dispatch heuristic, so the carrier forwards the published value as-is.
+    batch.iq_grouped_prefill_enabled = bool(
+        getattr(generator, "iq_grouped_prefill_enabled", False))
     batch.q51_exact_grouped_down = bool(
         getattr(generator, "q51_exact_grouped_down", True))
     batch.moe_decode_warp = getattr(generator, "moe_decode_warp", frozenset())

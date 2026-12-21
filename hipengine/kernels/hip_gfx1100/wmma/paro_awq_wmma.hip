@@ -55,8 +55,26 @@ __device__ inline int awq_shift_for_pack_lane(int lane) {
   return packed_pos * 4;
 }
 
+// Traverse complete four-tile bands by column, then consult the original
+// expert map. Partial bands retain their original block coordinates.
 template <typename scalar_t>
-__launch_bounds__(32, 2)
+__device__ inline void compact_tile(int& col, int& row) {
+  col = blockIdx.x;
+  row = blockIdx.y;
+#if defined(__gfx1151__)
+  if constexpr (__is_same(scalar_t, half_t)) {
+    const unsigned first = blockIdx.y & ~3u;
+    if (first + 4 <= gridDim.y) {
+      const unsigned index = (blockIdx.y - first) * gridDim.x + blockIdx.x;
+      col = index >> 2;
+      row = first + (index & 3);
+    }
+  }
+#endif
+}
+
+template <typename scalar_t, int waves = 1>
+__launch_bounds__(32 * waves, 2)
 __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     const scalar_t* __restrict__ x,
     const int64_t* __restrict__ expert_start_compact,
@@ -75,9 +93,11 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     int64_t out_packed_b,
     int64_t num_experts,
     int group_size) {
-  const int col_tile = blockIdx.x;
-  const int row_tile = blockIdx.y;
-  const int tid = threadIdx.x;
+  int col_tile, row_tile;
+  compact_tile<scalar_t>(col_tile, row_tile);
+  const int tid = threadIdx.x & 31;
+  col_tile = col_tile * waves + (threadIdx.x >> 5);
+  __shared__ half16_t buffers[waves == 4 ? 2 : 1][waves == 4 ? 128 : 1];
 
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
   const int64_t out_features_a = out_packed_a * 8;
@@ -93,6 +113,15 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
   const int64_t wmma_base = expert_start_wmma[expert_id];
   const int64_t row_start_in_wmma = static_cast<int64_t>(row_tile) * 16;
   const int64_t tile_row_in_expert = row_start_in_wmma - wmma_base;
+#if defined(__gfx1151__)
+  constexpr bool pair_tiles = __is_same(scalar_t, half_t);
+#else
+  constexpr bool pair_tiles = false;
+#endif
+  // Pair relative to this expert, not the grid: an expert can start on an odd tile.
+  if (pair_tiles && (tile_row_in_expert & 16)) return;
+  const bool second = pair_tiles && tile_row_in_expert + 16 < expert_count;
+  float8_t acc_next = {};
 
   const bool use_b = col_start >= out_features_a;
   const int64_t local_col_start = use_b ? (col_start - out_features_a) : col_start;
@@ -132,31 +161,65 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
     }
     const _Float16 sc_h = (_Float16)sc_f;
     const _Float16 zp_h = (_Float16)(float)(-zp_int) * sc_h;
-    for (int64_t kt = 0; kt < k_tiles_per_group; kt++) {
-      const int64_t k_base = g * group_size + kt * 16;
-      half16_t a_reg;
-      if (valid_row) {
-        const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
-#pragma unroll
-        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
-      } else {
-#pragma unroll
-        for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
-      }
-      half16_t b_reg;
-      if (out_col < local_out_features) {
-        const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
-#pragma unroll
-        for (int i = 0; i < 16; i++) {
-          const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
-          const int w_int = static_cast<int>((pw >> shift) & 0xF);
-          b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
+    constexpr int fragments = waves == 4 ? 4 : 1;
+    for (int64_t slab = 0; slab < k_tiles_per_group; slab += fragments) {
+      const int64_t slab_base = g * group_size + slab * 16;
+      // Alternate across group boundaries too. Publishing the other buffer
+      // synchronizes all readers before this buffer is reused two slabs later.
+      auto* staged = buffers[waves == 4 ? (slab_base >> 6) & 1 : 0];
+      if constexpr (waves == 4) {
+        // One 32x64 slab feeds all four waves, as in GGUF pair32_nwave.
+        const int r = threadIdx.x >> 2;
+        const int k = threadIdx.x & 3;
+        const int64_t row = tile_row_in_expert + r;
+        half16_t frag = {};
+        if (row < expert_count) {
+          const auto* src = x + (compact_base + row) * in_features + slab_base + k * 16;
+          __builtin_memcpy(&frag, src, sizeof(frag));
         }
-      } else {
-#pragma unroll
-        for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
+        staged[k * 32 + r] = frag;
+        __syncthreads();
       }
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
+#pragma unroll
+      for (int frag = 0; frag < fragments; ++frag) {
+        const int64_t k_base = slab_base + frag * 16;
+        half16_t a_reg;
+        if constexpr (waves == 4) {
+          a_reg = staged[frag * 32 + t_row_in_tile];
+        } else if (valid_row) {
+          const scalar_t* __restrict__ x_ptr = x + compact_row * in_features + k_base;
+#pragma unroll
+          for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)scalar_to_float(x_ptr[i]);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; i++) a_reg[i] = (_Float16)0.0f;
+        }
+        half16_t b_reg;
+        if (out_col < local_out_features) {
+          const int32_t* __restrict__ qw_ptr = expert_qw + out_pack * in_features + k_base;
+#pragma unroll
+          for (int i = 0; i < 16; i++) {
+            const uint32_t pw = static_cast<uint32_t>(qw_ptr[i]);
+            const int w_int = static_cast<int>((pw >> shift) & 0xF);
+            b_reg[i] = sc_h * (_Float16)(float)w_int + zp_h;
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; i++) b_reg[i] = (_Float16)0.0f;
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_reg, acc);
+        if (second) {
+          half16_t next = {};
+          if constexpr (waves == 4) {
+            next = staged[frag * 32 + 16 + t_row_in_tile];
+          } else if (local_row + 16 < expert_count) {
+            const scalar_t* src = x + (compact_row + 16) * in_features + k_base;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) next[i] = (_Float16)scalar_to_float(src[i]);
+          }
+          acc_next = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(next, b_reg, acc_next);
+        }
+      }
     }
   }
 
@@ -170,6 +233,9 @@ __global__ void gemm_awq_selected_dual_pack8_wmma_compact_kernel(
         const int64_t compact_out_row = compact_base + local_out_row;
         if (compact_out_row < compact_rows) {
           out[compact_out_row * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc[j]);
+          if (second && local_out_row + 16 < expert_count && compact_out_row + 16 < compact_rows) {
+            out[(compact_out_row + 16) * out_features_total + global_out_col] = float_to_scalar<scalar_t>(acc_next[j]);
+          }
         }
       }
     }
@@ -192,8 +258,8 @@ __global__ void gemm_awq_selected_pack8_wmma_compact_kernel(
     int64_t out_packed,
     int64_t num_experts,
     int group_size) {
-  const int col_tile = blockIdx.x;
-  const int row_tile = blockIdx.y;
+  int col_tile, row_tile;
+  compact_tile<scalar_t>(col_tile, row_tile);
   const int tid = threadIdx.x;
   const int64_t col_start = static_cast<int64_t>(col_tile) * 16;
   const int64_t out_features = out_packed * 8;
@@ -319,6 +385,21 @@ int launch_dual(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int64_t out_features_total = (out_packed_a + out_packed_b) * 8;
+#ifdef PARO_SHARED_X
+  // Full blocks only: all waves must reach the slab barriers.
+  if constexpr (__is_same(scalar_t, half_t)) {
+    if (!(out_packed_a % 8) && !(out_packed_b % 8) && !(group_size % 64)) {
+      hipLaunchKernelGGL(
+          (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t, 4>),
+          dim3(out_features_total / 64, wmma_total_rows / 16), dim3(128), 0, stream,
+          x, expert_start_compact, expert_start_wmma, tile_expert,
+          qweight_a_t, qzeros_a, scales_a, qweight_b_t, qzeros_b, scales_b,
+          out, compact_rows, in_features, out_packed_a, out_packed_b, num_experts,
+          static_cast<int>(group_size));
+      return static_cast<int>(hipGetLastError());
+    }
+  }
+#endif
   hipLaunchKernelGGL(
       (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t>),
       dim3(static_cast<unsigned int>((out_features_total + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),
@@ -366,6 +447,21 @@ int launch_single(
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int64_t out_features = out_packed * 8;
+#ifdef PARO_SHARED_X
+  if constexpr (__is_same(scalar_t, half_t)) {
+    if (!(out_packed % 8) && !(group_size % 64)) {
+      // A zero-width second projection leaves every wave in projection A.
+      hipLaunchKernelGGL(
+          (gemm_awq_selected_dual_pack8_wmma_compact_kernel<scalar_t, 4>),
+          dim3(out_features / 64, wmma_total_rows / 16), dim3(128), 0, stream,
+          x, expert_start_compact, expert_start_wmma, tile_expert,
+          qweight_t, qzeros, scales, nullptr, nullptr, nullptr,
+          out, compact_rows, in_features, out_packed, 0, num_experts,
+          static_cast<int>(group_size));
+      return static_cast<int>(hipGetLastError());
+    }
+  }
+#endif
   hipLaunchKernelGGL(
       (gemm_awq_selected_pack8_wmma_compact_kernel<scalar_t>),
       dim3(static_cast<unsigned int>((out_features + 15) / 16), static_cast<unsigned int>(wmma_total_rows / 16)),

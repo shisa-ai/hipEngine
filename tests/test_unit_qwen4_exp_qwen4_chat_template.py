@@ -117,7 +117,7 @@ def test_live_qwen4_template_default_prompt_matches_llama_cpp_tokens() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "system", "assistant_tail"),
     (
-        ({}, "Reasoning effort is set to off.", "<think></think>"),
+        ({}, "Reasoning effort is set to high.", "<think>"),
         ({"enable_thinking": False}, "Reasoning effort is set to off.", "<think></think>"),
         ({"enable_thinking": True}, "Reasoning effort is set to high.", "<think>"),
         ({"enable_thinking": None, "reasoning_effort": "low"}, "Reasoning effort is set to low.", "<think>"),
@@ -174,12 +174,12 @@ def test_live_qwen4_template_keeps_prior_reasoning_and_renders_tool_exchanges() 
     prompt = render_qwen4_exp_chat(template, messages, tools=tools, add_generation_prompt=True)
 
     assert prompt.startswith(
-        "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions"
+        "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions"
     )
     assert "<tools>\n" in prompt and '"name": "get_weather"' in prompt and "</tools>" in prompt
     assert prompt.endswith(
         "<|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n"
         "<|im_start|>assistant\n<think>Call the tool.</think>"
         "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
-        "<|im_end|>\n<|im_start|>tool\n18 C, clear\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        "<|im_end|>\n<|im_start|>tool\n18 C, clear\n<|im_end|>\n<|im_start|>assistant\n<think>"
     )

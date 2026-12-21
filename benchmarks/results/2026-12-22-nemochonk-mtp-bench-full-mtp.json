@@ -1,0 +1,110 @@
+{
+  "artifacts_checked": 206,
+  "artifacts_cited": 206,
+  "exceptions_matched": [],
+  "exceptions_unmatched": [],
+  "identity_coverage": {
+    "cited": 206,
+    "naming_machine": 75
+  },
+  "repo": ".",
+  "schema": "artifact_provenance.v1",
+  "violations": [],
+  "warnings": [
+    {
+      "artifact": "2026-08-24-gfx1151-qwen38-concurrency2-campaign-final.json",
+      "detail": "AMD Radeon 8060S Graphics / gfx1151",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "2026-09-17-gfx1151-qwen38-mtp-attribution-span-proof.json",
+      "detail": "AMD Radeon 8060S (gfx1151, Strix Halo), ROCm SDK from /home/lhl/miniforge3/envs/vllm",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "2026-09-17-gfx1151-qwen38-sharegpt-mtp-routing.json",
+      "detail": "zbook / gfx1151 (Radeon 890M class RDNA3.5 APU)",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "2026-09-20-gfx1151-prefix-gate-packed-reference-1024rows.json",
+      "detail": "AMD Radeon 8060S (gfx1151)",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "2026-09-20-gfx1151-prefix-gate-packed-reference-1024rows.json",
+      "detail": "hip_gfx1151",
+      "problem": "UNIQUE-HOST"
+    },
+    {
+      "artifact": "2026-09-29-qwen4exp-de1-dp4a-e2e/e2e.json",
+      "detail": "gfx1151 (Radeon 8060S), ROCm therock10-staging-20260828",
+      "problem": "UNIQUE-HOST"
+    },
+    {
+      "artifact": "2026-11-10-gfx1151-muse-prefill-padding-ab-diagnostic.json",
+      "detail": "Radeon 8060S / gfx1151 (Ryzen AI MAX+ PRO 395, 128 GiB unified, Desktop)",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "2026-11-25-gfx1151-qwen38-ud-q3-unpin.json",
+      "detail": "gfx1151 / Ryzen AI MAX+ 395 / Radeon 8060S desktop",
+      "problem": "UNIQUE-HOST"
+    },
+    {
+      "artifact": "2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json",
+      "detail": "gfx1151 / Ryzen AI MAX+ 395 / Radeon 8060S",
+      "problem": "UNIQUE-HOST"
+    },
+    {
+      "artifact": "2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json",
+      "detail": "Radeon 8060S (gfx1151) desktop",
+      "problem": "UNIQUE-HARDWARE"
+    },
+    {
+      "artifact": "gfx1151-evie-4p5b-cluster8-recurrence-2026-09-10.json",
+      "detail": "zbook (Ryzen AI MAX+ PRO 395)",
+      "problem": "UNIQUE-HOST"
+    },
+    {
+      "artifact": "2026-12-05-gfx1151-qwen4-packed-decode-upload.json",
+      "detail": "gfx1151: cpu family 'gpy m pytest' conflicts with the family used by 2026-09-11-framework-desktop-timesfm-2p5-decode-lane.json",
+      "problem": "HOST-CPU-CONFLICT"
+    },
+    {
+      "artifact": "2026-09-06-gfx1100-qwen38-q4km-direct-c1c8-sweep.json",
+      "detail": "recorded invocation has placeholder(s) ['<artifact>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "2026-10-09-gemma4-gfx1100-wmma-promotion-packet.json",
+      "detail": "recorded invocation has placeholder(s) ['<dir>', '<gguf>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "2026-10-10-gemma4-gfx1100-expert-down-wmma-promotion.json",
+      "detail": "recorded invocation has placeholder(s) ['<dir>', '<gguf>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "2026-10-12-gemma4-gfx1100-flash-decode-short-row.json",
+      "detail": "recorded invocation has placeholder(s) ['<dir>', '<gguf>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "2026-10-18-zbook-qwen4exp-http-grid/summary.json",
+      "detail": "recorded invocation has placeholder(s) ['<dir>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "yue2_m7_gemm_algorithm_20260917.json",
+      "detail": "recorded invocation has placeholder(s) ['<n>', '<out>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    },
+    {
+      "artifact": "yue2_splitk_plan_sweep_gfx1100_20261018.json",
+      "detail": "recorded invocation has placeholder(s) ['<ctx>', '<n>']; use null, or label the template",
+      "problem": "PLACEHOLDER-COMMAND"
+    }
+  ]
+}

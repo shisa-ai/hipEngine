@@ -77,15 +77,17 @@ __device__ inline float sigmoidf_n(float x) {
 }
 
 __device__ inline float warp_sum(float value) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    value += __shfl_xor(value, offset, NEMO_WAVE);
   }
   return value;
 }
 
 __device__ inline float warp_max(float value) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    const float other = __shfl_xor(value, offset, NEMO_WAVE);
     value = other > value ? other : value;
   }
   return value;
@@ -280,6 +282,119 @@ __device__ __forceinline__ float ue8m0_quant_scale(float scale) {
   return scale == 0.0f ? 0.0f : 1.0f / scale;
 }
 
+// Packed strip-major expert-down (W2) decode helper.  The weight bank is
+// stored as [expert][strip][row][16B] where strip covers 32 K values; a warp
+// still owns two output rows and each lane handles eight consecutive K
+// values from one strip, matching the row-major accumulation order.
+template <bool TwoRows>
+__device__ __forceinline__ void mxfp4_warp_dot_two_rows_packed(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    int expert, int row, int k, int n, int lane,
+    float& acc0, float& acc1) {
+  acc0 = 0.0f;
+  acc1 = 0.0f;
+  const int strips = k >> 5;
+  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
+  for (int base = 0; base < k; base += 256) {
+    const int c0 = base + (lane << 3);
+    if (c0 + 8 <= k) {
+      const uint64_t raw0 = *reinterpret_cast<const uint64_t*>(x + c0);
+      const uint64_t raw1 = *reinterpret_cast<const uint64_t*>(x + c0 + 4);
+      const float x0 = bf16_to_f32(static_cast<uint16_t>(raw0));
+      const float x1 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 16));
+      const float x2 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 32));
+      const float x3 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 48));
+      const float x4 = bf16_to_f32(static_cast<uint16_t>(raw1));
+      const float x5 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 16));
+      const float x6 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 32));
+      const float x7 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 48));
+      const int strip = (base >> 5) + (lane >> 2);
+      const int byte_in_strip = (lane & 3) << 2;
+      const int64_t row_base = (expert_strip + strip) * n;
+      const uint32_t p0 = *reinterpret_cast<const uint32_t*>(
+          w + (row_base + row) * 16 + byte_in_strip);
+      const float sc0 = e8m0_value(scale[row_base + row]);
+      const uint8_t b00 = static_cast<uint8_t>(p0 & 0xFFu);
+      const uint8_t b01 = static_cast<uint8_t>((p0 >> 8) & 0xFFu);
+      const uint8_t b02 = static_cast<uint8_t>((p0 >> 16) & 0xFFu);
+      const uint8_t b03 = static_cast<uint8_t>(p0 >> 24);
+      float block0 = 0.0f;
+      block0 = fmaf(e2m1_value(b00 & 0x0F), x0, block0);
+      block0 = fmaf(e2m1_value(b00 >> 4), x1, block0);
+      block0 = fmaf(e2m1_value(b01 & 0x0F), x2, block0);
+      block0 = fmaf(e2m1_value(b01 >> 4), x3, block0);
+      block0 = fmaf(e2m1_value(b02 & 0x0F), x4, block0);
+      block0 = fmaf(e2m1_value(b02 >> 4), x5, block0);
+      block0 = fmaf(e2m1_value(b03 & 0x0F), x6, block0);
+      block0 = fmaf(e2m1_value(b03 >> 4), x7, block0);
+      acc0 = fmaf(sc0, block0, acc0);
+      if constexpr (TwoRows) {
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(
+            w + (row_base + row + 1) * 16 + byte_in_strip);
+        const float sc1 = e8m0_value(scale[row_base + row + 1]);
+        const uint8_t b10 = static_cast<uint8_t>(p1 & 0xFFu);
+        const uint8_t b11 = static_cast<uint8_t>((p1 >> 8) & 0xFFu);
+        const uint8_t b12 = static_cast<uint8_t>((p1 >> 16) & 0xFFu);
+        const uint8_t b13 = static_cast<uint8_t>(p1 >> 24);
+        float block1 = 0.0f;
+        block1 = fmaf(e2m1_value(b10 & 0x0F), x0, block1);
+        block1 = fmaf(e2m1_value(b10 >> 4), x1, block1);
+        block1 = fmaf(e2m1_value(b11 & 0x0F), x2, block1);
+        block1 = fmaf(e2m1_value(b11 >> 4), x3, block1);
+        block1 = fmaf(e2m1_value(b12 & 0x0F), x4, block1);
+        block1 = fmaf(e2m1_value(b12 >> 4), x5, block1);
+        block1 = fmaf(e2m1_value(b13 & 0x0F), x6, block1);
+        block1 = fmaf(e2m1_value(b13 >> 4), x7, block1);
+        acc1 = fmaf(sc1, block1, acc1);
+      }
+    }
+  }
+}
+
+// Eight output rows per warp, four lanes per row.  At a fixed K strip the
+// 32 lanes read 32 consecutive 4-byte words from the strip-major
+// [expert][strip][row][16B] bank, so the weight read is one coalesced 128B
+// transaction instead of eight scattered 16B groups.
+__device__ __forceinline__ float mxfp4_lane_row_dot_packed(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    int expert, int row, int k, int n, int sub) {
+  const int strips = k >> 5;
+  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
+  float acc = 0.0f;
+#pragma unroll 4
+  for (int strip = 0; strip < strips; ++strip) {
+    const int64_t row_base = (expert_strip + strip) * n;
+    const uint32_t p = *reinterpret_cast<const uint32_t*>(
+        w + (row_base + row) * 16 + (sub << 2));
+    const float sc = e8m0_value(scale[row_base + row]);
+    const int c0 = (strip << 5) + (sub << 3);
+    const uint4 raw = *reinterpret_cast<const uint4*>(x + c0);
+    const float x0 = bf16_to_f32(static_cast<uint16_t>(raw.x));
+    const float x1 = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));
+    const float x2 = bf16_to_f32(static_cast<uint16_t>(raw.y));
+    const float x3 = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));
+    const float x4 = bf16_to_f32(static_cast<uint16_t>(raw.z));
+    const float x5 = bf16_to_f32(static_cast<uint16_t>(raw.z >> 16));
+    const float x6 = bf16_to_f32(static_cast<uint16_t>(raw.w));
+    const float x7 = bf16_to_f32(static_cast<uint16_t>(raw.w >> 16));
+    const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+    const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+    const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+    float block = 0.0f;
+    block = fmaf(e2m1_value(b0 & 0x0F), x0, block);
+    block = fmaf(e2m1_value(b0 >> 4), x1, block);
+    block = fmaf(e2m1_value(b1 & 0x0F), x2, block);
+    block = fmaf(e2m1_value(b1 >> 4), x3, block);
+    block = fmaf(e2m1_value(b2 & 0x0F), x4, block);
+    block = fmaf(e2m1_value(b2 >> 4), x5, block);
+    block = fmaf(e2m1_value(b3 & 0x0F), x6, block);
+    block = fmaf(e2m1_value(b3 >> 4), x7, block);
+    acc = fmaf(sc, block, acc);
+  }
+  return acc;
+}
+
 // One warp per output row; each lane owns four consecutive columns (two
 // packed bytes), so weight and activation loads are coalesced across the
 // warp and no shared-memory reduction is needed.
@@ -417,22 +532,34 @@ __global__ void nemochonk_rms_norm_bf16_kernel(const uint16_t* x, const float* w
 
 __global__ void nemochonk_group_rms_norm_gated_bf16_kernel(const uint16_t* x, const uint16_t* gate,
                                                            const float* weight, uint16_t* out, int rows, int heads,
-                                                           int head_dim, float eps) {
+                                                           int head_dim, int gate_stride, float eps) {
   const int row = blockIdx.x / heads;
   const int head = blockIdx.x % heads;
   const int tid = threadIdx.x;
   __shared__ float partial[33];
   const int64_t base = (static_cast<int64_t>(row) * heads + head) * head_dim;
+  const int64_t gate_base = gate_stride > 0
+      ? static_cast<int64_t>(row) * gate_stride + head * head_dim
+      : base;
+  if (head_dim == 64) {
+    const int d = tid;
+    const float gv = bf16_to_f32(gate[gate_base + d]);
+    const float v = bf16_to_f32(x[base + d]) * (gv * sigmoidf_n(gv));
+    const float variance = block_sum(v * v, partial) / 64.0f;
+    const float inv = rsqrtf(variance + eps);
+    out[base + d] = f32_to_bf16(v * inv * weight[head * 64 + d]);
+    return;
+  }
   float sum = 0.0f;
   for (int d = tid; d < head_dim; d += blockDim.x) {
-    const float v = bf16_to_f32(x[base + d]) * (bf16_to_f32(gate[base + d]) *
-                                                  sigmoidf_n(bf16_to_f32(gate[base + d])));
+    const float v = bf16_to_f32(x[base + d]) * (bf16_to_f32(gate[gate_base + d]) *
+                                                  sigmoidf_n(bf16_to_f32(gate[gate_base + d])));
     sum += v * v;
   }
   const float variance = block_sum(sum, partial) / static_cast<float>(head_dim);
   const float inv = rsqrtf(variance + eps);
   for (int d = tid; d < head_dim; d += blockDim.x) {
-    const float gv = bf16_to_f32(gate[base + d]);
+    const float gv = bf16_to_f32(gate[gate_base + d]);
     const float v = bf16_to_f32(x[base + d]) * (gv * sigmoidf_n(gv));
     out[base + d] = f32_to_bf16(v * inv * weight[head * head_dim + d]);
   }
@@ -525,6 +652,10 @@ __global__ void nemochonk_wide_write_bf16_kernel(
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   __shared__ float partial[33];
+  __shared__ float shared_writes[8];
+  __shared__ float shared_retentions[8];
+  __shared__ float shared_next_factors[8];
+  __shared__ float shared_next_shortcut_factors[8];
   const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
   const int64_t urow = static_cast<int64_t>(row) * hidden;
   uint16_t* next_row = next_normed == nullptr
@@ -535,16 +666,27 @@ __global__ void nemochonk_wide_write_bf16_kernel(
                                     : next_shortcut_normed + static_cast<int64_t>(row) * hidden;
   const bool has_next = next_row != nullptr;
   const bool has_next_shortcut = next_shortcut_row != nullptr;
+  if (tid < stream_count) {
+    const int s = tid;
+    shared_writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
+    shared_retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
+    if (has_next) shared_next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    if (has_next_shortcut) {
+      shared_next_shortcut_factors[s] =
+          bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+    }
+  }
+  __syncthreads();
   float writes[8];
   float retentions[8];
   float next_factors[8];
   float next_shortcut_factors[8];
   for (int s = 0; s < stream_count; ++s) {
-    writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
-    retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
-    if (has_next) next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    writes[s] = shared_writes[s];
+    retentions[s] = shared_retentions[s];
+    if (has_next) next_factors[s] = shared_next_factors[s];
     if (has_next_shortcut) {
-      next_shortcut_factors[s] = bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+      next_shortcut_factors[s] = shared_next_shortcut_factors[s];
     }
   }
   float sum = 0.0f;
@@ -646,17 +788,116 @@ __global__ void nemochonk_copy_rows_bf16_kernel(const uint16_t* src, int64_t src
 // GDP mixer
 // ---------------------------------------------------------------------------
 
+// Four-channel vectorized path for the production kernel_size=4 GDP
+// convolution. Each thread owns four adjacent channels so every token row
+// load/store is an 8-byte vector transaction instead of four 2-byte scalar
+// transactions; arithmetic and BF16 rounding match the scalar kernel.
+__global__ void nemochonk_gdp_conv_vec4_bf16_kernel(
+    const uint16_t* __restrict__ mixed,
+    const uint16_t* __restrict__ conv_weight,
+    uint16_t* __restrict__ history,
+    uint16_t* __restrict__ out,
+    int tokens,
+    int conv_dim,
+    int mixed_stride,
+    int chunk_tokens) {
+  const int d0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x)) * 4;
+  if (d0 >= conv_dim) return;
+  const int t0 = static_cast<int>(blockIdx.y) * chunk_tokens;
+  if (t0 >= tokens) return;
+  const int t1 = min(tokens, t0 + chunk_tokens);
+  float win[4][4];
+  float wgt[4][4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      wgt[k][c] = bf16_to_f32(conv_weight[(d0 + c) * 4 + k]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int p = t0 - 3 + j;
+    const uint16_t* h = p >= 0
+        ? mixed + static_cast<int64_t>(p) * mixed_stride + d0
+        : history + static_cast<int64_t>(j) * conv_dim + d0;
+    const uint32_t pair0 = *reinterpret_cast<const uint32_t*>(h);
+    const uint32_t pair1 = *reinterpret_cast<const uint32_t*>(h + 2);
+    win[j][0] = bf16_to_f32(static_cast<uint16_t>(pair0 & 0xffffu));
+    win[j][1] = bf16_to_f32(static_cast<uint16_t>(pair0 >> 16));
+    win[j][2] = bf16_to_f32(static_cast<uint16_t>(pair1 & 0xffffu));
+    win[j][3] = bf16_to_f32(static_cast<uint16_t>(pair1 >> 16));
+  }
+  for (int t = t0; t < t1; ++t) {
+    const uint16_t* src = mixed + static_cast<int64_t>(t) * mixed_stride + d0;
+    const uint32_t pair0 = *reinterpret_cast<const uint32_t*>(src);
+    const uint32_t pair1 = *reinterpret_cast<const uint32_t*>(src + 2);
+    const float cur[4] = {
+        bf16_to_f32(static_cast<uint16_t>(pair0 & 0xffffu)),
+        bf16_to_f32(static_cast<uint16_t>(pair0 >> 16)),
+        bf16_to_f32(static_cast<uint16_t>(pair1 & 0xffffu)),
+        bf16_to_f32(static_cast<uint16_t>(pair1 >> 16)),
+    };
+    uint16_t bits[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      float raw = 0.0f;
+      raw += win[0][c] * wgt[0][c];
+      raw += win[1][c] * wgt[1][c];
+      raw += win[2][c] * wgt[2][c];
+      raw += cur[c] * wgt[3][c];
+      const float silu = raw * sigmoidf_n(raw);
+      bits[c] = f32_to_bf16(silu);
+      win[0][c] = win[1][c];
+      win[1][c] = win[2][c];
+      win[2][c] = cur[c];
+    }
+    uint16_t* dst = out + static_cast<int64_t>(t) * conv_dim + d0;
+    const uint32_t op0 = static_cast<uint32_t>(bits[0]) |
+        (static_cast<uint32_t>(bits[1]) << 16);
+    const uint32_t op1 = static_cast<uint32_t>(bits[2]) |
+        (static_cast<uint32_t>(bits[3]) << 16);
+    *reinterpret_cast<uint32_t*>(dst) = op0;
+    *reinterpret_cast<uint32_t*>(dst + 2) = op1;
+  }
+  if (t1 == tokens) {
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      uint16_t* h = history + static_cast<int64_t>(j) * conv_dim + d0;
+      const uint32_t hp0 = static_cast<uint32_t>(f32_to_bf16(win[j][0])) |
+          (static_cast<uint32_t>(f32_to_bf16(win[j][1])) << 16);
+      const uint32_t hp1 = static_cast<uint32_t>(f32_to_bf16(win[j][2])) |
+          (static_cast<uint32_t>(f32_to_bf16(win[j][3])) << 16);
+      *reinterpret_cast<uint32_t*>(h) = hp0;
+      *reinterpret_cast<uint32_t*>(h + 2) = hp1;
+    }
+  }
+}
+
+// Token-chunked causal depthwise convolution. Each block covers one channel
+// tile and a token slice with a kernel_size-1 halo, so the token dimension
+// spreads across blocks instead of serializing per channel.
 __global__ void nemochonk_gdp_conv_bf16_kernel(const uint16_t* mixed, const uint16_t* conv_weight,
                                                uint16_t* history, uint16_t* out, int tokens, int conv_dim,
                                                int kernel_size, int mixed_stride,
-                                               uint16_t* history_snapshots, int snapshot_tokens) {
+                                               uint16_t* history_snapshots, int snapshot_tokens,
+                                               int chunk_tokens) {
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= conv_dim) return;
+  const int t0 = static_cast<int>(blockIdx.y) * chunk_tokens;
+  if (t0 >= tokens) return;
+  const int t1 = min(tokens, t0 + chunk_tokens);
   float window[NEMO_CONV_MAX_KERNEL];
   float wgt[NEMO_CONV_MAX_KERNEL];
-  for (int j = 0; j < kernel_size - 1; ++j) window[j] = bf16_to_f32(history[static_cast<int64_t>(j) * conv_dim + d]);
+  for (int j = 0; j < kernel_size - 1; ++j) {
+    const int p = t0 - (kernel_size - 1) + j;
+    window[j] = bf16_to_f32(
+        p >= 0 ? mixed[static_cast<int64_t>(p) * mixed_stride + d]
+               : history[static_cast<int64_t>(j) * conv_dim + d]);
+  }
   for (int k = 0; k < kernel_size; ++k) wgt[k] = bf16_to_f32(conv_weight[static_cast<int64_t>(d) * kernel_size + k]);
-  for (int t = 0; t < tokens; ++t) {
+  for (int t = t0; t < t1; ++t) {
     window[kernel_size - 1] = bf16_to_f32(mixed[static_cast<int64_t>(t) * mixed_stride + d]);
     float raw = 0.0f;
     for (int k = 0; k < kernel_size; ++k) raw += window[k] * wgt[k];
@@ -670,8 +911,10 @@ __global__ void nemochonk_gdp_conv_bf16_kernel(const uint16_t* mixed, const uint
       }
     }
   }
-  for (int j = 0; j < kernel_size - 1; ++j) {
-    history[static_cast<int64_t>(j) * conv_dim + d] = f32_to_bf16(window[j]);
+  if (t1 == tokens) {
+    for (int j = 0; j < kernel_size - 1; ++j) {
+      history[static_cast<int64_t>(j) * conv_dim + d] = f32_to_bf16(window[j]);
+    }
   }
 }
 
@@ -909,7 +1152,10 @@ __device__ inline float4 gdp_rs_scale4(float4 v, float s) {
 }
 
 __device__ inline float gdp_rs_dot4(float4 a, float4 b) {
-  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  float acc = a.x * b.x;
+  acc = fmaf(a.y, b.y, acc);
+  acc = fmaf(a.z, b.z, acc);
+  return fmaf(a.w, b.w, acc);
 }
 
 __device__ inline float4 gdp_rs_load_bf16x4(const uint16_t* p) {
@@ -921,9 +1167,20 @@ __device__ inline float4 gdp_rs_load_bf16x4(const uint16_t* p) {
       bf16_to_f32(static_cast<uint16_t>(bits.y >> 16)));
 }
 
-__device__ inline float gdp_rs_group4_sum(float value) {
-  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 1);
-  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 2);
+template <int LANES>
+__device__ inline float gdp_rs_group_sum(float value) {
+#pragma unroll
+  for (int d = 1; d < LANES; d <<= 1) {
+    value += __shfl_xor(value, d, 32);
+  }
+  return value;
+}
+
+__device__ inline float gdp_rs_warp_sum(float value) {
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    value += __shfl_xor(value, d, 32);
+  }
   return value;
 }
 
@@ -942,7 +1199,7 @@ struct GdpRowsplitWindow {
 // four-token LDS window hides the global q/k/v/decay/beta loads. The state
 // stays in the checkpoint's row-major [head][v][qk] layout; output and
 // snapshot writes keep the same layout as the column-warp prefill kernel.
-template <int HOUSEHOLDER>
+template <int HOUSEHOLDER, int LANES = 8>
 __launch_bounds__(128, 2)
 __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
     const uint16_t* __restrict__ convolved,
@@ -961,12 +1218,12 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
     float* __restrict__ state_snapshots,
     int snapshot_tokens) {
   constexpr int kQK = 128;
-  constexpr int kLanesPerRow = 4;
+  constexpr int kLanesPerRow = LANES;
   constexpr int kKeysPerLane = kQK / kLanesPerRow;
-  constexpr int kVec = kKeysPerLane / 4;  // eight float4 per lane
+  constexpr int kVec = kKeysPerLane / 4;
   constexpr int kWaves = 4;
   constexpr int kRowsPerWave = 32 / kLanesPerRow;
-  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;  // 32 columns
+  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;
   constexpr int kW = 4;
   constexpr int kAhead = 3;
   const int head = blockIdx.x;
@@ -974,7 +1231,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int segment = lane & (kLanesPerRow - 1);
-  const int row_local = warp * kRowsPerWave + (lane >> 2);
+  const int row_local = warp * kRowsPerWave + (lane / kLanesPerRow);
   const int row = blockIdx.y * kRowsPerBlock + row_local;
   const int qk_slot = (lane % kVec) * kLanesPerRow + (lane / kVec);
   const bool row_valid = row < v_dim;
@@ -1049,13 +1306,13 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
   const auto commit_window = [&](const GdpRowsplitWindow<HOUSEHOLDER>& r,
                                  int lds) {
     float qsum = gdp_rs_dot4(r.q, r.q);
-    qsum = warp_sum(qsum);
+    qsum = gdp_rs_warp_sum(qsum);
     s_qk[lds][warp][0][qk_slot] =
         gdp_rs_scale4(r.q, rsqrtf(qsum + 1e-6f) * qk_scale);
 #pragma unroll
     for (int h = 0; h < HOUSEHOLDER; ++h) {
       float ksum = gdp_rs_dot4(r.k[h], r.k[h]);
-      ksum = warp_sum(ksum);
+      ksum = gdp_rs_warp_sum(ksum);
       s_qk[lds][warp][1 + h][qk_slot] =
           gdp_rs_scale4(r.k[h], rsqrtf(ksum + 1e-6f));
       s_v[lds][warp][h][lane] = r.v[h];
@@ -1101,15 +1358,15 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
           kc[i] = k4[i * kLanesPerRow + segment];
           mem += gdp_rs_dot4(s[i], kc[i]);
         }
-        mem = gdp_rs_group4_sum(mem);
+        mem = gdp_rs_group_sum<LANES>(mem);
         const float value = s_v[lds][tl][h][row_local];
         const float delta = (value - mem) * s_beta[lds][tl][h];
 #pragma unroll
         for (int i = 0; i < kVec; ++i) {
-          s[i].x += delta * kc[i].x;
-          s[i].y += delta * kc[i].y;
-          s[i].z += delta * kc[i].z;
-          s[i].w += delta * kc[i].w;
+          s[i].x = fmaf(delta, kc[i].x, s[i].x);
+          s[i].y = fmaf(delta, kc[i].y, s[i].y);
+          s[i].z = fmaf(delta, kc[i].z, s[i].z);
+          s[i].w = fmaf(delta, kc[i].w, s[i].w);
         }
       }
       const float4* q4 = s_qk[lds][tl][0];
@@ -1118,7 +1375,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
       for (int i = 0; i < kVec; ++i) {
         core += gdp_rs_dot4(s[i], q4[i * kLanesPerRow + segment]);
       }
-      core = gdp_rs_group4_sum(core);
+      core = gdp_rs_group_sum<LANES>(core);
       const int t = w * kW + tl;
       if (segment == 0 && row_valid) {
         out[static_cast<int64_t>(t) * out_dim + head * v_dim + row] =
@@ -2660,13 +2917,349 @@ __global__ void nemochonk_mqa_flash_attention_fp8_paged_kernel(
 // with a second WMMA after the online-softmax update. The strict flash kernel
 // stays registered as the fallback for other geometries, exact verification,
 // and short prompts.
+// Pre-decode live FP8 K/V rows to FP16 once per attention call. The decoded
+// layout is [logical position][512] with K in [0,256) and V in [256,512),
+// applying the same BF16 rounding and FP16 clamp as the inline decode path.
+__global__ void nemochonk_decode_kv_fp8_paged_kernel(
+    const uint8_t* __restrict__ k_cache, const uint8_t* __restrict__ v_cache,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    uint16_t* __restrict__ decoded, const int32_t* __restrict__ block_table,
+    const int64_t* __restrict__ live_counts, int rows_limit, int block_shift,
+    int max_blocks) {
+  const int row = static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 6);
+  if (row >= rows_limit || row >= nemochonk_live_count(live_counts)) return;
+  const int chunk = threadIdx.x & 63;
+  uint16_t* dst = decoded + static_cast<int64_t>(row) * 512 + chunk * 8;
+  const int64_t phys = nemochonk_paged_row(block_table, row, block_shift, max_blocks);
+  if (phys < 0) {
+    *reinterpret_cast<nemo_attn_half8_t*>(dst) = nemo_attn_zero_half8();
+    return;
+  }
+  if (chunk < 32) {
+    const int blk = chunk >> 4;
+    const float scale = k_scales[phys * 2 + blk];
+    nemo_attn_e4m3x8_scaled_to_half(
+        k_cache + phys * 256 + chunk * 8, scale,
+        reinterpret_cast<nemo_attn_half_t*>(dst));
+  } else {
+    const int vchunk = chunk - 32;
+    const int blk = vchunk >> 4;
+    const float scale = v_scales[phys * 2 + blk];
+    nemo_attn_e4m3x8_scaled_to_half(
+        v_cache + phys * 256 + vchunk * 8, scale,
+        reinterpret_cast<nemo_attn_half_t*>(dst));
+  }
+}
+
+
+__device__ __forceinline__ nemo_attn_half16_t nemo_attn_load_rows_half16(
+    const nemo_attn_half_t* p, int ld) {
+  const uint4* r = reinterpret_cast<const uint4*>(
+      p + (static_cast<int>(threadIdx.x) & 15) * ld);
+  const uint4 lo = r[0];
+  const uint4 hi = r[1];
+  const uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  nemo_attn_half16_t out;
+  __builtin_memcpy(&out, raw, sizeof(out));
+  return out;
+}
+
+
+// Sparse MQA prefill attention, Bc=128 keys per iteration with eight waves.
+// Adapted from faf's dsa_mqa_prefill_wmma_kv8_v2_kernel
+// (kernels/attention_mqa.hip at 2.1.0/28882c0): Q@K^T loads K directly into
+// WMMA fragments with half-wave shuffle packing and register prefetch; P@V
+// uses 256B-contiguous V loads and a compact transposed LDS tile. FP16
+// operands match the decoded FP8 cache, so decoded and inline paths remain
+// bit-identical.
+template <bool Decoded>
+__global__ void __launch_bounds__(256)
+nemochonk_mqa_wmma_sparse_bc128_kernel(
+    const uint16_t* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    const int32_t* __restrict__ indices,
+    uint16_t* __restrict__ out,
+    int tokens,
+    int topk,
+    float scale,
+    const int32_t* __restrict__ block_table,
+    const int64_t* __restrict__ live_counts,
+    int block_shift,
+    int max_blocks,
+    const uint16_t* __restrict__ decoded) {
+  constexpr int kHeads = 16;
+  constexpr int kHeadDim = 256;
+  constexpr int kHeadStride = kHeadDim + 8;
+  constexpr int kBc = 128;
+  constexpr int kBcStride = kBc + 8;
+  constexpr int kSubJ = 32;
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= tokens) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int r_lane = lane & 15;
+  const int h_half = lane >> 4;
+  const int d_off_q = h_half * 8;
+  const int j_local = wid * 16 + r_lane;
+  const int k4 = lane & 3;
+  const int j4 = (lane >> 2) & 3;
+  const int half = lane >> 4;
+
+  __shared__ __align__(16) nemo_attn_half_t s_Q[kHeads][kHeadStride];
+  __shared__ __align__(16) nemo_attn_half_t s_P[kHeads][kBcStride];
+  __shared__ __align__(16) nemo_attn_half_t s_Vt[128][kSubJ + 8];
+  __shared__ int32_t s_key_idx[kBc];
+  __shared__ float s_m_wave[8][kHeads];
+  __shared__ float s_l_wave[8][kHeads];
+  __shared__ float s_m[kHeads];
+  __shared__ float s_l[kHeads];
+  __shared__ float s_rescale[kHeads];
+
+  const uint16_t* qrow = q + static_cast<int64_t>(t) * kHeads * kHeadDim;
+  for (int chunk = tid; chunk < kHeads * (kHeadDim / 8); chunk += 256) {
+    const int head = chunk / (kHeadDim / 8);
+    const int dim = (chunk - head * (kHeadDim / 8)) * 8;
+    *reinterpret_cast<nemo_attn_half8_t*>(&s_Q[head][dim]) =
+        nemo_attn_bf16x8_to_half8(qrow + head * kHeadDim + dim);
+  }
+  if (tid < kHeads) {
+    s_m[tid] = -INFINITY;
+    s_l[tid] = 0.0f;
+    s_rescale[tid] = 1.0f;
+  }
+  nemo_attn_f32x8_t O_acc[2];
+#pragma unroll
+  for (int dt = 0; dt < 2; ++dt) O_acc[dt] = nemo_attn_zero_f32x8();
+  const int live = nemochonk_live_count(live_counts);
+  const int32_t* irow = indices + static_cast<int64_t>(t) * topk;
+  __syncthreads();
+
+  for (int j0 = 0; j0 < topk; j0 += kBc) {
+    if (tid < kBc) {
+      const int idx = j0 + tid;
+      int row = -1;
+      if (idx < topk) {
+        const int raw = irow[idx];
+        if (raw >= 0 && raw < live) {
+          if constexpr (Decoded) {
+            row = raw;
+          } else {
+            row = static_cast<int>(nemochonk_paged_row(
+                block_table, raw, block_shift, max_blocks));
+          }
+        }
+      }
+      s_key_idx[tid] = row;
+    }
+    __syncthreads();
+
+    const int key_row = s_key_idx[j_local];
+    const bool key_valid = key_row >= 0;
+    auto load_k8 = [&](int dim) -> uint4 {
+      uint4 out_raw = make_uint4(0u, 0u, 0u, 0u);
+      if (!key_valid) return out_raw;
+      const int d = dim + d_off_q;
+      if constexpr (Decoded) {
+        return *reinterpret_cast<const uint4*>(
+            decoded + static_cast<int64_t>(key_row) * 512 + d);
+      } else {
+        const int blk = d >> 7;
+        const float ks = k_scales[static_cast<int64_t>(key_row) * 2 + blk];
+        nemo_attn_e4m3x8_scaled_to_half(
+            k_cache + static_cast<int64_t>(key_row) * kHeadDim + d,
+            ks, reinterpret_cast<nemo_attn_half_t*>(&out_raw));
+        return out_raw;
+      }
+    };
+    auto pack_k16 = [&](const uint4& mine) -> nemo_attn_half16_t {
+      uint4 peer;
+      peer.x = __shfl_xor(mine.x, 16, 32);
+      peer.y = __shfl_xor(mine.y, 16, 32);
+      peer.z = __shfl_xor(mine.z, 16, 32);
+      peer.w = __shfl_xor(mine.w, 16, 32);
+      const uint4 lo = h_half ? peer : mine;
+      const uint4 hi = h_half ? mine : peer;
+      const uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w,
+                               hi.x, hi.y, hi.z, hi.w};
+      nemo_attn_half16_t frag;
+      __builtin_memcpy(&frag, raw, sizeof(frag));
+      return frag;
+    };
+
+    nemo_attn_f32x8_t scores = nemo_attn_zero_f32x8();
+    {
+      uint4 k0 = load_k8(0);
+      uint4 k1 = load_k8(16);
+#pragma unroll
+      for (int k = 0; k < kHeadDim; k += 16) {
+        uint4 k_next = make_uint4(0u, 0u, 0u, 0u);
+        if (k + 32 < kHeadDim) k_next = load_k8(k + 32);
+        const nemo_attn_half16_t a =
+            nemo_attn_load_rows_half16(&s_Q[0][k], kHeadStride);
+        const nemo_attn_half16_t b = pack_k16(k0);
+        scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, scores);
+        k0 = k1;
+        k1 = k_next;
+      }
+    }
+
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      float sc = key_valid ? (scores[v] * scale) : -INFINITY;
+      scores[v] = sc;
+      float mx = sc;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+      }
+      if (r_lane == 0) s_m_wave[wid][2 * v + h_half] = mx;
+    }
+    __syncthreads();
+
+    if (tid < kHeads) {
+      const float m_old = s_m[tid];
+      float mx = m_old;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_m_wave[w][tid]);
+      s_rescale[tid] =
+          (m_old > -1e30f && mx > -1e30f) ? expf(m_old - mx) : 0.0f;
+      s_m[tid] = mx;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int row = 2 * v + h_half;
+      const float m_new = s_m[row];
+      const float p =
+          (key_valid && m_new > -1e30f) ? expf(scores[v] - m_new) : 0.0f;
+      s_P[row][j_local] = static_cast<nemo_attn_half_t>(p);
+      float sm = p;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        sm += __shfl_xor(sm, off, 32);
+      }
+      if (r_lane == 0) s_l_wave[wid][row] = sm;
+    }
+#pragma unroll
+    for (int dt = 0; dt < 2; ++dt) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        O_acc[dt][v] *= s_rescale[2 * v + h_half];
+      }
+    }
+    __syncthreads();
+
+    if (tid < kHeads) {
+      float ls = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) ls += s_l_wave[w][tid];
+      s_l[tid] = s_l[tid] * s_rescale[tid] + ls;
+    }
+
+    for (int j_sub = 0; j_sub < kBc; j_sub += kSubJ) {
+      const int j_key = j_sub + wid * 4 + k4;
+      const int v_row = s_key_idx[j_key];
+      const bool v_valid = v_row >= 0;
+      const int j_dst = wid * 4;
+      auto load_v = [&](int d_half, int d_iter) -> uint4 {
+        uint4 out_raw = make_uint4(0u, 0u, 0u, 0u);
+        if (!v_valid) return out_raw;
+        const int d0 = d_half * 128 + d_iter * 64 + j4 * 16 + half * 8;
+        if constexpr (Decoded) {
+          return *reinterpret_cast<const uint4*>(
+              decoded + static_cast<int64_t>(v_row) * 512 + 256 + d0);
+        } else {
+          const int blk = d0 >> 7;
+          const float vs = v_scales[static_cast<int64_t>(v_row) * 2 + blk];
+          nemo_attn_e4m3x8_scaled_to_half(
+              v_cache + static_cast<int64_t>(v_row) * kHeadDim + d0,
+              vs, reinterpret_cast<nemo_attn_half_t*>(&out_raw));
+          return out_raw;
+        }
+      };
+      auto store_vt = [&](int d_iter, const uint4& val) {
+        const uint32_t p0 = (k4 & 1) ? val.x : val.y;
+        const uint32_t p1 = (k4 & 1) ? val.z : val.w;
+        const uint32_t r0 = __shfl_xor(p0, 1, 32);
+        const uint32_t r1 = __shfl_xor(p1, 1, 32);
+        const uint32_t q_lo0 = (k4 & 1) ? r0 : val.x;
+        const uint32_t q_lo1 = (k4 & 1) ? val.y : r0;
+        const uint32_t q_hi0 = (k4 & 1) ? r1 : val.z;
+        const uint32_t q_hi1 = (k4 & 1) ? val.w : r1;
+        const uint32_t s0 = __shfl_xor((k4 & 2) ? q_lo0 : q_hi0, 2, 32);
+        const uint32_t s1 = __shfl_xor((k4 & 2) ? q_lo1 : q_hi1, 2, 32);
+        const uint32_t k0w = (k4 & 2) ? s0 : q_lo0;
+        const uint32_t k1w = (k4 & 2) ? s1 : q_lo1;
+        const uint32_t k2w = (k4 & 2) ? q_hi0 : s0;
+        const uint32_t k3w = (k4 & 2) ? q_hi1 : s1;
+        const uint2 row_even = make_uint2(
+            (k0w & 0xFFFFu) | (k1w << 16),
+            (k2w & 0xFFFFu) | (k3w << 16));
+        const uint2 row_odd = make_uint2(
+            (k0w >> 16) | (k1w & 0xFFFF0000u),
+            (k2w >> 16) | (k3w & 0xFFFF0000u));
+        const int d_row = (d_iter * 64 + j4 * 16 + half * 8) + k4 * 2;
+        *reinterpret_cast<uint2*>(&s_Vt[d_row + 0][j_dst]) = row_even;
+        *reinterpret_cast<uint2*>(&s_Vt[d_row + 1][j_dst]) = row_odd;
+      };
+      uint4 v_cur0 = load_v(0, 0);
+      uint4 v_cur1 = load_v(0, 1);
+#pragma unroll
+      for (int d_half = 0; d_half < 2; ++d_half) {
+        uint4 v_nxt0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 v_nxt1 = make_uint4(0u, 0u, 0u, 0u);
+        if (d_half == 0) {
+          v_nxt0 = load_v(1, 0);
+          v_nxt1 = load_v(1, 1);
+        }
+        store_vt(0, v_cur0);
+        store_vt(1, v_cur1);
+        __syncthreads();
+        const int vt_row = wid * 16;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const nemo_attn_half16_t a =
+              nemo_attn_load_rows_half16(&s_P[0][j_sub + c * 16], kBcStride);
+          const nemo_attn_half16_t b =
+              nemo_attn_load_rows_half16(&s_Vt[vt_row][c * 16], kSubJ + 8);
+          O_acc[d_half] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+              a, b, O_acc[d_half]);
+        }
+        __syncthreads();
+        v_cur0 = v_nxt0;
+        v_cur1 = v_nxt1;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int d_half = 0; d_half < 2; ++d_half) {
+    const int col = (d_half * 8 + wid) * 16 + r_lane;
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int row = 2 * v + h_half;
+      const float denom = s_l[row];
+      const float val = denom > 0.0f ? O_acc[d_half][v] / denom : 0.0f;
+      out[(static_cast<int64_t>(t) * kHeads + row) * kHeadDim + col] =
+          f32_to_bf16(val);
+    }
+  }
+}
+
+template <bool Decoded>
 __global__ void __launch_bounds__(128, 2)
 nemochonk_mqa_wmma_attention_fp8_paged_kernel(
     const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
     const float* k_scales, const float* v_scales, const int32_t* indices,
     uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
     int topk, float scale, int sparse, const int32_t* block_table,
-    const int64_t* live_counts, int block_shift, int max_blocks) {
+    const int64_t* live_counts, int block_shift, int max_blocks,
+    const uint16_t* decoded) {
   constexpr int kHeads = 16;
   constexpr int kHeadDim = 256;
   constexpr int kDimGroups = 4;
@@ -2680,8 +3273,8 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   __shared__ nemo_attn_half_t q_tile[kHeads][kStride];
   __shared__ nemo_attn_half_t k_tile[kKBatch][kStride];
   __shared__ nemo_attn_half_t v_tile[kKBatch][kStride];
-  __shared__ float partial_scores[kDimGroups][32][8];
-  __shared__ int64_t row_tile[kKBatch];
+  __shared__ float partial_scores[kDimGroups][32][12];
+  __shared__ int64_t row_tile[2][kKBatch];
 
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -2708,37 +3301,60 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   float running_max = -INFINITY;
   float running_sum = 0.0f;
 
-  for (int base = 0; base < total; base += kKBatch) {
-    if (tid < kKBatch) {
-      const int pos = base + tid;
-      int64_t row = -1;
-      if (sparse) {
-        if (pos < topk) {
-          const int idx = irow[pos];
+  const auto load_row = [&](int pos) -> int64_t {
+    int64_t row = -1;
+    if (sparse) {
+      if (pos < topk) {
+        const int idx = irow[pos];
+        if constexpr (Decoded) {
+          if (idx >= 0 && idx < live) row = idx;
+        } else {
           if (idx >= 0) {
             row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
           }
         }
-      } else if (pos < total) {
+      }
+    } else if (pos < total) {
+      if constexpr (Decoded) {
+        row = pos;
+      } else {
         row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
       }
-      row_tile[tid] = row;
     }
-    __syncthreads();
+    return row;
+  };
+  if (tid < kKBatch) row_tile[0][tid] = load_row(tid);
+  __syncthreads();
+  nemo_attn_half16_t q_frag[kDimTilesPerWave];
+#pragma unroll
+  for (int dt = 0; dt < kDimTilesPerWave; ++dt) {
+    const int tile = dim_group * kDimTilesPerWave + dt;
+    __builtin_memcpy(&q_frag[dt], &q_tile[lane_lo][tile * 16], sizeof(nemo_attn_half16_t));
+  }
+  int batch_idx = 0;
+  for (int base = 0; base < total; base += kKBatch, ++batch_idx) {
+    const int cur = batch_idx & 1;
+    if (tid < kKBatch) row_tile[cur ^ 1][tid] = load_row(base + kKBatch + tid);
 
     for (int chunk = tid; chunk < kKBatch * kChunksPerKey; chunk += kThreads) {
       const int key = chunk / kChunksPerKey;
       const int dim = (chunk - key * kChunksPerKey) * 8;
-      const int64_t row = row_tile[key];
+      const int64_t row = row_tile[cur][key];
       nemo_attn_half_t* kd = &k_tile[key][dim];
       nemo_attn_half_t* vd = &v_tile[key][dim];
       if (row >= 0) {
-        const int blk = dim >> 7;
-        const int64_t row_off = row * kHeadDim + dim;
-        const float ks = k_scales[row * 2 + blk];
-        const float vs = v_scales[row * 2 + blk];
-        nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
-        nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+        if constexpr (Decoded) {
+          const uint16_t* src = decoded + row * 512 + dim;
+          *reinterpret_cast<uint4*>(kd) = *reinterpret_cast<const uint4*>(src);
+          *reinterpret_cast<uint4*>(vd) = *reinterpret_cast<const uint4*>(src + 256);
+        } else {
+          const int blk = dim >> 7;
+          const int64_t row_off = row * kHeadDim + dim;
+          const float ks = k_scales[row * 2 + blk];
+          const float vs = v_scales[row * 2 + blk];
+          nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
+          nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+        }
       } else {
         *reinterpret_cast<nemo_attn_half8_t*>(kd) = nemo_attn_zero_half8();
         *reinterpret_cast<nemo_attn_half8_t*>(vd) = nemo_attn_zero_half8();
@@ -2752,27 +3368,32 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
       const int tile = dim_group * kDimTilesPerWave + dt;
       nemo_attn_half16_t k_frag;
       __builtin_memcpy(&k_frag, &k_tile[lane_lo][tile * 16], sizeof(k_frag));
-      nemo_attn_half16_t q_frag;
-      __builtin_memcpy(&q_frag, &q_tile[lane_lo][tile * 16], sizeof(q_frag));
-      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag, scores);
+      scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag[dt], scores);
     }
-    *reinterpret_cast<nemo_attn_f32x8_t*>(&partial_scores[dim_group][lane][0]) = scores;
+    *reinterpret_cast<float4*>(&partial_scores[dim_group][lane][0]) =
+        make_float4(scores[0], scores[1], scores[2], scores[3]);
+    *reinterpret_cast<float4*>(&partial_scores[dim_group][lane][4]) =
+        make_float4(scores[4], scores[5], scores[6], scores[7]);
     __syncthreads();
 
-    nemo_attn_f32x8_t total_scores = nemo_attn_zero_f32x8();
+    float4 total0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 total1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int g = 0; g < kDimGroups; ++g) {
-      const nemo_attn_f32x8_t other =
-          *reinterpret_cast<const nemo_attn_f32x8_t*>(&partial_scores[g][lane][0]);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) total_scores[e] += other[e];
+      const float4 o0 = *reinterpret_cast<const float4*>(&partial_scores[g][lane][0]);
+      const float4 o1 = *reinterpret_cast<const float4*>(&partial_scores[g][lane][4]);
+      total0.x += o0.x; total0.y += o0.y; total0.z += o0.z; total0.w += o0.w;
+      total1.x += o1.x; total1.y += o1.y; total1.z += o1.z; total1.w += o1.w;
     }
+    nemo_attn_f32x8_t total_scores = {
+        total0.x, total0.y, total0.z, total0.w,
+        total1.x, total1.y, total1.z, total1.w};
 
     float local_max = -INFINITY;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const int key = 2 * e + lane_hi;
-      const bool visible = row_tile[key] >= 0;
+      const bool visible = row_tile[cur][key] >= 0;
       const float s = visible ? total_scores[e] * scale : -INFINITY;
       total_scores[e] = s;
       local_max = fmaxf(local_max, s);
@@ -3294,9 +3915,10 @@ __global__ void nemochonk_concat_two_bf16_kernel(const uint16_t* a, const uint16
 // ---------------------------------------------------------------------------
 
 __device__ inline void warp_argmax(float& value, int& index) {
+#pragma unroll
   for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
-    const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
-    const int other_index = __shfl_xor_sync(0xffffffffffffffffULL, index, offset);
+    const float other = __shfl_xor(value, offset, NEMO_WAVE);
+    const int other_index = __shfl_xor(index, offset, NEMO_WAVE);
     if (other > value || (other == value && other_index < index)) {
       value = other;
       index = other_index;
@@ -3338,7 +3960,6 @@ __global__ void nemochonk_router_topk_kernel(const float* logits, const float* b
   __shared__ float scores[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float keys[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float partial[33];
-  __shared__ int32_t partial_idx[33];
   const float* lrow = logits + static_cast<int64_t>(t) * n_experts;
   if (scoring == 1) {
     float local_max = -INFINITY;
@@ -3370,33 +3991,47 @@ __global__ void nemochonk_router_topk_kernel(const float* logits, const float* b
     for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i];
   }
   __syncthreads();
-  int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
-  float* weight_row = weights + static_cast<int64_t>(t) * top_k;
-  float sum = 0.0f;
-  for (int k = 0; k < top_k; ++k) {
-    float best_key = -INFINITY;
-    int best = 0x7fffffff;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float key = keys[i];
-      if (key > best_key || (key == best_key && i < best)) {
-        best_key = key;
-        best = i;
+  if (tid < 32) {
+    constexpr int kMaxPerLane = (NEMO_ROUTER_MAX_EXPERTS + 31) / 32;
+    float local_keys[kMaxPerLane];
+#pragma unroll
+    for (int j = 0; j < kMaxPerLane; ++j) {
+      const int i = tid + j * 32;
+      local_keys[j] = i < n_experts ? keys[i] : -INFINITY;
+    }
+    int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
+    float* weight_row = weights + static_cast<int64_t>(t) * top_k;
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float best_key = -INFINITY;
+      int best = 0x7fffffff;
+#pragma unroll
+      for (int j = 0; j < kMaxPerLane; ++j) {
+        const int i = tid + j * 32;
+        const float key = local_keys[j];
+        if (i < n_experts && (key > best_key || (key == best_key && i < best))) {
+          best_key = key;
+          best = i;
+        }
+      }
+      warp_argmax(best_key, best);
+      int selected = best;
+      if (selected >= n_experts) selected = 0;
+      if (tid == 0) {
+        id_row[k] = selected;
+        const float score = scores[selected];
+        weight_row[k] = score;
+        sum += score;
+      }
+#pragma unroll
+      for (int j = 0; j < kMaxPerLane; ++j) {
+        if (tid + j * 32 == selected) local_keys[j] = -INFINITY;
       }
     }
-    block_argmax(best_key, best, partial, partial_idx);
     if (tid == 0) {
-      if (best >= n_experts) best = 0;
-      id_row[k] = best;
-      const float score = scores[best];
-      weight_row[k] = score;
-      sum += score;
-      keys[best] = -INFINITY;
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    for (int k = 0; k < top_k; ++k) {
-      weight_row[k] = (weight_row[k] / sum) * routed_scale;
+      for (int k = 0; k < top_k; ++k) {
+        weight_row[k] = (weight_row[k] / sum) * routed_scale;
+      }
     }
   }
 }
@@ -3411,19 +4046,16 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   const int t = blockIdx.z;
   const int lane = threadIdx.x & 31;
   const int expert = selected[static_cast<int64_t>(t) * top_k + slot];
-  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-  const uint8_t* wrow = w + base_row * (k / 2);
-  const uint8_t* srow = scale + base_row * (k / 32);
   const bool valid1 = row + 1 < n;
   float acc0, acc1;
   if (valid1) {
-    mxfp4_warp_dot_two_rows<true>(
-        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<true>(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   } else {
-    mxfp4_warp_dot_two_rows<false>(
-        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<false>(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   }
   const float total0 = warp_sum(acc0);
   if (lane == 0) {
@@ -3444,28 +4076,261 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   }
 }
 
-__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(const uint16_t* x, const uint8_t* w,
-                                                          const uint8_t* scale,
-                                                          const int32_t* selected,
-                                                          const float* weights, float* accum,
-                                                          int tokens, int top_k, int k, int n) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
+__global__ void nemochonk_mxfp4_grouped_relu2_1row_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, uint16_t* out, int tokens, int top_k, int k, int n,
+    float clamp_scale) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
   const int slot = blockIdx.y;
   const int t = blockIdx.z;
-  const int lane = threadIdx.x & 31;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
-  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-  const uint8_t* wrow = w + base_row * (k / 2);
-  const uint8_t* srow = scale + base_row * (k / 32);
-  float acc0, acc1;
-  mxfp4_warp_dot_two_rows<false>(
-      x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
-      srow, srow + (k / 32), k, lane, acc0, acc1);
-  const float total0 = warp_sum(acc0);
-  if (lane == 0) {
-    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total0);
+  float acc = 0.0f;
+  if (row < n) {
+    acc = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(t) * k, w, scale, expert, row, k, n, sub);
+  }
+  acc += __shfl_xor(acc, 1, 32);
+  acc += __shfl_xor(acc, 2, 32);
+  if (sub == 0 && row < n) {
+    const float rounded = bf16_round(acc);
+    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+    const float relu = clamped > 0.f ? clamped : 0.f;
+    out[static_cast<int64_t>(pair) * n + row] = f32_to_bf16(relu * relu);
+  }
+}
+
+// Deduplicated small-batch routed-expert kernels.  Each block handles one
+// first-occurrence pair for an expert, scans the pair table for the other
+// tokens routed to that expert, and reuses the decoded weight strip across
+// all of them.  This avoids a separate sort launch and keeps the per-pair
+// accumulation order identical to the grouped single-row path.
+template <int Rows>
+__device__ __forceinline__ void mxfp4_dedup_relu2_rows(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* pair_local_in, int top_k, int expert, int k, int n,
+    int row, int sub, bool active, uint16_t* out, float clamp_scale) {
+  int pair_local[Rows];
+  int token_local[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    pair_local[r] = pair_local_in[r];
+    token_local[r] = pair_local_in[r] / top_k;
+  }
+  const int strips = k >> 5;
+  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
+  float acc[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  constexpr int unroll = Rows == 1 ? 4 : 1;
+  if (active) {
+#pragma clang loop unroll_count(unroll)
+    for (int strip = 0; strip < strips; ++strip) {
+      const int64_t row_base = (expert_strip + strip) * n;
+      const uint32_t p = *reinterpret_cast<const uint32_t*>(
+          w + (row_base + row) * 16 + (sub << 2));
+      const float sc = e8m0_value(scale[row_base + row]);
+      const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+      const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+      const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+      const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+      const float w0 = e2m1_value(b0 & 0x0F);
+      const float w1 = e2m1_value(b0 >> 4);
+      const float w2 = e2m1_value(b1 & 0x0F);
+      const float w3 = e2m1_value(b1 >> 4);
+      const float w4 = e2m1_value(b2 & 0x0F);
+      const float w5 = e2m1_value(b2 >> 4);
+      const float w6 = e2m1_value(b3 & 0x0F);
+      const float w7 = e2m1_value(b3 >> 4);
+      const int c0 = (strip << 5) + (sub << 3);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(token_local[r]) * k + c0);
+        float block = 0.0f;
+        block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+        block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+        block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+        block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+        block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+        block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+        block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+        block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+        acc[r] = fmaf(sc, block, acc[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    float v = acc[r];
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    if (active && sub == 0) {
+      const float rounded = bf16_round(v);
+      const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+      const float relu = clamped > 0.f ? clamped : 0.f;
+      out[static_cast<int64_t>(pair_local[r]) * n + row] = f32_to_bf16(relu * relu);
+    }
+  }
+}
+
+template <int Rows>
+__device__ __forceinline__ void mxfp4_dedup_accum_rows(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* pair_local_in, const float* weights, int expert, int k,
+    int n, int row, int sub, bool active, float* accum) {
+  int pair_local[Rows];
+  float weight_local[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    pair_local[r] = pair_local_in[r];
+    weight_local[r] = weights[pair_local_in[r]];
+  }
+  const int strips = k >> 5;
+  const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
+  float acc[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+  constexpr int unroll = Rows == 1 ? 4 : 1;
+  if (active) {
+#pragma clang loop unroll_count(unroll)
+    for (int strip = 0; strip < strips; ++strip) {
+      const int64_t row_base = (expert_strip + strip) * n;
+      const uint32_t p = *reinterpret_cast<const uint32_t*>(
+          w + (row_base + row) * 16 + (sub << 2));
+      const float sc = e8m0_value(scale[row_base + row]);
+      const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+      const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+      const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+      const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+      const float w0 = e2m1_value(b0 & 0x0F);
+      const float w1 = e2m1_value(b0 >> 4);
+      const float w2 = e2m1_value(b1 & 0x0F);
+      const float w3 = e2m1_value(b1 >> 4);
+      const float w4 = e2m1_value(b2 & 0x0F);
+      const float w5 = e2m1_value(b2 >> 4);
+      const float w6 = e2m1_value(b3 & 0x0F);
+      const float w7 = e2m1_value(b3 >> 4);
+      const int c0 = (strip << 5) + (sub << 3);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(pair_local[r]) * k + c0);
+        float block = 0.0f;
+        block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+        block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+        block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+        block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+        block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+        block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+        block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+        block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+        acc[r] = fmaf(sc, block, acc[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    float v = acc[r];
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    if (active && sub == 0) {
+      accum[static_cast<int64_t>(pair_local[r]) * n + row] =
+          weight_local[r] * bf16_round(v);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_relu2_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, uint16_t* out, int pairs, int top_k, int k,
+    int n, float clamp_scale) {
+  const int c = blockIdx.y;
+  if (c >= pairs) return;
+  const int expert = selected[c];
+  for (int j = 0; j < c; ++j) {
+    if (selected[j] == expert) return;
+  }
+  int pair_local[8];
+  int rows = 0;
+  for (int j = 0; j < pairs; ++j) {
+    if (selected[j] == expert && rows < 8) pair_local[rows++] = j;
+  }
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
+  const bool active = row < n;
+  switch (rows) {
+    case 1: mxfp4_dedup_relu2_rows<1>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 2: mxfp4_dedup_relu2_rows<2>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 3: mxfp4_dedup_relu2_rows<3>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 4: mxfp4_dedup_relu2_rows<4>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 5: mxfp4_dedup_relu2_rows<5>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 6: mxfp4_dedup_relu2_rows<6>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 7: mxfp4_dedup_relu2_rows<7>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    case 8: mxfp4_dedup_relu2_rows<8>(x, w, scale, pair_local, top_k, expert, k, n, row, sub, active, out, clamp_scale); break;
+    default: break;
+  }
+}
+
+__global__ void __launch_bounds__(128) nemochonk_mxfp4_dedup_accum_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, const float* weights, float* accum, int pairs,
+    int k, int n) {
+  const int c = blockIdx.y;
+  if (c >= pairs) return;
+  const int expert = selected[c];
+  for (int j = 0; j < c; ++j) {
+    if (selected[j] == expert) return;
+  }
+  int pair_local[8];
+  int rows = 0;
+  for (int j = 0; j < pairs; ++j) {
+    if (selected[j] == expert && rows < 8) pair_local[rows++] = j;
+  }
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
+  const bool active = row < n;
+  switch (rows) {
+    case 1: mxfp4_dedup_accum_rows<1>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 2: mxfp4_dedup_accum_rows<2>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 3: mxfp4_dedup_accum_rows<3>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 4: mxfp4_dedup_accum_rows<4>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 5: mxfp4_dedup_accum_rows<5>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 6: mxfp4_dedup_accum_rows<6>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 7: mxfp4_dedup_accum_rows<7>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    case 8: mxfp4_dedup_accum_rows<8>(x, w, scale, pair_local, weights, expert, k, n, row, sub, active, accum); break;
+    default: break;
+  }
+}
+
+__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, const float* weights, float* accum,
+    int tokens, int top_k, int k, int n) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 32 + warp * 8 + (lane >> 2);
+  const int sub = lane & 3;
+  const int slot = blockIdx.y;
+  const int t = blockIdx.z;
+  const int pair = t * top_k + slot;
+  const int expert = selected[pair];
+  float acc = 0.0f;
+  if (row < n) {
+    acc = mxfp4_lane_row_dot_packed(
+        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, sub);
+  }
+  acc += __shfl_xor(acc, 1, 32);
+  acc += __shfl_xor(acc, 2, 32);
+  if (sub == 0 && row < n) {
+    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(acc);
   }
 }
 
@@ -3480,19 +4345,16 @@ __global__ void nemochonk_mxfp4_grouped_accum_kernel(const uint16_t* x, const ui
   const int lane = threadIdx.x & 31;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
-  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-  const uint8_t* wrow = w + base_row * (k / 2);
-  const uint8_t* srow = scale + base_row * (k / 32);
   const bool valid1 = row + 1 < n;
   float acc0, acc1;
   if (valid1) {
-    mxfp4_warp_dot_two_rows<true>(
-        x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<true>(
+        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   } else {
-    mxfp4_warp_dot_two_rows<false>(
-        x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
-        srow, srow + (k / 32), k, lane, acc0, acc1);
+    mxfp4_warp_dot_two_rows_packed<false>(
+        x + static_cast<int64_t>(pair) * k, w, scale, expert, row, k, n, lane,
+        acc0, acc1);
   }
   const float total0 = warp_sum(acc0);
   if (lane == 0) {
@@ -3572,8 +4434,7 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
   const bool active = row < n;
   const int worker = blockIdx.y;
   const int workers = gridDim.y;
-  const int half_bytes = k >> 1;
-  const int scale_row = k >> 5;
+  const int strips = k >> 5;
   const int num_chunks = chunk_count[0];
   for (int c = worker; c < num_chunks; c += workers) {
     const int expert = chunk_expert[c];
@@ -3581,9 +4442,7 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
     const int rows = chunk_rows[c];
     int tokens_local[NEMO_SORT_CHUNK_ROWS];
     for (int r = 0; r < rows; ++r) tokens_local[r] = sorted_tokens[start + r];
-    const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-    const uint8_t* wrow = active ? w + base_row * half_bytes : nullptr;
-    const uint8_t* srow = active ? scale + base_row * scale_row : nullptr;
+    const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
     float acc[NEMO_SORT_CHUNK_ROWS];
     for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
     for (int base = 0; base < k; base += 256) {
@@ -3602,9 +4461,12 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
       __syncthreads();
       const int col = base + (lane << 3);
       if (active && col + 8 <= k) {
-        const int byte_idx = (base >> 1) + (lane << 2);
-        const uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + byte_idx);
-        const float sc = e8m0_value(srow[col >> 5]);
+        const int strip = (base >> 5) + (lane >> 2);
+        const int byte_in_strip = (lane & 3) << 2;
+        const int64_t row_base = (expert_strip + strip) * n;
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(
+            w + (row_base + row) * 16 + byte_in_strip);
+        const float sc = e8m0_value(scale[row_base + row]);
         const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
         const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
         const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
@@ -3665,8 +4527,7 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
   const bool active = row < n;
   const int worker = blockIdx.y;
   const int workers = gridDim.y;
-  const int half_bytes = k >> 1;
-  const int scale_row = k >> 5;
+  const int strips = k >> 5;
   const int num_chunks = chunk_count[0];
   for (int c = worker; c < num_chunks; c += workers) {
     const int expert = chunk_expert[c];
@@ -3678,9 +4539,7 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
       orig_local[r] = sorted_orig[start + r];
       weight_local[r] = sorted_weights[start + r];
     }
-    const int64_t base_row = static_cast<int64_t>(expert) * n + row;
-    const uint8_t* wrow = active ? w + base_row * half_bytes : nullptr;
-    const uint8_t* srow = active ? scale + base_row * scale_row : nullptr;
+    const int64_t expert_strip = static_cast<int64_t>(expert) * strips;
     float acc[NEMO_SORT_CHUNK_ROWS];
     for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
     for (int base = 0; base < k; base += 256) {
@@ -3699,9 +4558,12 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
       __syncthreads();
       const int col = base + (lane << 3);
       if (active && col + 8 <= k) {
-        const int byte_idx = (base >> 1) + (lane << 2);
-        const uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + byte_idx);
-        const float sc = e8m0_value(srow[col >> 5]);
+        const int strip = (base >> 5) + (lane >> 2);
+        const int byte_in_strip = (lane & 3) << 2;
+        const int64_t row_base = (expert_strip + strip) * n;
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(
+            w + (row_base + row) * 16 + byte_in_strip);
+        const float sc = e8m0_value(scale[row_base + row]);
         const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
         const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
         const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
@@ -3743,43 +4605,391 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
 }
 
 
-// WMMA sorted-pair MXFP4 expert projections for multi-token prefill.
-// Each block stages up to a 64-row token chunk and 128 output columns,
-// decoding MXFP4 weights once per chunk into BF16 shared tiles and reusing
-// them across all rows of the chunk. Four waves each own 32 output columns
-// (two 16x16 WMMA tiles) and four 16-row row groups (eight accumulators per
-// lane), skipping row groups beyond the chunk's valid row count.
 typedef uint16_t nemo_bf16x16_t __attribute__((ext_vector_type(16)));
 typedef float nemo_f32x8_t __attribute__((ext_vector_type(8)));
 
-__device__ __forceinline__ void nemochonk_decode_mxfp4_block32(
-    const uint8_t* __restrict__ src,
-    const uint8_t* __restrict__ scale_row,
-    int scale_index,
-    uint16_t* __restrict__ dst) {
-  const float sc = e8m0_value(scale_row[scale_index]);
-  const uint4 raw = *reinterpret_cast<const uint4*>(src);
-  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+// ---------------------------------------------------------------------------
+// Grouped MXFP4 MoE prefill panels (P0-5)
+// ---------------------------------------------------------------------------
+// Adapted from Crucible's NemoChonk PanelBody/PackedW1/PackedW2
+// (Apache-2.0, engine/model/nemochonk/kernels/panel.h at v0.51.3/b8d0cec):
+// 128-output-column panels, double-buffered swizzled LDS stages, E2M1 -> BF16
+// bit-permutation tables, and a BF16 activation LUT.  The routing/task
+// layout stays hipEngine's sorted-pair arrays so the exact path and the
+// existing W8/BF16 decode paths are untouched.
+
+struct NemoPanelStage {
+  uint4 a[4][128];
+  uint4 b[4][128];
+};
+
+struct NemoPanelW1Stage {
+  uint4 a[4][128];
+  uint4 b[4][256];
+};
+
+struct NemoPanelW2Stage {
+  uint4 a[4][128];
+  uint4 b[4][384];
+};
+
+template <bool Accum>
+struct NemoPanelStageSelect;
+template <>
+struct NemoPanelStageSelect<false> { using type = NemoPanelW2Stage; };
+template <>
+struct NemoPanelStageSelect<true> { using type = NemoPanelW2Stage; };
+
+__device__ __forceinline__ void nemo_panel_sync() {
+  __syncthreads();
+}
+
+struct NemoBfTable {
+  uint32_t lo0, lo1, hi0, hi1;
+
+  __device__ __forceinline__ explicit NemoBfTable(unsigned e) {
+    lo0 = (e & 1u) ? 0xc0800000u : 0x40008000u;
+    lo1 = (e & 1u) ? 0xc0804000u : 0x4000c080u;
+    if (e < 2u) lo0 = e ? 0xc0804000u : 0x60402000u;
+    hi0 = (e >> 1) * 0x01010000u + ((e ? e - 1u : 0u) >> 1) * 256u;
+    hi1 = ((e + 1u) >> 1) * 0x0101u + ((e + 2u) >> 1) * 0x01010000u;
+  }
+
+  __device__ __forceinline__ static uint32_t Bytes(
+      uint32_t a, uint32_t b, uint32_t selectors) {
+    return __builtin_amdgcn_perm(b, a, selectors);
+  }
+
+  __device__ __forceinline__ void Unpack(
+      uint32_t word, uint32_t (&out)[4]) const {
+    const uint32_t even = word & 0x07070707u;
+    const uint32_t odd = (word >> 4) & 0x07070707u;
+    const uint32_t l = Bytes(lo0, lo1, even);
+    const uint32_t r = Bytes(lo0, lo1, odd);
+    const uint32_t h =
+        Bytes(hi0, hi1, even) | ((word << 4) & 0x80808080u);
+    const uint32_t s = Bytes(hi0, hi1, odd) | (word & 0x80808080u);
+    const uint32_t a = Bytes(l, h, 0x05010400u);
+    const uint32_t b = Bytes(r, s, 0x05010400u);
+    const uint32_t c = Bytes(l, h, 0x07030602u);
+    const uint32_t d = Bytes(r, s, 0x07030602u);
+    out[0] = Bytes(a, b, 0x05040100u);
+    out[1] = Bytes(a, b, 0x07060302u);
+    out[2] = Bytes(c, d, 0x05040100u);
+    out[3] = Bytes(c, d, 0x07060302u);
+  }
+};
+
+template <int Cols>
+__device__ __forceinline__ nemo_bf16x16_t nemo_panel_join(
+    const uint4 (&plane)[4][Cols], int row, int p) {
+  const uint4 pair[2] = {plane[p][row], plane[p + 1][row]};
+  nemo_bf16x16_t out;
+  __builtin_memcpy(&out, pair, sizeof(out));
+  return out;
+}
+
+template <int M>
+__device__ __forceinline__ void nemochonk_moe_panel_w1_body(
+    const uint16_t* __restrict__ routed_in,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_tokens,
+    const uint16_t* __restrict__ activation,
+    uint16_t* __restrict__ pair_hidden,
+    int32_t start,
+    int32_t rows,
+    int expert,
+    int k,
+    int n,
+    int slots,
+    NemoPanelW2Stage* stages) {
+  constexpr int groups = M / 16;
+  constexpr int loads = (M * 4 + 383) / 384;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int warp = t >> 5;
+  const int row_group = warp / 6;
+  const int col_group = warp - row_group * 6;
+  const int row_base = row_group * 64;
+  const int first = static_cast<int>(blockIdx.x) * 384;
+  const int c0 = col_group * 64 + (lane & 15);
+  const int col = first + t;
+  const int strips = k >> 5;
+  const int64_t strip_stride = static_cast<int64_t>(strips) * n;
+  const uint8_t* __restrict__ wbase =
+      w + static_cast<int64_t>(expert) * strip_stride * 16;
+  const uint8_t* __restrict__ sbase =
+      scale + static_cast<int64_t>(expert) * strip_stride;
+  const bool valid_col = col < n;
+  const uint16_t* src[loads];
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    const uint32_t word = words[w];
+  for (int i = 0; i < loads; ++i) {
+    const int r = (t + i * 384) >> 2;
+    const int rr = r < rows ? r : (rows - 1);
+    const int token = sorted_tokens[start + rr];
+    src[i] = routed_in + static_cast<int64_t>(token) * k + (t & 3) * 8;
+  }
+  nemo_f32x8_t acc[4][4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const uint32_t byte = (word >> (j * 8)) & 0xFFu;
-      dst[w * 8 + j * 2] = f32_to_bf16(e2m1_value(byte & 0x0Fu) * sc);
-      dst[w * 8 + j * 2 + 1] = f32_to_bf16(e2m1_value(byte >> 4) * sc);
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
+    }
+  }
+  auto load_w = [&](int j, uint32_t (&wr)[4]) {
+    if (valid_col) {
+      const int strip = j >> 5;
+      const uint8_t* p = wbase + (static_cast<int64_t>(strip) * n + col) * 16;
+      wr[0] = *reinterpret_cast<const uint32_t*>(p);
+      wr[1] = *reinterpret_cast<const uint32_t*>(p + 4);
+      wr[2] = *reinterpret_cast<const uint32_t*>(p + 8);
+      wr[3] = *reinterpret_cast<const uint32_t*>(p + 12);
+    } else {
+      wr[0] = wr[1] = wr[2] = wr[3] = 0u;
+    }
+  };
+  auto load_a = [&](int j, uint4 (&ar)[loads]) {
+#pragma unroll
+    for (int i = 0; i < loads; ++i) {
+      const int r = (t + i * 384) >> 2;
+      if (r < M) {
+        ar[i] = *reinterpret_cast<const uint4*>(src[i] + j);
+      } else {
+        ar[i] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  };
+  auto store_and_compute = [&](int j, uint32_t (&wr)[4], uint4 (&ar)[loads],
+                               bool prefetch) {
+    NemoPanelW2Stage& stage = stages[(j >> 5) & 1];
+    if (valid_col) {
+      const int strip = j >> 5;
+      const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        uint32_t v[4];
+        lut.Unpack(wr[p], v);
+        stage.b[p][t] = make_uint4(v[0], v[1], v[2], v[3]);
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        stage.b[p][t] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < loads; ++i) {
+      const int r = (t + i * 384) >> 2;
+      if (r < M) {
+        stage.a[t & 3][r] = ar[i];
+      }
+    }
+    if (prefetch && j + 32 < k) {
+      load_w(j + 32, wr);
+      load_a(j + 32, ar);
+    }
+    nemo_panel_sync();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      nemo_bf16x16_t bb[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        bb[h] = nemo_panel_join(stage.b, c0 + 16 * h, p);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (row_base + 16 * i >= M) continue;
+        const nemo_bf16x16_t a = nemo_panel_join(
+            stage.a, row_base + 16 * i + (lane & 15), p);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a, bb[h], acc[i][h]);
+        }
+      }
+    }
+  };
+  if constexpr (M <= 112) {
+    uint32_t wr[4];
+    uint4 ar[loads];
+    load_w(0, wr);
+    load_a(0, ar);
+#pragma unroll 2
+    for (int j = 0; j < k; j += 32) {
+      store_and_compute(j, wr, ar, true);
+    }
+  } else {
+    uint32_t wr[4];
+    uint4 ar[loads];
+#pragma unroll 2
+    for (int j = 0; j < k; j += 32) {
+      load_w(j, wr);
+      load_a(j, ar);
+      store_and_compute(j, wr, ar, false);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int r = row_base + 16 * i + 2 * e + (lane >> 4);
+      if (r >= rows) continue;
+      const int64_t out_pair = start + r;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int dst = first + c0 + 16 * h;
+        if (dst < n) {
+          const int strip = dst >> 6;
+          const int64_t offset =
+              (static_cast<int64_t>(strip) * slots + out_pair) * 64 +
+              (dst & 63);
+          const float total = acc[i][h][e];
+          pair_hidden[offset] = activation[f32_to_bf16(total)];
+        }
+      }
     }
   }
 }
 
-template <bool kAccum, int BK>
-__launch_bounds__(128, 2)
-__global__ void nemochonk_sorted_mxfp4_wmma_kernel(
+template <int M>
+__device__ __forceinline__ void nemochonk_moe_panel_w2_body(
+    const uint16_t* __restrict__ pair_hidden,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_orig,
+    const float* __restrict__ sorted_weights,
+    float* __restrict__ pair_accum,
+    int32_t start,
+    int32_t rows,
+    int expert,
+    int k,
+    int n,
+    int slots,
+    NemoPanelW2Stage* stages) {
+  constexpr int groups = M / 16;
+  constexpr int loads = (M * 4 + 383) / 384;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int warp = t >> 5;
+  const int row_group = warp / 6;
+  const int col_group = warp - row_group * 6;
+  const int row_base = row_group * 64;
+  const int first = static_cast<int>(blockIdx.x) * 384;
+  const int c0 = col_group * 64 + (lane & 15);
+  const int col = first + t;
+  const int strips = k >> 5;
+  const int64_t strip_stride = static_cast<int64_t>(strips) * n;
+  const uint8_t* __restrict__ wbase =
+      w + static_cast<int64_t>(expert) * strip_stride * 16;
+  const uint8_t* __restrict__ sbase =
+      scale + static_cast<int64_t>(expert) * strip_stride;
+  const bool valid_col = col < n;
+  int32_t row_index[loads];
+#pragma unroll
+  for (int i = 0; i < loads; ++i) {
+    const int r = (t + i * 384) >> 2;
+    row_index[i] = start + (r < rows ? r : (rows - 1));
+  }
+  nemo_f32x8_t acc[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
+    }
+  }
+#pragma unroll 2
+  for (int j = 0; j < k; j += 32) {
+    NemoPanelW2Stage& stage = stages[(j >> 5) & 1];
+    if (valid_col) {
+      const int strip = j >> 5;
+      const int64_t woff = (static_cast<int64_t>(strip) * n + col) * 16;
+      const uint32_t words[4] = {
+          *reinterpret_cast<const uint32_t*>(wbase + woff),
+          *reinterpret_cast<const uint32_t*>(wbase + woff + 4),
+          *reinterpret_cast<const uint32_t*>(wbase + woff + 8),
+          *reinterpret_cast<const uint32_t*>(wbase + woff + 12),
+      };
+      const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        uint32_t v[4];
+        lut.Unpack(words[p], v);
+        stage.b[p][t] = make_uint4(v[0], v[1], v[2], v[3]);
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        stage.b[p][t] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    const int strip = j >> 6;
+    const int in_strip = j & 63;
+#pragma unroll
+    for (int i = 0; i < loads; ++i) {
+      const int r = (t + i * 384) >> 2;
+      if (r < M) {
+        const int64_t offset =
+            (static_cast<int64_t>(strip) * slots + row_index[i]) * 64 +
+            in_strip + (t & 3) * 8;
+        stage.a[t & 3][r] =
+            *reinterpret_cast<const uint4*>(pair_hidden + offset);
+      }
+    }
+    nemo_panel_sync();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      nemo_bf16x16_t bb[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        bb[h] = nemo_panel_join(stage.b, c0 + 16 * h, p);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (row_base + 16 * i >= M) continue;
+        const nemo_bf16x16_t a = nemo_panel_join(
+            stage.a, row_base + 16 * i + (lane & 15), p);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a, bb[h], acc[i][h]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int r = row_base + 16 * i + 2 * e + (lane >> 4);
+      if (r >= rows) continue;
+      const int orig = sorted_orig[start + r];
+      const float weight = sorted_weights[start + r];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int dst = first + c0 + 16 * h;
+        if (dst < n) {
+          pair_accum[static_cast<int64_t>(orig) * n + dst] =
+              weight * bf16_round(acc[i][h][e]);
+        }
+      }
+    }
+  }
+}
+
+template <bool Accum, int Threads>
+__global__ void __launch_bounds__(Threads) nemochonk_moe_panel_kernel(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ scale,
     const int32_t* __restrict__ sorted_rows,
+    const int32_t* __restrict__ sorted_orig,
     const float* __restrict__ sorted_weights,
+    const uint16_t* __restrict__ activation,
     const int32_t* __restrict__ chunk_expert,
     const int32_t* __restrict__ chunk_start,
     const int32_t* __restrict__ chunk_rows,
@@ -3788,126 +4998,383 @@ __global__ void nemochonk_sorted_mxfp4_wmma_kernel(
     float* __restrict__ out_f32,
     int k,
     int n,
-    float clamp_scale) {
-  constexpr int kBN = 128;
-  constexpr int kRowTile = 16;
-  constexpr int kRowTiles = NEMO_WMMA_SORT_CHUNK_ROWS / kRowTile;
-  constexpr int kRows = kRowTiles * kRowTile;
-  constexpr int kStride = BK + 8;
-  constexpr int kVecPerRow = BK / 8;
-  __shared__ uint16_t sW[kBN][kStride];
-  __shared__ uint16_t sX[kRows][kStride];
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int lane_row = lane & 15;
-  const int col0 = static_cast<int>(blockIdx.x) * kBN;
-  const int worker = static_cast<int>(blockIdx.y);
-  const int workers = static_cast<int>(gridDim.y);
-  const int half_bytes = k >> 1;
-  const int scale_row = k >> 5;
-  const int num_chunks = chunk_count[0];
+    int slots) {
+  const int task = static_cast<int>(blockIdx.y);
+  if (task >= chunk_count[0]) return;
+  const int32_t rows = chunk_rows[task];
+  if (rows <= 0 || rows > 128) return;
+  const int32_t start = chunk_start[task];
+  const int expert = chunk_expert[task];
+  __shared__ typename NemoPanelStageSelect<Accum>::type stages[2];
+#define NEMO_PANEL_BODY(M)                                                     \
+  if constexpr (Accum) {                                                       \
+    nemochonk_moe_panel_w2_body<M>(                                            \
+        x, w, scale, sorted_orig, sorted_weights, out_f32,                     \
+        start, rows, expert, k, n, slots, stages);                             \
+  } else {                                                                     \
+    nemochonk_moe_panel_w1_body<M>(                                            \
+        x, w, scale, sorted_rows, activation, out_bf16,                        \
+        start, rows, expert, k, n, slots, stages);                             \
+  }
+  if (rows <= 16) { NEMO_PANEL_BODY(16); }
+  else if (rows <= 32) { NEMO_PANEL_BODY(32); }
+  else if (rows <= 48) { NEMO_PANEL_BODY(48); }
+  else if (rows <= 64) { NEMO_PANEL_BODY(64); }
+  else if (rows <= 80) { NEMO_PANEL_BODY(80); }
+  else if (rows <= 96) { NEMO_PANEL_BODY(96); }
+  else if (rows <= 112) { NEMO_PANEL_BODY(112); }
+  else { NEMO_PANEL_BODY(128); }
+#undef NEMO_PANEL_BODY
+}
 
-  for (int c = worker; c < num_chunks; c += workers) {
-    const int expert = chunk_expert[c];
-    const int start = chunk_start[c];
-    const int rows = chunk_rows[c];
-    if (rows <= 0) continue;
-    const int row_tiles = (rows + kRowTile - 1) / kRowTile;
-    const int padded_rows = row_tiles * kRowTile;
-    const int64_t base = static_cast<int64_t>(expert) * n;
-    nemo_f32x8_t acc[kRowTiles][2];
+// 128-column, 128-thread W1 panel variant (Crucible PanelBody geometry):
+// single 16 KiB LDS stage raises W1 to four blocks/CU. Keeps hipEngine's BF16
+// activation LUT and pair_hidden layout.
+struct NemoPanel128Stage {
+  uint4 a[4][128];
+  uint4 b[4][128];
+};
+
+template <int M>
+__device__ __forceinline__ void nemochonk_moe_panel128_w1_body(
+    const uint16_t* __restrict__ routed_in,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_tokens,
+    const uint16_t* __restrict__ activation,
+    uint16_t* __restrict__ pair_hidden,
+    int32_t start,
+    int32_t rows,
+    int expert,
+    int k,
+    int n,
+    int slots,
+    NemoPanel128Stage& stage) {
+  constexpr int groups = M / 16;
+  constexpr int loads = (M * 4 + 127) / 128;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int warp = t >> 5;
+  const int first = static_cast<int>(blockIdx.x) * 128;
+  const int c0 = warp * 32 + (lane & 15);
+  const int col = first + t;
+  const int strips = k >> 5;
+  const int64_t strip_stride = static_cast<int64_t>(strips) * n;
+  const uint8_t* __restrict__ wbase =
+      w + static_cast<int64_t>(expert) * strip_stride * 16;
+  const uint8_t* __restrict__ sbase =
+      scale + static_cast<int64_t>(expert) * strip_stride;
+  const bool valid_col = col < n;
+  const uint16_t* src[loads];
 #pragma unroll
-    for (int rt = 0; rt < kRowTiles; ++rt) {
+  for (int i = 0; i < loads; ++i) {
+    const int r = (t + i * 128) >> 2;
+    const int rr = r < rows ? r : (rows - 1);
+    const int token = sorted_tokens[start + rr];
+    src[i] = routed_in + static_cast<int64_t>(token) * k + (t & 3) * 8;
+  }
+  nemo_f32x8_t acc[groups][2];
 #pragma unroll
-      for (int j = 0; j < 2; ++j) {
+  for (int g = 0; g < groups; ++g) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) acc[rt][j][v] = 0.0f;
-      }
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) acc[g][h][v] = 0.0f;
     }
-    for (int k0 = 0; k0 < k; k0 += BK) {
-      __syncthreads();
-      const int col = col0 + tid;
-      if (col < n) {
-        const uint8_t* wrow = w + (base + col) * half_bytes + (k0 >> 1);
-        const uint8_t* srow = scale + (base + col) * scale_row;
+  }
+  for (int j = 0; j < k; j += 32) {
+    uint32_t wr[4];
+    if (valid_col) {
+      const int strip = j >> 5;
+      const uint8_t* p = wbase + (static_cast<int64_t>(strip) * n + col) * 16;
+      wr[0] = *reinterpret_cast<const uint32_t*>(p);
+      wr[1] = *reinterpret_cast<const uint32_t*>(p + 4);
+      wr[2] = *reinterpret_cast<const uint32_t*>(p + 8);
+      wr[3] = *reinterpret_cast<const uint32_t*>(p + 12);
+    } else {
+      wr[0] = wr[1] = wr[2] = wr[3] = 0u;
+    }
+    uint4 ar[loads];
 #pragma unroll
-        for (int blk = 0; blk < BK / 32; ++blk) {
-          nemochonk_decode_mxfp4_block32(
-              wrow + blk * 16, srow, (k0 >> 5) + blk, &sW[tid][blk * 32]);
-        }
+    for (int i = 0; i < loads; ++i) {
+      const int r = (t + i * 128) >> 2;
+      if (r < M) {
+        ar[i] = *reinterpret_cast<const uint4*>(src[i] + j);
       } else {
-#pragma unroll
-        for (int i = 0; i < BK; ++i) sW[tid][i] = 0;
+        ar[i] = make_uint4(0u, 0u, 0u, 0u);
       }
-      const int total_vecs = padded_rows * kVecPerRow;
-      for (int vidx = tid; vidx < total_vecs; vidx += 128) {
-        const int r = vidx / kVecPerRow;
-        const int kk = (vidx - r * kVecPerRow) * 8;
-        uint4 value = make_uint4(0u, 0u, 0u, 0u);
-        if (r < rows) {
-          int64_t row_index;
-          if constexpr (kAccum) {
-            row_index = start + r;
-          } else {
-            row_index = sorted_rows[start + r];
-          }
-          value = *reinterpret_cast<const uint4*>(x + row_index * k + k0 + kk);
-        }
-        *reinterpret_cast<uint4*>(&sX[r][kk]) = value;
+    }
+    if (j) nemo_panel_sync();
+    if (valid_col) {
+      const int strip = j >> 5;
+      const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        uint32_t v[4];
+        lut.Unpack(wr[p], v);
+        stage.b[p][t] = make_uint4(v[0], v[1], v[2], v[3]);
       }
-      __syncthreads();
+    } else {
 #pragma unroll
-      for (int kk = 0; kk < BK / 16; ++kk) {
-        nemo_bf16x16_t a_frag[2];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const int a_col = warp * 32 + j * 16 + lane_row;
-          __builtin_memcpy(&a_frag[j], &sW[a_col][kk * 16], sizeof(nemo_bf16x16_t));
-        }
-#pragma unroll
-        for (int rt = 0; rt < kRowTiles; ++rt) {
-          if (rt < row_tiles) {
-            nemo_bf16x16_t b_frag;
-            __builtin_memcpy(
-                &b_frag, &sX[rt * kRowTile + lane_row][kk * 16], sizeof(nemo_bf16x16_t));
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-              acc[rt][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-                  a_frag[j], b_frag, acc[rt][j]);
-            }
-          }
-        }
+      for (int p = 0; p < 4; ++p) {
+        stage.b[p][t] = make_uint4(0u, 0u, 0u, 0u);
       }
     }
 #pragma unroll
-    for (int rt = 0; rt < kRowTiles; ++rt) {
-      if (rt >= row_tiles) continue;
-      const int row = rt * kRowTile + lane_row;
-      if (row >= rows) continue;
+    for (int i = 0; i < loads; ++i) {
+      const int r = (t + i * 128) >> 2;
+      if (r < M) stage.a[t & 3][r] = ar[i];
+    }
+    nemo_panel_sync();
 #pragma unroll
-      for (int j = 0; j < 2; ++j) {
+    for (int p = 0; p < 4; p += 2) {
+      const nemo_bf16x16_t b0 = nemo_panel_join(stage.b, c0, p);
+      const nemo_bf16x16_t b1 = nemo_panel_join(stage.b, c0 + 16, p);
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-          const int out_col = col0 + warp * 32 + j * 16 + v * 2 + (lane >> 4);
-          if (out_col < n) {
-            const float total = acc[rt][j][v];
-            if constexpr (kAccum) {
-              const int orig = sorted_rows[start + row];
-              out_f32[static_cast<int64_t>(orig) * n + out_col] =
-                  sorted_weights[start + row] * bf16_round(total);
-            } else {
-              const float rounded = bf16_round(total);
-              const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-              const float relu = clamped > 0.f ? clamped : 0.f;
-              out_bf16[static_cast<int64_t>(start + row) * n + out_col] =
-                  f32_to_bf16(relu * relu);
-            }
-          }
+      for (int g = 0; g < groups; ++g) {
+        const nemo_bf16x16_t a =
+            nemo_panel_join(stage.a, 16 * g + (lane & 15), p);
+        acc[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            a, b0, acc[g][0]);
+        acc[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            a, b1, acc[g][1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < groups; ++g) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int r = 16 * g + 2 * e + (lane >> 4);
+      if (r >= rows) continue;
+      const int64_t out_pair = start + r;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int dst = first + c0 + 16 * h;
+        if (dst < n) {
+          const int strip = dst >> 6;
+          const int64_t offset =
+              (static_cast<int64_t>(strip) * slots + out_pair) * 64 +
+              (dst & 63);
+          pair_hidden[offset] = activation[f32_to_bf16(acc[g][h][e])];
         }
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(128) nemochonk_moe_panel128_w1_kernel(
+    const uint16_t* __restrict__ routed_in,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_tokens,
+    const uint16_t* __restrict__ activation,
+    const int32_t* __restrict__ chunk_expert,
+    const int32_t* __restrict__ chunk_start,
+    const int32_t* __restrict__ chunk_rows,
+    const int32_t* __restrict__ chunk_count,
+    uint16_t* __restrict__ pair_hidden,
+    int k,
+    int n,
+    int slots) {
+  const int task = static_cast<int>(blockIdx.y);
+  if (task >= chunk_count[0]) return;
+  const int32_t rows = chunk_rows[task];
+  if (rows <= 0 || rows > 128) return;
+  const int32_t start = chunk_start[task];
+  const int expert = chunk_expert[task];
+  __shared__ NemoPanel128Stage stage;
+#define NEMO_PANEL128_W1_BODY(M)                                               \
+  nemochonk_moe_panel128_w1_body<M>(                                           \
+      routed_in, w, scale, sorted_tokens, activation, pair_hidden,             \
+      start, rows, expert, k, n, slots, stage);
+  if (rows <= 16) { NEMO_PANEL128_W1_BODY(16); }
+  else if (rows <= 32) { NEMO_PANEL128_W1_BODY(32); }
+  else if (rows <= 48) { NEMO_PANEL128_W1_BODY(48); }
+  else if (rows <= 64) { NEMO_PANEL128_W1_BODY(64); }
+  else if (rows <= 80) { NEMO_PANEL128_W1_BODY(80); }
+  else if (rows <= 96) { NEMO_PANEL128_W1_BODY(96); }
+  else if (rows <= 112) { NEMO_PANEL128_W1_BODY(112); }
+  else { NEMO_PANEL128_W1_BODY(128); }
+#undef NEMO_PANEL128_W1_BODY
+}
+
+__global__ void nemochonk_init_activation_table_kernel(
+    uint16_t* __restrict__ table, float clamp_scale) {
+  const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= 65536) return;
+  const float x = bf16_to_f32(static_cast<uint16_t>(i));
+  const float clamped = clamp_scale * tanhf(x / clamp_scale);
+  const float relu = clamped > 0.0f ? clamped : 0.0f;
+  table[i] = f32_to_bf16(relu * relu);
+}
+
+extern "C" int hipengine_nemochonk_init_activation_table(
+    uint16_t* table, float clamp_scale, hipStream_t stream) {
+  if (!table || !(clamp_scale > 0.0f)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  nemochonk_init_activation_table_kernel<<<256, 256, 0, stream>>>(
+      table, clamp_scale);
+  return static_cast<int>(hipGetLastError());
+}
+
+// Repack an MXFP4 expert bank from row-major [expert][row][strip][16B]
+// into strip-major [expert][strip][row][16B] for coalesced panel loads.
+__global__ void nemochonk_repack_mxfp4_w_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int count,
+    int n,
+    int strips) {
+  __shared__ uint4 tile[32][33];
+  const int tid = threadIdx.x;
+  const int col0 = static_cast<int>(blockIdx.x) * 32;
+  const int strip0 = static_cast<int>(blockIdx.y) * 32;
+  const int expert = static_cast<int>(blockIdx.z);
+  const int64_t expert_base = static_cast<int64_t>(expert) * n * strips;
+  for (int idx = tid; idx < 32 * 32; idx += 256) {
+    const int c = idx >> 5;
+    const int s = idx & 31;
+    const int col = col0 + c;
+    const int strip = strip0 + s;
+    uint4 value = make_uint4(0u, 0u, 0u, 0u);
+    if (col < n && strip < strips) {
+      value = *reinterpret_cast<const uint4*>(
+          src + (expert_base + static_cast<int64_t>(col) * strips + strip) * 16);
+    }
+    tile[c][s] = value;
+  }
+  __syncthreads();
+  for (int idx = tid; idx < 32 * 32; idx += 256) {
+    const int s = idx >> 5;
+    const int c = idx & 31;
+    const int col = col0 + c;
+    const int strip = strip0 + s;
+    if (col < n && strip < strips) {
+      *reinterpret_cast<uint4*>(
+          dst + (expert_base + static_cast<int64_t>(strip) * n + col) * 16) =
+          tile[c][s];
+    }
+  }
+}
+
+__global__ void nemochonk_repack_mxfp4_s_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int count,
+    int n,
+    int strips) {
+  __shared__ uint8_t tile[32][33];
+  const int tid = threadIdx.x;
+  const int col0 = static_cast<int>(blockIdx.x) * 32;
+  const int strip0 = static_cast<int>(blockIdx.y) * 32;
+  const int expert = static_cast<int>(blockIdx.z);
+  const int64_t expert_base = static_cast<int64_t>(expert) * n * strips;
+  for (int idx = tid; idx < 32 * 32; idx += 256) {
+    const int c = idx >> 5;
+    const int s = idx & 31;
+    const int col = col0 + c;
+    const int strip = strip0 + s;
+    uint8_t value = 0;
+    if (col < n && strip < strips) {
+      value = src[expert_base + static_cast<int64_t>(col) * strips + strip];
+    }
+    tile[c][s] = value;
+  }
+  __syncthreads();
+  for (int idx = tid; idx < 32 * 32; idx += 256) {
+    const int s = idx >> 5;
+    const int c = idx & 31;
+    const int col = col0 + c;
+    const int strip = strip0 + s;
+    if (col < n && strip < strips) {
+      dst[expert_base + static_cast<int64_t>(strip) * n + col] = tile[c][s];
+    }
+  }
+}
+
+extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
+    const uint8_t* w_src,
+    const uint8_t* s_src,
+    uint8_t* w_dst,
+    uint8_t* s_dst,
+    int count,
+    int n,
+    int k,
+    hipStream_t stream) {
+  if (!w_src || !s_src || !w_dst || !s_dst || count <= 0 || n <= 0 || k <= 0 ||
+      (k & 31) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int strips = k >> 5;
+  const dim3 grid(static_cast<unsigned>((n + 31) / 32),
+                  static_cast<unsigned>((strips + 31) / 32),
+                  static_cast<unsigned>(count));
+  nemochonk_repack_mxfp4_w_kernel<<<grid, 256, 0, stream>>>(
+      w_src, w_dst, count, n, strips);
+  nemochonk_repack_mxfp4_s_kernel<<<grid, 256, 0, stream>>>(
+      s_src, s_dst, count, n, strips);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_relu2(
+    const uint16_t* routed_in,
+    const uint8_t* w,
+    const uint8_t* scale,
+    const int32_t* sorted_tokens,
+    const int32_t* chunk_expert,
+    const int32_t* chunk_start,
+    const int32_t* chunk_rows,
+    const int32_t* chunk_count,
+    const uint16_t* activation,
+    uint16_t* pair_hidden,
+    int k,
+    int n,
+    int slots,
+    int max_chunks,
+    hipStream_t stream) {
+  if (!routed_in || !w || !scale || !sorted_tokens || !chunk_expert ||
+      !chunk_start || !chunk_rows || !chunk_count || !activation ||
+      !pair_hidden || k <= 0 || n <= 0 || max_chunks <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(static_cast<unsigned>((n + 127) / 128),
+                  static_cast<unsigned>(max_chunks), 1);
+  nemochonk_moe_panel128_w1_kernel<<<grid, 128, 0, stream>>>(
+      routed_in, w, scale, sorted_tokens, activation, chunk_expert,
+      chunk_start, chunk_rows, chunk_count, pair_hidden, k, n, slots);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_accum(
+    const uint16_t* pair_hidden,
+    const uint8_t* w,
+    const uint8_t* scale,
+    const int32_t* sorted_orig,
+    const float* sorted_weights,
+    const int32_t* chunk_expert,
+    const int32_t* chunk_start,
+    const int32_t* chunk_rows,
+    const int32_t* chunk_count,
+    float* pair_accum,
+    int k,
+    int n,
+    int slots,
+    int max_chunks,
+    hipStream_t stream) {
+  if (!pair_hidden || !w || !scale || !sorted_orig || !sorted_weights ||
+      !chunk_expert || !chunk_start || !chunk_rows || !chunk_count ||
+      !pair_accum || k <= 0 || n <= 0 || max_chunks <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(static_cast<unsigned>((n + 383) / 384),
+                  static_cast<unsigned>(max_chunks), 1);
+  nemochonk_moe_panel_kernel<true, 384><<<grid, 384, 0, stream>>>(
+      pair_hidden, w, scale, nullptr, sorted_orig, sorted_weights, nullptr,
+      chunk_expert, chunk_start, chunk_rows, chunk_count, nullptr,
+      pair_accum, k, n, slots);
+  return static_cast<int>(hipGetLastError());
 }
 
 __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, uint16_t* out,
@@ -3924,66 +5391,139 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
   }
 }
 
+__global__ void nemochonk_grouped_reduce_rms_norm_bf16_kernel(
+    const float* accum, const float* weight, uint16_t* out, int tokens, int top_k,
+    int width, float eps) {
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float partial[33];
+  const int64_t base = static_cast<int64_t>(t) * top_k * width;
+  float vals[4];
+  int slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    float sum = 0.0f;
+    for (int s = 0; s < top_k; ++s) {
+      sum += accum[base + static_cast<int64_t>(s) * width + d];
+    }
+    vals[slot] = bf16_to_f32(f32_to_bf16(sum));
+  }
+  float square_sum = 0.0f;
+  slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    const float v = vals[slot];
+    square_sum += v * v;
+  }
+  const float variance = block_sum(square_sum, partial) / static_cast<float>(width);
+  const float inv = rsqrtf(variance + eps);
+  uint16_t* orow = out + static_cast<int64_t>(t) * width;
+  slot = 0;
+  for (int d = tid; d < width; d += blockDim.x, ++slot) {
+    orow[d] = f32_to_bf16(vals[slot] * inv * weight[d]);
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // Exact greedy LM-head screening
 // ---------------------------------------------------------------------------
-// The coarse table approximates the BF16 output head with per-row signed Q8
-// codes and scales.  A residual radius bounds the difference from the BF16
-// head; every candidate whose upper bound cannot beat an exact seed score is
-// skipped.  Survivors are rescored with the same 256-thread FMA and LDS
-// reduction order as dense_gemv_bf16_f32_out, so the selected token matches
-// the full BF16 head exactly.
-__global__ void nemochonk_screen_pack_kernel(
+// The coarse table approximates the BF16 output head with G32 signed Q5
+// codes (per-32 BF16 scales) and a residual radius bounds the difference
+// from the BF16 head; every candidate whose upper bound cannot beat an exact
+// seed score is skipped.  Survivors are rescored with the same 256-thread
+// FMA and LDS reduction order as dense_gemv_bf16_f32_out, so the selected
+// token matches the full BF16 head exactly.
+__global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
     const uint16_t* __restrict__ weight,
     uint8_t* __restrict__ codes,
-    float* __restrict__ scales,
+    uint16_t* __restrict__ scales,
     float* __restrict__ radius,
     int vocab,
     int hidden) {
   const int row = blockIdx.x;
   if (row >= vocab) return;
   const int tid = threadIdx.x;
+  const int group = tid >> 2;
+  const int chunk = tid & 3;
+  const int groups = hidden >> 5;
   const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
-  uint8_t* crow = codes + static_cast<size_t>(row) * hidden;
-  __shared__ float sval[256];
+  uint8_t* row_codes = codes + static_cast<size_t>(row) * (hidden * 5 / 8);
   float peak = 0.0f;
-  for (int k = tid; k < hidden; k += 256) {
-    peak = fmaxf(peak, fabsf(bf16_to_f32(wrow[k])));
+  if (group < groups) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(
+        wrow + group * 32 + chunk * 8);
+    const uint16_t words[8] = {
+        static_cast<uint16_t>(raw.x),
+        static_cast<uint16_t>(raw.x >> 16),
+        static_cast<uint16_t>(raw.y),
+        static_cast<uint16_t>(raw.y >> 16),
+        static_cast<uint16_t>(raw.z),
+        static_cast<uint16_t>(raw.z >> 16),
+        static_cast<uint16_t>(raw.w),
+        static_cast<uint16_t>(raw.w >> 16),
+    };
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      peak = fmaxf(peak, fabsf(bf16_to_f32(words[j])));
+    }
   }
-  sval[tid] = peak;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
-    __syncthreads();
-  }
-  const float scale = sval[0] > 0.0f ? sval[0] / 127.0f : 0.0f;
+  peak = fmaxf(peak, __shfl_xor(peak, 1, 32));
+  peak = fmaxf(peak, __shfl_xor(peak, 2, 32));
+  const uint16_t scale_bits = group < groups ? f32_to_bf16(peak / 15.0f) : 0;
+  const float scale = bf16_to_f32(scale_bits);
   float ee = 0.0f;
   float ww = 0.0f;
-  for (int k = tid; k < hidden; k += 256) {
-    const float w = bf16_to_f32(wrow[k]);
-    const int q = scale != 0.0f
-        ? static_cast<int>(fminf(127.0f, fmaxf(-127.0f, rintf(w / scale))))
-        : 0;
-    crow[k] = static_cast<uint8_t>(q & 255);
-    const float dq = static_cast<float>(q) * scale;
-    const float err = w - dq;
-    ee += err * err;
-    ww += w * w;
+  if (group < groups) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(
+        wrow + group * 32 + chunk * 8);
+    const uint16_t words[8] = {
+        static_cast<uint16_t>(raw.x),
+        static_cast<uint16_t>(raw.x >> 16),
+        static_cast<uint16_t>(raw.y),
+        static_cast<uint16_t>(raw.y >> 16),
+        static_cast<uint16_t>(raw.z),
+        static_cast<uint16_t>(raw.z >> 16),
+        static_cast<uint16_t>(raw.w),
+        static_cast<uint16_t>(raw.w >> 16),
+    };
+    uint32_t low = 0;
+    uint32_t high = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float w = bf16_to_f32(words[j]);
+      const int q = scale != 0.0f
+          ? static_cast<int>(fminf(15.0f, fmaxf(-15.0f, rintf(w / scale))))
+          : 0;
+      const uint32_t code = static_cast<uint32_t>(q) & 31u;
+      low |= (code & 15u) << (4 * j);
+      high |= ((code >> 4) & 1u) << j;
+      const float dq = static_cast<float>(q) * scale;
+      const float err = w - dq;
+      ee += err * err;
+      ww += w * w;
+    }
+    uint8_t* group_codes = row_codes + group * 20;
+    *reinterpret_cast<uint32_t*>(group_codes + chunk * 4) = low;
+    group_codes[16 + chunk] = static_cast<uint8_t>(high);
+    if (chunk == 0) {
+      scales[static_cast<size_t>(row) * groups + group] = scale_bits;
+    }
   }
+  __shared__ float sval[512];
+  __shared__ float swe[512];
   sval[tid] = ee;
-  __shared__ float swe[256];
   swe[tid] = ww;
   __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
+  for (int s = 256; s > 0; s >>= 1) {
     if (tid < s) {
-      sval[tid] += sval[tid + s];
-      swe[tid] += swe[tid + s];
+      const int other = tid + s;
+      if (other < 384) {
+        sval[tid] += sval[other];
+        swe[tid] += swe[other];
+      }
     }
     __syncthreads();
   }
   if (tid == 0) {
-    scales[row] = scale;
     const float te = sval[0];
     const float tw = swe[0];
     radius[row] = (!isfinite(te) || !isfinite(tw))
@@ -3992,73 +5532,133 @@ __global__ void nemochonk_screen_pack_kernel(
   }
 }
 
-template <int Rows>
+template <int Rows, int V>
 __global__ void nemochonk_screen_coarse_kernel(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ codes,
-    const float* __restrict__ scales,
+    const uint16_t* __restrict__ scales,
     float* __restrict__ coarse,
     int rows,
     int hidden,
     int vocab) {
-  const int v = blockIdx.x;
-  if (v >= vocab) return;
+  const int v0 = blockIdx.x * V;
+  if (v0 >= vocab) return;
   const int tid = threadIdx.x;
   const int row_base = blockIdx.y * Rows;
-  const uint8_t* crow = codes + static_cast<size_t>(v) * hidden;
-  const float scale = scales[v];
-  float acc[Rows];
+  const int groups = hidden >> 5;
+  const size_t row_bytes = static_cast<size_t>(hidden) * 5 / 8;
+  const uint8_t* crow[V];
+  const uint16_t* srow[V];
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-  const int vec_stride = 256 * 8;
+  for (int vv = 0; vv < V; ++vv) {
+    const int v = v0 + vv;
+    if (v < vocab) {
+      crow[vv] = codes + static_cast<size_t>(v) * row_bytes;
+      srow[vv] = scales + static_cast<size_t>(v) * groups;
+    } else {
+      crow[vv] = nullptr;
+      srow[vv] = nullptr;
+    }
+  }
+  float acc[Rows][V];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) acc[r][vv] = 0.0f;
+  }
+  const int vec_stride = 128 * 8;
   const int main_end = (hidden / vec_stride) * vec_stride;
   for (int k = tid * 8; k < main_end; k += vec_stride) {
-    uint64_t packed = 0;
-    __builtin_memcpy(&packed, crow + k, sizeof(packed));
-    float wv[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int q = static_cast<int>(
-          static_cast<int8_t>((packed >> (j * 8)) & 255u));
-      wv[j] = static_cast<float>(q) * scale;
-    }
+    uint16_t xv[Rows][8];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
       const uint16_t* xp =
           x + static_cast<size_t>(row_base + r) * hidden + k;
-      uint16_t xv[8];
-      __builtin_memcpy(xv, xp, sizeof(xv));
+      __builtin_memcpy(xv[r], xp, sizeof(xv[r]));
+    }
+    const int g = k >> 5;
+    const int chunk = (k >> 3) & 3;
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) {
+      if (crow[vv] == nullptr) continue;
+      const uint8_t* group_codes = crow[vv] + g * 20;
+      const uint32_t low =
+          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
+      const uint32_t high = group_codes[16 + chunk];
+      const float sc = bf16_to_f32(srow[vv][g]);
+      float wv[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        acc[r] = fmaf(bf16_to_f32(xv[j]), wv[j], acc[r]);
+        const unsigned code =
+            ((low >> (4 * j)) & 15u) | (((high >> j) & 1u) << 4);
+        const int val = static_cast<int>(code ^ 16u) - 16;
+        wv[j] = static_cast<float>(val) * sc;
+      }
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[r][vv] = fmaf(bf16_to_f32(xv[r][j]), wv[j], acc[r][vv]);
+        }
       }
     }
   }
-  for (int k = main_end + tid; k < hidden; k += 256) {
-    const float wv = static_cast<float>(
-        static_cast<int8_t>(crow[k])) * scale;
+  for (int k = main_end + tid; k < hidden; k += 128) {
+    uint16_t xv[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-      const uint16_t* xp =
-          x + static_cast<size_t>(row_base + r) * hidden + k;
-      acc[r] = fmaf(bf16_to_f32(xp[0]), wv, acc[r]);
+      xv[r] = x[static_cast<size_t>(row_base + r) * hidden + k];
+    }
+    const int g = k >> 5;
+    const int chunk = (k >> 3) & 3;
+    const int elem = k & 7;
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) {
+      if (crow[vv] == nullptr) continue;
+      const uint8_t* group_codes = crow[vv] + g * 20;
+      const uint32_t low =
+          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
+      const uint32_t high = group_codes[16 + chunk];
+      const unsigned code =
+          ((low >> (4 * elem)) & 15u) | (((high >> elem) & 1u) << 4);
+      const int val = static_cast<int>(code ^ 16u) - 16;
+      const float wv = static_cast<float>(val) * bf16_to_f32(srow[vv][g]);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        acc[r][vv] = fmaf(bf16_to_f32(xv[r]), wv, acc[r][vv]);
+      }
     }
   }
-  __shared__ float sdata[Rows][256];
+  __shared__ float sdata[Rows][V][128];
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) sdata[r][tid] = acc[r];
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int vv = 0; vv < V; ++vv) sdata[r][vv][tid] = acc[r][vv];
+  }
   __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
+  for (int s = 64; s > 0; s >>= 1) {
     if (tid < s) {
 #pragma unroll
-      for (int r = 0; r < Rows; ++r) sdata[r][tid] += sdata[r][tid + s];
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int vv = 0; vv < V; ++vv) {
+          sdata[r][vv][tid] += sdata[r][vv][tid + s];
+        }
+      }
     }
     __syncthreads();
   }
   if (tid == 0) {
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-      coarse[static_cast<size_t>(row_base + r) * vocab + v] = sdata[r][0];
+#pragma unroll
+      for (int vv = 0; vv < V; ++vv) {
+        const int v = v0 + vv;
+        if (v < vocab) {
+          coarse[static_cast<size_t>(row_base + r) * vocab + v] =
+              sdata[r][vv][0];
+        }
+      }
     }
   }
 }
@@ -4213,7 +5813,7 @@ __global__ void nemochonk_screen_rescore_kernel(
     int vocab) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
-  __shared__ float sdata[256];
+  __shared__ float sdata[1024];
   __shared__ int count;
   const float peak = cutoff[row * 2];
   const float norm = cutoff[row * 2 + 1];
@@ -4224,7 +5824,7 @@ __global__ void nemochonk_screen_rescore_kernel(
   int32_t* srow = survivors + static_cast<size_t>(row) * vocab;
   if (tid == 0) count = 0;
   __syncthreads();
-  for (int id = tid; id < vocab; id += 256) {
+  for (int id = tid; id < vocab; id += 1024) {
     const double upper =
         static_cast<double>(crow[id]) +
         static_cast<double>(norm) * static_cast<double>(radius[id]);
@@ -4239,7 +5839,7 @@ __global__ void nemochonk_screen_rescore_kernel(
     const int sid = srow[j];
     const uint16_t* wp = weight + static_cast<size_t>(sid) * hidden;
     float acc = 0.0f;
-    const int vec_stride = 256 * 8;
+    const int vec_stride = 1024 * 8;
     const int main_end = (hidden / vec_stride) * vec_stride;
     for (int k = tid * 8; k < main_end; k += vec_stride) {
 #pragma unroll
@@ -4247,12 +5847,12 @@ __global__ void nemochonk_screen_rescore_kernel(
         acc = fmaf(bf16_to_f32(xp[k + q]), bf16_to_f32(wp[k + q]), acc);
       }
     }
-    for (int k = main_end + tid; k < hidden; k += 256) {
+    for (int k = main_end + tid; k < hidden; k += 1024) {
       acc = fmaf(bf16_to_f32(xp[k]), bf16_to_f32(wp[k]), acc);
     }
     sdata[tid] = acc;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
+    for (int s = 512; s > 0; s >>= 1) {
       if (tid < s) sdata[tid] += sdata[tid + s];
       __syncthreads();
     }
@@ -4272,21 +5872,21 @@ __global__ void nemochonk_screen_rescore_kernel(
 }
 
 extern "C" int hipengine_nemochonk_lm_head_screen_pack(
-    const uint16_t* weight, uint8_t* codes, float* scales, float* radius,
+    const uint16_t* weight, uint8_t* codes, uint16_t* scales, float* radius,
     int vocab, int hidden, hipStream_t stream) {
   if (vocab <= 0 || hidden <= 0 || (hidden % 32) != 0 || weight == nullptr ||
       codes == nullptr || scales == nullptr || radius == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(nemochonk_screen_pack_kernel,
-                     dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0,
+                     dim3(static_cast<unsigned>(vocab)), dim3(384), 0,
                      stream, weight, codes, scales, radius, vocab, hidden);
   return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
     const uint16_t* x, const uint16_t* weight, const uint8_t* codes,
-    const float* scales, const float* radius, float* coarse,
+    const uint16_t* scales, const float* radius, float* coarse,
     float* seed_scores, int32_t* seed_ids, float* cutoff,
     int32_t* seed_best, int32_t* survivors, int32_t* out_ids,
     float* out_values, int rows, int hidden, int vocab, hipStream_t stream) {
@@ -4300,9 +5900,9 @@ extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
   const int shards = vocab < 64 ? vocab : 64;
 #define NEMO_SCREEN_COARSE(R)                                                  \
   hipLaunchKernelGGL(                                                          \
-      (nemochonk_screen_coarse_kernel<R>),                                     \
-      dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0, stream, x,      \
-      codes, scales, coarse, rows, hidden, vocab)
+      (nemochonk_screen_coarse_kernel<R, 4>),                                  \
+      dim3(static_cast<unsigned>((vocab + 3) / 4)), dim3(128), 0,              \
+      stream, x, codes, scales, coarse, rows, hidden, vocab)
   switch (rows) {
     case 1: NEMO_SCREEN_COARSE(1); break;
     case 2: NEMO_SCREEN_COARSE(2); break;
@@ -4331,7 +5931,7 @@ extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
   if (status != hipSuccess) return static_cast<int>(status);
   hipLaunchKernelGGL(
       nemochonk_screen_rescore_kernel, dim3(static_cast<unsigned>(rows)),
-      dim3(NEMO_BLOCK), 0, stream, x, weight, radius, coarse, cutoff, seed_best,
+      dim3(1024), 0, stream, x, weight, radius, coarse, cutoff, seed_best,
       survivors, out_ids, out_values, rows, hidden, vocab);
   return static_cast<int>(hipGetLastError());
 }
@@ -4371,11 +5971,13 @@ extern "C" int hipengine_nemochonk_rms_norm_bf16(const uint16_t* x, const float*
 
 extern "C" int hipengine_nemochonk_group_rms_norm_gated_bf16(const uint16_t* x, const uint16_t* gate,
                                                              const float* weight, uint16_t* out, int rows,
-                                                             int heads, int head_dim, float eps,
-                                                             hipStream_t stream) {
-  if (rows <= 0 || heads <= 0 || head_dim <= 0) return static_cast<int>(hipErrorInvalidValue);
+                                                             int heads, int head_dim, int gate_stride,
+                                                             float eps, hipStream_t stream) {
+  if (rows <= 0 || heads <= 0 || head_dim <= 0 || gate_stride < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
   NEMO_LAUNCH_1D(nemochonk_group_rms_norm_gated_bf16_kernel, rows * heads, 64, x, gate, weight, out, rows, heads,
-                 head_dim, eps);
+                 head_dim, gate_stride, eps);
 }
 
 extern "C" int hipengine_nemochonk_layer_norm_bf16(const uint16_t* x, const float* weight, const float* bias,
@@ -4422,7 +6024,7 @@ extern "C" int hipengine_nemochonk_wide_write_bf16(
       return static_cast<int>(hipErrorInvalidValue);
     }
   }
-  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, NEMO_BLOCK, streams, update, extra_update,
+  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, 1024, streams, update, extra_update,
                  write_logit, retention_logit, max_forget, out, rows, hidden, stream_count,
                  has_extra, next_read_logit, next_norm_weight, next_normed,
                  next_shortcut_logit, next_shortcut_norm_weight, next_shortcut_normed, eps);
@@ -4483,9 +6085,24 @@ extern "C" int hipengine_nemochonk_gdp_conv_bf16(const uint16_t* mixed, const ui
       mixed_stride < conv_dim) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  const int chunk_tokens = 256;
+  const int chunks = (tokens + chunk_tokens - 1) / chunk_tokens;
+  if (kernel_size == 4 && history_snapshots == nullptr &&
+      (conv_dim % 4) == 0 && (mixed_stride % 4) == 0) {
+    const int blocks = (conv_dim / 4 + NEMO_BLOCK - 1) / NEMO_BLOCK;
+    hipLaunchKernelGGL(nemochonk_gdp_conv_vec4_bf16_kernel,
+                       dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(chunks), 1),
+                       dim3(NEMO_BLOCK, 1, 1), 0, stream, mixed, conv_weight, history, out,
+                       tokens, conv_dim, mixed_stride, chunk_tokens);
+    return static_cast<int>(hipGetLastError());
+  }
   const int blocks = (conv_dim + NEMO_BLOCK - 1) / NEMO_BLOCK;
-  NEMO_LAUNCH_1D(nemochonk_gdp_conv_bf16_kernel, blocks, NEMO_BLOCK, mixed, conv_weight, history, out, tokens,
-                 conv_dim, kernel_size, mixed_stride, history_snapshots, snapshot_tokens);
+  hipLaunchKernelGGL(nemochonk_gdp_conv_bf16_kernel,
+                     dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(chunks), 1),
+                     dim3(NEMO_BLOCK, 1, 1), 0, stream, mixed, conv_weight, history, out, tokens,
+                     conv_dim, kernel_size, mixed_stride, history_snapshots, snapshot_tokens,
+                     chunk_tokens);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_gdp_recurrence_bf16(
@@ -4517,11 +6134,11 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (qk_dim == 128 && householder >= 1 && householder <= 6) {
-    const int gy = (v_dim + 31) / 32;
+    const int gy = (v_dim + 15) / 16;
 #define NEMO_LAUNCH_GDP_ROWSPLIT(H)                                                \
   do {                                                                             \
     hipLaunchKernelGGL(                                                            \
-        (nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel<H>),                \
+        (nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel<H, 8>),             \
         dim3(static_cast<unsigned>(v_heads), static_cast<unsigned>(gy)),           \
         dim3(128), 0, stream, convolved, decay_logits, beta_logits, a_log,         \
         dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, decay_stride,         \
@@ -5036,6 +6653,15 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
   } else if (start_pos + tokens > NEMO_MAX_KEYS) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  if (sparse) {
+    dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    dim3 block(256, 1, 1);
+    hipLaunchKernelGGL((nemochonk_mqa_wmma_sparse_bc128_kernel<false>),
+                       grid, block, 0, stream, q, k_cache, v_cache, k_scales,
+                       v_scales, indices, out, tokens, topk, scale, block_table,
+                       live_counts, block_shift, max_blocks, nullptr);
+    return static_cast<int>(hipGetLastError());
+  }
   if (!sparse && tokens >= 32) {
     dim3 grid(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
     dim3 block(512, 1, 1);
@@ -5046,12 +6672,64 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
   } else {
     dim3 grid(static_cast<unsigned>(tokens), 1, 1);
     dim3 block(128, 1, 1);
-    hipLaunchKernelGGL(nemochonk_mqa_wmma_attention_fp8_paged_kernel, grid, block,
-                       0, stream, q, k_cache, v_cache, k_scales, v_scales,
-                       indices, out, tokens, start_pos, num_heads, head_dim,
-                       topk, scale, sparse, block_table, live_counts,
-                       block_shift, max_blocks);
+    hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<false>),
+                       grid, block, 0, stream, q, k_cache, v_cache, k_scales,
+                       v_scales, indices, out, tokens, start_pos, num_heads,
+                       head_dim, topk, scale, sparse, block_table, live_counts,
+                       block_shift, max_blocks, nullptr);
   }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_decode_kv_fp8_paged(
+    const uint8_t* k_cache, const uint8_t* v_cache, const float* k_scales,
+    const float* v_scales, uint16_t* decoded, const int32_t* block_table,
+    const int64_t* live_counts, int rows_limit, int block_shift, int max_blocks,
+    hipStream_t stream) {
+  if (rows_limit <= 0) return 0;
+  if (!k_cache || !v_cache || !k_scales || !v_scales || !decoded ||
+      !block_table || !live_counts || block_shift < 0 || block_shift > 30 ||
+      max_blocks <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int blocks = (rows_limit + 1) / 2;
+  nemochonk_decode_kv_fp8_paged_kernel<<<blocks, 128, 0, stream>>>(
+      k_cache, v_cache, k_scales, v_scales, decoded, block_table, live_counts,
+      rows_limit, block_shift, max_blocks);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_mqa_wmma_attention_decoded_paged(
+    const uint16_t* q, const uint16_t* decoded, const int32_t* indices,
+    uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
+    int topk, float scale, int sparse, const int64_t* live_counts,
+    hipStream_t stream) {
+  if (tokens <= 0 || start_pos < 0 || num_heads != 16 || head_dim != 256 ||
+      topk < 0 || topk > NEMO_MAX_KEYS || q == nullptr || decoded == nullptr ||
+      out == nullptr || live_counts == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (sparse) {
+    if (indices == nullptr || topk <= 0) return static_cast<int>(hipErrorInvalidValue);
+  } else if (start_pos + tokens > NEMO_MAX_KEYS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (sparse) {
+    const dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    const dim3 block(256, 1, 1);
+    hipLaunchKernelGGL((nemochonk_mqa_wmma_sparse_bc128_kernel<true>),
+                       grid, block, 0, stream, q, nullptr, nullptr, nullptr,
+                       nullptr, indices, out, tokens, topk, scale, nullptr,
+                       live_counts, 0, 0, decoded);
+    return static_cast<int>(hipGetLastError());
+  }
+  const dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+  const dim3 block(128, 1, 1);
+  hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<true>),
+                     grid, block, 0, stream, q, nullptr, nullptr, nullptr,
+                     nullptr, indices, out, tokens, start_pos, num_heads,
+                     head_dim, topk, scale, sparse, nullptr, live_counts, 0, 0,
+                     decoded);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -5143,8 +6821,8 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_relu2(const uint16_t* x, const 
       out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_kernel, (n + 7) / 8, top_k, tokens, 128, x, w, scale,
-                 selected, out, tokens, top_k, k, n, clamp_scale);
+  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_relu2_1row_kernel, (n + 31) / 32, top_k, tokens, 128,
+                 x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale);
 }
 
 extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const uint8_t* w,
@@ -5156,13 +6834,40 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
       weights == nullptr || accum == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if (tokens == 1) {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 3) / 4, top_k, tokens, 128, x, w,
-                   scale, selected, weights, accum, tokens, top_k, k, n);
-  } else {
-    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w,
-                   scale, selected, weights, accum, tokens, top_k, k, n);
+  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 31) / 32, top_k, tokens, 128, x,
+                 w, scale, selected, weights, accum, tokens, top_k, k, n);
+}
+
+extern "C" int hipengine_nemochonk_mxfp4_dedup_relu2(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, uint16_t* out, int pairs, int top_k, int k,
+    int n, float clamp_scale, hipStream_t stream) {
+  if (pairs <= 0 || top_k <= 0 || k <= 0 || n <= 0 || (k % 32) != 0 ||
+      x == nullptr || w == nullptr || scale == nullptr || selected == nullptr ||
+      out == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
   }
+  dim3 grid(static_cast<unsigned>((n + 31) / 32),
+            static_cast<unsigned>(pairs), 1);
+  nemochonk_mxfp4_dedup_relu2_kernel<<<grid, 128, 0, stream>>>(
+      x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_mxfp4_dedup_accum(
+    const uint16_t* x, const uint8_t* w, const uint8_t* scale,
+    const int32_t* selected, const float* weights, float* accum, int pairs,
+    int k, int n, hipStream_t stream) {
+  if (pairs <= 0 || k <= 0 || n <= 0 || (k % 32) != 0 || x == nullptr ||
+      w == nullptr || scale == nullptr || selected == nullptr ||
+      weights == nullptr || accum == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid(static_cast<unsigned>((n + 31) / 32),
+            static_cast<unsigned>(pairs), 1);
+  nemochonk_mxfp4_dedup_accum_kernel<<<grid, 128, 0, stream>>>(
+      x, w, scale, selected, weights, accum, pairs, k, n);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
@@ -5171,7 +6876,7 @@ extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
     int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
     int32_t* chunk_rows, int32_t* chunk_count, int chunk_rows_max, hipStream_t stream) {
   if (pairs <= 0 || n_experts <= 0 || n_experts > NEMO_SORT_MAX_EXPERTS || top_k <= 0 ||
-      chunk_rows_max <= 0 || chunk_rows_max > NEMO_WMMA_SORT_CHUNK_ROWS ||
+      chunk_rows_max <= 0 || chunk_rows_max > 128 ||
       selected == nullptr || weights == nullptr || expert_offsets == nullptr ||
       sorted_tokens == nullptr || sorted_weights == nullptr || sorted_orig == nullptr ||
       chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
@@ -5223,58 +6928,6 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_accum(
   return static_cast<int>(hipGetLastError());
 }
 
-extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_relu2(
-    const uint16_t* routed_in, const uint8_t* w, const uint8_t* scale,
-    const int32_t* sorted_tokens, const int32_t* chunk_expert,
-    const int32_t* chunk_start, const int32_t* chunk_rows,
-    const int32_t* chunk_count, uint16_t* pair_hidden, int k, int n,
-    float clamp_scale, hipStream_t stream) {
-  if (k <= 0 || n <= 0 || (k % 32) != 0 || routed_in == nullptr || w == nullptr ||
-      scale == nullptr || sorted_tokens == nullptr || chunk_expert == nullptr ||
-      chunk_start == nullptr || chunk_rows == nullptr || chunk_count == nullptr ||
-      pair_hidden == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  dim3 grid((n + 127) / 128, 16, 1);
-  dim3 block(128, 1, 1);
-  if ((k % 64) == 0) {
-    nemochonk_sorted_mxfp4_wmma_kernel<false, 64><<<grid, block, 0, stream>>>(
-        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
-        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
-  } else {
-    nemochonk_sorted_mxfp4_wmma_kernel<false, 32><<<grid, block, 0, stream>>>(
-        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
-        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
-  }
-  return static_cast<int>(hipGetLastError());
-}
-
-extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_accum(
-    const uint16_t* pair_hidden, const uint8_t* w, const uint8_t* scale,
-    const int32_t* sorted_orig, const float* sorted_weights,
-    const int32_t* chunk_expert, const int32_t* chunk_start,
-    const int32_t* chunk_rows, const int32_t* chunk_count,
-    float* pair_accum, int k, int n, hipStream_t stream) {
-  if (k <= 0 || n <= 0 || (k % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
-      scale == nullptr || sorted_orig == nullptr || sorted_weights == nullptr ||
-      chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
-      chunk_count == nullptr || pair_accum == nullptr) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  dim3 grid((n + 127) / 128, 64, 1);
-  dim3 block(128, 1, 1);
-  if ((k % 64) == 0) {
-    nemochonk_sorted_mxfp4_wmma_kernel<true, 64><<<grid, block, 0, stream>>>(
-        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
-        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
-  } else {
-    nemochonk_sorted_mxfp4_wmma_kernel<true, 32><<<grid, block, 0, stream>>>(
-        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
-        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
-  }
-  return static_cast<int>(hipGetLastError());
-}
-
 extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum, uint16_t* out,
                                                                int tokens, int top_k, int width,
                                                                hipStream_t stream) {
@@ -5283,4 +6936,15 @@ extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum
   }
   NEMO_LAUNCH_1D(nemochonk_grouped_reduce_f32_to_bf16_kernel, tokens, NEMO_BLOCK, accum, out, tokens,
                  top_k, width);
+}
+
+extern "C" int hipengine_nemochonk_grouped_reduce_rms_norm_bf16(
+    const float* accum, const float* weight, uint16_t* out, int tokens, int top_k,
+    int width, float eps, hipStream_t stream) {
+  if (tokens <= 0 || top_k <= 0 || width <= 0 || width > NEMO_BLOCK * 4 ||
+      accum == nullptr || weight == nullptr || out == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  NEMO_LAUNCH_1D(nemochonk_grouped_reduce_rms_norm_bf16_kernel, tokens, NEMO_BLOCK,
+                 accum, weight, out, tokens, top_k, width, eps);
 }

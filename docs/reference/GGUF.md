@@ -23,6 +23,32 @@ shard even when drafting and image input are disabled.
 - **Dense Llama:** use the [safetensors loader](../MODELS.md#dense-llama-checkpoints),
   not a GGUF selected by family name alone.
 
+## Qwen3.6-35B-A3B with MTP
+
+For multi-token prediction (MTP), download the full model from
+[unsloth/Qwen3.6-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF).
+The [ordinary repository](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF)
+uses **the same filename** for `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` without the
+NextN draft block. Keep the downloads in separate directories.
+
+```bash
+hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  --revision 5bc3e238d916f48a861bac2f8a1990a0e9b7e98d \
+  --local-dir ./models/Qwen3.6-35B-A3B-MTP-GGUF
+```
+
+Pass this file as the **target** to `LLM(model=...)` or `hipengine serve --model`,
+not as `--draft-model`. It includes the draft weights. For the pinned version,
+check the file size or SHA-256 if you already have a copy:
+
+| Repository | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `-MTP-GGUF` | 22,663,387,424 | `0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b` |
+| `-GGUF` (ordinary) | 22,134,528,992 | `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61` |
+
+On Strix Halo, [request MTP explicitly](../MTP-SERVING.md). Automatic mode
+uses ordinary decoding even when the file includes the draft weights.
+
 ## Original GGUF intake and native-quant plan
 
 The design notes below describe the early Qwen implementation, not the

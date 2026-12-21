@@ -1126,7 +1126,38 @@ def _check_launch(runtime: HipRuntime, err: int) -> None:
         runtime.check(int(err))
 
 
+def _selected_gemv_linear_adapter(fn):
+    """Adapt an IQ selected GEMV to the 9-positional selected-linear ABI."""
+
+    def linear(
+        x_ptr, selected_ptr, qweight_ptr, out_ptr,
+        x_rows, rows, num_experts, in_features, out_features,
+        *, stream=0, library=None, runtime=None,
+    ):
+        fn(
+            x_ptr, selected_ptr, qweight_ptr, out_ptr,
+            x_rows=x_rows, rows=rows, num_experts=num_experts,
+            in_features=in_features, out_features=out_features,
+            stream=stream, library=library, runtime=runtime,
+        )
+
+    return linear
+
+
 def register_gguf_iq_gemv_kernels(*, replace: bool = True) -> None:
+    for quant, fn in (
+        ("gguf_iq2_xs", gguf_iq2_xs_selected_gemv_bf16_bf16_out),
+        ("gguf_iq3_xxs", gguf_iq3_xxs_selected_gemv_bf16_bf16_out),
+        ("gguf_iq4_xs", gguf_iq4_xs_selected_gemv_bf16_bf16_out),
+    ):
+        register(
+            KernelKey(
+                "hip_gfx1100", "linear", quant,
+                "selected_gemv_bf16_bf16_out",
+            ),
+            _selected_gemv_linear_adapter(fn),
+            replace=replace,
+        )
     for quant, variant, fn in (
         (
             "gguf_iq2_xs",

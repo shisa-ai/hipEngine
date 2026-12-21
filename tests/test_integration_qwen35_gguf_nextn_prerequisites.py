@@ -217,6 +217,25 @@ def test_direct_hot_vocab_shape_checks_precede_payload(monkeypatch, tmp_path, ba
     assert calls == []
 
 
+def test_auto_hot_vocab_falls_back_for_nonplanar_moe_head(monkeypatch, tmp_path):
+    reader = _write_nextn(tmp_path / "moe-auto.gguf", vocab=64)
+    hot_path = _hot_map(tmp_path / "hot.json", reader, size=16)
+    monkeypatch.setattr(
+        nextn,
+        "default_gguf_hot_vocab_path",
+        lambda info, artifact_preset_key=None: hot_path,
+    )
+    allocations = _cpu_uploads(monkeypatch)
+    resident = nextn.materialize_qwen35_gguf_nextn_weights(
+        reader, hot_vocab_path="auto",
+    )
+    assert resident.hot_vocab is None
+    assert resident.fallback("lm_head").spec.layout == weights.LAYOUT_GGUF_Q6_K_T16
+    assert not any(".mtp_hot_vocab" in allocation.name for allocation in allocations)
+    resident.free()
+    assert all(allocation.frees == 1 for allocation in allocations)
+
+
 @pytest.mark.parametrize("upload_failure", [False, True])
 def test_hot_vocab_uses_resolved_borrowed_planar_head_and_keeps_cleanup(
     monkeypatch, tmp_path, upload_failure,

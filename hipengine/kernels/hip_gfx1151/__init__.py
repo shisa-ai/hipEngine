@@ -2180,6 +2180,20 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         qwen4_router_logits_f32_k2048_e256_vector_dpp_exact,
     )
 
+    from hipengine.kernels.hip_gfx1100.linear_attn.gdn import paro_gdn_prefill_rowsplit_segments_fp16
+
+    from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+        qwen35_flash_prefill_wmma_bf16_token_major,
+    )
+
+    flash_key = KernelKey(_capability("BACKEND"), "full_attn_prefill", "w4_paro", "flash_bf16_token_major")
+    if replace or not is_registered(flash_key):
+        register(flash_key, qwen35_flash_prefill_wmma_bf16_token_major, replace=replace)
+
+    paro_key = KernelKey(_capability("BACKEND"), "gdn_prefill_recurrent", "w4_paro", "fp16_rowsplit_segments")
+    if replace or not is_registered(paro_key):
+        register(paro_key, paro_gdn_prefill_rowsplit_segments_fp16, replace=replace)
+
     router_key = KernelKey(_capability("BACKEND"), "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
     if replace or not is_registered(router_key):
         register(router_key, qwen4_router_logits_f32_k2048_e256_vector_dpp_exact, replace=replace)
@@ -2584,9 +2598,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
         QSA_ORDERED_C1_VARIANT,
         QSA_ORDERED_DENSE_C1_VARIANT,
+        QSA_ORDERED_ROWS_VARIANT,
+        QSA_SPLIT_VARIANT,
         qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32,
         qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32,
         qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32,
+        qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32,
+        qwen4_exp_qsa_split_sparse_f32,
     )
     quad_single_exp_key = KernelKey(
         _capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
@@ -2599,6 +2617,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     dense_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)
     if replace or not is_registered(dense_c1_key):
         register(dense_c1_key, qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32, replace=replace)
+    ordered_rows_key = KernelKey(
+        _capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_ROWS_VARIANT)
+    if replace or not is_registered(ordered_rows_key):
+        register(ordered_rows_key, qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32, replace=replace)
+    split_key = KernelKey(
+        _capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_SPLIT_VARIANT)
+    if replace or not is_registered(split_key):
+        register(split_key, qwen4_exp_qsa_split_sparse_f32, replace=replace)
     dpp_key = KernelKey(
         _capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
         "qwen4exp_gdn_tiled16_dpp_prefill",

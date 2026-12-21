@@ -20,6 +20,7 @@ from hipengine.dispatch import (
     resolve_paged_kv_write,
 )
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kernels.registry import resolve
 from hipengine.kernels.hip_gfx1100.attention import (
     aotriton_attn_fwd_v3_compact_varlen,
     aotriton_gate_mul_bf16_to_fp16,
@@ -2862,7 +2863,8 @@ class Qwen35ParoDecodeState:
                 raise ValueError("AOTriton query BF16 output must match full-attention query shape")
         prefix = f"layers.{self.layer_weights.layer_id}.self_attn"
         qwen_rotary_library = _library_for(library, "qwen_rotary")
-        if tokens == 1:
+        # The scalar kernel writes FP32 even for a one-row packed tail.
+        if tokens == 1 and query_bf16_out is None:
             qwen35_head_rmsnorm_partial_rotary_position_f32_bf16(
                 scratch.query_raw.ptr,
                 scratch.key_raw.ptr,
@@ -3891,6 +3893,7 @@ class Qwen35ParoDecodeState:
         key_cache: Tensor | None = None,
         value_cache: Tensor | None = None,
         attn_bf16_out: Tensor | None = None,
+        token_major_flash=None,
         max_seqlen_q: int | None = None,
         max_seqlen_k: int | None = None,
         scale: float | None = None,
@@ -3984,6 +3987,18 @@ class Qwen35ParoDecodeState:
             cache_rows = int(key_cache.shape[0]) * int(key_cache.shape[1])
             if key_rows > cache_rows:
                 raise ValueError("AOTriton KV cache is too small for prefill rows")
+            if token_major_flash is not None:
+                if segments != 1:
+                    raise ValueError("token-major flash requires a single contiguous slot")
+                launch, flash_library = token_major_flash
+                launch(
+                    q_bf16.ptr, key_cache.ptr, value_cache.ptr, attn_bf16.ptr,
+                    rows=rows, start=key_rows - rows, capacity=cache_rows,
+                    num_q_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim,
+                    scale=head_dim ** -0.5 if scale is None else scale,
+                    stream=stream, runtime=self.runtime, library=flash_library,
+                )
+                return attn_bf16
             # The single-request prompt path appends K/V into an identity block table before
             # AOTriton runs.  That BF16 cache image is bit-identical to the prior
             # scratch-to-BF16 casts, so reuse it and skip two full-row cast kernels.
@@ -6175,6 +6190,7 @@ class Qwen35ParoDecodeState:
         aotriton_bridge: AotritonPrefillStreamBridge | None = None,
         aotriton_max_seqlen_q: int | None = None,
         aotriton_max_seqlen_k: int | None = None,
+        flash_cache: tuple[Tensor, Tensor] | None = None,
         library=None,
         stream: int = 0,
     ) -> Tensor:
@@ -6248,6 +6264,10 @@ class Qwen35ParoDecodeState:
                 rows=tokens,
                 segments=segments,
                 query_bf16=aotriton_query_bf16,
+                kv_rows=aotriton_max_seqlen_k if flash_cache else None,
+                key_cache=flash_cache[0] if flash_cache else None,
+                value_cache=flash_cache[1] if flash_cache else None,
+                token_major_flash=library["paro_flash"] if flash_cache else None,
                 max_seqlen_q=aotriton_max_seqlen_q,
                 max_seqlen_k=aotriton_max_seqlen_k,
                 library=library,
@@ -6909,45 +6929,37 @@ class Qwen35ParoDecodeState:
             if scratch.recurrent_out.shape[-1] != z_width:
                 raise ValueError("linear-attention recurrent scratch width mismatch")
             return scratch.recurrent_out
-        qwen35_linear_attn_prefill_prepare_f32_fp16(
-            scratch.conv_out.ptr,
-            scratch.a.ptr,
-            scratch.b.ptr,
-            self.tensor(f"{prefix}.dt_bias").ptr,
-            self.tensor(f"{prefix}.A_log").ptr,
-            scratch.prefill_query.ptr,
-            scratch.prefill_key.ptr,
-            scratch.prefill_value.ptr,
-            scratch.prefill_beta.ptr,
-            scratch.prefill_decay.ptr,
-            tokens,
-            cfg.linear_num_key_heads,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-            stream=stream,
-            library=_library_for(library, "linear_gdn"),
-            runtime=self.runtime,
+        rowsplit = None
+        if cfg.linear_key_head_dim == cfg.linear_value_head_dim == 128:
+            rowsplit = resolve(
+                backend=self._paged_kv_backend(), layer="gdn_prefill_recurrent",
+                quant="w4_paro", variant="fp16_rowsplit_segments", missing="none",
+            )
+        inputs = (
+            scratch.conv_out.ptr, scratch.a.ptr, scratch.b.ptr,
+            self.tensor(f"{prefix}.dt_bias").ptr, self.tensor(f"{prefix}.A_log").ptr,
         )
-        qwen35_gdn_prefill_recurrent_segments_k2_f32(
-            scratch.prefill_query.ptr,
-            scratch.prefill_key.ptr,
-            scratch.prefill_value.ptr,
-            scratch.prefill_beta.ptr,
-            scratch.prefill_decay.ptr,
-            recurrent_state.ptr,
-            scratch.recurrent_out.ptr,
-            cu_seqlens.ptr,
-            state_indices.ptr,
-            tokens,
-            segments,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-            stream=stream,
-            library=_library_for(library, "linear_gdn"),
-            runtime=self.runtime,
-        )
+        gates = (scratch.prefill_beta.ptr, scratch.prefill_decay.ptr)
+        outputs = (recurrent_state.ptr, scratch.recurrent_out.ptr, cu_seqlens.ptr, state_indices.ptr)
+        dims = (cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim)
+        gdn = _library_for(library, "linear_gdn")
+        if rowsplit is not None:
+            # Compact scales only need the first tokens * num_k_heads floats of Q and K.
+            rowsplit(
+                *inputs, *gates, scratch.prefill_query.ptr, scratch.prefill_key.ptr,
+                *outputs, tokens, segments, cfg.linear_num_key_heads, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
+        else:
+            qkv = (scratch.prefill_query.ptr, scratch.prefill_key.ptr, scratch.prefill_value.ptr)
+            qwen35_linear_attn_prefill_prepare_f32_fp16(
+                *inputs, *qkv, *gates, tokens, cfg.linear_num_key_heads, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
+            qwen35_gdn_prefill_recurrent_segments_k2_f32(
+                *qkv, *gates, *outputs, tokens, segments, *dims,
+                stream=stream, library=gdn, runtime=self.runtime,
+            )
         qwen35_gdn_prefill_rmsnorm_gate_fp16(
             scratch.recurrent_out.ptr,
             scratch.z.ptr,
@@ -7592,6 +7604,7 @@ class Qwen35ParoDecodeState:
         self,
         hidden: Tensor,
         *,
+        out: Tensor | None = None,
         conv_state: Tensor,
         recurrent_state: Tensor,
         linear_scratch: Qwen35ParoLinearAttentionScratch | None = None,
@@ -7601,6 +7614,8 @@ class Qwen35ParoDecodeState:
         library=None,
         stream: int = 0,
     ) -> Tensor:
+        if out is not None and tokens != 1:
+            raise ValueError("direct linear layer output requires tokens=1")
         linear_scratch = linear_scratch or self.reserve_linear_attention_scratch(tokens=tokens, activation_dtype=DType.FP16)
         dense_mlp = int(getattr(self.config, "num_experts", 1) or 0) <= 0
         use_grouped_moe = False if dense_mlp else _use_moe_grouped_compact_prefill(tokens)
@@ -7648,6 +7663,7 @@ class Qwen35ParoDecodeState:
                 mlp_input,
                 residual,
                 scratch=moe_scratch,
+                out=out,
                 tokens=tokens,
                 group_size=group_size,
                 library=library,
@@ -7658,6 +7674,7 @@ class Qwen35ParoDecodeState:
                 mlp_input,
                 residual,
                 scratch=moe_scratch,
+                out=out,
                 tokens=tokens,
                 group_size=group_size,
                 library=library,
@@ -9322,22 +9339,17 @@ class Qwen35ParoDecodeState:
         cfg = self.config
         top_k = cfg.num_experts_per_tok
         self.route_moe_topk_shared_fp16(hidden, scratch, tokens=tokens, library=library, stream=stream)
-        total_lanes = self._prepare_grouped_moe_prefill_metadata(
-            hidden,
-            scratch,
-            tokens=tokens,
-            library=library,
-            stream=stream,
-        )
+        # All routed experts share this rotation. Rotate each token once, then
+        # let scatter copy the result into each selected expert's compact row.
         prefix = f"layers.{self.layer_weights.layer_id}.mlp.experts"
         gate_up_pairs = self.tensor(f"{prefix}.gate_up_weight_pairs")
         paro_rotate1_fp16(
-            scratch.packed_hidden.ptr,
+            hidden.ptr,
             scratch.packed_gate_up_input.ptr,
             gate_up_pairs.ptr,
             self.tensor(f"{prefix}.gate_up_weight_theta").ptr,
             self.tensor(f"{prefix}.gate_up_weight_channel_scales").ptr,
-            total_lanes,
+            tokens,
             cfg.hidden_size,
             group_size,
             _rotation_krot(gate_up_pairs),
@@ -9351,10 +9363,17 @@ class Qwen35ParoDecodeState:
         up_qweight = self.tensor(f"{prefix}.stacked_up_qweight_pack8_decode")
         up_qzeros = self.tensor(f"{prefix}.stacked_up_qzeros")
         up_scales = self.tensor(f"{prefix}.stacked_up_scales")
+        total_lanes = self._prepare_grouped_moe_prefill_metadata(
+            scratch.packed_gate_up_input,
+            scratch,
+            tokens=tokens,
+            library=library,
+            stream=stream,
+        )
         use_decode_gemv = tokens <= 8
         if use_decode_gemv:
             gemv_awq_selected_dual_pack8_transposed_fp16(
-                scratch.packed_gate_up_input.ptr,
+                scratch.packed_hidden.ptr,
                 scratch.sorted_experts.ptr,
                 gate_qweight.ptr,
                 gate_qzeros.ptr,
@@ -9378,7 +9397,7 @@ class Qwen35ParoDecodeState:
         else:
             wmma_total_rows = scratch.tile_expert.numel * 16
             gemm_awq_selected_dual_pack8_wmma_compact_fp16(
-                scratch.packed_gate_up_input.ptr,
+                scratch.packed_hidden.ptr,
                 scratch.expert_start.ptr,
                 scratch.wmma_expert_start.ptr,
                 scratch.tile_expert.ptr,

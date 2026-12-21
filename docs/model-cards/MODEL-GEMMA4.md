@@ -44,6 +44,16 @@ or end-of-turn markers. Set `stream: true` for the server's SSE response format.
 The adapter does not implement native incremental token streaming; SSE support
 does not imply token-by-token delivery during generation.
 
+## Reasoning controls
+
+Gemma 4's embedded template is binary on/off and defaults to off. The direct
+renderer follows the template default; with no control the model receives the
+pre-closed thought channel. Any standard effort level enables thinking
+(`enable_thinking=true`); off aliases send `enable_thinking=false`. Thinking
+budgets are not supported: explicit budget fields return HTTP 400. See
+[Reasoning controls](../reference/REASONING-CONTROLS.md) for the request
+contract and response metadata.
+
 ## Implementation limits
 
 - Multi-token stop sequences, forced-token queues, structured constraints,

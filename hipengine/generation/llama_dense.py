@@ -75,6 +75,7 @@ class LlamaDenseGenerator:
     supports_stream_many = False
     supports_resident_session_kv = False
     supports_stream_logprobs = False
+    supports_thinking_budget = False
     server_plain_ar_max_active_requests = 1
     chat_template_family = "chatml"
     execution_path = _LLAMA_DENSE_RESIDENT_PATH

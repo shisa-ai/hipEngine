@@ -150,6 +150,16 @@ class Qwen35GGUFNextNResidentWeights:
             weight.free(runtime=runtime)
 
 
+def _hot_vocab_auto_compatible(spec: Qwen35GGUFWeightSpec) -> bool:
+    """Whether the compact planar hot-vocabulary head can represent this slot."""
+
+    return (
+        GGMLQuantizationType(spec.source.ggml_type) == GGMLQuantizationType.Q6_K
+        and spec.layout == LAYOUT_GGUF_Q6_K_T16_QMICRO_PLANAR
+        and spec.quant_key == LAYOUT_GGUF_Q6_K_T16_QMICRO_PLANAR
+    )
+
+
 def _validate_hot_vocab_prerequisites(
     reader: GGUFReader,
     spec: Qwen35GGUFWeightSpec,
@@ -387,6 +397,7 @@ def materialize_qwen35_gguf_nextn_weights(
             "GGUF NextN resident prerequisites refused before loading:\n"
             + "\n".join(dict.fromkeys(errors))
         )
+    hot_vocab_spec = plan.fallback_specs["lm_head"]
     resolved_hot_vocab_path = (
         default_gguf_hot_vocab_path(
             reader.info, artifact_preset_key=artifact_preset_key,
@@ -394,13 +405,23 @@ def materialize_qwen35_gguf_nextn_weights(
         if hot_vocab_path == "auto"
         else hot_vocab_path
     )
+    if (
+        hot_vocab_path == "auto"
+        and resolved_hot_vocab_path is not None
+        and not _hot_vocab_auto_compatible(hot_vocab_spec)
+    ):
+        # The packaged map is tokenizer-bound, not layout-bound: MoE artifacts
+        # share the tokenizer but keep the standard T16 output head, which has
+        # no compact planar repack. Auto falls back to the full head; an
+        # explicit map still fails its prerequisite check.
+        resolved_hot_vocab_path = None
     hot_selection = (
         load_gguf_hot_vocab_selection(resolved_hot_vocab_path, reader.info)
         if resolved_hot_vocab_path is not None
         else None
     )
     if hot_selection is not None:
-        _validate_hot_vocab_prerequisites(reader, plan.fallback_specs["lm_head"], hot_selection)
+        _validate_hot_vocab_prerequisites(reader, hot_vocab_spec, hot_selection)
 
     materialized: dict[tuple[str, str], Qwen35GGUFDeviceWeight] = {}
 

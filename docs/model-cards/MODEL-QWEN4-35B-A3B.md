@@ -73,6 +73,16 @@ memory.
   (7.1 s of it resident preparation) and the server held 27.4 GiB at a
   4,096-token context.
 
+## Reasoning controls
+
+The embedded Qwen4 template accepts `low`, `high`, and `xhigh`, plus off via
+`enable_thinking=false`; its default is `high`. Standard names resolve by
+nearest native level: `minimal`/`low`→`low`, `medium`→`high` (reported),
+`high`→`high`, and `xhigh`/`max`→`xhigh`. Off aliases pre-close the template
+without passing an effort. Effort-derived thinking-budget defaults apply; the
+generator declares thinking-budget support. See
+[Reasoning controls](../reference/REASONING-CONTROLS.md).
+
 ## Arithmetic
 
 Strict is the reference. It uses exact grouped Q5_K/Q6_K expert projections,

@@ -61,7 +61,8 @@ def _reference_attention(
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-def test_flash_prefill_wmma_matches_reference_on_gqa_16_2_d256() -> None:
+@pytest.mark.parametrize('token_major', [False, True])
+def test_flash_prefill_wmma_matches_reference_on_gqa_16_2_d256(token_major) -> None:
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
@@ -80,9 +81,15 @@ def test_flash_prefill_wmma_matches_reference_on_gqa_16_2_d256() -> None:
             do = malloc(out.nbytes, runtime=runtime)
             buffers.extend((dq, dk, dv, do))
             copy_host_to_device(dq, host_array_ptr(q), runtime=runtime)
-            copy_host_to_device(dk, host_array_ptr(k), runtime=runtime)
-            copy_host_to_device(dv, host_array_ptr(v), runtime=runtime)
-            qwen35_flash_prefill_wmma_bf16_head_major(
+            keys, values = (np.ascontiguousarray(x.swapaxes(0, 1)) if token_major else x for x in (k, v))
+            copy_host_to_device(dk, host_array_ptr(keys), runtime=runtime)
+            copy_host_to_device(dv, host_array_ptr(values), runtime=runtime)
+            launch = qwen35_flash_prefill_wmma_bf16_head_major
+            if token_major:
+                from hipengine.kernels.hip_gfx1100.attention.flash_prefill_wmma import (
+                    qwen35_flash_prefill_wmma_bf16_token_major as launch,
+                )
+            launch(
                 dq.ptr,
                 dk.ptr,
                 dv.ptr,
@@ -102,12 +109,13 @@ def test_flash_prefill_wmma_matches_reference_on_gqa_16_2_d256() -> None:
             for buffer in reversed(buffers):
                 free(buffer, runtime=runtime)
         expected = _reference_attention(
-            _bf16_to_f32(q),
-            _bf16_to_f32(k),
-            _bf16_to_f32(v),
+            _bf16_to_f32(q).astype(np.float64),
+            _bf16_to_f32(k).astype(np.float64),
+            _bf16_to_f32(v).astype(np.float64),
             rows=rows,
             start=start,
         )
         actual = _bf16_to_f32(out)
         assert np.all(np.isfinite(actual))
+        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) <= 8e-3
         np.testing.assert_allclose(actual, expected, rtol=2.0e-2, atol=2.0e-2)

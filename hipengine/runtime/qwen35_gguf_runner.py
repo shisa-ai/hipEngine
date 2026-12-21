@@ -13387,6 +13387,21 @@ def _gguf_gapped_slot_block_table(
     )
 
 
+def _gguf_verify_session_block_table_scratch(session, scratch, *, runtime: HipRuntime):
+    """Eager verification addresses the pool backing, not a rebased slot view."""
+    if getattr(session, "_device_kv_allocation", None) is None:
+        return scratch
+    table = _gguf_gapped_slot_block_table(
+        session, rows=scratch.rows, device=scratch.positions_tensor.device, runtime=runtime
+    )
+    return replace(
+        scratch,
+        append_spans=replace(scratch.append_spans, base_offsets=table),
+        prefill_spans=replace(scratch.prefill_spans, base_offsets=table),
+        head_major_kv_dense_prefix=False,
+    )
+
+
 def _gguf_gapped_slot_local_prefill_scratch(layer_scratch, *, block_table: Tensor):
     """Swap a gapped slot's identity spans for real block-table spans.
 
@@ -21955,12 +21970,16 @@ class Qwen35GGUFResidentSession:
                     VerifySingleLayerScratch(
                         prebuilt=_prebuilt_bulk_scratch,
                         resolve_chunk=lambda chunk_start, chunk_rows, total_tokens: (
-                            self._bulk_prefill_scratch.for_chunk(
-                                chunk_start,
-                                chunk_rows,
-                                total_tokens=total_tokens,
+                            _gguf_verify_session_block_table_scratch(
+                                self,
+                                self._bulk_prefill_scratch.for_chunk(
+                                    chunk_start,
+                                    chunk_rows,
+                                    total_tokens=total_tokens,
+                                    runtime=runtime,
+                                    stream=stream,
+                                ),
                                 runtime=runtime,
-                                stream=stream,
                             )
                         ),
                         native_conv_out=self._verify_conv_out_f32,
@@ -31507,8 +31526,26 @@ def _gguf_prefill_scratch_liveness_disabled_fields(
     backend = getattr(runner, "backend", None)
     if cfg is None or not isinstance(backend, str):
         return None
+    # Owner-bound F32 verifier arithmetic uses the dedicated post_norm_f32 and
+    # MoE F32 intermediate/output planes that the compact liveness layout omits.
+    # Keep the same dedicated fallback as ambient verify diagnostics.
+    if any(
+        bool(getattr(runner, name, False))
+        for name in (
+            "verify_f32_residual",
+            "verify_f32_post_norm",
+            "target_verify_f32_residual",
+            "target_verify_f32_post_norm",
+        )
+    ):
+        return None
     is_moe = bool(getattr(cfg, "is_moe", False))
     if is_moe:
+        # Captured verifier state rows outlive the ordinary prefill schedule.
+        # Reusing its aliased planes made repeated pool-backed requests diverge
+        # even with BF16 residuals. Mirror the ambient capture guard below.
+        if getattr(runner, "target_verifier_prefill_gdn_capture", False):
+            return None
         try:
             admitted = bool(
                 backend_package_capability(

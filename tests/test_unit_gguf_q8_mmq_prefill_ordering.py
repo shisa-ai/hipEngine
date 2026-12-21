@@ -71,6 +71,30 @@ def _session(policy: Q8MMQPrefillPolicy) -> gguf_linear._Q8MMQPrefillSession:
     )
 
 
+@pytest.mark.parametrize('rows', [1, 17, 511, 512, 513])
+def test_gemma_block_masks_unusable_mmq_session(monkeypatch, rows):
+    """Small blocks must neither inherit a session nor mint a new dispatch key."""
+    from types import SimpleNamespace
+
+    from hipengine.runtime.gemma4 import Gemma4Runner
+
+    runner = object.__new__(Gemma4Runner)
+    runner._q8_mmq_library = object()
+    runner._q8_mmq_workspace = runner._q8_mmq_risk_count = runner._q8_mmq_risk_indices = (
+        SimpleNamespace(ptr=1, nbytes=1 << 26)
+    )
+    current = gguf_linear._q8_mmq_prefill_session
+    monkeypatch.setattr(runner, '_forward_block_inner', lambda *a, **kw: current.get())
+    with runner._q8_mmq_prefill_session():
+        outer = current.get()
+        assert outer is not None
+        for _ in range(2):
+            owner = runner._forward_block([1] * rows)
+            assert owner is not outer
+            assert (owner is not None) == (rows >= _ROWS)
+            assert current.get() is outer
+
+
 def _raw_q8_dispatch() -> gguf_linear.GGUFLinearDispatch:
     """The dispatch the rows>1 alias produces before any rewrite."""
 

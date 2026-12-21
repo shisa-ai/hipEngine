@@ -399,7 +399,43 @@ def test_iq3_signbit_mapping_exhausts_pinned_grid_and_selectors() -> None:
     assert "?" not in candidate_body
 
 
+def test_iq_selected_gemv_linear_adapter_uses_selected_linear_abi() -> None:
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_gemv import (
+        _selected_gemv_linear_adapter,
+    )
+
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    adapter = _selected_gemv_linear_adapter(fake)
+    adapter(1, 2, 3, 4, 5, 6, 7, 8, 9, stream=10, runtime=11)
+    assert calls == [
+        (
+            (1, 2, 3, 4),
+            {
+                "x_rows": 5,
+                "rows": 6,
+                "num_experts": 7,
+                "in_features": 8,
+                "out_features": 9,
+                "stream": 10,
+                "library": None,
+                "runtime": 11,
+            },
+        )
+    ]
+
+
 def test_iq_gemv_registry_and_build_plan() -> None:
+    for quant in ("gguf_iq2_xs", "gguf_iq3_xxs", "gguf_iq4_xs"):
+        assert callable(resolve(
+            backend="hip_gfx1100",
+            layer="linear",
+            quant=quant,
+            variant="selected_gemv_bf16_bf16_out",
+        ))
     assert resolve(
         backend="hip_gfx1100",
         layer="moe_linear",

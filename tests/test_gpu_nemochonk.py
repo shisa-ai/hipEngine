@@ -359,6 +359,8 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
         scale = float(dim ** -0.5)
         block_shift = page.bit_length() - 1
 
+        decoded_ptr = allocator.alloc(live * 512 * 2)
+
         def compare_attention(
             q_ptr: int,
             indices_ptr: int,
@@ -369,6 +371,9 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
         ) -> np.ndarray:
             flash_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
             wmma_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            decoded_out_ptr = allocator.alloc(
+                out_tokens * heads * dim * 2, zero=True
+            )
             glue.mqa_flash_attention_fp8_paged(
                 q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
                 indices_ptr, flash_ptr, out_tokens, out_start, heads, dim,
@@ -379,12 +384,22 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
                 indices_ptr, wmma_ptr, out_tokens, out_start, heads, dim,
                 topk, scale, sparse, spans, block_shift, max_pages,
             )
+            glue.decode_kv_fp8_paged(
+                k_cache, v_cache, k_scale_dev, v_scale_dev, decoded_ptr, spans,
+                live, block_shift, max_pages,
+            )
+            glue.mqa_wmma_attention_decoded_paged(
+                q_ptr, decoded_ptr, indices_ptr, decoded_out_ptr, out_tokens,
+                out_start, heads, dim, topk, scale, sparse, spans,
+            )
             runtime.stream_synchronize(0)
             flash = download_bf16(flash_ptr, (out_tokens, heads, dim))
             wmma = download_bf16(wmma_ptr, (out_tokens, heads, dim))
+            decoded = download_bf16(decoded_out_ptr, (out_tokens, heads, dim))
             diff = np.abs(flash - wmma)
             assert float(diff.max()) <= 0.02
             assert float(diff.mean()) <= 2e-4
+            np.testing.assert_array_equal(decoded, wmma)
             return wmma
 
         # Dense causal path with a non-zero prefix position and shuffled pages.
@@ -455,6 +470,26 @@ def test_device_indexer_topk_stable_ties_and_prefix(tmp_path: Path):
             selected = np.argsort(-scores[r, :16], kind="stable")[:topk]
             selected.sort()
             np.testing.assert_array_equal(got[r], selected)
+        from hipengine.kernels.hip_gfx1151.nemochonk_index import nemochonk_index_topk
+
+        for start_pos in (6, 15):
+            nemochonk_index_topk(scores_p, indices_p, rows, start_pos, capacity, topk)
+            runner.runtime.stream_synchronize(0)
+            runner.runtime.memcpy(
+                got.ctypes.data, indices_p, got.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            for r in range(rows):
+                pos = start_pos + r
+                if pos + 1 <= topk:
+                    expected = np.array(
+                        [i if i <= pos else -1 for i in range(topk)], dtype=np.int32
+                    )
+                else:
+                    selected = np.argsort(-scores[r, : pos + 1], kind="stable")[:topk]
+                    selected.sort()
+                    expected = np.full(topk, -1, dtype=np.int32)
+                    expected[: len(selected)] = selected
+                np.testing.assert_array_equal(got[r], expected)
         # Prefix positions shorter than topk fill 0..pos and pad with -1.
         runner.glue.prefix_indices(indices_p, 1, 2, topk)
         runner.runtime.stream_synchronize(0)
@@ -518,6 +553,40 @@ def test_device_sparse_boundary_chunked_and_flash_matches_reference(tmp_path: Pa
         second = runner.forward(tokens[8:], all_logits=True)
         ref_first = ref.forward(tokens[:8])
         ref_second = ref.forward(tokens[8:])
+        np.testing.assert_allclose(first, ref_first, atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(second, ref_second, atol=3e-5, rtol=3e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_fp8_panel_indexer_matches_reference(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(
+        tmp_path,
+        "M*",
+        context_length=128,
+        index_heads=4,
+        index_head_dim=128,
+        fp8_indexer=True,
+        index_topk=8,
+    )
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 30))
+        runner.reset()
+        device = runner.forward(tokens, all_logits=True)
+        ref.reset()
+        reference = ref.forward(tokens)
+        np.testing.assert_allclose(device, reference, atol=3e-5, rtol=3e-5)
+
+        runner.reset()
+        ref.reset()
+        first = runner.forward(tokens[:12], all_logits=True)
+        second = runner.forward(tokens[12:], all_logits=True)
+        ref_first = ref.forward(tokens[:12])
+        ref_second = ref.forward(tokens[12:])
         np.testing.assert_allclose(first, ref_first, atol=3e-5, rtol=3e-5)
         np.testing.assert_allclose(second, ref_second, atol=3e-5, rtol=3e-5)
     finally:
@@ -598,7 +667,7 @@ def test_device_mxfp4_kernel_matches_decoded_experts(tmp_path: Path):
         weights.free()
 
 
-def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
+def test_device_sorted_mxfp4_panel_chunk_rows_match_reference(tmp_path: Path):
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.loading.nemochonk import (
         NemochonkHostWeights,
@@ -708,7 +777,10 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
         x_dev = dev(x_bits)
         pair_hidden = allocator.alloc(pairs * spec.expert_hidden_dim * 2)
         pair_accum = allocator.alloc(pairs * spec.expert_latent_dim * 4)
-        runner.glue.sorted_mxfp4_wmma_relu2(
+        max_chunks = max(
+            1, spec.num_experts + (pairs + 127) // 128
+        )
+        runner.glue.sorted_mxfp4_panel_relu2(
             x_dev,
             weights.ptr("b0.expert_w1"),
             weights.ptr("b0.expert_w1_scale"),
@@ -717,12 +789,14 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
             chunk_start,
             chunk_rows,
             chunk_count,
+            runner.ws["moe_activation"],
             pair_hidden,
             spec.expert_latent_dim,
             spec.expert_hidden_dim,
-            spec.activation_clamp_scale,
+            pairs,
+            max_chunks,
         )
-        runner.glue.sorted_mxfp4_wmma_accum(
+        runner.glue.sorted_mxfp4_panel_accum(
             pair_hidden,
             weights.ptr("b0.expert_w2"),
             weights.ptr("b0.expert_w2_scale"),
@@ -735,10 +809,21 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
             pair_accum,
             spec.expert_hidden_dim,
             spec.expert_latent_dim,
+            pairs,
+            max_chunks,
         )
-        got_hidden = host_bf16(pair_hidden, pairs * spec.expert_hidden_dim).reshape(
-            pairs, spec.expert_hidden_dim
+        got_hidden_sorted = host_bf16(
+            pair_hidden, pairs * spec.expert_hidden_dim
+        ).reshape(pairs, spec.expert_hidden_dim)
+        sorted_orig_host = np.zeros(pairs, dtype=np.int32)
+        runner.runtime.memcpy(
+            sorted_orig_host.ctypes.data,
+            sorted_orig,
+            pairs * 4,
+            HipMemcpyKind.DEVICE_TO_HOST,
         )
+        got_hidden = np.empty_like(got_hidden_sorted)
+        got_hidden[sorted_orig_host] = got_hidden_sorted
         got_accum = host_f32(pair_accum, pairs * spec.expert_latent_dim).reshape(
             pairs, spec.expert_latent_dim
         )
@@ -999,6 +1084,66 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
             )
         )[0]
         assert stopped.generated_token_ids == first.generated_token_ids
+    finally:
+        generator.close()
+
+
+def test_generator_mtp_suffix_lookup_preserves_ar(
+    tmp_path: Path, monkeypatch
+):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.nemochonk_suffix import SuffixDraftMatch, SuffixDrafter
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    orig_argmax = NemochonkMTPDeviceRunner.argmax_logits
+
+    def fixed_argmax(self, logits_ptr, rows):
+        if int(rows) == 1:
+            return [5]
+        return orig_argmax(self, logits_ptr, rows)
+
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "argmax_logits", fixed_argmax)
+    monkeypatch.setattr(
+        SuffixDrafter,
+        "propose",
+        lambda self: SuffixDraftMatch(
+            tokens=(5, 6, 7, 8, 5, 6, 7, 8),
+            match_length=8,
+        ),
+    )
+    try:
+        request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=24,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar = generator.generate_detailed(request)[0]
+        mtp = generator.generate_speculative_mtp_detailed(request)[0]
+        assert mtp.generated_token_ids == ar.generated_token_ids
+        stats = generator.last_mtp_stats
+        assert stats is not None
+        assert stats["suffix_lookup_hits"] > 0
+        assert stats["suffix_lookup_tokens"] > 0
+        assert stats["suffix_lookup_accepted"] <= stats["suffix_lookup_tokens"]
+        assert stats["verification_rows"] > stats["target_forwards"]
     finally:
         generator.close()
 

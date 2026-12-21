@@ -4,8 +4,8 @@
 Runs the committed ``quality-gate-gold-v1`` and long-retrieval corpora through
 the default W8 trunk + checkpoint FP8 path and the BF16 ``strict`` reference,
 using the same teacher-forcing scoring as ``scripts/quality_gate.py``.  It
-also probes the structured-output/tool-schema request surfaces and records the
-named refusals that NemoChonk returns for those unsupported paths.
+also probes the supported structured-output/tool-schema request surfaces and
+records the named refusal for the unsupported tool-call constraint path.
 """
 
 from __future__ import annotations
@@ -188,69 +188,111 @@ def _structured_tool_probes(generator: Any) -> list[dict[str, Any]]:
         "top_p": 1.0,
         "ignore_eos": True,
     }
+
+    def check_json_object() -> str:
+        request = GenerationRequest(**base, json_object_close_forcing=True)
+        generator._validate_request(request)
+        state = generator._row_sampling_state(request, (5, 6, 7, 8), 0)
+        if not state.json_object_close_forcing:
+            raise RuntimeError("json_object_close_forcing was not wired to sampling state")
+        return "json_object close forcing wired to RowSamplingState"
+
+    def check_grammar() -> str:
+        request = GenerationRequest(
+            **base,
+            grammar={
+                "format": "json_schema",
+                "value": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                },
+            },
+        )
+        generator._validate_request(request)
+        session = generator._grammar_session(request)
+        if session is None:
+            raise RuntimeError("grammar session was not constructed")
+        return "GrammarSession constructed for json_schema"
+
+    def check_tool_constraint() -> str:
+        request = GenerationRequest(
+            **base,
+            tool_call_constraint=ToolCallConstraintSpec(
+                tool_names=("search",), mode="required"
+            ),
+        )
+        generator._validate_request(request)
+        return "tool-call constraint unexpectedly accepted"
+
+    def check_tool_rendering() -> str:
+        rendered = render_nemochonk_chat_prompt(
+            ({"role": "user", "content": "Use the search tool."},),
+            generator.tokenizer,
+            tools=(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"}
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                },
+            ),
+        )
+        if "[AVAILABLE_TOOLS]" not in rendered or "search" not in rendered:
+            raise RuntimeError("tool schema missing from rendered prompt")
+        if not getattr(rendered, "token_ids", None):
+            raise RuntimeError("rendered tool prompt returned no token ids")
+        return "AVAILABLE_TOOLS prompt rendered with tool schema"
+
     cases = (
         (
             "structured_output_json_object",
             "Return a JSON object with one key.",
-            lambda: generator._validate_request(
-                GenerationRequest(**base, json_object_close_forcing=True)
-            ),
+            "supported",
+            check_json_object,
         ),
         (
             "grammar_constrained_json",
             "Return JSON matching a schema.",
-            lambda: generator._validate_request(
-                GenerationRequest(**base, grammar={"format": "json_object"})
-            ),
+            "supported",
+            check_grammar,
         ),
         (
             "tool_call_constraint_required",
             "Call the search tool with query 'hipengine'.",
-            lambda: generator._validate_request(
-                GenerationRequest(
-                    **base,
-                    tool_call_constraint=ToolCallConstraintSpec(
-                        tool_names=("search",), mode="required"
-                    ),
-                )
-            ),
+            "refused",
+            check_tool_constraint,
         ),
         (
             "tool_schema_rendering",
             "Use the search tool schema to answer.",
-            lambda: render_nemochonk_chat_prompt(
-                ({"role": "user", "content": "Use the search tool."},),
-                generator.tokenizer,
-                tools=(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "search",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {
-                                    "query": {"type": "string"}
-                                },
-                                "required": ["query"],
-                            },
-                        },
-                    },
-                ),
-            ),
+            "supported",
+            check_tool_rendering,
         ),
     )
     results = []
-    for name, task, call in cases:
+    for name, task, expected, call in cases:
         try:
-            call()
+            evidence = call()
         except NotImplementedError as exc:
             results.append(
                 {
                     "task": name,
                     "prompt": task,
+                    "expected": expected,
+                    "passed": expected == "refused"
+                    and "tool-call constraints" in str(exc),
                     "refused": True,
                     "error_type": type(exc).__name__,
                     "message": str(exc),
+                    "evidence": None,
                 }
             )
         except Exception as exc:  # pragma: no cover - diagnostic failure path
@@ -258,9 +300,12 @@ def _structured_tool_probes(generator: Any) -> list[dict[str, Any]]:
                 {
                     "task": name,
                     "prompt": task,
+                    "expected": expected,
+                    "passed": False,
                     "refused": False,
                     "error_type": type(exc).__name__,
                     "message": str(exc),
+                    "evidence": None,
                 }
             )
         else:
@@ -268,9 +313,12 @@ def _structured_tool_probes(generator: Any) -> list[dict[str, Any]]:
                 {
                     "task": name,
                     "prompt": task,
+                    "expected": expected,
+                    "passed": expected == "supported",
                     "refused": False,
                     "error_type": None,
                     "message": None,
+                    "evidence": evidence,
                 }
             )
     return results
@@ -320,17 +368,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         candidate_repeats=candidate_runs,
         reference=reference_runs[0],
     )
-    structured_ok = all(probe["refused"] for probe in structured_probes)
+    structured_ok = all(probe["passed"] for probe in structured_probes)
     verdict["checks"]["structured_output_tool_schema"] = structured_ok
     verdict["passed"] = all(verdict["checks"].values())
     verdict["structured_output_tool_schema"] = {
-        "coverage": "named refusal probes",
-        "all_refused": structured_ok,
+        "coverage": "supported request/render probes and named refusal probe",
+        "all_passed": structured_ok,
         "probes": structured_probes,
     }
     verdict["not_covered"] = [
         *verdict["not_covered"],
-        "structured-output and tool-schema generation (named refusals only)",
+        "structured-output and tool-schema generation (request/render wiring only; task battery separate)",
     ]
     return {
         "kind": KIND,
@@ -410,8 +458,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "(diagnostic)"
     )
     for probe in report["structured_output_tool_schema"]["probes"]:
-        status = "refused" if probe["refused"] else "NOT REFUSED"
-        print(f"  {probe['task']}: {status} ({probe['message']})")
+        status = "ok" if probe["passed"] else "FAIL"
+        detail = probe.get("evidence") or probe.get("message") or probe.get("error_type")
+        print(f"  {probe['task']}: {status} ({detail})")
     if args.limit is not None:
         print("  note: --limit run; not a gate result")
     return 0 if report["passed"] else 1

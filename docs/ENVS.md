@@ -271,7 +271,7 @@ when an adapter/parser calls `add_engine_loop_config_args(...)`.
 | --- | --- | --- | --- |
 | `HIPENGINE_PREFILL_DECODE_POLICY` | `protect_decode` | `--prefill-decode-policy` | One of `protect_decode`, `protect_ttft`, or `fair`. The independently gated gfx1100 and gfx1151 Q4_K_M package defaults select `fair` when the env is unset. |
 | `HIPENGINE_MAX_ACTIVE_REQUESTS` | unset | `--max-active-requests` | Optional active resident request cap used as the engine-loop scheduler capacity when set; must be > 0. |
-| `HIPENGINE_MAX_PREFILL_CHUNK_TOKENS` | `1024`; model override | `--max-prefill-chunk-tokens` | Maximum tokens per prefill slice; must be > 0. On gfx1151, Qwen3.5-family Q4_K_M GGUF uses 256 for concurrent serving. At capacity one it uses 256 for dense H5120, 2048 for MoE H2048 with 256 experts, and 1024 for other geometries. When unset, Qwen4Exp uses the runner's admitted chunk size (up to 4096 with automatic capacity selection). Its decode-active round budget remains at most 1024 tokens. An explicit value overrides the model default. |
+| `HIPENGINE_MAX_PREFILL_CHUNK_TOKENS` | `1024`; model override | `--max-prefill-chunk-tokens` | Maximum tokens per prefill slice; must be > 0. Qwen3.5-family Q4_K_M GGUF uses 256 for concurrent serving on gfx1100 and gfx1151. At capacity one, MoE H2048 with 256 experts uses 512 on gfx1100 and 2048 on gfx1151. Other geometries use 256 on gfx1100; gfx1151 uses 256 for dense H5120 and 1024 otherwise. When unset, Qwen4Exp uses the runner's admitted chunk size (up to 4096 with automatic capacity selection). Its decode-active round budget remains at most 1024 tokens. An explicit value overrides the model default. |
 | `HIPENGINE_FAIR_PREFILL_BURST_CHUNKS` | `1` | `--fair-prefill-burst-chunks` | Maximum consecutive prefill chunks while `fair` scheduling also has decode-ready rows; must be > 0. A lone prompt that still needs prefill keeps one-chunk alternation whatever this bound is. The independently gated gfx1151 Q4_K_M package default may override this when the env is unset. |
 | `HIPENGINE_KV_POOL_INITIAL_PAGES` | `128` | `--kv-pool-initial-pages` | Initial resident device-KV pages, clamped to the runner's maximum useful capacity; must be > 0. The pool grows inside a stable-address HIP virtual-memory arena; on a runtime without HIP VMM it is one fixed allocation, so this value is the whole page pool. |
 | `HIPENGINE_KV_POOL_LOW_WATER_PAGES` | `128` | `--kv-pool-low-water-pages` | Idle-shrink low-water pages, clamped with the initial allocation; must be > 0 and no greater than configured initial pages. |
@@ -499,6 +499,8 @@ not by backend-branched runtime code.
 | Variable | Default | Classification | Values / notes |
 | --- | --- | --- | --- |
 | `HIPENGINE_NEMOCHONK_FP8` | `auto` (follow the checkpoint's `dsa`/`mtp.dsa` FP8 flags) | Rollback lever (`off`) | Selects the NemoChonk FP8 execution contract: `auto`/`checkpoint` follows `dsa.fp8_indexer`, `dsa.fp8_kv_cache`, `mtp.dsa.fp8_indexer`, and `mtp.dsa.fp8_kv_cache`; `off`/`bf16` forces both caches to BF16; `indexer`, `kv`, or `both` force the named paths. Explicit `fp8_indexer`/`fp8_kv_cache` constructor arguments override this selector. The pinned checkpoint declares trunk FP8 indexer and FP8 KV cache and MTP FP8 indexer, so `auto` enables those paths and halves trunk KV cache bytes. On the pinned checkpoint and gfx1151 at 2560-token context, FP8 and BF16 produced identical 8-token greedy AR and MTP outputs; median prefill was 10.97 s against 10.92 s, AR 8 tokens 11.38 s against 11.35 s, and MTP 11.46 s against 11.42 s (shared host, load included). |
+| `HIPENGINE_NEMOCHONK_LOWP_TRUNK` | `on` | Rollback lever (`off`) | Selects the packed G32 low-bit trunk (Q4/Q5/Q6 per projection) for the production NemoChonk path. Matrices whose geometry is not divisible by the G32 panel shape stay on the W8/BF16 fallback. `off` restores the W8/BF16 trunk. The promotion gate on gfx1151 measured mean ΔNLL +0.00447 nats/token (limits +0.005 mean / +0.02 category), 16/16 retrieval on both arms, deterministic and finite rows; `docs/REFACTOR.md` R0535 holds the removal condition. |
+| `HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD` | `4` | Rollback lever (`off`) | Selects the packed G32 Q4/Q5/Q6 draft LM head used by MTP. `off` restores the W8 draft head; unsupported geometries fall back to W8. The draft head only proposes candidates and the target verifies them, so target quality is unchanged; MTP greedy parity with AR is required. `docs/REFACTOR.md` R0536 holds the removal condition. |
 
 ## Shared paged-attention decode variables
 
@@ -1488,6 +1490,8 @@ These names appear in the tree but must not be confused with env knobs:
   (an env-file output format written by a harness), and the `DEFAULT_HIPENGINE_*`
   identifier fragments `HIPENGINE_ARRAYS`, `HIPENGINE_ARTIFACT`,
   `HIPENGINE_TOKENS`, `HIPENGINE_RAW_ROOT`.
+- `HIPENGINE_PARO_ROTATE_PREFILL` is a compiler macro. `paro_rotate.py`
+  defines it for `gfx1151` to share rotation inputs across four prompt rows.
 - Argument *metavars* that name an artifact slot rather than a variable:
   `HIPENGINE_JSON` (`scripts/yue2_ar_matched_timing.py`,
   `scripts/yue2_stage_matched_timing.py`).

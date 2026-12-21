@@ -12,7 +12,8 @@ text decoder and checkpoint MTP head from the original safetensors layout:
 BF16 trunk weights plus MXFP4 routed-expert banks, with no GGUF conversion and
 no torch import on the generation path. The default generator additionally
 keeps per-output-channel symmetric INT8 copies of the dense BF16 projections
-(target and MTP; embed, LM head and router gate stay BF16) for decode-batch and
+(target and MTP; embed and LM head stay BF16; router-gate decode rows <= 8 use
+packed Q8 G32 with BF16 prefill) for decode-batch and
 exact-verification rows (rowtile4/8/16, with 16-row chunks above sixteen rows),
 while multi-token prefill above four rows and the direct-generator `strict`
 profile use the BF16 trunk. The default serving runner owns up to eight
@@ -27,6 +28,17 @@ attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
 `indexer`, `kv`, or `both` force individual paths. The checkpoint's Pixtral
 vision tower, 2x2 patch-merge projector and language adapter are implemented
 for PNG image inputs through the shared multimodal HTTP path on `gfx1151`.
+
+## Reasoning controls
+
+NemoChonk's checkpoint accepts `[MODEL_SETTINGS]` reasoning efforts `low`,
+`high`, and `max`; the default is `high`, and there is no off mode. Standard
+names resolve by nearest native level: `minimal`/`low`→`low`,
+`medium`/`high`→`high`, and `xhigh`/`max`→`max`, with the resolved level
+reported in the response when rounding occurred. Off aliases return HTTP 400
+naming `low`, `high`, `max`. Thinking budgets are unsupported: explicit budget
+fields return a parameter-specific HTTP 400 before sampling. See
+[Reasoning controls](../reference/REASONING-CONTROLS.md).
 
 ## Geometry and model contract
 
@@ -402,14 +414,28 @@ libraries, 2026-12-18) against the pinned snapshot above:
 
 ### Measured throughput
 
-For current single-request rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements).
-With one resident slot the scheduler now processes up to 2,048 prompt tokens
-per chunk. With more slots it keeps 512-token chunks so requests can take turns.
+For current release-workload rates, see the [Strix Halo release measurements](../../benchmarks/README.md#strix-halo-release-measurements)
+and the [v0.10.1 NemoChonk refresh](../../benchmarks/results/2026-12-21-nemochonk-gfx1151/README.md).
+With one resident slot the scheduler processes up to 16,384 prompt tokens per
+chunk. With more slots it keeps 512-token chunks so requests can take turns.
 
-The [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
-below times the whole request after load, not just decode. It uses the prompt
-`"The capital of France is"` and 24 greedy outputs, median of three runs.
-Acceptance on this one prompt does not predict mixed-batch speed.
+Current v0.10.1 measurements on the pinned snapshot (`42ea8031c`):
+
+| Workload | Rate |
+| --- | ---: |
+| Release workload, 512 input / 129 output | 1378.3 tok/s prefill, 44.6 tok/s decode |
+| 24-token bench prefill, 512 / 4096 / 16384 tokens | 1730.8 / 2378.4 / 2363.9 tok/s |
+| 24-token bench AR decode | 47.15 tok/s |
+| MTP depth 1 / 2 / 3 / adaptive | 61.16 / 62.19 / 61.14 / 61.90 tok/s |
+
+The [24-token benchmark](../../benchmarks/results/2026-12-21-nemochonk-gfx1151-bench.json)
+times the whole request after load, not just decode, with prompt
+`"The capital of France is"`, 24 greedy outputs and median of three runs. All
+MTP arms matched AR token IDs. The [production quality gate](../../benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
+passed with ΔNLL +0.00393 nats/token and 16/16 retrieval.
+
+Historical 2026-12-19 [short MTP check](../../benchmarks/results/2026-12-19-nemochonk-mtp-final-bench.json)
+for comparison:
 
 | Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
@@ -499,13 +525,14 @@ block reports `ar_output_tokens_in_cycles`, `first_fallback_position` and
 
 Canonical llama.cpp-compatible `scripts/mtp-bench.py` prompt-suite results
 (`--mode server`, 9 prompts, `max_tokens=192`, context 8192, explicit
-`speculative_mtp`, capacity 1, default radix prefix cache) are committed in
-`benchmarks/results/2026-12-19-nemochonk-mtp-bench-full-mtp.json` and
-`...-ar.json`. MTP generated 1,551 tokens in 47.54 s (**32.62 tok/s**) versus
-AR 1,551 tokens in 57.86 s (**26.81 tok/s**, 1.22x), accepting 903 of 1,910
-drafts (47.28%); every prompt was faster under MTP (1.02x-1.51x). Three
-prompts stopped early on EOS (`summarize` 112, `translation` 106,
-`qa_factual` 181 tokens); the rest reached the 192-token limit.
+`speculative_mtp`, capacity 1, default radix prefix cache) were refreshed on
+`b32440dd1` in `benchmarks/results/2026-12-22-nemochonk-mtp-bench-full-mtp.json`
+and `...-ar.json`. MTP generated 1,529 tokens in 28.59 s (**53.47 tok/s**)
+versus AR 1,529 tokens in 34.62 s (**44.16 tok/s**, 1.21x), accepting 909 of
+1,825 drafts (49.81%); every prompt was faster under MTP (1.02x-1.44x), and AR
+and MTP token IDs match per prompt. Outputs differ from the earlier
+`2026-12-19-nemochonk-mtp-bench-full-{ar,mtp}.json` run (1,551 tokens, AR
+26.81 tok/s, MTP 32.62 tok/s), which is retained as history.
 
 Rejected MTP policy experiments (recorded in `benchmarks/EXPERIMENTS.md`):
 draft-confidence gating from the fused W8 draft head's top-1 logit (mixed
@@ -637,9 +664,14 @@ elementwise/normalization glue.
   tokens, 16/16 retrieval on both arms, and historical named refusals for the
   structured-output/tool-schema probes; constrained JSON, guided formats and
   Mistral tool calls are now implemented and real-checkpoint qualified above.
-  The current combined stack quality/retrieval rerun passed with combined
-  ΔNLL -0.00176 over 3,267 tokens, category deltas within limits, 16/16
-  retrieval on both arms and 0.9783 top-1 agreement (diagnostic).
+  The current combined stack quality/retrieval rerun
+  (`benchmarks/results/2026-12-21-nemochonk-quality-gate-q8q5.json`) passed on
+  clean tree `c3716c46f` with combined ΔNLL +0.00393 over 3,267 tokens (limit
+  +0.005), category deltas within limits (max +0.01280, limit +0.02), 16/16
+  retrieval on both arms, 0.9590 top-1 agreement (diagnostic), and all
+  structured-output/tool-schema request/render wiring probes passing. The prior
+  `benchmarks/results/2026-12-21-nemochonk-quality-gate.json` artifact records
+  the earlier Q6 screen + BF16 gate build at +0.00474.
   No installed llama.cpp, Gufo or vLLM engine
   supports the snapshot on this host, so the measured throughput numbers above
   are a hipEngine bring-up baseline, not a published cross-engine result.

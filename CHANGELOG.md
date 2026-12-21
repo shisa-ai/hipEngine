@@ -6,6 +6,26 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.10.1 - 2026-12-21
+
+### Highlights
+
+- **Radeon 8060S:** [NemoChonk Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) is much faster on Strix Halo. On the 512-input/129-output release workload, prompt processing rose from 897.2 to 1378.3 tok/s (+53.6%) and text generation from 27.8 to 44.6 tok/s (+60.6%). On the 24-token benchmark, 4096/16384-token prefill reached 2378.4/2363.9 tok/s and adaptive MTP reached 61.9 tok/s (v0.10.0: 32.9). The production quality gate passed with ΔNLL +0.00393 nats/token and 16/16 retrieval. [Release results](benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json) · [Prefill/MTP bench](benchmarks/results/2026-12-21-nemochonk-gfx1151-bench.json) · [Quality gate](benchmarks/results/2026-12-21-nemochonk-quality-gate-v0101.json)
+- **Strix Halo:** split sparse decode is enabled for Qwen4, and IQ4_XS grouped gate/up prefill is enabled for Qwen3.6 and Ornith.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.10.1
+```
+
+### NemoChonk changes
+
+- Load-time Q4/Q5/Q6 G32 dense trunk packing, Q8 G32 router gate, exact Q5 G32 target screen, and Q4 MTP draft head.
+- Sorted MXFP4 panel MoE prefill, panel index scoring and radix top-k, pre-decoded FP8 KV WMMA attention, and 16K single-request prefill chunks.
+- Lossless suffix lookup drafting and faster MTP verification. MTP remains opt-in for serving; benchmark MTP arms matched AR token IDs.
+- The wide-residual vectorization was reverted because its reduction order changed RMSNorm results; the production quality gate passed on the final tree.
+
 ## v0.10.0 - 2026-12-20
 
 ### Models and serving
@@ -19,14 +39,22 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   for grammar constraints, JSON close forcing and logprobs.
 - [Muse Glimmer 1.5](docs/API.md#muse-glimmer-15) adds a new tokenizer,
   vision projector and DFlash2 draft format. Use matching 1.5 files with
-  `--speculative-provider dflash`. Text generation also runs on the W7900.
+  `--speculative-provider dflash`. For text, you can also load the packed
+  INT4 checkpoint and its matching assistant without converting them to GGUF.
+  Image input requires the GGUF target and projector.
 
 ### Performance and fixes
 
 - NemoChonk waits for complete UTF-8 characters before streaming text. A
   character split across tokens could previously interrupt generation.
-- Strix Halo reuses GPU commands for eligible Ornith, Qwen4 and Muse Glimmer
+- On Strix Halo, Qwen3.6-35B-A3B ParoQuant W4 shares inputs across expert
+  projections and reuses GPU commands for longer greedy requests. Its
+  multi-token prediction (MTP) verifier writes recurrent state in groups.
+  [PARO MTP](docs/MTP-SERVING.md) defaults to two draft candidates when enabled.
+- Strix Halo also reuses GPU commands for eligible Ornith, Qwen4 and Muse Glimmer
   requests. Flash-Next instead issues single-request decode operations directly.
+- DFlash now honors a fixed candidate count even outside the adaptive
+  range. Invalid fixed counts raise an error.
 - Single-request prefill now uses smaller chunks for dense Qwen3.8-27B to
   fix a slowdown, and larger chunks for Qwen3.6-35B-A3B, Gemma 4 26B-A4B and
   NemoChonk. See the [Radeon 8060S measurements](benchmarks/README.md#strix-halo-release-measurements).

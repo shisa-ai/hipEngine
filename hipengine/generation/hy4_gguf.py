@@ -106,16 +106,36 @@ class Hy4GGUFGenerator:
     def detokenize(self, token_ids, *, skip_special=False):
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
 
-    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=False, add_generation_prompt=True):
+    chat_template_reasoning_effort = True
+
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import ReasoningControlSpec
+        return ReasoningControlSpec(
+            native_levels=("high",),
+            supports_off=True,
+            default_level="high",
+            off_value="no_think",
+        )
+
+    def render_chat_prompt(
+        self, messages, *, tools=None, enable_thinking=None,
+        add_generation_prompt=True, reasoning_effort=None,
+    ):
         if self._template is None:
             raise ValueError("Hy4 chat requires an embedded GGUF chat template")
         if tools:
             raise NotImplementedError("Hy4 tool-call serving is not implemented")
-        return self._template.render(
-            messages=[dict(m) if isinstance(m, Mapping) else m.model_dump() for m in messages],
-            tools=None, reasoning_effort="high" if enable_thinking else "no_think",
-            add_generation_prompt=add_generation_prompt,
-        )
+        if reasoning_effort is None:
+            reasoning_effort = "no_think" if enable_thinking is False else "high"
+        try:
+            return self._template.render(
+                messages=[dict(m) if isinstance(m, Mapping) else m.model_dump() for m in messages],
+                tools=None, reasoning_effort=reasoning_effort,
+                add_generation_prompt=add_generation_prompt,
+            )
+        except Exception as exc:
+            from hipengine.chat.errors import ChatRequestError
+            raise ChatRequestError(str(exc), param="reasoning_effort") from exc
 
     def _check_capacity(self, capacity):
         if not 0 < capacity <= self.context_length:

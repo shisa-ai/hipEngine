@@ -609,7 +609,24 @@ def _cache_native_target_graph(
             cache.pop(_evicted_key, None)
 
 
-def _dynamic_target_scratch(session: Any, buffers: TargetVerifyBuffers, *, rows: int, context_limit: int):
+def _enqueue_verify_page_table(
+    source: DeviceBuffer, table: Tensor, *, runtime: Any, stream: int
+) -> None:
+    """Capture a refresh from the live decode table, not the capture-time page IDs."""
+    rows, blocks = table.shape
+    stride = blocks * DType.INT32.itemsize
+    if source.nbytes < stride:
+        raise ValueError("resident block table is smaller than the verifier row")
+    for row in range(rows):
+        runtime.memcpy_async(
+            table.ptr + row * stride, source.ptr, stride, HipMemcpyKind.DEVICE_TO_DEVICE, stream
+        )
+
+
+def _dynamic_target_scratch(
+    session: Any, buffers: TargetVerifyBuffers, *, rows: int, context_limit: int,
+    block_table: Tensor | None = None,
+):
     """Bind verifier rows to fixed scratch addresses and live device metadata."""
 
     base = session._bulk_prefill_scratch
@@ -622,12 +639,10 @@ def _dynamic_target_scratch(session: Any, buffers: TargetVerifyBuffers, *, rows:
     if context_limit <= rows or context_limit > int(base.max_positions):
         raise ValueError("dynamic target context limit is outside resident scratch capacity")
     device = base.positions_tensor.device
-    block_table = Tensor.from_handle(
-        base.block_table.ptr,
-        (rows, int(base.blocks)),
-        DType.INT32,
-        device,
-    )
+    if block_table is None:
+        block_table = Tensor.from_handle(
+            base.block_table.ptr, (rows, int(base.blocks)), DType.INT32, device
+        )
     positions = Tensor.from_handle(base.positions.ptr, (rows,), DType.INT64, device)
     contexts = Tensor.from_handle(base.context_counts.ptr, (rows,), DType.INT64, device)
     append_spans = KVLiveSpans.paged_uniform(
@@ -1971,11 +1986,15 @@ def capture_qwen35_gguf_native_b2_target_graph(
         )
         buffers = owner.bind(batch, transaction_id=int(transaction_id))
         context_limit = int(selected_context_limit)
+        # Bulk attention expects one table per query. Native attention already
+        # reads the decode table directly. Never overwrite prefill's identity map.
+        verify_table = None
+        if bulk_attention_mode == "bulk" and getattr(session, "_device_kv_allocation", None) is not None:
+            verify_table = workspace.reserve_tensor(
+                "native_spec_target_block_table", (rows, int(session.scratch.blocks_per_slot)), DType.INT32
+            )
         buffers, dynamic_scratch = _dynamic_target_scratch(
-            session,
-            buffers,
-            rows=rows,
-            context_limit=context_limit,
+            session, buffers, rows=rows, context_limit=context_limit, block_table=verify_table
         )
         _stage_target_batch(batch, buffers, runtime=runtime)
         hidden_size = int(session.runner.hidden_size)
@@ -2288,6 +2307,10 @@ def capture_qwen35_gguf_native_b2_target_graph(
 
         runtime.stream_begin_capture(stream)
         try:
+            if verify_table is not None:
+                _enqueue_verify_page_table(
+                    session.scratch.block_table, verify_table, runtime=runtime, stream=stream
+                )
             unpack_verify_chain_dynamic_metadata_i64(
                 dynamic_metadata.ptr,
                 buffers.token_ids.ptr,

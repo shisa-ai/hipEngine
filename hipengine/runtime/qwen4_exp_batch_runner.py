@@ -460,6 +460,7 @@ def run_qwen4_exp_batch_gdn_layer(
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
@@ -622,6 +623,7 @@ def run_qwen4_exp_batch_gdn_layer(
             q8_selected_down_enabled=q8_selected_down_enabled,
             routed_f16_enabled=routed_f16_enabled,
             q4_bundle_prefill=q4_bundle_prefill,
+            iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
         )
 
     _run_segment(
@@ -720,6 +722,7 @@ def _run_layer_ffn(
     gr_dpp_reduction: bool = False,
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
@@ -811,6 +814,7 @@ def _run_layer_ffn(
         routed_f16_enabled=routed_f16_enabled,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
+        iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
         q5k_row4_prefill=q5k_row4_prefill,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
         q4_dp4a_decode_layers=q4_dp4a_decode_layers,
@@ -876,6 +880,7 @@ def run_qwen4_exp_batch_qsa_layer(
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
+    iq_grouped_prefill_enabled: bool = False,
     q5k_row4_prefill: bool = False,
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
@@ -1048,6 +1053,7 @@ def run_qwen4_exp_batch_qsa_layer(
             q8_selected_down_enabled=q8_selected_down_enabled,
             routed_f16_enabled=routed_f16_enabled,
             q4_bundle_prefill=q4_bundle_prefill,
+            iq_grouped_prefill_enabled=iq_grouped_prefill_enabled,
         )
 
     _run_segment(
@@ -1146,6 +1152,7 @@ class Qwen4ExpGGUFBatchRunner:
     q4_out4: bool = True
     expert_grid_policy: ExpertGridPolicy | None = None
     q4_bundle_prefill: bool = False
+    iq_grouped_prefill_enabled: bool = False
     q4_pair_prefill: bool = False
     # The Q4 DP4A decode pair is the owning runner's decision. ``None``
     # enablement keeps it off. Construction copies the generator's pair;
@@ -2188,6 +2195,7 @@ class Qwen4ExpGGUFBatchRunner:
             bool(self.q4_out4),
             resolve_expert_grid_policy(getattr(self, 'expert_grid_policy', None)),
             bool(getattr(self, "q4_bundle_prefill", False)),
+            bool(getattr(self, "iq_grouped_prefill_enabled", False)),
             bool(getattr(self, "q4_pair_prefill", False)),
             bool(self.forkb_grouped_down),
             bool(self.q8_down_row4_prefill),
@@ -2539,6 +2547,7 @@ class Qwen4ExpGGUFBatchRunner:
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     q5k_row4_prefill=self.q5k_row4_prefill,
                     q4_dp4a_decode_enabled=self.q4_dp4a_decode_enabled,
                     q4_dp4a_decode_layers=self.q4_dp4a_decode_layers,
@@ -2604,6 +2613,7 @@ class Qwen4ExpGGUFBatchRunner:
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
+                    iq_grouped_prefill_enabled=self.iq_grouped_prefill_enabled,
                     q5k_row4_prefill=self.q5k_row4_prefill,
                     q4_dp4a_decode_enabled=self.q4_dp4a_decode_enabled,
                     q4_dp4a_decode_layers=self.q4_dp4a_decode_layers,

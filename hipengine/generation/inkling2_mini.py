@@ -25,6 +25,59 @@ from hipengine.runtime.inkling2_mini_vision import Inkling2VisionReference
 class Inkling2ReferenceGenerator:
     packed_verification = False
     prefill_block_width = 1
+    supports_thinking_budget = False
+    chat_template_reasoning_effort = True
+
+    def _chat_template(self) -> str:
+        cached = getattr(self, "_cached_chat_template", None)
+        if cached is not None:
+            return cached
+        template = str(getattr(self, "_gguf_chat_template", "") or "")
+        if not template:
+            path = Path(self.model_path) / "chat_template.jinja"
+            if path.is_file():
+                template = path.read_text(encoding="utf-8")
+        self._cached_chat_template = template
+        return template
+
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        spec = parse_template_reasoning_spec(self._chat_template())
+        return spec or ReasoningControlSpec(
+            native_levels=("minimal", "low", "medium", "high", "xhigh", "max"),
+            supports_off=True,
+            default_level="high",
+            off_value="none",
+        )
+
+    def render_chat_prompt(
+        self,
+        messages,
+        *,
+        tools=None,
+        enable_thinking=None,
+        add_generation_prompt=True,
+        reasoning_effort=None,
+    ):
+        from hipengine.chat.embedded_template import render_embedded_chat_template
+
+        template = self._chat_template()
+        if not template:
+            raise NotImplementedError("Inkling 2 requires its chat_template.jinja or embedded template")
+        effort = reasoning_effort
+        if effort is None and enable_thinking is False:
+            effort = "none"
+        return render_embedded_chat_template(
+            template,
+            messages,
+            tools=tools,
+            reasoning_effort=effort,
+            add_generation_prompt=add_generation_prompt,
+        )
+
     def __init__(self, *, model_path, weight_index, model_plugin, max_sequence_length=None):
         self.model = Inkling2TextReference(weight_index.config, Inkling2TextWeights(weight_index))
         self.tokenizer = Tokenizer.from_file(str(weight_index.model_path / "tokenizer.json"))

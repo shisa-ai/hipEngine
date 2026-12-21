@@ -71,6 +71,7 @@ __device__ inline float lane_xor16(float v) {
   return __shfl_xor(v, 16);
 }
 
+template <bool TokenMajor>
 __global__ __launch_bounds__(THREADS, 1)
 void flash_wmma_kernel(
     const uint16_t* __restrict__ q,       // [rows, 16, 256] bf16
@@ -144,7 +145,9 @@ void flash_wmma_kernel(
       uint4 kraw = make_uint4(0, 0, 0, 0);
       uint4 vraw = make_uint4(0, 0, 0, 0);
       if (key_local < keys_this) {
-        const int64_t off = (kv_head_base + k_base + key_local) * HEAD_DIM + dim;
+        const int64_t token = k_base + key_local;
+        const int64_t row = TokenMajor ? token * KV_HEADS + kv_head : kv_head_base + token;
+        const int64_t off = row * HEAD_DIM + dim;
         kraw = *reinterpret_cast<const uint4*>(k_cache + off);
         vraw = *reinterpret_cast<const uint4*>(v_cache + off);
       }
@@ -261,7 +264,8 @@ void flash_wmma_kernel(
 
 }  // namespace
 
-extern "C" int hipengine_flash_prefill_wmma_bf16_head_major(
+template <bool TokenMajor>
+static int launch_flash(
     const void* q,
     const void* k_cache,
     const void* v_cache,
@@ -277,7 +281,7 @@ extern "C" int hipengine_flash_prefill_wmma_bf16_head_major(
   }
   const dim3 grid((rows + TOKEN_BLOCK - 1) / TOKEN_BLOCK, KV_HEADS, 1);
   hipLaunchKernelGGL(
-      flash_wmma_kernel,
+      (flash_wmma_kernel<TokenMajor>),
       grid,
       dim3(THREADS, 1, 1),
       0,
@@ -291,4 +295,16 @@ extern "C" int hipengine_flash_prefill_wmma_bf16_head_major(
       capacity,
       scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_flash_prefill_wmma_bf16_head_major(
+    const void* q, const void* k, const void* v, void* out, int rows,
+    int start, int capacity, float scale, void* stream) {
+  return launch_flash<false>(q, k, v, out, rows, start, capacity, scale, stream);
+}
+
+extern "C" int hipengine_flash_prefill_wmma_bf16_token_major(
+    const void* q, const void* k, const void* v, void* out, int rows,
+    int start, int capacity, float scale, void* stream) {
+  return launch_flash<true>(q, k, v, out, rows, start, capacity, scale, stream);
 }

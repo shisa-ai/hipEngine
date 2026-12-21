@@ -687,12 +687,12 @@
   "paro": {
    "model_path": "/home/lhl/.cache/huggingface/hub/models--shisa-ai--Qwen3.6-35B-A3B-PARO-packed/snapshots/437eba06df05aad71a4dacdcaf3fff70ae1ee8a1",
    "command": [
-    "/tmp/rel010/halo.py",
+    "/tmp/paro-run1151/halo.py",
     "paro",
     "/home/lhl/.cache/huggingface/hub/models--shisa-ai--Qwen3.6-35B-A3B-PARO-packed/snapshots/437eba06df05aad71a4dacdcaf3fff70ae1ee8a1",
-    "/tmp/rel010/paro.json"
+    "/tmp/paro-run1151/ping-candidate.json"
    ],
-   "commit": "1293eb9f99b0e3623551cb29b2529a3d9a4300a3",
+   "commit": "17ea4239438be89fe067aabd8b814f5cd51eebcc",
    "rows": [
     {
      "category": "code",
@@ -700,19 +700,19 @@
      "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
      "output": "a12ef6996eac21abb28d652cf8718df639434aad9b000018d0f458777804b1d1",
      "unique": 65,
-     "prefill_s": 0.5500145640035043,
-     "decode_s": 1.992019232995517,
-     "wall_s": 2.5420337969990214
+     "prefill_s": 0.34736793400224997,
+     "decode_s": 1.9255721709996578,
+     "wall_s": 2.272940105001908
     },
     {
      "category": "general_en",
      "visit": -1,
      "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
-     "output": "9fea8242ffee5916290b82c63e9d04aac0701a92ada6359b84e52db3ded69312",
-     "unique": 89,
-     "prefill_s": 0.5305763190044672,
-     "decode_s": 1.9881878859960125,
-     "wall_s": 2.5187642050004797
+     "output": "a401713e9f4aa23142b87c3170e5a60521e4b85c65b70452af517c8249c1fc74",
+     "unique": 92,
+     "prefill_s": 0.30372318100125995,
+     "decode_s": 1.858802545000799,
+     "wall_s": 2.162525726002059
     },
     {
      "category": "general_ja",
@@ -720,19 +720,19 @@
      "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
      "output": "10215cc103e44d213c3afbecc99108e1fa5e7d266db7c0a20ab6da20e0c6f58c",
      "unique": 82,
-     "prefill_s": 0.5295155319981859,
-     "decode_s": 1.988295305003703,
-     "wall_s": 2.517810837001889
+     "prefill_s": 0.3034114569964004,
+     "decode_s": 1.9259418549991096,
+     "wall_s": 2.22935331199551
     },
     {
      "category": "mixed_ja_en",
      "visit": -1,
      "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
-     "output": "5d2c309a37b8ac56ab7c2aca7903c8f0a6ce01678cf209adf0e4ec93e1fe9c31",
-     "unique": 95,
-     "prefill_s": 0.5319011859974125,
-     "decode_s": 1.988559780002106,
-     "wall_s": 2.5204609659995185
+     "output": "e3b617511b646e4b81b23ac4a85776a57e6d47750885c7338ca2faea151968e7",
+     "unique": 94,
+     "prefill_s": 0.3073554779984988,
+     "decode_s": 1.8593563539980096,
+     "wall_s": 2.1667118319965084
     },
     {
      "category": "code",
@@ -740,19 +740,19 @@
      "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
      "output": "a12ef6996eac21abb28d652cf8718df639434aad9b000018d0f458777804b1d1",
      "unique": 65,
-     "prefill_s": 0.5332461969956057,
-     "decode_s": 1.9896883080000407,
-     "wall_s": 2.5229345049956464
+     "prefill_s": 0.3078382040039287,
+     "decode_s": 1.8606821519933874,
+     "wall_s": 2.168520355997316
     },
     {
      "category": "general_en",
      "visit": 0,
      "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
-     "output": "9fea8242ffee5916290b82c63e9d04aac0701a92ada6359b84e52db3ded69312",
-     "unique": 89,
-     "prefill_s": 0.5321037649991922,
-     "decode_s": 2.0517211799960933,
-     "wall_s": 2.5838249449952855
+     "output": "a401713e9f4aa23142b87c3170e5a60521e4b85c65b70452af517c8249c1fc74",
+     "unique": 92,
+     "prefill_s": 0.30558486499649007,
+     "decode_s": 1.862539989000652,
+     "wall_s": 2.168124853997142
     },
     {
      "category": "general_ja",
@@ -760,19 +760,19 @@
      "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
      "output": "10215cc103e44d213c3afbecc99108e1fa5e7d266db7c0a20ab6da20e0c6f58c",
      "unique": 82,
-     "prefill_s": 0.532037675002357,
-     "decode_s": 1.9874668729971745,
-     "wall_s": 2.5195045479995315
+     "prefill_s": 0.3041814809985226,
+     "decode_s": 1.863400392998301,
+     "wall_s": 2.1675818739968236
     },
     {
      "category": "mixed_ja_en",
      "visit": 0,
      "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
-     "output": "5d2c309a37b8ac56ab7c2aca7903c8f0a6ce01678cf209adf0e4ec93e1fe9c31",
-     "unique": 95,
-     "prefill_s": 0.5323046810008236,
-     "decode_s": 1.9907154419997823,
-     "wall_s": 2.523020123000606
+     "output": "e3b617511b646e4b81b23ac4a85776a57e6d47750885c7338ca2faea151968e7",
+     "unique": 94,
+     "prefill_s": 0.3050041750029777,
+     "decode_s": 1.861340117000509,
+     "wall_s": 2.1663442920034868
     },
     {
      "category": "code",
@@ -780,19 +780,19 @@
      "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
      "output": "a12ef6996eac21abb28d652cf8718df639434aad9b000018d0f458777804b1d1",
      "unique": 65,
-     "prefill_s": 0.5328747160019702,
-     "decode_s": 1.9888260119987535,
-     "wall_s": 2.5217007280007238
+     "prefill_s": 0.30549780200090026,
+     "decode_s": 1.8592661340007908,
+     "wall_s": 2.164763936001691
     },
     {
      "category": "general_en",
      "visit": 1,
      "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
-     "output": "9fea8242ffee5916290b82c63e9d04aac0701a92ada6359b84e52db3ded69312",
-     "unique": 89,
-     "prefill_s": 0.5304056320019299,
-     "decode_s": 1.988643499003956,
-     "wall_s": 2.519049131005886
+     "output": "a401713e9f4aa23142b87c3170e5a60521e4b85c65b70452af517c8249c1fc74",
+     "unique": 92,
+     "prefill_s": 0.3061295169973164,
+     "decode_s": 1.8644039659993723,
+     "wall_s": 2.1705334829966887
     },
     {
      "category": "general_ja",
@@ -800,19 +800,19 @@
      "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
      "output": "10215cc103e44d213c3afbecc99108e1fa5e7d266db7c0a20ab6da20e0c6f58c",
      "unique": 82,
-     "prefill_s": 0.5300009569982649,
-     "decode_s": 1.9881648289956502,
-     "wall_s": 2.518165785993915
+     "prefill_s": 0.302301483003248,
+     "decode_s": 1.8635430409995024,
+     "wall_s": 2.1658445240027504
     },
     {
      "category": "mixed_ja_en",
      "visit": 1,
      "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
-     "output": "5d2c309a37b8ac56ab7c2aca7903c8f0a6ce01678cf209adf0e4ec93e1fe9c31",
-     "unique": 95,
-     "prefill_s": 0.5319478480014368,
-     "decode_s": 1.988723046000814,
-     "wall_s": 2.520670894002251
+     "output": "e3b617511b646e4b81b23ac4a85776a57e6d47750885c7338ca2faea151968e7",
+     "unique": 94,
+     "prefill_s": 0.30429540599288885,
+     "decode_s": 1.8609158200051752,
+     "wall_s": 2.165211225998064
     },
     {
      "category": "code",
@@ -820,19 +820,19 @@
      "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
      "output": "a12ef6996eac21abb28d652cf8718df639434aad9b000018d0f458777804b1d1",
      "unique": 65,
-     "prefill_s": 0.533356628002366,
-     "decode_s": 1.9893278109957464,
-     "wall_s": 2.5226844389981125
+     "prefill_s": 0.3065485340048326,
+     "decode_s": 1.8593794669941417,
+     "wall_s": 2.1659280009989743
     },
     {
      "category": "general_en",
      "visit": 2,
      "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
-     "output": "9fea8242ffee5916290b82c63e9d04aac0701a92ada6359b84e52db3ded69312",
-     "unique": 89,
-     "prefill_s": 0.5310201850006706,
-     "decode_s": 1.9892790590020013,
-     "wall_s": 2.520299244002672
+     "output": "a401713e9f4aa23142b87c3170e5a60521e4b85c65b70452af517c8249c1fc74",
+     "unique": 92,
+     "prefill_s": 0.30583873100113124,
+     "decode_s": 1.953579829998489,
+     "wall_s": 2.2594185609996202
     },
     {
      "category": "general_ja",
@@ -840,25 +840,24 @@
      "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
      "output": "10215cc103e44d213c3afbecc99108e1fa5e7d266db7c0a20ab6da20e0c6f58c",
      "unique": 82,
-     "prefill_s": 0.5300619099944015,
-     "decode_s": 1.988542254002823,
-     "wall_s": 2.5186041639972245
+     "prefill_s": 0.30274325200298335,
+     "decode_s": 1.862169874002575,
+     "wall_s": 2.1649131260055583
     },
     {
      "category": "mixed_ja_en",
      "visit": 2,
      "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
-     "output": "5d2c309a37b8ac56ab7c2aca7903c8f0a6ce01678cf209adf0e4ec93e1fe9c31",
-     "unique": 95,
-     "prefill_s": 0.5333783829992171,
-     "decode_s": 1.988789158000145,
-     "wall_s": 2.5221675409993622
+     "output": "e3b617511b646e4b81b23ac4a85776a57e6d47750885c7338ca2faea151968e7",
+     "unique": 94,
+     "prefill_s": 0.3082974060016568,
+     "decode_s": 1.8605998269995325,
+     "wall_s": 2.1688972330011893
     }
    ],
    "execution_profile": null,
    "manifest": null,
-   "peak_allocated_bytes": 36086518570,
-   "peak_device_gib": 34.53218078613281,
+   "peak_allocated_bytes": 36076032810,
    "model": "Qwen3.6-35B-A3B",
    "quant": "ParoQuant W4",
    "revision": "437eba06df05aad71a4dacdcaf3fff70ae1ee8a1",
@@ -874,30 +873,31 @@
      "/tmp/rel010/finite.py",
      "paro",
      "/home/lhl/.cache/huggingface/hub/models--shisa-ai--Qwen3.6-35B-A3B-PARO-packed/snapshots/437eba06df05aad71a4dacdcaf3fff70ae1ee8a1",
-     "/tmp/rel010/paro-check.json"
+     "/tmp/rel010/prep910/paro-check.json"
     ],
-    "commit": "1293eb9f99b0e3623551cb29b2529a3d9a4300a3"
+    "commit": "c52b58cbb2a1fd4d0ef587759e8f36736a8514c7"
    },
    "summary": {
     "prefill_tok_s": {
-     "min": 959.9189174503,
-     "median": 962.278100877537,
-     "max": 966.0359915193062,
-     "relative_stdev": 0.0023595642246520415
+     "min": 1660.7340510586343,
+     "median": 1675.7143936308,
+     "max": 1693.6734643623927,
+     "relative_stdev": 0.00592565936535365
     },
     "decode_tok_s": {
-     "min": 62.386644563587204,
-     "median": 64.36017288772751,
-     "max": 64.40358918132367,
-     "relative_stdev": 0.008844192263358369
+     "min": 65.52074199092186,
+     "median": 68.75233672830998,
+     "max": 68.84436695706822,
+     "relative_stdev": 0.013611704026894812
     },
     "wall_s": {
-     "min": 2.518165785993915,
-     "median": 2.5211858110014873,
-     "max": 2.5838249449952855,
-     "relative_stdev": 0.00724845272782602
+     "min": 2.164763936001691,
+     "median": 2.166963083000155,
+     "max": 2.2594185609996202,
+     "relative_stdev": 0.012343593986793636
     }
-   }
+   },
+   "peak_device_plus_process_anon_gib": 35.04775619506836
   },
   "dense": {
    "model_path": "/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf",

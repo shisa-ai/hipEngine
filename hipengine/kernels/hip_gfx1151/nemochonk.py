@@ -76,11 +76,11 @@ class NemochonkGlue:
             (x, weight, out, rows, hidden, eps),
         )
 
-    def group_rms_norm_gated(self, x, gate, weight, out, rows, heads, head_dim, eps):
+    def group_rms_norm_gated(self, x, gate, weight, out, rows, heads, head_dim, eps, gate_stride=0):
         self._call(
             "hipengine_nemochonk_group_rms_norm_gated_bf16",
-            (_V, _V, _V, _V, _I, _I, _I, _F),
-            (x, gate, weight, out, rows, heads, head_dim, eps),
+            (_V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (x, gate, weight, out, rows, heads, head_dim, int(gate_stride), eps),
         )
 
     def layer_norm(self, x, weight, bias, out, rows, width, eps):
@@ -349,6 +349,22 @@ class NemochonkGlue:
             (x, w, scale, selected, weights, accum, tokens, top_k, k, n),
         )
 
+    def mxfp4_dedup_relu2(self, x, w, scale, selected, out, pairs, top_k, k,
+                           n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_mxfp4_dedup_relu2",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale),
+        )
+
+    def mxfp4_dedup_accum(self, x, w, scale, selected, weights, accum, pairs,
+                           k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_dedup_accum",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (x, w, scale, selected, weights, accum, pairs, k, n),
+        )
+
     def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
                              expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
                              chunk_expert, chunk_start, chunk_rows, chunk_count,
@@ -381,31 +397,57 @@ class NemochonkGlue:
              chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
         )
 
-    def sorted_mxfp4_wmma_relu2(self, routed_in, w, scale, sorted_tokens,
-                                chunk_expert, chunk_start, chunk_rows, chunk_count,
-                                pair_hidden, k, n, clamp_scale):
+    def init_moe_activation(self, table, clamp_scale):
         self._call(
-            "hipengine_nemochonk_sorted_mxfp4_wmma_relu2",
-            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _F),
-            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
-             chunk_rows, chunk_count, pair_hidden, k, n, clamp_scale),
+            "hipengine_nemochonk_init_activation_table",
+            (_V, _F),
+            (table, float(clamp_scale)),
         )
 
-    def sorted_mxfp4_wmma_accum(self, pair_hidden, w, scale, sorted_orig,
-                                sorted_weights, chunk_expert, chunk_start,
-                                chunk_rows, chunk_count, pair_accum, k, n):
+    def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k):
         self._call(
-            "hipengine_nemochonk_sorted_mxfp4_wmma_accum",
-            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
-            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
-             chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
+            "hipengine_nemochonk_repack_mxfp4_weights",
+            (_V, _V, _V, _V, _I, _I, _I),
+            (w_src, s_src, w_dst, s_dst, count, n, k),
         )
+
+    def sorted_mxfp4_panel_relu2(self, routed_in, w, scale, sorted_tokens,
+                                 chunk_expert, chunk_start, chunk_rows,
+                                 chunk_count, activation, pair_hidden, k, n,
+                                 slots, max_chunks):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_panel_relu2",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I),
+            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
+             chunk_rows, chunk_count, activation, pair_hidden, k, n, slots,
+             max_chunks),
+        )
+
+    def sorted_mxfp4_panel_accum(self, pair_hidden, w, scale, sorted_orig,
+                                 sorted_weights, chunk_expert, chunk_start,
+                                 chunk_rows, chunk_count, pair_accum, k, n,
+                                 slots, max_chunks):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_panel_accum",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I),
+            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+             chunk_start, chunk_rows, chunk_count, pair_accum, k, n, slots,
+             max_chunks),
+        )
+
 
     def grouped_reduce(self, accum, out, tokens, top_k, width):
         self._call(
             "hipengine_nemochonk_grouped_reduce_f32_to_bf16",
             (_V, _V, _I, _I, _I),
             (accum, out, tokens, top_k, width),
+        )
+
+    def grouped_reduce_rms_norm(self, accum, weight, out, tokens, top_k, width, eps):
+        self._call(
+            "hipengine_nemochonk_grouped_reduce_rms_norm_bf16",
+            (_V, _V, _V, _I, _I, _I, _F),
+            (accum, weight, out, tokens, top_k, width, eps),
         )
 
     def mxfp4_gemv(self, x, w, scale, out, k, n):
@@ -547,6 +589,27 @@ class NemochonkGlue:
             (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens, start_pos,
              num_heads, head_dim, topk, scale, sparse, block_table, live_counts,
              block_shift, max_blocks),
+        )
+
+    def decode_kv_fp8_paged(self, k_cache, v_cache, k_scales, v_scales, decoded,
+                            spans, rows_limit, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_decode_kv_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (k_cache, v_cache, k_scales, v_scales, decoded, block_table,
+             live_counts, rows_limit, block_shift, max_blocks),
+        )
+
+    def mqa_wmma_attention_decoded_paged(self, q, decoded, indices, out, tokens,
+                                         start_pos, num_heads, head_dim, topk,
+                                         scale, sparse, spans):
+        _, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_wmma_attention_decoded_paged",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V),
+            (q, decoded, indices, out, tokens, start_pos, num_heads, head_dim,
+             topk, scale, sparse, live_counts),
         )
 
     def mqa_wmma_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,

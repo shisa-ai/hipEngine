@@ -207,6 +207,8 @@ class Gemma4GGUFGenerator:
     # speculative registry and attaches it here before materialization.
     supports_stream_many = False
     supports_resident_session_kv = False
+    # Gemma 4's template is binary on/off; it has no token-budget controls.
+    supports_thinking_budget = False
     # Both routes publish one buffered chunk that carries the whole published
     # run, logprobs included: this generator's stream is the engine loop's
     # ``generate_detailed`` fallback chunk, and the MTP provider's
@@ -353,12 +355,22 @@ class Gemma4GGUFGenerator:
 
         return tuple(self.tokenizer.encode(str(text)))
 
+    def reasoning_control_spec(self):
+        from hipengine.chat.reasoning import (
+            ReasoningControlSpec,
+            parse_template_reasoning_spec,
+        )
+        spec = parse_template_reasoning_spec(getattr(self.tokenizer, "chat_template", ""))
+        return spec or ReasoningControlSpec(
+            native_levels=(), supports_off=True, default_enabled=False
+        )
+
     def render_chat_prompt(
         self,
         messages,
         *,
         tools=None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
         add_generation_prompt: bool = True,
     ) -> str:
         """Render the embedded template through the server's model protocol."""
@@ -380,17 +392,13 @@ class Gemma4GGUFGenerator:
         user: str,
         *,
         system: str | None = None,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
     ) -> tuple[int, ...]:
         """Tokenize one user turn through the artifact's chat template.
 
-        ``enable_thinking`` defaults to True. The Gemma 4 template treats it as a
-        bare variable defaulting to false, and the false branch emits an empty
-        thought channel that suppresses reasoning. Passing it explicitly keeps
-        the reasoning behaviour a caller gets from depending on a decision
-        rather than on a Jinja default.
-
-        The rendered template is a complete prompt, so it is encoded without
+        ``enable_thinking=None`` keeps the template's own default (off);
+        ``True``/``False`` explicitly enable or pre-close reasoning. The
+        rendered template is a complete prompt, so it is encoded without
         adding special tokens. The canonical template emits ``{{ bos_token }}``
         itself; adding BOS here would insert a second one, which is a prompt
         neither llama.cpp nor HuggingFace ever produces.

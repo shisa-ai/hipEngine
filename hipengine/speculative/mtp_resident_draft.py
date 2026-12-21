@@ -52,16 +52,22 @@ from hipengine.kernels.hip_gfx1100.moe.router import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     build_gguf_k_gemv,
-    gguf_q8_0_dual_gemv_f32_f32_out,
+    gguf_q5_k_gemv_f32_f32_out,
     gguf_q5_k_selected_gemv_bf16_bf16_out,
     gguf_q5_k_selected_silu_gemv_bf16_bf16_out,
+    gguf_q6_k_gemv_f32_f32_out,
+    gguf_q6_k_selected_gemv_bf16_bf16_out,
+    gguf_q6_k_selected_silu_gemv_bf16_bf16_out,
+    gguf_q8_0_dual_gemv_f32_f32_out,
     gguf_q8_0_gemv_f32_f32_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     build_gguf_q4_k_gemv,
+    gguf_q4_k_gemv_f32_f32_out,
     gguf_q4_k_quantize_bf16_q8_1,
     gguf_q4_k_quantize_f32_q8_1,
     gguf_q4_k_selected_dual_gemv_bf16_bf16_out,
+    gguf_q4_k_selected_gemv_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_pack8_gemv import (
     build_gguf_q6_k_pack8_gemv,
@@ -328,29 +334,49 @@ def apply_moe_down_combine(
     k_lib,
     combine_lib,
     cast_lib,
+    q4_lib=None,
     runtime: HipRuntime | None = None,
     stream: int = 0,
     stage_marker=None,
     selected_silu_down_fused: bool = False,
+    down_exps_qtype: GGMLQuantizationType = GGMLQuantizationType.Q5_K,
 ) -> None:
     """Device-resident NextN selected-MoE down + combine (no host readback).
 
     Mirrors the verifier's proven sequence so the draft path matches its bf16
     precision: one ``silu_mul`` over all ``top_k`` experts, one selected-down
-    GEMV that reads the device ``selected`` indices (raw Q5_K, selected order:
-    ``out[k] = down[selected[k]] @ inter[k]``), and one combine that folds the
-    routing-weighted expert sum + sigmoid-gated shared expert + residual.  The
-    expert indices and routing weights never leave the GPU.
+    GEMV that reads the device ``selected`` indices (raw Q5_K/Q6_K/Q4_K,
+    selected order: ``out[k] = down[selected[k]] @ inter[k]``), and one combine
+    that folds the routing-weighted expert sum + sigmoid-gated shared expert +
+    residual.  The expert indices and routing weights never leave the GPU.
 
     ``residual`` / ``shared_out`` are the draft's f32 buffers; they are cast to
     bf16 to feed the bf16 combine kernel, whose bf16 output is cast back to f32
     in ``ffn_out_f32_ptr`` for the downstream RMSNorm.
     """
     runtime = runtime or get_hip_runtime()
-    if selected_silu_down_fused:
-        # Exact replacement for silu_mul_separate_out_bf16 + Q5_K selected down:
+    fused_qtypes = {
+        GGMLQuantizationType.Q5_K: gguf_q5_k_selected_silu_gemv_bf16_bf16_out,
+        GGMLQuantizationType.Q6_K: gguf_q6_k_selected_silu_gemv_bf16_bf16_out,
+    }
+    selected_qtypes = {
+        GGMLQuantizationType.Q5_K: (
+            gguf_q5_k_selected_gemv_bf16_bf16_out,
+            k_lib,
+        ),
+        GGMLQuantizationType.Q6_K: (
+            gguf_q6_k_selected_gemv_bf16_bf16_out,
+            k_lib,
+        ),
+        GGMLQuantizationType.Q4_K: (
+            gguf_q4_k_selected_gemv_bf16_bf16_out,
+            q4_lib,
+        ),
+    }
+    if selected_silu_down_fused and down_exps_qtype in fused_qtypes:
+        # Exact replacement for silu_mul_separate_out_bf16 + selected down:
         # the fused kernel rounds SiLU(gate)*up to bf16 before the dot.
-        gguf_q5_k_selected_silu_gemv_bf16_bf16_out(
+        fused_qtypes[down_exps_qtype](
             gate_bf16_ptr, up_bf16_ptr, selected_ptr, down_exps_ptr, down_out_bf16_ptr,
             top_k, top_k, num_experts, inter, hidden,
             stream=stream, library=k_lib, runtime=runtime,
@@ -367,10 +393,17 @@ def apply_moe_down_combine(
             stage_marker("draft_run_moe_selected_silu")
         # Selected-down GEMV: each expert consumes its own intermediate row
         # (x_rows == rows == top_k  =>  lanes_per_x_row == 1  =>  x_row == row).
-        gguf_q5_k_selected_gemv_bf16_bf16_out(
+        if down_exps_qtype not in selected_qtypes:
+            raise NotImplementedError(
+                f"resident GGUF MTP draft selected down does not support {down_exps_qtype.name}"
+            )
+        selected_fn, selected_lib = selected_qtypes[down_exps_qtype]
+        if selected_lib is None:
+            selected_lib = build_gguf_q4_k_gemv(load=True)
+        selected_fn(
             inter_bf16_ptr, selected_ptr, down_exps_ptr, down_out_bf16_ptr,
             top_k, top_k, num_experts, inter, hidden,
-            stream=stream, library=k_lib, runtime=runtime,
+            stream=stream, library=selected_lib, runtime=runtime,
         )
         if stage_marker is not None:
             stage_marker("draft_run_moe_selected_down")
@@ -654,24 +687,80 @@ class Qwen35GGUFResidentMTPDraftRunner:
     def _qt(self, name: str) -> GGMLQuantizationType:
         return GGMLQuantizationType(self.weights[name][1])
 
+    def _dense_gemv_f32(
+        self,
+        x_ptr: int,
+        weight_name: str,
+        weight_ptr: int,
+        out_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        *,
+        stream: int = 0,
+    ) -> None:
+        """Launch one dense draft projection for its uploaded GGUF type."""
+
+        runtime = self.runtime or get_hip_runtime()
+        qtype = self._qt(weight_name)
+        if qtype == GGMLQuantizationType.Q8_0:
+            gguf_q8_0_gemv_f32_f32_out(
+                x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+                stream=stream, library=self._k_lib, runtime=runtime,
+            )
+        elif qtype == GGMLQuantizationType.Q4_K:
+            gguf_q4_k_gemv_f32_f32_out(
+                x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+                stream=stream, library=self._q4_lib, runtime=runtime,
+            )
+        elif qtype == GGMLQuantizationType.Q5_K:
+            gguf_q5_k_gemv_f32_f32_out(
+                x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+                stream=stream, library=self._k_lib, runtime=runtime,
+            )
+        elif qtype == GGMLQuantizationType.Q6_K:
+            gguf_q6_k_gemv_f32_f32_out(
+                x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+                stream=stream, library=self._k_lib, runtime=runtime,
+            )
+        else:
+            raise NotImplementedError(
+                f"resident GGUF MTP draft dense projection {weight_name} "
+                f"does not support {qtype.name}"
+            )
+
     def _check_real_model_qtypes(self) -> None:
+        dense_types = (
+            GGMLQuantizationType.Q8_0,
+            GGMLQuantizationType.Q4_K,
+            GGMLQuantizationType.Q5_K,
+            GGMLQuantizationType.Q6_K,
+        )
         expected = {
-            "blk.40.nextn.eh_proj.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.attn_q.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.attn_k.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.attn_v.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.attn_output.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.ffn_gate_exps.weight": GGMLQuantizationType.Q4_K,
-            "blk.40.ffn_up_exps.weight": GGMLQuantizationType.Q4_K,
-            "blk.40.ffn_down_exps.weight": GGMLQuantizationType.Q5_K,
-            "blk.40.ffn_gate_shexp.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.ffn_up_shexp.weight": GGMLQuantizationType.Q8_0,
-            "blk.40.ffn_down_shexp.weight": GGMLQuantizationType.Q8_0,
-            "output.weight": GGMLQuantizationType.Q6_K,
+            "blk.40.nextn.eh_proj.weight": dense_types,
+            "blk.40.attn_q.weight": dense_types,
+            "blk.40.attn_k.weight": dense_types,
+            "blk.40.attn_v.weight": dense_types,
+            "blk.40.attn_output.weight": dense_types,
+            "blk.40.ffn_gate_exps.weight": (GGMLQuantizationType.Q4_K,),
+            "blk.40.ffn_up_exps.weight": (GGMLQuantizationType.Q4_K,),
+            "blk.40.ffn_down_exps.weight": (
+                GGMLQuantizationType.Q5_K,
+                GGMLQuantizationType.Q6_K,
+                GGMLQuantizationType.Q4_K,
+            ),
+            "blk.40.ffn_gate_shexp.weight": dense_types,
+            "blk.40.ffn_up_shexp.weight": dense_types,
+            "blk.40.ffn_down_shexp.weight": dense_types,
+            "output.weight": (GGMLQuantizationType.Q6_K,),
         }
-        for name, qtype in expected.items():
-            if self._qt(name) != qtype:
-                raise NotImplementedError(f"resident GGUF MTP draft expects {name}={qtype.name}")
+        for name, allowed in expected.items():
+            qtype = self._qt(name)
+            if qtype not in allowed:
+                names = "/".join(value.name for value in allowed)
+                raise NotImplementedError(
+                    f"resident GGUF MTP draft expects {name} in {names}, got {qtype.name}"
+                )
 
     def _upload(self, name: str, data: np.ndarray | None = None) -> DeviceBuffer:
         array = self._get(name) if data is None else data
@@ -2193,26 +2282,28 @@ class Qwen35GGUFResidentMTPDraftRunner:
         )
         if stage_marker is not None:
             stage_marker("draft_run_project_norm_concat")
-        if not self._try_dense_q8_dp4a_f32(
-            self.concat.ptr,
-            self.eh_proj.ptr,
-            self.projected.ptr,
-            stage=dense_q8_stage,
-            rows=1,
-            in_features=h * 2,
-            out_features=h,
-            stream=stream,
-        ):
-            gguf_q8_0_gemv_f32_f32_out(
+        if not (
+            self._qt("blk.40.nextn.eh_proj.weight") == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_f32(
                 self.concat.ptr,
+                self.eh_proj.ptr,
+                self.projected.ptr,
+                stage=dense_q8_stage,
+                rows=1,
+                in_features=h * 2,
+                out_features=h,
+                stream=stream,
+            )
+        ):
+            self._dense_gemv_f32(
+                self.concat.ptr,
+                "blk.40.nextn.eh_proj.weight",
                 self.eh_proj.ptr,
                 self.projected.ptr,
                 1,
                 h * 2,
                 h,
                 stream=stream,
-                library=self._k_lib,
-                runtime=runtime,
             )
         if stage_marker is not None:
             stage_marker("draft_run_project_eh_proj")
@@ -2235,21 +2326,45 @@ class Qwen35GGUFResidentMTPDraftRunner:
         kv_heads = self.num_kv_heads
         d = self.qk_head_dim
         self._project_current_to_attn_normed(self.seed_a, dense_q8_stage="init_project", stream=stream)
-        if not self._try_dense_q8_dp4a_dual_f32(
-            self.attn_normed.ptr,
-            self.wk.ptr,
-            self.wv.ptr,
-            self.key_cur.ptr,
-            self.value_cur.ptr,
-            stage="init_kv",
-            rows=1,
-            in_features=h,
-            out_features_a=kv_heads * d,
-            out_features_b=kv_heads * d,
-            stream=stream,
+        wk_qtype = self._qt("blk.40.attn_k.weight")
+        wv_qtype = self._qt("blk.40.attn_v.weight")
+        if not (
+            wk_qtype == GGMLQuantizationType.Q8_0
+            and wv_qtype == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_dual_f32(
+                self.attn_normed.ptr,
+                self.wk.ptr,
+                self.wv.ptr,
+                self.key_cur.ptr,
+                self.value_cur.ptr,
+                stage="init_kv",
+                rows=1,
+                in_features=h,
+                out_features_a=kv_heads * d,
+                out_features_b=kv_heads * d,
+                stream=stream,
+            )
         ):
-            gguf_q8_0_gemv_f32_f32_out(self.attn_normed.ptr, self.wk.ptr, self.key_cur.ptr, 1, h, kv_heads * d, stream=stream, library=self._k_lib, runtime=runtime)
-            gguf_q8_0_gemv_f32_f32_out(self.attn_normed.ptr, self.wv.ptr, self.value_cur.ptr, 1, h, kv_heads * d, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.attn_normed.ptr,
+                "blk.40.attn_k.weight",
+                self.wk.ptr,
+                self.key_cur.ptr,
+                1,
+                h,
+                kv_heads * d,
+                stream=stream,
+            )
+            self._dense_gemv_f32(
+                self.attn_normed.ptr,
+                "blk.40.attn_v.weight",
+                self.wv.ptr,
+                self.value_cur.ptr,
+                1,
+                h,
+                kv_heads * d,
+                stream=stream,
+            )
         mtp_rmsnorm_f32(self.key_cur.ptr, self.k_norm.ptr, self.key_cur.ptr, kv_heads, d, eps=self.eps, stream=stream, library=self._mtp_lib, runtime=runtime)
         rotary_dim = self._rotary_dim_from_rope_table(cos)
         runtime.memcpy_async(
@@ -2359,29 +2474,55 @@ class Qwen35GGUFResidentMTPDraftRunner:
             gpu_events.mark("draft_gpu_run_project", depth=gpu_event_depth)
         t_qkv0 = time.perf_counter() if sync_stages else 0.0
         t_stage = t_qkv0 if sync_stages else t_stage
-        qkv_dp4a = self._try_dense_q8_dp4a_triple_f32(
-            self.attn_normed.ptr,
-            self.wq.ptr,
-            self.wk.ptr,
-            self.wv.ptr,
-            self.q_full.ptr,
-            self.key_cur.ptr,
-            self.value_cur.ptr,
-            stage="qkv",
-            rows=1,
-            in_features=h,
-            out_features_a=heads * 2 * d,
-            out_features_b=kv_heads * d,
-            out_features_c=kv_heads * d,
-            stream=stream,
+        wq_qtype = self._qt("blk.40.attn_q.weight")
+        wk_qtype = self._qt("blk.40.attn_k.weight")
+        wv_qtype = self._qt("blk.40.attn_v.weight")
+        qkv_dp4a = (
+            wq_qtype == GGMLQuantizationType.Q8_0
+            and wk_qtype == GGMLQuantizationType.Q8_0
+            and wv_qtype == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_triple_f32(
+                self.attn_normed.ptr,
+                self.wq.ptr,
+                self.wk.ptr,
+                self.wv.ptr,
+                self.q_full.ptr,
+                self.key_cur.ptr,
+                self.value_cur.ptr,
+                stage="qkv",
+                rows=1,
+                in_features=h,
+                out_features_a=heads * 2 * d,
+                out_features_b=kv_heads * d,
+                out_features_c=kv_heads * d,
+                stream=stream,
+            )
         )
         if not qkv_dp4a:
-            gguf_q8_0_gemv_f32_f32_out(self.attn_normed.ptr, self.wq.ptr, self.q_full.ptr, 1, h, heads * 2 * d, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.attn_normed.ptr,
+                "blk.40.attn_q.weight",
+                self.wq.ptr,
+                self.q_full.ptr,
+                1,
+                h,
+                heads * 2 * d,
+                stream=stream,
+            )
         mtp_split_q_gate_f32(self.q_full.ptr, self.query.ptr, self.gate.ptr, 1, heads, d, stream=stream, library=self._mtp_lib, runtime=runtime)
         mtp_rmsnorm_f32(self.query.ptr, self.q_norm.ptr, self.query.ptr, heads, d, eps=self.eps, stream=stream, library=self._mtp_lib, runtime=runtime)
         t_stage = mark_stage("draft_run_qkv_q_gate", t_stage)
         if not qkv_dp4a:
-            gguf_q8_0_gemv_f32_f32_out(self.attn_normed.ptr, self.wk.ptr, self.key_cur.ptr, 1, h, kv_heads * d, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.attn_normed.ptr,
+                "blk.40.attn_k.weight",
+                self.wk.ptr,
+                self.key_cur.ptr,
+                1,
+                h,
+                kv_heads * d,
+                stream=stream,
+            )
         mtp_rmsnorm_f32(self.key_cur.ptr, self.k_norm.ptr, self.key_cur.ptr, kv_heads, d, eps=self.eps, stream=stream, library=self._mtp_lib, runtime=runtime)
         mtp_rope_f32(
             self.query.ptr,
@@ -2411,7 +2552,16 @@ class Qwen35GGUFResidentMTPDraftRunner:
         )
         t_stage = mark_stage("draft_run_qkv_k_rope", t_stage)
         if not qkv_dp4a:
-            gguf_q8_0_gemv_f32_f32_out(self.attn_normed.ptr, self.wv.ptr, self.value_cur.ptr, 1, h, kv_heads * d, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.attn_normed.ptr,
+                "blk.40.attn_v.weight",
+                self.wv.ptr,
+                self.value_cur.ptr,
+                1,
+                h,
+                kv_heads * d,
+                stream=stream,
+            )
         if dense_key_cache is not None:
             if dense_value_cache is None:
                 raise ValueError("dense_value_cache is required with dense_key_cache")
@@ -2509,17 +2659,29 @@ class Qwen35GGUFResidentMTPDraftRunner:
         )
         t_stage = mark_stage("draft_run_attention_core", t_stage)
         mtp_sigmoid_gate_mul_f32(self.attn.ptr, self.gate.ptr, self.gated.ptr, heads, d, stream=stream, library=self._mtp_lib, runtime=runtime)
-        if not self._try_dense_q8_dp4a_f32(
-            self.gated.ptr,
-            self.wo.ptr,
-            self.wo_out.ptr,
-            stage="attn_out",
-            rows=1,
-            in_features=heads * d,
-            out_features=h,
-            stream=stream,
+        if not (
+            self._qt("blk.40.attn_output.weight") == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_f32(
+                self.gated.ptr,
+                self.wo.ptr,
+                self.wo_out.ptr,
+                stage="attn_out",
+                rows=1,
+                in_features=heads * d,
+                out_features=h,
+                stream=stream,
+            )
         ):
-            gguf_q8_0_gemv_f32_f32_out(self.gated.ptr, self.wo.ptr, self.wo_out.ptr, 1, heads * d, h, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.gated.ptr,
+                "blk.40.attn_output.weight",
+                self.wo.ptr,
+                self.wo_out.ptr,
+                1,
+                heads * d,
+                h,
+                stream=stream,
+            )
         mtp_add_f32(self.projected.ptr, self.wo_out.ptr, self.attended.ptr, h, stream=stream, library=self._mtp_lib, runtime=runtime)
         t_stage = mark_stage("draft_run_attention_out", t_stage)
         add_aggregate_stage("draft_run_attention", t_attention0)
@@ -2594,47 +2756,90 @@ class Qwen35GGUFResidentMTPDraftRunner:
         t_stage = mark_stage("draft_run_ffn_selected_gate_up", t_stage)
         if gpu_events is not None:
             gpu_events.mark("draft_gpu_run_ffn_selected_gate_up", depth=gpu_event_depth)
-        shared_gate_up_dp4a = self._try_dense_q8_dp4a_dual_f32(
-            self.post_norm.ptr,
-            self.shared_gate.ptr,
-            self.shared_up.ptr,
-            self.shared_gate_out.ptr,
-            self.shared_up_out.ptr,
-            stage="shared_gate_up",
-            rows=1,
-            in_features=h,
-            out_features_a=inter,
-            out_features_b=inter,
-            stream=stream,
-        )
-        if not shared_gate_up_dp4a:
-            gguf_q8_0_dual_gemv_f32_f32_out(
+        shared_gate_qtype = self._qt("blk.40.ffn_gate_shexp.weight")
+        shared_up_qtype = self._qt("blk.40.ffn_up_shexp.weight")
+        shared_gate_up_dp4a = (
+            shared_gate_qtype == GGMLQuantizationType.Q8_0
+            and shared_up_qtype == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_dual_f32(
                 self.post_norm.ptr,
                 self.shared_gate.ptr,
                 self.shared_up.ptr,
                 self.shared_gate_out.ptr,
                 self.shared_up_out.ptr,
-                1,
-                h,
-                inter,
+                stage="shared_gate_up",
+                rows=1,
+                in_features=h,
+                out_features_a=inter,
+                out_features_b=inter,
                 stream=stream,
-                library=self._k_lib,
-                runtime=runtime,
             )
+        )
+        if not shared_gate_up_dp4a:
+            if (
+                shared_gate_qtype == GGMLQuantizationType.Q8_0
+                and shared_up_qtype == GGMLQuantizationType.Q8_0
+            ):
+                gguf_q8_0_dual_gemv_f32_f32_out(
+                    self.post_norm.ptr,
+                    self.shared_gate.ptr,
+                    self.shared_up.ptr,
+                    self.shared_gate_out.ptr,
+                    self.shared_up_out.ptr,
+                    1,
+                    h,
+                    inter,
+                    stream=stream,
+                    library=self._k_lib,
+                    runtime=runtime,
+                )
+            else:
+                self._dense_gemv_f32(
+                    self.post_norm.ptr,
+                    "blk.40.ffn_gate_shexp.weight",
+                    self.shared_gate.ptr,
+                    self.shared_gate_out.ptr,
+                    1,
+                    h,
+                    inter,
+                    stream=stream,
+                )
+                self._dense_gemv_f32(
+                    self.post_norm.ptr,
+                    "blk.40.ffn_up_shexp.weight",
+                    self.shared_up.ptr,
+                    self.shared_up_out.ptr,
+                    1,
+                    h,
+                    inter,
+                    stream=stream,
+                )
         t_stage = mark_stage("draft_run_ffn_shared_gate_up", t_stage)
         mtp_silu_mul_f32(self.shared_gate_out.ptr, self.shared_up_out.ptr, self.shared_inter.ptr, inter, stream=stream, library=self._mtp_lib, runtime=runtime)
         t_stage = mark_stage("draft_run_ffn_shared_silu", t_stage)
-        if not self._try_dense_q8_dp4a_f32(
-            self.shared_inter.ptr,
-            self.shared_down.ptr,
-            self.shared_out.ptr,
-            stage="shared_down",
-            rows=1,
-            in_features=inter,
-            out_features=h,
-            stream=stream,
+        if not (
+            self._qt("blk.40.ffn_down_shexp.weight") == GGMLQuantizationType.Q8_0
+            and self._try_dense_q8_dp4a_f32(
+                self.shared_inter.ptr,
+                self.shared_down.ptr,
+                self.shared_out.ptr,
+                stage="shared_down",
+                rows=1,
+                in_features=inter,
+                out_features=h,
+                stream=stream,
+            )
         ):
-            gguf_q8_0_gemv_f32_f32_out(self.shared_inter.ptr, self.shared_down.ptr, self.shared_out.ptr, 1, inter, h, stream=stream, library=self._k_lib, runtime=runtime)
+            self._dense_gemv_f32(
+                self.shared_inter.ptr,
+                "blk.40.ffn_down_shexp.weight",
+                self.shared_down.ptr,
+                self.shared_out.ptr,
+                1,
+                inter,
+                h,
+                stream=stream,
+            )
         t_stage = mark_stage("draft_run_ffn_shared_down", t_stage)
         # A one-row shared-gate dot needs parallelism across hidden columns; the
         # generic F32 linear only parallelizes across output rows.
@@ -2695,10 +2900,12 @@ class Qwen35GGUFResidentMTPDraftRunner:
             k_lib=self._k_lib,
             combine_lib=self._combine_lib,
             cast_lib=self._cast_lib,
+            q4_lib=self._q4_lib,
             runtime=runtime,
             stream=stream,
             stage_marker=mark_substage if sync_stages else None,
             selected_silu_down_fused=bool(getattr(self, "_selected_silu_down_fused", False)),
+            down_exps_qtype=self._qt("blk.40.ffn_down_exps.weight"),
         )
 
         add_aggregate_stage("draft_run_moe_down_combine", t_moe_down0)

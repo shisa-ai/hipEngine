@@ -1,5 +1,6 @@
 """Exercise Muse chat over HTTP without requiring weights."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ class MuseEngine:
     max_sequence_length = None
     vision_uses_chat_template = MuseGlimmerGGUFGenerator.vision_uses_chat_template
     vision_prompt_marker = MuseGlimmerGGUFGenerator.vision_prompt_marker
+    vision_chat_media_parts = MuseGlimmerGGUFGenerator.vision_chat_media_parts
 
     def generate_multimodal_detailed(self, prompt, media, sampling):
         from hipengine.generation.registry import GenerationOutput
@@ -26,7 +28,9 @@ class MuseEngine:
         # The media route reads the generator's capability, just like LLM.
         target.vision_model_path = 'fake-mmproj.gguf'
         target.chat_tool_parser = MuseGlimmerToolParser()
-        target.chat_reasoning_parser = MuseGlimmerReasoningParser(None)
+        target.chat_reasoning_parser = MuseGlimmerReasoningParser(
+            SimpleNamespace(decode=lambda ids, skip_special=False: '<|start|>assistant')
+        )
         self._text_generator = target
 
     @property
@@ -38,6 +42,7 @@ class MuseEngine:
 
     def generate(self, prompts, sampling_params):
         self.prompt = prompts[0]
+        self.sampling = sampling_params
         return [SimpleNamespace(text=self.reply, generated_token_ids=(1, 2))]
 
 
@@ -99,3 +104,181 @@ def test_muse_chat(stream, tool):
         calls = [c['function'] for p in parts for c in p.get('tool_calls') or []]
         assert calls[0]['name'] == 'weather'
         assert json.loads(''.join(c.get('arguments', '') for c in calls)) == {'city': 'Paris'}
+
+
+_MINI_TEMPLATE = (
+    Path(__file__).parent / 'fixtures' / 'muse_glimmer' / 'reasoning_mini.jinja'
+).read_text()
+
+
+def _post_15(body, reply=' to=user<|message|>ok'):
+    engine = MuseEngine(reply)
+    engine._text_generator.tokenizer = SimpleNamespace(chat_template=_MINI_TEMPLATE)
+    engine.tokenize = lambda text: [1, 2, 3]
+    engine.detokenize = lambda token_ids, skip_special=False: '</think>'
+    config = ServerConfig(model='fake', served_model_name='muse', eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    request = dict(model='muse', max_tokens=10,
+                   messages=[{'role': 'user', 'content': 'hi'}])
+    request.update(body)
+    with TestClient(create_app(config, llm=engine)) as client:
+        return engine, client.post('/v1/chat/completions', json=request)
+
+
+@pytest.mark.parametrize(
+    ('body', 'expected_strength'),
+    [
+        ({}, '512'),
+        ({'enable_thinking': True}, '512'),
+        ({'reasoning_effort': 'minimal'}, '8'),
+        ({'reasoning_effort': 'low'}, '8'),
+        ({'reasoning_effort': 'medium'}, '32'),
+        ({'reasoning_effort': 'high'}, '256'),
+        ({'reasoning_effort': 'xhigh'}, '512'),
+        ({'reasoning_effort': 'max'}, '512'),
+        ({'chat_template_kwargs': {'reasoning_effort': 'medium'}}, '32'),
+        ({'chat_template_kwargs': {'reasoning_strength': 'low'}}, '8'),
+    ],
+)
+def test_muse_15_reasoning_effort_controls(body, expected_strength):
+    engine, response = _post_15(body)
+    assert response.status_code == 200, response.text
+    assert f'Reasoning strength: {expected_strength}.' in str(engine.prompt)
+    # Muse reasoning is template-controlled; effort defaults must not attach
+    # the Qwen-style </think> token budget this generator rejects.
+    assert engine.sampling.thinking_hard_token_cap is None
+    assert not engine.sampling.thinking_close_token_ids
+
+
+@pytest.mark.parametrize(
+    ('body', 'param'),
+    [
+        ({'reasoning_effort': 'none'}, 'reasoning_effort'),
+        ({'reasoning_effort': 'off'}, 'reasoning_effort'),
+        ({'enable_thinking': False}, 'enable_thinking'),
+        ({'chat_template_kwargs': {'enable_thinking': False}}, 'chat_template_kwargs.enable_thinking'),
+        ({'thinking': {'type': 'disabled'}}, 'thinking.type'),
+        ({'reasoning_effort': 'bogus'}, 'reasoning_effort'),
+        ({'chat_template_kwargs': {'reasoning_strength': 'bogus'}},
+         'chat_template_kwargs.reasoning_strength'),
+    ],
+)
+def test_muse_15_unsupported_reasoning_controls_are_400(body, param):
+    engine, response = _post_15(body)
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error' and error['param'] == param
+    assert not hasattr(engine, 'prompt')
+
+
+def test_muse_15_rejects_explicit_budget_fields():
+    engine, response = _post_15({'hard_think_cap': 12})
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['param'] == 'hard_think_cap'
+    assert 'thinking-budget' in error['message']
+
+
+def test_muse_15_reports_resolved_level_and_reasoning_usage():
+    reply = ' to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>ok'
+    engine, response = _post_15({'reasoning_effort': 'minimal'}, reply=reply)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['hipengine']['reasoning_controls'] == {
+        'enabled': True,
+        'requested_effort': 'minimal',
+        'resolved_level': 'low',
+        'rounded': True,
+    }
+    assert body['usage']['reasoning_tokens'] == 1
+    assert body['usage']['completion_tokens_details']['reasoning_tokens'] == 1
+
+    engine, response = _post_15(
+        {'chat_template_kwargs': {'reasoning_strength': '8'}},
+        reply=reply,
+    )
+    assert response.status_code == 200, response.text
+    metadata = response.json()['hipengine']['reasoning_controls']
+    assert metadata['requested_effort'] == '8'
+    assert metadata['resolved_level'] == 'low'
+    assert 'rounded' not in metadata
+
+
+def test_muse_15_conflicting_reasoning_controls_are_400():
+    engine, response = _post_15({
+        'reasoning_effort': 'high',
+        'chat_template_kwargs': {'reasoning_strength': 'low'},
+    })
+    assert response.status_code == 400, response.text
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error'
+    assert error['param'] in {'reasoning_effort', 'chat_template_kwargs.reasoning_strength'}
+    assert 'conflicting reasoning controls' in error['message']
+    assert not hasattr(engine, 'prompt')
+
+
+def test_muse_15_commentary_with_tools_is_content():
+    reply = (' to=commentary<|message|>Checking.<|eom|><|start|>assistant to=weather'
+             '<|message|><atem:function_calls><atem:invoke name="weather">'
+             '<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
+             '</atem:function_calls><|eot|>')
+    tools = [dict(type='function', function=dict(name='weather', parameters={
+        'type': 'object', 'properties': {'city': {'type': 'string'}}}))]
+    engine, response = _post_15({'tools': tools}, reply=reply)
+    assert response.status_code == 200, response.text
+    choice = response.json()['choices'][0]
+    assert choice['finish_reason'] == 'tool_calls'
+    assert choice['message']['content'] == 'Checking.'
+    assert choice['message']['tool_calls'][0]['function']['name'] == 'weather'
+
+
+def test_muse_explicit_thinking_budget_still_fails_loudly():
+    from hipengine.generation.registry import GenerationRequest
+
+    engine = MuseEngine(' to=user<|message|>ok')
+    request = GenerationRequest(
+        prompts=((1,),), max_tokens=10, temperature=0.0, top_p=1.0,
+        ignore_eos=False, thinking_hard_token_cap=100, thinking_close_token_ids=(1, 2),
+    )
+    with pytest.raises(NotImplementedError, match='thinking budgets'):
+        MuseGlimmerGGUFGenerator._validate_request(engine._text_generator, request)
+
+
+def _png_url():
+    import base64
+    import io
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new('RGB', (32, 32)).save(image, 'PNG')
+    return 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+
+
+@pytest.mark.parametrize(
+    ('parts', 'expected_user', 'images'),
+    [
+        ([('image',), ('text', 'color?')], '<|patch|>color?', 1),
+        ([('text', 'Before '), ('image',), ('text', ' after')], 'Before <|patch|> after', 1),
+        ([('text', 'A:'), ('image',), ('text', 'B:'), ('image',), ('text', 'same?')],
+         'A:<|patch|>B:<|patch|>same?', 2),
+        # A control token typed by the user stays escaped; only typed image
+        # parts become native markers.
+        ([('text', 'literal <|patch|> '), ('image',)], 'literal < |patch|> <|patch|>', 1),
+        ([('text', 'literal <'), ('text', '|patch|> '), ('image',), ('text', 'after')],
+         'literal < |patch|> <|patch|>after', 1),
+    ],
+)
+def test_muse_15_image_parts_render_native_markers(parts, expected_user, images):
+    url = _png_url()
+    content = [
+        {'type': 'text', 'text': part[1]} if part[0] == 'text'
+        else {'type': 'image_url', 'image_url': {'url': url}}
+        for part in parts
+    ]
+    engine, response = _post_15({'messages': [{'role': 'user', 'content': content}]},
+                                reply=' to=user<|message|>black')
+    assert response.status_code == 200, response.text
+    assert f'<|start|>user<|message|>{expected_user}<|eot|>' in engine.prompt
+    assert engine.prompt.count('<|patch|>') == images
+    assert engine.prompt.startswith('<|begin_of_text|><|start|>system<|message|>')
+    assert response.json()['choices'][0]['message']['content'] == 'black'

@@ -1044,7 +1044,7 @@ def test_chat_completion_reasoning_object_budget_overrides_top_level_controls() 
     assert fake.tokenize_calls == ["closing</think>\n"]
 
 
-def test_chat_completion_reasoning_type_disabled_wins_over_enabled_true() -> None:
+def test_chat_completion_conflicting_reasoning_controls_are_400() -> None:
     fake = FakeLLM(outputs=["answer"], token_map={"</think>": [42, 43]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
@@ -1059,15 +1059,12 @@ def test_chat_completion_reasoning_type_disabled_wins_over_enabled_true() -> Non
         },
     )
 
-    assert response.status_code == 200
-    prompt = fake.calls[-1][0][0]
-    assert "<|im_start|>assistant\n<think>\n\n</think>\n\n" in prompt
-    assert "Do not include hidden reasoning" in prompt
-    assert "close </think> before exceeding" not in prompt
-    sampling = fake.calls[-1][1]
-    assert sampling.thinking_hard_token_cap is None
-    assert sampling.thinking_close_token_ids == ()
-    assert fake.tokenize_calls == []
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] in {"reasoning.type", "reasoning.enabled"}
+    assert "conflicting reasoning controls" in error["message"]
+    assert fake.calls == []
 
 
 def test_chat_completion_rejects_hard_close_without_think_marker() -> None:

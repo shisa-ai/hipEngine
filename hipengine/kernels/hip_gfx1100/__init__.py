@@ -164,6 +164,11 @@ GGUF_Q4_K_M_SERVER_PLAIN_AR_MAX_ACTIVE_REQUESTS_BY_MAX_SEQUENCE_LENGTH = {
 # that must stay on protect_decode (e.g. the A4 frozen UD-Q4_K_M gates).
 GGUF_Q4_K_M_PREFILL_DECODE_POLICY = "fair"
 GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS = 256
+# One 512-row MoE pass amortizes expert grouping on the W7900. Keep dense
+# projections and concurrent fair scheduling on the 256-row default.
+GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY = {
+    QWEN35_MOE_H2048_E256_GEOMETRY: 512,
+}
 GGUF_Q4_K_M_FAIR_PREFILL_BURST_CHUNKS = 1
 # Clean W7900 SOL-G5 p512/d24 evidence admits the state-bound composite GGUF
 # graph when at least 24 decode transitions amortize capture/instantiate/close.
@@ -1563,6 +1568,7 @@ __all__ = [
     "GGUF_Q4_K_M_SERVER_PLAIN_AR_MAX_ACTIVE_REQUESTS_BY_MAX_SEQUENCE_LENGTH",
     "GGUF_Q4_K_M_PREFILL_DECODE_POLICY",
     "GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS",
+    "GGUF_Q4_K_M_SINGLE_REQUEST_CHUNKS_BY_GEOMETRY",
     "GGUF_Q4_K_M_FAIR_PREFILL_BURST_CHUNKS",
     "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS",
     "GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE",
