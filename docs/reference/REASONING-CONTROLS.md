@@ -63,8 +63,9 @@ nested objects:
 - an explicit off together with any budget field or `allow_unbounded=true`.
 
 `allow_unbounded=true` removes the effort-derived host cap; an explicit hard cap
-or `max_think_tokens` still applies. Like a budget field, it opens reasoning on
-a template that defaults to off.
+or `max_think_tokens` still applies. It only lifts a cap: it never opens
+reasoning on a template that defaults to off, and on a model without thinking
+budgets it is already satisfied (a no-op).
 
 Off aliases are `none`, `off`, `disabled`, `disable`, `0`, `false`, `nothink`,
 and `no_think`.

@@ -10981,10 +10981,12 @@ def _thinking_control_from_request(
             code="invalid_request",
             param=param,
         )
-    if enabled is None and effective_enabled is False and (budget_params or allow_unbounded):
+    if enabled is None and effective_enabled is False and budget_params:
         # A reasoning budget asks for reasoning. On a template that defaults
         # to off, open it natively instead of enforcing a budget on a prompt
         # whose reasoning block the template already closed.
+        # ``allow_unbounded`` only lifts a host cap: it never opens
+        # reasoning, and with no host budget it is already satisfied.
         enabled = True
         effective_enabled = True
         resolved_level = "on"

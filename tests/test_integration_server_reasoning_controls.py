@@ -771,19 +771,32 @@ def test_conflicting_allow_unbounded_values_are_rejected(first, second):
     assert response.json()["error"]["param"] == "reasoning.allow_unbounded"
 
 
-def test_allow_unbounded_with_explicit_off_is_rejected_and_alone_opens_reasoning():
+def test_allow_unbounded_with_explicit_off_is_rejected_and_never_opens_reasoning():
     _, response = _post(
         _qwen35_target(), {"enable_thinking": False, "thinking": {"allow_unbounded": True}}
     )
     assert response.status_code == 400
     assert response.json()["error"]["param"] == "thinking.allow_unbounded"
-    engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": True}})
+    # allow_unbounded lifts a host cap; it is not a request for reasoning.
+    for value in (True, False):
+        engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": value}})
+        assert response.status_code == 200, response.text
+        assert _prompt_text(engine).endswith("<think></think>")
+
+
+@pytest.mark.parametrize("make_target", [_gemma4_target, _inkling2_target])
+def test_allow_unbounded_is_a_no_op_without_host_budgets(make_target):
+    # Reproduced in review: on default-off Gemma 4 (no thinking budgets) it
+    # opened native reasoning.
+    engine, response = _post(make_target(), {}, engine_type=_SingleTokenMarkerEngine)
     assert response.status_code == 200, response.text
-    assert _prompt_text(engine).endswith("<think>")
-    # An explicit false is not a request for reasoning.
-    engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": False}})
+    baseline = _prompt_text(engine)
+    engine, response = _post(
+        make_target(), {"thinking": {"allow_unbounded": True}}, engine_type=_SingleTokenMarkerEngine
+    )
     assert response.status_code == 200, response.text
-    assert _prompt_text(engine).endswith("<think></think>")
+    assert _prompt_text(engine) == baseline
+    assert _sampling(engine).thinking_hard_token_cap is None
 
 
 _JSON_FORMAT = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
