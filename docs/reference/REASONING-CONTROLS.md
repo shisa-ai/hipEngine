@@ -58,7 +58,13 @@ nested objects:
   `hard_close_message`, `hard_close_sequence` with its nested copy. Different
   budget kinds are not synonyms: an explicit hard cap still wins over
   `max_think_tokens`;
-- an explicit off together with any budget field.
+- `thinking.allow_unbounded` and `reasoning.allow_unbounded` with different
+  values;
+- an explicit off together with any budget field or `allow_unbounded=true`.
+
+`allow_unbounded=true` removes the effort-derived host cap; an explicit hard cap
+or `max_think_tokens` still applies. Like a budget field, it opens reasoning on
+a template that defaults to off.
 
 Off aliases are `none`, `off`, `disabled`, `disable`, `0`, `false`, `nothink`,
 and `no_think`.
@@ -193,9 +199,9 @@ strength aliases are exact native values and do not set `rounded`.
 
 Responses with reasoning report the count in both
 `usage.completion_tokens_details.reasoning_tokens` (the OpenAI field) and
-`usage.reasoning_tokens` (a hipEngine extension that predates this contract and
-that `hipengine chat` reads), on non-streaming responses and on usage-bearing
-streams, not only for tool calls.
+`usage.reasoning_tokens` (a hipEngine extension that predates this contract,
+kept for existing HTTP clients; `hipengine chat` reads either field), on
+non-streaming responses and on usage-bearing streams, not only for tool calls.
 
 `GET /v1/hipengine/capabilities` publishes the loaded model's declaration under
 `features.reasoning_controls.model`:

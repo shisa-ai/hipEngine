@@ -10645,6 +10645,7 @@ def _thinking_control_from_request(
             effort_assignments.append((text, param))
 
     budget_sources: dict[str, tuple[Any, str]] = {}
+    unbounded_params: list[str] = []
     budget_kinds = {"max_tokens": "hard_think_cap", "budget_tokens": "hard_think_cap",
                     "thinking_budget": "hard_think_cap", "thinking_token_budget": "hard_think_cap"}
 
@@ -10760,7 +10761,19 @@ def _thinking_control_from_request(
                     param=f"{prefix}.type",
                 )
         add_enabled(value.get("enabled"), f"{prefix}.enabled")
-        allow_unbounded = bool(_maybe_bool(value.get("allow_unbounded"), allow_unbounded))
+        raw_unbounded = value.get("allow_unbounded")
+        if raw_unbounded is not None:
+            param = f"{prefix}.allow_unbounded"
+            parsed_unbounded = _maybe_bool(raw_unbounded, None)
+            if parsed_unbounded is None:
+                raise OpenAIHTTPError(
+                    400, f"{param} must be a boolean", code="invalid_request", param=param
+                )
+            # Same rule as budgets: two objects must not disagree.
+            note_budget(bool(parsed_unbounded), param)
+            allow_unbounded = bool(parsed_unbounded)
+            if allow_unbounded:
+                unbounded_params.append(param)
         add_effort(value.get("effort"), f"{prefix}.effort")
         budget_tokens = value.get("budget_tokens")
         hard_think_cap, was_budget = budget_alias(
@@ -10944,13 +10957,14 @@ def _thinking_control_from_request(
     else:
         # Effort-scale templates open reasoning at their default level.
         effective_enabled = True
-    if enabled is False and budget_params:
+    if enabled is False and (budget_params or unbounded_params):
+        param = (budget_params or unbounded_params)[0]
         raise OpenAIHTTPError(
             400,
-            f"conflicting reasoning controls: {budget_params[0]} sets a reasoning budget "
+            f"conflicting reasoning controls: {param} sets a reasoning budget "
             "but reasoning is disabled",
             code="invalid_request",
-            param=budget_params[0],
+            param=param,
         )
     if enabled is None and effective_enabled is False and (budget_params or allow_unbounded):
         # A reasoning budget asks for reasoning. On a template that defaults

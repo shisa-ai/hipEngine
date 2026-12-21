@@ -757,3 +757,28 @@ def test_template_closed_think_block_leaves_content_alone():
     message = response.json()["choices"][0]["message"]
     assert message["content"] == "answer"
     assert not message.get("reasoning_content")
+
+
+@pytest.mark.parametrize("first,second", [(True, False), (False, True)])
+def test_conflicting_allow_unbounded_values_are_rejected(first, second):
+    _, response = _post(
+        _qwen35_target(),
+        {"thinking": {"allow_unbounded": first}, "reasoning": {"allow_unbounded": second}},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "reasoning.allow_unbounded"
+
+
+def test_allow_unbounded_with_explicit_off_is_rejected_and_alone_opens_reasoning():
+    _, response = _post(
+        _qwen35_target(), {"enable_thinking": False, "thinking": {"allow_unbounded": True}}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "thinking.allow_unbounded"
+    engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": True}})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think>")
+    # An explicit false is not a request for reasoning.
+    engine, response = _post(_qwen35_target(), {"thinking": {"allow_unbounded": False}})
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think></think>")
