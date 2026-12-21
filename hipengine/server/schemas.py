@@ -195,6 +195,17 @@ class TokenDiagnosticRequest(_OpenAIBaseModel):
     session: Any | None = None
 
 
+class EvalItem(_OpenAIBaseModel):
+    id: str = Field(min_length=1)
+    prompt_ids: list[int] = Field(min_length=1)
+    gold_ids: list[int] = Field(min_length=1)
+
+
+class EvalRequest(_OpenAIBaseModel):
+    items: list[EvalItem] = Field(min_length=1)
+    top_logprobs: int = Field(default=1, ge=1, le=20)
+
+
 class FitContextRequest(TokenDiagnosticRequest):
     max_tokens: int | None = Field(default=None, ge=0)
 

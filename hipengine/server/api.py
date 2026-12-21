@@ -92,6 +92,7 @@ from hipengine.server.schemas import (
     ChatMessage,
     CompletionRequest,
     DetokenizeRequest,
+    EvalRequest,
     FitContextRequest,
     SongGenerationRequest,
     TokenDiagnosticRequest,
@@ -7879,6 +7880,42 @@ def create_app(
             "token_ids": list(token_ids),
             "token_count": len(token_ids),
             "timing": {"tokenize_ms": round(tokenize_ms, 3)},
+        }
+
+    @app.post("/v1/hipengine/eval")
+    async def teacher_forced_eval(
+        request: EvalRequest,
+        _auth: None = Depends(require_auth),
+    ) -> dict[str, Any]:
+        """Teacher-forced NLL/top-1 eval through the live serving engine.
+
+        Gold tokens are forced through ``LLM.generate_detailed()`` with
+        ``logprobs=True``; the request competes with live traffic for the
+        engine, so callers should run it on an idle server or accept the
+        scheduling delay.
+        """
+
+        from hipengine.benchmark.teacher_forced_eval import evaluate_teacher_forced
+
+        engine = get_llm()
+        try:
+            payload = await run_in_threadpool(
+                evaluate_teacher_forced,
+                engine,
+                [item.model_dump() for item in request.items],
+                top_logprobs=int(request.top_logprobs),
+            )
+        except ValueError as exc:
+            raise OpenAIHTTPError(
+                400,
+                str(exc),
+                code="invalid_eval_request",
+                param="items",
+            ) from exc
+        return {
+            "object": "hipengine.eval",
+            "model": config.model_id,
+            **payload,
         }
 
     @app.post("/v1/hipengine/detokenize")

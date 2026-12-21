@@ -131,6 +131,12 @@ from hipengine.benchmark.reasoning_length import (
     split_reasoning,
     summarize_records,
 )
+from hipengine.benchmark.teacher_forced_eval import (
+    KIND as TEACHER_FORCED_EVAL_KIND,
+    SCHEMA_VERSION as TEACHER_FORCED_EVAL_SCHEMA_VERSION,
+    evaluate_teacher_forced,
+    score_teacher_forced_output,
+)
 from hipengine.benchmark.speculative import (
     D2HCounts,
     SpeculativeBenchmarkModels,
@@ -142,6 +148,10 @@ from hipengine.benchmark.speculative import (
 )
 
 __all__ = [
+    "TEACHER_FORCED_EVAL_KIND",
+    "TEACHER_FORCED_EVAL_SCHEMA_VERSION",
+    "evaluate_teacher_forced",
+    "score_teacher_forced_output",
     "REASONING_LENGTH_PROBE_KIND",
     "REASONING_LENGTH_PROBE_SCHEMA_VERSION",
     "analyze_run",
