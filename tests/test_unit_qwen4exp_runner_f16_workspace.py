@@ -30,10 +30,12 @@ def test_owner_is_bounded_reused_and_freed(enabled, chunk):
         with runner._wide_f16_activation_context():
             owner = wide_f16_activation_workspace()
             assert owner is not None
-            assert owner.nbytes == qwen4_exp_wide_f16_activation_nbytes(
-                cfg, context_tokens=4352, prefill_chunk_size=chunk)
+            assert (owner.nbytes + owner.pack_nbytes + owner.streamk_nbytes
+                    == qwen4_exp_wide_f16_activation_nbytes(
+                        cfg, context_tokens=4352, prefill_chunk_size=chunk))
             assert owner.nbytes == 2 * chunk * 10_240
-            assert runtime.live[owner.ptr] == owner.nbytes
+            assert runtime.live[owner.ptr] == (
+                owner.nbytes + owner.pack_nbytes + owner.streamk_nbytes)
         assert wide_f16_activation_workspace() is None
         assert len(runtime.live) == len(before) + 1
         runner.reset()
@@ -63,7 +65,8 @@ def test_capacity_clamps_to_context(enabled):
         with runner._wide_f16_activation_context():
             owner = wide_f16_activation_workspace()
             assert owner.nbytes == 2 * 256 * 10_240
-            assert runtime.live[owner.ptr] == owner.nbytes
+            assert runtime.live[owner.ptr] == (
+                owner.nbytes + owner.pack_nbytes + owner.streamk_nbytes)
 
 
 def test_default_allocates_qualified_workspace(enabled):

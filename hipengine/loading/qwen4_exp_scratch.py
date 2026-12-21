@@ -13,8 +13,22 @@ def wide_q8_pack_nbytes(config, *, context_tokens: int, prefill_chunk_size: int)
     return 8192 * 2048 // 32 * 34
 
 
+def wide_q8_streamk_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
+    """Caller-owned slot storage for the two-kernel 128x128 stream-K sibling.
+
+    Two slots per CTA cover the partial segments of the 40-CTA persistent grid.
+    The reservation is geometry-only and applies to any prefill capacity that
+    can reach the route's row window (rows >= 128); the route itself further
+    requires K >= 4096, rows <= 1024 and total_tiles <= 32.
+    """
+    rows = min(int(context_tokens), int(prefill_chunk_size))
+    if rows < 128:
+        return 0
+    return 2 * 40 * 128 * 128 * 4
+
+
 def qwen4_exp_wide_f16_activation_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
-    """Bound the cast owner and its disjoint temporary weight storage."""
+    """Bound the cast owner and its disjoint weight/stream-K storage."""
     rows = min(int(context_tokens), int(prefill_chunk_size))
     if rows <= 0:
         raise ValueError("wide F16 activation capacity must be positive")
@@ -26,8 +40,11 @@ def qwen4_exp_wide_f16_activation_nbytes(config, *, context_tokens: int, prefill
         config.attention_head_count * config.attention_key_length,
         config.expert_feed_forward_length,
     )
-    return 2 * rows * width + wide_q8_pack_nbytes(
-        config, context_tokens=context_tokens, prefill_chunk_size=prefill_chunk_size)
+    return (2 * rows * width
+            + wide_q8_pack_nbytes(
+                config, context_tokens=context_tokens, prefill_chunk_size=prefill_chunk_size)
+            + wide_q8_streamk_nbytes(
+                config, context_tokens=context_tokens, prefill_chunk_size=prefill_chunk_size))
 
 
 def qwen4_exp_qsa_wmma_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):

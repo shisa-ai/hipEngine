@@ -397,7 +397,8 @@ __device__ __noinline__ void wide_split_range_fallback(
 // shared memory.
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
           int WMMA_REP = 1, bool SPLIT = false, bool PADDED = false,
-          bool GRMEAN = false, bool PACKED = false, bool RESIDUAL = false, int CROSS = 3>
+          bool GRMEAN = false, bool PACKED = false, bool RESIDUAL = false, int CROSS = 3,
+          bool STREAMK = false>
 __device__ __forceinline__ void wide_tile_gemm(
     const uint8_t* __restrict__ w_base,  // first weight row of this block
     const size_t wrow_bytes,
@@ -421,7 +422,14 @@ __device__ __forceinline__ void wide_tile_gemm(
     const float* __restrict__ gr_inv_rms = nullptr,
     const float* __restrict__ gr_norm_weight = nullptr,
     // Optional F16 image of the mixed output, half(value) per element.
-    half_t* __restrict__ gr_out_f16 = nullptr) {
+    half_t* __restrict__ gr_out_f16 = nullptr,
+    // Stream-K segment: accumulate only [ks_begin, ks_end) and publish the
+    // raw accumulator fragment to ``sk_slot`` for the separate reduce kernel.
+    int ks_begin = 0,
+    int ks_end = -1,
+    float* __restrict__ sk_slot = nullptr) {
+  static_assert(!STREAMK || (!GRMEAN && !SPLIT && !RESIDUAL && WMMA_REP == 1),
+                "stream-K partial writes require the plain dense-wide owner");
   constexpr int WAVES_M = BM / WTM;
   constexpr int TM = WTM / 16;
   constexpr int TN = WTN / 16;
@@ -575,12 +583,14 @@ __device__ __forceinline__ void wide_tile_gemm(
   }
 
   const int nks = K / WIDE_BK;
-  load_regs(0);
+  const int ks_start = STREAMK ? ks_begin : 0;
+  const int ks_stop = STREAMK ? (ks_end < 0 ? nks : ks_end) : nks;
+  load_regs(ks_start);
   store_lds();
   __syncthreads();
 
-  for (int ks = 0; ks < nks; ++ks) {
-    if (ks + 1 < nks) load_regs(ks + 1);
+  for (int ks = ks_start; ks < ks_stop; ++ks) {
+    if (ks + 1 < ks_stop) load_regs(ks + 1);
 
 #pragma unroll
     for (int kk = 0; kk < WIDE_BK; kk += 16) {
@@ -660,8 +670,21 @@ __device__ __forceinline__ void wide_tile_gemm(
     }
 
     __syncthreads();
-    if (ks + 1 < nks) store_lds();
+    if (ks + 1 < ks_stop) store_lds();
     __syncthreads();
+  }
+
+  if constexpr (STREAMK) {
+    constexpr int kFrag = TM * TN * 8;
+    float* slot = sk_slot + static_cast<size_t>(tid) * kFrag;
+    int idx = 0;
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int j = 0; j < TN; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) slot[idx++] = acc[i][j][e];
+    return;
   }
 
   if constexpr (SPLIT) {
@@ -790,6 +813,159 @@ __device__ __forceinline__ void wide_tile_gemm(
       }
     }
   }
+}
+
+// Stream-K partial/reduce pair for underfilled 128x128 F16-input grids.
+// The first kernel partitions the flat (tile, K-tile) unit range across a
+// fixed 40-CTA grid; each CTA touches at most two tiles when total_tiles < 40,
+// so its segments publish to slots 2*cta and 2*cta+1. The second kernel sums
+// contributors in increasing CTA order (fixed-order reduce) and runs the
+// ordinary dense-wide epilogue. No inter-CTA spin wait, flags or epoch state
+// is needed, so concurrent launches on independent streams cannot deadlock.
+template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL>
+__global__ void __launch_bounds__(WIDE_THREADS, 1)
+q8_0_dense_wide_streamk_partial_kernel(
+    const x_t* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    float* __restrict__ sk_slots,
+    const int rows,
+    const int in_features,
+    const int out_features,
+    const int tiles_m,
+    const int total_units) {
+  __shared__ __align__(16) half_t As[BM * WIDE_LDS_STRIDE];
+  __shared__ __align__(16) half_t Bs[BN * WIDE_LDS_STRIDE];
+  const int cta = static_cast<int>(blockIdx.x);
+  const int grid = static_cast<int>(gridDim.x);
+  const int nks = in_features / WIDE_BK;
+  const size_t wrow_bytes =
+      static_cast<size_t>(in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
+  const int start = static_cast<int>(static_cast<int64_t>(total_units) * cta / grid);
+  const int end = static_cast<int>(static_cast<int64_t>(total_units) * (cta + 1) / grid);
+  int seg = 0;
+  for (int unit = start; unit < end; ++seg) {
+    const int tile_id = unit / nks;
+    const int ks_begin = unit - tile_id * nks;
+    const int tile_end_unit = (tile_id + 1) * nks;
+    const int seg_end_unit = end < tile_end_unit ? end : tile_end_unit;
+    const int ks_end = ks_begin + (seg_end_unit - unit);
+    const int ty = tile_id / tiles_m;
+    const int tx = tile_id - ty * tiles_m;
+    const int m0 = tx * BM;
+    const int t0 = ty * BN;
+    const int slot_id = cta * 2 + seg;
+    wide_tile_gemm<x_t, BM, BN, WTM, WTN, TAIL, 1, false, false, false,
+                   false, false, 3, true>(
+        qweight + static_cast<size_t>(m0) * wrow_bytes, wrow_bytes,
+        out_features - m0, x, in_features, nullptr, out_features, rows, t0, m0,
+        As, Bs, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, ks_begin, ks_end,
+        sk_slots + static_cast<size_t>(slot_id) * (BM * BN));
+    __syncthreads();
+    unit = seg_end_unit;
+  }
+}
+
+template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL>
+__global__ void __launch_bounds__(WIDE_THREADS, 1)
+q8_0_dense_wide_streamk_reduce_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ sk_slots,
+    const int rows,
+    const int in_features,
+    const int out_features,
+    const int tiles_m,
+    const int total_units,
+    const int grid) {
+  __shared__ __align__(16) float stg_all[8 * 256];
+  constexpr int WAVES_M = BM / WTM;
+  constexpr int TM = WTM / 16;
+  constexpr int TN = WTN / 16;
+  constexpr int kFrag = TM * TN * 8;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int wm = wave % WAVES_M;
+  const int wn = wave / WAVES_M;
+  const int tile_id = static_cast<int>(blockIdx.x);
+  const int ty = tile_id / tiles_m;
+  const int tx = tile_id - ty * tiles_m;
+  const int m0 = tx * BM;
+  const int t0 = ty * BN;
+  const int nks = in_features / WIDE_BK;
+  const int tile_start = tile_id * nks;
+  const int tile_end = tile_start + nks;
+  float8_t acc[TM][TN];
+#pragma unroll
+  for (int i = 0; i < TM; ++i)
+#pragma unroll
+    for (int j = 0; j < TN; ++j)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
+  for (int c = 0; c < grid; ++c) {
+    const int start = static_cast<int>(static_cast<int64_t>(total_units) * c / grid);
+    const int end = static_cast<int>(static_cast<int64_t>(total_units) * (c + 1) / grid);
+    if (start >= tile_end || end <= tile_start) continue;
+    const int seg = (start < tile_start) ? 1 : 0;
+    const int slot_id = c * 2 + seg;
+    const float* slot = sk_slots + static_cast<size_t>(slot_id) * (BM * BN) +
+                        static_cast<size_t>(tid) * kFrag;
+    int idx = 0;
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int j = 0; j < TN; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[i][j][e] += slot[idx++];
+  }
+  bool jact[TN];
+#pragma unroll
+  for (int j = 0; j < TN; ++j)
+    jact[j] = !TAIL || (t0 + wn * WTN + j * 16) < rows;
+  float* stg = stg_all + wave * 256;
+#pragma unroll
+  for (int i = 0; i < TM; ++i) {
+    const int ml = wm * WTM + i * 16;
+    const bool ok = !TAIL || (m0 + ml < out_features);
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      if (ok && (!TAIL || jact[j])) {
+        wide_store_tile(acc[i][j], stg, out, out_features, rows, t0,
+                        wn * WTN + j * 16, m0 + ml, lane);
+      }
+    }
+  }
+}
+
+template <bool TAIL>
+int dense_wide128x128_streamk_launch(
+    const void* x, const void* qweight, void* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    void* sk_slots, hipStream_t stream) {
+  constexpr int BM = 128, BN = 128, WTM = 64, WTN = 32;
+  const int tiles_m = static_cast<int>((out_features + BM - 1) / BM);
+  const int tiles_n = static_cast<int>((rows + BN - 1) / BN);
+  const int total_tiles = tiles_m * tiles_n;
+  const int nks = static_cast<int>(in_features / WIDE_BK);
+  const int total_units = total_tiles * nks;
+  int grid = 40;
+  if (total_units < grid) grid = total_units;
+  hipLaunchKernelGGL(
+      (q8_0_dense_wide_streamk_partial_kernel<half_t, BM, BN, WTM, WTN, TAIL>),
+      dim3(grid), dim3(WIDE_THREADS), 0, stream,
+      static_cast<const half_t*>(x), static_cast<const uint8_t*>(qweight),
+      static_cast<float*>(sk_slots), static_cast<int>(rows),
+      static_cast<int>(in_features), static_cast<int>(out_features),
+      tiles_m, total_units);
+  int err = static_cast<int>(hipGetLastError());
+  if (err) return err;
+  hipLaunchKernelGGL(
+      (q8_0_dense_wide_streamk_reduce_kernel<half_t, BM, BN, WTM, WTN, TAIL>),
+      dim3(total_tiles), dim3(WIDE_THREADS), 0, stream,
+      static_cast<float*>(out), static_cast<const float*>(sk_slots),
+      static_cast<int>(rows), static_cast<int>(in_features),
+      static_cast<int>(out_features), tiles_m, total_units, grid);
+  return static_cast<int>(hipGetLastError());
 }
 
 // PADDED computes all WMMA row fragments from the existing zero-filled LDS
@@ -1448,6 +1624,33 @@ HIPENGINE_DENSE_WIDE_EXPORT(hipengine_gguf_q8_0_dense_wide256_f16in_f32_f32_out,
                             half_t, 128, 256, 64, 64)
 HIPENGINE_DENSE_WIDE_EXPORT(hipengine_gguf_q8_0_dense_wide128x128_f16in_f32_f32_out,
                             half_t, 128, 128, 64, 32)
+
+// Two-kernel stream-K sibling for underfilled 128x128 grids (total_tiles < 40,
+// rows <= 1024, K >= 128). The Python wrapper gates admission and supplies
+// 2 * min(40, total_units) * 128 * 128 * 4 bytes of caller-owned slot storage.
+extern "C" int hipengine_gguf_q8_0_dense_wide128x128_streamk_f16in_f32_f32_out(
+    const void* x, const void* qweight, void* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    int64_t threads, void* sk_slots, hipStream_t stream) {
+  (void)threads;
+  if (!x || !qweight || !out || !sk_slots || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || rows > INT32_MAX || in_features > INT32_MAX ||
+      out_features > INT32_MAX || (in_features % WIDE_BK) != 0 ||
+      ((reinterpret_cast<uintptr_t>(sk_slots) & 15u) != 0))
+    return static_cast<int>(hipErrorInvalidValue);
+  const int tiles_m = static_cast<int>((out_features + 127) / 128);
+  const int tiles_n = static_cast<int>((rows + 127) / 128);
+  const int total_tiles = tiles_m * tiles_n;
+  const int nks = static_cast<int>(in_features / WIDE_BK);
+  if (total_tiles >= 40 || nks < 2)
+    return static_cast<int>(hipErrorInvalidValue);
+  const bool tail = wide_bounded_tiles() || (rows % 128) != 0 ||
+                    (out_features % 128) != 0;
+  return tail ? dense_wide128x128_streamk_launch<true>(
+                    x, qweight, out, rows, in_features, out_features, sk_slots, stream)
+              : dense_wide128x128_streamk_launch<false>(
+                    x, qweight, out, rows, in_features, out_features, sk_slots, stream);
+}
 HIPENGINE_DENSE_WIDE_EXPORT_BF16(
     hipengine_gguf_q8_0_dense_wide256_bf16in_f32_f32_out, uint16_t)
 // Narrow-output tiles for the K10240/N320 hyper-connection down projection,

@@ -287,7 +287,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
 from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
-from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes
+from hipengine.loading.qwen4_exp_scratch import (
+    qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes, wide_q8_streamk_nbytes,
+)
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
 
@@ -4103,9 +4105,14 @@ def _run_qwen4_exp_gr_norm_down(
                 if reader != key:
                     down = resolve(backend=reader.backend, layer=reader.layer,
                                    quant=reader.quant, variant=reader.variant)
+            streamk_kwargs = (
+                {"streamk_ptr": workspace.streamk_ptr,
+                 "streamk_nbytes": workspace.streamk_nbytes}
+                if workspace.streamk_ptr and not pack_kwargs else {}
+            )
             down(workspace.ptr, down_weight.allocation("raw").tensor.ptr,
                  scratch.low_rank.ptr, rows, width, low_rank,
-                 stream=stream, runtime=runtime, **pack_kwargs)
+                 stream=stream, runtime=runtime, **pack_kwargs, **streamk_kwargs)
             return bool(scale_ptr)
     if pending_write is not None:
         _qwen4_exp_gr_flush_write(
@@ -12299,6 +12306,9 @@ class Qwen4ExpGGUFResidentModelRunner:
             wide_f16_activation_session(
                 workspace_ptr=buffer.ptr, workspace_nbytes=buffer.nbytes,
                 pack_nbytes=wide_q8_pack_nbytes(
+                    self.config, context_tokens=self.max_sequence_length,
+                    prefill_chunk_size=self._prefill_workspaces[0].prefill_chunk_size),
+                streamk_nbytes=wide_q8_streamk_nbytes(
                     self.config, context_tokens=self.max_sequence_length,
                     prefill_chunk_size=self._prefill_workspaces[0].prefill_chunk_size)),
             enabled=bool(self.dense_f16_pair_enabled),

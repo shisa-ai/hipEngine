@@ -781,10 +781,17 @@ class WideF16ActivationWorkspace:
     ptr: int
     nbytes: int
     pack_nbytes: int = 0
+    streamk_ptr: int = 0
+    streamk_nbytes: int = 0
 
     def __post_init__(self) -> None:
         if self.pack_nbytes < 0 or (self.pack_nbytes and (self.ptr + self.nbytes) % 16):
             raise ValueError('invalid wide Q8 packing workspace')
+        if self.streamk_nbytes < 0 or (
+                self.streamk_nbytes and (
+                    self.streamk_ptr <= 0 or self.streamk_ptr % 16
+                    or self.streamk_ptr != self.ptr + self.nbytes + self.pack_nbytes)):
+            raise ValueError('invalid wide Q8 stream-K workspace')
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
             raise ValueError("wide F16 activation workspace must be non-empty")
 
@@ -958,18 +965,27 @@ def wide_f16_activation_session(
     workspace_ptr: int = 0,
     workspace_nbytes: int = 0,
     pack_nbytes: int = 0,
+    streamk_nbytes: int = 0,
 ) -> Iterator[None]:
-    """Reserve the optional packing tail outside the activation and mirror span."""
+    """Reserve the optional packing and stream-K tails outside the activation span."""
 
     pair = _wide_f16_activation_pair.get()
     if pair is not None and not _owns_wide_f16_pair(pair):
         raise ValueError("session requires the workspace's owning context")
     workspace = None
     if enabled and (int(workspace_ptr) or int(workspace_nbytes)):
+        total = int(workspace_nbytes)
+        pack = int(pack_nbytes)
+        streamk = int(streamk_nbytes)
+        if pack < 0 or streamk < 0 or total <= pack + streamk:
+            raise ValueError('invalid wide F16 workspace tail layout')
+        activation = total - pack - streamk
         workspace = WideF16ActivationWorkspace(
             ptr=int(workspace_ptr),
-            nbytes=int(workspace_nbytes) - int(pack_nbytes),
-            pack_nbytes=int(pack_nbytes),
+            nbytes=activation,
+            pack_nbytes=pack,
+            streamk_ptr=(int(workspace_ptr) + activation + pack) if streamk else 0,
+            streamk_nbytes=streamk,
         )
     _invalidate_wide_f16_pair()
     token = _wide_f16_activation_workspace.set(workspace)

@@ -103,6 +103,47 @@ _WGP_BUILD_MIN_ROWS = 257
 _WGP_BUILD_MAX_ROWS = 1024
 
 
+# Two-kernel stream-K sibling for underfilled 128x128 grids. The C wrapper
+# accepts fewer than 40 tiles so each of the 40 persistent partial CTAs touches
+# at most two tiles (slots 2*cta and 2*cta+1). The caller supplies the slot
+# storage; the launch is split into a partial kernel and a fixed-order reduce
+# kernel, so no inter-CTA spin wait or epoch flag state is needed.
+DENSE_WIDE_STREAMK_TILE = 128
+DENSE_WIDE_STREAMK_CTAS = 40
+DENSE_WIDE_STREAMK_SLOT_BYTES = DENSE_WIDE_STREAMK_TILE * DENSE_WIDE_STREAMK_TILE * 4
+DENSE_WIDE_STREAMK_SYMBOL = (
+    "hipengine_gguf_q8_0_dense_wide128x128_streamk_f16in_f32_f32_out"
+)
+
+
+def dense_wide_streamk_slots_needed(rows: int, in_features: int, out_features: int) -> int:
+    """Return the slot bytes needed for the stream-K route, or 0 if ineligible.
+
+    Eligibility is geometry-only: prefill row counts in [128, 1024], a flat
+    tile grid below the 40-CTA part, at least two K-tiles, and a valid K step.
+    The same plan is mirrored by the runner's scratch reservation.
+    """
+    if rows < 128 or rows > _WGP_BUILD_MAX_ROWS:
+        return 0
+    if in_features <= 0 or in_features % K_TILE != 0 or out_features <= 0:
+        return 0
+    # The reduce launch and fixed-order slot reads only pay for themselves on
+    # long-K, narrow-output grids. Measured on gfx1151: K >= 4096 wins on every
+    # tested underfilled shape (1.15-2.64x); K <= 3072 is neutral or slower on
+    # multi-wave grids (K 2560 N512 rows512 0.96x, K 2048 N320 rows512 0.96x,
+    # K 640 N320 rows300 0.81x). Keep the policy geometry-only and conservative.
+    if in_features < 4096:
+        return 0
+    tiles_m = (out_features + DENSE_WIDE_STREAMK_TILE - 1) // DENSE_WIDE_STREAMK_TILE
+    tiles_n = (rows + DENSE_WIDE_STREAMK_TILE - 1) // DENSE_WIDE_STREAMK_TILE
+    total_tiles = tiles_m * tiles_n
+    nks = in_features // K_TILE
+    if total_tiles > 32 or nks < 2:
+        return 0
+    grid = min(DENSE_WIDE_STREAMK_CTAS, total_tiles * nks)
+    return 2 * grid * DENSE_WIDE_STREAMK_SLOT_BYTES
+
+
 def _launch(
     symbol: str,
     x_ptr: int,
@@ -117,6 +158,9 @@ def _launch(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
     build_profile: ProfileName = "decode",
+    streamk_allowed: bool = False,
+    streamk_ptr: int = 0,
+    streamk_nbytes: int = 0,
 ) -> None:
     if rows <= 0:
         raise ValueError("rows must be positive")
@@ -124,6 +168,18 @@ def _launch(
         raise ValueError(f"in_features must be a positive multiple of {K_TILE}")
     if out_features <= 0:
         raise ValueError("out_features must be positive")
+    if (streamk_ptr or streamk_nbytes) and not streamk_allowed:
+        raise ValueError("stream-K workspace is only accepted by the 128x128 F16 variant")
+
+    slots_needed = (
+        dense_wide_streamk_slots_needed(rows, in_features, out_features)
+        if streamk_allowed and (streamk_ptr or streamk_nbytes)
+        else 0
+    )
+    if slots_needed:
+        if (int(streamk_ptr) <= 0 or int(streamk_ptr) % 16
+                or int(streamk_nbytes) < slots_needed):
+            raise ValueError("invalid stream-K slot workspace")
 
     if (
         library is None
@@ -133,32 +189,57 @@ def _launch(
         build_profile = "prefill"
     library = library or build_gguf_q8_0_dense_wide(load=True, profile=build_profile)
     runtime = runtime or get_hip_runtime()
+    launch_symbol = DENSE_WIDE_STREAMK_SYMBOL if slots_needed else symbol
     # The launch census is the instrument a route-execution claim is checked
     # with, so this family has to record: a census that cannot see the kernel
     # cannot distinguish "did not run" from "not counted".
-    launch_census.record_launch("gguf_q8_0", symbol, rows, in_features, out_features)
-    fn = getattr(library, symbol)
-    fn.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_void_p,
-    ]
+    launch_census.record_launch("gguf_q8_0", launch_symbol, rows, in_features, out_features)
+    fn = getattr(library, launch_symbol)
     fn.restype = ctypes.c_int
-    err = fn(
-        ctypes.c_void_p(x_ptr),
-        ctypes.c_void_p(qweight_ptr),
-        ctypes.c_void_p(out_ptr),
-        ctypes.c_int64(rows),
-        ctypes.c_int64(in_features),
-        ctypes.c_int64(out_features),
-        ctypes.c_int64(threads),
-        ctypes.c_void_p(stream),
-    )
+    if slots_needed:
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        err = fn(
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(qweight_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_int64(rows),
+            ctypes.c_int64(in_features),
+            ctypes.c_int64(out_features),
+            ctypes.c_int64(threads),
+            ctypes.c_void_p(streamk_ptr),
+            ctypes.c_void_p(stream),
+        )
+    else:
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        err = fn(
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(qweight_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_int64(rows),
+            ctypes.c_int64(in_features),
+            ctypes.c_int64(out_features),
+            ctypes.c_int64(threads),
+            ctypes.c_void_p(stream),
+        )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
 
@@ -314,9 +395,11 @@ def qwen4_exp_gr_up_mean_residual_f16in_f32_out(
         runtime.check(int(err))
 
 
-def _make_wrapper(symbol: str, variant: str, build_profile: ProfileName = "decode"):
+def _make_wrapper(symbol: str, variant: str, build_profile: ProfileName = "decode",
+                  *, streamk_allowed: bool = False):
     def wrapper(*args, **kwargs) -> None:
-        _launch(symbol, *args, build_profile=build_profile, **kwargs)
+        _launch(symbol, *args, build_profile=build_profile,
+                streamk_allowed=streamk_allowed, **kwargs)
 
     wrapper.__name__ = f"gguf_q8_0_dense_wide_{variant}"
     wrapper.__qualname__ = wrapper.__name__
@@ -385,7 +468,10 @@ _VARIANTS = {
 }
 
 _WRAPPERS = {
-    variant: _make_wrapper(symbol, variant) for variant, symbol in _VARIANTS.items()
+    variant: _make_wrapper(
+        symbol, variant,
+        streamk_allowed=(variant == "dense_wide128x128_f16in_f32_f32_out"))
+    for variant, symbol in _VARIANTS.items()
 }
 
 
@@ -465,6 +551,7 @@ register_gguf_q8_0_dense_wide_kernels()
 __all__ = [
     "K_TILE",
     "build_gguf_q8_0_dense_wide",
+    "dense_wide_streamk_slots_needed",
     "f32_to_f16",
     "gguf_q8_0_dense_split64x128_f32_f32_out",
     "gguf_q8_0_dense_wide256_bf16in_f32_f32_out",
