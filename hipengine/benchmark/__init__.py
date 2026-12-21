@@ -107,6 +107,17 @@ from hipengine.benchmark.provenance import (
     collect_repo_state,
     validate_artifact_provenance,
 )
+from hipengine.benchmark.noise_probe import (
+    KIND as NOISE_PROBE_KIND,
+    amplification_trace,
+    inject_row_noise,
+    inject_weight_noise,
+    kl_summary,
+    matched_energy_error_character,
+    relative_l2,
+    resolution_probe,
+    sigma_for_energy_fraction,
+)
 from hipengine.benchmark.speculative import (
     D2HCounts,
     SpeculativeBenchmarkModels,
@@ -118,6 +129,15 @@ from hipengine.benchmark.speculative import (
 )
 
 __all__ = [
+    "NOISE_PROBE_KIND",
+    "amplification_trace",
+    "inject_row_noise",
+    "inject_weight_noise",
+    "kl_summary",
+    "matched_energy_error_character",
+    "relative_l2",
+    "resolution_probe",
+    "sigma_for_energy_fraction",
     "AGENTIC_ARTIFACT_KIND",
     "DEFAULT_CONFIRM_RUNS",
     "DEFAULT_MIN_FLOOR",
