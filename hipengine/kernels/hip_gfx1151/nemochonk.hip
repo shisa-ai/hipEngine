@@ -2704,13 +2704,49 @@ __global__ void nemochonk_mqa_flash_attention_fp8_paged_kernel(
 // with a second WMMA after the online-softmax update. The strict flash kernel
 // stays registered as the fallback for other geometries, exact verification,
 // and short prompts.
+// Pre-decode live FP8 K/V rows to FP16 once per attention call. The decoded
+// layout is [logical position][512] with K in [0,256) and V in [256,512),
+// applying the same BF16 rounding and FP16 clamp as the inline decode path.
+__global__ void nemochonk_decode_kv_fp8_paged_kernel(
+    const uint8_t* __restrict__ k_cache, const uint8_t* __restrict__ v_cache,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    uint16_t* __restrict__ decoded, const int32_t* __restrict__ block_table,
+    const int64_t* __restrict__ live_counts, int rows_limit, int block_shift,
+    int max_blocks) {
+  const int row = static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 6);
+  if (row >= rows_limit || row >= nemochonk_live_count(live_counts)) return;
+  const int chunk = threadIdx.x & 63;
+  uint16_t* dst = decoded + static_cast<int64_t>(row) * 512 + chunk * 8;
+  const int64_t phys = nemochonk_paged_row(block_table, row, block_shift, max_blocks);
+  if (phys < 0) {
+    *reinterpret_cast<nemo_attn_half8_t*>(dst) = nemo_attn_zero_half8();
+    return;
+  }
+  if (chunk < 32) {
+    const int blk = chunk >> 4;
+    const float scale = k_scales[phys * 2 + blk];
+    nemo_attn_e4m3x8_scaled_to_half(
+        k_cache + phys * 256 + chunk * 8, scale,
+        reinterpret_cast<nemo_attn_half_t*>(dst));
+  } else {
+    const int vchunk = chunk - 32;
+    const int blk = vchunk >> 4;
+    const float scale = v_scales[phys * 2 + blk];
+    nemo_attn_e4m3x8_scaled_to_half(
+        v_cache + phys * 256 + vchunk * 8, scale,
+        reinterpret_cast<nemo_attn_half_t*>(dst));
+  }
+}
+
+template <bool Decoded>
 __global__ void __launch_bounds__(128, 2)
 nemochonk_mqa_wmma_attention_fp8_paged_kernel(
     const uint16_t* q, const uint8_t* k_cache, const uint8_t* v_cache,
     const float* k_scales, const float* v_scales, const int32_t* indices,
     uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
     int topk, float scale, int sparse, const int32_t* block_table,
-    const int64_t* live_counts, int block_shift, int max_blocks) {
+    const int64_t* live_counts, int block_shift, int max_blocks,
+    const uint16_t* decoded) {
   constexpr int kHeads = 16;
   constexpr int kHeadDim = 256;
   constexpr int kDimGroups = 4;
@@ -2759,12 +2795,20 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
       if (sparse) {
         if (pos < topk) {
           const int idx = irow[pos];
-          if (idx >= 0) {
-            row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
+          if constexpr (Decoded) {
+            if (idx >= 0 && idx < live) row = idx;
+          } else {
+            if (idx >= 0) {
+              row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
+            }
           }
         }
       } else if (pos < total) {
-        row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+        if constexpr (Decoded) {
+          row = pos;
+        } else {
+          row = nemochonk_paged_row(block_table, pos, block_shift, max_blocks);
+        }
       }
       row_tile[tid] = row;
     }
@@ -2777,12 +2821,18 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
       nemo_attn_half_t* kd = &k_tile[key][dim];
       nemo_attn_half_t* vd = &v_tile[key][dim];
       if (row >= 0) {
-        const int blk = dim >> 7;
-        const int64_t row_off = row * kHeadDim + dim;
-        const float ks = k_scales[row * 2 + blk];
-        const float vs = v_scales[row * 2 + blk];
-        nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
-        nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+        if constexpr (Decoded) {
+          const uint16_t* src = decoded + row * 512 + dim;
+          *reinterpret_cast<uint4*>(kd) = *reinterpret_cast<const uint4*>(src);
+          *reinterpret_cast<uint4*>(vd) = *reinterpret_cast<const uint4*>(src + 256);
+        } else {
+          const int blk = dim >> 7;
+          const int64_t row_off = row * kHeadDim + dim;
+          const float ks = k_scales[row * 2 + blk];
+          const float vs = v_scales[row * 2 + blk];
+          nemo_attn_e4m3x8_scaled_to_half(k_cache + row_off, ks, kd);
+          nemo_attn_e4m3x8_scaled_to_half(v_cache + row_off, vs, vd);
+        }
       } else {
         *reinterpret_cast<nemo_attn_half8_t*>(kd) = nemo_attn_zero_half8();
         *reinterpret_cast<nemo_attn_half8_t*>(vd) = nemo_attn_zero_half8();
@@ -5487,12 +5537,55 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
   } else {
     dim3 grid(static_cast<unsigned>(tokens), 1, 1);
     dim3 block(128, 1, 1);
-    hipLaunchKernelGGL(nemochonk_mqa_wmma_attention_fp8_paged_kernel, grid, block,
-                       0, stream, q, k_cache, v_cache, k_scales, v_scales,
-                       indices, out, tokens, start_pos, num_heads, head_dim,
-                       topk, scale, sparse, block_table, live_counts,
-                       block_shift, max_blocks);
+    hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<false>),
+                       grid, block, 0, stream, q, k_cache, v_cache, k_scales,
+                       v_scales, indices, out, tokens, start_pos, num_heads,
+                       head_dim, topk, scale, sparse, block_table, live_counts,
+                       block_shift, max_blocks, nullptr);
   }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_decode_kv_fp8_paged(
+    const uint8_t* k_cache, const uint8_t* v_cache, const float* k_scales,
+    const float* v_scales, uint16_t* decoded, const int32_t* block_table,
+    const int64_t* live_counts, int rows_limit, int block_shift, int max_blocks,
+    hipStream_t stream) {
+  if (rows_limit <= 0) return 0;
+  if (!k_cache || !v_cache || !k_scales || !v_scales || !decoded ||
+      !block_table || !live_counts || block_shift < 0 || block_shift > 30 ||
+      max_blocks <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int blocks = (rows_limit + 1) / 2;
+  nemochonk_decode_kv_fp8_paged_kernel<<<blocks, 128, 0, stream>>>(
+      k_cache, v_cache, k_scales, v_scales, decoded, block_table, live_counts,
+      rows_limit, block_shift, max_blocks);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_mqa_wmma_attention_decoded_paged(
+    const uint16_t* q, const uint16_t* decoded, const int32_t* indices,
+    uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
+    int topk, float scale, int sparse, const int64_t* live_counts,
+    hipStream_t stream) {
+  if (tokens <= 0 || start_pos < 0 || num_heads != 16 || head_dim != 256 ||
+      topk < 0 || topk > NEMO_MAX_KEYS || q == nullptr || decoded == nullptr ||
+      out == nullptr || live_counts == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (sparse) {
+    if (indices == nullptr || topk <= 0) return static_cast<int>(hipErrorInvalidValue);
+  } else if (start_pos + tokens > NEMO_MAX_KEYS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+  const dim3 block(128, 1, 1);
+  hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<true>),
+                     grid, block, 0, stream, q, nullptr, nullptr, nullptr,
+                     nullptr, indices, out, tokens, start_pos, num_heads,
+                     head_dim, topk, scale, sparse, nullptr, live_counts, 0, 0,
+                     decoded);
   return static_cast<int>(hipGetLastError());
 }
 

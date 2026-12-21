@@ -359,6 +359,8 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
         scale = float(dim ** -0.5)
         block_shift = page.bit_length() - 1
 
+        decoded_ptr = allocator.alloc(live * 512 * 2)
+
         def compare_attention(
             q_ptr: int,
             indices_ptr: int,
@@ -369,6 +371,9 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
         ) -> np.ndarray:
             flash_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
             wmma_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            decoded_out_ptr = allocator.alloc(
+                out_tokens * heads * dim * 2, zero=True
+            )
             glue.mqa_flash_attention_fp8_paged(
                 q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
                 indices_ptr, flash_ptr, out_tokens, out_start, heads, dim,
@@ -379,12 +384,22 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
                 indices_ptr, wmma_ptr, out_tokens, out_start, heads, dim,
                 topk, scale, sparse, spans, block_shift, max_pages,
             )
+            glue.decode_kv_fp8_paged(
+                k_cache, v_cache, k_scale_dev, v_scale_dev, decoded_ptr, spans,
+                live, block_shift, max_pages,
+            )
+            glue.mqa_wmma_attention_decoded_paged(
+                q_ptr, decoded_ptr, indices_ptr, decoded_out_ptr, out_tokens,
+                out_start, heads, dim, topk, scale, sparse, spans,
+            )
             runtime.stream_synchronize(0)
             flash = download_bf16(flash_ptr, (out_tokens, heads, dim))
             wmma = download_bf16(wmma_ptr, (out_tokens, heads, dim))
+            decoded = download_bf16(decoded_out_ptr, (out_tokens, heads, dim))
             diff = np.abs(flash - wmma)
             assert float(diff.max()) <= 0.02
             assert float(diff.mean()) <= 2e-4
+            np.testing.assert_array_equal(decoded, wmma)
             return wmma
 
         # Dense causal path with a non-zero prefix position and shuffled pages.

@@ -2084,6 +2084,16 @@ class NemochonkDeviceRunner:
         )
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
+        self._decoded_kv_rows = 0
+        if (
+            self.fp8_kv_cache
+            and spec.num_attention_heads == 16
+            and spec.head_dim == 256
+        ):
+            self._decoded_kv_rows = min(self.context_length, 32768)
+            self.ws["decoded_kv"] = self.allocator.alloc(
+                self._decoded_kv_rows * 512 * 2
+            )
         if self.fp8_indexer:
             query_panels = (max_score_rows + 3) // 4
             key_panels = (INDEX_PANEL_KEYS + 15) // 16
@@ -3248,8 +3258,29 @@ class NemochonkDeviceRunner:
         )
         dense_limit = min(spec.index_topk, 2048)
         sparse_topk = spec.index_topk
+        decoded_kv = self.ws.get("decoded_kv", 0)
+        decoded_ok = bool(
+            decoded_kv and use_wmma and start_pos + tokens <= self._decoded_kv_rows
+        )
+        if decoded_ok:
+            self.glue.decode_kv_fp8_paged(
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                decoded_kv,
+                spans,
+                min(self.context_length, start_pos + tokens),
+                block_shift,
+                max_pages,
+            )
         if start_pos + tokens <= dense_limit:
-            if use_wmma:
+            if decoded_ok:
+                self.glue.mqa_wmma_attention_decoded_paged(
+                    q_ptr, decoded_kv, 0, out_ptr, tokens, start_pos,
+                    spec.num_attention_heads, spec.head_dim, 0, scale, 0, spans,
+                )
+            elif use_wmma:
                 self.glue.mqa_wmma_attention_fp8_paged(
                     q_ptr, k_cache, v_cache, k_scales, v_scales, 0, out_ptr,
                     tokens, start_pos, spec.num_attention_heads, spec.head_dim,
@@ -3284,7 +3315,13 @@ class NemochonkDeviceRunner:
             indices = self._select_indices(
                 block, normed_ptr, start_pos, tokens, slot=slot
             )
-            if use_wmma:
+            if decoded_ok:
+                self.glue.mqa_wmma_attention_decoded_paged(
+                    q_ptr, decoded_kv, indices, out_ptr, tokens, 0,
+                    spec.num_attention_heads, spec.head_dim, sparse_topk,
+                    scale, 1, spans,
+                )
+            elif use_wmma:
                 self.glue.mqa_wmma_attention_fp8_paged(
                     q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
                     tokens, 0, spec.num_attention_heads, spec.head_dim, sparse_topk,

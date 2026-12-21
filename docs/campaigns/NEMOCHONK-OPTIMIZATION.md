@@ -54,10 +54,10 @@ until its acceptance evidence is recorded.
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1630.7/2052.9/1952.3 tok/s (16K indexer score 1454 -> 169 ms,
-top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms); AR/MTP not remeasured after the
-indexer slice, prior row AR 35.65 tok/s and MTP depth 1/2/3/adaptive
-51.28/51.71/56.54/50.61 tok/s all token-matching AR. Packed trunk quality gate:
+512/4096/16384 = 1630.7/2101.1/2025.1 tok/s (16K indexer score 1454 -> 169 ms,
+top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms);
+AR/MTP not remeasured after the indexer slice, prior row AR 35.65 tok/s and MTP
+depth 1/2/3/adaptive 51.28/51.71/56.54/50.61 tok/s all token-matching AR. Packed trunk quality gate:
 ΔNLL +0.00447 mean, categories max +0.01758, retrieval 16/16, deterministic
 and finite; production quality gate rerun pending after the next arithmetic
 slice. The remaining gaps are MoE W1/W2 (2.31 s at 16K), gdp_in_proj (1.65 s),
@@ -1020,8 +1020,9 @@ independent fusion on the W8 path.
 **Status:** partial. **Depends on:** none. Panel index scoring (exact int8 WMMA
 via balanced base-64 digits, 16384-key windows, 4x128 geometry fallback),
 radix top-k, prefix-chunk skipping, and a combined MoE W1/W2 panel launch
-landed 2026-12-21: 16K prefill 1596 -> 1952 tok/s, indexer score 1454 -> 169 ms,
-top-k 805 -> 70 ms. Bc=128 register-K WMMA attention remains.
+landed 2026-12-21: 16K prefill 1596 -> 2025 tok/s, indexer score 1454 -> 169 ms,
+top-k 805 -> 70 ms, sparse WMMA attention 808 -> 542 ms with pre-decoded FP8 KV
+scratch. Bc=128 register-K WMMA attention remains.
 
 - Adopt faf's Bc=128 register-K WMMA v2 prefill (zero K LDS, direct register K
   with prefetch, streaming index loads, ≤24 KiB LDS, 2 workgroups/CU) and

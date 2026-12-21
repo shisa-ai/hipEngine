@@ -568,6 +568,27 @@ class NemochonkGlue:
              block_shift, max_blocks),
         )
 
+    def decode_kv_fp8_paged(self, k_cache, v_cache, k_scales, v_scales, decoded,
+                            spans, rows_limit, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_decode_kv_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I),
+            (k_cache, v_cache, k_scales, v_scales, decoded, block_table,
+             live_counts, rows_limit, block_shift, max_blocks),
+        )
+
+    def mqa_wmma_attention_decoded_paged(self, q, decoded, indices, out, tokens,
+                                         start_pos, num_heads, head_dim, topk,
+                                         scale, sparse, spans):
+        _, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_wmma_attention_decoded_paged",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V),
+            (q, decoded, indices, out, tokens, start_pos, num_heads, head_dim,
+             topk, scale, sparse, live_counts),
+        )
+
     def mqa_wmma_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
                                      indices, out, tokens, start_pos, num_heads,
                                      head_dim, topk, scale, sparse, spans,
