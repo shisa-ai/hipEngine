@@ -218,9 +218,12 @@ native-vs-greedy gap is expected but has a few concrete places to tighten:
   time; processor history uploads are still expected for penalties until row
   history is resident on device.
 - **Processor overhead is real:** logit bias and repetition/presence/frequency
-  penalties add a full-vocab processor kernel before sampling. They are covered
-  for native correctness, but they should not be treated as greedy-adjacent
-  performance until the processor ABI and row-history uploads are tightened.
+  penalties historically added a full-vocab processor kernel before sampling.
+  The native Qwen35 GGUF/PARO sampler paths now apply the sparse CSR processor
+  lists in place (saving touched originals and restoring raw logits after
+  sampling), so processor work scales with the touched token set instead of the
+  vocabulary; grammar masks remain on the host path and row-history uploads are
+  still per step.
 - **Graph replay remains greedy-only:** sampled requests need mutable RNG,
   row-history, and finish/constraint decisions. Do not block native promotion on
   graph replay until that state is device-resident enough to make replay useful.
