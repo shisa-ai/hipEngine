@@ -137,6 +137,16 @@ from hipengine.benchmark.teacher_forced_eval import (
     evaluate_teacher_forced,
     score_teacher_forced_output,
 )
+from hipengine.benchmark.paired_task_eval import (
+    KIND as PAIRED_TASK_EVAL_KIND,
+    NOISE_KIND as REFERENCE_NOISE_KIND,
+    SCHEMA_VERSION as PAIRED_TASK_EVAL_SCHEMA_VERSION,
+    compare_task_eval,
+    mcnemar_exact_p_value,
+    paired_difference_stats,
+    reference_noise_report,
+    wilson_interval,
+)
 from hipengine.benchmark.speculative import (
     D2HCounts,
     SpeculativeBenchmarkModels,
@@ -148,6 +158,14 @@ from hipengine.benchmark.speculative import (
 )
 
 __all__ = [
+    "PAIRED_TASK_EVAL_KIND",
+    "PAIRED_TASK_EVAL_SCHEMA_VERSION",
+    "REFERENCE_NOISE_KIND",
+    "compare_task_eval",
+    "mcnemar_exact_p_value",
+    "paired_difference_stats",
+    "reference_noise_report",
+    "wilson_interval",
     "TEACHER_FORCED_EVAL_KIND",
     "TEACHER_FORCED_EVAL_SCHEMA_VERSION",
     "evaluate_teacher_forced",
