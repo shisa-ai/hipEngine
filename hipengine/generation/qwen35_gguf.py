@@ -1509,7 +1509,12 @@ class Qwen35GGUFBringupGenerator:
     # Profile-owned R28 physical dual-SiLU selector. ``None`` keeps the
     # unbound/direct diagnostic environment and shared policy cache.
     target_q4_t16_dual_silu_r28: bool | None = None
-    tokenizer: Qwen35GGUFTokenizer = field(init=False)
+    _tokenizer_value: Any | None = field(default=None, init=False, repr=False, compare=False)
+    _tokenizer_thread: threading.Thread | None = field(default=None, init=False, repr=False, compare=False)
+    _tokenizer_done: threading.Event | None = field(default=None, init=False, repr=False, compare=False)
+    _tokenizer_lock: Any | None = field(default=None, init=False, repr=False, compare=False)
+    _tokenizer_error: BaseException | None = field(default=None, init=False, repr=False, compare=False)
+    _tokenizer_override: bool = field(default=False, init=False, repr=False, compare=False)
     last_batch_generation: dict[str, Any] | None = field(default=None, init=False, repr=False)
     last_generation_outputs: tuple[GenerationOutput, ...] = field(default=(), init=False, repr=False)
     _mtp_serving_assets: _GGUFMTPServingAssets | None = field(default=None, init=False, repr=False)
@@ -1576,8 +1581,77 @@ class Qwen35GGUFBringupGenerator:
         if int(self.native_batch_capacity) < 2 or int(self.native_batch_capacity) > 8:
             raise ValueError("native_batch_capacity must be within [2, 8]")
         self.backend = resolve_backend(self.backend)
-        self.tokenizer = Qwen35GGUFTokenizer.from_gguf_info(self.weight_index)
+        self._tokenizer_value = None
+        self._tokenizer_error = None
+        self._tokenizer_override = False
+        self._tokenizer_lock = threading.Lock()
+        self._tokenizer_done = threading.Event()
+        thread = threading.Thread(
+            target=self._build_tokenizer_background,
+            name="hipengine-gguf-tokenizer",
+            daemon=True,
+        )
+        self._tokenizer_thread = thread
+        thread.start()
         self._defer_resident_session_policy_resolution = True
+
+    def _build_tokenizer_background(self) -> None:
+        try:
+            built = Qwen35GGUFTokenizer.from_gguf_info(self.weight_index)
+        except BaseException as exc:  # publish startup failures to the joining owner
+            with self._tokenizer_lock:
+                self._tokenizer_error = exc
+                if self._tokenizer_done is not None:
+                    self._tokenizer_done.set()
+            return
+        with self._tokenizer_lock:
+            if not self._tokenizer_override:
+                self._tokenizer_value = built
+            if self._tokenizer_done is not None:
+                self._tokenizer_done.set()
+
+    def _join_tokenizer_build(self) -> Qwen35GGUFTokenizer:
+        done = getattr(self, "_tokenizer_done", None)
+        if done is not None:
+            done.wait()
+        thread = getattr(self, "_tokenizer_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        lock = getattr(self, "_tokenizer_lock", None)
+        if lock is not None:
+            with lock:
+                value = getattr(self, "_tokenizer_value", None)
+                error = getattr(self, "_tokenizer_error", None)
+                if value is not None:
+                    return value
+                if error is not None:
+                    raise error
+        raise RuntimeError("GGUF tokenizer construction did not produce a tokenizer")
+
+    @property
+    def tokenizer(self) -> Qwen35GGUFTokenizer:
+        lock = getattr(self, "_tokenizer_lock", None)
+        if lock is None:
+            raise AttributeError("tokenizer")
+        with lock:
+            value = getattr(self, "_tokenizer_value", None)
+            if value is not None:
+                return value
+        return self._join_tokenizer_build()
+
+    @tokenizer.setter
+    def tokenizer(self, value: Qwen35GGUFTokenizer) -> None:
+        lock = getattr(self, "_tokenizer_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tokenizer_lock = lock
+        with lock:
+            self._tokenizer_value = value
+            self._tokenizer_override = True
+            self._tokenizer_error = None
+            done = getattr(self, "_tokenizer_done", None)
+            if done is not None:
+                done.set()
 
     @property
     def target_arch(self) -> str:
@@ -1994,6 +2068,7 @@ class Qwen35GGUFBringupGenerator:
             self.declare_max_sequence_length(max_sequence_length)
         self._prepare_kv_policy(sampling_params)
         self._get_shared_runner()
+        self._join_tokenizer_build()
         return None if max_sequence_length is None else int(max_sequence_length)
 
     @_target_arch_scoped
@@ -3820,6 +3895,9 @@ class Qwen35GGUFBringupGenerator:
 
         if bool(getattr(self, "_closed", False)):
             return
+        thread = getattr(self, "_tokenizer_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
         quiesce = getattr(getattr(self, "_shared_runner", None), "_quiesce_failed_prefill_sessions", None)
         if callable(quiesce):
             quiesce()
