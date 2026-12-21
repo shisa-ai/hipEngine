@@ -44,7 +44,7 @@ until its acceptance evidence is recorded.
 | Phase 0 baseline freeze | open | Fresh baseline bench + model-quality gate on current `main` |
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk landed default-on; add Q8_G64 router/indexer/target head and full operator rows |
 | P0-2 low-traffic heads | partial | Q4 G32 draft head landed default-on; exact target-screen reduction remains |
-| P0-3 MTP policy + suffix/tree | open | Suffix lookup + cost gate, then tree masks and admission evidence |
+| P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack landed; scale planes and further tile/gather work remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
@@ -796,8 +796,12 @@ semantics.
 
 ### P0-3. Rework MTP policy, add suffix/lookup drafts and tree verification
 
-**Status:** open. **Depends on:** P0-2 draft head for the cost assumptions;
-suffix drafts can start earlier because they do not require a cheaper head.
+**Status:** partial. Suffix lookup drafting, line-number-stripped view, and
+per-position acceptance-model draft-length selection landed default-on
+(`hipengine/generation/nemochonk_suffix.py`); calibrated startup cost gate,
+tree verification, and multi-slot admission evidence remain. **Depends on:**
+P0-2 draft head for the cost assumptions; suffix drafts can start earlier
+because they do not require a cheaper head.
 
 **Adopt.** faf's calibrated cost gating and escalating margin, suffix drafting
 and line-number-stripping lookup view; Crucible's lookup index and 2-branch
@@ -848,6 +852,14 @@ scripts `nemochonk_bench.py` and `nemochonk_mtp_serving_evidence.py`.
    (all-accepted and distinct prompts). If widths 1-8 beat AR on both, update
    the model plugin's `automatic_eligible` and candidate depth; otherwise
    record the exact winning cell and keep explicit-only.
+
+**Landed 2026-12-21.** Per-slot suffix hash chain proposes a continuation
+when it agrees with the MTP head's first draft; long matches (>=8 tokens) may
+extend the verify batch up to 7 drafts, with per-position Beta-smoothed
+acceptance choosing the length. A line-number-stripped lookup view handles
+numbered tool output. Measured on NemoChonk-Nano-95B-A7B-Preview gfx1151,
+128-token repeated-pattern prompt, depth 3: lookup 93.9 tok/s vs no-lookup
+73.2 tok/s (+28%), both token-identical to AR; default short prompt unchanged.
 
 **Expected impact.** Removes the ~5 ms/draft-step cost after P0-2, raises
 accepted tokens per target pass, and adds suffix-draft gains on code/edit/tool

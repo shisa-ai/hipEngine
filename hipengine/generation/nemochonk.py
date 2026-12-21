@@ -29,6 +29,7 @@ from hipengine.generation.registry import (
     TokenLogprob,
     register_text_generator,
 )
+from hipengine.generation.nemochonk_suffix import SuffixDrafter
 from hipengine.generation.sampling import (
     RowSamplingState,
     row_seed_for_index,
@@ -59,6 +60,8 @@ from hipengine.tokenization.nemochonk import TekkenTokenizer
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
 _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS = 600.0
 _SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
+_SUFFIX_EXTEND_MIN_MATCH = 8
+_MAX_SUFFIX_VERIFY_ROWS = 7
 
 
 class _AdaptiveMTPDepth:
@@ -1124,6 +1127,9 @@ class NemochonkGenerator:
             "mtp_forwards": 0,
             "emitted_tokens": 0,
             "depth_histogram": {},
+            "suffix_lookup_hits": 0,
+            "suffix_lookup_tokens": 0,
+            "suffix_lookup_accepted": 0,
         }
         self.last_mtp_stats = None
         hidden = spec.hidden_size
@@ -1133,6 +1139,7 @@ class NemochonkGenerator:
             row_index=row_index,
         )
         generated: list[int] = []
+        suffix_drafter: SuffixDrafter | None = None
         finish_reason = "length"
         eos_token_id: int | None = None
         stop_sequence: tuple[int, ...] = ()
@@ -1147,6 +1154,8 @@ class NemochonkGenerator:
         def emit(token_id: int) -> bool:
             nonlocal finish_reason, eos_token_id, stop_sequence
             generated.append(token_id)
+            if suffix_drafter is not None:
+                suffix_drafter.append(token_id)
             if token_id in stop_ids:
                 finish_reason = "stop"
                 eos_token_id = token_id
@@ -1178,6 +1187,7 @@ class NemochonkGenerator:
                     compute_logits=last,
                     hidden_dst=prefill_hidden + offset * hidden * 2,
                 )
+            suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
             root_token = runner.argmax_logits(logits_ptr, 1)[0]
             state.observe(root_token)
             done = emit(root_token)
@@ -1216,16 +1226,62 @@ class NemochonkGenerator:
                     stats["iterations"] += 1
                     n = runner.position
                     remaining = request.max_tokens - len(generated)
-                    budget = max(1, min(depth_controller.depth, remaining))
-                    stats["drafts_drafted"] += budget
-                    depths = stats["depth_histogram"]
-                    depths[str(budget)] = depths.get(str(budget), 0) + 1
-                    candidates: list[int] = []
+                    base_budget = max(1, min(depth_controller.depth, remaining))
                     cur_logits_ptr = draft_logits_ptr
                     cur_hidden_ptr = draft_hidden_ptr
                     cur_pos = mtp_runner.position
-                    for j in range(budget):
-                        candidate = mtp_runner.argmax_logits(cur_logits_ptr, 1)[0]
+                    lookup_match = (
+                        suffix_drafter.propose()
+                        if suffix_drafter is not None
+                        else None
+                    )
+                    lookup_tokens = (
+                        lookup_match.tokens if lookup_match is not None else ()
+                    )
+                    if lookup_match is not None:
+                        stats["suffix_lookup_hits"] += 1
+                    first_candidate = mtp_runner.argmax_logits(cur_logits_ptr, 1)[0]
+                    lookup_active = bool(
+                        lookup_tokens and lookup_tokens[0] == first_candidate
+                    )
+                    budget = base_budget
+                    if (
+                        lookup_active
+                        and lookup_match is not None
+                        and lookup_match.match_length >= _SUFFIX_EXTEND_MIN_MATCH
+                        and suffix_drafter is not None
+                    ):
+                        budget = max(
+                            budget,
+                            suffix_drafter.choose_draft_length(
+                                len(lookup_tokens),
+                                base_budget,
+                                max_rows=min(_MAX_SUFFIX_VERIFY_ROWS, remaining),
+                            ),
+                        )
+                    stats["drafts_drafted"] += budget
+                    depths = stats["depth_histogram"]
+                    depths[str(budget)] = depths.get(str(budget), 0) + 1
+                    candidates: list[int] = [first_candidate]
+                    lookup_positions: set[int] = set()
+                    if budget > 1:
+                        stats["mtp_forwards"] += 1
+                        logits_ptr, hidden_ptr = mtp_runner.forward_device(
+                            [first_candidate],
+                            target_hidden_ptr=cur_hidden_ptr,
+                            start_pos=cur_pos,
+                            compute_logits=True,
+                            return_hidden=True,
+                        )
+                        cur_logits_ptr = logits_ptr
+                        cur_hidden_ptr = hidden_ptr
+                        cur_pos += 1
+                    for j in range(1, budget):
+                        if lookup_active and j < len(lookup_tokens):
+                            candidate = lookup_tokens[j]
+                            lookup_positions.add(j)
+                        else:
+                            candidate = mtp_runner.argmax_logits(cur_logits_ptr, 1)[0]
                         candidates.append(candidate)
                         if j + 1 < budget:
                             stats["mtp_forwards"] += 1
@@ -1257,18 +1313,29 @@ class NemochonkGenerator:
                     accepted_drafts = 0
                     stopped = False
                     correction: int | None = None
+                    lookup_accepted = 0
+                    lookup_outcomes: list[tuple[int, bool]] = []
                     for j in range(budget):
                         target_token = target_ids[j]
                         state.observe(target_token)
                         stopped = emit(target_token)
                         if target_token == candidates[j]:
                             accepted_drafts += 1
+                            if j in lookup_positions:
+                                lookup_accepted += 1
+                                lookup_outcomes.append((j, True))
                             if stopped:
                                 break
                             continue
+                        if j in lookup_positions:
+                            lookup_outcomes.append((j, False))
                         correction = target_token
                         break
                     stats["drafts_accepted"] += accepted_drafts
+                    stats["suffix_lookup_tokens"] += len(lookup_positions)
+                    stats["suffix_lookup_accepted"] += lookup_accepted
+                    if lookup_outcomes and suffix_drafter is not None:
+                        suffix_drafter.observe_lookup(lookup_outcomes)
                     if stopped:
                         break
                     depth_controller.update(accepted_drafts, budget)
@@ -1384,6 +1451,9 @@ class NemochonkGenerator:
             "mtp_forwards": 0,
             "emitted_tokens": 0,
             "depth_histogram": {},
+            "suffix_lookup_hits": 0,
+            "suffix_lookup_tokens": 0,
+            "suffix_lookup_accepted": 0,
         }
         self.last_mtp_stats = None
         row_logits, target_hidden = self._prefill_with_hidden(runner, prompt_ids)
@@ -1393,6 +1463,7 @@ class NemochonkGenerator:
             row_index=row_index,
         )
         generated: list[int] = []
+        suffix_drafter: SuffixDrafter | None = None
         finish_reason = "length"
         eos_token_id: int | None = None
         stop_sequence: tuple[int, ...] = ()
@@ -1420,6 +1491,8 @@ class NemochonkGenerator:
         def emit(token_id: int) -> bool:
             nonlocal finish_reason, eos_token_id, stop_sequence
             generated.append(token_id)
+            if suffix_drafter is not None:
+                suffix_drafter.append(token_id)
             if token_id in stop_ids:
                 finish_reason = "stop"
                 eos_token_id = token_id
@@ -1438,6 +1511,7 @@ class NemochonkGenerator:
                 return True
             return False
 
+        suffix_drafter = SuffixDrafter(prompt_ids, tokenizer=self.tokenizer)
         root_token = select(row_logits)
         done = emit(root_token)
         if not done:
@@ -1476,16 +1550,60 @@ class NemochonkGenerator:
                 stats["iterations"] += 1
                 n = runner.position
                 remaining = request.max_tokens - len(generated)
-                budget = max(1, min(depth_controller.depth, remaining))
-                stats["drafts_drafted"] += budget
-                depths = stats["depth_histogram"]
-                depths[str(budget)] = depths.get(str(budget), 0) + 1
-                candidates: list[int] = []
+                base_budget = max(1, min(depth_controller.depth, remaining))
                 cur_logits = draft_logits
                 cur_hidden = draft_hidden
                 cur_pos = mtp_runner.position
-                for j in range(budget):
-                    candidate = int(np.argmax(cur_logits))
+                lookup_match = (
+                    suffix_drafter.propose() if suffix_drafter is not None else None
+                )
+                lookup_tokens = (
+                    lookup_match.tokens if lookup_match is not None else ()
+                )
+                if lookup_match is not None:
+                    stats["suffix_lookup_hits"] += 1
+                first_candidate = int(np.argmax(cur_logits))
+                lookup_active = bool(
+                    lookup_tokens and lookup_tokens[0] == first_candidate
+                )
+                budget = base_budget
+                if (
+                    lookup_active
+                    and lookup_match is not None
+                    and lookup_match.match_length >= _SUFFIX_EXTEND_MIN_MATCH
+                    and suffix_drafter is not None
+                ):
+                    budget = max(
+                        budget,
+                        suffix_drafter.choose_draft_length(
+                            len(lookup_tokens),
+                            base_budget,
+                            max_rows=min(_MAX_SUFFIX_VERIFY_ROWS, remaining),
+                        ),
+                    )
+                stats["drafts_drafted"] += budget
+                depths = stats["depth_histogram"]
+                depths[str(budget)] = depths.get(str(budget), 0) + 1
+                candidates: list[int] = [first_candidate]
+                lookup_positions: set[int] = set()
+                if budget > 1:
+                    stats["mtp_forwards"] += 1
+                    step_logits, step_hidden = mtp_runner.forward(
+                        [first_candidate],
+                        cur_hidden[None, :],
+                        start_pos=cur_pos,
+                        compute_logits=True,
+                        return_hidden=True,
+                    )
+                    cur_logits = np.asarray(step_logits[-1], dtype=np.float32)
+                    cur_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
+                    cur_pos += 1
+                for j in range(1, budget):
+                    if lookup_active and j < len(lookup_tokens):
+                        candidate = lookup_tokens[j]
+                        lookup_positions.add(j)
+                    else:
+                        candidate = int(np.argmax(cur_logits))
                     candidates.append(candidate)
                     if j + 1 < budget:
                         stats["mtp_forwards"] += 1
@@ -1519,17 +1637,28 @@ class NemochonkGenerator:
                 accepted_drafts = 0
                 stopped = False
                 correction: int | None = None
+                lookup_accepted = 0
+                lookup_outcomes: list[tuple[int, bool]] = []
                 for j in range(budget):
                     target_token = select(batch_logits[j])
                     stopped = emit(target_token)
                     if target_token == candidates[j]:
                         accepted_drafts += 1
+                        if j in lookup_positions:
+                            lookup_accepted += 1
+                            lookup_outcomes.append((j, True))
                         if stopped:
                             break
                         continue
+                    if j in lookup_positions:
+                        lookup_outcomes.append((j, False))
                     correction = target_token
                     break
                 stats["drafts_accepted"] += accepted_drafts
+                stats["suffix_lookup_tokens"] += len(lookup_positions)
+                stats["suffix_lookup_accepted"] += lookup_accepted
+                if lookup_outcomes and suffix_drafter is not None:
+                    suffix_drafter.observe_lookup(lookup_outcomes)
                 if stopped:
                     break
                 depth_controller.update(accepted_drafts, budget)

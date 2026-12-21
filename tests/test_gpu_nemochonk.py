@@ -1088,6 +1088,66 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_generator_mtp_suffix_lookup_preserves_ar(
+    tmp_path: Path, monkeypatch
+):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.nemochonk_suffix import SuffixDraftMatch, SuffixDrafter
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    orig_argmax = NemochonkMTPDeviceRunner.argmax_logits
+
+    def fixed_argmax(self, logits_ptr, rows):
+        if int(rows) == 1:
+            return [5]
+        return orig_argmax(self, logits_ptr, rows)
+
+    monkeypatch.setattr(NemochonkMTPDeviceRunner, "argmax_logits", fixed_argmax)
+    monkeypatch.setattr(
+        SuffixDrafter,
+        "propose",
+        lambda self: SuffixDraftMatch(
+            tokens=(5, 6, 7, 8, 5, 6, 7, 8),
+            match_length=8,
+        ),
+    )
+    try:
+        request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=24,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar = generator.generate_detailed(request)[0]
+        mtp = generator.generate_speculative_mtp_detailed(request)[0]
+        assert mtp.generated_token_ids == ar.generated_token_ids
+        stats = generator.last_mtp_stats
+        assert stats is not None
+        assert stats["suffix_lookup_hits"] > 0
+        assert stats["suffix_lookup_tokens"] > 0
+        assert stats["suffix_lookup_accepted"] <= stats["suffix_lookup_tokens"]
+        assert stats["verification_rows"] > stats["target_forwards"]
+    finally:
+        generator.close()
+
+
 def test_device_prefix_checkpoint_restore_matches_prefix(tmp_path: Path):
     spec, _host, weights, runner = _build_runner(tmp_path, "M-M*E", context_length=32)
     try:
