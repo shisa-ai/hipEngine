@@ -562,6 +562,38 @@ __global__ void nemochonk_layer_norm_bf16_kernel(const uint16_t* x, const float*
   }
 }
 
+__device__ inline void nemo_load_bf16x8(const uint16_t* p, float* out) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  out[0] = bf16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+  out[1] = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));
+  out[2] = bf16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));
+  out[3] = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));
+  out[4] = bf16_to_f32(static_cast<uint16_t>(raw.z & 0xFFFFu));
+  out[5] = bf16_to_f32(static_cast<uint16_t>(raw.z >> 16));
+  out[6] = bf16_to_f32(static_cast<uint16_t>(raw.w & 0xFFFFu));
+  out[7] = bf16_to_f32(static_cast<uint16_t>(raw.w >> 16));
+}
+
+__device__ inline void nemo_store_bf16x8(uint16_t* p, const float* in) {
+  uint4 raw;
+  raw.x = static_cast<uint32_t>(f32_to_bf16(in[0])) |
+          (static_cast<uint32_t>(f32_to_bf16(in[1])) << 16);
+  raw.y = static_cast<uint32_t>(f32_to_bf16(in[2])) |
+          (static_cast<uint32_t>(f32_to_bf16(in[3])) << 16);
+  raw.z = static_cast<uint32_t>(f32_to_bf16(in[4])) |
+          (static_cast<uint32_t>(f32_to_bf16(in[5])) << 16);
+  raw.w = static_cast<uint32_t>(f32_to_bf16(in[6])) |
+          (static_cast<uint32_t>(f32_to_bf16(in[7])) << 16);
+  *reinterpret_cast<uint4*>(p) = raw;
+}
+
+__device__ inline void nemo_load_f32x8(const float* p, float* out) {
+  const float4 a = *reinterpret_cast<const float4*>(p);
+  const float4 b = *reinterpret_cast<const float4*>(p + 4);
+  out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+  out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+}
+
 __global__ void nemochonk_wide_read_bf16_kernel(
     const uint16_t* streams, const float* read_logit, const float* norm_weight, uint16_t* out,
     int rows, int hidden, int stream_count, float eps, const float* shortcut_logit,
@@ -705,6 +737,215 @@ __global__ void nemochonk_wide_write_bf16_kernel(
       for (int d = tid; d < hidden; d += blockDim.x) {
         const float v = bf16_to_f32(next_shortcut_row[d]);
         next_shortcut_row[d] = f32_to_bf16(v * shortcut_inv * next_shortcut_norm_weight[d]);
+      }
+    }
+  }
+}
+
+__global__ void nemochonk_wide_read_vec8_bf16_kernel(
+    const uint16_t* streams, const float* read_logit, const float* norm_weight, uint16_t* out,
+    int rows, int hidden, int stream_count, float eps, const float* shortcut_logit,
+    const float* shortcut_norm_weight, uint16_t* shortcut_out) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float partial[33];
+  const uint16_t* srow = streams + static_cast<int64_t>(row) * hidden * stream_count;
+  uint16_t* orow = out + static_cast<int64_t>(row) * hidden;
+  uint16_t* shortcut_row = shortcut_out == nullptr
+                               ? nullptr
+                               : shortcut_out + static_cast<int64_t>(row) * hidden;
+  const bool has_shortcut = shortcut_row != nullptr;
+  const int vecs = hidden >> 3;
+  const bool active = tid < vecs;
+  float factors[8];
+  float shortcut_factors[8];
+  for (int s = 0; s < stream_count; ++s) {
+    factors[s] = bf16_round(sigmoidf_n(read_logit[s]));
+    if (has_shortcut) shortcut_factors[s] = bf16_round(sigmoidf_n(shortcut_logit[s]));
+  }
+  float rounded[8];
+  float shortcut_rounded[8];
+  float sum = 0.0f;
+  float shortcut_sum = 0.0f;
+  if (active) {
+    const int d = tid << 3;
+    float mixed[8] = {};
+    float shortcut_mixed[8] = {};
+    for (int s = 0; s < stream_count; ++s) {
+      float sv[8];
+      nemo_load_bf16x8(srow + static_cast<int64_t>(s) * hidden + d, sv);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        mixed[j] += factors[s] * sv[j];
+        if (has_shortcut) shortcut_mixed[j] += shortcut_factors[s] * sv[j];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      rounded[j] = bf16_round(mixed[j]);
+      sum += rounded[j] * rounded[j];
+    }
+    if (has_shortcut) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        shortcut_rounded[j] = bf16_round(shortcut_mixed[j]);
+        shortcut_sum += shortcut_rounded[j] * shortcut_rounded[j];
+      }
+    }
+  }
+  const float variance = block_sum(sum, partial) / static_cast<float>(hidden);
+  const float inv = rsqrtf(variance + eps);
+  if (active) {
+    const int d = tid << 3;
+    float w[8];
+    float y[8];
+    nemo_load_f32x8(norm_weight + d, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = rounded[j] * inv * w[j];
+    nemo_store_bf16x8(orow + d, y);
+  }
+  if (has_shortcut) {
+    const float shortcut_variance =
+        block_sum(shortcut_sum, partial) / static_cast<float>(hidden);
+    const float shortcut_inv = rsqrtf(shortcut_variance + eps);
+    if (active) {
+      const int d = tid << 3;
+      float w[8];
+      float y[8];
+      nemo_load_f32x8(shortcut_norm_weight + d, w);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) y[j] = shortcut_rounded[j] * shortcut_inv * w[j];
+      nemo_store_bf16x8(shortcut_row + d, y);
+    }
+  }
+}
+
+__global__ void nemochonk_wide_write_vec8_bf16_kernel(
+    const uint16_t* streams, const uint16_t* update, const uint16_t* extra_update,
+    const float* write_logit, const float* retention_logit, float max_forget, uint16_t* out,
+    int rows, int hidden, int stream_count, int has_extra, const float* next_read_logit,
+    const float* next_norm_weight, uint16_t* next_normed, const float* next_shortcut_logit,
+    const float* next_shortcut_norm_weight, uint16_t* next_shortcut_normed, float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float partial[33];
+  __shared__ float shared_writes[8];
+  __shared__ float shared_retentions[8];
+  __shared__ float shared_next_factors[8];
+  __shared__ float shared_next_shortcut_factors[8];
+  const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
+  const int64_t urow = static_cast<int64_t>(row) * hidden;
+  uint16_t* next_row = next_normed == nullptr
+                           ? nullptr
+                           : next_normed + static_cast<int64_t>(row) * hidden;
+  uint16_t* next_shortcut_row = next_shortcut_normed == nullptr
+                                    ? nullptr
+                                    : next_shortcut_normed + static_cast<int64_t>(row) * hidden;
+  const bool has_next = next_row != nullptr;
+  const bool has_next_shortcut = next_shortcut_row != nullptr;
+  const int vecs = hidden >> 3;
+  const bool active = tid < vecs;
+  if (tid < stream_count) {
+    const int s = tid;
+    shared_writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
+    shared_retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
+    if (has_next) shared_next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    if (has_next_shortcut) {
+      shared_next_shortcut_factors[s] =
+          bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+    }
+  }
+  __syncthreads();
+  float writes[8];
+  float retentions[8];
+  float next_factors[8];
+  float next_shortcut_factors[8];
+  for (int s = 0; s < stream_count; ++s) {
+    writes[s] = shared_writes[s];
+    retentions[s] = shared_retentions[s];
+    if (has_next) next_factors[s] = shared_next_factors[s];
+    if (has_next_shortcut) {
+      next_shortcut_factors[s] = shared_next_shortcut_factors[s];
+    }
+  }
+  float rounded[8];
+  float shortcut_rounded[8];
+  float sum = 0.0f;
+  float shortcut_sum = 0.0f;
+  if (active) {
+    const int d = tid << 3;
+    float combined[8];
+    nemo_load_bf16x8(update + urow + d, combined);
+    if (has_extra) {
+      float extra[8];
+      nemo_load_bf16x8(extra_update + urow + d, extra);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) combined[j] += extra[j];
+    }
+    float mixed[8] = {};
+    float shortcut_mixed[8] = {};
+    for (int s = 0; s < stream_count; ++s) {
+      float residual[8];
+      nemo_load_bf16x8(streams + srow + static_cast<int64_t>(s) * hidden + d, residual);
+      uint16_t bits[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        bits[j] = f32_to_bf16(fmaf(combined[j], writes[s], residual[j] * retentions[s]));
+      }
+      *reinterpret_cast<uint4*>(out + srow + static_cast<int64_t>(s) * hidden + d) =
+          make_uint4(
+              static_cast<uint32_t>(bits[0]) | (static_cast<uint32_t>(bits[1]) << 16),
+              static_cast<uint32_t>(bits[2]) | (static_cast<uint32_t>(bits[3]) << 16),
+              static_cast<uint32_t>(bits[4]) | (static_cast<uint32_t>(bits[5]) << 16),
+              static_cast<uint32_t>(bits[6]) | (static_cast<uint32_t>(bits[7]) << 16));
+      if (has_next) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float sv = bf16_to_f32(bits[j]);
+          mixed[j] += next_factors[s] * sv;
+          if (has_next_shortcut) shortcut_mixed[j] += next_shortcut_factors[s] * sv;
+        }
+      }
+    }
+    if (has_next) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        rounded[j] = bf16_round(mixed[j]);
+        sum += rounded[j] * rounded[j];
+      }
+      if (has_next_shortcut) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          shortcut_rounded[j] = bf16_round(shortcut_mixed[j]);
+          shortcut_sum += shortcut_rounded[j] * shortcut_rounded[j];
+        }
+      }
+    }
+  }
+  if (has_next) {
+    const float variance = block_sum(sum, partial) / static_cast<float>(hidden);
+    const float inv = rsqrtf(variance + eps);
+    if (active) {
+      const int d = tid << 3;
+      float w[8];
+      float y[8];
+      nemo_load_f32x8(next_norm_weight + d, w);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) y[j] = rounded[j] * inv * w[j];
+      nemo_store_bf16x8(next_row + d, y);
+    }
+    if (has_next_shortcut) {
+      const float shortcut_variance =
+          block_sum(shortcut_sum, partial) / static_cast<float>(hidden);
+      const float shortcut_inv = rsqrtf(shortcut_variance + eps);
+      if (active) {
+        const int d = tid << 3;
+        float w[8];
+        float y[8];
+        nemo_load_f32x8(next_shortcut_norm_weight + d, w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) y[j] = shortcut_rounded[j] * shortcut_inv * w[j];
+        nemo_store_bf16x8(next_shortcut_row + d, y);
       }
     }
   }
@@ -5474,6 +5715,16 @@ extern "C" int hipengine_nemochonk_wide_read_bf16(
       (shortcut_logit == nullptr || shortcut_norm_weight == nullptr)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  if ((hidden & 7) == 0 && hidden <= 8192) {
+    int threads = ((hidden >> 3) + 31) & ~31;
+    if (threads > 1024) threads = 1024;
+    hipLaunchKernelGGL(nemochonk_wide_read_vec8_bf16_kernel,
+                       dim3(static_cast<unsigned>(rows), 1, 1),
+                       dim3(static_cast<unsigned>(threads), 1, 1), 0, stream, streams,
+                       read_logit, norm_weight, out, rows, hidden, stream_count, eps,
+                       shortcut_logit, shortcut_norm_weight, shortcut_out);
+    return static_cast<int>(hipGetLastError());
+  }
   NEMO_LAUNCH_1D(nemochonk_wide_read_bf16_kernel, rows, NEMO_BLOCK, streams, read_logit, norm_weight, out,
                  rows, hidden, stream_count, eps, shortcut_logit, shortcut_norm_weight, shortcut_out);
 }
@@ -5498,6 +5749,18 @@ extern "C" int hipengine_nemochonk_wide_write_bf16(
         next_shortcut_norm_weight == nullptr) {
       return static_cast<int>(hipErrorInvalidValue);
     }
+  }
+  if ((hidden & 7) == 0 && hidden <= 8192) {
+    int threads = ((hidden >> 3) + 31) & ~31;
+    if (threads > 1024) threads = 1024;
+    hipLaunchKernelGGL(nemochonk_wide_write_vec8_bf16_kernel,
+                       dim3(static_cast<unsigned>(rows), 1, 1),
+                       dim3(static_cast<unsigned>(threads), 1, 1), 0, stream, streams, update,
+                       extra_update, write_logit, retention_logit, max_forget, out, rows,
+                       hidden, stream_count, has_extra, next_read_logit, next_norm_weight,
+                       next_normed, next_shortcut_logit, next_shortcut_norm_weight,
+                       next_shortcut_normed, eps);
+    return static_cast<int>(hipGetLastError());
   }
   NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, 1024, streams, update, extra_update,
                  write_logit, retention_logit, max_forget, out, rows, hidden, stream_count,
