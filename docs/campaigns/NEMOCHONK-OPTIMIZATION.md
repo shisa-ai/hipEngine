@@ -46,7 +46,7 @@ until its acceptance evidence is recorded.
 | P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen landed default-on; Q4 coarse rejected (survivor explosion); Q8_G64/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
-| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack landed; scale planes and further tile/gather work remain |
+| P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
 | P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
 | P1-3 attention/indexer | partial | Panel index scoring + radix top-k landed; Bc=128 register-K WMMA attention remains |
@@ -54,7 +54,7 @@ until its acceptance evidence is recorded.
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1630.7/2098.5/2110.7 tok/s (16K indexer score 1454 -> 169 ms,
+512/4096/16384 = 1701.4/2233.0/2198.2 tok/s (median of 3 after BN384 panels) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
 AR/MTP not remeasured after the indexer slice, prior row AR 35.65 tok/s and MTP

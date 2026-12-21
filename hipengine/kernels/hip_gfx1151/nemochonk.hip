@@ -3941,12 +3941,17 @@ struct NemoPanelW1Stage {
   uint4 b[4][256];
 };
 
+struct NemoPanelW2Stage {
+  uint4 a[4][128];
+  uint4 b[4][384];
+};
+
 template <bool Accum>
 struct NemoPanelStageSelect;
 template <>
-struct NemoPanelStageSelect<false> { using type = NemoPanelW1Stage; };
+struct NemoPanelStageSelect<false> { using type = NemoPanelW2Stage; };
 template <>
-struct NemoPanelStageSelect<true> { using type = NemoPanelStage; };
+struct NemoPanelStageSelect<true> { using type = NemoPanelW2Stage; };
 
 __device__ __forceinline__ void nemo_panel_sync() {
   __syncthreads();
@@ -4011,14 +4016,17 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
     int k,
     int n,
     int slots,
-    NemoPanelW1Stage* stages) {
+    NemoPanelW2Stage* stages) {
   constexpr int groups = M / 16;
-  constexpr int loads = (M * 4 + 255) / 256;
+  constexpr int loads = (M * 4 + 383) / 384;
   const int t = threadIdx.x;
   const int lane = t & 31;
   const int warp = t >> 5;
-  const int first = static_cast<int>(blockIdx.x) * 256;
-  const int c0 = warp * 32 + (lane & 15);
+  const int row_group = warp / 6;
+  const int col_group = warp - row_group * 6;
+  const int row_base = row_group * 64;
+  const int first = static_cast<int>(blockIdx.x) * 384;
+  const int c0 = col_group * 64 + (lane & 15);
   const int col = first + t;
   const int strips = k >> 5;
   const int64_t strip_stride = static_cast<int64_t>(strips) * n;
@@ -4030,16 +4038,16 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   const uint16_t* src[loads];
 #pragma unroll
   for (int i = 0; i < loads; ++i) {
-    const int r = (t + i * 256) >> 2;
+    const int r = (t + i * 384) >> 2;
     const int rr = r < rows ? r : (rows - 1);
     const int token = sorted_tokens[start + rr];
     src[i] = routed_in + static_cast<int64_t>(token) * k + (t & 3) * 8;
   }
-  nemo_f32x8_t acc[groups][2];
+  nemo_f32x8_t acc[4][4];
 #pragma unroll
-  for (int i = 0; i < groups; ++i) {
+  for (int i = 0; i < 4; ++i) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 4; ++h) {
 #pragma unroll
       for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
     }
@@ -4059,7 +4067,7 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   auto load_a = [&](int j, uint4 (&ar)[loads]) {
 #pragma unroll
     for (int i = 0; i < loads; ++i) {
-      const int r = (t + i * 256) >> 2;
+      const int r = (t + i * 384) >> 2;
       if (r < M) {
         ar[i] = *reinterpret_cast<const uint4*>(src[i] + j);
       } else {
@@ -4069,7 +4077,7 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
   };
   auto store_and_compute = [&](int j, uint32_t (&wr)[4], uint4 (&ar)[loads],
                                bool prefetch) {
-    NemoPanelW1Stage& stage = stages[(j >> 5) & 1];
+    NemoPanelW2Stage& stage = stages[(j >> 5) & 1];
     if (valid_col) {
       const int strip = j >> 5;
       const NemoBfTable lut(sbase[static_cast<int64_t>(strip) * n + col]);
@@ -4087,7 +4095,7 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
     }
 #pragma unroll
     for (int i = 0; i < loads; ++i) {
-      const int r = (t + i * 256) >> 2;
+      const int r = (t + i * 384) >> 2;
       if (r < M) {
         stage.a[t & 3][r] = ar[i];
       }
@@ -4099,16 +4107,21 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
     nemo_panel_sync();
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
-      const nemo_bf16x16_t b0 = nemo_panel_join(stage.b, c0, p);
-      const nemo_bf16x16_t b1 = nemo_panel_join(stage.b, c0 + 16, p);
+      nemo_bf16x16_t bb[4];
 #pragma unroll
-      for (int i = 0; i < groups; ++i) {
-        const nemo_bf16x16_t a =
-            nemo_panel_join(stage.a, 16 * i + (lane & 15), p);
-        acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            a, b0, acc[i][0]);
-        acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            a, b1, acc[i][1]);
+      for (int h = 0; h < 4; ++h) {
+        bb[h] = nemo_panel_join(stage.b, c0 + 16 * h, p);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (row_base + 16 * i >= M) continue;
+        const nemo_bf16x16_t a = nemo_panel_join(
+            stage.a, row_base + 16 * i + (lane & 15), p);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a, bb[h], acc[i][h]);
+        }
       }
     }
   };
@@ -4132,20 +4145,23 @@ __device__ __forceinline__ void nemochonk_moe_panel_w1_body(
     }
   }
 #pragma unroll
-  for (int i = 0; i < groups * 8; ++i) {
-    const int r = 2 * i + (lane >> 4);
-    if (r >= rows) continue;
-    const int64_t out_pair = start + r;
+  for (int i = 0; i < 4; ++i) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int dst = first + c0 + 16 * h;
-      if (dst < n) {
-        const int strip = dst >> 6;
-        const int64_t offset =
-            (static_cast<int64_t>(strip) * slots + out_pair) * 64 +
-            (dst & 63);
-        const float total = acc[i / 8][h][i % 8];
-        pair_hidden[offset] = activation[f32_to_bf16(total)];
+    for (int e = 0; e < 8; ++e) {
+      const int r = row_base + 16 * i + 2 * e + (lane >> 4);
+      if (r >= rows) continue;
+      const int64_t out_pair = start + r;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int dst = first + c0 + 16 * h;
+        if (dst < n) {
+          const int strip = dst >> 6;
+          const int64_t offset =
+              (static_cast<int64_t>(strip) * slots + out_pair) * 64 +
+              (dst & 63);
+          const float total = acc[i][h][e];
+          pair_hidden[offset] = activation[f32_to_bf16(total)];
+        }
       }
     }
   }
@@ -4165,13 +4181,17 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
     int k,
     int n,
     int slots,
-    NemoPanelStage* stages) {
+    NemoPanelW2Stage* stages) {
   constexpr int groups = M / 16;
-  constexpr int loads = (M * 4 + 127) / 128;
+  constexpr int loads = (M * 4 + 383) / 384;
   const int t = threadIdx.x;
   const int lane = t & 31;
-  const int first = static_cast<int>(blockIdx.x) * 128;
-  const int c0 = ((t >> 5) & 3) * 32 + (lane & 15);
+  const int warp = t >> 5;
+  const int row_group = warp / 6;
+  const int col_group = warp - row_group * 6;
+  const int row_base = row_group * 64;
+  const int first = static_cast<int>(blockIdx.x) * 384;
+  const int c0 = col_group * 64 + (lane & 15);
   const int col = first + t;
   const int strips = k >> 5;
   const int64_t strip_stride = static_cast<int64_t>(strips) * n;
@@ -4183,21 +4203,21 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
   int32_t row_index[loads];
 #pragma unroll
   for (int i = 0; i < loads; ++i) {
-    const int r = (t + i * 128) >> 2;
+    const int r = (t + i * 384) >> 2;
     row_index[i] = start + (r < rows ? r : (rows - 1));
   }
-  nemo_f32x8_t acc[groups][2];
+  nemo_f32x8_t acc[4][4];
 #pragma unroll
-  for (int i = 0; i < groups; ++i) {
+  for (int i = 0; i < 4; ++i) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 4; ++h) {
 #pragma unroll
       for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
     }
   }
 #pragma unroll 2
   for (int j = 0; j < k; j += 32) {
-    NemoPanelStage& stage = stages[(j >> 5) & 1];
+    NemoPanelW2Stage& stage = stages[(j >> 5) & 1];
     if (valid_col) {
       const int strip = j >> 5;
       const int64_t woff = (static_cast<int64_t>(strip) * n + col) * 16;
@@ -4224,7 +4244,7 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
     const int in_strip = j & 63;
 #pragma unroll
     for (int i = 0; i < loads; ++i) {
-      const int r = (t + i * 128) >> 2;
+      const int r = (t + i * 384) >> 2;
       if (r < M) {
         const int64_t offset =
             (static_cast<int64_t>(strip) * slots + row_index[i]) * 64 +
@@ -4236,31 +4256,39 @@ __device__ __forceinline__ void nemochonk_moe_panel_w2_body(
     nemo_panel_sync();
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
-      const nemo_bf16x16_t b0 = nemo_panel_join(stage.b, c0, p);
-      const nemo_bf16x16_t b1 = nemo_panel_join(stage.b, c0 + 16, p);
+      nemo_bf16x16_t bb[4];
 #pragma unroll
-      for (int i = 0; i < groups; ++i) {
-        const nemo_bf16x16_t a =
-            nemo_panel_join(stage.a, 16 * i + (lane & 15), p);
-        acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            a, b0, acc[i][0]);
-        acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            a, b1, acc[i][1]);
+      for (int h = 0; h < 4; ++h) {
+        bb[h] = nemo_panel_join(stage.b, c0 + 16 * h, p);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (row_base + 16 * i >= M) continue;
+        const nemo_bf16x16_t a = nemo_panel_join(
+            stage.a, row_base + 16 * i + (lane & 15), p);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          acc[i][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a, bb[h], acc[i][h]);
+        }
       }
     }
   }
 #pragma unroll
-  for (int i = 0; i < groups * 8; ++i) {
-    const int r = 2 * i + (lane >> 4);
-    if (r >= rows) continue;
-    const int orig = sorted_orig[start + r];
-    const float weight = sorted_weights[start + r];
+  for (int i = 0; i < 4; ++i) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int dst = first + c0 + 16 * h;
-      if (dst < n) {
-        pair_accum[static_cast<int64_t>(orig) * n + dst] =
-            weight * bf16_round(acc[i / 8][h][i % 8]);
+    for (int e = 0; e < 8; ++e) {
+      const int r = row_base + 16 * i + 2 * e + (lane >> 4);
+      if (r >= rows) continue;
+      const int orig = sorted_orig[start + r];
+      const float weight = sorted_weights[start + r];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int dst = first + c0 + 16 * h;
+        if (dst < n) {
+          pair_accum[static_cast<int64_t>(orig) * n + dst] =
+              weight * bf16_round(acc[i][h][e]);
+        }
       }
     }
   }
@@ -4452,9 +4480,9 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_relu2(
       !pair_hidden || k <= 0 || n <= 0 || max_chunks <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  const dim3 grid(static_cast<unsigned>((n + 255) / 256),
+  const dim3 grid(static_cast<unsigned>((n + 383) / 384),
                   static_cast<unsigned>(max_chunks), 1);
-  nemochonk_moe_panel_kernel<false, 256><<<grid, 256, 0, stream>>>(
+  nemochonk_moe_panel_kernel<false, 384><<<grid, 384, 0, stream>>>(
       routed_in, w, scale, sorted_tokens, nullptr, nullptr, activation,
       chunk_expert, chunk_start, chunk_rows, chunk_count, pair_hidden,
       nullptr, k, n, slots);
@@ -4482,9 +4510,9 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_panel_accum(
       !pair_accum || k <= 0 || n <= 0 || max_chunks <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  const dim3 grid(static_cast<unsigned>((n + 127) / 128),
+  const dim3 grid(static_cast<unsigned>((n + 383) / 384),
                   static_cast<unsigned>(max_chunks), 1);
-  nemochonk_moe_panel_kernel<true, 128><<<grid, 128, 0, stream>>>(
+  nemochonk_moe_panel_kernel<true, 384><<<grid, 384, 0, stream>>>(
       pair_hidden, w, scale, nullptr, sorted_orig, sorted_weights, nullptr,
       chunk_expert, chunk_start, chunk_rows, chunk_count, nullptr,
       pair_accum, k, n, slots);
