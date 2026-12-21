@@ -87,7 +87,11 @@ sampler budget, and response metadata. It carries two things:
 
 Omission and the explicit default are the same request. On an effort-scale
 template, omission renders the default level and, where the generator supports
-thinking budgets, installs that level's host budget.
+thinking budgets, installs that level's host budget. An on/off template has no
+level: reasoning that is on without one (omission on a default-on template,
+`enable_thinking: true`, or the effort aliases `on`, `enable`, `enabled`,
+`true`) gets the `high` host budget, and those aliases are equivalent to
+`high` in conflict checks. A named level such as `low` keeps its own budget.
 
 When the effective state is on, answer-phase constraints start after the
 reasoning block closes. JSON-object forcing defers to reasoning through a

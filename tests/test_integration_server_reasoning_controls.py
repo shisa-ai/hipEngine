@@ -948,6 +948,41 @@ def test_omission_gets_the_default_level_host_budget():
     assert _sampling(_engine).thinking_hard_token_cap is None
 
 
+_BUDGET_FIELDS = ("thinking_close_token_ids", "thinking_hard_token_cap", "thinking_soft_close_window")
+
+
+def _qwen36_budget(body):
+    engine, response = _post(_qwen36_target(), {"max_tokens": 40000, **body})
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    return tuple(getattr(sampling, name) for name in _BUDGET_FIELDS)
+
+
+@pytest.mark.parametrize("alias", ["on", "ON", "enable", "enabled", "true"])
+def test_binary_on_aliases_get_the_high_budget(alias):
+    # Review: reasoning_effort="on" looked up "on" in the budget table and
+    # got no cap (16384 for omission and explicit high, None for "on"),
+    # and "on" plus nested "high" was rejected as a conflict.
+    high = _qwen36_budget({"reasoning_effort": "high"})
+    assert high[1] == 16384
+    assert _qwen36_budget({"reasoning_effort": alias}) == high
+    assert _qwen36_budget({"reasoning_effort": alias, "thinking": {"effort": "high"}}) == high
+    assert _qwen36_budget({"reasoning_effort": alias, "enable_thinking": True}) == high
+
+
+def test_binary_named_levels_keep_their_own_budget():
+    # Validate the space: a named level on an on/off template still picks
+    # its own budget, and a different-budget pair stays a conflict.
+    low = _qwen36_budget({"reasoning_effort": "low"})
+    assert low[1] == 512
+    assert low != _qwen36_budget({"reasoning_effort": "on"})
+    _engine, response = _post(
+        _qwen36_target(),
+        {"max_tokens": 40000, "reasoning_effort": "on", "thinking": {"effort": "low"}},
+    )
+    assert response.status_code == 400
+
+
 def _inkling2_grammar_target():
     target = _inkling2_target()
     ids = iter(range(200001, 200100))

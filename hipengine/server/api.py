@@ -43,6 +43,7 @@ from hipengine.llm import resolve_generation_surfaces
 from hipengine.chat.errors import ChatRequestError
 from hipengine.chat.reasoning import (
     REASONING_OFF_VALUES,
+    REASONING_ON_VALUES,
     STANDARD_REASONING_LEVELS,
     ReasoningControlError,
     ReasoningControlSpec,
@@ -1346,6 +1347,25 @@ _THINKING_EFFORT_DEFAULTS: dict[str, dict[str, int]] = {
 }
 _THINKING_BUDGET_UNSET = object()
 _BINARY_ON_BUDGET_EFFORT = "high"
+
+
+def _budget_effort_name(level: str | None, requested: str | None) -> str | None:
+    """Host-budget table key for a resolved level and the name that was asked for.
+
+    A binary template resolves every level to "on"; its budget then follows the
+    requested name ("low" keeps the low budget), and a bare on alias ("on",
+    "enable", "enabled", "true") takes the binary-on budget.
+    """
+    if level not in (None, "on", "off"):
+        return level
+    if requested is None:
+        return None
+    name = requested.strip().lower()
+    if name in REASONING_OFF_VALUES:
+        return None
+    if name in REASONING_ON_VALUES:
+        return _BINARY_ON_BUDGET_EFFORT
+    return name
 
 
 def _thinking_effort_defaults_capability() -> dict[str, dict[str, int]]:
@@ -10887,7 +10907,7 @@ def _thinking_control_from_request(
         # A binary model resolves every level to "on", but the host budget is
         # still chosen from the requested name; names with different budgets
         # are a conflict, not an equivalence.
-        budget_name = entry.level if entry.level not in (None, "on") else raw
+        budget_name = _budget_effort_name(entry.level, raw)
         defaults = _THINKING_EFFORT_DEFAULTS.get(budget_name) if apply_effort_defaults else None
         budget = None if defaults is None else repr(sorted(defaults.items()))
         return ("level", entry.level, budget)
@@ -11015,11 +11035,7 @@ def _thinking_control_from_request(
                 request,
                 chat_default_max_tokens=chat_default_max_tokens,
             )
-        budget_effort = (
-            resolved_level
-            if resolved_level not in (None, "on", "off")
-            else (requested_effort if requested_effort not in REASONING_OFF_VALUES else None)
-        )
+        budget_effort = _budget_effort_name(resolved_level, requested_effort)
         if budget_effort is None and enabled is None and spec is not None and not spec.is_binary:
             # Omission renders the template's default level; give it that
             # level's host budget too, so it matches the explicit request.
