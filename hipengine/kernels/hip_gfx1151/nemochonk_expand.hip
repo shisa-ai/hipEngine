@@ -291,8 +291,8 @@ __global__ void __launch_bounds__(Rows) bf16_tile_product_packed_kernel(
     int k) {
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
-  __shared__ uint4 a[Rows / 128][4][128];
-  __shared__ uint4 b[4][128];
+  __shared__ uint4 a[2][Rows / 128][4][128];
+  __shared__ uint4 b[2][4][128];
   const int t = threadIdx.x;
   const int lane = t & 31;
   const int col_tiles = n / 128;
@@ -337,6 +337,27 @@ __global__ void __launch_bounds__(Rows) bf16_tile_product_packed_kernel(
       rb3 = wv[base + 384];
     }
   };
+  auto store = [&](int buf) {
+    if constexpr (Rows == 256) {
+      const int p = t >> 7;
+      const int r = t & 127;
+      a[buf][0][p][r] = ra0;
+      a[buf][0][p + 2][r] = ra1;
+      a[buf][1][p][r] = ra2;
+      a[buf][1][p + 2][r] = ra3;
+      b[buf][p][r] = rb0;
+      b[buf][p + 2][r] = rb1;
+    } else {
+      a[buf][0][0][t] = ra0;
+      a[buf][0][1][t] = ra1;
+      a[buf][0][2][t] = ra2;
+      a[buf][0][3][t] = ra3;
+      b[buf][0][t] = rb0;
+      b[buf][1][t] = rb1;
+      b[buf][2][t] = rb2;
+      b[buf][3][t] = rb3;
+    }
+  };
   f32x8_t acc[4][4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -346,49 +367,34 @@ __global__ void __launch_bounds__(Rows) bf16_tile_product_packed_kernel(
       for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
     }
   }
+  const int strips = k / 32;
   read(0);
+  store(0);
+  if (strips > 1) read(1);
+  __syncthreads();
 #pragma unroll 1
-  for (int j = 0; j < k / 32; ++j) {
-    __syncthreads();
-    if constexpr (Rows == 256) {
-      const int p = t >> 7;
-      const int r = t & 127;
-      a[0][p][r] = ra0;
-      a[0][p + 2][r] = ra1;
-      a[1][p][r] = ra2;
-      a[1][p + 2][r] = ra3;
-      b[p][r] = rb0;
-      b[p + 2][r] = rb1;
-    } else {
-      a[0][0][t] = ra0;
-      a[0][1][t] = ra1;
-      a[0][2][t] = ra2;
-      a[0][3][t] = ra3;
-      b[0][t] = rb0;
-      b[1][t] = rb1;
-      b[2][t] = rb2;
-      b[3][t] = rb3;
-    }
-    if (j + 1 < k / 32) read(j + 1);
-    __syncthreads();
+  for (int j = 0; j < strips; ++j) {
+    const int lds = j & 1;
+    if (j + 1 < strips) store(lds ^ 1);
+    if (j + 2 < strips) read(j + 2);
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
       bf16x16_t bb[4];
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
-        bb[h] = join_b(b, c0 + 16 * h, p);
+        bb[h] = join_b(b[lds], c0 + 16 * h, p);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         bf16x16_t aa;
         if constexpr (Rows == 256) {
           const int rr = (r0 & 127) + 16 * i + (lane & 15);
-          const uint4 pair[2] = {a[r0 >> 7][p][rr],
-                                 a[r0 >> 7][p + 1][rr]};
+          const uint4 pair[2] = {a[lds][r0 >> 7][p][rr],
+                                 a[lds][r0 >> 7][p + 1][rr]};
           __builtin_memcpy(&aa, pair, sizeof(aa));
         } else {
           const int rr = r0 + 16 * i + (lane & 15);
-          const uint4 pair[2] = {a[0][p][rr], a[0][p + 1][rr]};
+          const uint4 pair[2] = {a[lds][0][p][rr], a[lds][0][p + 1][rr]};
           __builtin_memcpy(&aa, pair, sizeof(aa));
         }
 #pragma unroll
@@ -398,6 +404,7 @@ __global__ void __launch_bounds__(Rows) bf16_tile_product_packed_kernel(
         }
       }
     }
+    if (j + 1 < strips) __syncthreads();
   }
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
@@ -424,8 +431,8 @@ __global__ void __launch_bounds__(256) bf16_tile_product_packed_act_kernel(
     int k) {
   constexpr int Rows = 256;
   constexpr int group = 2;
-  __shared__ uint4 a[2][4][128];
-  __shared__ uint4 b[4][128];
+  __shared__ uint4 a[2][2][4][128];
+  __shared__ uint4 b[2][4][128];
   const int t = threadIdx.x;
   const int lane = t & 31;
   const int col_tiles = n / 128;
@@ -459,6 +466,16 @@ __global__ void __launch_bounds__(256) bf16_tile_product_packed_act_kernel(
     rb0 = wv[base];
     rb1 = wv[base + 256];
   };
+  auto store = [&](int buf) {
+    const int p = t >> 7;
+    const int r = t & 127;
+    a[buf][0][p][r] = ra0;
+    a[buf][0][p + 2][r] = ra1;
+    a[buf][1][p][r] = ra2;
+    a[buf][1][p + 2][r] = ra3;
+    b[buf][p][r] = rb0;
+    b[buf][p + 2][r] = rb1;
+  };
   f32x8_t acc[4][4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -468,32 +485,28 @@ __global__ void __launch_bounds__(256) bf16_tile_product_packed_act_kernel(
       for (int v = 0; v < 8; ++v) acc[i][h][v] = 0.0f;
     }
   }
+  const int strips = k / 32;
   read(0);
+  store(0);
+  if (strips > 1) read(1);
+  __syncthreads();
 #pragma unroll 1
-  for (int j = 0; j < k / 32; ++j) {
-    __syncthreads();
-    const int p = t >> 7;
-    const int r = t & 127;
-    a[0][p][r] = ra0;
-    a[0][p + 2][r] = ra1;
-    a[1][p][r] = ra2;
-    a[1][p + 2][r] = ra3;
-    b[p][r] = rb0;
-    b[p + 2][r] = rb1;
-    if (j + 1 < k / 32) read(j + 1);
-    __syncthreads();
+  for (int j = 0; j < strips; ++j) {
+    const int lds = j & 1;
+    if (j + 1 < strips) store(lds ^ 1);
+    if (j + 2 < strips) read(j + 2);
 #pragma unroll
     for (int pp = 0; pp < 4; pp += 2) {
       bf16x16_t bb[4];
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
-        bb[h] = join_b(b, c0 + 16 * h, pp);
+        bb[h] = join_b(b[lds], c0 + 16 * h, pp);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int rr = (r0 & 127) + 16 * i + (lane & 15);
-        const uint4 pair[2] = {a[r0 >> 7][pp][rr],
-                               a[r0 >> 7][pp + 1][rr]};
+        const uint4 pair[2] = {a[lds][r0 >> 7][pp][rr],
+                               a[lds][r0 >> 7][pp + 1][rr]};
         bf16x16_t aa;
         __builtin_memcpy(&aa, pair, sizeof(aa));
 #pragma unroll
@@ -503,8 +516,9 @@ __global__ void __launch_bounds__(256) bf16_tile_product_packed_act_kernel(
         }
       }
     }
+    if (j + 1 < strips) __syncthreads();
   }
-  const int strips = n / 32;
+  const int strips_out = n / 32;
   uint16_t* dst = out_packed;
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
@@ -520,7 +534,7 @@ __global__ void __launch_bounds__(256) bf16_tile_product_packed_act_kernel(
       const int pp = within >> 3;
       const int elem = within & 7;
       const size_t u4idx =
-          (static_cast<size_t>(rowtile) * strips + strip) * 512u +
+          (static_cast<size_t>(rowtile) * strips_out + strip) * 512u +
           static_cast<size_t>(pp) * 128u + rr;
       dst[u4idx * 8u + elem] =
           activation[f32_to_bf16(acc[i / 8][h][i % 8])];

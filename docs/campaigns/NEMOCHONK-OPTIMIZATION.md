@@ -47,15 +47,15 @@ until its acceptance evidence is recorded.
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
-| P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
+| P1-1 packed dense prefill + chunks | partial | Expand/WMMA tile products, double-buffered packed tile products and 4096 chunk landed; sweep 8192/16384 and finish projection mapping |
 | P1-2 decode fusion + streaming | open | Fuse projections/residual/MX glue, cold hints |
 | P1-3 attention/indexer | partial | Panel index scoring + radix top-k landed; Bc=128 register-K WMMA attention remains |
 | P1-4 serving/cache/concurrency | open | Suffix index, disk cache, scheduler policies |
 | P2 hardening | open | Scale planes, strict Huffman path, parity matrix |
 
 **Measured progress (2026-12-21, gfx1151, pinned checkpoint):** prefill
-512/4096/16384 = 1707.4/2248.4/2222.5 tok/s (median of 3 after BN384 panels
-and prefill reduction cleanup) (16K indexer score 1454 -> 169 ms,
+512/4096/16384 = 1734.4/2353.9/2335.1 tok/s (median of 3 after BN384 panels,
+prefill reduction cleanup, and double-buffered packed tile products) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
 decode on the 5-token/24-token bench: AR 47.35 tok/s and MTP
