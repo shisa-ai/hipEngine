@@ -568,8 +568,9 @@ the default path never selects is not a win.
   under the same schedule are deterministic and finite; ownership surfaces are
   exact. See [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §4.2.
   `nemochonk_quality_gate.py` covers the likelihood, retrieval and repeat
-  checks and retains historical structured/tool refusal probes; it lists the
-  task battery and structured-output/tool-schema generation under
+  checks plus supported structured-output/tool-schema request and render
+  wiring and the named refusal for unsupported tool-call constraints; it lists
+  the task battery and full structured-output/tool-schema generation under
   `not_covered`. Run the committed 18-prompt task battery and the current
   structured-output/tool-calling qualification separately and record both in
   the gate evidence.
