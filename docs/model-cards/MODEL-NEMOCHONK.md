@@ -640,7 +640,8 @@ elementwise/normalization glue.
   Mistral tool calls are now implemented and real-checkpoint qualified above.
   The current combined stack quality/retrieval rerun
   (`benchmarks/results/2026-12-21-nemochonk-quality-gate.json`) passed with
-  combined ΔNLL +0.00474 over 3,267 tokens, category deltas within limits,
+  combined ΔNLL +0.00474 over 3,267 tokens (Q6 screen + BF16 gate);
+  the current Q8 router-gate + Q5 exact-screen build rerun follows, category deltas within limits,
   16/16 retrieval on both arms, 0.9584 top-1 agreement (diagnostic), and all
   structured-output/tool-schema request/render wiring probes passing.
   No installed llama.cpp, Gufo or vLLM engine

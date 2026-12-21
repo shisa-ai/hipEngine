@@ -4869,7 +4869,7 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
 // ---------------------------------------------------------------------------
 // Exact greedy LM-head screening
 // ---------------------------------------------------------------------------
-// The coarse table approximates the BF16 output head with G32 signed Q6
+// The coarse table approximates the BF16 output head with G32 signed Q5
 // codes (per-32 BF16 scales) and a residual radius bounds the difference
 // from the BF16 head; every candidate whose upper bound cannot beat an exact
 // seed score is skipped.  Survivors are rescored with the same 256-thread
@@ -4889,7 +4889,7 @@ __global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
   const int chunk = tid & 3;
   const int groups = hidden >> 5;
   const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
-  uint8_t* row_codes = codes + static_cast<size_t>(row) * (hidden * 6 / 8);
+  uint8_t* row_codes = codes + static_cast<size_t>(row) * (hidden * 5 / 8);
   float peak = 0.0f;
   if (group < groups) {
     const uint4 raw = *reinterpret_cast<const uint4*>(
@@ -4911,7 +4911,7 @@ __global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
   }
   peak = fmaxf(peak, __shfl_xor(peak, 1, 32));
   peak = fmaxf(peak, __shfl_xor(peak, 2, 32));
-  const uint16_t scale_bits = group < groups ? f32_to_bf16(peak / 31.0f) : 0;
+  const uint16_t scale_bits = group < groups ? f32_to_bf16(peak / 15.0f) : 0;
   const float scale = bf16_to_f32(scale_bits);
   float ee = 0.0f;
   float ww = 0.0f;
@@ -4934,20 +4934,19 @@ __global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
     for (int j = 0; j < 8; ++j) {
       const float w = bf16_to_f32(words[j]);
       const int q = scale != 0.0f
-          ? static_cast<int>(fminf(31.0f, fmaxf(-31.0f, rintf(w / scale))))
+          ? static_cast<int>(fminf(15.0f, fmaxf(-15.0f, rintf(w / scale))))
           : 0;
-      const uint32_t code = static_cast<uint32_t>(q) & 63u;
+      const uint32_t code = static_cast<uint32_t>(q) & 31u;
       low |= (code & 15u) << (4 * j);
-      high |= ((code >> 4) & 3u) << (2 * j);
+      high |= ((code >> 4) & 1u) << j;
       const float dq = static_cast<float>(q) * scale;
       const float err = w - dq;
       ee += err * err;
       ww += w * w;
     }
-    uint8_t* group_codes = row_codes + group * 24;
+    uint8_t* group_codes = row_codes + group * 20;
     *reinterpret_cast<uint32_t*>(group_codes + chunk * 4) = low;
-    *reinterpret_cast<uint16_t*>(group_codes + 16 + chunk * 2) =
-        static_cast<uint16_t>(high);
+    group_codes[16 + chunk] = static_cast<uint8_t>(high);
     if (chunk == 0) {
       scales[static_cast<size_t>(row) * groups + group] = scale_bits;
     }
@@ -4990,7 +4989,7 @@ __global__ void nemochonk_screen_coarse_kernel(
   const int tid = threadIdx.x;
   const int row_base = blockIdx.y * Rows;
   const int groups = hidden >> 5;
-  const size_t row_bytes = static_cast<size_t>(hidden) * 6 / 8;
+  const size_t row_bytes = static_cast<size_t>(hidden) * 5 / 8;
   const uint8_t* crow[V];
   const uint16_t* srow[V];
 #pragma unroll
@@ -5025,18 +5024,17 @@ __global__ void nemochonk_screen_coarse_kernel(
 #pragma unroll
     for (int vv = 0; vv < V; ++vv) {
       if (crow[vv] == nullptr) continue;
-      const uint8_t* group_codes = crow[vv] + g * 24;
+      const uint8_t* group_codes = crow[vv] + g * 20;
       const uint32_t low =
           *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
-      const uint32_t high =
-          *reinterpret_cast<const uint16_t*>(group_codes + 16 + chunk * 2);
+      const uint32_t high = group_codes[16 + chunk];
       const float sc = bf16_to_f32(srow[vv][g]);
       float wv[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const unsigned code =
-            ((low >> (4 * j)) & 15u) | (((high >> (2 * j)) & 3u) << 4);
-        const int val = static_cast<int>(code ^ 32u) - 32;
+            ((low >> (4 * j)) & 15u) | (((high >> j) & 1u) << 4);
+        const int val = static_cast<int>(code ^ 16u) - 16;
         wv[j] = static_cast<float>(val) * sc;
       }
 #pragma unroll
@@ -5060,14 +5058,13 @@ __global__ void nemochonk_screen_coarse_kernel(
 #pragma unroll
     for (int vv = 0; vv < V; ++vv) {
       if (crow[vv] == nullptr) continue;
-      const uint8_t* group_codes = crow[vv] + g * 24;
+      const uint8_t* group_codes = crow[vv] + g * 20;
       const uint32_t low =
           *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
-      const uint32_t high =
-          *reinterpret_cast<const uint16_t*>(group_codes + 16 + chunk * 2);
+      const uint32_t high = group_codes[16 + chunk];
       const unsigned code =
-          ((low >> (4 * elem)) & 15u) | (((high >> (2 * elem)) & 3u) << 4);
-      const int val = static_cast<int>(code ^ 32u) - 32;
+          ((low >> (4 * elem)) & 15u) | (((high >> elem) & 1u) << 4);
+      const int val = static_cast<int>(code ^ 16u) - 16;
       const float wv = static_cast<float>(val) * bf16_to_f32(srow[vv][g]);
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {

@@ -43,7 +43,7 @@ until its acceptance evidence is recorded.
 | --- | --- | --- |
 | Phase 0 baseline freeze | partial | Clean-tree model-quality gate PASS (`2026-12-21`); fresh baseline bench + 18-prompt task battery remain |
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk and Q8 G32 router gate (decode rows <= 8) landed default-on; add Q8_G64 indexer/target head and full operator rows |
-| P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen with G32 Q6 coarse table landed default-on; Q4 coarse rejected (survivor explosion); two-stage/PCA shortlist remains |
+| P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen with G32 Q5 coarse table landed default-on; Q4 coarse rejected (survivor explosion); two-stage/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget + 3-8 token expert dedup landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack + BN384 block384 panels landed; scale planes and further tile/gather work remain |
@@ -58,8 +58,8 @@ until its acceptance evidence is recorded.
 and prefill reduction cleanup) (16K indexer score 1454 -> 169 ms,
 top-k 805 -> 70 ms, MoE W2 1203 -> 1075 ms, sparse WMMA attention 808 -> 542 ms,
 single-request chunk 16384);
-decode on the 5-token/24-token bench: AR 46.42 tok/s and MTP
-depth 1/2/3/adaptive 60.93/61.97/61.32/61.94 tok/s all token-matching AR.
+decode on the 5-token/24-token bench: AR 47.03 tok/s and MTP
+depth 1/2/3/adaptive 61.22/62.15/61.27/61.98 tok/s all token-matching AR.
 Packed trunk quality gate:
 ΔNLL +0.00447 mean, categories max +0.01758, retrieval 16/16, deterministic
 and finite; production quality gate rerun pending after the next arithmetic

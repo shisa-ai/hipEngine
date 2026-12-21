@@ -2174,7 +2174,7 @@ class NemochonkDeviceRunner:
             screen_rows = min(logit_rows, 8)
             shards = min(64, spec.vocab_size)
             self.ws["screen_codes"] = self.allocator.alloc(
-                spec.vocab_size * hidden * 6 // 8
+                spec.vocab_size * hidden * 5 // 8
             )
             self.ws["screen_scales"] = self.allocator.alloc(
                 spec.vocab_size * (hidden // 32) * 2
