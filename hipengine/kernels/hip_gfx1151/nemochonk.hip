@@ -4865,62 +4865,105 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
 // ---------------------------------------------------------------------------
 // Exact greedy LM-head screening
 // ---------------------------------------------------------------------------
-// The coarse table approximates the BF16 output head with per-row signed Q8
-// codes and scales.  A residual radius bounds the difference from the BF16
-// head; every candidate whose upper bound cannot beat an exact seed score is
-// skipped.  Survivors are rescored with the same 256-thread FMA and LDS
-// reduction order as dense_gemv_bf16_f32_out, so the selected token matches
-// the full BF16 head exactly.
-__global__ void nemochonk_screen_pack_kernel(
+// The coarse table approximates the BF16 output head with G32 signed Q6
+// codes (per-32 BF16 scales) and a residual radius bounds the difference
+// from the BF16 head; every candidate whose upper bound cannot beat an exact
+// seed score is skipped.  Survivors are rescored with the same 256-thread
+// FMA and LDS reduction order as dense_gemv_bf16_f32_out, so the selected
+// token matches the full BF16 head exactly.
+__global__ void __launch_bounds__(384) nemochonk_screen_pack_kernel(
     const uint16_t* __restrict__ weight,
     uint8_t* __restrict__ codes,
-    float* __restrict__ scales,
+    uint16_t* __restrict__ scales,
     float* __restrict__ radius,
     int vocab,
     int hidden) {
   const int row = blockIdx.x;
   if (row >= vocab) return;
   const int tid = threadIdx.x;
+  const int group = tid >> 2;
+  const int chunk = tid & 3;
+  const int groups = hidden >> 5;
   const uint16_t* wrow = weight + static_cast<size_t>(row) * hidden;
-  uint8_t* crow = codes + static_cast<size_t>(row) * hidden;
-  __shared__ float sval[256];
+  uint8_t* row_codes = codes + static_cast<size_t>(row) * (hidden * 6 / 8);
   float peak = 0.0f;
-  for (int k = tid; k < hidden; k += 256) {
-    peak = fmaxf(peak, fabsf(bf16_to_f32(wrow[k])));
+  if (group < groups) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(
+        wrow + group * 32 + chunk * 8);
+    const uint16_t words[8] = {
+        static_cast<uint16_t>(raw.x),
+        static_cast<uint16_t>(raw.x >> 16),
+        static_cast<uint16_t>(raw.y),
+        static_cast<uint16_t>(raw.y >> 16),
+        static_cast<uint16_t>(raw.z),
+        static_cast<uint16_t>(raw.z >> 16),
+        static_cast<uint16_t>(raw.w),
+        static_cast<uint16_t>(raw.w >> 16),
+    };
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      peak = fmaxf(peak, fabsf(bf16_to_f32(words[j])));
+    }
   }
-  sval[tid] = peak;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) sval[tid] = fmaxf(sval[tid], sval[tid + s]);
-    __syncthreads();
-  }
-  const float scale = sval[0] > 0.0f ? sval[0] / 127.0f : 0.0f;
+  peak = fmaxf(peak, __shfl_xor(peak, 1, 32));
+  peak = fmaxf(peak, __shfl_xor(peak, 2, 32));
+  const uint16_t scale_bits = group < groups ? f32_to_bf16(peak / 31.0f) : 0;
+  const float scale = bf16_to_f32(scale_bits);
   float ee = 0.0f;
   float ww = 0.0f;
-  for (int k = tid; k < hidden; k += 256) {
-    const float w = bf16_to_f32(wrow[k]);
-    const int q = scale != 0.0f
-        ? static_cast<int>(fminf(127.0f, fmaxf(-127.0f, rintf(w / scale))))
-        : 0;
-    crow[k] = static_cast<uint8_t>(q & 255);
-    const float dq = static_cast<float>(q) * scale;
-    const float err = w - dq;
-    ee += err * err;
-    ww += w * w;
+  if (group < groups) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(
+        wrow + group * 32 + chunk * 8);
+    const uint16_t words[8] = {
+        static_cast<uint16_t>(raw.x),
+        static_cast<uint16_t>(raw.x >> 16),
+        static_cast<uint16_t>(raw.y),
+        static_cast<uint16_t>(raw.y >> 16),
+        static_cast<uint16_t>(raw.z),
+        static_cast<uint16_t>(raw.z >> 16),
+        static_cast<uint16_t>(raw.w),
+        static_cast<uint16_t>(raw.w >> 16),
+    };
+    uint32_t low = 0;
+    uint32_t high = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float w = bf16_to_f32(words[j]);
+      const int q = scale != 0.0f
+          ? static_cast<int>(fminf(31.0f, fmaxf(-31.0f, rintf(w / scale))))
+          : 0;
+      const uint32_t code = static_cast<uint32_t>(q) & 63u;
+      low |= (code & 15u) << (4 * j);
+      high |= ((code >> 4) & 3u) << (2 * j);
+      const float dq = static_cast<float>(q) * scale;
+      const float err = w - dq;
+      ee += err * err;
+      ww += w * w;
+    }
+    uint8_t* group_codes = row_codes + group * 24;
+    *reinterpret_cast<uint32_t*>(group_codes + chunk * 4) = low;
+    *reinterpret_cast<uint16_t*>(group_codes + 16 + chunk * 2) =
+        static_cast<uint16_t>(high);
+    if (chunk == 0) {
+      scales[static_cast<size_t>(row) * groups + group] = scale_bits;
+    }
   }
+  __shared__ float sval[512];
+  __shared__ float swe[512];
   sval[tid] = ee;
-  __shared__ float swe[256];
   swe[tid] = ww;
   __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
+  for (int s = 256; s > 0; s >>= 1) {
     if (tid < s) {
-      sval[tid] += sval[tid + s];
-      swe[tid] += swe[tid + s];
+      const int other = tid + s;
+      if (other < 384) {
+        sval[tid] += sval[other];
+        swe[tid] += swe[other];
+      }
     }
     __syncthreads();
   }
   if (tid == 0) {
-    scales[row] = scale;
     const float te = sval[0];
     const float tw = swe[0];
     radius[row] = (!isfinite(te) || !isfinite(tw))
@@ -4933,7 +4976,7 @@ template <int Rows, int V>
 __global__ void nemochonk_screen_coarse_kernel(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ codes,
-    const float* __restrict__ scales,
+    const uint16_t* __restrict__ scales,
     float* __restrict__ coarse,
     int rows,
     int hidden,
@@ -4942,17 +4985,19 @@ __global__ void nemochonk_screen_coarse_kernel(
   if (v0 >= vocab) return;
   const int tid = threadIdx.x;
   const int row_base = blockIdx.y * Rows;
-  float scale[V];
+  const int groups = hidden >> 5;
+  const size_t row_bytes = static_cast<size_t>(hidden) * 6 / 8;
   const uint8_t* crow[V];
+  const uint16_t* srow[V];
 #pragma unroll
   for (int vv = 0; vv < V; ++vv) {
     const int v = v0 + vv;
     if (v < vocab) {
-      crow[vv] = codes + static_cast<size_t>(v) * hidden;
-      scale[vv] = scales[v];
+      crow[vv] = codes + static_cast<size_t>(v) * row_bytes;
+      srow[vv] = scales + static_cast<size_t>(v) * groups;
     } else {
       crow[vv] = nullptr;
-      scale[vv] = 0.0f;
+      srow[vv] = nullptr;
     }
   }
   float acc[Rows][V];
@@ -4971,18 +5016,24 @@ __global__ void nemochonk_screen_coarse_kernel(
           x + static_cast<size_t>(row_base + r) * hidden + k;
       __builtin_memcpy(xv[r], xp, sizeof(xv[r]));
     }
+    const int g = k >> 5;
+    const int chunk = (k >> 3) & 3;
 #pragma unroll
     for (int vv = 0; vv < V; ++vv) {
       if (crow[vv] == nullptr) continue;
-      uint64_t packed = 0;
-      __builtin_memcpy(&packed, crow[vv] + k, sizeof(packed));
-      const float sc = scale[vv];
+      const uint8_t* group_codes = crow[vv] + g * 24;
+      const uint32_t low =
+          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
+      const uint32_t high =
+          *reinterpret_cast<const uint16_t*>(group_codes + 16 + chunk * 2);
+      const float sc = bf16_to_f32(srow[vv][g]);
       float wv[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const int q = static_cast<int>(
-            static_cast<int8_t>((packed >> (j * 8)) & 255u));
-        wv[j] = static_cast<float>(q) * sc;
+        const unsigned code =
+            ((low >> (4 * j)) & 15u) | (((high >> (2 * j)) & 3u) << 4);
+        const int val = static_cast<int>(code ^ 32u) - 32;
+        wv[j] = static_cast<float>(val) * sc;
       }
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
@@ -4999,11 +5050,21 @@ __global__ void nemochonk_screen_coarse_kernel(
     for (int r = 0; r < Rows; ++r) {
       xv[r] = x[static_cast<size_t>(row_base + r) * hidden + k];
     }
+    const int g = k >> 5;
+    const int chunk = (k >> 3) & 3;
+    const int elem = k & 7;
 #pragma unroll
     for (int vv = 0; vv < V; ++vv) {
       if (crow[vv] == nullptr) continue;
-      const float wv = static_cast<float>(
-          static_cast<int8_t>(crow[vv][k])) * scale[vv];
+      const uint8_t* group_codes = crow[vv] + g * 24;
+      const uint32_t low =
+          *reinterpret_cast<const uint32_t*>(group_codes + chunk * 4);
+      const uint32_t high =
+          *reinterpret_cast<const uint16_t*>(group_codes + 16 + chunk * 2);
+      const unsigned code =
+          ((low >> (4 * elem)) & 15u) | (((high >> (2 * elem)) & 3u) << 4);
+      const int val = static_cast<int>(code ^ 32u) - 32;
+      const float wv = static_cast<float>(val) * bf16_to_f32(srow[vv][g]);
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
         acc[r][vv] = fmaf(bf16_to_f32(xv[r]), wv, acc[r][vv]);
@@ -5251,21 +5312,21 @@ __global__ void nemochonk_screen_rescore_kernel(
 }
 
 extern "C" int hipengine_nemochonk_lm_head_screen_pack(
-    const uint16_t* weight, uint8_t* codes, float* scales, float* radius,
+    const uint16_t* weight, uint8_t* codes, uint16_t* scales, float* radius,
     int vocab, int hidden, hipStream_t stream) {
   if (vocab <= 0 || hidden <= 0 || (hidden % 32) != 0 || weight == nullptr ||
       codes == nullptr || scales == nullptr || radius == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(nemochonk_screen_pack_kernel,
-                     dim3(static_cast<unsigned>(vocab)), dim3(NEMO_BLOCK), 0,
+                     dim3(static_cast<unsigned>(vocab)), dim3(384), 0,
                      stream, weight, codes, scales, radius, vocab, hidden);
   return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_lm_head_screen_argmax(
     const uint16_t* x, const uint16_t* weight, const uint8_t* codes,
-    const float* scales, const float* radius, float* coarse,
+    const uint16_t* scales, const float* radius, float* coarse,
     float* seed_scores, int32_t* seed_ids, float* cutoff,
     int32_t* seed_best, int32_t* survivors, int32_t* out_ids,
     float* out_values, int rows, int hidden, int vocab, hipStream_t stream) {
