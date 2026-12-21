@@ -3869,7 +3869,6 @@ __global__ void nemochonk_router_topk_kernel(const float* logits, const float* b
   __shared__ float scores[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float keys[NEMO_ROUTER_MAX_EXPERTS];
   __shared__ float partial[33];
-  __shared__ int32_t partial_idx[33];
   const float* lrow = logits + static_cast<int64_t>(t) * n_experts;
   if (scoring == 1) {
     float local_max = -INFINITY;
@@ -3901,33 +3900,47 @@ __global__ void nemochonk_router_topk_kernel(const float* logits, const float* b
     for (int i = tid; i < n_experts; i += blockDim.x) keys[i] = scores[i];
   }
   __syncthreads();
-  int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
-  float* weight_row = weights + static_cast<int64_t>(t) * top_k;
-  float sum = 0.0f;
-  for (int k = 0; k < top_k; ++k) {
-    float best_key = -INFINITY;
-    int best = 0x7fffffff;
-    for (int i = tid; i < n_experts; i += blockDim.x) {
-      const float key = keys[i];
-      if (key > best_key || (key == best_key && i < best)) {
-        best_key = key;
-        best = i;
+  if (tid < 32) {
+    constexpr int kMaxPerLane = (NEMO_ROUTER_MAX_EXPERTS + 31) / 32;
+    float local_keys[kMaxPerLane];
+#pragma unroll
+    for (int j = 0; j < kMaxPerLane; ++j) {
+      const int i = tid + j * 32;
+      local_keys[j] = i < n_experts ? keys[i] : -INFINITY;
+    }
+    int32_t* id_row = ids + static_cast<int64_t>(t) * top_k;
+    float* weight_row = weights + static_cast<int64_t>(t) * top_k;
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float best_key = -INFINITY;
+      int best = 0x7fffffff;
+#pragma unroll
+      for (int j = 0; j < kMaxPerLane; ++j) {
+        const int i = tid + j * 32;
+        const float key = local_keys[j];
+        if (i < n_experts && (key > best_key || (key == best_key && i < best))) {
+          best_key = key;
+          best = i;
+        }
+      }
+      warp_argmax(best_key, best);
+      int selected = best;
+      if (selected >= n_experts) selected = 0;
+      if (tid == 0) {
+        id_row[k] = selected;
+        const float score = scores[selected];
+        weight_row[k] = score;
+        sum += score;
+      }
+#pragma unroll
+      for (int j = 0; j < kMaxPerLane; ++j) {
+        if (tid + j * 32 == selected) local_keys[j] = -INFINITY;
       }
     }
-    block_argmax(best_key, best, partial, partial_idx);
     if (tid == 0) {
-      if (best >= n_experts) best = 0;
-      id_row[k] = best;
-      const float score = scores[best];
-      weight_row[k] = score;
-      sum += score;
-      keys[best] = -INFINITY;
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    for (int k = 0; k < top_k; ++k) {
-      weight_row[k] = (weight_row[k] / sum) * routed_scale;
+      for (int k = 0; k < top_k; ++k) {
+        weight_row[k] = (weight_row[k] / sum) * routed_scale;
+      }
     }
   }
 }
