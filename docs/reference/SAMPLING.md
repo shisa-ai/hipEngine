@@ -77,9 +77,22 @@ route, and unsupported native shapes fail closed to host logits sampling:
   the host sampler and report
   `sampler_fallback_reason="native_gpu_unsupported_request"` while native
   sampling is enabled. Deterministic `processed_argmax`, forced-token queues,
-  sequence repair, JSON/tool candidate constraints, thinking queues,
+  sequence repair, token-text JSON/tool candidate constraints, thinking queues,
   `top_k > 64`, and unsupported bounded logprob combinations therefore remain
-  host-backed. Host decode-state
+  host-backed.
+  `GrammarSession.compute_mask_words` packs allowed-token bits as little-endian
+  uint32 words, and `compute_grammar_mask_words` computes more than two row
+  masks on host threads. The native sampler applies those masks on GPU through
+  `apply_grammar_mask_f32_rows` or the in-place processor kernel. Qwen4Exp
+  non-MTP autoregressive and resident-serving grammar requests (JSON schema,
+  regex, choice, tool grammars) use this path: greedy requests mask and argmax
+  on device, and stochastic requests fold the mask into
+  `NativeSamplerWorkspace` while sampling from a workspace logits copy so raw
+  logits stay unchanged. Only the selected token/logit/logprob/top candidates
+  are read back. Qwen4Exp MTP-provider grammar rows, NemoChonk grammar rows,
+  token-text constraints, forced queues, thinking budgets, greedy logprob
+  requests, and unsupported sampler shapes keep the host-logits path. Host
+  decode-state
   telemetry marks `full_vocab_logits_d2h=true` and reports the per-token
   full-vocabulary byte count; supported GGUF native rows instead report
   `sampler_mode="gpu_sample"`, `native_sampler_rows=true`,
@@ -222,8 +235,9 @@ native-vs-greedy gap is expected but has a few concrete places to tighten:
   The native Qwen35 GGUF/PARO sampler paths now apply the sparse CSR processor
   lists in place (saving touched originals and restoring raw logits after
   sampling), so processor work scales with the touched token set instead of the
-  vocabulary; grammar masks remain on the host path and row-history uploads are
-  still per step.
+  vocabulary. Qwen4Exp native grammar rows compute packed masks on host threads
+  and apply them on GPU; Qwen4Exp MTP-provider and NemoChonk grammar rows still
+  use host-logits masking, and row-history uploads are still per step.
 - **Graph replay remains greedy-only:** sampled requests need mutable RNG,
   row-history, and finish/constraint decisions. Do not block native promotion on
   graph replay until that state is device-resident enough to make replay useful.
@@ -287,8 +301,11 @@ logits level and record the memory blocker instead of weakening the test.
 
 ## Non-goals for the first functional milestone
 
-- Full JSON Schema, regex, choice, and patch grammar decoding. Canonical
-  tool-envelope/name/root-object syntax masking is implemented on host logits.
+- Grammar decoding beyond the supported llguidance specs. Canonical
+  tool-envelope/name/root-object syntax masking is implemented; Qwen4Exp
+  non-MTP grammar rows apply packed masks on GPU while NemoChonk, the Qwen4Exp
+  MTP provider, token-text constraints, and unsupported shapes keep host-logits
+  masking.
 - Beam search or `best_of` ranking.
 - Prompt-token scoring for completion `echo+logprobs`, live per-token streaming
   logprobs without buffering, and broad native-GPU parity outside the scoped
