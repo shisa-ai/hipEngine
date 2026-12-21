@@ -919,7 +919,10 @@ not a model-identity or fixture gate).
 8-token chunked WY/UT prototype was validated (rel L2 3.6e-9) but measured
 56.5 ms/layer vs 17.3 ms/layer for rowsplit due to extra M/P dot work and LDS
 traffic; deleted 2026-12-21. LANES=4 rowsplit was also rejected (23.1 vs
-17.3 ms/layer at 16K). Remaining paths are WMMA WY/UT or a fused scan.
+17.3 ms/layer at 16K). A faf-derived 8-wave BT=10 WMMA WY/UT port measured
+18.1 ms/layer with half-u (slower than rowsplit) and 15.3 ms/layer with
+single-half U but exceeded the state-accuracy gate (rel 8.4e-4); rejected.
+Remaining paths are a faster fused scan or a reworked WY/UT schedule.
 
 **Adopt.** faf's `gdp_wy_wmma_prefill` (BT=10, 510-token strips sized for the
 32 MiB MALL, `half-u` F16 hi+lo on U/PU/K^T U) and/or Crucible's
