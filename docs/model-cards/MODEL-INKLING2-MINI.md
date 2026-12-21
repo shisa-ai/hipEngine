@@ -38,9 +38,16 @@ names to a numeric level: `none` 0.0, `minimal` 0.1, `low` 0.2, `medium` 0.7,
 `high` 0.9, `xhigh` 0.99, `max` 0.99; default 0.9 (`high`). Because `xhigh` and
 `max` render the same prompt, the native levels are `minimal`, `low`, `medium`,
 `high`, `max`, and `xhigh` is reported as rounded to `max`. The model-owned
-embedded-template renderer is used for chat; off maps to `none`. Thinking budgets are unsupported and explicit budget fields return a
-parameter-specific HTTP 400 before sampling. Live confirmation that `none`
-produces zero reasoning remains an open probe. See
+embedded-template renderer is used for chat; off maps to `none`. Effort 0 is
+only a hint: live on gfx1151 (greedy, 2026-12-22) the model still opened its
+thinking channel on 6/6 probe prompts, so off also suppresses the
+`<|content_thinking|>` token, which gives zero reasoning. The chat parser maps
+the thinking channel to `reasoning_content`, text parts to `content` and
+`<|content_invoke_tool_json|>` parts to tool calls. Thinking budgets are
+unsupported and explicit budget fields return a parameter-specific HTTP 400
+before sampling. Grammar, JSON-object forcing and tool-call constraints are
+not implemented on this generator: tool requests return 400, and JSON output
+is validated after generation when reasoning is on. See
 [Reasoning controls](../reference/REASONING-CONTROLS.md).
 
 ## Optional DSpark verification

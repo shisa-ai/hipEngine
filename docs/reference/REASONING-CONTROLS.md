@@ -84,6 +84,22 @@ sampler budget, and response metadata. It carries two things:
   default). Grammar `reasoning_open`, the tool constraint's reasoning markers,
   and whether a sampler budget is installed all follow it.
 
+Omission and the explicit default are the same request. On an effort-scale
+template, omission renders the default level and, where the generator supports
+thinking budgets, installs that level's host budget.
+
+When the effective state is on, answer-phase constraints start after the
+reasoning block closes. JSON-object forcing defers to reasoning through a
+thinking-budget phase tracker: with no budget requested, the server installs
+one (the close sequence, capped at the generation budget). On a generator
+without thinking-budget support, JSON-object forcing is skipped while
+reasoning is open, and the answer is still validated against the schema.
+
+When the effective state is off and the model declares
+`reasoning_off_suppress_markers` (Inkling 2: `<|content_thinking|>`), the
+server suppresses each marker's token, for a model whose off level is only a
+hint. A marker that is not a single token is a server error.
+
 A budget field on a model whose template defaults to off (with no explicit
 on/off) opens reasoning natively: the renderer receives `enable_thinking=true`,
 so the prompt and the sampler budget agree. With no declaration (the generic
@@ -162,7 +178,7 @@ as `thinking.effort`, `reasoning.enabled`, and
 | Model | Native levels | Off | Default | Thinking budget | Notes |
 | --- | --- | --- | --- | :---: | --- |
 | Muse Glimmer 1.5 | `low`, `medium`, `high`, `xhigh` (strengths 8/32/256/512) | No (400) | `xhigh` | No | `minimal`→`low`, `max`→`xhigh`; numeric strength strings resolve to names; system/developer `reasoning strength:` line suppresses the request line |
-| Muse Glimmer 1.0 | `low`, `medium`, `high`, `xhigh` (model-card set; template reads `reasoning_strength` directly) | No (400) | `high` | No | Names outside the set rejected; system/developer `reasoning strength:` line suppresses the request line; live 1.0 probe still open |
+| Muse Glimmer 1.0 | `low`, `medium`, `high`, `xhigh` (template reads `reasoning_strength` directly; set confirmed by live probe) | No (400) | `high` | No | Names outside the set rejected; `minimal`/`none`/`0` behave like `low` on weights; system/developer `reasoning strength:` line suppresses the request line |
 | Qwen4-35B-A3B | `low`, `high`, `xhigh` | Yes (`enable_thinking=false` or effort `off`) | `high` | Yes | `minimal`/`low`→`low`; `medium`→`high`; `max`→`xhigh` |
 | Qwen3.8-Flash-Next | `low`, `medium`, `xhigh` | Yes (`enable_thinking=false`) | `xhigh` | Yes | `high`→`xhigh`; `minimal`→`low`; `max`→`xhigh` |
 | Qwen3.8-27B | `low`, `medium`, `xhigh` | Yes (`enable_thinking=false`) | `xhigh` | Yes | Model-owned embedded-template renderer; mapping as Flash-Next |
@@ -171,7 +187,7 @@ as `thinking.effort`, `reasoning.enabled`, and
 | Gemma 4 | Binary `enable_thinking` | Yes | Off | No | Any level enables thinking; direct renderer follows template default |
 | Laguna S 2.1 | Binary `enable_thinking` | Yes | On | No | Any level enables thinking |
 | Hy4 Flash | `high` (`no_think` off) | Yes (`no_think`) | `high` | Yes | Any level→`high`; unknown values rejected |
-| Inkling 2 Mini | `minimal`, `low`, `medium`, `high`, `max` (numeric map 0.1/0.2/0.7/0.9/0.99) | Yes (`none`, 0.0) | `high` | No | Model-owned embedded-template renderer; the template maps `xhigh` and `max` to the same 0.99, so `xhigh` is reported as rounded to `max` |
+| Inkling 2 Mini | `minimal`, `low`, `medium`, `high`, `max` (numeric map 0.1/0.2/0.7/0.9/0.99) | Yes (`none`, 0.0, plus `<\|content_thinking\|>` suppressed) | `high` | No | Model-owned embedded-template renderer and message-channel parser; the template maps `xhigh` and `max` to the same 0.99, so `xhigh` is reported as rounded to `max` |
 | Generic Qwen-style path / Maple / dense Llama | Standard levels as prompt hints | Yes | Artifact/generic prompt | Depends on generator | Unknown names rejected; budget fields rejected where the generator declares no budget support |
 
 A model-specific card carries the artifact evidence, mapping, and any live probe
