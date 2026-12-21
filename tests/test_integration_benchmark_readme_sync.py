@@ -242,6 +242,18 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     assert "docs/HOWTO-README.md" in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
 
+def _expected_public_row(artifact: dict) -> str:
+    expected = f"| {artifact['model']} | {artifact['quant']} |"
+    for phase, tokens in [('prefill', 512), ('decode', 128)]:
+        rates = [tokens / r[phase + '_s'] for r in artifact['rows'] if r['visit'] >= 0]
+        summary = artifact['summary'][phase + '_tok_s']
+        assert (summary['min'], summary['median'], summary['max']) == (
+            min(rates), statistics.median(rates), max(rates)
+        )
+        expected += f" **{summary['median']:.1f}** |"
+    return expected
+
+
 def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     root = Path(__file__).resolve().parents[1]
     results = root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json'
@@ -265,14 +277,16 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
             if category == 'code':
                 assert rows[0]['prompt'] == model['logits']['prompt']
-        expected = f"| {model['model']} | {model['quant']} |"
-        for phase, tokens in [('prefill', 512), ('decode', 128)]:
-            rates = [tokens / r[phase + '_s'] for r in model['rows'] if r['visit'] >= 0]
-            summary = model['summary'][phase + '_tok_s']
-            assert (summary['min'], summary['median'], summary['max']) == (
-                min(rates), statistics.median(rates), max(rates)
-            )
-            expected += f" **{summary['median']:.1f}** |"
+        expected = _expected_public_row(model)
+        if key == 'nemo':
+            refreshed = json.loads((
+                root / 'benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json'
+            ).read_text(encoding='utf-8'))
+            assert refreshed['dirty'] is False
+            assert len(refreshed['rows']) == 16
+            assert refreshed['model'] == model['model']
+            assert refreshed['quant'] == model['quant']
+            expected = _expected_public_row(refreshed)
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
             assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 

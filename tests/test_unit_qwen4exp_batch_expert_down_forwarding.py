@@ -68,6 +68,7 @@ POLICY_FIELDS = (
     Q4_GATE_ALL_FIELD,
     Q4_OUT4_FIELD,
     "q4_bundle_prefill",
+    "iq_grouped_prefill_enabled",
     "q4_pair_prefill",
     "forkb_grouped_down",
     "q8_down_row4_prefill",
@@ -156,7 +157,7 @@ def test_the_production_batch_width_is_the_only_width_that_reaches_fold128():
     # gate is live wherever the grouped chain runs, which is every multi-row
     # width.
     assert QWEN4_EXP_MAX_BATCH_ROWS == 64
-    assert len(POLICY_FIELDS) == 17
+    assert len(POLICY_FIELDS) == 18
 
 
 def test_step_keys_each_capture_on_the_expert_down_policy(monkeypatch):
@@ -256,7 +257,7 @@ def test_the_policy_tuple_is_boolean_normalized():
     runner.q5k_row4_prefill = False
     assert runner._expert_down_policy() == (
         True, False, True, False, False, True, False, True, True, False, False,
-        resolve_expert_grid_policy(None), False, False,
+        resolve_expert_grid_policy(None), False, False, False,
         False, True, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
     # The tuple is the capture key's tail, so its length is the contract a
     # reader of a recorded segment relies on.

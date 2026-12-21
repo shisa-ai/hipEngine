@@ -26,7 +26,8 @@ def test_flash_profile_pair_isolation(monkeypatch, quant, ambient, order):
         effective_production = resolved.binder.__name__ == '_production_binder'
         expected = QSAFlashPrefillPolicy(
             effective_production and quant != 'gguf_ud_q4_k_xl',
-            ','.join(map(str, PRODUCTION_QSA_FLASH_PREFILL_LAYERS)) if effective_production else '')
+            ','.join(map(str, PRODUCTION_QSA_FLASH_PREFILL_LAYERS)) if effective_production else '',
+            split_sparse=effective_production)
         peers.append((generator, runner, expected))
         assert os.environ[E] == ambient and os.environ[L] == '2'
         for owner, current, policy in peers:
