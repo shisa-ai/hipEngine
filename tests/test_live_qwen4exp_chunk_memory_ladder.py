@@ -76,7 +76,9 @@ def test_real_chunk_admission_under_reported_memory_budget(monkeypatch, rung):
             scoped.setattr(runner_module, 'wide_f16_activation_enabled', lambda default=True: True)
             with q8_dense_wide_policy(generator.runner, Q8DenseWidePolicy(True, None)):
                 with generator.runner._wide_f16_activation_context():
-                    assert wide_f16_activation_workspace().nbytes == expected_staging
+                    owner = wide_f16_activation_workspace()
+                    assert (owner.nbytes + owner.pack_nbytes + owner.streamk_nbytes
+                            == expected_staging)
         assert wide_f16_activation_workspace() is None
         tokens = generator.tokenizer.encode('Describe how rain forms.')
         output = generator.runner.prefill(tokens)
