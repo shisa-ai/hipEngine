@@ -43,7 +43,7 @@ until its acceptance evidence is recorded.
 | --- | --- | --- |
 | Phase 0 baseline freeze | partial | Clean-tree model-quality gate PASS (`2026-12-21`); fresh baseline bench + 18-prompt task battery remain |
 | P0-1 low-bit packed trunk | partial | Q4/Q5/Q6 G32 dense trunk landed default-on; add Q8_G64 router/indexer/target head and full operator rows |
-| P0-2 low-traffic heads | partial | Q4 G32 draft head landed default-on; exact target-screen reduction remains |
+| P0-2 low-traffic heads | partial | Q4 G32 draft head + tuned exact screen landed default-on; Q4 coarse rejected (survivor explosion); Q8_G64/PCA shortlist remains |
 | P0-3 MTP policy + suffix/tree | partial | Suffix lookup + per-position acceptance budget landed default-on; calibrated cost gate, tree masks and admission evidence remain |
 | P0-4 GDP prefill | partial | Row-split eight-lane prefill landed; chunked WY/UT or fused scan remains |
 | P0-5 MXFP4 MoE prefill | partial | Panel W1/W2 + activation LUT + W2 strip repack landed; scale planes and further tile/gather work remain |
@@ -778,6 +778,15 @@ explicit override is needed); tests.
    boundaries, fallback triggers and cache invalidation.
 5. Re-run depth 1/2/3 sweeps and `nemochonk_mtp_serving_evidence.py` after the
    draft head lands; then decide whether depth >3 (P0-3) is worth re-opening.
+
+**Landed 2026-12-21.** Coarse screen uses 128-thread blocks (hidden=3072
+runs three full vector passes, no scalar tail) and rescore uses 1024 threads:
+coarse rows1 4.52→3.54 ms, rows4 5.04→3.58 ms, rescore 0.38→0.15 ms; AR
+41.4→43.92 tok/s, MTP3 55.1→57.53 tok/s, token parity preserved. A Q4 coarse
+table with Cauchy bound was simulated on real lm_head rows: single-scale Q4
+left 248,420/262,144 survivors and Q4 G32 left 92,973 (Q8 leaves 4-10), so
+exact rescore traffic dominates; rejected for speed. Q8_G64 head and a
+different exact shortlist mechanism remain.
 
 **Expected impact.** Draft step traffic ~805 MB → ~40–75 MB (~11x); target
 screen ~805 MB → ~402 MB (Q4) or ~74 MB (PCA verify shortlist). faf reports
