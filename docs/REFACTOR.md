@@ -49,6 +49,40 @@ Validate with
 
 ## Outstanding work
 
+### R0535 — Retire the NemoChonk packed-trunk rollback lever
+
+Owner: `hipengine/runtime/nemochonk_device.py`.
+
+Scope: `resolve_lowp_trunk_enabled`, `NemochonkDeviceWeights.use_lowp_trunk`,
+`_maybe_quantize_bf16`, `_lowp_trunk_bits`, `_gemm_bf16` and the
+`HIPENGINE_NEMOCHONK_LOWP_TRUNK` rollback lever. The production path packs the
+NemoChonk dense trunk into G32 Q4/Q5/Q6 at load time, with the W8/BF16 trunk
+kept as the fallback for unsupported shapes and as the explicit rollback arm.
+
+Done when: a second quality-gate and task-battery pass confirms the packed
+trunk against strict and no profile or gate selects the W8 trunk, or the packed
+trunk is rejected and removed with the W8 trunk restored as the only path.
+Remove the env selector together with the W8-only trunk loader. Validation:
+`scripts/nemochonk_quality_gate.py --model <snapshot> --repeats 1
+--max-sequence-length 20480`, the committed 18-prompt task battery, and the
+gfx1151 `scripts/nemochonk_bench.py` AR/MTP parity run.
+
+### R0536 — Retire the NemoChonk packed-draft-head rollback lever
+
+Owner: `hipengine/generation/nemochonk.py`.
+
+Scope: `resolve_lowp_draft_head_bits`, `_ensure_mtp_runner`,
+`ensure_lowp_lm_head` and the `HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD` rollback
+lever. The production path uses a packed G32 Q4 draft LM head for MTP; the
+target verifier keeps the exact target head, so only MTP proposal cost and
+acceptance change.
+
+Done when: the packed draft head is the only draft head selected by the
+production profile and the W8 draft-head copy is deleted, or the packed head
+is rejected and the W8 copy is restored. Validation: the gfx1151
+`scripts/nemochonk_bench.py --mtp-depths 1,2,3 --mtp-adaptive` AR/MTP token
+parity run and the resident capacity-8 MTP parity tests.
+
 ### R0534 — Retire the campaign output comparison switches
 
 Owner: `scripts/qwen4exp_halo_box_campaign_ab.py`.

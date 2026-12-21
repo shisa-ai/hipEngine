@@ -381,25 +381,44 @@ class NemochonkGlue:
              chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
         )
 
-    def sorted_mxfp4_wmma_relu2(self, routed_in, w, scale, sorted_tokens,
-                                chunk_expert, chunk_start, chunk_rows, chunk_count,
-                                pair_hidden, k, n, clamp_scale):
+    def init_moe_activation(self, table, clamp_scale):
         self._call(
-            "hipengine_nemochonk_sorted_mxfp4_wmma_relu2",
-            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _F),
-            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
-             chunk_rows, chunk_count, pair_hidden, k, n, clamp_scale),
+            "hipengine_nemochonk_init_activation_table",
+            (_V, _F),
+            (table, float(clamp_scale)),
         )
 
-    def sorted_mxfp4_wmma_accum(self, pair_hidden, w, scale, sorted_orig,
-                                sorted_weights, chunk_expert, chunk_start,
-                                chunk_rows, chunk_count, pair_accum, k, n):
+    def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k):
         self._call(
-            "hipengine_nemochonk_sorted_mxfp4_wmma_accum",
-            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
-            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
-             chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
+            "hipengine_nemochonk_repack_mxfp4_weights",
+            (_V, _V, _V, _V, _I, _I, _I),
+            (w_src, s_src, w_dst, s_dst, count, n, k),
         )
+
+    def sorted_mxfp4_panel_relu2(self, routed_in, w, scale, sorted_tokens,
+                                 chunk_expert, chunk_start, chunk_rows,
+                                 chunk_count, activation, pair_hidden, k, n,
+                                 slots, max_chunks):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_panel_relu2",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I),
+            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
+             chunk_rows, chunk_count, activation, pair_hidden, k, n, slots,
+             max_chunks),
+        )
+
+    def sorted_mxfp4_panel_accum(self, pair_hidden, w, scale, sorted_orig,
+                                 sorted_weights, chunk_expert, chunk_start,
+                                 chunk_rows, chunk_count, pair_accum, k, n,
+                                 slots, max_chunks):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_panel_accum",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I),
+            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+             chunk_start, chunk_rows, chunk_count, pair_accum, k, n, slots,
+             max_chunks),
+        )
+
 
     def grouped_reduce(self, accum, out, tokens, top_k, width):
         self._call(

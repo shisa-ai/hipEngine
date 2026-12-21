@@ -55,6 +55,18 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_prefill_bf16_wmma_out_bf16_m64,
 )
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
+from hipengine.kernels.hip_gfx1151.nemochonk_lowp import (
+    nemochonk_lowp_draft_argmax,
+    nemochonk_lowp_gemv,
+    nemochonk_lowp_prefill,
+    nemochonk_pack_g32,
+)
+from hipengine.kernels.hip_gfx1151.nemochonk_expand import (
+    nemochonk_bf16_pack_input,
+    nemochonk_bf16_tile_product_packed,
+    nemochonk_bf16_tile_product_packed_act,
+    nemochonk_lowp_expand,
+)
 from hipengine.kvcache.spans import KVLiveSpans
 from hipengine.loading.nemochonk import (
     NemochonkWeightError,
@@ -81,6 +93,7 @@ class NemochonkDeviceError(RuntimeError):
 
 NEMO_SORTED_MOE_EXACT_CHUNK_ROWS = 16
 NEMO_SORTED_MOE_WMMA_CHUNK_ROWS = 64
+NEMO_SORTED_MOE_PANEL_CHUNK_ROWS = 128
 
 
 def _w8_trunk_key(key: str) -> bool:
@@ -116,6 +129,81 @@ def _w8_trunk_key(key: str) -> bool:
         "routed_down",
         "routed_up",
     }
+
+
+def _lowp_trunk_bits(key: str) -> int | None:
+    """Return the packed G32 bit width for a production trunk projection."""
+
+    leaf = key.rsplit(".", 1)[-1]
+    if key.startswith("mtp."):
+        if leaf in {
+            "linear",
+            "qkv",
+            "o_proj",
+            "idx_wq_b",
+            "idx_wk_weights",
+            "routed_down",
+            "routed_up",
+            "shared_w1",
+            "shared_w2",
+            "ffn_w1",
+            "ffn_w2",
+        }:
+            return 4
+        return None
+    if leaf == "gdp_in_proj":
+        return 4
+    if leaf in {
+        "gdp_o_proj",
+        "gdp_decay_beta",
+        "qkv",
+        "attn_o_proj",
+        "idx_wq_b",
+        "idx_wk_weights",
+    }:
+        return 6
+    if leaf in {
+        "ffn_w1",
+        "ffn_w2",
+        "shared_w1",
+        "shared_w2",
+        "routed_down",
+        "routed_up",
+    }:
+        return 5
+    return None
+
+
+def resolve_lowp_trunk_enabled() -> bool:
+    """Resolve the NemoChonk packed-trunk rollback lever."""
+
+    raw = os.environ.get("HIPENGINE_NEMOCHONK_LOWP_TRUNK", "on").strip().lower()
+    if raw in {"1", "true", "yes", "on", "auto"}:
+        return True
+    if raw in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError(
+        "HIPENGINE_NEMOCHONK_LOWP_TRUNK must be 1/on/auto or 0/off; "
+        f"got {raw!r}"
+    )
+
+
+def resolve_lowp_draft_head_bits() -> int | None:
+    """Resolve the packed draft-LM-head bit width, or None to keep W8."""
+
+    raw = os.environ.get(
+        "HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD", "4"
+    ).strip().lower()
+    if raw in {"", "0", "off", "false", "no"}:
+        return None
+    if raw in {"1", "on", "true", "yes", "auto", "4"}:
+        return 4
+    if raw in {"5", "6"}:
+        return int(raw)
+    raise ValueError(
+        "HIPENGINE_NEMOCHONK_LOWP_DRAFT_HEAD must be off/4/5/6; "
+        f"got {raw!r}"
+    )
 
 
 def _memcpy_async_or_sync(
@@ -644,6 +732,7 @@ class NemochonkDeviceWeights:
         allocator: DeviceAllocator | None = None,
         progress: bool = False,
         use_w8_trunk: bool = False,
+        use_lowp_trunk: bool = False,
     ) -> None:
         self.spec = spec
         self.index = index
@@ -656,10 +745,15 @@ class NemochonkDeviceWeights:
         self._reader = _ShardReader()
         self._lm_head_info: TensorInfo | None = None
         self._w8_lm_head: tuple[int, int] | None = None
+        self._lowp_lm_head: tuple[int, int, int] | None = None
         self.use_w8_trunk = bool(use_w8_trunk)
+        self.use_lowp_trunk = bool(use_lowp_trunk)
         self._w8_by_bf16_ptr: dict[int, tuple[int, int]] = {}
+        self._lowp_by_bf16_ptr: dict[int, tuple[int, int, int]] = {}
         self.w8_lm_head_seconds = 0.0
+        self.lowp_lm_head_seconds = 0.0
         self.w8_trunk_seconds = 0.0
+        self.lowp_trunk_seconds = 0.0
         self._quant_pool: ThreadPoolExecutor | None = None
         self._quant_workers = min(16, os.cpu_count() or 1)
         self._progress = progress
@@ -1048,6 +1142,34 @@ class NemochonkDeviceWeights:
                 self._reader.copy_to_device(
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
+        # W2 is consumed by strip-major panel/decode/exact kernels; repack it
+        # once at load so every K strip is read as one coalesced 16B block
+        # per output row.  Peak extra memory is one block's W2 bank; the
+        # row-major allocation is released immediately after the repack.
+        from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+
+        glue = NemochonkGlue(self.target_arch, stream=0, runtime=self.runtime)
+        rows, cols, weight_bytes, scale_cols, scale_bytes, weight_ptr, scale_ptr, _ = (
+            layouts["w2"]
+        )
+        packed_weight = self.allocator.alloc(count * weight_bytes)
+        packed_scale = self.allocator.alloc(count * scale_bytes)
+        glue.repack_mxfp4_weights(
+            weight_ptr,
+            scale_ptr,
+            packed_weight,
+            packed_scale,
+            count,
+            rows,
+            cols * 2,
+        )
+        self.runtime.stream_synchronize(0)
+        self.allocator.free(weight_ptr)
+        self.allocator.free(scale_ptr)
+        self.ptrs[f"{key_prefix}.expert_w2"] = packed_weight
+        self.sizes[f"{key_prefix}.expert_w2"] = count * weight_bytes
+        self.ptrs[f"{key_prefix}.expert_w2_scale"] = packed_scale
+        self.sizes[f"{key_prefix}.expert_w2_scale"] = count * scale_bytes
 
     def _shutdown_quant_pool(self) -> None:
         pool = self._quant_pool
@@ -1104,42 +1226,111 @@ class NemochonkDeviceWeights:
         started = time.perf_counter()
         qweight_ptr = self._alloc(f"{key}.w8", int(rows) * int(cols))
         scale_ptr = self._alloc(f"{key}.w8_scale", int(rows) * 4)
-        for source, row_offset in sources:
-            shape = _tensor_shape(source)
-            if len(shape) != 2 or shape[1] != cols or source.dtype != "BF16":
-                raise NemochonkDeviceError(
-                    f"W8A16 source {source.name!r} must be BF16 (*, {cols})"
-                )
-            source_rows = shape[0]
-            if row_offset < 0 or row_offset + source_rows > rows:
-                raise NemochonkDeviceError(
-                    f"W8A16 source {source.name!r} rows exceed {rows}"
-                )
-            for start in range(0, source_rows, chunk_rows):
-                count = min(chunk_rows, source_rows - start)
-                raw = self._reader.read_chunk(
-                    source, start * cols * 2, count * cols * 2
-                )
-                bits = np.frombuffer(raw, dtype=np.uint16).reshape(count, cols)
-                qweight, scales = self._quantize_bf16_rows(bits)
-                dst_row = row_offset + start
-                self.runtime.memcpy(
-                    qweight_ptr + dst_row * cols,
-                    qweight.ctypes.data,
-                    qweight.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
-                self.runtime.memcpy(
-                    scale_ptr + dst_row * 4,
-                    scales.ctypes.data,
-                    scales.nbytes,
-                    HipMemcpyKind.HOST_TO_DEVICE,
-                )
+        lowp_bits = _lowp_trunk_bits(key) if self.use_lowp_trunk else None
+        if lowp_bits is not None and (
+            int(rows) < 128
+            or int(cols) < 128
+            or int(rows) % 32 != 0
+            or int(cols) % 128 != 0
+            or any(_tensor_shape(source)[0] % 32 != 0 for source, _ in sources)
+        ):
+            # The G32 panel/tile kernels target production trunk matrices; tiny
+            # fixtures keep the W8/BF16 fallback so their token-parity tests
+            # do not mix arithmetic classes across paths.
+            lowp_bits = None
+        lowp_codes_ptr = 0
+        lowp_scales_ptr = 0
+        lowp_low_plane = 0
+        lowp_staging_ptr = 0
+        lowp_started = time.perf_counter()
+        if lowp_bits is not None:
+            lowp_codes_ptr = self._alloc(
+                f"{key}.lowp_codes", int(rows) * int(cols) * lowp_bits // 8
+            )
+            lowp_scales_ptr = self._alloc(
+                f"{key}.lowp_scales", int(rows) * (int(cols) // 32) * 2
+            )
+            lowp_low_plane = int(rows) * int(cols) // 2
+            lowp_staging_ptr = self._alloc(
+                f"{key}.lowp_staging",
+                int(min(chunk_rows, int(rows))) * int(cols) * 2,
+            )
+        try:
+            for source, row_offset in sources:
+                shape = _tensor_shape(source)
+                if len(shape) != 2 or shape[1] != cols or source.dtype != "BF16":
+                    raise NemochonkDeviceError(
+                        f"W8A16 source {source.name!r} must be BF16 (*, {cols})"
+                    )
+                source_rows = shape[0]
+                if row_offset < 0 or row_offset + source_rows > rows:
+                    raise NemochonkDeviceError(
+                        f"W8A16 source {source.name!r} rows exceed {rows}"
+                    )
+                for start in range(0, source_rows, chunk_rows):
+                    count = min(chunk_rows, source_rows - start)
+                    raw = self._reader.read_chunk(
+                        source, start * cols * 2, count * cols * 2
+                    )
+                    bits = np.frombuffer(raw, dtype=np.uint16).reshape(count, cols)
+                    dst_row = row_offset + start
+                    if lowp_bits is not None:
+                        self.runtime.memcpy(
+                            lowp_staging_ptr,
+                            bits.ctypes.data,
+                            bits.nbytes,
+                            HipMemcpyKind.HOST_TO_DEVICE,
+                        )
+                        low_dst = lowp_codes_ptr + dst_row * cols // 2
+                        extra_dst = 0
+                        if lowp_bits > 4:
+                            extra_dst = (
+                                lowp_codes_ptr
+                                + lowp_low_plane
+                                + dst_row * cols * (lowp_bits - 4) // 8
+                            )
+                        scales_dst = lowp_scales_ptr + dst_row * (cols // 32) * 2
+                        nemochonk_pack_g32(
+                            lowp_staging_ptr,
+                            low_dst,
+                            extra_dst,
+                            scales_dst,
+                            count,
+                            cols,
+                            bits=lowp_bits,
+                            runtime=self.runtime,
+                        )
+                    qweight, scales = self._quantize_bf16_rows(bits)
+                    self.runtime.memcpy(
+                        qweight_ptr + dst_row * cols,
+                        qweight.ctypes.data,
+                        qweight.nbytes,
+                        HipMemcpyKind.HOST_TO_DEVICE,
+                    )
+                    self.runtime.memcpy(
+                        scale_ptr + dst_row * 4,
+                        scales.ctypes.data,
+                        scales.nbytes,
+                        HipMemcpyKind.HOST_TO_DEVICE,
+                    )
+        finally:
+            if lowp_staging_ptr:
+                self.allocator.free(lowp_staging_ptr)
         self._w8_by_bf16_ptr[int(self.ptrs[key])] = (qweight_ptr, scale_ptr)
         self.w8_trunk_seconds += time.perf_counter() - started
+        if lowp_bits is not None:
+            self._lowp_by_bf16_ptr[int(self.ptrs[key])] = (
+                lowp_bits,
+                lowp_codes_ptr,
+                lowp_scales_ptr,
+            )
+            self.lowp_trunk_seconds += time.perf_counter() - lowp_started
 
     def w8_for(self, weight_ptr: int) -> tuple[int, int] | None:
         return self._w8_by_bf16_ptr.get(int(weight_ptr))
+
+    def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
+        return self._lowp_by_bf16_ptr.get(int(weight_ptr))
 
     def ensure_w8_lm_head(self, *, chunk_rows: int = 4096) -> tuple[int, int]:
         """Build a resident W8A16 copy of the LM head for MTP draft argmax.
@@ -1191,13 +1382,86 @@ class NemochonkDeviceWeights:
         self._w8_lm_head = (weight_ptr, scale_ptr)
         return self._w8_lm_head
 
+    def ensure_lowp_lm_head(
+        self, bits: int = 4, *, chunk_rows: int = 4096
+    ) -> tuple[int, int, int]:
+        """Build a resident packed G32 copy of the LM head for MTP drafts."""
+
+        if self._lowp_lm_head is not None and self._lowp_lm_head[0] == int(bits):
+            return self._lowp_lm_head
+        if int(bits) not in (4, 5, 6):
+            raise ValueError("lowp LM head bits must be 4, 5, or 6")
+        spec = self.spec
+        info = self._lm_head_info
+        vocab = int(spec.vocab_size)
+        hidden = int(spec.hidden_size)
+        if info is None or info.dtype != "BF16" or tuple(_tensor_shape(info)) != (vocab, hidden):
+            raise NemochonkDeviceError(
+                "lowp draft LM head requires a BF16 lm_head.weight source"
+            )
+        if vocab % 32 != 0 or hidden % 128 != 0:
+            raise NemochonkDeviceError(
+                "lowp draft LM head requires vocab%32==0 and hidden%128==0"
+            )
+        if chunk_rows <= 0 or chunk_rows % 32 != 0:
+            raise ValueError("chunk_rows must be a positive multiple of 32")
+        started = time.perf_counter()
+        low_plane = vocab * hidden // 2
+        codes_ptr = self._alloc(
+            "lm_head_lowp_codes", vocab * hidden * int(bits) // 8
+        )
+        scales_ptr = self._alloc(
+            "lm_head_lowp_scales", vocab * (hidden // 32) * 2
+        )
+        stage_rows = min(chunk_rows, vocab)
+        staging_ptr = self._alloc(
+            "lm_head_lowp_staging", stage_rows * hidden * 2
+        )
+        reader = _ShardReader()
+        try:
+            for start in range(0, vocab, chunk_rows):
+                rows = min(chunk_rows, vocab - start)
+                raw = reader.read_chunk(info, start * hidden * 2, rows * hidden * 2)
+                chunk = np.frombuffer(raw, dtype=np.uint16).reshape(rows, hidden)
+                self.runtime.memcpy(
+                    staging_ptr,
+                    chunk.ctypes.data,
+                    chunk.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+                extra_dst = 0
+                if bits > 4:
+                    extra_dst = (
+                        codes_ptr
+                        + low_plane
+                        + start * hidden * (int(bits) - 4) // 8
+                    )
+                nemochonk_pack_g32(
+                    staging_ptr,
+                    codes_ptr + start * hidden // 2,
+                    extra_dst,
+                    scales_ptr + start * (hidden // 32) * 2,
+                    rows,
+                    hidden,
+                    bits=int(bits),
+                    runtime=self.runtime,
+                )
+        finally:
+            reader.close()
+            self.allocator.free(staging_ptr)
+        self.lowp_lm_head_seconds = time.perf_counter() - started
+        self._lowp_lm_head = (int(bits), codes_ptr, scales_ptr)
+        return self._lowp_lm_head
+
     def free(self) -> None:
         self._shutdown_quant_pool()
         self._reader.close()
         self.allocator.free_all()
         self.ptrs.clear()
         self._w8_by_bf16_ptr.clear()
+        self._lowp_by_bf16_ptr.clear()
         self._w8_lm_head = None
+        self._lowp_lm_head = None
 
 
 def _validate_token_ids(token_ids: Sequence[int], vocab_size: int) -> np.ndarray:
@@ -1635,7 +1899,7 @@ class NemochonkDeviceRunner:
 
     MAX_LOGIT_ROWS = 32
 
-    MAX_PREFILL_TOKENS = 2048
+    MAX_PREFILL_TOKENS = 4096
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
     GDP_PREFILL_MIN_TOKENS = 32
@@ -1699,6 +1963,12 @@ class NemochonkDeviceRunner:
         self.position = 0
         self._exact_arithmetic = False
         self._w8_max_rows = 4
+        self._lowp_expand_ptr = 0
+        self._lowp_expand_bytes = 0
+        self._lowp_pack_ptr = 0
+        self._lowp_pack_bytes = 0
+        self._lowp_pack2_ptr = 0
+        self._lowp_pack2_bytes = 0
         self._decode_batch_active = False
         self.max_prefix_entries = 4
         self._prefix_entries: list[_NemochonkPrefixEntry] = []
@@ -1833,6 +2103,10 @@ class NemochonkDeviceRunner:
                 hidden,
             )
 
+        self._alloc_bf16("moe_activation", 65536)
+        self.glue.init_moe_activation(
+            self.ws["moe_activation"], float(spec.activation_clamp_scale)
+        )
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
@@ -2310,7 +2584,178 @@ class NemochonkDeviceRunner:
             self.runtime, x, weight, out, rows, in_features, out_features
         )
 
+    def _lowp_scratch(
+        self, expand_bytes: int, pack_bytes: int, pack2_bytes: int = 0
+    ) -> tuple[int, int, int]:
+        if expand_bytes > self._lowp_expand_bytes:
+            if self._lowp_expand_ptr:
+                self.allocator.free(self._lowp_expand_ptr)
+            self._lowp_expand_ptr = self.allocator.alloc(expand_bytes)
+            self._lowp_expand_bytes = int(expand_bytes)
+        if pack_bytes > self._lowp_pack_bytes:
+            if self._lowp_pack_ptr:
+                self.allocator.free(self._lowp_pack_ptr)
+            self._lowp_pack_ptr = self.allocator.alloc(pack_bytes)
+            self._lowp_pack_bytes = int(pack_bytes)
+        if pack2_bytes > self._lowp_pack2_bytes:
+            if self._lowp_pack2_ptr:
+                self.allocator.free(self._lowp_pack2_ptr)
+            self._lowp_pack2_ptr = self.allocator.alloc(pack2_bytes)
+            self._lowp_pack2_bytes = int(pack2_bytes)
+        return self._lowp_expand_ptr, self._lowp_pack_ptr, self._lowp_pack2_ptr
+
+    def _lowp_dense_pair(
+        self,
+        x: int,
+        w1: int,
+        w2: int,
+        out: int,
+        rows: int,
+        hidden: int,
+        inter: int,
+    ) -> bool:
+        if (
+            self._exact_arithmetic
+            or rows < 1024
+            or hidden % 128 != 0
+            or inter % 128 != 0
+        ):
+            return False
+        lowp1 = self.weights.lowp_for(w1)
+        lowp2 = self.weights.lowp_for(w2)
+        activation = self.ws.get("moe_activation", 0)
+        if lowp1 is None or lowp2 is None or not activation:
+            return False
+        bits1, codes1, scales1 = lowp1
+        bits2, codes2, scales2 = lowp2
+        padded_rows = ((rows + 255) // 256) * 256
+        expand_ptr, pack_ptr, pack2_ptr = self._lowp_scratch(
+            inter * hidden * 2,
+            padded_rows * hidden * 2,
+            padded_rows * inter * 2,
+        )
+        nemochonk_lowp_expand(
+            codes1,
+            scales1,
+            expand_ptr,
+            hidden,
+            inter,
+            bits=bits1,
+            runtime=self.runtime,
+        )
+        nemochonk_bf16_pack_input(
+            x, pack_ptr, rows, hidden, runtime=self.runtime
+        )
+        nemochonk_bf16_tile_product_packed_act(
+            pack_ptr,
+            expand_ptr,
+            pack2_ptr,
+            activation,
+            rows,
+            hidden,
+            inter,
+            runtime=self.runtime,
+        )
+        nemochonk_lowp_expand(
+            codes2,
+            scales2,
+            expand_ptr,
+            inter,
+            hidden,
+            bits=bits2,
+            runtime=self.runtime,
+        )
+        nemochonk_bf16_tile_product_packed(
+            pack2_ptr,
+            expand_ptr,
+            out,
+            rows,
+            inter,
+            hidden,
+            rows_tile=256,
+            runtime=self.runtime,
+        )
+        return True
+
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        lowp = self.weights.lowp_for(weight)
+        if (
+            lowp is not None
+            and in_features % 128 == 0
+            and (rows <= 64 or self._exact_arithmetic)
+        ):
+            bits, codes, scales = lowp
+            # The lowp GEMV preserves each row's reduction order for up to
+            # eight rows. Verification batches wider than eight rows are
+            # chunked so greedy speculative decoding stays token-identical to
+            # the single-row autoregressive path.
+            for offset in range(0, rows, 8):
+                part = min(8, rows - offset)
+                nemochonk_lowp_gemv(
+                    x + offset * in_features * 2,
+                    codes,
+                    scales,
+                    out + offset * out_features * 2,
+                    part,
+                    in_features,
+                    out_features,
+                    bits=bits,
+                    runtime=self.runtime,
+                )
+            return
+        if (
+            lowp is not None
+            and rows > 8
+            and not self._exact_arithmetic
+            and in_features % 128 == 0
+            and out_features % 128 == 0
+        ):
+            bits, codes, scales = lowp
+            if rows >= 1024 and (out_features >= 1024 or rows <= 2048):
+                padded_rows = ((rows + 255) // 256) * 256
+                expand_ptr, pack_ptr, _ = self._lowp_scratch(
+                    out_features * in_features * 2,
+                    padded_rows * in_features * 2,
+                )
+                nemochonk_lowp_expand(
+                    codes,
+                    scales,
+                    expand_ptr,
+                    in_features,
+                    out_features,
+                    bits=bits,
+                    runtime=self.runtime,
+                )
+                nemochonk_bf16_pack_input(
+                    x,
+                    pack_ptr,
+                    rows,
+                    in_features,
+                    runtime=self.runtime,
+                )
+                nemochonk_bf16_tile_product_packed(
+                    pack_ptr,
+                    expand_ptr,
+                    out,
+                    rows,
+                    in_features,
+                    out_features,
+                    rows_tile=256,
+                    runtime=self.runtime,
+                )
+                return
+            nemochonk_lowp_prefill(
+                x,
+                codes,
+                scales,
+                out,
+                rows,
+                in_features,
+                out_features,
+                bits=bits,
+                runtime=self.runtime,
+            )
+            return
         w8 = self.weights.w8_for(weight)
         if w8 is not None and rows <= self._w8_max_rows:
             _gemm_bf16_w8(
@@ -3302,18 +3747,23 @@ class NemochonkDeviceRunner:
             ffn_next = next_read_target(block_pos, True)
             if block.ffn == "dense":
                 inter = spec.intermediate_size
-                self._gemm_bf16(
-                    self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"), self.ws["ffn_hidden"],
+                if not self._lowp_dense_pair(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"),
+                    w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
                     tokens, hidden, inter,
-                )
-                self.glue.clamped_relu2(
-                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                    tokens * inter, spec.activation_clamp_scale,
-                )
-                self._gemm_bf16(
-                    self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
-                    tokens, inter, hidden,
-                )
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"), self.ws["ffn_hidden"],
+                        tokens, hidden, inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        tokens * inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
+                        tokens, inter, hidden,
+                    )
                 wide_write_fused(
                     streams,
                     self.ws["ffn_update"],
@@ -3408,7 +3858,7 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_count"],
                         NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
                         if self._exact_arithmetic
-                        else NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
+                        else NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
                     )
                     if self._exact_arithmetic:
                         self.glue.sorted_mxfp4_relu2(
@@ -3440,7 +3890,17 @@ class NemochonkDeviceRunner:
                             latent,
                         )
                     else:
-                        self.glue.sorted_mxfp4_wmma_relu2(
+                        max_chunks = max(
+                            1,
+                            spec.num_experts
+                            + (
+                                tokens * top_k
+                                + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
+                                - 1
+                            )
+                            // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
+                        )
+                        self.glue.sorted_mxfp4_panel_relu2(
                             self.ws["routed_in"],
                             bank_w1,
                             bank_s1,
@@ -3449,12 +3909,14 @@ class NemochonkDeviceRunner:
                             self.ws["chunk_start"],
                             self.ws["chunk_rows"],
                             self.ws["chunk_count"],
+                            self.ws["moe_activation"],
                             self.ws["pair_hidden"],
                             latent,
                             expert_hidden,
-                            spec.activation_clamp_scale,
+                            pairs,
+                            max_chunks,
                         )
-                        self.glue.sorted_mxfp4_wmma_accum(
+                        self.glue.sorted_mxfp4_panel_accum(
                             self.ws["pair_hidden"],
                             bank_w2,
                             bank_s2,
@@ -3467,6 +3929,8 @@ class NemochonkDeviceRunner:
                             self.ws["pair_accum"],
                             expert_hidden,
                             latent,
+                            pairs,
+                            max_chunks,
                         )
                     self.glue.grouped_reduce(
                         self.ws["pair_accum"],
@@ -3488,18 +3952,23 @@ class NemochonkDeviceRunner:
                     self.ws["routed_update"], tokens, latent, hidden,
                 )
                 shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
-                self._gemm_bf16(
+                if not self._lowp_dense_pair(
                     self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                    self.ws["ffn_hidden"], tokens, hidden, shared_inter,
-                )
-                self.glue.clamped_relu2(
-                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                    tokens * shared_inter, spec.activation_clamp_scale,
-                )
-                self._gemm_bf16(
-                    self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
-                    self.ws["ffn_update"], tokens, shared_inter, hidden,
-                )
+                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
+                    tokens, hidden, shared_inter,
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                        self.ws["ffn_hidden"], tokens, hidden, shared_inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        tokens * shared_inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
+                        self.ws["ffn_update"], tokens, shared_inter, hidden,
+                    )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
@@ -4074,18 +4543,23 @@ class NemochonkDeviceRunner:
             ffn_next = next_read_target(block_pos, True)
             if block.ffn == "dense":
                 inter = spec.intermediate_size
-                self._gemm_bf16(
-                    self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"), self.ws["ffn_hidden"],
+                if not self._lowp_dense_pair(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"),
+                    w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
                     total_tokens, hidden, inter,
-                )
-                self.glue.clamped_relu2(
-                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                    total_tokens * inter, spec.activation_clamp_scale,
-                )
-                self._gemm_bf16(
-                    self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
-                    total_tokens, inter, hidden,
-                )
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"), self.ws["ffn_hidden"],
+                        total_tokens, hidden, inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        total_tokens * inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
+                        total_tokens, inter, hidden,
+                    )
                 wide_write_fused(
                     streams,
                     self.ws["ffn_update"],
@@ -4186,7 +4660,7 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_count"],
                         NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
                         if self._exact_arithmetic
-                        else NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
+                        else NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
                     )
                     if self._exact_arithmetic:
                         self.glue.sorted_mxfp4_relu2(
@@ -4218,7 +4692,17 @@ class NemochonkDeviceRunner:
                             latent,
                         )
                     else:
-                        self.glue.sorted_mxfp4_wmma_relu2(
+                        max_chunks = max(
+                            1,
+                            spec.num_experts
+                            + (
+                                total_tokens * top_k
+                                + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
+                                - 1
+                            )
+                            // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
+                        )
+                        self.glue.sorted_mxfp4_panel_relu2(
                             self.ws["routed_in"],
                             bank_w1,
                             bank_s1,
@@ -4227,12 +4711,14 @@ class NemochonkDeviceRunner:
                             self.ws["chunk_start"],
                             self.ws["chunk_rows"],
                             self.ws["chunk_count"],
+                            self.ws["moe_activation"],
                             self.ws["pair_hidden"],
                             latent,
                             expert_hidden,
-                            spec.activation_clamp_scale,
+                            pairs,
+                            max_chunks,
                         )
-                        self.glue.sorted_mxfp4_wmma_accum(
+                        self.glue.sorted_mxfp4_panel_accum(
                             self.ws["pair_hidden"],
                             bank_w2,
                             bank_s2,
@@ -4245,6 +4731,8 @@ class NemochonkDeviceRunner:
                             self.ws["pair_accum"],
                             expert_hidden,
                             latent,
+                            pairs,
+                            max_chunks,
                         )
                     self.glue.grouped_reduce(
                         self.ws["pair_accum"],
@@ -4266,18 +4754,23 @@ class NemochonkDeviceRunner:
                     self.ws["routed_update"], total_tokens, latent, hidden,
                 )
                 shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
-                self._gemm_bf16(
+                if not self._lowp_dense_pair(
                     self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
-                    self.ws["ffn_hidden"], total_tokens, hidden, shared_inter,
-                )
-                self.glue.clamped_relu2(
-                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
-                    total_tokens * shared_inter, spec.activation_clamp_scale,
-                )
-                self._gemm_bf16(
-                    self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
-                    self.ws["ffn_update"], total_tokens, shared_inter, hidden,
-                )
+                    w.ptr(f"b{b}.shared_w2"), self.ws["ffn_update"],
+                    total_tokens, hidden, shared_inter,
+                ):
+                    self._gemm_bf16(
+                        self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                        self.ws["ffn_hidden"], total_tokens, hidden, shared_inter,
+                    )
+                    self.glue.clamped_relu2(
+                        self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                        total_tokens * shared_inter, spec.activation_clamp_scale,
+                    )
+                    self._gemm_bf16(
+                        self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
+                        self.ws["ffn_update"], total_tokens, shared_inter, hidden,
+                    )
                 wide_write_fused(
                     streams,
                     self.ws["routed_update"],
@@ -4442,6 +4935,14 @@ class NemochonkMTPDeviceRunner:
         self._positions = [0] * self.state_slots
         self.ws: dict[str, int] = {}
         self.draft_w8_head: tuple[int, int, int] | None = None
+        self.draft_lowp_head: tuple[int, int, int] | None = None
+        self.draft_prior_ptr: int = 0
+        self._draft_band_prefix: int = 0
+        self._draft_band_tail_count: int = 0
+        self._draft_band_prefix_logits: int = 0
+        self._draft_band_tail_scores: int = 0
+        self._draft_band_tail_ids: int = 0
+        self._draft_band_values: int = 0
         self._batch_draft_active = False
         self._allocate_workspace()
         self._allocate_state()
@@ -4481,6 +4982,91 @@ class NemochonkMTPDeviceRunner:
             blocks * scratch_rows * 4
         )
         self.draft_w8_head = (int(weight_ptr), int(scale_ptr), int(threads))
+
+    def enable_lowp_lm_head(
+        self, bits: int, weight_ptr: int, scale_ptr: int
+    ) -> None:
+        """Use the packed G32 GEMV plus argmax for draft candidates only."""
+
+        if int(bits) not in (4, 5, 6):
+            raise ValueError("lowp draft head bits must be 4, 5, or 6")
+        if int(weight_ptr) <= 0 or int(scale_ptr) <= 0:
+            raise ValueError("lowp draft head pointers must be non-zero")
+        self.draft_lowp_head = (int(bits), int(weight_ptr), int(scale_ptr))
+        self.draft_prior_ptr = 0
+        self._draft_band_prefix = 0
+        self._draft_band_tail_count = 0
+        vocab = int(self.spec.vocab_size)
+        hidden = int(self.spec.hidden_size)
+        prefix = 32768
+        if (
+            int(bits) == 4
+            and vocab > prefix
+            and vocab % 32 == 0
+            and hidden % 128 == 0
+        ):
+            tail_count = (vocab - prefix) // 32
+            self._draft_band_prefix = prefix
+            self._draft_band_tail_count = tail_count
+            self._draft_band_prefix_logits = self.allocator.alloc(8 * prefix * 4)
+            self._draft_band_tail_scores = self.allocator.alloc(
+                8 * tail_count * 4
+            )
+            self._draft_band_tail_ids = self.allocator.alloc(
+                8 * tail_count * 4
+            )
+            self._draft_band_values = self.allocator.alloc(8 * 4)
+
+    def _draft_lowp_argmax(self, hidden_ptr: int, rows: int) -> None:
+        assert self.draft_lowp_head is not None
+        bits, codes, scales = self.draft_lowp_head
+        vocab = int(self.spec.vocab_size)
+        hidden = int(self.spec.hidden_size)
+        if (
+            self.draft_prior_ptr
+            and self._draft_band_prefix > 0
+            and rows <= 8
+        ):
+            nemochonk_lowp_draft_argmax(
+                hidden_ptr,
+                codes,
+                scales,
+                self.draft_prior_ptr,
+                rows,
+                hidden,
+                vocab,
+                prefix=self._draft_band_prefix,
+                tail_count=self._draft_band_tail_count,
+                prefix_logits_ptr=self._draft_band_prefix_logits,
+                tail_ids_ptr=self._draft_band_tail_ids,
+                tail_scores_ptr=self._draft_band_tail_scores,
+                out_ids_ptr=self.ws["argmax_ids"],
+                out_values_ptr=self._draft_band_values,
+                runtime=self.runtime,
+            )
+            return
+        nemochonk_lowp_gemv(
+            hidden_ptr,
+            codes,
+            scales,
+            self.ws["logits"],
+            rows,
+            hidden,
+            vocab,
+            bits=bits,
+            out_f32=True,
+            runtime=self.runtime,
+        )
+        splits = 16 if vocab >= 4096 else 4
+        self.glue.argmax_f32(
+            self.ws["logits"],
+            self.ws["argmax_ids"],
+            rows,
+            vocab,
+            self.ws["argmax_values"],
+            self.ws["argmax_indices"],
+            splits,
+        )
 
     def _allocate_workspace(self) -> None:
         spec = self.spec
@@ -4561,6 +5147,10 @@ class NemochonkMTPDeviceRunner:
         )
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
+        self._alloc_bf16("moe_activation", 65536)
+        self.glue.init_moe_activation(
+            self.ws["moe_activation"], float(spec.activation_clamp_scale)
+        )
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
@@ -4673,6 +5263,25 @@ class NemochonkMTPDeviceRunner:
         )
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        lowp = self.weights.lowp_for(weight)
+        if (
+            lowp is not None
+            and rows <= 8
+            and in_features % 128 == 0
+        ):
+            bits, codes, scales = lowp
+            nemochonk_lowp_gemv(
+                x,
+                codes,
+                scales,
+                out,
+                rows,
+                in_features,
+                out_features,
+                bits=bits,
+                runtime=self.runtime,
+            )
+            return
         w8 = self.weights.w8_for(weight)
         if w8 is not None and (
             rows <= 4 or (self._batch_draft_active and rows <= 16)
@@ -5503,9 +6112,19 @@ class NemochonkMTPDeviceRunner:
                         self.ws["chunk_start"],
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
-                        NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
+    NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
                     )
-                    self.glue.sorted_mxfp4_wmma_relu2(
+                    max_chunks = max(
+                        1,
+                        spec.num_experts
+                        + (
+                            total_tokens * top_k
+                            + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
+                            - 1
+                        )
+                        // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
+                    )
+                    self.glue.sorted_mxfp4_panel_relu2(
                         self.ws["routed_in"],
                         bank_w1,
                         bank_s1,
@@ -5514,12 +6133,14 @@ class NemochonkMTPDeviceRunner:
                         self.ws["chunk_start"],
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
+                        self.ws["moe_activation"],
                         self.ws["pair_hidden"],
                         latent,
                         expert_hidden,
-                        spec.activation_clamp_scale,
+                        pairs,
+                        max_chunks,
                     )
-                    self.glue.sorted_mxfp4_wmma_accum(
+                    self.glue.sorted_mxfp4_panel_accum(
                         self.ws["pair_hidden"],
                         bank_w2,
                         bank_s2,
@@ -5532,6 +6153,8 @@ class NemochonkMTPDeviceRunner:
                         self.ws["pair_accum"],
                         expert_hidden,
                         latent,
+                        pairs,
+                        max_chunks,
                     )
                     self.glue.grouped_reduce(
                         self.ws["pair_accum"],
@@ -5641,6 +6264,9 @@ class NemochonkMTPDeviceRunner:
                     hidden * 2,
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                 )
+            if self.draft_lowp_head is not None and not force_logits:
+                self._draft_lowp_argmax(self.ws["target_hidden"], len(parsed))
+                return self.ws["argmax_ids"], hidden_ptr
             if self.draft_w8_head is not None and not force_logits:
                 weight_ptr, scale_ptr, threads = self.draft_w8_head
                 w8a16_lm_head_argmax_rows_bf16(
@@ -5912,9 +6538,19 @@ class NemochonkMTPDeviceRunner:
                     self.ws["chunk_start"],
                     self.ws["chunk_rows"],
                     self.ws["chunk_count"],
-                    NEMO_SORTED_MOE_WMMA_CHUNK_ROWS,
+    NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
                 )
-                self.glue.sorted_mxfp4_wmma_relu2(
+                max_chunks = max(
+                    1,
+                    spec.num_experts
+                    + (
+                        tokens * top_k
+                        + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
+                        - 1
+                    )
+                    // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
+                )
+                self.glue.sorted_mxfp4_panel_relu2(
                     self.ws["routed_in"],
                     bank_w1,
                     bank_s1,
@@ -5923,12 +6559,14 @@ class NemochonkMTPDeviceRunner:
                     self.ws["chunk_start"],
                     self.ws["chunk_rows"],
                     self.ws["chunk_count"],
+                    self.ws["moe_activation"],
                     self.ws["pair_hidden"],
                     latent,
                     expert_hidden,
-                    spec.activation_clamp_scale,
+                    pairs,
+                    max_chunks,
                 )
-                self.glue.sorted_mxfp4_wmma_accum(
+                self.glue.sorted_mxfp4_panel_accum(
                     self.ws["pair_hidden"],
                     bank_w2,
                     bank_s2,
@@ -5941,6 +6579,8 @@ class NemochonkMTPDeviceRunner:
                     self.ws["pair_accum"],
                     expert_hidden,
                     latent,
+                    pairs,
+                    max_chunks,
                 )
                 self.glue.grouped_reduce(
                     self.ws["pair_accum"],
@@ -6004,6 +6644,13 @@ class NemochonkMTPDeviceRunner:
         if device_outputs:
             if not compute_logits:
                 return 0, hidden_ptr
+            if self.draft_lowp_head is not None and not force_logits:
+                self._draft_lowp_argmax(
+                    self.ws["final_hidden"]
+                    + (tokens - 1) * spec.hidden_size * 2,
+                    1,
+                )
+                return self.ws["argmax_ids"], hidden_ptr
             if self.draft_w8_head is not None and not force_logits:
                 weight_ptr, scale_ptr, threads = self.draft_w8_head
                 w8a16_lm_head_argmax_rows_bf16(

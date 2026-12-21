@@ -51,6 +51,8 @@ from hipengine.runtime.nemochonk_device import (
     NemochonkDeviceWeights,
     NemochonkMTPBatchSegment,
     NemochonkMTPDeviceRunner,
+    resolve_lowp_draft_head_bits,
+    resolve_lowp_trunk_enabled,
 )
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
@@ -298,7 +300,7 @@ class NemochonkGenerator:
     # LLM applies the single-request override only when resident capacity is
     # one.
     engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
-    single_request_max_prefill_chunk_tokens = 2048
+    single_request_max_prefill_chunk_tokens = 4096
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
     vision_media_input = "items"
@@ -646,11 +648,13 @@ class NemochonkGenerator:
             return self._runner
         started = time.perf_counter()
         target_arch = hip_target_arch_for_backend(self.backend)
+        use_w8_trunk = self.execution_profile != "strict"
         weights = NemochonkDeviceWeights(
             self.spec,
             self.weight_index,
             target_arch=target_arch,
-            use_w8_trunk=self.execution_profile != "strict",
+            use_w8_trunk=use_w8_trunk,
+            use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
         )
         try:
             runner = NemochonkDeviceRunner(
@@ -698,8 +702,17 @@ class NemochonkGenerator:
             kv_pool_pages=kv_pool_pages,
         )
         try:
-            w8_weight, w8_scale = self._weights.ensure_w8_lm_head()
-            mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
+            draft_bits = resolve_lowp_draft_head_bits()
+            lowp_draft_supported = (
+                self.spec.vocab_size % 32 == 0
+                and self.spec.hidden_size % 128 == 0
+            )
+            if draft_bits is not None and lowp_draft_supported:
+                bits, codes, scales = self._weights.ensure_lowp_lm_head(draft_bits)
+                mtp_runner.enable_lowp_lm_head(bits, codes, scales)
+            else:
+                w8_weight, w8_scale = self._weights.ensure_w8_lm_head()
+                mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
         except Exception:
             mtp_runner.close()
             raise
@@ -1170,6 +1183,7 @@ class NemochonkGenerator:
             if not done:
                 mtp_tokens = list(prompt_ids[1:]) + [root_token]
                 mtp_runner.reset()
+                mtp_runner.draft_prior_ptr = int(logits_ptr) if logits_ptr else 0
                 draft_logits_ptr = 0
                 draft_hidden_ptr = 0
                 mtp_chunk = mtp_runner.max_tokens
@@ -1265,6 +1279,12 @@ class NemochonkGenerator:
                         runner.position = n + accepted
                         trim_pos = n + accepted - 1
                         mtp_runner.trim(trim_pos)
+                        if runner._lm_head_screen_enabled:
+                            mtp_runner.draft_prior_ptr = int(
+                                runner.ws["screen_coarse"]
+                            ) + (accepted - 1) * spec.vocab_size * 4
+                        else:
+                            mtp_runner.draft_prior_ptr = 0
                         stats["mtp_forwards"] += 1
                         logits_ptr, hidden_base = mtp_runner.forward_device(
                             [correction],
@@ -1288,6 +1308,12 @@ class NemochonkGenerator:
                     trim_pos = mtp_runner.position
                     mtp_runner.trim(trim_pos)
                     last_draft = candidates[-1]
+                    if runner._lm_head_screen_enabled:
+                        mtp_runner.draft_prior_ptr = int(
+                            runner.ws["screen_coarse"]
+                        ) + (batch_rows - 1) * spec.vocab_size * 4
+                    else:
+                        mtp_runner.draft_prior_ptr = 0
                     stats["mtp_forwards"] += 1
                     logits_ptr, hidden_base = mtp_runner.forward_device(
                         [last_draft, bonus],

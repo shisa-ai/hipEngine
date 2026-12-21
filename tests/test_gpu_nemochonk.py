@@ -598,7 +598,7 @@ def test_device_mxfp4_kernel_matches_decoded_experts(tmp_path: Path):
         weights.free()
 
 
-def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
+def test_device_sorted_mxfp4_panel_chunk_rows_match_reference(tmp_path: Path):
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.loading.nemochonk import (
         NemochonkHostWeights,
@@ -708,7 +708,10 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
         x_dev = dev(x_bits)
         pair_hidden = allocator.alloc(pairs * spec.expert_hidden_dim * 2)
         pair_accum = allocator.alloc(pairs * spec.expert_latent_dim * 4)
-        runner.glue.sorted_mxfp4_wmma_relu2(
+        max_chunks = max(
+            1, spec.num_experts + (pairs + 127) // 128
+        )
+        runner.glue.sorted_mxfp4_panel_relu2(
             x_dev,
             weights.ptr("b0.expert_w1"),
             weights.ptr("b0.expert_w1_scale"),
@@ -717,12 +720,14 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
             chunk_start,
             chunk_rows,
             chunk_count,
+            runner.ws["moe_activation"],
             pair_hidden,
             spec.expert_latent_dim,
             spec.expert_hidden_dim,
-            spec.activation_clamp_scale,
+            pairs,
+            max_chunks,
         )
-        runner.glue.sorted_mxfp4_wmma_accum(
+        runner.glue.sorted_mxfp4_panel_accum(
             pair_hidden,
             weights.ptr("b0.expert_w2"),
             weights.ptr("b0.expert_w2_scale"),
@@ -735,10 +740,21 @@ def test_device_sorted_mxfp4_wmma_chunk_rows_match_reference(tmp_path: Path):
             pair_accum,
             spec.expert_hidden_dim,
             spec.expert_latent_dim,
+            pairs,
+            max_chunks,
         )
-        got_hidden = host_bf16(pair_hidden, pairs * spec.expert_hidden_dim).reshape(
-            pairs, spec.expert_hidden_dim
+        got_hidden_sorted = host_bf16(
+            pair_hidden, pairs * spec.expert_hidden_dim
+        ).reshape(pairs, spec.expert_hidden_dim)
+        sorted_orig_host = np.zeros(pairs, dtype=np.int32)
+        runner.runtime.memcpy(
+            sorted_orig_host.ctypes.data,
+            sorted_orig,
+            pairs * 4,
+            HipMemcpyKind.DEVICE_TO_HOST,
         )
+        got_hidden = np.empty_like(got_hidden_sorted)
+        got_hidden[sorted_orig_host] = got_hidden_sorted
         got_accum = host_f32(pair_accum, pairs * spec.expert_latent_dim).reshape(
             pairs, spec.expert_latent_dim
         )
