@@ -757,7 +757,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
             self.forward(tokens[-1], previous if len(tokens) == 1 else hidden[-2], run_head=False)
 
     def prime_prompt_device_chunk(self, token_ids, hidden_buffer, *, previous_hidden,
-                                  check_cancelled=None) -> np.ndarray:
+                                  check_cancelled=None,
+                                  total_prompt_tokens: int | None = None) -> np.ndarray:
         """Consume borrowed BF16 target rows before their workspace is reused.
 
         Only the final target row is exported, for prefix snapshots and the

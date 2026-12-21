@@ -340,3 +340,42 @@ def test_dflash2_native_forward_select_matches_numpy(_runtime):
     assert np.array_equal(path, np_path), (
         f"native select path {path.tolist()} != numpy propose {np_path.tolist()}"
     )
+
+
+def test_dflash2_native_skip_to_matches_full_context(_runtime, monkeypatch):
+    """Skipping pre-window context rows produces the same draft block as keeping them."""
+    from hipengine.speculative.dflash2_drafter import DFlash2NumpyDrafter
+    from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
+
+    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
+    rng = np.random.default_rng(5050)
+    config = _make_small_config()
+    weights = _make_small_weights(rng)
+    taps = rng.standard_normal((130, 512), dtype=np.float32) * 0.02
+    noise = rng.standard_normal((4, 256), dtype=np.float32) * 0.02
+    positions = np.arange(134, dtype=np.int64)
+    npd = DFlash2NumpyDrafter(config, weights)
+    projected = npd.project_target_hidden(taps[None])[0]
+
+    original = DFlash2NativeDrafter.kv_capacity
+    DFlash2NativeDrafter.kv_capacity = staticmethod(lambda context, window, chunk, block: context)
+    try:
+        with DFlash2NativeDrafter(config, weights, max_context_len=160) as full:
+            full.reset_projected_context(_to_bf16_bits(projected))
+            full.runtime.device_synchronize()
+            ptr = full.forward(_to_bf16_bits(noise), positions)
+            full.runtime.device_synchronize()
+            expected = _from_bf16_bits(full._d2h(ptr, (3, 256), np.uint16))
+    finally:
+        DFlash2NativeDrafter.kv_capacity = staticmethod(original)
+
+    with DFlash2NativeDrafter(config, weights, max_context_len=160) as skipped:
+        skipped.skip_to(126)
+        skipped.append_projected_rows(
+            _to_bf16_bits(projected[126:130]), np.arange(126, 130, dtype=np.int32))
+        skipped.runtime.device_synchronize()
+        assert skipped.ctx_len == 130 and skipped._kv_start == 126
+        ptr = skipped.forward(_to_bf16_bits(noise), positions)
+        skipped.runtime.device_synchronize()
+        got = _from_bf16_bits(skipped._d2h(ptr, (3, 256), np.uint16))
+    assert np.array_equal(got, expected)

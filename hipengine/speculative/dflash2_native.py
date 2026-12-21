@@ -454,6 +454,21 @@ class DFlash2NativeDrafter:
             or length >= self._kv_start + self.sliding_window
         )
 
+    def skip_to(self, position: int) -> None:
+        """Advance the absolute context without writing resident K/V rows.
+
+        Long-prompt prefill chunks before the sliding window are discarded;
+        the next append starts contiguously at ``position`` and attention keeps
+        absolute positions through ``_kv_start``.
+        """
+        position = int(position)
+        if position < self.ctx_len:
+            raise ValueError("DFlash2 draft context must advance forward")
+        if position > self.max_context_len:
+            raise ValueError("DFlash2 draft context overflow")
+        self.ctx_len = position
+        self._kv_start = position
+
     def truncate(self, length: int) -> None:
         length = int(length)
         if not 0 <= length <= self.ctx_len:

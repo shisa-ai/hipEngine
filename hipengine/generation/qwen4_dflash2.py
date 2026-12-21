@@ -139,9 +139,24 @@ class Qwen4DFlash2Draft:
         self.model.ctx_len = position
         self.captured.clear()
 
-    def prime_prompt_device_chunk(self, tokens, buffer, *, previous_hidden, check_cancelled):
+    def prime_prompt_device_chunk(
+        self, tokens, buffer, *, previous_hidden, check_cancelled,
+        total_prompt_tokens: int | None = None,
+    ):
         check_cancelled()
-        self.trim(self.position + len(tokens))
+        end = self.position + len(tokens)
+        window = int(getattr(self.model, "sliding_window", 0) or 0)
+        if (
+            total_prompt_tokens is not None
+            and window > 0
+            and int(total_prompt_tokens) - end > window
+        ):
+            # This prefill chunk falls entirely before the drafter's sliding
+            # window; discard its captured taps and advance the absolute cursor.
+            self.captured.clear()
+            self.model.skip_to(end)
+        else:
+            self.trim(end)
         # The MTP adapter expects a non-null seed. This draft uses only mixed taps.
         return np.empty(0, np.float32)
 

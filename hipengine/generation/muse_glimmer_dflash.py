@@ -53,6 +53,18 @@ class _CycleCounters:
     committed: int = 0
 
 
+def _inject_prompt_taps(
+    drafter: Any, window: int, prompt_length: int, taps: np.ndarray, begin: int,
+) -> None:
+    """Inject one prefill chunk's taps unless it lies before the last window."""
+    tokens = int(taps.shape[0]) if hasattr(taps, "shape") else len(taps)
+    end = int(begin) + tokens
+    if int(window) > 0 and int(prompt_length) - end > int(window):
+        drafter.skip_to(end)
+        return
+    drafter.inject(taps, begin)
+
+
 class MuseGlimmerDFlashTextProvider:
     """DFlash owner for one Muse Glimmer target generator."""
 
@@ -258,9 +270,18 @@ class MuseGlimmerDFlashTextProvider:
         drafter.truncate(reused)
         self._drafter_tokens = self._drafter_tokens[:0]
         # Stream each prefill chunk's taps into the draft KV instead of
-        # materializing the whole prompt's taps on the host.
+        # materializing the whole prompt's taps on the host. Chunks entirely
+        # before the drafter's sliding window are skipped: they can never be
+        # attended by generation, and advancing the absolute cursor keeps the
+        # remaining chunks contiguous.
+        window = int(getattr(dcfg, "sliding_window", 0) or 0)
+        prompt_length = len(prompt_ids)
         logits, _ = session.prefill_with_taps(
-            prompt_ids, tap_layers, tap_sink=drafter.inject, start=reused,
+            prompt_ids, tap_layers,
+            tap_sink=lambda taps, begin: _inject_prompt_taps(
+                drafter, window, prompt_length, taps, begin,
+            ),
+            start=reused,
         )
         self.counters.target_forwards += 1
         length = len(prompt_ids)

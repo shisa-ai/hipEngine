@@ -330,6 +330,7 @@ class Qwen4ExpMTPTextProvider:
                     previous_hidden = draft_runner.prime_prompt_device_chunk(
                         tokens, buffer, previous_hidden=previous_hidden,
                         check_cancelled=lambda: raise_if_generation_deadline_expired(request),
+                        total_prompt_tokens=len(token_ids),
                     )
                     return previous_hidden
 

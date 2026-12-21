@@ -274,6 +274,21 @@ class MuseGlimmerDFlashDrafter:
     def reset(self) -> None:
         self._ctx_len = self._kv_start = 0
 
+    def skip_to(self, position: int) -> None:
+        """Advance the absolute context, discarding resident rows before it.
+
+        Used during long-prompt prefill to skip chunks that fall before the
+        drafter's sliding window; the next inject() starts contiguously at
+        ``position`` and attention uses absolute positions.
+        """
+        position = int(position)
+        if position < self._ctx_len:
+            raise ValueError("draft context must advance forward")
+        if position > self.max_context:
+            raise ValueError("draft context overflow")
+        self._ctx_len = position
+        self._kv_start = position
+
     def truncate(self, length: int) -> None:
         if not 0 <= length <= self._ctx_len:
             raise ValueError("draft truncate must move backward")
