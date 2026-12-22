@@ -356,10 +356,25 @@ _PRODUCTION_MODEL = Path("/models/gguf/Qwen3.8-27B-Q4_K_S.gguf")
 
 
 @pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
-def test_bulk_prefill_writes_only_leased_pages() -> None:
+def test_bulk_prefill_writes_only_leased_pages(monkeypatch) -> None:
     if not _hip_available():
         pytest.skip("HIP runtime is not available")
-    from hipengine.core.memory import copy_device_to_host
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host
+    from hipengine.kvcache.pool import backing_pages, contiguous_backing_page
+    from hipengine.runtime import qwen35_gguf_full_attention_bulk as bulk
+
+    launches = []
+    original_write = bulk.qwen35_write_paged_kv_mixed_value_bf16_prompt_spans
+
+    def record_write(key_ptr, value_ptr, key_cache_ptr, value_cache_ptr, spans, *args, **kwargs):
+        launches.append((int(key_cache_ptr), int(value_cache_ptr), spans))
+        return original_write(
+            key_ptr, value_ptr, key_cache_ptr, value_cache_ptr, spans, *args, **kwargs
+        )
+
+    monkeypatch.setattr(
+        bulk, "qwen35_write_paged_kv_mixed_value_bf16_prompt_spans", record_write
+    )
 
     prompt = np.random.RandomState(20261222).randint(16, 248000, size=512).tolist()
     with Qwen35GGUFResidentSession(
@@ -380,12 +395,48 @@ def test_bulk_prefill_writes_only_leased_pages() -> None:
                 ]
                 for plane in planes:
                     session.runtime.memset(plane.ptr, 0, plane.nbytes)
+                launches.clear()
                 result = session.prefill(prompt, use_bulk=True, return_logits=True)
                 for plane in planes:
                     host = np.empty(plane.nbytes, dtype=np.uint8)
                     copy_device_to_host(host.ctypes.data, plane, runtime=session.runtime)
                     written = host.reshape(backing.pages, -1).any(axis=1)
                     assert tuple(np.flatnonzero(written)) == expected_pages
+                assert launches, "no actual KV-write launch was observed"
+                plane_ranges = tuple(
+                    (
+                        int(key.ptr),
+                        int(key.ptr) + int(key.nbytes),
+                        int(value.ptr),
+                        int(value.ptr) + int(value.nbytes),
+                    )
+                    for key, value in zip(
+                        backing.full_key_caches,
+                        backing.full_value_caches,
+                        strict=True,
+                    )
+                    if key is not None and value is not None
+                )
+                assert plane_ranges
+                base_row = contiguous_backing_page(allocation)
+                local_pages = np.asarray(backing_pages(allocation), dtype=np.int32)
+                for key_cache_ptr, value_cache_ptr, spans in launches:
+                    assert any(
+                        key_start <= key_cache_ptr < key_end
+                        and value_start <= value_cache_ptr < value_end
+                        for key_start, key_end, value_start, value_end in plane_ranges
+                    ), "KV write launched outside the leased backing planes"
+                    if base_row is None:
+                        table = spans.base_offsets
+                        host = np.empty(table.numel, dtype=np.int32)
+                        copy_device_to_host(
+                            host.ctypes.data,
+                            DeviceBuffer(table.ptr, host.nbytes),
+                            runtime=session.runtime,
+                        )
+                        np.testing.assert_array_equal(
+                            host.reshape(table.shape)[0], local_pages
+                        )
                 assert result.logits.size and np.isfinite(result.logits).all()
                 return result.logits.copy()
             finally:
