@@ -3025,6 +3025,8 @@ def test_adapter_recovers_postcommit_near_tie_token_mismatch_via_production_wrap
     assert session.position == row.slot.seq_position == 3
     assert row.mtp2_recoverable_failures == 1
     assert row.mtp2_failure_reasons == [
+        "postcommit_replay_token_mismatch",
+        "replayed=999 kept=102",
         "postcommit_target_rebuild_ar_fallback",
         "_PhysicalTargetCommitError:selected target state may be committed",
     ]
@@ -3043,6 +3045,7 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
             seq_position=3,
         ),
         lease=SimpleNamespace(session=session),
+        mtp2_failure_reasons=[],
     )
     owner = SimpleNamespace(
         prefill_batch_native=lambda prompts, **kwargs: (
@@ -3057,12 +3060,34 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
 
     assert runner.restore_speculative_target_request_ids((7,)) is True
     assert row.slot.prev_token == 102
+    assert row.mtp2_failure_reasons == ([] if sampled else [
+        "postcommit_replay_token_mismatch", "replayed=999 kept=102",
+    ])
     assert session.position == row.slot.seq_position == 3
 
 
-@pytest.mark.parametrize("structural", ["row_count", "cursor"])
-def test_adapter_reports_structural_rebuild_exception_as_fatal(structural) -> None:
-    session = SimpleNamespace(position=5, reset=lambda: None)
+@pytest.mark.parametrize(
+    ("failure", "retired"),
+    [
+        ("row_count", True),
+        ("cursor", True),
+        ("error", True),
+        ("refused", True),
+        ("unattested", False),
+        ("ownership", False),
+        ("device", False),
+        ("wrapped_device", False),
+    ],
+)
+def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure, retired) -> None:
+    """A failed rebuild ends its own rows; shared-state faults stay fatal."""
+    from hipengine.core.hip import HipError
+
+    synced = []
+    session = SimpleNamespace(
+        position=5, reset=lambda: None,
+        runtime=SimpleNamespace(device_synchronize=lambda: synced.append(True)),
+    )
     row = SimpleNamespace(
         request_id=7,
         native_sampled=False,
@@ -3078,35 +3103,52 @@ def test_adapter_reports_structural_rebuild_exception_as_fatal(structural) -> No
     )
 
     def prefill_batch_native(prompts, **kwargs):
-        if structural == "row_count":
-            session.position = len(prompts[0])
-            return (SimpleNamespace(token_id=102), SimpleNamespace(token_id=102))
-        session.position = len(prompts[0]) + 1
-        return (SimpleNamespace(token_id=102),)
+        session.position = len(prompts[0]) + (failure == "cursor")
+        if failure == "device":
+            raise HipError(719, "unspecified launch failure")
+        if failure == "wrapped_device":
+            try:
+                raise HipError(719, "unspecified launch failure")
+            except HipError:
+                raise RuntimeError("prefill failed")
+        if failure in {"error", "unattested"}:
+            raise ValueError("prefill failed")
+        return (SimpleNamespace(token_id=102),) * (1 + (failure == "row_count"))
 
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._rows = {7: row}
     runner._flush_rows = lambda rows: None
     runner._packed_execution_owner = lambda selected: SimpleNamespace(
-        prefill_batch_native=prefill_batch_native,
+        prefill_batch_native=None if failure == "refused" else prefill_batch_native,
     )
+    if failure == "ownership":
+        session.device_kv_allocation = object()
+        row.kv_allocation = object()
+        runner._kv_pool = object()
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
     adapter.owner = runner
+    runner._resolved_mtp2_adapter = lambda: adapter
+    runner._shared_runner = SimpleNamespace()
     plan = SimpleNamespace(speculative_request_ids=(7,))
+    runner._execution_speculative_plan = plan
     error = _PhysicalTargetCommitError("selected target state may be committed")
+    if failure != "unattested":
+        error.target_ids = (7,)
 
     assert adapter.recover_cycle_failure(plan, error) is False
-    assert adapter.containment_evidence(plan, error) is None
-    assert error.retire_ids == ()
-    assert row.mtp2_recoverable_failures == 0
-    assert row.mtp2_failure_reasons[0] == "postcommit_failure_fatal"
-    detail = row.mtp2_failure_reasons[1]
-    assert "_PhysicalTargetCommitError:selected target state may be committed" in detail
-    assert (
-        "wrong row count" in detail
-        if structural == "row_count"
-        else "changed the canonical cursor" in detail
+    contained = runner.contain_execution_failure(
+        error, phase="speculative_cycle", request_ids=(7, 8), work_kind="verify_chain",
     )
+    assert row.mtp2_recoverable_failures == 0
+    category, detail = row.mtp2_failure_reasons
+    assert "_PhysicalTargetCommitError:selected target state may be committed" in detail
+    if retired:
+        assert contained.request_ids == (7,) and contained.mutation == "partial"
+        assert category == "postcommit_rebuild_failed"
+        assert synced == [True]
+    else:
+        assert contained is None and error.retire_ids == ()
+        assert category == "postcommit_failure_fatal"
 
 
 _RECOVERY_PAGE_TOKENS = 256

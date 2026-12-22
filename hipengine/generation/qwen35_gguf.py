@@ -10088,15 +10088,21 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if allocation is None and getattr(row, "kv_allocation", None) is None:
             return None
         if allocation is not row.kv_allocation or self._kv_pool is None:
-            raise RuntimeError("SPECDEC2 target replay lost its KV lease")
+            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+                "SPECDEC2 target replay lost its KV lease"
+            )
         blocks = allocation.block_ids
         if len(tokens) > len(blocks) * 256:
-            raise RuntimeError("SPECDEC2 target replay exceeds its KV lease")
+            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+                "SPECDEC2 target replay exceeds its KV lease"
+            )
         boundary = 0
         for index, block in enumerate(blocks):
             refs = self._kv_pool.refcount(block)
             if refs < 1:
-                raise RuntimeError("SPECDEC2 target replay found an unowned page")
+                raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+                    "SPECDEC2 target replay found an unowned page"
+                )
             if refs > 1:
                 boundary = (index + 1) * 256
         if not boundary:
@@ -10197,12 +10203,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
         # The scheduler owns canonical token history. A replay can sample a
         # different token on a near tie, but it must not overwrite the committed
-        # token or stop a live stream; only structural invariants are fatal.
-        for row, session in zip(concrete, sessions, strict=True):
+        # token or stop a live stream. Record it: a bad restore looks the same.
+        for row, session, result in zip(concrete, sessions, result_rows, strict=True):
             if int(session.position) != int(row.slot.seq_position):
                 raise RuntimeError(
                     "SPECDEC2 postcommit target rebuild changed the canonical cursor"
                 )
+            if (
+                not bool(getattr(row, "native_sampled", False))
+                and int(result.token_id) != int(row.slot.prev_token)
+            ):
+                row.mtp2_failure_reasons.extend((
+                    "postcommit_replay_token_mismatch",
+                    f"replayed={int(result.token_id)} kept={int(row.slot.prev_token)}",
+                ))
         return True
 
     def register_batch(

@@ -404,18 +404,30 @@ class _PhysicalTargetCommitError(RuntimeError):
     retire_ids: tuple[int, ...] = ()
 
     def permits_replay(self) -> bool:
-        cause = self.__cause__
-        seen = set()
-        while cause is not None and id(cause) not in seen:
-            if not isinstance(cause, Exception) or isinstance(cause, HipError):
-                return False
-            seen.add(id(cause))
-            cause = cause.__cause__
-        return True
+        return self.__cause__ is None or not _has_device_fault(self.__cause__)
+
+
+def _has_device_fault(error: BaseException) -> bool:
+    """Whether a failure involves a HIP fault or a non-recoverable interrupt."""
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        if not isinstance(current, Exception) or isinstance(current, HipError):
+            return True
+        seen.add(id(current))
+        pending.extend((current.__cause__, current.__context__))
+    return False
 
 
 class SharedPrefixReplayUnavailable(RuntimeError):
     """The target group cannot replay without rewriting a shared page."""
+
+
+class TargetReplayOwnershipError(RuntimeError):
+    """KV lease ownership is inconsistent, so no row can be safely retired."""
 
 
 def _row_eos_token_id(row: Any, tokenizer: Any = None) -> int | None:
@@ -6453,35 +6465,30 @@ class Qwen35GGUFMTP2Adapter:
                 "restore_speculative_target_rows",
                 None,
             )
-            try:
-                restored = error.permits_replay() and callable(rebuild) and bool(rebuild(plan))
-            except SharedPrefixReplayUnavailable:
+            category = "postcommit_rebuild_failed"
+            retirable = error.permits_replay()
+            restored = False
+            if retirable:
+                try:
+                    restored = callable(rebuild) and bool(rebuild(plan))
+                except SharedPrefixReplayUnavailable:
+                    category = "shared_prefix_replay_unavailable"
+                except Exception as rebuild_error:
+                    reason = f"{reason}; rebuild={type(rebuild_error).__name__}:{rebuild_error}"
+                    # Device faults and broken page ownership can affect peers.
+                    retirable = not (
+                        isinstance(rebuild_error, TargetReplayOwnershipError)
+                        or _has_device_fault(rebuild_error)
+                    )
+            if not restored:
                 # Only the physical executor can attest to the target group.
                 # The runner must still prove device completion before retirement.
-                if error.target_ids == tuple(plan.speculative_request_ids):
+                if retirable and error.target_ids == tuple(plan.speculative_request_ids):
                     error.retire_ids = error.target_ids
-                    for row in rows:
-                        row.mtp2_failure_reasons.extend(("shared_prefix_replay_unavailable", reason))
-                    return False
-                restored = False
-            except Exception as rebuild_error:
-                # Structural rebuild failures and device errors stay fatal via
-                # the engine path, but never escape recovery or claim retirable
-                # rows without the executor's shared-prefix attestation.
-                rebuild_reason = f"{type(rebuild_error).__name__}:{rebuild_error}"
+                else:
+                    category = "postcommit_failure_fatal"
                 for row in rows:
-                    row.mtp2_failure_reasons.extend(
-                        (
-                            "postcommit_failure_fatal",
-                            f"{reason}; rebuild={rebuild_reason}",
-                        )
-                    )
-                return False
-            if not restored:
-                for row in rows:
-                    row.mtp2_failure_reasons.extend(
-                        ("postcommit_failure_fatal", reason)
-                    )
+                    row.mtp2_failure_reasons.extend((category, reason))
                 return False
             for row in rows:
                 row.mtp2_recoverable_failures += 1
@@ -6539,9 +6546,10 @@ class Qwen35GGUFMTP2Adapter:
         commit before the failure, ``("partial", rows)`` when no commit was
         recorded but rows cannot be proven canonical (their device cursor moved
         past the slot record, or their lease is unreachable), and ``None`` when
-        the mutation window stays unresolved. A physical commit is retirable
-        only when the executor identified the exact group and shared-prefix
-        replay was unavailable. Canonical rows are recovery's responsibility.
+        the mutation window stays unresolved. A failed physical commit is
+        retirable only when the executor identified the exact group and its
+        rebuild failed without a device fault or broken KV ownership.
+        Canonical rows are recovery's responsibility.
         """
 
         if isinstance(error, _PhysicalTargetCommitError):
