@@ -104,7 +104,18 @@ def main() -> int:
     elif family == "paro":
         from hipengine.generation.qwen35_paro import Qwen35ParoResidentModelRunner
 
-        stamp_first(Qwen35ParoResidentModelRunner, "prefill_batch", split)
+        original_prefill_batch = Qwen35ParoResidentModelRunner.prefill_batch
+
+        def timed_prefill_batch(self, work, *args, **kwargs):
+            result = original_prefill_batch(self, work, *args, **kwargs)
+            for request_id in work.request_ids:
+                row = self._row(request_id)
+                if row.prefill_tokens_seen >= len(row.prompt_ids):
+                    split.append(time.perf_counter())
+                    break
+            return result
+
+        Qwen35ParoResidentModelRunner.prefill_batch = timed_prefill_batch
     elif family == "nemo":
         from hipengine.generation.nemochonk import NemochonkResidentModelRunner
 
@@ -203,7 +214,7 @@ def main() -> int:
                     if graph is not None:
                         assert not graph.get("fallback")
                 else:
-                    first, = split
+                    first = split[-1]
                     prefill_s = first - start
                     decode_s = end - first
                 seq = tuple(int(token) for token in out.generated_token_ids)
