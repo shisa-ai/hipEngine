@@ -391,6 +391,7 @@ def register_builtin_speculative_providers() -> None:
     from hipengine.generation import qwen4_dflash2 as _qwen4_dflash2  # noqa: F401
     from hipengine.generation import qwen35_gguf_dspine as _qwen35_gguf_dspine  # noqa: F401
     from hipengine.generation import qwen35_gguf_eagle4 as _qwen35_gguf_eagle4  # noqa: F401
+    from hipengine.generation import qwen35_gguf_solospec as _qwen35_gguf_solospec  # noqa: F401
 
     _BUILTINS_REGISTERED = True
 

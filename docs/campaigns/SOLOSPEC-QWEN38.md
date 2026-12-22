@@ -304,9 +304,28 @@ cache:
   token IDs, while scalar AR decode state/logits differ by staged verifier
   route arithmetic (max logit abs 0.157, 39/96 linear buffers, 14/32 KV
   buffers); this is route arithmetic, not draft or rejection leakage.
-- [ ] **S3.3 Provider integration.** Register the `solospec` provider; verify
+- [x] **S3.3 Provider integration.** Register the `solospec` provider; verify
   `LLM.generate_detailed()` and `hipengine serve` route selection,
   capabilities, and AR fallback.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  adapter `/models/solospec/Qwen3.8-27B-SoloSpec`):**
+  `hipengine/generation/qwen35_gguf_solospec.py` registers
+  `SpeculativeProviderKey(provider="solospec", target_model="qwen3_5_gguf",
+  backend="hip_gfx1151", quant="gguf_q4_k_m")` with default block width 32 and
+  capabilities `explicit_attach`, `verify_chain`, `target_state_rows`,
+  `greedy_only`, execution path `qwen35_gguf_solospec_chain_greedy`.
+  `tests/test_unit_qwen35_solospec_provider.py` (3 passed) covers registry and
+  capabilities, target-session borrowing with uploaded LoRA state reuse, and
+  request blockers. `tests/test_live_solospec_provider.py::
+  test_solospec_provider_llm_and_server_route_selection` exercises the real
+  LLM and server: `LLM.generate_detailed()` stays on the AR route while
+  `LLM.generate_speculative_detailed()` matches AR token IDs exactly for 16
+  tokens (3 draft cycles, mean acceptance 0.1398, session reuse and streaming
+  confirmed); server capabilities report configured provider `solospec` with
+  policy `explicit_only`; a default `/v1/completions` request stays on route
+  `default` while `"speculative": true` takes route `speculative` with the same
+  text; an explicit temperature=0.2 speculative request is rejected with
+  `temperature` in the blockers.
 - [ ] **S4.1 Same-host benchmark.** Paired A/B vs AR and MTP on the fixed
   workload: accepted length, block cost in AR steps, draft/verify split,
   decode tok/s; record the artifact and experiment row.
