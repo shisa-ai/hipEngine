@@ -487,6 +487,7 @@ def _commit_eager_cycle_row(
     target_position: int,
     eos_token_id: int | None = None,
     tokenizer: Any | None = None,
+    host_draw_counts: Sequence[int] | None = None,
 ) -> bool:
     """Commit one eager cycle's visible tokens and attribute their execution mode.
 
@@ -504,10 +505,14 @@ def _commit_eager_cycle_row(
     if sampling_state is not None:
         observer = None
         if sampling_state.has_token_text_constraint:
-            _, observer = _packed_constraint_callbacks(row, tokenizer, drafted=False)
+            _, observer = _packed_constraint_callbacks(row, tokenizer)
         observe_published_tokens(
             sampling_state, tokens, forced_positions=None, observe_text=observer,
         )
+        if host_draw_counts is not None:
+            # A finish rule may have shortened the verified prefix.
+            for _ in range(host_draw_counts[len(tokens) - 1]):
+                sampling_state.random_unit()
     row.slot.generated_ids.extend(tokens)
     row.slot.prev_token = int(tokens[-1])
     row.slot.seq_position = int(target_position)
@@ -872,7 +877,7 @@ def _constraint_text_observer(
     return observe_text
 
 
-def _packed_constraint_callbacks(row, tokenizer, *, drafted: bool):
+def _packed_constraint_callbacks(row, tokenizer):
     """Use the same request-local text and remaining budget for verify and commit."""
     if tokenizer is None:
         raise RuntimeError("packed text constraints require a tokenizer")
@@ -884,7 +889,6 @@ def _packed_constraint_callbacks(row, tokenizer, *, drafted: bool):
     return decode, _constraint_text_observer(
         params, token_text_for_id=decode, encode_text=tokenizer.encode,
         remaining_decode=int(params.max_tokens) - len(row.slot.generated_ids),
-        drafted=drafted,
     )
 
 
@@ -5259,8 +5263,8 @@ class Qwen35GGUFMTP2Adapter:
             )
         return cache[key]
 
-    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id):
-        """Replace packed target IDs with request-owned draws before any commit."""
+    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id) -> dict[int, list[int]]:
+        """Select packed IDs and return cumulative host draws per reachable prefix."""
         from hipengine.runtime.native_sampler import _needs_processors
         from hipengine.generation.mtp_sampled_accept import row_prefix_states
         from hipengine.speculative.interfaces import TargetVerifyBatch
@@ -5273,6 +5277,7 @@ class Qwen35GGUFMTP2Adapter:
             raise ValueError("packed sampling request/transaction identities differ")
         vocab = int(owner.runner.vocab_size)
         logits = owner._verify_logits_buf
+        host_draw_counts: dict[int, list[int]] = {}
         for result, row in zip(results, rows, strict=True):
             if not getattr(row, "native_sampled", getattr(row, "native_sampler", False)):
                 continue
@@ -5307,16 +5312,16 @@ class Qwen35GGUFMTP2Adapter:
             tokens = np.empty(result.rows, dtype=np.int64)
             copy_device_to_host(host_array_ptr(tokens), DeviceBuffer(
                 result.input_token_ids.ptr, tokens.nbytes), runtime=owner.runtime)
-            local = TargetVerifyBatch(
-                request_ids=(row.request_id,), tokens=tuple(int(t) for t in tokens),
-                positions=tuple(range(result.start_position, result.start_position + result.rows)),
-                row_to_request=(row.request_id,) * result.rows,
-                parent_rows=(-1, *range(result.rows - 1)), root_rows=(0,),
-                candidate_rows=tuple(range(1, result.rows)),
-                draft_depths=tuple(range(result.rows)), active_mask=(True,) * result.rows,
-            )
             selected = []
             if row.native_sampler:
+                local = TargetVerifyBatch(
+                    request_ids=(row.request_id,), tokens=tuple(int(t) for t in tokens),
+                    positions=tuple(range(result.start_position, result.start_position + result.rows)),
+                    row_to_request=(row.request_id,) * result.rows,
+                    parent_rows=(-1, *range(result.rows - 1)), root_rows=(0,),
+                    candidate_rows=tuple(range(1, result.rows)),
+                    draft_depths=tuple(range(result.rows)), active_mask=(True,) * result.rows,
+                )
                 prefixes = row_prefix_states(local, {row.request_id: state})
                 workspace = owner._native_sampler()
                 for index, prefix in enumerate(prefixes):
@@ -5331,19 +5336,24 @@ class Qwen35GGUFMTP2Adapter:
                     ptr, host_logits.nbytes), runtime=owner.runtime)
                 decode = observer = None
                 if state.has_token_text_constraint:
-                    decode, observer = _packed_constraint_callbacks(row, self.generator.tokenizer, drafted=True)
-                prefixes = row_prefix_states(local, {row.request_id: state}, observe_text=observer)
-                for index, prefix in enumerate(prefixes):
+                    decode, observer = _packed_constraint_callbacks(row, self.generator.tokenizer)
+                # Follow the reachable chain on one private sampler. select_token
+                # consumes no draw for forced tokens or deterministic selections.
+                prefix = state.clone()
+                counts = host_draw_counts[row.request_id] = []
+                for index in range(result.rows):
                     if index and selected[-1] != tokens[index]:
                         # The chain ends at the first mismatch. Never sample a
                         # rejected prefix or validate its pending forced tokens.
                         selected.extend([0] * (result.rows - index))
                         break
-                    for _ in range(index):
-                        prefix.random_unit()
-                    selected.append(select_token(
+                    token = select_token(
                         host_logits[index], params, prefix, token_text_for_id=decode,
-                    ).token_id)
+                    ).token_id
+                    selected.append(token)
+                    counts.append(prefix.rng_draw_count - state.rng_draw_count)
+                    if observer is not None:
+                        observer(prefix, token, index)
                 row.full_vocab_logits_d2h = True
                 row.logits_d2h_bytes = host_logits.nbytes
             selected = np.asarray(selected, dtype=np.int32)
@@ -5353,6 +5363,8 @@ class Qwen35GGUFMTP2Adapter:
                 selected.nbytes,
                 runtime=owner.runtime,
             )
+
+        return host_draw_counts
 
     def _execute_target_frontier_batch(
         self,
@@ -5583,10 +5595,11 @@ class Qwen35GGUFMTP2Adapter:
             row.mtp2_target_pass_end_ns.append(int(target_finished_ns))
         if len(results) != len(ids):
             raise RuntimeError("physical target verifier returned wrong result count")
+        host_draw_counts = {}
         if any(self._sampled_route_request(rid) for rid in ids):
             if not device_result:
                 raise RuntimeError("sampled physical verification requires resident device results")
-            self._sample_packed_target_rows(
+            host_draw_counts = self._sample_packed_target_rows(
                 owner, results, rows, transaction_id=transaction_id,
             )
         candidate_readback_seconds = 0.0
@@ -5920,10 +5933,8 @@ class Qwen35GGUFMTP2Adapter:
                 target_position=int(target.position),
                 eos_token_id=_row_eos_token_id(row, getattr(self.generator, "tokenizer", None)),
                 tokenizer=getattr(self.generator, "tokenizer", None),
+                host_draw_counts=host_draw_counts.get(request_id),
             )
-            if self._sampled_route_request(request_id) and not row.native_sampler:
-                for _ in visible:
-                    row.sampling_state.random_unit()
             finish_reasons.append("eos" if eos_finished else None)
             row.mtp2_proposal_ms += float(states[index].last_proposal_seconds) * 1000.0
             row.mtp2_target_ms += float(target_seconds) * 1000.0

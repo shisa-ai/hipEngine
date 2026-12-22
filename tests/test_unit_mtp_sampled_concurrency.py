@@ -90,6 +90,52 @@ def test_packed_host_selection_masks_invalid_json_and_advances_draft_text(monkey
     assert state.accepts_token_text('{') and not state.accepts_token_text('}')
 
 
+@pytest.mark.parametrize('temperature,forced,visible', [
+    (1., (1,), 2), (1., (1,), 1), (0., (), 2), (1., (), 2), (1., (), 1),
+])
+def test_packed_host_draws_match_serial_selection(monkeypatch, temperature, forced, visible):
+    import ctypes
+    import numpy as np
+    from hipengine.generation import GenerationRequest, qwen35_gguf_mtp2 as module
+    from hipengine.generation.qwen35_gguf import _GGUFResidentLoopRow
+    from hipengine.generation.sampling import select_token
+
+    params = GenerationRequest(prompts=('p',), max_tokens=8, temperature=temperature, top_p=1., ignore_eos=True)
+    row = _GGUFResidentLoopRow(
+        request_id=9, batch_id=1, row_index=0, prompt_ids=(5,), request=params,
+        native_greedy=False, native_sampled=True, native_sampler=False, submitted_at=0,
+    )
+    row.slot = SimpleNamespace(generated_ids=[], native_decode_steps=0)
+    row.sampling_request = params
+    state = row.sampling_state = RowSamplingState(seed=0, forced_tokens_pending=forced)
+    logits = np.array([[-100, 10, -100, -100], [0, 0, 5, 5]], dtype=np.float32)
+    tokens = np.array([3, 1], dtype=np.int64)
+    selected = np.full(2, -1, dtype=np.int32)
+    owner = SimpleNamespace(runner=SimpleNamespace(vocab_size=4), runtime=None,
+                            _verify_logits_buf=SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
+    result = SimpleNamespace(request_id=9, transaction_id=7, row_start=0, start_position=0, rows=2,
+                             input_token_ids=SimpleNamespace(ptr=tokens.ctypes.data),
+                             target_top1=SimpleNamespace(ptr=selected.ctypes.data))
+    monkeypatch.setattr(module, 'copy_device_to_host',
+                        lambda dst, src, runtime: ctypes.memmove(dst, src.ptr, src.nbytes))
+    monkeypatch.setattr(module, 'copy_host_array_to_device',
+                        lambda dst, src, size, runtime: ctypes.memmove(dst.ptr, src.ctypes.data, size))
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    draws = adapter._sample_packed_target_rows(owner, [result], [row], transaction_id=7)
+    assert state.rng_draw_count == 0 and state.forced_tokens == forced
+    serial = state.clone()
+    expected = [select_token(scores, params, serial).token_id for scores in logits[:visible]]
+    assert selected[:visible].tolist() == expected
+    _commit_eager_cycle_row(
+        row, visible=selected[:visible], accepted=1, candidate_count=1,
+        plan_reason='speculative_qualified', target_position=visible + 1,
+        host_draw_counts=draws[9],
+    )
+    assert state.rng_draw_count == serial.rng_draw_count
+    assert state.random_unit() == serial.random_unit()
+    assert state.generated_tokens == serial.generated_tokens
+
+
 def test_packed_sampler_validates_all_identities_before_launch():
     adapter = Qwen35GGUFMTP2Adapter.__new__(Qwen35GGUFMTP2Adapter)
     adapter._packed_native_sampler = lambda *args: pytest.fail("launched before validation")
