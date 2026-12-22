@@ -288,6 +288,7 @@ from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import (
+    GR_SMALL_M_MAX_ROWS, GR_SMALL_M_SPLIT_K,
     qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes, wide_q8_streamk_nbytes,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
@@ -4139,8 +4140,6 @@ def _run_qwen4_exp_gr_norm_down(
 
 _VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
 _VERIFY_Q5K_GATE = contextvars.ContextVar('verify_q5k_gate', default=False)
-GR_SMALL_M_MAX_ROWS = 8
-GR_SMALL_M_SPLIT_K = 8
 
 
 def _qwen4_exp_gr_small_m_wmma_route(

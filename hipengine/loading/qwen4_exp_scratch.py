@@ -6,6 +6,10 @@ Optional MMQ, graph, verification and transaction resources are not included.
 """
 
 
+GR_SMALL_M_MAX_ROWS = 8
+GR_SMALL_M_SPLIT_K = 8
+
+
 def wide_q8_pack_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
     """One transient 128-column tiled weight, shared by all prefill layers."""
     if min(context_tokens, prefill_chunk_size) < 2048 or config.hidden_size != 2048:
@@ -77,8 +81,9 @@ def qwen4_exp_scratch_breakdown(config, *, context_tokens: int, prefill_chunk_si
     score_blocks = (context + config.qsa_compression_ratio - 1) // config.qsa_compression_ratio
 
     def gr(n):
-        # Each GR owner allocates one grid barrier, independent of row count.
-        return 4 * n * (2 * branches * h + low + branches + h) + 256
+        # The grid barrier and FP32 split-K partials have fixed capacity.
+        partial = GR_SMALL_M_MAX_ROWS * GR_SMALL_M_SPLIT_K * low * 4
+        return 4 * n * (2 * branches * h + low + branches + h) + 256 + partial
 
     def moe(n):
         compact = n * top_k
