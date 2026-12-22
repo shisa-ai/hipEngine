@@ -38,8 +38,10 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 - Qwen3.8-27B can reuse a prefix even when a logprobs or structured-output
   request cached it first. Fixed differences in log probabilities between
-  cache hits and misses on Qwen3.8-27B and Qwen3.6-35B. Long first requests
-  with these options can still take longer than plain requests.
+  cache hits and misses on Qwen3.8-27B and Qwen3.6-35B.
+- On Radeon 8060S, Qwen3.8-27B no longer uses a slow prefill kernel for long
+  prompts with logprobs, sampling or structured output. Radeon Pro W7900 and
+  RX 7900 XTX keep their existing kernels.
 - Under memory pressure, the paged cache can release just the end of a long
   prefix. Flash-Next can park idle checkpoints in host memory and preferentially
   retain prefixes shared across requests.
