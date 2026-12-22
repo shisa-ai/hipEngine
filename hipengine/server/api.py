@@ -3058,6 +3058,7 @@ def _resolve_realized_generation_route(
     sampling: SamplingParams,
     precomputed_decision: Mapping[str, Any] | None = None,
     engine: Any | None = None,
+    coalesced: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve automatic routing only after the batcher's group is known.
 
@@ -3069,10 +3070,17 @@ def _resolve_realized_generation_route(
     route = str(requested_route)
     if (
         isinstance(precomputed_decision, Mapping)
-        and precomputed_decision.get("plan_fingerprint") is not None
+        and (coalesced or precomputed_decision.get("plan_fingerprint") is not None)
     ):
-        if (
+        if coalesced:
+            # A refusal at the actual queue width is not a singleton prediction
+            # that the resident owner can re-admit through static intent.
+            key = precomputed_decision.get("key") or {}
+            if not precomputed_decision.get("admitted") or key.get("realized_group_rows") != group_rows:
+                precomputed_decision = dict(precomputed_decision, static_intent_allowed=False)
+        elif (
             route == _SPECULATIVE_MTP_BATCH_ROUTE
+            and precomputed_decision.get("request_mode", "explicit") == "explicit"
             and not bool(precomputed_decision.get("admitted"))
             and str(precomputed_decision.get("reason"))
             == "physical_group_not_qualified"
@@ -4481,6 +4489,7 @@ class _GenerationBatcher:
             requested_route = str(group[0].route)
             group_sampling = self._sampling_for_group(group)
             precomputed_decision = group[0].route_decision
+            coalesced_plan = False
             if requested_route in {
                 _SPECULATIVE_MTP_BATCH_ROUTE,
                 _SPECULATIVE_MTP_AUTO_ROUTE,
@@ -4491,7 +4500,14 @@ class _GenerationBatcher:
                 realized = _realized_model_serving_plan(
                     self._engine_factory(), tuple(prompts), group_sampling, plan,
                 )
-                if realized is not None:
+                coalesced_plan = len(group) > 1 and (plan or {}).get("plan_fingerprint") is not None
+                if coalesced_plan and (realized or {}).get("plan_fingerprint") is None:
+                    # Never reuse a projected singleton receipt for a wider group.
+                    precomputed_decision = {
+                        "admitted": False, "reason": "realized_mtp_plan_unavailable",
+                        "request_mode": plan.get("request_mode"),
+                    }
+                elif realized is not None:
                     precomputed_decision = realized
             route, route_decision = _resolve_realized_generation_route(
                 requested_route,
@@ -4499,6 +4515,7 @@ class _GenerationBatcher:
                 sampling=group_sampling,
                 precomputed_decision=precomputed_decision,
                 engine=self._engine_factory(),
+                coalesced=coalesced_plan,
             )
             breaker = self._mtp_circuit_breaker
             route, route_decision = _mtp_unavailable_route_fallback(

@@ -1024,6 +1024,76 @@ def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, un
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('reason', ['realized_mtp_plan_unavailable', 'physical_group_not_qualified'])
+def test_coalesced_streams_require_realized_admission(monkeypatch, explicit, reason):
+    async def run():
+        fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        original = fake._plan
+
+        def resolve(**kwargs):
+            plan = original(**kwargs)
+            if kwargs['realized_group_rows'] == 2:
+                if reason == 'realized_mtp_plan_unavailable':
+                    return None
+                plan.update(admitted=False, selected_route='default', reason=reason,
+                            selected_candidate_count=0, automatic_eligible=False,
+                            static_intent_allowed=False)
+            return plan
+
+        monkeypatch.setattr(fake, '_plan', resolve)
+        app = create_app(ServerConfig(
+            model='fake-path', served_model_name='fake-model', eager_load=False,
+            speculative_mtp_serving='enabled', generation_batch_window_ms=1,
+        ), llm=fake)
+        batcher = app.state.hipengine_generation_batcher
+        dispatch = batcher._run
+        paired = asyncio.Event()
+
+        async def dispatch_pair():
+            await paired.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, '_run', dispatch_pair)
+
+        async def request():
+            body = dict(model='fake-model', temperature=0, max_tokens=3, stream=True,
+                        messages=[{'role': 'user', 'content': 'hello'}],
+                        stream_options={'include_usage': True, 'include_hipengine': True})
+            if explicit:
+                body['speculative_mtp'] = True
+            frames = []
+            assert await _asgi_chat_post(app, body, on_body=frames.append) == 200
+            return _sse_payloads(b''.join(f.get('body', b'') for f in frames).decode())
+
+        async with asyncio.timeout(5):
+            tasks = [asyncio.create_task(request()) for _ in range(2)]
+            while batcher.queue_depth() < 2:
+                await asyncio.sleep(0)
+            paired.set()
+            results = await asyncio.gather(*tasks)
+        assert fake.plan_calls[-1]['realized_group_rows'] == 2
+        assert not fake.mtp_calls
+        if explicit:
+            assert not fake.calls
+            for frames in results:
+                error = next(frame['error'] for frame in frames if 'error' in frame)
+                assert error['code'] == 'unsupported_feature'
+                assert reason in error['message']
+        else:
+            assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
+            for frames in results:
+                done = next(c for frame in frames for c in frame.get('choices', []) if c.get('finish_reason'))
+                decision = done['hipengine']['generation_shape']['route_decision']
+                assert decision['realized_group_rows'] == 2
+                assert decision['reason'] == reason
+                assert decision['selected_route'] == 'default'
+                assert not decision['static_intent_allowed']
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("order", [(True, False), (False, True), (True, True)])
 def test_coalesced_streams_report_individual_fallback_or_realized_plan(monkeypatch, order):
     async def run():
