@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import os
 import sys
@@ -331,6 +332,10 @@ class _MTP2RequestState:
     proposal_device: Qwen35GGUFNextNDeviceProposal | None = None
     proposal_device_batch: Qwen35GGUFNextNBatchDeviceProposal | None = None
     sampled_accept_plan: "_DeviceSampledAcceptPlan | None" = None
+    # Host sampled-accept draws run on a private clone so the row's live
+    # sampler stream advances only when the target commits. The clone stays
+    # here until adoption and is dropped on rollback, cancel, or failure.
+    pending_sampling_accept: Any | None = None
     device_chain_prepare_error: str | None = None
 
 
@@ -4079,6 +4084,7 @@ class Qwen35GGUFMTP2Adapter:
                 row.mtp2_device_accept_calls += 1
             state.verifier.finish(prepared)
             cycle_profile_finished_ns = time.perf_counter_ns()
+            self._adopt_sampling_accept_state(row, state)
             # The target published its commit. Drop this cycle's undo before any
             # post-commit work can fail: a later exception must never roll back
             # state the scheduler is about to be told is committed.
@@ -4265,7 +4271,8 @@ class Qwen35GGUFMTP2Adapter:
         The verifier produced one logits row per verified prefix; each row is
         processed against its own drafted history and coupled against the
         drafted chain with ``min(1, p/q)`` plus residual resampling, drawing from
-        the row's live sampler stream.
+        a private clone of the row's sampler stream. The live stream advances
+        only when the cycle commits.
 
         The second element is per-row logprob metadata for the rows the native
         sampler selected from, or ``None`` when the request asked for no logprobs
@@ -4373,12 +4380,16 @@ class Qwen35GGUFMTP2Adapter:
                 else None
             )
             return TargetAcceptSummary.from_accept_result(batch, accepted), row_metadata, None
+        # Draw from a private clone so cancellation, rollback or a failure
+        # before commit leaves the live sampler stream and draw count
+        # untouched. The clone is adopted only after the target commits.
+        accept_state = sampling_state.clone()
         summary = sampled_accept_summary(
             batch,
             prepared.target_logits,
-            {int(batch.request_ids[0]): sampling_state},
+            {int(batch.request_ids[0]): accept_state},
             params_for=lambda request_id: params,
-            draws=sampling_state.random_unit,
+            draws=accept_state.random_unit,
             token_text_for_id=token_text_for_id,
             transaction_id=int(transaction_id),
             remaining_decode=(int(remaining_decode),),
@@ -4386,11 +4397,16 @@ class Qwen35GGUFMTP2Adapter:
         )
         forced_ids = row_forced_token_ids(
             batch,
-            {int(batch.request_ids[0]): sampling_state},
+            {int(batch.request_ids[0]): accept_state},
             # The same walk the summary's own laws came from: a row's override is
             # what the text walk queued for it.
             observe_text=observe_text,
         )
+        states = getattr(self, "_states", None)
+        if states is not None:
+            state = states.get(int(batch.request_ids[0]))
+            if state is not None:
+                state.pending_sampling_accept = accept_state
         return summary, None, forced_ids
 
     def _cycle_token_logprobs(
@@ -5380,8 +5396,7 @@ class Qwen35GGUFMTP2Adapter:
         )
         cancelled = tuple(int(value) for value in cancelled_request_ids())
         if cancelled:
-            for state in states:
-                self._restore_provider_checkpoint(state)
+            self._restore_provider_checkpoints(states)
             return SpecCycleResult(
                 stage=SpecCycleStage.CANCELLED,
                 transaction=replace(
@@ -5588,8 +5603,7 @@ class Qwen35GGUFMTP2Adapter:
             cancelled = tuple(int(value) for value in cancelled_request_ids())
             if cancelled:
                 targets[0].runtime.device_synchronize()
-                for state in states:
-                    self._restore_provider_checkpoint(state)
+                self._restore_provider_checkpoints(states)
                 return SpecCycleResult(
                     stage=SpecCycleStage.CANCELLED,
                     transaction=replace(
@@ -5795,8 +5809,7 @@ class Qwen35GGUFMTP2Adapter:
             )
             cancelled = tuple(int(value) for value in cancelled_request_ids())
             if cancelled:
-                for state in states:
-                    self._restore_provider_checkpoint(state)
+                self._restore_provider_checkpoints(states)
                 return SpecCycleResult(
                     stage=SpecCycleStage.CANCELLED,
                     transaction=replace(
@@ -5817,15 +5830,25 @@ class Qwen35GGUFMTP2Adapter:
                     "physical target owner has no batch selected-state commit"
                 )
             commit_started = time.perf_counter()
-            commit_contract = commit_batch(
-                results,
-                targets,
-                accepted_counts=gpu_summary.accepted_counts,
-                accept_buffers=accept_buffers,
-            )
-            commit_seconds = time.perf_counter() - commit_started
-            if int(commit_contract.get("requests", 0)) != len(ids):
-                raise RuntimeError("physical selected-state commit omitted requests")
+            try:
+                commit_contract = commit_batch(
+                    results,
+                    targets,
+                    accepted_counts=gpu_summary.accepted_counts,
+                    accept_buffers=accept_buffers,
+                )
+                commit_seconds = time.perf_counter() - commit_started
+                if int(commit_contract.get("requests", 0)) != len(ids):
+                    raise RuntimeError(
+                        "physical selected-state commit omitted requests"
+                    )
+            except BaseException as error:
+                failure = _PhysicalTargetCommitError(
+                    "physical target selected commit path failed: "
+                    f"{type(error).__name__}:{error}"
+                )
+                failure.target_ids = ids
+                raise failure from error
         cycle_profile_finished_ns = time.perf_counter_ns()
         for row in rows:
             row.mtp2_device_accept_calls += 1
@@ -6364,6 +6387,28 @@ class Qwen35GGUFMTP2Adapter:
         state.state_journal = SpeculativeStateJournal()
         return state.state_journal
 
+    @staticmethod
+    def _adopt_sampling_accept_state(row: Any, state: _MTP2RequestState) -> None:
+        """Advance the live sampler stream to the cycle's accepted draws.
+
+        Host sampled acceptance draws from a clone so a cycle that cancels or
+        rolls back cannot advance committed RNG state. Adoption copies the
+        clone's exact generator state and draw count onto the live row state
+        only once the target commit is published.
+        """
+
+        pending = state.pending_sampling_accept
+        if pending is None:
+            return
+        state.pending_sampling_accept = None
+        sampling_state = getattr(row, "sampling_state", None)
+        if sampling_state is None:
+            return
+        sampling_state._rng.bit_generator.state = deepcopy(
+            pending._rng.bit_generator.state
+        )
+        sampling_state.rng_draw_count = pending.rng_draw_count
+
     def _commit_state_journal(self, state: _MTP2RequestState) -> None:
         """Drop this cycle's undo after the target published its commit.
 
@@ -6375,6 +6420,7 @@ class Qwen35GGUFMTP2Adapter:
         """
 
         journal = state.state_journal
+        state.pending_sampling_accept = None
         if journal is None:
             return
         journal.commit()
@@ -6397,6 +6443,7 @@ class Qwen35GGUFMTP2Adapter:
         never re-run a restore that already succeeded.
         """
 
+        state.pending_sampling_accept = None
         journal = state.state_journal
         if journal is None:
             return
@@ -6415,18 +6462,45 @@ class Qwen35GGUFMTP2Adapter:
         the containment path, and the cycle it belongs to either committed --
         where a restore would undo published state -- or rolled back already.
         Only its outstanding release remains, so that is all this does.
+
+        A failed restore leaves both the checkpoint and its restorable flag in
+        place so a retry can reach the only backup; retirement happens only
+        after the restore returns, before the release is attempted.
         """
 
         checkpoint = state.proposal_checkpoint
         if checkpoint is None:
             state.proposal_checkpoint_restorable = False
             return
-        try:
-            if state.proposal_checkpoint_restorable:
-                state.provider.executor.restore_request_checkpoint(checkpoint)
-        finally:
+        if state.proposal_checkpoint_restorable:
+            state.provider.executor.restore_request_checkpoint(checkpoint)
             state.proposal_checkpoint_restorable = False
-            self._release_provider_checkpoint(state)
+        self._release_provider_checkpoint(state)
+
+    def _restore_provider_checkpoints(
+        self, states: Sequence[_MTP2RequestState]
+    ) -> None:
+        """Restore every provider backup, then surface any failures.
+
+        A multi-request rollback must not skip later states when one restore
+        raises: each state's backup is independent, and leaving one unreachable
+        would turn a retryable failure into a lost backup. A single failure
+        keeps its original exception; multiple failures are grouped.
+        """
+
+        failures: list[BaseException] = []
+        for state in states:
+            try:
+                self._restore_provider_checkpoint(state)
+            except BaseException as error:
+                failures.append(error)
+        if not failures:
+            return
+        if len(failures) == 1:
+            raise failures[0]
+        raise BaseExceptionGroup(
+            "GGUF MTP2 provider checkpoint restore failed", failures
+        )
 
     def _release_provider_checkpoint(self, state: _MTP2RequestState) -> None:
         """Release the backup and clear the proposal staging it protected.
@@ -6454,15 +6528,34 @@ class Qwen35GGUFMTP2Adapter:
         error: BaseException,
     ) -> None:
         del candidate_graph, error
+        failures: list[BaseException] = []
         for request_id in plan.speculative_request_ids:
-            state = self._states.get(int(request_id))
+            rid = int(request_id)
+            state = self._states.get(rid)
+            restore_failed = False
             if state is not None and state.state_journal is None:
                 # The packed routes capture no adapter-level target undo, so
                 # their containment still restores the provider directly. A
                 # request holding a journal is restored by ``_drop_request``,
                 # which owns the single rollback attempt for a torn-down cycle.
-                self._restore_provider_checkpoint(state)
-            self._drop_request(int(request_id), disable=True)
+                try:
+                    self._restore_provider_checkpoint(state)
+                except BaseException as failure:
+                    restore_failed = True
+                    failures.append(failure)
+            if restore_failed:
+                # Keep the state registered with its backup and restorable flag
+                # so a retry can reach the failed restore; dropping it would
+                # release the only handle to a live device backup.
+                continue
+            try:
+                self._drop_request(rid, disable=True)
+            except BaseException as failure:
+                failures.append(failure)
+        if failures:
+            if len(failures) == 1:
+                raise failures[0]
+            raise BaseExceptionGroup("GGUF MTP2 cycle rollback failed", failures)
 
     def recover_cycle_failure(
         self,
@@ -7201,6 +7294,7 @@ class Qwen35GGUFMTP2Adapter:
             # request has not released yet, turning a transient failure into a
             # leaked or corrupted request.
             try:
+                state.pending_sampling_accept = None
                 if state.state_journal is not None:
                     self._rollback_state_journal(state)
                 self._release_provider_checkpoint(state)

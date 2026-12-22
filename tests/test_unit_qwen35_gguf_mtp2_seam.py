@@ -3207,6 +3207,207 @@ def test_rollback_failure_does_not_hide_an_uncertain_target_commit(fault) -> Non
     assert adapter.containment_evidence(plan, error) is None
 
 
+@pytest.mark.parametrize("rebuild_succeeds", [True, False])
+def test_host_result_physical_commit_failure_takes_rebuild_or_retire_path(
+    rebuild_succeeds,
+) -> None:
+    """A host-result commit that fails mid-write is a physical commit failure."""
+
+    from dataclasses import replace
+
+    from hipengine.kvcache.backend import ResourceClaimSet
+    from hipengine.speculative import (
+        SpecK0Class,
+        SpecPlanReason,
+        SpecTransactionMode,
+    )
+
+    draft = DraftBatch(
+        request_ids=(10, 20),
+        candidate_tokens=(101, 201),
+        parent_positions=(5, 8),
+        draft_depths=(1, 1),
+        row_to_request=(10, 20),
+        tree_parents=(-1, -1),
+        active_mask=(True, True),
+    )
+    batch = TargetVerifyBatch.from_draft(
+        draft,
+        root_tokens=(100, 200),
+        root_positions=(5, 8),
+    )
+    targets = {
+        request_id: SimpleNamespace(position=position, runtime=SimpleNamespace())
+        for request_id, position in ((10, 5), (20, 8))
+    }
+    rows = {
+        request_id: SimpleNamespace(
+            request_id=request_id,
+            request=SimpleNamespace(
+                max_tokens=16,
+                ignore_eos=False,
+                eos_token_id=None,
+                min_tokens=0,
+                stop_token_ids=(),
+                stop_token_sequences=(),
+            ),
+            native_greedy=True,
+            native_sampler=False,
+            lease=SimpleNamespace(session=targets[request_id]),
+            slot=SimpleNamespace(
+                generated_ids=[100 if request_id == 10 else 200],
+                prev_token=100 if request_id == 10 else 200,
+                seq_position=5 if request_id == 10 else 8,
+                native_decode_steps=0,
+                done=False,
+            ),
+            mtp2_recoverable_failures=0,
+            mtp2_failure_reasons=[],
+            mtp2_target_batch_calls=0,
+            mtp2_target_physical_rows=[],
+            mtp2_target_pass_ms=[],
+            mtp2_target_pass_start_ns=[],
+            mtp2_target_pass_end_ns=[],
+        )
+        for request_id in (10, 20)
+    }
+    results = (
+        SimpleNamespace(request_id=10, token_ids=(101, 999)),
+        SimpleNamespace(request_id=20, token_ids=(201, 888)),
+    )
+    writes = []
+
+    class PackedOwner:
+        def verify_target_blocks_batch(
+            self, jobs, *, device_result, capture_prefill_gdn,
+        ):
+            assert device_result is False
+            assert capture_prefill_gdn is True
+            assert len(jobs) == 2
+            return results
+
+        def _commit_deferred_packed_verify_states_batch(
+            self,
+            target_results,
+            destination_sessions,
+            *,
+            accepted_counts,
+            accept_buffers,
+        ):
+            assert [result.request_id for result in target_results] == [10, 20]
+            assert accepted_counts == (1, 1)
+            # The first target write lands before the injected failure.
+            writes.append(int(destination_sessions[0].position))
+            destination_sessions[0].position = 6
+            raise RuntimeError("injected failure after first target write")
+
+    owner = PackedOwner()
+    rebuilds = []
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.generator = SimpleNamespace(
+        backend="hip_gfx1100",
+        execution_profile="production",
+        tokenizer=None,
+        model_plugin=None,
+    )
+    adapter.owner = SimpleNamespace(
+        _row=lambda request_id: rows[int(request_id)],
+        _packed_execution_owner=lambda target: owner,
+        restore_speculative_target_rows=(
+            lambda plan: rebuilds.append(plan) or rebuild_succeeds
+        ),
+    )
+    adapter._states = {
+        request_id: _MTP2RequestState(
+            request_id=request_id,
+            provider=SimpleNamespace(executor=SimpleNamespace()),
+            provider_pool_key=None,
+            provider_group_key=(10, 20),
+            verifier=None,
+            root_hidden_buffer=SimpleNamespace(ptr=request_id),
+        )
+        for request_id in (10, 20)
+    }
+    adapter._transaction_sequence = 0
+    adapter.physical_target_arithmetic = SimpleNamespace()
+    adapter._repair_provider_states_batch = lambda *args, **kwargs: None
+
+    def accept_on_device(
+        batch_arg, target_top1, remaining, *, transaction_id, runtime,
+    ):
+        accept = batch_arg.accept_from_top1(
+            target_top1,
+            transaction_id=transaction_id,
+            remaining_decode=remaining,
+        )
+        summary = replace(
+            TargetAcceptSummary.from_accept_result(batch_arg, accept),
+            transaction_id=int(transaction_id),
+        )
+        return summary, SimpleNamespace(
+            accepted_counts=Tensor.from_handle(
+                0xB000, (2,), DType.INT32, Device("hip", 0)
+            )
+        )
+
+    adapter._accept_target_batch_on_device = accept_on_device
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:host-result-commit",
+        cycle_id=3,
+        request_ids=(10, 20),
+        speculative_request_ids=(10, 20),
+        resident_slots=(0, 1),
+        candidate_counts=(1, 1),
+        reasons=(SpecPlanReason.SPECULATIVE_QUALIFIED,) * 2,
+        k0_classes=(SpecK0Class.NOT_K0,) * 2,
+        proposal_widths=(1, 1),
+        target_row_decomposition=(2, 2),
+        target_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
+        provider_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
+    )
+    frontier = SimpleNamespace(
+        target_batch=batch,
+        request_ids=(10, 20),
+        root_tokens=(100, 200),
+        root_positions=(5, 8),
+    )
+    claims = ResourceClaimSet(claim_id=plan.operation_id)
+
+    with pytest.raises(_PhysicalTargetCommitError) as caught:
+        adapter._execute_target_frontier_batch(
+            plan,
+            frontier,
+            claims,
+            cancelled_request_ids=lambda: (),
+        )
+
+    error = caught.value
+    assert error.target_ids == (10, 20)
+    assert isinstance(error.__cause__, RuntimeError)
+    assert "injected failure after first target write" in str(error.__cause__)
+    assert writes == [5]
+    assert targets[10].position == 6
+
+    assert adapter.recover_cycle_failure(plan, error) is rebuild_succeeds
+    assert rebuilds == [plan]
+    for row in rows.values():
+        assert "precommit_failure_ar_fallback" not in row.mtp2_failure_reasons
+    if rebuild_succeeds:
+        assert all(row.mtp2_recoverable_failures == 1 for row in rows.values())
+        assert all(
+            "postcommit_target_rebuild_ar_fallback" in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+    else:
+        assert error.retire_ids == (10, 20)
+        assert all(row.mtp2_recoverable_failures == 0 for row in rows.values())
+        assert all(
+            "postcommit_rebuild_failed" in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+        assert adapter.containment_evidence(plan, error) == ("partial", (10, 20))
+
+
 _RECOVERY_PAGE_TOKENS = 256
 
 
