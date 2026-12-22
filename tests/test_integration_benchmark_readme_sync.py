@@ -292,6 +292,14 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     prefill_results = root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json'
     prefill_report = json.loads(prefill_results.read_text(encoding='utf-8'))
     assert set(prefill_report['models']) == set(report['models'])
+    sweep_table = (root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.md').read_text(encoding='utf-8')
+    for key in ('gemma', 'muse', 'nemo', 'ornith', 'moe', 'ud', 'paro', 'flash', 'dense', 'q4'):
+        artifact = report['models'][key]
+        values = ' | '.join(
+            f"{prefill_report['models'][key]['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
+            for length in (512, 1024, 4096)
+        )
+        assert f"| {artifact['model']} | {artifact['quant']} | {values} |" in sweep_table
     for key, model in report['models'].items():
         if key in ('nemo', 'paro'):
             assert model['execution_profile'] is None and model['manifest'] is None

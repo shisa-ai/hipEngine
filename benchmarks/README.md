@@ -21,9 +21,11 @@ Radeon 8060S and ROCm 10.2.0 used clean commit `584b2081b` (two commits after
 Prefill includes the first output. Rates are medians over four categories,
 one warmup and three measurements each. See [whole-call times](results/2026-12-22-gfx1151-release/rates.json)
 for latency and [With MTP](results/2026-12-22-gfx1151-mtp/README.md) for draft models and timing windows.
-The Strix Halo README prompt-processing column uses the [4,096-token prefill sweep](results/2026-12-22-gfx1151-prefill-lengths.json)
-(`scripts/bench_prefill_lengths.py`), medians over the same four categories with
-one output token and the same per-model timing boundaries; its 512-token
+The Strix Halo prompt-processing table uses 4,096-token medians from the
+[prefill-length sweep](results/2026-12-22-gfx1151-prefill-lengths.md)
+([JSON](results/2026-12-22-gfx1151-prefill-lengths.json),
+`scripts/bench_prefill_lengths.py`), which maps 512/1,024/4,096 tokens for all
+10 models with the same timing boundaries as the release runs; its 512-token
 medians match the release rows within 2%.
 
 The separate [PARO MTP streaming result on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
