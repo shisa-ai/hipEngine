@@ -2,14 +2,18 @@
 
 The decision has stages, because its inputs arrive at different times:
 
-1. ``_generation_route_for_request`` records intent and the model plugin's plan.
-2. ``_resolve_realized_generation_route`` replans once the group width is known.
-3. ``_mtp_unavailable_route_fallback`` applies the breaker and operator rollback.
-4. ``_execution_route_for_static_intent`` and
-   ``_sampling_for_realized_generation_route`` say what the engine is sent.
+1. Request: ``_generation_route_for_request`` records intent and the model
+   plugin's plan.
+2. Queue: ``_DispatchRoute.group_key`` says which requests may share a call.
+3. Dispatch: ``_realized_group_dispatch`` replans at the actual group width, then
+   applies the breaker and operator rollback. Streams run the same two steps in
+   ``_prepared_stream_dispatch`` and recheck availability with
+   ``_available_dispatch`` when they leave the queue.
+4. Engine call: ``_DispatchRoute.engine_call`` returns the engine route and the
+   sampling it is sent, for buffered and streamed requests alike.
 
-The batcher owns queueing and grouping. It asks this module, and does not
-interpret a route decision itself.
+The batcher owns queueing and grouping. It asks these functions and never reads
+a route decision's fields itself.
 """
 
 from __future__ import annotations
@@ -809,6 +813,16 @@ class _MTPCircuitBreaker:
         if any(_mtp_counted_int(block.get("generated_draft_tokens")) for block in blocks):
             del self._failures[scope]
 
+    def call_failed(self, engine: Any, prompts: Sequence[PromptInput], exc: BaseException) -> None:
+        self.record_failure(self.scope(engine, prompts), exc)
+        self.attach(engine)
+
+    def call_succeeded(
+        self, engine: Any, prompts: Sequence[PromptInput], outputs: Sequence[Any],
+    ) -> None:
+        self.record_success(self.scope(engine, prompts), outputs)
+        self.attach(engine)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "state": (
@@ -1504,3 +1518,220 @@ def _generation_route_for_request(
     ):
         route = _SPECULATIVE_MTP_K0_ROUTE
     return route, plan
+
+
+@dataclass(frozen=True)
+class _DispatchRoute:
+    """A request's or group's current route, and what follows from it.
+
+    ``route`` is the reported route. ``decision`` explains it and may carry
+    static intent: permission for the resident owner to speculate even though
+    this group's prediction is autoregressive. ``engine_route`` accounts for it.
+    """
+
+    route: str
+    decision: Mapping[str, Any] | None = None
+
+    @property
+    def engine_route(self) -> str:
+        return _execution_route_for_static_intent(self.route, self.decision)
+
+    @property
+    def enters_mtp(self) -> bool:
+        return self.engine_route == _SPECULATIVE_MTP_BATCH_ROUTE
+
+    @property
+    def speculates(self) -> bool:
+        return self.engine_route in {
+            _SPECULATIVE_PROVIDER_ROUTE,
+            _SPECULATIVE_MTP_BATCH_ROUTE,
+            _SPECULATIVE_MTP_AUTO_ROUTE,
+        }
+
+    @property
+    def joins_ar_cohort(self) -> bool:
+        """Whether the ordinary autoregressive cohort may serve this request."""
+
+        return self.route == _SPECULATIVE_MTP_DEFAULT_ROUTE
+
+    @property
+    def plain_autoregressive(self) -> bool:
+        return self.joins_ar_cohort and not self.enters_mtp
+
+    @property
+    def launches_independently(self) -> bool:
+        """Whether a resident engine can run this beside other HTTP calls."""
+
+        return self.route in {
+            _SPECULATIVE_MTP_DEFAULT_ROUTE,
+            _SPECULATIVE_MTP_BATCH_ROUTE,
+            _SPECULATIVE_MTP_AUTO_ROUTE,
+            _SPECULATIVE_MTP_K0_ROUTE,
+        }
+
+    def settled(self, sampling: SamplingParams, *, group_rows: int, engine: Any) -> "_DispatchRoute":
+        """Put K0 without static intent on the ordinary autoregressive route.
+
+        No later stage can admit it to MTP, so it belongs in the resident
+        engine's concurrent cohort. K0 with static intent still enters the
+        provider and keeps its route.
+        """
+
+        if self.route != _SPECULATIVE_MTP_K0_ROUTE or self.enters_mtp:
+            return self
+        return _DispatchRoute(*_resolve_realized_generation_route(
+            self.route, group_rows=group_rows, sampling=sampling,
+            precomputed_decision=self.decision, engine=engine,
+        ))
+
+    def group_key(
+        self, prompts: Sequence[PromptInput], breaker: _MTPCircuitBreaker | None,
+    ) -> tuple[Any, ...]:
+        """What two queued requests must share for one dispatch to serve both."""
+
+        decision = self.decision or {}
+        # Availability and success/failure accounting use one scope per
+        # dispatch. A longer peer must not replace a shorter request's bucket.
+        # K0 without static intent never reaches the breaker, so splitting it
+        # by prompt length would only cost batching.
+        bucket = None
+        if breaker is not None and (
+            self.route in {_SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_MTP_AUTO_ROUTE}
+            or decision.get("static_intent_allowed")
+        ):
+            bucket = breaker.context_bucket(prompts)
+        return (
+            bucket,
+            decision.get("plan_fingerprint") or decision.get("policy_fingerprint"),
+            decision.get("static_intent_allowed"),
+            # MTP intent is attached once per group from the group's route
+            # decision, so a group must not mix intents: coalescing an
+            # explicit request with an automatic one would apply one row's
+            # intent to the other, either widening automatic policy onto a
+            # cell only the explicit request may form or withholding the
+            # explicit request's declared cell. The plan fingerprint cannot
+            # carry this, because it omits `request_mode`.
+            str(decision.get("request_mode") or ""),
+        )
+
+    def engine_call(
+        self,
+        sampling: SamplingParams,
+        *,
+        thinking_policy: str | None,
+        receipt: _MTPDispatch | None,
+    ) -> tuple[str, SamplingParams]:
+        """Return the engine route and sampling, and record what was enforced.
+
+        Buffered and streamed requests both cross this boundary. Admission has
+        already checked that the provider can enforce hard controls; a hint
+        policy relaxes the budget only on the MTP route. Generic providers
+        receive the original budget, even under hint.
+        """
+
+        route = self.engine_route
+        sampling = _sampling_for_realized_generation_route(sampling, self.decision)
+        sent = sampling
+        if route == _SPECULATIVE_MTP_BATCH_ROUTE:
+            sent = _mtp_dispatch_sampling(sampling, thinking_policy=thinking_policy)
+        if receipt is not None and route in {
+            _SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_PROVIDER_ROUTE,
+        }:
+            receipt.record(thinking_policy, sampling, sent)
+        return route, sent
+
+
+def _available_dispatch(
+    dispatch: _DispatchRoute,
+    *,
+    requested_route: str,
+    breaker: _MTPCircuitBreaker | None,
+    engine: Any,
+    prompts: Sequence[PromptInput],
+    sampling: SamplingParams,
+) -> _DispatchRoute:
+    """Apply the breaker and operator rollback as they stand now."""
+
+    return _DispatchRoute(*_mtp_unavailable_route_fallback(
+        dispatch.route,
+        requested_route=requested_route,
+        route_decision=dispatch.decision,
+        breaker=breaker,
+        engine=engine,
+        prompts=prompts,
+        group_rows=len(prompts),
+        output_horizon_tokens=int(sampling.max_tokens),
+    ))
+
+
+def _prepared_stream_dispatch(
+    planned: _DispatchRoute,
+    *,
+    breaker: _MTPCircuitBreaker | None,
+    engine: Any,
+    prompt: PromptInput,
+    sampling: SamplingParams,
+) -> _DispatchRoute:
+    """Resolve one stream before its headers.
+
+    Streaming reports the route in the done chunk instead of through the
+    batcher's batch shape, so an unavailable MTP route has to be resolved here
+    to be reported truthfully.
+    """
+
+    realized = _DispatchRoute(*_resolve_realized_generation_route(
+        planned.route, group_rows=1, sampling=sampling,
+        precomputed_decision=planned.decision, engine=engine,
+    ))
+    return _available_dispatch(
+        realized, requested_route=planned.route, breaker=breaker,
+        engine=engine, prompts=(prompt,), sampling=sampling,
+    )
+
+
+def _realized_group_dispatch(
+    planned: _DispatchRoute,
+    *,
+    request_plan: Mapping[str, Any] | None,
+    coalesced: bool,
+    breaker: _MTPCircuitBreaker | None,
+    engine: Any,
+    prompts: Sequence[PromptInput],
+    sampling: SamplingParams,
+) -> _DispatchRoute:
+    """Resolve a queued group at its actual width.
+
+    ``request_plan`` is the plugin plan a coalesced stream was prepared from;
+    its ``planned.decision`` is already the singleton result.
+    """
+
+    decision = planned.decision
+    coalesced_plan = False
+    if planned.route in {
+        _SPECULATIVE_MTP_BATCH_ROUTE,
+        _SPECULATIVE_MTP_AUTO_ROUTE,
+        _SPECULATIVE_MTP_K0_ROUTE,
+    }:
+        plan = request_plan or decision
+        realized = _realized_model_serving_plan(engine, prompts, sampling, plan)
+        coalesced_plan = coalesced and (plan or {}).get("plan_fingerprint") is not None
+        if coalesced_plan and (realized or {}).get("plan_fingerprint") is None:
+            # Never reuse a projected singleton receipt for a wider group.
+            decision = {
+                "admitted": False, "reason": "realized_mtp_plan_unavailable",
+                "request_mode": plan.get("request_mode"),
+            }
+        elif realized is not None:
+            decision = realized
+    realized_route = _DispatchRoute(*_resolve_realized_generation_route(
+        planned.route,
+        group_rows=len(prompts),
+        sampling=sampling,
+        precomputed_decision=decision,
+        engine=engine,
+        coalesced=coalesced_plan,
+    ))
+    return _available_dispatch(
+        realized_route, requested_route=planned.route, breaker=breaker,
+        engine=engine, prompts=prompts, sampling=sampling,
+    )

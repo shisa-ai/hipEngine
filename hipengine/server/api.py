@@ -198,25 +198,22 @@ from hipengine.server.mtp_accounting import (
 )
 from hipengine.server.speculation_routing import (
     _MTPCircuitBreaker,
+    _DispatchRoute,
     _MTPDispatch,
+    _available_dispatch,
+    _prepared_stream_dispatch,
+    _realized_group_dispatch,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
-    _SPECULATIVE_MTP_K0_ROUTE,
     _SPECULATIVE_MTP_THINKING_MODES,
     _SPECULATIVE_PROVIDER_ROUTE,
     _candidate_budget_resolution,
-    _execution_route_for_static_intent,
     _generation_route_for_request,
-    _mtp_dispatch_sampling,
-    _mtp_unavailable_route_fallback,
-    _realized_model_serving_plan,
     _request_speculative_mtp_enabled,
     _request_speculative_mtp_thinking,
     _request_speculative_provider_config,
     _resolve_realized_generation_route,
-    _sampling_for_realized_generation_route,
-    _static_eligibility_from_route_decision,
 )
 from hipengine.server.speculation_report import (
     _SPECULATIVE_MTP_SERVING_MODES,
@@ -2686,6 +2683,14 @@ class _QueuedGeneration:
     finished: bool = False
     producer_task: asyncio.Task[None] | None = None
 
+    @property
+    def dispatch(self) -> _DispatchRoute:
+        return _DispatchRoute(self.route, self.route_decision)
+
+    @dispatch.setter
+    def dispatch(self, value: _DispatchRoute) -> None:
+        self.route, self.route_decision = value.route, value.decision
+
 
 class _CompositeGenerationCancellationToken:
     """Cancellation view that trips only when every grouped request is gone.
@@ -2860,33 +2865,10 @@ class _GenerationBatcher:
         return limit is None or len(group) < limit
 
     def _group_key(self, item: _QueuedGeneration) -> tuple[str, tuple[Any, ...]]:
-        route = str(item.route)
-        decision = item.route_decision or {}
-        # Availability and success/failure accounting use one scope per
-        # dispatch. A longer peer must not replace a shorter request's bucket.
-        # K0 without static intent never reaches the breaker, so splitting it
-        # by prompt length would only cost batching.
-        breaker = self._mtp_circuit_breaker
-        bucket = None
-        if breaker is not None and (
-            route in {_SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_MTP_AUTO_ROUTE}
-            or decision.get("static_intent_allowed")
-        ):
-            bucket = breaker.context_bucket(item.prompts)
         return (
-            route,
+            str(item.route),
             (
-                bucket,
-                decision.get("plan_fingerprint") or decision.get("policy_fingerprint"),
-                decision.get("static_intent_allowed"),
-                # MTP intent is attached once per group from the group's route
-                # decision, so a group must not mix intents: coalescing an
-                # explicit request with an automatic one would apply one row's
-                # intent to the other, either widening automatic policy onto a
-                # cell only the explicit request may form or withholding the
-                # explicit request's declared cell. The plan fingerprint cannot
-                # carry this, because it omits `request_mode`.
-                str(decision.get("request_mode") or ""),
+                *item.dispatch.group_key(item.prompts, self._mtp_circuit_breaker),
                 _sampling_key(
                     item.sampling,
                     include_cancellation_token=False,
@@ -3149,7 +3131,10 @@ class _GenerationBatcher:
         engine = self._engine_factory()
         if first.stream_queue is None and _engine_supports_independent_generation(engine):
             for item in (first, *self._queue):
-                self._settle_autoregressive_route(item, engine)
+                if item.stream_queue is None:
+                    item.dispatch = item.dispatch.settled(
+                        item.sampling, group_rows=len(item.prompts), engine=engine,
+                    )
         if first.stream_queue is not None:
             if _engine_supports_controlled_streaming(engine):
                 active_limit = self._route_request_cap(first.route)
@@ -3174,12 +3159,7 @@ class _GenerationBatcher:
                 self._launch_controlled_stream(first, engine)
                 return
         elif (
-            str(first.route) in {
-                _SPECULATIVE_MTP_DEFAULT_ROUTE,
-                _SPECULATIVE_MTP_BATCH_ROUTE,
-                _SPECULATIVE_MTP_AUTO_ROUTE,
-                _SPECULATIVE_MTP_K0_ROUTE,
-            }
+            first.dispatch.launches_independently
             and _engine_supports_independent_generation(engine)
         ):
             active_limit = self._route_request_cap(first.route)
@@ -3211,7 +3191,7 @@ class _GenerationBatcher:
                     )
                 await asyncio.wait(active_tasks, return_when=asyncio.FIRST_COMPLETED)
                 return
-            if str(first.route) != _SPECULATIVE_MTP_DEFAULT_ROUTE:
+            if not first.dispatch.joins_ar_cohort:
                 # Each client keeps its sampling/control state. The resident
                 # service owns physical MTP grouping; waiting for a whole HTTP
                 # call here prevents other clients from ever reaching it.
@@ -3275,28 +3255,6 @@ class _GenerationBatcher:
         await self._run_group(group)
         if self._queue and self._batch_window_seconds > 0.0:
             await asyncio.sleep(self._batch_window_seconds)
-
-    @staticmethod
-    def _settle_autoregressive_route(item: _QueuedGeneration, engine: Any) -> None:
-        """Put a K0 request without static intent on the ordinary AR route.
-
-        No later stage can admit it to MTP, so it belongs in the resident
-        engine's concurrent AR cohort. K0 with static intent still enters the
-        provider and keeps its route. Streams settle during preparation.
-        """
-
-        if (
-            item.stream_queue is None
-            and item.route == _SPECULATIVE_MTP_K0_ROUTE
-            and _static_eligibility_from_route_decision(item.route_decision) is None
-        ):
-            item.route, item.route_decision = _resolve_realized_generation_route(
-                item.route,
-                group_rows=len(item.prompts),
-                sampling=item.sampling,
-                precomputed_decision=item.route_decision,
-                engine=engine,
-            )
 
     def _launch_controlled_stream(self, item: _QueuedGeneration, engine: Any) -> None:
         self._active_requests += 1
@@ -3448,15 +3406,9 @@ class _GenerationBatcher:
 
     def _resolve_stream_dispatch(self, item: _QueuedGeneration, engine: Any) -> None:
         # Availability can change while the prepared request waits in the queue.
-        item.route, item.route_decision = _mtp_unavailable_route_fallback(
-            item.route,
-            requested_route=item.route,
-            route_decision=item.route_decision,
-            breaker=self._mtp_circuit_breaker,
-            engine=engine,
-            prompts=item.prompts,
-            group_rows=len(item.prompts),
-            output_horizon_tokens=int(item.sampling.max_tokens),
+        item.dispatch = _available_dispatch(
+            item.dispatch, requested_route=item.route, breaker=self._mtp_circuit_breaker,
+            engine=engine, prompts=item.prompts, sampling=item.sampling,
         )
         if item.mtp_dispatch is not None:
             item.mtp_dispatch.stream_route = item.route
@@ -3517,62 +3469,25 @@ class _GenerationBatcher:
                 prompts.extend(item.prompts)
                 slices.append((item, start, len(prompts)))
             queue_group_id = f"queue-{uuid.uuid4().hex}"
-            requested_route = str(group[0].route)
+            planned = group[0].dispatch
+            receipt = group[0].mtp_dispatch
             group_sampling = self._sampling_for_group(group)
-            precomputed_decision = group[0].route_decision
-            coalesced_plan = False
-            if requested_route in {
-                _SPECULATIVE_MTP_BATCH_ROUTE,
-                _SPECULATIVE_MTP_AUTO_ROUTE,
-                _SPECULATIVE_MTP_K0_ROUTE,
-            }:
-                receipt = group[0].mtp_dispatch
-                plan = (receipt.stream_plan if receipt is not None else None) or precomputed_decision
-                realized = _realized_model_serving_plan(
-                    self._engine_factory(), tuple(prompts), group_sampling, plan,
-                )
-                coalesced_plan = len(group) > 1 and (plan or {}).get("plan_fingerprint") is not None
-                if coalesced_plan and (realized or {}).get("plan_fingerprint") is None:
-                    # Never reuse a projected singleton receipt for a wider group.
-                    precomputed_decision = {
-                        "admitted": False, "reason": "realized_mtp_plan_unavailable",
-                        "request_mode": plan.get("request_mode"),
-                    }
-                elif realized is not None:
-                    precomputed_decision = realized
-            route, route_decision = _resolve_realized_generation_route(
-                requested_route,
-                group_rows=len(prompts),
-                sampling=group_sampling,
-                precomputed_decision=precomputed_decision,
-                engine=self._engine_factory(),
-                coalesced=coalesced_plan,
-            )
-            breaker = self._mtp_circuit_breaker
-            route, route_decision = _mtp_unavailable_route_fallback(
-                route,
-                requested_route=requested_route,
-                route_decision=route_decision,
-                breaker=breaker,
+            dispatch = _realized_group_dispatch(
+                planned,
+                request_plan=receipt.stream_plan if receipt is not None else None,
+                coalesced=len(group) > 1,
+                breaker=self._mtp_circuit_breaker,
                 engine=self._engine_factory(),
                 prompts=tuple(prompts),
-                group_rows=len(prompts),
-                output_horizon_tokens=int(group_sampling.max_tokens),
+                sampling=group_sampling,
             )
-            route_cap = self._route_request_cap(requested_route)
-            group_sampling = _sampling_for_realized_generation_route(
-                group_sampling,
-                route_decision,
-            )
-            execution_route = _execution_route_for_static_intent(
-                route,
-                route_decision,
-            )
+            route, route_decision = dispatch.route, dispatch.decision
+            route_cap = self._route_request_cap(planned.route)
             try:
                 batch_result = await self._generate_prompts(
                     tuple(prompts),
                     group_sampling,
-                    route=execution_route,
+                    dispatch=dispatch,
                     thinking_policy=group[0].thinking_policy,
                 )
             except Exception as exc:
@@ -3582,10 +3497,7 @@ class _GenerationBatcher:
             outputs = batch_result.outputs
             # Plain AR and a request already rolled back to AR can share
             # execution, but only the latter owns a substitution reason.
-            shared_ar = (
-                requested_route == _SPECULATIVE_MTP_DEFAULT_ROUTE
-                and _static_eligibility_from_route_decision(precomputed_decision) is None
-            )
+            shared_ar = planned.plain_autoregressive
             for item_index, (item, start, end) in enumerate(slices):
                 item_outputs: Sequence[Any] = outputs[start:end]
                 item_decision = item.route_decision if shared_ar else route_decision
@@ -3640,63 +3552,25 @@ class _GenerationBatcher:
         prompts: tuple[PromptInput, ...],
         sampling: SamplingParams,
         *,
-        route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE,
+        dispatch: _DispatchRoute,
         thinking_policy: str | None = None,
     ) -> _QueuedBatchResult:
         engine = self._engine_factory()
-        mtp_dispatch = None
-        # _run_group resolves availability before dispatch and preserves the
-        # request's explicit/automatic intent in the response route decision.
-        if str(route) == _SPECULATIVE_MTP_BATCH_ROUTE:
+        receipt = _MTPDispatch()
+        route, sampling = dispatch.engine_call(
+            sampling, thinking_policy=thinking_policy, receipt=receipt,
+        )
+        if dispatch.enters_mtp:
             breaker = self._mtp_circuit_breaker
-            scope = None if breaker is None else breaker.scope(engine, prompts)
-            if breaker is not None and scope is not None and breaker.is_open(scope):
-                breaker.attach(engine)
-                raise OpenAIHTTPError(
-                    503,
-                    "speculative_mtp circuit breaker is open for this scope",
-                    error_type="service_unavailable",
-                    code="mtp_circuit_breaker_open",
-                    param="speculative_mtp",
-                    extra={
-                        "hipengine": {
-                            "speculative_mtp": {
-                                "decision_reason": "mtp_circuit_breaker_open",
-                                "circuit_breaker": breaker.snapshot(),
-                            }
-                        }
-                    },
-                )
-            # Admission has already checked whether this provider can enforce
-            # hard controls, and the dispatch helper keeps a hard request's
-            # enforcement while relaxing only an explicit hint policy.
-            mtp_sampling = _mtp_dispatch_sampling(
-                sampling,
-                thinking_policy=thinking_policy,
-            )
-            mtp_dispatch = _MTPDispatch()
-            mtp_dispatch.record(thinking_policy, sampling, mtp_sampling)
             try:
-                raw_outputs = await _generate_speculative_mtp_detailed(
-                    engine,
-                    prompts,
-                    mtp_sampling,
-                )
-            except (GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError):
-                raise
+                raw_outputs = await _generate_speculative_mtp_detailed(engine, prompts, sampling)
             except Exception as exc:
-                if breaker is not None and scope is not None:
-                    breaker.record_failure(scope, exc)
-                    breaker.attach(engine)
+                if breaker is not None:
+                    breaker.call_failed(engine, prompts, exc)
                 raise
-            else:
-                if breaker is not None and scope is not None:
-                    breaker.record_success(scope, raw_outputs)
-                    breaker.attach(engine)
-        elif str(route) == _SPECULATIVE_PROVIDER_ROUTE:
-            # Generic providers receive the original budget, even under hint.
-            mtp_dispatch = _MTPDispatch()
-            mtp_dispatch.record(thinking_policy, sampling, sampling)
+            if breaker is not None:
+                breaker.call_succeeded(engine, prompts, raw_outputs)
+        elif route == _SPECULATIVE_PROVIDER_ROUTE:
             raw_outputs = await _generate_speculative_detailed(engine, prompts, sampling)
         else:
             raw_outputs = await _generate_detailed(engine, prompts, sampling)
@@ -3707,7 +3581,7 @@ class _GenerationBatcher:
             )
         return _QueuedBatchResult(
             outputs=outputs,
-            mtp_dispatch=mtp_dispatch,
+            mtp_dispatch=receipt if receipt.controls is not None else None,
             scheduler_token_chunks=_backend_scheduler_token_chunks(engine),
             backend_groups=(
                 _backend_generation_group_shape(
@@ -3719,25 +3593,12 @@ class _GenerationBatcher:
 
     async def _stream_single(self, item: _QueuedGeneration, *, engine: Any | None = None) -> None:
         assert item.stream_queue is not None
-        route = _execution_route_for_static_intent(item.route, item.route_decision)
-        sampling = _sampling_for_realized_generation_route(
-            item.sampling,
-            item.route_decision,
+        route, sampling = item.dispatch.engine_call(
+            item.sampling, thinking_policy=item.thinking_policy, receipt=item.mtp_dispatch,
         )
-        if str(route) == _SPECULATIVE_MTP_BATCH_ROUTE:
-            # The same dispatch boundary the blocking path uses: the policy
-            # decides whether this route serves the request's own budget or its
-            # raw-argmax-exact form. Without this the two transports disagreed
-            # about a hint request's enforcement.
-            original = sampling
-            sampling = _mtp_dispatch_sampling(original, thinking_policy=item.thinking_policy)
-            if item.mtp_dispatch is not None:
-                item.mtp_dispatch.record(item.thinking_policy, original, sampling)
-        elif str(route) == _SPECULATIVE_PROVIDER_ROUTE and item.mtp_dispatch is not None:
-            item.mtp_dispatch.record(item.thinking_policy, sampling, sampling)
         if engine is None:
             engine = self._engine_factory()
-        breaker = self._mtp_circuit_breaker if route == _SPECULATIVE_MTP_BATCH_ROUTE else None
+        breaker = self._mtp_circuit_breaker if item.dispatch.enters_mtp else None
         accounted: Any = None
         try:
             async for chunk in _stream_engine_text(
@@ -3755,13 +3616,11 @@ class _GenerationBatcher:
             raise
         except Exception as exc:
             if breaker is not None:
-                breaker.record_failure(breaker.scope(engine, item.prompts), exc)
-                breaker.attach(engine)
+                breaker.call_failed(engine, item.prompts, exc)
             await _finish_stream_queued_generation(item, exception=exc)
             return
         if breaker is not None and accounted is not None:
-            breaker.record_success(breaker.scope(engine, item.prompts), (accounted,))
-            breaker.attach(engine)
+            breaker.call_succeeded(engine, item.prompts, (accounted,))
         await _finish_stream_queued_generation(item)
 
     async def _stream_many(self, item: _QueuedGeneration, engine: Any) -> None:
@@ -5941,16 +5800,9 @@ def create_app(
             # route commits several tokens per cycle exactly as the MTP route
             # does, so the direct autoregressive call cannot produce its
             # logprobs either.
-            speculative_logprobs = logprobs_requested and str(
-                _execution_route_for_static_intent(
-                    generation_route,
-                    generation_route_decision,
-                )
-            ) in {
-                _SPECULATIVE_PROVIDER_ROUTE,
-                _SPECULATIVE_MTP_BATCH_ROUTE,
-                _SPECULATIVE_MTP_AUTO_ROUTE,
-            }
+            speculative_logprobs = logprobs_requested and _DispatchRoute(
+                generation_route, generation_route_decision,
+            ).speculates
             if logprobs_requested and not speculative_logprobs:
                 await generation_batcher.after_startup_smoke()
                 raw_outputs = await _generate_detailed(engine, tuple(prompts), sampling)
@@ -6158,31 +6010,14 @@ def create_app(
                     )
                 )
                 mtp_dispatch.stream_plan = generation_route_decision
-                requested_generation_route = generation_route
-                generation_route, generation_route_decision = (
-                    _resolve_realized_generation_route(
-                        generation_route,
-                        group_rows=1,
-                        sampling=sampling,
-                        precomputed_decision=generation_route_decision,
-                        engine=engine,
-                    )
+                dispatch = _prepared_stream_dispatch(
+                    _DispatchRoute(generation_route, generation_route_decision),
+                    breaker=app.state.hipengine_mtp_circuit_breaker,
+                    engine=engine,
+                    prompt=generation_prompt,
+                    sampling=sampling,
                 )
-                # Streaming reports the route in the done chunk instead of
-                # through the batcher's batch shape, so an unavailable MTP
-                # route has to be resolved here to be reported truthfully.
-                generation_route, generation_route_decision = (
-                    _mtp_unavailable_route_fallback(
-                        generation_route,
-                        requested_route=requested_generation_route,
-                        route_decision=generation_route_decision,
-                        breaker=app.state.hipengine_mtp_circuit_breaker,
-                        engine=engine,
-                        prompts=(generation_prompt,),
-                        group_rows=1,
-                        output_horizon_tokens=int(sampling.max_tokens),
-                    )
-                )
+                generation_route, generation_route_decision = dispatch.route, dispatch.decision
                 await ensure_resident_context(
                     engine,
                     preparation_sampling(request),
