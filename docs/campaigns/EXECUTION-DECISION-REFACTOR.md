@@ -200,15 +200,19 @@ intact.** Never make a known defect the expected result of a migration.
 
 1. **Reproduce.** Name the violated contract and the independent oracle. Write
    a [failing regression test](../TESTING.md#2-red--green) and verify that it
-   fails for the intended reason on the affected route.
+   fails for the intended reason on the affected route. If no contract is
+   broken, it is not a `fix:`. Bring the behavior to the lead as a product
+   decision, as with the shared JSON instruction that lengthened Qwen4's output.
 2. **Fix the cause.** Make the smallest coherent correction, including any
    structural change needed to fix it properly. In 1A, pass the actual outcome
    from dispatch rather than copying the sampler's JSON exception into the
    formatter. Leave the wider consolidation for the refactor.
 3. **Validate and commit `fix:`.** Run the regression and affected suites.
    Exercise the production path through `hipengine serve` or
-   `hipengine.LLM.generate()` and confirm which route ran. Commit the fix,
-   regression test and any required contract updates together.
+   `hipengine.LLM.generate()` and confirm which route ran. If the fix slows
+   production beyond repeat-run variation, look for a cheaper one, then bring
+   the measured tradeoff to the lead before it becomes the default. Commit the
+   fix, regression test and any required contract updates together.
 4. **Establish the corrected baseline.** Pin the fix revision. Record the
    intended behavior change, the checks that now pass and the production cost
    under the same workload. Use that revision for the readiness review and
@@ -219,15 +223,22 @@ intact.** Never make a known defect the expected result of a migration.
    commits with their own speed and quality evidence.
 
 If the existing structure prevents isolation, first characterize the unaffected
-behavior and extract only what makes the defect testable. Commit that preparatory
-move separately, apply the readiness rules below, then return to the failing
-test. Do not use this exception to start the wider migration.
+behavior and extract only what makes the defect testable. A pure move is its own
+commit with the [lighter check](#regression-readiness-before-migration). Any
+other change the test needs belongs in the fix. Neither needs the step's
+go/no-go. Do not use this exception to start the wider migration.
+
+**If a defect cannot be fixed yet,** the lead may approve continuing. Commit its
+regression test as `xfail(strict=True)`, with the reason and the owner of the
+fix. The defect stays visible, is never the expected result, and the test fails
+as soon as the fix lands, so the marker gets removed. Exclude the affected
+behavior from the before/after comparison, and refresh the baseline after the fix.
 
 | Discovery during migration | Action |
 | --- | --- |
-| The same failure reproduces on the pre-migration revision | Pause the affected work. Fix it independently against that revision, refresh the baseline and rerun the affected checks before resuming. |
+| The same failure reproduces on the pre-migration revision | Pause the affected work. Fix it independently against that revision, refresh the baseline and rerun the affected checks before resuming. If it cannot be fixed yet, use the exception above. |
 | The migration introduced the failure | Repair or revert the responsible move. Keep the approved baseline and expectations unchanged. |
-| The defect is unrelated to the step | Record it for separate triage. Continue only where it cannot invalidate the comparison. |
+| The defect is unrelated to the step | Record it in the step's worklog entry for separate triage. Continue only where it cannot invalidate the comparison. |
 
 ## Regression readiness before migration
 
