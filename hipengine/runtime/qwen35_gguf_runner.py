@@ -13286,6 +13286,46 @@ def _gguf_gapped_slot_head_major_scratch(
     )
 
 
+def _packed_prefill_executor(
+    *,
+    slot_local_requested: bool,
+    retained_prefix: bool,
+    gapped: bool,
+    gapped_gather: bool,
+    direct_int8: bool,
+) -> tuple[bool, bool]:
+    """Choose slot-local or packed full attention for one prefill slab.
+
+    Returns ``(slot_local, keep_forced_aotriton)``. ``slot_local_requested`` is
+    the prompt-length decision. The two executors use different attention
+    kernels and output-row masks, so page placement must not switch between
+    them: a request's pages depend on what other requests left in the pool,
+    and its logits must not.
+    """
+
+    if retained_prefix:
+        # Restored prefixes own INT8 payload/scales, not an unwritten
+        # transient BF16 oracle. Slot-local retained spans handle both
+        # contiguous and gapped page tables without rebasing.
+        return True, False
+    if gapped and not gapped_gather:
+        # No gather: slot-local prefill cannot read a non-contiguous run. Use
+        # packed scratch and scatter through the scheduler-owned block table.
+        return False, False
+    if direct_int8:
+        # The c1 correctness route keeps one transient BF16 oracle but uses
+        # the scheduler's physical page table. Shifted rows therefore stay
+        # on native paged prefill: AOTriton consumes a raw contiguous base
+        # and cannot share the same pointer/table contract as the writer.
+        return True, False
+    # Contiguous and gather-capable gapped BF16 slabs follow the same decision.
+    # A gapped slot-local slot walks its real block table and gathers into the
+    # head-major buffers; a packed slab scatters through that table. The forced
+    # AOTriton slots survive either way: the engine loop slices long prompts
+    # into 256-row chunks, below the 512-token AOTriton threshold.
+    return bool(slot_local_requested), True
+
+
 def _gguf_gapped_slot_local_prefill_admitted(
     *,
     direct_int8_prefill: bool,
@@ -24912,36 +24952,16 @@ class Qwen35GGUFResidentSession:
                 contiguous_base_rows=device_kv_contiguous_base_rows,
             )
         )
-        if any(retained_prefix_slots):
-            # Restored prefixes own INT8 payload/scales, not an unwritten
-            # transient BF16 oracle. Slot-local retained spans handle both
-            # contiguous and gapped page tables without rebasing.
-            slot_local_full_prefill = True
+        slot_local_full_prefill, keep_forced_aotriton = _packed_prefill_executor(
+            slot_local_requested=slot_local_full_prefill,
+            retained_prefix=any(retained_prefix_slots),
+            gapped=device_kv_nonidentity_scatter,
+            gapped_gather=gapped_slot_local_gather,
+            direct_int8=direct_int8_prefill,
+        )
+        if not keep_forced_aotriton:
             force_aotriton_slots.clear()
-        elif device_kv_nonidentity_scatter and not gapped_slot_local_gather:
-            # Slot-local prefill cannot represent a shared prefix plus a
-            # non-contiguous COW suffix. Keep those sessions in packed scratch
-            # and scatter through their scheduler-owned block table below.
-            slot_local_full_prefill = False
-            force_aotriton_slots.clear()
-        elif device_kv_nonidentity_scatter and gapped_slot_local_gather:
-            # A gapped BF16 slot keeps the slot-local executor: its identity
-            # spans are swapped for the session's real chunk-local block
-            # table, the KV write and the head-major gather walk it, and
-            # AOTriton reads the gathered dense head-major buffers exactly
-            # as the contiguous route does. The forced AOTriton slots must
-            # survive here: the engine loop slices long prompts into 256-row
-            # chunks, below the 512-token AOTriton threshold, and contiguous
-            # slots cross it via ``aotriton_min_tokens=1``; clearing the force
-            # would strand every gapped chunk on the native kernel.
-            slot_local_full_prefill = True
-        elif direct_int8_prefill:
-            # The c1 correctness route keeps one transient BF16 oracle but uses
-            # the scheduler's physical page table. Shifted rows therefore stay
-            # on native paged prefill: AOTriton consumes a raw contiguous base
-            # and cannot share the same pointer/table contract as the writer.
-            slot_local_full_prefill = True
-            force_aotriton_slots.clear()
+        gapped_slot_local_gather = gapped_slot_local_gather and slot_local_full_prefill
         self.last_packed_prefill_plan["device_kv_nonidentity_scatter"] = bool(
             device_kv_nonidentity_scatter
         )
