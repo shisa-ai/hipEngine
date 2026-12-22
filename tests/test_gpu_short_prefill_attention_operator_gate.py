@@ -42,7 +42,7 @@ def _reference(query, keys, values, gate):
     return out / (1.0 + np.exp(-gate))
 
 
-@pytest.mark.parametrize("rows", [1, 7, 33, 120, 255, 257, 511, 1100])
+@pytest.mark.parametrize("rows", [1, 7, 33, 120, 255, 256, 257, 511, 1100, 4096])
 def test_short_prefill_owners_meet_the_float64_bound(rows, hip_test_target_arch):
     try:
         ctypes.CDLL("libamdhip64.so")
