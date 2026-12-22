@@ -82,6 +82,7 @@ def iter_solospec_cycle(
         verified = session.verify_target_block(
             [pending] + drafts,
             bulk_attention_mode="native",
+            row_lm_head=True,
             capture_linear_state_rows=True,
             defer_linear_state_commit=True,
         )

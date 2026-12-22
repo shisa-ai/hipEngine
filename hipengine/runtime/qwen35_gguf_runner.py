@@ -22125,6 +22125,7 @@ class Qwen35GGUFResidentSession:
         input_token_ids: list[int] | tuple[int, ...],
         *,
         bulk_attention_mode: str = "bulk",
+        row_lm_head: bool | None = None,
         use_wmma_prefill: bool | None = None,
         stream: int = 0,
         advance_state_only: bool = False,
@@ -22803,11 +22804,16 @@ class Qwen35GGUFResidentSession:
                 # rows 2-8: default to the batched lm-head path so the Q6_K t16
                 # rowtile GEMV reads the 417MB head once across all block rows
                 # (vs the per-row loop re-reading it per row). Bit-exact; the env
-                # flag can still force it for other row counts.
+                # flag can force it for other row counts, and an explicit
+                # row_lm_head choice overrides both defaults.
                 t_sample0 = time.perf_counter() if stage_timings is not None else 0.0
-                row_lm_head = _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
+                use_row_lm_head = (
+                    _gguf_verify_row_lm_head_enabled() or (2 <= rows <= 8)
+                    if row_lm_head is None
+                    else bool(row_lm_head)
+                )
                 direct_top1 = False
-                if row_lm_head:
+                if use_row_lm_head:
                     # The direct shortcut is c1-only; multirow heads need the
                     # BF16 mirror consumed by the rowtile/logits fallback.
                     direct_top1 = rows == 1 and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
@@ -22875,12 +22881,12 @@ class Qwen35GGUFResidentSession:
                         )
                 if not _enqueue_only:
                     runtime.device_synchronize()
-                    if not row_lm_head:
+                    if not use_row_lm_head:
                         copy_device_to_host(host_array_ptr(token_host), token_ids_buf, token_host.nbytes, runtime=runtime)
                 if (
                     not _enqueue_only
                     and capture_lm_head_logits
-                    and row_lm_head
+                    and use_row_lm_head
                     and not direct_top1
                     and self._verify_logits_buf is not None
                 ):

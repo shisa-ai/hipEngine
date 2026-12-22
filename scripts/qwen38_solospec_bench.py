@@ -306,11 +306,14 @@ def main() -> int:
     )
     ap.add_argument("--max-new-tokens", type=int, default=25)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--candidate-budget", type=int, default=32)
     ap.add_argument("--backend", default="hip_gfx1151")
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
     if args.reps < 1 or args.max_new_tokens < 2:
         ap.error("require reps >= 1 and max-new-tokens >= 2")
+    if args.candidate_budget < 2:
+        ap.error("require candidate-budget >= 2")
     if not Path(args.model).exists():
         ap.error(f"model not found: {args.model}")
     if not Path(args.adapter).is_dir():
@@ -329,6 +332,7 @@ def main() -> int:
         quant="gguf_q4_k_m",
         speculative_provider="solospec",
         draft_model=args.adapter,
+        speculative_candidate_budget=args.candidate_budget,
         max_sequence_length=4096,
         max_active_requests=1,
         prefix_cache="off",
@@ -426,7 +430,7 @@ def main() -> int:
                 for rep in range(args.reps)
             },
             "adapter": args.adapter,
-            "soloSpec_block_width": 32,
+            "soloSpec_block_width": args.candidate_budget,
             "exactness": "greedy token-ID parity against paired AR",
             "timing": "decode_ms from public telemetry; excludes prefill",
             "block_cost": "(draft + verify wall) / AR step time",

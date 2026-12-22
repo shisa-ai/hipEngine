@@ -379,6 +379,7 @@ def test_solospec_cycle_full_acceptance_commits_final_row():
             [10, 11, 12, 13, 14],
             {
                 "bulk_attention_mode": "native",
+                "row_lm_head": True,
                 "capture_linear_state_rows": True,
                 "defer_linear_state_commit": True,
             },
