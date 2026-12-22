@@ -10081,11 +10081,42 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             plan.speculative_request_ids
         )
 
+    def _target_replay_snapshot(self, row, tokens):
+        """Find a matching boundary beyond every page another lease can read."""
+        session = row.lease.session
+        allocation = getattr(session, "device_kv_allocation", None)
+        if allocation is None and getattr(row, "kv_allocation", None) is None:
+            return None
+        if allocation is not row.kv_allocation or self._kv_pool is None:
+            raise RuntimeError("SPECDEC2 target replay lost its KV lease")
+        blocks = allocation.block_ids
+        if len(tokens) > len(blocks) * 256:
+            raise RuntimeError("SPECDEC2 target replay exceeds its KV lease")
+        boundary = 0
+        for index, block in enumerate(blocks):
+            refs = self._kv_pool.refcount(block)
+            if refs < 1:
+                raise RuntimeError("SPECDEC2 target replay found an unowned page")
+            if refs > 1:
+                boundary = (index + 1) * 256
+        if not boundary:
+            return None
+        entry = self._prefix_state_snapshots.get(tokens[:boundary])
+        if (
+            boundary >= len(tokens)
+            or entry is None
+            or entry.snapshot.closed
+            or entry.snapshot.position != boundary
+            or entry.snapshot.block_ids != blocks[:boundary // 256]
+        ):
+            raise _qwen35_gguf_mtp2_module.SharedPrefixReplayUnavailable(
+                "no exact target snapshot before the private suffix"
+            )
+        return entry.snapshot
+
     def restore_speculative_target_request_ids(
         self,
         request_ids: Sequence[int],
-        *,
-        require_token_match: bool = True,
     ) -> bool:
         """Rebuild named target rows from scheduler-authoritative token history."""
 
@@ -10109,23 +10140,41 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             for row, tokens in zip(concrete, token_rows, strict=True)
         ):
             return False
+        # Plan the entire group before resetting any row. An original owner
+        # can lend pages long after admission, so reuse counters are insufficient.
+        snapshots = tuple(
+            self._target_replay_snapshot(row, tokens)
+            for row, tokens in zip(concrete, token_rows, strict=True)
+        )
         self._flush_rows(concrete)
         sessions = tuple(row.lease.session for row in concrete)
-        for session in sessions:
+        replay = []
+        for session, tokens, snapshot in zip(sessions, token_rows, snapshots, strict=True):
+            if snapshot is not None:
+                session.invalidate_device_kv_graphs()
             session.reset()
+            if snapshot is not None:
+                session.restore_replay_prefix(snapshot)
+                tokens = tokens[snapshot.position:]
+            replay.append(tokens)
         owner = self._packed_execution_owner(sessions[0])
         prefill_batch = getattr(owner, "prefill_batch_native", None)
         if not callable(prefill_batch):
             return False
         try:
             results = prefill_batch(
-                token_rows,
+                tuple(replay),
                 sessions=sessions,
                 full_prompt_lengths=[len(tokens) for tokens in token_rows],
                 return_logits=False,
                 return_hidden_seeds=False,
             )
         except NotImplementedError:
+            if any(snapshot is not None for snapshot in snapshots):
+                # Scalar prefill resets to zero and cannot preserve shared pages.
+                raise _qwen35_gguf_mtp2_module.SharedPrefixReplayUnavailable(
+                    "packed target replay refused the private suffix"
+                )
             # This rebuild runs after the cycle already published committed
             # tokens, so a shape refusal from the packed route must not end a
             # live stream with unsupported_parameter. Rebuild every row on the
@@ -10146,20 +10195,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise RuntimeError(
                 "SPECDEC2 postcommit target rebuild returned the wrong row count"
             )
-        for row, session, result in zip(
-            concrete,
-            sessions,
-            result_rows,
-            strict=True,
-        ):
-            if (
-                bool(require_token_match)
-                and not bool(getattr(row, "native_sampled", False))
-                and int(result.token_id) != int(row.slot.prev_token)
-            ):
-                raise RuntimeError(
-                    "SPECDEC2 postcommit target rebuild changed the canonical token"
-                )
+        # The scheduler owns canonical token history. A replay can sample a
+        # different token on a near tie, but it must not overwrite the committed
+        # token or stop a live stream; only structural invariants are fatal.
+        for row, session in zip(concrete, sessions, strict=True):
             if int(session.position) != int(row.slot.seq_position):
                 raise RuntimeError(
                     "SPECDEC2 postcommit target rebuild changed the canonical cursor"

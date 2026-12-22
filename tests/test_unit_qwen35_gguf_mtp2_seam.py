@@ -17,6 +17,7 @@ from hipengine.generation.qwen35_gguf_mtp2_registry import (
     register_gguf_mtp2_adapter,
     unregister_gguf_mtp2_adapter,
 )
+from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.models.qwen35 import Qwen35GGUFModel, Qwen35MoeGGUFModel
 import hipengine.generation.qwen35_gguf_mtp2 as mtp2_module
 from hipengine.generation.qwen35_gguf_mtp2 import (
@@ -2792,6 +2793,18 @@ def test_adapter_recovers_only_precommit_failure_with_canonical_target_cursors()
     rows[20].lease.session.position = 10
     assert adapter.recover_cycle_failure(plan, RuntimeError("late")) is False
 
+    from hipengine.core.hip import HipError
+
+    fault = HipError(719, "unspecified launch failure")
+    wrapped = RuntimeError("commit failed")
+    wrapped.__cause__ = fault
+    for cause in (fault, wrapped):
+        failure = _PhysicalTargetCommitError("device failure")
+        failure.__cause__ = cause
+        assert not adapter.recover_cycle_failure(plan, failure)
+        assert adapter.containment_evidence(plan, failure) is None
+    assert rebuilds == [plan]
+
 
 def test_model_runner_rebuilds_postcommit_targets_from_canonical_tokens() -> None:
     calls = []
@@ -2975,6 +2988,48 @@ def test_model_runner_postcommit_rebuild_stays_fail_closed_for_block_table_sessi
     assert calls == ["reset"]
 
 
+def test_adapter_recovers_postcommit_near_tie_token_mismatch_via_production_wrapper() -> None:
+    session = SimpleNamespace(position=5, reset=lambda: None)
+    row = SimpleNamespace(
+        request_id=7,
+        native_sampled=False,
+        prompt_ids=(1, 2),
+        slot=SimpleNamespace(
+            generated_ids=[101, 102],
+            prev_token=102,
+            seq_position=3,
+        ),
+        lease=SimpleNamespace(session=session),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    owner = SimpleNamespace(
+        prefill_batch_native=lambda prompts, **kwargs: (
+            setattr(session, "position", len(prompts[0]))
+            or SimpleNamespace(token_id=999)
+        ,),
+    )
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = {7: row}
+    runner._flush_rows = lambda rows: None
+    runner._packed_execution_owner = lambda selected: owner
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+
+    assert adapter.recover_cycle_failure(
+        plan,
+        _PhysicalTargetCommitError("selected target state may be committed"),
+    ) is True
+    assert row.slot.prev_token == 102
+    assert session.position == row.slot.seq_position == 3
+    assert row.mtp2_recoverable_failures == 1
+    assert row.mtp2_failure_reasons == [
+        "postcommit_target_rebuild_ar_fallback",
+        "_PhysicalTargetCommitError:selected target state may be committed",
+    ]
+
+
 @pytest.mark.parametrize("sampled", [False, True])
 def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampled) -> None:
     session = SimpleNamespace(position=5, reset=lambda: None)
@@ -3000,12 +3055,401 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
     runner._flush_rows = lambda rows: None
     runner._packed_execution_owner = lambda selected: owner
 
-    assert runner.restore_speculative_target_request_ids(
-        (7,),
-        require_token_match=sampled,
-    ) is True
+    assert runner.restore_speculative_target_request_ids((7,)) is True
     assert row.slot.prev_token == 102
     assert session.position == row.slot.seq_position == 3
+
+
+@pytest.mark.parametrize("structural", ["row_count", "cursor"])
+def test_adapter_reports_structural_rebuild_exception_as_fatal(structural) -> None:
+    session = SimpleNamespace(position=5, reset=lambda: None)
+    row = SimpleNamespace(
+        request_id=7,
+        native_sampled=False,
+        prompt_ids=(1, 2),
+        slot=SimpleNamespace(
+            generated_ids=[101, 102],
+            prev_token=102,
+            seq_position=3,
+        ),
+        lease=SimpleNamespace(session=session),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+
+    def prefill_batch_native(prompts, **kwargs):
+        if structural == "row_count":
+            session.position = len(prompts[0])
+            return (SimpleNamespace(token_id=102), SimpleNamespace(token_id=102))
+        session.position = len(prompts[0]) + 1
+        return (SimpleNamespace(token_id=102),)
+
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = {7: row}
+    runner._flush_rows = lambda rows: None
+    runner._packed_execution_owner = lambda selected: SimpleNamespace(
+        prefill_batch_native=prefill_batch_native,
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+    error = _PhysicalTargetCommitError("selected target state may be committed")
+
+    assert adapter.recover_cycle_failure(plan, error) is False
+    assert adapter.containment_evidence(plan, error) is None
+    assert error.retire_ids == ()
+    assert row.mtp2_recoverable_failures == 0
+    assert row.mtp2_failure_reasons[0] == "postcommit_failure_fatal"
+    detail = row.mtp2_failure_reasons[1]
+    assert "_PhysicalTargetCommitError:selected target state may be committed" in detail
+    assert (
+        "wrong row count" in detail
+        if structural == "row_count"
+        else "changed the canonical cursor" in detail
+    )
+
+
+_RECOVERY_PAGE_TOKENS = 256
+
+
+class _RecoveryPageSpySession:
+    """Session spy that records which pool pages a prefill/replay writes."""
+
+    def __init__(self, slot_id: int, *, next_token: int) -> None:
+        self.slot_id = int(slot_id)
+        self.next_token = int(next_token)
+        self.position = 0
+        self.device_kv_allocation = None
+        self.allocation = None
+        self.pool = None
+        self.row = None
+        self.writes: list[tuple[int, int, int, int]] = []
+        self.prefill_calls: list[tuple[tuple[int, ...], int, int]] = []
+        self.reset_calls = 0
+
+    def bind_device_kv_allocation(self, pool, allocation) -> None:
+        self.pool = pool
+        self.allocation = allocation
+        self.device_kv_allocation = allocation
+
+    def unbind_device_kv_allocation(self):
+        allocation = self.device_kv_allocation
+        self.device_kv_allocation = None
+        self.allocation = None
+        self.pool = None
+        return allocation
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.position = 0
+
+    def invalidate_device_kv_graphs(self):
+        return 0
+
+    def restore_replay_prefix(self, snapshot):
+        assert self.position == 0
+        assert self.device_kv_allocation.block_ids[:1] == snapshot.block_ids
+        self.position = snapshot.position
+
+    def _current_allocation(self):
+        allocation = self.device_kv_allocation
+        if allocation is None:
+            allocation = self.allocation
+        if allocation is None and self.row is not None:
+            allocation = getattr(self.row, "kv_allocation", None)
+        return allocation
+
+    def _record_writes(self, tokens: tuple[int, ...]) -> None:
+        allocation = self._current_allocation()
+        start = int(self.position)
+        end = start + len(tokens)
+        if allocation is not None and end > start:
+            block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
+            first_page = start // _RECOVERY_PAGE_TOKENS
+            last_page = (end - 1) // _RECOVERY_PAGE_TOKENS
+            for page in range(first_page, last_page + 1):
+                if page < len(block_ids):
+                    page_start = max(start, page * _RECOVERY_PAGE_TOKENS)
+                    page_end = min(end, (page + 1) * _RECOVERY_PAGE_TOKENS)
+                    self.writes.append(
+                        (self.slot_id, block_ids[page], page_start, page_end)
+                    )
+        self.position = end
+
+    def prefill(self, tokens, *, return_logits=False):
+        del return_logits
+        token_tuple = tuple(int(token) for token in tokens)
+        self.prefill_calls.append(
+            (token_tuple, int(self.position), int(self.position) + len(token_tuple))
+        )
+        self._record_writes(token_tuple)
+        return SimpleNamespace(token_id=self.next_token)
+
+    def prefill_batch_native(self, prompts, *, sessions, **kwargs):
+        del kwargs
+        results = []
+        for prompt, session in zip(prompts, sessions, strict=True):
+            token_tuple = tuple(int(token) for token in prompt)
+            session.prefill_calls.append(
+                (
+                    token_tuple,
+                    int(session.position),
+                    int(session.position) + len(token_tuple),
+                )
+            )
+            session._record_writes(token_tuple)
+            results.append(SimpleNamespace(token_id=session.next_token))
+        return tuple(results)
+
+
+def _make_recovery_pool() -> DeviceChunkedKVPool:
+    return DeviceChunkedKVPool(
+        page_bytes=4096,
+        initial_pages=4,
+        low_water_pages=4,
+        high_water_pages=8,
+        chunk_pages=4,
+        idle_grace_seconds=0.0,
+        allocate_chunk=lambda start, pages: {
+            "ptr": 0x20000000 + int(start) * 4096,
+            "pages": int(pages),
+        },
+        free_chunk=lambda backing: None,
+        page_pointer=lambda backing, local_page: (
+            int(backing["ptr"]) + int(local_page) * 4096
+        ),
+    )
+
+
+def _recovery_runner_and_adapter(rows):
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = rows
+    runner._kv_pool = rows[10].lease.session.pool
+    runner._prefix_state_snapshots = {}
+    runner._flush_rows = lambda selected: None
+    runner._packed_execution_owner = lambda session: session
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    return runner, adapter
+
+
+def _recovery_row(
+    request_id: int,
+    *,
+    prompt_ids: tuple[int, ...],
+    generated_ids: list[int],
+    prev_token: int,
+    seq_position: int,
+    session: _RecoveryPageSpySession,
+    allocation,
+    prefix_reused_tokens: int = 0,
+) -> SimpleNamespace:
+    row = SimpleNamespace(
+        request_id=int(request_id),
+        native_sampled=False,
+        prompt_ids=prompt_ids,
+        slot=SimpleNamespace(
+            generated_ids=list(generated_ids),
+            prev_token=int(prev_token),
+            seq_position=int(seq_position),
+        ),
+        lease=SimpleNamespace(session=session),
+        kv_allocation=allocation,
+        prefix_reused_tokens=int(prefix_reused_tokens),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    session.row = row
+    return row
+
+
+@pytest.mark.parametrize("boundary", ["exact", "missing", "mismatched", "closed", "refused"])
+def test_physical_commit_recovery_does_not_replay_into_shared_prefix_pages(boundary) -> None:
+    """Physical recovery must not replay full history into a shared page.
+
+    Row 10 is the original owner of the shared prefix page. Row 20 borrows that
+    page, and the pool also retains it, so the page is held by a live peer
+    borrower and a retained cache reference. Recovery may rebuild or refuse,
+    but it must not write the shared page.
+    """
+    prefix = tuple(range(1, _RECOVERY_PAGE_TOKENS + 1))
+    pool = _make_recovery_pool()
+    sessions: tuple[_RecoveryPageSpySession, ...] = ()
+    retained_blocks: list[tuple[int, ...]] = []
+    try:
+        owner_allocation = pool.allocate(10, 2)
+        peer_allocation = pool.admit_with_shared_prefix(
+            20,
+            owner_allocation.block_ids[:1],
+            suffix_pages=1,
+        )
+        shared_page = int(owner_allocation.block_ids[0])
+        assert peer_allocation.reused_block_ids == (shared_page,)
+        assert peer_allocation.allocated_block_ids == (2,)
+        assert pool.refcount(shared_page) == 2
+        pool.retain_blocks((shared_page,))
+        retained_blocks.append((shared_page,))
+        assert pool.refcount(shared_page) == 3
+
+        sessions = (
+            _RecoveryPageSpySession(10, next_token=102),
+            _RecoveryPageSpySession(20, next_token=202),
+        )
+        sessions[0].bind_device_kv_allocation(pool, owner_allocation)
+        sessions[1].bind_device_kv_allocation(pool, peer_allocation)
+        rows = {
+            10: _recovery_row(
+                10,
+                prompt_ids=prefix,
+                generated_ids=[101, 102],
+                prev_token=102,
+                seq_position=257,
+                session=sessions[0],
+                allocation=owner_allocation,
+            ),
+            20: _recovery_row(
+                20,
+                prompt_ids=(*prefix, 901),
+                generated_ids=[201, 202],
+                prev_token=202,
+                seq_position=258,
+                session=sessions[1],
+                allocation=peer_allocation,
+                prefix_reused_tokens=_RECOVERY_PAGE_TOKENS,
+            ),
+        }
+        shared_blocks = {
+            block_id
+            for block_id in {*owner_allocation.block_ids, *peer_allocation.block_ids}
+            if pool.refcount(block_id) > 1
+        }
+        assert shared_blocks == {shared_page}
+
+        runner, adapter = _recovery_runner_and_adapter(rows)
+        if boundary != "missing":
+            snapshot = SimpleNamespace(
+                closed=boundary == "closed", position=256,
+                block_ids=(99,) if boundary == "mismatched" else (shared_page,),
+            )
+            runner._prefix_state_snapshots[prefix] = SimpleNamespace(snapshot=snapshot)
+        plan = SimpleNamespace(speculative_request_ids=(10, 20))
+        error = _PhysicalTargetCommitError("selected target state may be committed")
+        error.target_ids = plan.speculative_request_ids
+        if boundary == "refused":
+            def refuse(*args, **kwargs):
+                raise NotImplementedError("packed suffix unavailable")
+
+            sessions[0].prefill_batch_native = refuse
+        recovered = adapter.recover_cycle_failure(plan, error)
+
+        writes = [*sessions[0].writes, *sessions[1].writes]
+        shared_writes = [write for write in writes if write[1] in shared_blocks]
+        assert shared_writes == [], (
+            "physical commit recovery replayed into shared prefix pages: "
+            f"{shared_writes}"
+        )
+        assert pool.refcount(shared_page) == 3
+        assert recovered is (boundary == "exact")
+        assert all(row.mtp2_failure_reasons for row in rows.values())
+        if not recovered:
+            assert all(session.reset_calls == int(boundary == "refused") for session in sessions)
+            assert adapter.containment_evidence(plan, error) == ("partial", (10, 20))
+            runner._resolved_mtp2_adapter = lambda: adapter
+            runner._execution_speculative_plan = plan
+            runner._shared_runner = SimpleNamespace()
+            claim = dict(phase="speculative_cycle", request_ids=(10, 20, 30), work_kind="verify_chain")
+            assert runner.contain_execution_failure(error, **claim) is None
+            syncs = []
+            runtime = SimpleNamespace(device_synchronize=lambda: syncs.append(True))
+            for session in sessions:
+                session.runtime = runtime
+            failure = runner.contain_execution_failure(error, **claim)
+            assert failure.request_ids == (10, 20) and failure.mutation == "partial"
+            assert syncs == [True]
+        else:
+            assert writes == [(10, 1, 256, 257), (20, 2, 256, 258)]
+            assert all(
+                int(row.lease.session.position) == int(row.slot.seq_position)
+                for row in rows.values()
+            )
+    finally:
+        for session in sessions:
+            if session.device_kv_allocation is not None:
+                session.unbind_device_kv_allocation()
+        for block_ids in retained_blocks:
+            pool.release_blocks(block_ids)
+        for request_id in tuple(pool.allocations):
+            pool.release(request_id)
+        pool.close()
+
+
+def test_physical_commit_recovery_private_control_rebuilds_owned_pages() -> None:
+    """The same physical recovery path recovers when every page is private."""
+    prefix = tuple(range(1, _RECOVERY_PAGE_TOKENS + 1))
+    pool = _make_recovery_pool()
+    sessions: tuple[_RecoveryPageSpySession, ...] = ()
+    try:
+        owner_allocation = pool.allocate(10, 2)
+        peer_allocation = pool.allocate(20, 2)
+        assert set(owner_allocation.block_ids).isdisjoint(peer_allocation.block_ids)
+
+        sessions = (
+            _RecoveryPageSpySession(10, next_token=102),
+            _RecoveryPageSpySession(20, next_token=202),
+        )
+        sessions[0].bind_device_kv_allocation(pool, owner_allocation)
+        sessions[1].bind_device_kv_allocation(pool, peer_allocation)
+        rows = {
+            10: _recovery_row(
+                10,
+                prompt_ids=prefix,
+                generated_ids=[101, 102],
+                prev_token=102,
+                seq_position=257,
+                session=sessions[0],
+                allocation=owner_allocation,
+            ),
+            20: _recovery_row(
+                20,
+                prompt_ids=(*prefix, 901),
+                generated_ids=[201, 202],
+                prev_token=202,
+                seq_position=258,
+                session=sessions[1],
+                allocation=peer_allocation,
+            ),
+        }
+
+        _runner, adapter = _recovery_runner_and_adapter(rows)
+        plan = SimpleNamespace(speculative_request_ids=(10, 20))
+        assert adapter.recover_cycle_failure(
+            plan,
+            _PhysicalTargetCommitError("selected target state may be committed"),
+        ) is True
+        assert all(row.mtp2_recoverable_failures == 1 for row in rows.values())
+        assert all(
+            "_PhysicalTargetCommitError:selected target state may be committed"
+            in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+        assert all(
+            int(row.lease.session.position) == int(row.slot.seq_position)
+            for row in rows.values()
+        )
+        writes = [*sessions[0].writes, *sessions[1].writes]
+        assert writes, "private control recovery should rebuild its owned pages"
+        allocations_by_slot = {10: owner_allocation, 20: peer_allocation}
+        assert all(
+            block_id in set(allocations_by_slot[slot].block_ids)
+            for slot, block_id, _start, _end in writes
+        )
+    finally:
+        for session in sessions:
+            if session.device_kv_allocation is not None:
+                session.unbind_device_kv_allocation()
+        for request_id in tuple(pool.allocations):
+            pool.release(request_id)
+        pool.close()
 
 
 @pytest.mark.parametrize(

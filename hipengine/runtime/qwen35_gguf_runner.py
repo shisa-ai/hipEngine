@@ -16419,6 +16419,16 @@ class Qwen35GGUFResidentSession:
     ) -> int:
         """Restore an exact historical hybrid boundary beside shared KV pages."""
 
+        return self._restore_prefix_snapshot(snapshot, stream=stream, admission=True)
+
+    def restore_replay_prefix(self, snapshot: Qwen35GGUFPrefixStateSnapshot) -> int:
+        """Restore a live lease, including an original owner that later lent pages."""
+
+        return self._restore_prefix_snapshot(snapshot, stream=0, admission=False)
+
+    def _restore_prefix_snapshot(
+        self, snapshot: Qwen35GGUFPrefixStateSnapshot, *, stream: int, admission: bool,
+    ) -> int:
         if snapshot.closed:
             raise RuntimeError("GGUF prefix state snapshot is closed")
         if self.scratch is None:
@@ -16444,7 +16454,7 @@ class Qwen35GGUFResidentSession:
         allocation = self._device_kv_allocation
         if allocation is None:
             raise RuntimeError("GGUF prefix snapshot clone requires bound device KV")
-        if (
+        if admission and (
             tuple(int(block_id) for block_id in allocation.reused_block_ids)
             != snapshot.block_ids
         ):

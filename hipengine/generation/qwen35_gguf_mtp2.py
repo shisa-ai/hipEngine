@@ -12,7 +12,7 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipMemcpyKind
+from hipengine.core.hip import HipError, HipMemcpyKind
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -399,6 +399,23 @@ class _C1ShadowAdapterState:
 
 class _PhysicalTargetCommitError(RuntimeError):
     """Target state may be committed; AR fallback requires canonical rebuild."""
+
+    target_ids: tuple[int, ...] = ()
+    retire_ids: tuple[int, ...] = ()
+
+    def permits_replay(self) -> bool:
+        cause = self.__cause__
+        seen = set()
+        while cause is not None and id(cause) not in seen:
+            if not isinstance(cause, Exception) or isinstance(cause, HipError):
+                return False
+            seen.add(id(cause))
+            cause = cause.__cause__
+        return True
+
+
+class SharedPrefixReplayUnavailable(RuntimeError):
+    """The target group cannot replay without rewriting a shared page."""
 
 
 def _row_eos_token_id(row: Any, tokenizer: Any = None) -> int | None:
@@ -5654,10 +5671,12 @@ class Qwen35GGUFMTP2Adapter:
                     time.perf_counter() - provider_update_started
                 )
             except BaseException as error:
-                raise _PhysicalTargetCommitError(
+                failure = _PhysicalTargetCommitError(
                     "physical target selected commit path failed: "
                     f"{type(error).__name__}:{error}"
-                ) from error
+                )
+                failure.target_ids = ids
+                raise failure from error
         else:
             assert batch is not None
             target_top1 = [0] * batch.rows
@@ -6434,7 +6453,31 @@ class Qwen35GGUFMTP2Adapter:
                 "restore_speculative_target_rows",
                 None,
             )
-            if not callable(rebuild) or not bool(rebuild(plan)):
+            try:
+                restored = error.permits_replay() and callable(rebuild) and bool(rebuild(plan))
+            except SharedPrefixReplayUnavailable:
+                # Only the physical executor can attest to the target group.
+                # The runner must still prove device completion before retirement.
+                if error.target_ids == tuple(plan.speculative_request_ids):
+                    error.retire_ids = error.target_ids
+                    for row in rows:
+                        row.mtp2_failure_reasons.extend(("shared_prefix_replay_unavailable", reason))
+                    return False
+                restored = False
+            except Exception as rebuild_error:
+                # Structural rebuild failures and device errors stay fatal via
+                # the engine path, but never escape recovery or claim retirable
+                # rows without the executor's shared-prefix attestation.
+                rebuild_reason = f"{type(rebuild_error).__name__}:{rebuild_error}"
+                for row in rows:
+                    row.mtp2_failure_reasons.extend(
+                        (
+                            "postcommit_failure_fatal",
+                            f"{reason}; rebuild={rebuild_reason}",
+                        )
+                    )
+                return False
+            if not restored:
                 for row in rows:
                     row.mtp2_failure_reasons.extend(
                         ("postcommit_failure_fatal", reason)
@@ -6496,12 +6539,14 @@ class Qwen35GGUFMTP2Adapter:
         commit before the failure, ``("partial", rows)`` when no commit was
         recorded but rows cannot be proven canonical (their device cursor moved
         past the slot record, or their lease is unreachable), and ``None`` when
-        the mutation window stays unresolved: a ``_PhysicalTargetCommitError``
-        may or may not have landed its physical commit, and a cycle whose rows
-        are all canonical is recovery's business, not containment's.
+        the mutation window stays unresolved. A physical commit is retirable
+        only when the executor identified the exact group and shared-prefix
+        replay was unavailable. Canonical rows are recovery's responsibility.
         """
 
         if isinstance(error, _PhysicalTargetCommitError):
+            if error.retire_ids and error.retire_ids == tuple(plan.speculative_request_ids):
+                return "partial", error.retire_ids
             return None
         committed = self._committed_request_ids(plan)
         retirable: list[int] = []

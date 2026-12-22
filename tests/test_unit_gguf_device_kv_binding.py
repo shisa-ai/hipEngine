@@ -821,6 +821,90 @@ def test_gguf_prefix_state_snapshot_outlives_source_session_and_restores_boundar
         destination.clone_prefix_state_from_snapshot(snapshot)
 
 
+def test_prefix_snapshot_replay_restore_accepts_original_owner_allocation(
+    monkeypatch,
+) -> None:
+    """Replay recovery restores an original owner whose allocation reused no pages."""
+    runtime = _FakeRuntime()
+    shared_runner = object()
+    shared_backing = object()
+
+    def make_session(*, state_base: int, allocation) -> gguf_runner.Qwen35GGUFResidentSession:
+        session = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
+        session.runtime = runtime
+        session.runner = shared_runner
+        session.scratch = SimpleNamespace(
+            max_positions=1024,
+            layer_conv_states=(DeviceBuffer(state_base, 64), None),
+            layer_recurrent_states=(DeviceBuffer(state_base + 0x200, 128), None),
+            position_host=np.zeros((1,), dtype=np.int64),
+            context_host=np.ones((1,), dtype=np.int64),
+            position_buf=DeviceBuffer(state_base + 0x800, 8),
+            context_buf=DeviceBuffer(state_base + 0x900, 8),
+        )
+        session.kv_storage_dtype = DType.BF16
+        session.kv_storage_layout = "uniform"
+        session._device_kv_allocation = allocation
+        session._device_kv_pool = object()
+        session._packed_decode_state_dirty = False
+        session._runtime_state_library = object()
+        session._position = 0
+        session._hidden_seed_fp32_populated = True
+        session._last_pre_output_norm_hidden = np.ones((1, 1), dtype=np.float32)
+        session._last_layer_output_hidden = {0: np.ones((1, 1), dtype=np.float32)}
+        return session
+
+    source = make_session(
+        state_base=0x1000,
+        allocation=SimpleNamespace(
+            block_ids=(8, 9),
+            backing=shared_backing,
+            reused_block_ids=(),
+        ),
+    )
+    destination_allocation = SimpleNamespace(
+        block_ids=(8, 10),
+        backing=shared_backing,
+        reused_block_ids=(),
+    )
+    destination = make_session(
+        state_base=0x5000,
+        allocation=destination_allocation,
+    )
+    source._position = 256
+    source.scratch.position_host[0] = 256
+    source.scratch.context_host[0] = 257
+    position_calls: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(
+        gguf_runner,
+        "set_decode_position_i64",
+        lambda position_ptr, context_ptr, position, *, stream, **kwargs: position_calls.append(
+            (int(position_ptr), int(context_ptr), int(position), int(stream))
+        ),
+    )
+
+    snapshot = source.capture_prefix_state_snapshot()
+    assert snapshot.block_ids == (8,)
+    assert destination_allocation.reused_block_ids == ()
+    try:
+        copied_bytes = destination.restore_replay_prefix(snapshot)
+        assert copied_bytes == 192
+        assert destination.position == 256
+        assert destination.scratch.position_host.tolist() == [256]
+        assert destination.scratch.context_host.tolist() == [257]
+        assert position_calls == [(0x5800, 0x5900, 256, 0)]
+        assert runtime.memcpy_async_calls[-2:] == [
+            (0x5000, 0x9000, 64, gguf_runner.HipMemcpyKind.DEVICE_TO_DEVICE, 0),
+            (0x5200, 0xA000, 128, gguf_runner.HipMemcpyKind.DEVICE_TO_DEVICE, 0),
+        ]
+        assert runtime.device_synchronize_calls == 2
+        assert not destination._hidden_seed_fp32_populated
+        assert destination._last_pre_output_norm_hidden is None
+        assert destination._last_layer_output_hidden == {}
+    finally:
+        snapshot.close()
+
+
 def test_backing_arena_identity_accepts_a_rebuilt_vmm_backing() -> None:
     """VMM growth rebuilds the backing object but keeps the same owners."""
 
