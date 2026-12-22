@@ -6201,6 +6201,9 @@ def create_app(
                             include_batch_metadata=True,
                             route=mtp_smoke_route,
                             route_decision=mtp_smoke_route_decision,
+                            thinking_policy=_request_speculative_mtp_thinking(
+                                config, mtp_smoke_request, engine=engine
+                            ),
                         )
                     except Exception as exc:
                         mtp_smoke_s = time.perf_counter() - mtp_smoke_started

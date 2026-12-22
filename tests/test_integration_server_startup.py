@@ -39,6 +39,7 @@ from hipengine.generation import (
     PreparedPromptInput,
     TokenLogprob,
 )
+from hipengine.chat.reasoning import ReasoningControlSpec
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_MAX_BATCH_ROWS
 from hipengine.generation.sampling import (
     NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES,
@@ -666,6 +667,84 @@ def test_startup_warms_the_speculative_mtp_route_after_ready() -> None:
     prompts, sampling = fake.mtp_calls[0]
     assert sampling.max_tokens == 8
     assert prompts[0].count("one two three four") == 32
+
+
+class _DefaultOnReasoningTemplate:
+    """Minimal protocol target whose template opens reasoning by default."""
+
+    supports_thinking_budget = True
+
+    def reasoning_control_spec(self) -> ReasoningControlSpec:
+        return ReasoningControlSpec(
+            native_levels=(),
+            supports_off=True,
+            default_enabled=True,
+        )
+
+
+class _StartupMTPPolicyFakeLLM(SpeculativeMTPFakeLLM):
+    """Speculative fake with a default-on template and provider capabilities."""
+
+    def __init__(self, *, verifier_capabilities: Mapping[str, Any]) -> None:
+        super().__init__(token_map={_THINKING_CLOSE_MARKER: [42, 43]})
+        self._text_generator = _DefaultOnReasoningTemplate()
+        self.speculative_capabilities = dict(verifier_capabilities)
+        self.speculative_mtp_verifier_capabilities = dict(verifier_capabilities)
+
+
+@pytest.mark.parametrize(
+    ("verifier_capabilities", "expected_cap", "expected_close", "expected_soft"),
+    [
+        (
+            {
+                "processed_target_verification": True,
+                "supported_sampling_fields": ["thinking_budget"],
+            },
+            2,
+            (42, 43),
+            2,
+        ),
+        ({}, None, (), 0),
+    ],
+    ids=["verifying-hard", "non-verifying-hint"],
+)
+def test_startup_mtp_smoke_dispatches_the_resolved_thinking_policy(
+    verifier_capabilities,
+    expected_cap,
+    expected_close,
+    expected_soft,
+) -> None:
+    """The startup smoke dispatches the thinking policy admission resolved.
+
+    A default-on template gives the smoke request a real host thinking budget
+    (cap 2 and two close tokens within the eight-token smoke). A provider that
+    verifies the budget resolves ``auto`` to ``hard``, so the smoke must keep
+    that budget; a non-verifying provider resolves ``hint`` and relaxes it.
+    """
+
+    fake = _StartupMTPPolicyFakeLLM(verifier_capabilities=verifier_capabilities)
+    config = ServerConfig(
+        model="fake-path",
+        served_model_name="fake-model",
+        speculative_mtp_serving="opt_in",
+        speculative_mtp_thinking="auto",
+        max_active_requests=4,
+    )
+    app = create_app(config, llm=fake)
+
+    with TestClient(app) as client:
+        body = _wait_for_startup_checks(client)
+
+    check = body["startup"]["checks"]["mtp_smoke"]
+    assert check["status"] == "passed"
+    assert check["route"] == "speculative_mtp"
+    assert check["realized_route"] == "speculative_mtp"
+    assert len(fake.mtp_calls) == 1
+    _prompts, dispatched = fake.mtp_calls[0]
+    assert dispatched.max_tokens == 8
+    assert dispatched.thinking_hard_token_cap == expected_cap
+    assert dispatched.thinking_close_token_ids == expected_close
+    assert dispatched.thinking_soft_close_window == expected_soft
 
 
 def test_startup_skips_the_mtp_warmup_when_the_route_is_off() -> None:
