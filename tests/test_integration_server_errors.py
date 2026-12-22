@@ -1119,6 +1119,29 @@ def test_capabilities_advertised_unsupported_fields_are_rejected_before_generati
     assert fake.calls == []
 
 
+@pytest.mark.parametrize('chat', [False, True])
+def test_resident_refusal_after_stream_start_keeps_operator_guidance(chat):
+    class RefusingLLM(FakeLLM):
+        def stream_detailed(self, prompt, sampling_params):
+            raise ResidentPreparationError('resident capacity must be within 1..2 for max_sequence_length=262144')
+
+    fake = RefusingLLM()
+    app = create_app(ServerConfig(model='fake', served_model_name='fake-model', eager_load=False), llm=fake)
+    body = dict(model='fake-model', max_tokens=4, stream=True)
+    if chat:
+        body['messages'] = [dict(role='user', content='hi')]
+    else:
+        body['prompt'] = 'hi'
+    path = '/v1/chat/completions' if chat else '/v1/completions'
+    response = TestClient(app).post(path, json=body)
+    assert response.status_code == 200 and response.text.endswith('data: [DONE]\n\n')
+    error = _sse_payloads(response.text)[-1]['error']
+    assert error['code'] == 'resident_prepare_failed'
+    assert error['hipengine']['status_code'] == 503
+    assert '--max-active-requests' in error['hipengine']['guidance']
+    assert app.state.hipengine_server_metrics.request_failed_total == 1
+
+
 def test_resident_prepare_refusal_returns_a_structured_remedy() -> None:
     """An operator-level refusal must not surface as an opaque 500.
 

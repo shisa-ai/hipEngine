@@ -7322,7 +7322,8 @@ def create_app(
             )
             yield "data: [DONE]\n\n"
             return
-        except OpenAIHTTPError as exc:
+        except (OpenAIHTTPError, ResidentPreparationError) as error:
+            exc = _resident_prepare_http_error(error) if isinstance(error, ResidentPreparationError) else error
             _record_openai_error(app.state.hipengine_server_metrics, exc)
             _log_stream_failure(
                 "POST /v1/completions stream",
@@ -10326,7 +10327,8 @@ def create_app(
             )
             yield "data: [DONE]\n\n"
             return
-        except OpenAIHTTPError as exc:
+        except (OpenAIHTTPError, ResidentPreparationError) as error:
+            exc = _resident_prepare_http_error(error) if isinstance(error, ResidentPreparationError) else error
             _record_openai_error(app.state.hipengine_server_metrics, exc)
             _log_stream_failure(
                 "POST /v1/chat/completions stream",
