@@ -12408,16 +12408,48 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._refresh_prefix_cache(row)
             if tail:
                 tail_start = time.perf_counter()
-                for index, token_id in enumerate(tail):
-                    result = session.step(
-                        int(token_id),
-                        return_logits=index == len(tail) - 1,
+                # A later hit on this prompt prefills the same tail as a packed
+                # suffix. Use that call here too, so a miss and a hit return the
+                # same logits; decode steps round differently and are slower.
+                prefill_tail = (
+                    getattr(
+                        self._packed_execution_owner(session),
+                        "prefill_batch_native",
+                        None,
                     )
+                    if _gguf_prefix_batched_suffix_chunk_eligible(tail)
+                    else None
+                )
+                if callable(prefill_tail):
+                    results = prefill_tail(
+                        [tail],
+                        sessions=[session],
+                        full_prompt_lengths=[len(row.prompt_ids)],
+                        return_logits=True,
+                        return_hidden_seeds=False,
+                        sample_output=True,
+                    )
+                    result_list = [] if results is None else list(results)
+                    if len(result_list) != 1 or result_list[0] is None:
+                        raise RuntimeError(
+                            "processed-argmax packed tail prefill returned no result"
+                        )
+                    result = result_list[0]
+                    native_compact_prefill = True
+                    tail_route = "packed_tail"
+                else:
+                    for index, token_id in enumerate(tail):
+                        result = session.step(
+                            int(token_id),
+                            return_logits=index == len(tail) - 1,
+                        )
+                    native_compact_prefill = False
+                    tail_route = "c1_tail"
                 self._route_counts[
-                    "processed_argmax_private_c1_tail_chunks"
+                    f"processed_argmax_private_{tail_route}_chunks"
                 ] += 1
                 self._route_counts[
-                    "processed_argmax_private_c1_tail_tokens"
+                    f"processed_argmax_private_{tail_route}_tokens"
                 ] += len(tail)
                 row.prefill_ms += _timing_ms_since(tail_start)
                 row.prefill_chunk_count += 1
