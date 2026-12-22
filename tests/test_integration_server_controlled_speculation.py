@@ -232,6 +232,8 @@ def test_structured_chat_controls_execute_mtp(monkeypatch, spelling, stream, tem
             assert json.loads(''.join(m.get('content') or '' for m in messages)) == {'x': 7}
             assert choice['finish_reason'] == 'stop'
         if kind == 'hard_thinking':
+            assert extra['speculative_mtp']['thinking_policy'] == 'hard'
+            assert extra['speculative_mtp']['thinking_controls'] == 'hard_controls_preserved'
             assert ''.join(m.get('reasoning_content') or '' for m in messages) == 'ab'
             details = extra['finish_details']
             assert details['reasoning_tokens'] <= 3

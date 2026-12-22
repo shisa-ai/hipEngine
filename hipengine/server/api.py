@@ -4571,6 +4571,9 @@ class _GenerationBatcher:
                 if breaker is not None:
                     breaker.attach(engine)
         elif str(route) == _SPECULATIVE_PROVIDER_ROUTE:
+            # Generic providers receive the original budget, even under hint.
+            mtp_dispatch = _MTPDispatch()
+            mtp_dispatch.record(thinking_policy, sampling, sampling)
             raw_outputs = await _generate_speculative_detailed(engine, prompts, sampling)
         else:
             raw_outputs = await _generate_detailed(engine, prompts, sampling)
@@ -4607,6 +4610,8 @@ class _GenerationBatcher:
             sampling = _mtp_dispatch_sampling(original, thinking_policy=item.thinking_policy)
             if item.mtp_dispatch is not None:
                 item.mtp_dispatch.record(item.thinking_policy, original, sampling)
+        elif str(route) == _SPECULATIVE_PROVIDER_ROUTE and item.mtp_dispatch is not None:
+            item.mtp_dispatch.record(item.thinking_policy, sampling, sampling)
         try:
             async for chunk in _stream_engine_text(
                 self._engine_factory() if engine is None else engine,
