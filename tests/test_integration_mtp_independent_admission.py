@@ -9,44 +9,78 @@ from hipengine.server.api import _GenerationBatcher
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
 
 
+class ResidentEngine(SpeculativeMTPFakeLLM):
+    supports_independent_generation = True
+    server_mtp_batch_max_active_requests = 4
+
+    def __init__(self):
+        super().__init__()
+        self.first_started = threading.Event()
+        self.second_started = threading.Event()
+        self.release_first = threading.Event()
+
+    def submit_independent_batches_detailed(self, batches):
+        raise AssertionError("MTP clients must not enter the AR cohort API")
+
+    def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+        if prompts == ("slow",):
+            self.first_started.set()
+            assert self.release_first.wait(5)
+        else:
+            self.second_started.set()
+        return super().generate_speculative_mtp_detailed(prompts, sampling_params)
+
+
+async def _overlap(slow_request, fast_request, *, window=0):
+    engine = ResidentEngine()
+    batcher = _GenerationBatcher(engine_factory=lambda: engine, batch_window_seconds=window, max_active_requests=4)
+    slow = asyncio.create_task(batcher.submit(("slow",), route="speculative_mtp", **slow_request))
+    fast = None
+    try:
+        assert await asyncio.to_thread(engine.first_started.wait, 2)
+        fast = asyncio.create_task(batcher.submit(("fast",), route="speculative_mtp", **fast_request))
+        assert await asyncio.to_thread(engine.second_started.wait, 1), "MTP admission waited for the first request to finish"
+        fast_result = await asyncio.wait_for(fast, 1)
+        assert not slow.done()
+        engine.release_first.set()
+        slow_result = await asyncio.wait_for(slow, 2)
+        assert engine.calls == []
+        return engine, slow_result, fast_result
+    finally:
+        engine.release_first.set()
+        await asyncio.gather(*(task for task in (slow, fast) if task is not None), return_exceptions=True)
+        await batcher.shutdown(grace_seconds=1)
+
+
 @pytest.mark.parametrize("batch_window_seconds", [0, 0.01])
 def test_mtp_clients_with_different_seeds_can_overlap_without_ar_submission(batch_window_seconds):
-    class ResidentEngine(SpeculativeMTPFakeLLM):
-        supports_independent_generation = True
-        server_mtp_batch_max_active_requests = 4
+    _, slow, fast = asyncio.run(_overlap(
+        dict(sampling=SamplingParams(max_tokens=4, seed=1)),
+        dict(sampling=SamplingParams(max_tokens=4, seed=2)),
+        window=batch_window_seconds,
+    ))
+    assert fast == ["mtp:fast"]
+    assert slow == ["mtp:slow"]
 
-        def __init__(self):
-            super().__init__()
-            self.first_started = threading.Event()
-            self.second_started = threading.Event()
-            self.release_first = threading.Event()
 
-        def submit_independent_batches_detailed(self, batches):
-            raise AssertionError("MTP clients must not enter the AR cohort API")
+@pytest.mark.parametrize("slow_policy,fast_policy", [("hard", "hint"), ("hint", "hard")])
+def test_mtp_clients_keep_own_dispatch_when_fast_finishes_first(slow_policy, fast_policy):
+    def request(policy):
+        params = SamplingParams(max_tokens=4, temperature=0, seed=1,
+                                thinking_close_token_ids=(7,), thinking_hard_token_cap=8)
+        return dict(sampling=params, thinking_policy=policy, include_batch_metadata=True)
 
-        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
-            if prompts == ("slow",):
-                self.first_started.set()
-                assert self.release_first.wait(5)
-            else:
-                self.second_started.set()
-            return super().generate_speculative_mtp_detailed(prompts, sampling_params)
-
-    async def run():
-        engine = ResidentEngine()
-        batcher = _GenerationBatcher(engine_factory=lambda: engine, batch_window_seconds=batch_window_seconds, max_active_requests=4)
-        slow = asyncio.create_task(batcher.submit(("slow",), SamplingParams(max_tokens=4, seed=1), route="speculative_mtp"))
-        fast = None
-        try:
-            assert await asyncio.to_thread(engine.first_started.wait, 2)
-            fast = asyncio.create_task(batcher.submit(("fast",), SamplingParams(max_tokens=4, seed=2), route="speculative_mtp"))
-            assert await asyncio.to_thread(engine.second_started.wait, 1), "MTP admission waited for the first request to finish"
-            assert await asyncio.wait_for(fast, 1) == ["mtp:fast"]
-            assert not slow.done()
-            assert engine.calls == []
-        finally:
-            engine.release_first.set()
-            await asyncio.gather(*(task for task in (slow, fast) if task is not None), return_exceptions=True)
-            await batcher.shutdown(grace_seconds=1)
-
-    asyncio.run(run())
+    engine, slow, fast = asyncio.run(_overlap(request(slow_policy), request(fast_policy)))
+    assert len(engine.mtp_calls) == 2
+    dispatched = {prompt: params for (prompt,), params in engine.mtp_calls}
+    assert slow.mtp_dispatch is not fast.mtp_dispatch
+    for prompt, policy, result in (("slow", slow_policy, slow), ("fast", fast_policy, fast)):
+        assert result.outputs == [f"mtp:{prompt}"]
+        assert result.mtp_dispatch.policy == policy
+        sent = dispatched[prompt]
+        if policy == "hard":
+            assert sent.thinking_hard_token_cap == 8 and sent.thinking_close_token_ids == (7,)
+            assert result.mtp_dispatch.controls == "hard_controls_preserved"
+        else:
+            assert sent.thinking_hard_token_cap is None and sent.thinking_close_token_ids == ()
+            assert result.mtp_dispatch.controls == "prompt_hint_only"
