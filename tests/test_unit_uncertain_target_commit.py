@@ -14,6 +14,8 @@ import pytest
 
 import hipengine.runtime.qwen35_gguf_mtp as mtp_module
 from hipengine.core.hip import HipError
+from hipengine.core.hipblaslt import HipblasLtError
+from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.generation.qwen35_gguf_moe_mtp2 import Qwen35GGUFMoEMTP2Adapter
 from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 from hipengine.runtime.gguf_native_spec_cycle import _report_uncertain_commit
@@ -107,6 +109,42 @@ def test_moe_published_and_unplaced_failures_keep_their_verdicts():
     adapter, _row = _adapter(Qwen35GGUFMoEMTP2Adapter)
     assert adapter.recover_cycle_failure(PLAN, RuntimeError("early")) is True
     assert adapter.containment_evidence(PLAN, RuntimeError("early")) is None
+
+
+def _faults():
+    launch = HipError(719, "launch")
+    matmul = HipblasLtError(6, "matmul")
+    wrapped = RuntimeError("cleanup")
+    wrapped.__context__ = launch
+    return (launch, matmul, wrapped, ExceptionGroup("undo", [matmul]),
+            _uncertain(launch, restored=True), KeyboardInterrupt())
+
+
+@pytest.mark.parametrize("cls", ADAPTERS)
+@pytest.mark.parametrize("error", _faults())
+def test_fault_precludes_fallback_and_retirement_even_with_matching_cursors(cls, error):
+    adapter, row = _adapter(cls)
+    assert not adapter.recover_cycle_failure(PLAN, error)
+    assert row.mtp2_recoverable_failures == 0
+    for committed in ((), (7,)):
+        adapter, _ = _adapter(cls, position=11, committed=committed)
+        assert adapter.containment_evidence(PLAN, error) is None
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode", "speculative_cycle"])
+@pytest.mark.parametrize("error", _faults())
+def test_runner_rejects_fault_before_claiming_rows(phase, error):
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._execution_stepped_request_ids = {7}
+    runner._execution_step_request_id = 7
+    runner._execution_speculative_plan = PLAN
+    runner._resolved_mtp2_adapter = lambda: SimpleNamespace(
+        containment_evidence=lambda *_: ("partial", (7,))
+    )
+    runner._quiesce_after_execution_failure = lambda _: True
+    assert runner.contain_execution_failure(
+        error, phase=phase, request_ids=(7,), work_kind=phase,
+    ) is None
 
 
 class _Journal:

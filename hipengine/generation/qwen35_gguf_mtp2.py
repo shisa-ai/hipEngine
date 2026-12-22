@@ -6667,6 +6667,9 @@ class Qwen35GGUFMTP2Adapter:
                     ("postcommit_target_rebuild_ar_fallback", reason)
                 )
             return True
+        # A matching cursor only proves row position, not device health.
+        if _has_device_fault(error):
+            return False
         committed = self._committed_request_ids(plan)
         if committed:
             # A row of this cycle already published its committed tokens and
@@ -6753,6 +6756,8 @@ class Qwen35GGUFMTP2Adapter:
         Canonical rows are recovery's responsibility.
         """
 
+        if _has_device_fault(error):
+            return None
         physical = _physical_commit_failure(error)
         if physical is not None:
             if physical.retire_ids and physical.retire_ids == tuple(plan.speculative_request_ids):
@@ -6761,8 +6766,6 @@ class Qwen35GGUFMTP2Adapter:
         committed = self._committed_request_ids(plan)
         uncertain = _uncertain_target_commit(error)
         pending = self._pending_provider_restore(plan)
-        if (uncertain or pending) and _has_device_fault(error):
-            return None
         retirable: list[int] = []
         for request_id in plan.speculative_request_ids:
             rid = int(request_id)

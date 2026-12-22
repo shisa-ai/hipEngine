@@ -1273,6 +1273,8 @@ class Qwen35GGUFMoEMTP2Adapter:
         plan: SpecRequestPlan,
         error: BaseException,
     ) -> bool:
+        if _has_device_fault(error):
+            return False
         if isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
             # A sampled request the cycle cannot serve, or a draft-KV write that
             # would leave its allocation, fails loudly rather than silently
@@ -1335,12 +1337,12 @@ class Qwen35GGUFMoEMTP2Adapter:
         stays fatal.
         """
 
+        if _has_device_fault(error):
+            return None
         if not isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
             committed = self._committed_request_ids(plan)
             if committed:
                 return "committed", committed
-            if _has_device_fault(error):
-                return None
             planned = tuple(int(value) for value in plan.speculative_request_ids)
             if _uncertain_target_commit(error) or not all(
                 self._cursor_canonical(self.owner._row(rid)) for rid in planned

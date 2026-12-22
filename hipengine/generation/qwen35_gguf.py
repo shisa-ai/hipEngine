@@ -10581,7 +10581,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """
 
         rows = tuple(int(request_id) for request_id in request_ids)
-        if not rows:
+        if not rows or _qwen35_gguf_mtp2_module._has_device_fault(error):
             return None
         if str(phase) not in {"prefill", "decode"}:
             return self._contain_speculative_execution_failure(
@@ -10590,8 +10590,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 request_ids=rows,
                 work_kind=work_kind,
             )
-        if isinstance(error, HipError):
-            return None
         stepped = {
             request_id
             for request_id in rows
@@ -10654,8 +10652,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """Claim a failed speculative cycle the resolved adapter can scope."""
 
         if str(phase) not in {"speculative_prepare", "speculative_cycle"}:
-            return None
-        if isinstance(error, HipError):
             return None
         plan = self._execution_speculative_plan
         if plan is None:
