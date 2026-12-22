@@ -553,6 +553,32 @@ def _gguf_prefix_batched_suffix_chunk_eligible(chunk: tuple[int, ...]) -> bool:
     return len(chunk) >= 2
 
 
+def _gguf_whole_prompt_segments(
+    session: Any, tokens: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...]:
+    """Cut a whole-prompt prefill to the backend's row cap for this geometry.
+
+    Logprobs, structured-output and sampled requests prefill the uncached prompt
+    at once. Geometries without a cap keep the single call.
+    """
+
+    runner = getattr(session, "runner", None)
+    backend = getattr(runner, "backend", None)
+    geometry = getattr(getattr(runner, "weights", None), "geometry", None)
+    if not isinstance(backend, str) or geometry is None:
+        return (tokens,)
+    caps = backend_package_capability(
+        backend, "GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS", {}
+    )
+    width = int(caps.get(geometry, 0)) or max(1, len(tokens))
+    starts = list(range(0, len(tokens), width)) or [0]
+    if len(starts) > 1 and len(tokens) - starts[-1] == 1:
+        starts[-1] -= 1  # packed prefill needs two rows
+    return tuple(
+        tokens[at:end] for at, end in zip(starts, [*starts[1:], len(tokens)])
+    )
+
+
 def _gguf_prefix_suffix_segments(
     session_position: int,
     prompt_length: int,
@@ -12080,23 +12106,39 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             native_logits_kwargs = (
                 {"require_logits": True} if row.native_sampler else {}
             )
-            streaming_kwargs = (
-                {
+            def streaming_kwargs(at: int, last: bool) -> dict[str, Any]:
+                if not streaming:
+                    return {}
+                return {
                     "target_hidden_chunk_sinks": streaming_sinks,
                     "target_hidden_request_ids": (row.request_id,),
-                    "target_hidden_chunk_starts": (0,),
+                    "target_hidden_chunk_starts": (at,),
+                    "finish_target_hidden_sinks": last,
                 }
-                if streaming
-                else {}
+
+            *leading, final_segment = _gguf_whole_prompt_segments(
+                lease.session, tuple(row.prompt_ids)
             )
             try:
+                at = 0
+                for segment in leading:
+                    prefill_batch(
+                        [segment],
+                        sessions=[lease.session],
+                        full_prompt_lengths=[len(row.prompt_ids)],
+                        return_logits=False,
+                        return_hidden_seeds=False,
+                        sample_output=False,
+                        **streaming_kwargs(at, False),
+                    )
+                    at += len(segment)
                 results = prefill_batch(
-                    [row.prompt_ids],
+                    [final_segment],
                     sessions=[lease.session],
                     full_prompt_lengths=[len(row.prompt_ids)],
                     return_logits=not row.native_sampler,
                     return_hidden_seeds=False,
-                    **streaming_kwargs,
+                    **streaming_kwargs(at, True),
                     **native_logits_kwargs,
                 )
             except Exception:
@@ -12200,22 +12242,26 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             session_abs_start = int(session.position)
             chunk_start = session_abs_start - int(row.prefix_reused_tokens)
             snapshot_target = None
-            snapshot_boundary = 0
             # Always cut at the boundary, even when the kernel could capture it
             # inside one wide chunk: a later hit prefills only the tail, and the
             # same tail call here keeps a miss and a hit on the same logits.
-            segments = _gguf_prefix_suffix_segments(
-                session_abs_start, len(row.prompt_ids), chunk
-            )
-            if callable(prefill_batch):
-                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
-                    row, chunk_abs_start=session_abs_start, chunk=segments[0]
+            segments = tuple(
+                piece
+                for part in _gguf_prefix_suffix_segments(
+                    session_abs_start, len(row.prompt_ids), chunk
                 )
+                for piece in _gguf_whole_prompt_segments(session, part)
+            )
             try:
                 if not callable(prefill_batch):
                     raise RuntimeError("MTP processed prefill requires packed hidden sinks")
                 for index, segment in enumerate(segments):
                     want_output = bool(final_chunk and index == len(segments) - 1)
+                    snapshot_target, snapshot_boundary = (
+                        self._begin_in_kernel_prefix_snapshot(
+                            row, chunk_abs_start=int(session.position), chunk=segment
+                        )
+                    )
                     results = prefill_batch(
                         [segment], sessions=[session],
                         full_prompt_lengths=[len(row.prompt_ids)],
@@ -12234,7 +12280,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                             row, boundary=snapshot_boundary, snapshot=snapshot
                         )
                     else:
-                        self._refresh_prefix_cache(row)
+                        self._refresh_prefix_cache_at_prompt_boundary(row, lease)
                     if want_output:
                         result_list = [] if results is None else list(results)
                         if len(result_list) != 1 or getattr(result_list[0], "logits", None) is None:
@@ -12385,16 +12431,18 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     raise RuntimeError(
                         "processed-argmax radix prefill requires block-table-aware prefill"
                     )
-                sample_kwargs = {} if not tail else {"sample_output": False}
+                segments = _gguf_whole_prompt_segments(session, aligned_prompt)
                 try:
-                    results = prefill_batch(
-                        [aligned_prompt],
-                        sessions=[session],
-                        full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=not tail,
-                        return_hidden_seeds=False,
-                        **sample_kwargs,
-                    )
+                    for index, segment in enumerate(segments):
+                        want_output = not tail and index == len(segments) - 1
+                        results = prefill_batch(
+                            [segment],
+                            sessions=[session],
+                            full_prompt_lengths=[len(row.prompt_ids)],
+                            return_logits=want_output,
+                            return_hidden_seeds=False,
+                            **({} if want_output else {"sample_output": False}),
+                        )
                 except NotImplementedError as exc:
                     raise RuntimeError(
                         "processed-argmax radix prefill does not support private prefill"

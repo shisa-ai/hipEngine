@@ -5,18 +5,26 @@ from types import SimpleNamespace
 
 import pytest
 
+import hipengine.generation.qwen35_gguf as gguf_generation
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.generation.sampling import SamplingMode
 
 
-def _run(monkeypatch, prompt, reused, sink=None):
+def _run(monkeypatch, prompt, reused, sink=None, width=0):
     """Return the prefill/step calls that cover ``prompt`` past ``reused``."""
 
     calls, finishes = [], []
+    monkeypatch.setattr(
+        gguf_generation, "backend_package_capability",
+        lambda backend, name, default=None: (
+            {"test-geometry": width} if name == "GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS"
+            else default))
     boundary = len(prompt) // 256 * 256
 
     class Session:
         position = reused
+        runner = SimpleNamespace(
+            backend="hip_gfx1151", weights=SimpleNamespace(geometry="test-geometry"))
 
         def prefill_batch_native(self, prompts, **kwargs):
             calls.append(("packed", tuple(prompts[0]), kwargs.get("return_logits")))
@@ -85,6 +93,18 @@ def test_draft_sink_miss_tail_uses_the_same_call_as_a_hit(monkeypatch, length) -
     hit, _ = _run(monkeypatch, prompt, boundary, sink)
     assert hit == [("packed", prompt[boundary:], True)]
     assert miss == [("packed", prompt[:boundary], False), *hit]
+
+
+@pytest.mark.parametrize("sink", [None, object()])
+@pytest.mark.parametrize("width,length", [(256, 1006), (256, 420), (512, 1400), (1024, 1006)])
+def test_miss_is_cut_to_the_row_cap(monkeypatch, sink, width, length) -> None:
+    prompt = tuple(range(length))
+    boundary = length // 256 * 256
+    miss, _ = _run(monkeypatch, prompt, 0, sink, width)
+    assert [len(tokens) for _, tokens, _ in miss] == [
+        *[min(width, boundary - at) for at in range(0, boundary, width)], length - boundary]
+    assert tuple(token for _, tokens, _ in miss for token in tokens) == prompt
+    assert [logits for *_, logits in miss] == [False] * (len(miss) - 1) + [True]
 
 
 def test_one_token_tail_steps_on_both_paths(monkeypatch) -> None:

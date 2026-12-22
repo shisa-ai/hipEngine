@@ -72,3 +72,58 @@ def test_native_prefill_samples_from_logits_owner_and_commits_to_slot(
     assert row.full_vocab_logits_d2h is False
     assert row.logits_d2h_bytes == 0
     assert runner._route_counts["native_sampler_row_launches"] == 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("cap,length,widths", [
+    (0, 2019, [2019]), (1024, 1024, [1024]), (1024, 2019, [1024, 995]),
+    (1024, 2049, [1024, 1023, 2]),
+])
+def test_sampled_prefill_is_cut_to_the_row_cap(monkeypatch, native, cap, length, widths):
+    monkeypatch.setattr(gguf, "backend_package_capability", lambda backend, name, default=None: (
+        {"geometry": cap} if name == "GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS" else default))
+    calls, finished = [], []
+    sink = object()
+
+    class Stop(Exception):
+        pass
+
+    class Session:
+        position = 0
+        runner = SimpleNamespace(
+            backend="hip_gfx1151", weights=SimpleNamespace(geometry="geometry"))
+
+        def prefill_batch_native(self, prompts, **kwargs):
+            calls.append((prompts[0], kwargs))
+            return [SimpleNamespace(token_id=0, logits=None)]
+
+    session = Session()
+    row = SimpleNamespace(
+        slot=None, request_id=1, prompt_ids=tuple(range(length)), native_sampler=native,
+        mtp2_candidate_budget=1, prefill_ms=0.0, prefill_chunk_count=0,
+        lease=SimpleNamespace(session=session))
+    runner = gguf.Qwen35GGUFResidentModelRunner.__new__(gguf.Qwen35GGUFResidentModelRunner)
+    runner._resident_batch_owner = None
+    monkeypatch.setattr(runner, "_prepare_sampled_prefill", lambda row: (None, None), raising=False)
+    monkeypatch.setattr(runner, "_packed_execution_owner", lambda s: s, raising=False)
+    monkeypatch.setattr(
+        runner, "_begin_mtp2_prompt_streaming", lambda rows: (sink,), raising=False)
+
+    def finish(rows, sinks, *, success):
+        finished.append(success)
+        raise Stop  # the prefill calls are complete here
+
+    monkeypatch.setattr(runner, "_finish_mtp2_prompt_streaming", finish, raising=False)
+    with pytest.raises(Stop):
+        runner._prefill_sampled_row(row)
+
+    assert finished == [True]
+    assert [len(tokens) for tokens, _ in calls] == widths
+    assert tuple(token for tokens, _ in calls for token in tokens) == row.prompt_ids
+    last = [False] * (len(widths) - 1) + [True]
+    assert [kw["finish_target_hidden_sinks"] for _, kw in calls] == last
+    assert [kw.get("sample_output", True) for _, kw in calls] == last
+    assert [kw["return_logits"] for _, kw in calls] == [x and not native for x in last]
+    starts = [kw["target_hidden_chunk_starts"][0] for _, kw in calls]
+    assert starts == [sum(widths[:i]) for i in range(len(widths))]
+    assert all(kw["full_prompt_lengths"] == [length] for _, kw in calls)

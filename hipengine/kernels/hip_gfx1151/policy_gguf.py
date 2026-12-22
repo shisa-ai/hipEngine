@@ -237,6 +237,11 @@ GGUF_DENSE_PREFILL_SCRATCH_ROW_CAP_POLICIES = {
         },
     },
 }
+# Row cap for prefills that hand over the whole prompt in one call. Measured
+# 2026-12-22 on the Radeon 8060S, Qwen3.8-27B Q4_K_M at about 2,020 tokens: one
+# call takes 7.5 s, 256/512/1,024-row chunks 6.4-6.5 s. The 35B MoE is slower
+# when these prompts are cut, so it has no entry.
+GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS = {QWEN35_DENSE_H5120_GEOMETRY: 1_024}
 # Nathan-review P0 exactness, copy-inclusive sub-window, and right-sized
 # 512/4K/32K/64K gates admit one reusable head-major BF16 K/V pair before
 # AOTriton. Runtime capacity remains capped at the validated 64K allocation
@@ -1897,4 +1902,5 @@ __all__ = [
     "GGUF_T16_TARGET_VERIFIER_ROWTILE_CHUNK_ROWS_BY_QUANT",
     "GGUF_T16_TARGET_VERIFIER_ROWTILE_SHAPES_BY_QUANT",
     "GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS",
+    "GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS",
 ]

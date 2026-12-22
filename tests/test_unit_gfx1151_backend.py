@@ -612,6 +612,13 @@ def test_gfx1151_backend_admits_no_source_f16_prefill() -> None:
         assert backend_package_capability("hip_gfx1151", capability, {}) == {}
 
 
+def test_gfx1151_whole_prompt_row_cap_covers_only_the_dense_geometry() -> None:
+    # The 35B MoE prefills these prompts faster in one call.
+    assert _capability("GGUF_WHOLE_PROMPT_PREFILL_MAX_ROWS") == {
+        QWEN35_DENSE_H5120_GEOMETRY: 1_024,
+    }
+
+
 def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
     register_gguf_q6_k_t16_gemv_kernels(replace=True)
     register_gguf_k_t16_selected_prefill_kernels(replace=True)
