@@ -379,3 +379,46 @@ def test_dflash2_native_skip_to_matches_full_context(_runtime, monkeypatch):
         skipped.runtime.device_synchronize()
         got = _from_bf16_bits(skipped._d2h(ptr, (3, 256), np.uint16))
     assert np.array_equal(got, expected)
+
+
+@pytest.mark.parametrize("tap_dtype", ["bf16", "fp32"])
+def test_device_tap_append_matches_host_projection(_runtime, tap_dtype):
+    """Device tap projection seeds the same context K/V as the NumPy projection."""
+    from hipengine.core.memory import copy_host_array_to_device, free, malloc
+    from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
+
+    rng = np.random.default_rng(11)
+    cfg, weights = _make_config(), _make_weights(rng)
+    rows = 21
+    taps = _from_bf16_bits(_to_bf16_bits(
+        rng.standard_normal((rows, 5 * HIDDEN), dtype=np.float32) * 3.0))
+    positions = np.arange(rows, dtype=np.int32)
+    projected = DFlash2NumpyDrafter(cfg, weights).project_target_hidden(taps[None])[0]
+    buffers = []
+    native = DFlash2NativeDrafter(cfg, weights, runtime=_runtime, max_context_len=64)
+
+    def context():
+        _runtime.device_synchronize()
+        return [(native._d2h(native.ctx_k[l], (rows, native.kv_features), np.float32),
+                 _from_bf16_bits(native._d2h(native.ctx_v[l], (rows, native.kv_features), np.uint16)))
+                for l in range(N_LAYERS)]
+
+    try:
+        native.reset_projected_context(_to_bf16_bits(projected))
+        expected = context()
+        for tap in np.split(taps, 5, axis=1):
+            host = np.ascontiguousarray(tap if tap_dtype == "fp32" else _to_bf16_bits(np.ascontiguousarray(tap)))
+            buffers.append(malloc(host.nbytes, runtime=_runtime))
+            copy_host_array_to_device(buffers[-1], host, host.nbytes, runtime=_runtime)
+        native.reset_context()
+        native._TAP_CHUNK = 8  # force several launches
+        native.append_target_taps_device(
+            [b.ptr for b in buffers], rows, positions, tap_dtype=tap_dtype)
+        assert native.ctx_len == rows
+        for (k, v), (k_ref, v_ref) in zip(context(), expected):
+            for got, ref in ((k, k_ref), (v, v_ref)):
+                assert np.linalg.norm(got - ref) <= 8e-3 * np.linalg.norm(ref)
+    finally:
+        native.close()
+        for buffer in buffers:
+            free(buffer, runtime=_runtime)

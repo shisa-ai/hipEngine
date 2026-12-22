@@ -8,12 +8,13 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.speculative.registry import SpeculativeProviderConfig
 
 
-@pytest.fixture(params=["eagle4", "dspine"])
+@pytest.fixture(params=["eagle4", "dspine", "dflash2"])
 def provider_case(request, monkeypatch):
     import importlib
     method = request.param
     module = importlib.import_module(f"hipengine.generation.qwen35_gguf_{method}")
-    cls = getattr(module, "Qwen35EAGLE4TextProvider" if method == "eagle4" else "Qwen35DSpineTextProvider")
+    cls = getattr(module, {"eagle4": "Qwen35EAGLE4TextProvider", "dspine": "Qwen35DSpineTextProvider",
+                           "dflash2": "Qwen35DFlash2TextProvider"}[method])
     calls = []
     runner = object()
     session = SimpleNamespace(runtime=object())
@@ -37,7 +38,7 @@ def provider_case(request, monkeypatch):
     )
     obj = cls(target, SpeculativeProviderConfig(provider=method, draft_model="unused", candidate_budget=3))
     obj._loaded = True
-    obj._config = {"block_size": 16}
+    obj._config = SimpleNamespace(block_size=8) if method == "dflash2" else {"block_size": 16}
     obj._weights = {}
     obj._nd = object()
     obj._token_embd = obj._head = object()

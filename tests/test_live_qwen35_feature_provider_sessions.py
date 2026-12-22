@@ -12,7 +12,7 @@ from tests._rocm_guard import hip_runtime_available
 from hipengine.speculative import native_cycle_graph  # noqa: F401
 
 
-@pytest.mark.parametrize("method", ["eagle4", "dspine"])
+@pytest.mark.parametrize("method", ["eagle4", "dspine", "dflash2"])
 def test_public_feature_provider_reuses_target_and_matches_ar(method):
     if not hip_runtime_available():
         pytest.skip("HIP runtime unavailable")
@@ -20,6 +20,7 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
     drafter_env = {
         "eagle4": "HIPENGINE_TEST_EAGLE4_DRAFTER",
         "dspine": "HIPENGINE_TEST_DSPINE_DRAFTER",
+        "dflash2": "HIPENGINE_TEST_DFLASH2_DRAFTER",
     }[method]
     drafter = os.environ.get(drafter_env)
     if not model or not drafter or not Path(model).is_file() or not Path(drafter).is_dir():

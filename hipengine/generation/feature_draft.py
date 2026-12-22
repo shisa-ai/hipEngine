@@ -195,6 +195,7 @@ class FeatureDraftChild:
                 "diagnostics": {
                     "target_session_reused": self._reused,
                     **{key: update[key] for key in ("draft_forwards", "graph_verify_cycles", "mean_acceptance")},
+                    **update.get("diagnostics", {}),
                 },
                 "timing": {"prefill_ms": self._prefill_ms, "decode_ms": update["elapsed_s"] * 1000,
                            "total_ms": (time.perf_counter() - self._started) * 1000},

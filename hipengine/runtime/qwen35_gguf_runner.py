@@ -1228,11 +1228,15 @@ class DFlash2HiddenCaptureTargets:
     ``(rows, hidden_size)`` BF16 (contiguous). Depth must be a DFlash2 tap
     depth (layer_id + 1). Used so the drafter can project the full prompt
     context's taps once at prefill instead of re-running target layers.
+
+    ``start_row`` is the first prompt row kept, so a sliding-window drafter
+    holds only the rows it can attend to; row ``start_row`` lands at offset 0.
     """
 
     hidden_size: int
     rows: int
     buffers: Mapping[int, DeviceBuffer]
+    start_row: int = 0
 
     def __post_init__(self) -> None:
         hidden_size = int(self.hidden_size)
@@ -1241,6 +1245,8 @@ class DFlash2HiddenCaptureTargets:
             raise ValueError("DFlash2 capture hidden_size must be positive")
         if rows <= 0:
             raise ValueError("DFlash2 capture rows must be positive")
+        if int(self.start_row) < 0:
+            raise ValueError("DFlash2 capture start_row must be non-negative")
         row_nbytes = hidden_size * DType.BF16.itemsize
         normalized: dict[int, DeviceBuffer] = {}
         for raw_depth, buffer in self.buffers.items():
@@ -17868,10 +17874,14 @@ class Qwen35GGUFResidentSession:
         if tap is None:
             return
         row_nbytes = int(targets.hidden_size) * DType.BF16.itemsize
+        skip = max(0, int(targets.start_row) - int(chunk_start))
+        if skip >= int(chunk_rows):
+            return
         runtime.memcpy_async(
-            int(tap.ptr) + int(chunk_start) * row_nbytes,
-            int(src_ptr),
-            int(chunk_rows) * row_nbytes,
+            int(tap.ptr)
+            + (int(chunk_start) + skip - int(targets.start_row)) * row_nbytes,
+            int(src_ptr) + skip * row_nbytes,
+            (int(chunk_rows) - skip) * row_nbytes,
             HipMemcpyKind.DEVICE_TO_DEVICE,
             int(stream),
         )
@@ -20215,10 +20225,11 @@ class Qwen35GGUFResidentSession:
             if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, rows}:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
         if dflash2_capture is not None:
-            if int(dflash2_capture.rows) < rows:
+            if int(dflash2_capture.start_row) + int(dflash2_capture.rows) < rows:
                 raise ValueError(
                     "DFlash2 capture targets are smaller than the prompt rows "
-                    f"(target rows={dflash2_capture.rows}, prompt rows={rows})"
+                    f"(start row={dflash2_capture.start_row}, "
+                    f"target rows={dflash2_capture.rows}, prompt rows={rows})"
                 )
             if int(dflash2_capture.hidden_size) != int(self.runner.hidden_size):
                 raise ValueError(

@@ -111,6 +111,11 @@ class DFlash2NativeDrafter:
     # their resident context in disjoint spans of this size; the logical
     # context (ctx_len) remains absolute.
     _APPEND_CHUNK = 1024
+    # Rows of concatenated target taps projected per device launch.
+    _TAP_CHUNK = 256
+    _ctx_k_proj = None
+    _tap_concat = None
+    _tap_fc = None
 
     @staticmethod
     def kv_capacity(context: int, window: int, chunk: int, block: int) -> int:
@@ -485,35 +490,32 @@ class DFlash2NativeDrafter:
         """Project+rotate+store one bounded chunk of context K/V at ``physical_base``."""
         self._h2d(self.ctx_kpos, positions_i32)
         kpos_ptr = self.ctx_kpos.ptr
+        # WMMA dense amortizes the weight read over the appended rows, and both
+        # outputs land in place: no per-layer scratch allocation or copy.
+        if self._ctx_k_proj is None:
+            self._ctx_k_proj = malloc(
+                self._context_chunk * self.kv_features * 4, runtime=self.runtime)
+            self._bufs.append(self._ctx_k_proj)
         for layer in range(self.num_layers):
-            k_proj = self._w(f"layers.{layer}.self_attn.k_proj.weight")
-            v_proj = self._w(f"layers.{layer}.self_attn.v_proj.weight")
-            k_norm = self._w(f"layers.{layer}.self_attn.k_norm.weight")
-            k_proj_out = malloc(rows * self.kv_features * 4, runtime=self.runtime)
-            v_proj_out = malloc(rows * self.kv_features * 2, runtime=self.runtime)
-            k_rot = malloc(rows * self.kv_features * 4, runtime=self.runtime)
-            try:
-                dflash_dense_bf16_to_f32(
-                    proj_src_ptr, k_proj, k_proj_out.ptr, rows, self.hidden_size, self.kv_features,
-                    library=self._lib1, runtime=self.runtime,
-                )
-                dflash_dense_bf16_to_bf16(
-                    proj_src_ptr, v_proj, v_proj_out.ptr, rows, self.hidden_size, self.kv_features,
-                    library=self._lib1, runtime=self.runtime,
-                )
-                dflash_key_rmsnorm_rotary_f32(
-                    k_proj_out.ptr, k_norm, self.cos_table, self.sin_table,
-                    kpos_ptr, k_rot.ptr,
-                    rows, self.num_kv_heads, self.head_dim, self.head_dim,
-                    self._rope_max, eps=self.eps, library=self._lib1, runtime=self.runtime,
-                )
-                k_dst = self.ctx_k[layer].ptr + physical_base * self.kv_features * 4
-                v_dst = self.ctx_v[layer].ptr + physical_base * self.kv_features * 2
-                self._d2d(k_dst, k_rot.ptr, rows * self.kv_features * 4)
-                self._d2d(v_dst, v_proj_out.ptr, rows * self.kv_features * 2)
-            finally:
-                for buf in (k_proj_out, v_proj_out, k_rot):
-                    free(buf, runtime=self.runtime)
+            prefix = f"layers.{layer}.self_attn"
+            dflash_dense_bf16_to_f32_wmma(
+                proj_src_ptr, self._w(f"{prefix}.k_proj.weight"), self._ctx_k_proj.ptr,
+                rows, self.hidden_size, self.kv_features,
+                library=self._lib1, runtime=self.runtime,
+            )
+            dflash_dense_bf16_to_bf16_wmma(
+                proj_src_ptr, self._w(f"{prefix}.v_proj.weight"),
+                self.ctx_v[layer].ptr + physical_base * self.kv_features * 2,
+                rows, self.hidden_size, self.kv_features,
+                library=self._lib1, runtime=self.runtime,
+            )
+            dflash_key_rmsnorm_rotary_f32(
+                self._ctx_k_proj.ptr, self._w(f"{prefix}.k_norm.weight"),
+                self.cos_table, self.sin_table, kpos_ptr,
+                self.ctx_k[layer].ptr + physical_base * self.kv_features * 4,
+                rows, self.num_kv_heads, self.head_dim, self.head_dim,
+                self._rope_max, eps=self.eps, library=self._lib1, runtime=self.runtime,
+            )
 
     def _append_ctx_kv(self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int) -> None:
         """Project+rotate+store per-layer context K/V for projected rows.
@@ -590,6 +592,50 @@ class DFlash2NativeDrafter:
         if positions_i32.ndim != 1 or positions_i32.shape[0] < rows:
             raise ValueError("positions must cover every projected row")
         self._append_ctx_kv(int(proj_src_ptr), positions_i32, rows)
+
+    def append_target_taps_device(
+        self, tap_ptrs, rows: int, positions: np.ndarray, *, tap_dtype: str,
+    ) -> None:
+        """Project target tap rows on device and append their context K/V.
+
+        ``tap_ptrs`` holds one ``(rows, hidden)`` device pointer per target tap
+        layer, in ``target_layer_ids`` order. ``tap_dtype`` is ``"fp32"`` for
+        verifier taps and ``"bf16"`` for prefill taps.
+        """
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
+        from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
+
+        if tap_dtype not in ("fp32", "bf16"):
+            raise ValueError("tap_dtype must be 'fp32' or 'bf16'")
+        taps = [int(ptr) for ptr in tap_ptrs]
+        hidden = self.hidden_size
+        width = len(taps) * hidden
+        if width != int(self.config.target_hidden_concat_size):
+            raise ValueError("target tap count does not match the drafter's fc input")
+        chunk = min(self._TAP_CHUNK, self._context_chunk)
+        if self._tap_concat is None:
+            self._tap_concat = malloc(chunk * width * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_concat)
+            self._tap_fc = malloc(chunk * hidden * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_fc)
+        row_bytes = hidden * (4 if tap_dtype == "fp32" else 2)
+        for offset in range(0, int(rows), chunk):
+            take = min(chunk, int(rows) - offset)
+            sources = [ptr + offset * row_bytes for ptr in taps]
+            if tap_dtype == "fp32":
+                dspine_concat_taps(sources, self._tap_concat.ptr, take, hidden,
+                                   runtime=self.runtime)
+            else:
+                for index, source in enumerate(sources):
+                    bf16_copy_strided_rows(source, self._tap_concat.ptr, take, hidden,
+                                           width, index * hidden, runtime=self.runtime)
+            dflash_dense_bf16_to_bf16_wmma(
+                self._tap_concat.ptr, self._w("fc.weight"), self._tap_fc.ptr,
+                take, width, hidden, library=self._lib1, runtime=self.runtime)
+            dflash_rmsnorm_bf16(
+                self._tap_fc.ptr, self._w("hidden_norm.weight"), self.projected_ctx.ptr,
+                take, hidden, eps=self.eps, library=self._lib1, runtime=self.runtime)
+            self._append_ctx_kv(self.projected_ctx.ptr, positions[offset:offset + take], take)
 
     # -- attention ---------------------------------------------------------
 
