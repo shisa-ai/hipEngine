@@ -7,7 +7,7 @@ from hipengine.generation.qwen4_exp_serving_mixed import (
     Qwen4ExpServingMixed,
     _MixedCommit,
 )
-from hipengine.server.api import _mtp_response_summary
+from hipengine.server.speculation_report import _mtp_response_summary
 
 
 def _mixed_row(*, commits, generated_ids, mtp_budget=3, **overrides):

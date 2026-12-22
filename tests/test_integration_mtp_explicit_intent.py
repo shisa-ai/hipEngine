@@ -7,9 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from hipengine.llm import SamplingParams
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    _GenerationBatcher,
+from hipengine.server.api import OpenAIHTTPError, _GenerationBatcher
+from hipengine.server.speculation_routing import (
     _MTPCircuitBreaker,
     _mtp_unavailable_route_fallback,
     _serving_plan_route_decision,

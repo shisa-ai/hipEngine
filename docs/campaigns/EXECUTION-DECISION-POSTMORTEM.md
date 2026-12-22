@@ -12,8 +12,8 @@ The first audit (`956d014ee`) closed too early. Review found, among other things
 
 | Change someone wants to make | Where to start now | What still crosses the boundary |
 | --- | --- | --- |
-| Change thinking limits or speculative admission | `hipengine/server/api.py`: `_resolve_mtp_thinking_policy`, `_mtp_dispatch_sampling` and `_resolve_realized_generation_route` | Queueing records intent. Planning may load a provider; only dispatch knows the actual group and current availability. Share the rule, not a stale answer. |
-| Change streaming error handling | `prepare_single_stream`, `submit_single_stream` and `report_single_stream_failure` in the same file | Chat still emits its own role event. A failure after headers must travel in the stream. |
+| Change thinking limits or speculative admission | `hipengine/server/speculation_routing.py`: `_resolve_mtp_thinking_policy`, `_mtp_dispatch_sampling` and `_resolve_realized_generation_route` | Queueing records intent. Planning may load a provider; only dispatch knows the actual group and current availability. Share the rule, not a stale answer. |
+| Change streaming error handling | `prepare_single_stream`, `submit_single_stream` and `report_single_stream_failure` in `hipengine/server/api.py` | Chat still emits its own role event. A failure after headers must travel in the stream. |
 | Move cached pages | `hipengine/kvcache/pool.py`: `backing_pages` and `contiguous_backing_page` | A direct view needs contiguous backing. A readable page is not necessarily writable. The runner still checks shared ownership before copying back. |
 | Change slot or workspace lifetime | `resident_slot_view` and `close` in `hipengine/runtime/qwen35_gguf_runner.py` | Slots borrow scratch but have their own cursors and capture leases. The batch owner must check all borrowers before teardown. |
 | Recover from a failed speculative step | [Execution ownership](../reference/EXECUTION-OWNERSHIP.md) and `hipengine/generation/qwen35_gguf_mtp2.py` | The executor knows which rows may have changed. The scheduler knows which tokens it published. Neither fact alone proves retry is safe. |

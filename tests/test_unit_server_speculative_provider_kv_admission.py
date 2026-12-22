@@ -16,10 +16,8 @@ import pytest
 from hipengine import SamplingParams
 from hipengine.server import ServerConfig
 from hipengine.server.__main__ import build_parser
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    _speculative_provider_route_for_request,
-)
+from hipengine.server.api import OpenAIHTTPError
+from hipengine.server.speculation_routing import _speculative_provider_route_for_request
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 
 _CLI_KV_ARGS = (

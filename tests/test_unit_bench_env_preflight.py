@@ -112,7 +112,7 @@ class TestServerResolvedEnvReport:
         removal.
         """
 
-        from hipengine.server.api import _mtp2_context_window_resolution
+        from hipengine.server.speculation_report import _mtp2_context_window_resolution
 
         resolution = _mtp2_context_window_resolution()
 
@@ -123,7 +123,7 @@ class TestServerResolvedEnvReport:
     def test_window_policy_ignores_a_retired_export(self, monkeypatch) -> None:
         """The removed variable must not be able to re-impose a cap."""
 
-        from hipengine.server.api import _mtp2_context_window_resolution
+        from hipengine.server.speculation_report import _mtp2_context_window_resolution
 
         monkeypatch.setenv(WINDOW_ENV, "8192")
 

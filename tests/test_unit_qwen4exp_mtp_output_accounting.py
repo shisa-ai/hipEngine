@@ -18,7 +18,7 @@ from hipengine.generation.deadline import (
     GenerationCancelled,
     GenerationCancellationToken,
 )
-from hipengine.server.api import _mtp_response_summary
+from hipengine.server.speculation_report import _mtp_response_summary
 from tests.test_unit_qwen4exp_mtp_steps import (
     _BatchedTargetRunner,
     _DraftRunner,

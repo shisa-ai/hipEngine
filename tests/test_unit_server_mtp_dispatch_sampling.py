@@ -24,7 +24,7 @@ from hipengine.generation.sampling import (
     speculative_serving_sampling_mode,
 )
 from hipengine.llm import SamplingParams
-from hipengine.server.api import _mtp_dispatch_sampling
+from hipengine.server.speculation_routing import _mtp_dispatch_sampling
 
 
 def _budget(**overrides) -> SamplingParams:
@@ -125,7 +125,7 @@ class _Provider:
 def test_thinking_policy_resolves_auto_by_provider_capability(configured, requested, capabilities, expected):
     from types import SimpleNamespace
 
-    from hipengine.server.api import _request_speculative_mtp_thinking
+    from hipengine.server.speculation_routing import _request_speculative_mtp_thinking
 
     config = SimpleNamespace(speculative_mtp_thinking=configured)
     request = SimpleNamespace(
@@ -151,7 +151,7 @@ class _AttachedHeadEngine:
 def test_hint_reads_a_self_attached_head_verifier():
     from types import SimpleNamespace
 
-    from hipengine.server.api import _request_speculative_mtp_thinking
+    from hipengine.server.speculation_routing import _request_speculative_mtp_thinking
 
     config = SimpleNamespace(speculative_mtp_thinking="auto")
     request = SimpleNamespace(speculative_mtp=None)
@@ -206,7 +206,7 @@ def test_automatic_plan_names_budgeted_argmax_processed(verifier, temperature, e
     from types import SimpleNamespace
 
     from hipengine import SamplingParams
-    from hipengine.server.api import _engine_speculative_mtp_serving_plan
+    from hipengine.server.speculation_routing import _engine_speculative_mtp_serving_plan
 
     sampling = SamplingParams(
         temperature=temperature,

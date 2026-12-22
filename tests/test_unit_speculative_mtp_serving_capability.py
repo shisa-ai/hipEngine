@@ -892,7 +892,7 @@ def test_serving_budget_prefers_the_published_owner_depth(
 
 
 def test_gfx1151_moe_automatic_ar_keeps_explicit_mtp_capability():
-    from hipengine.server.api import _serving_plan_route_decision
+    from hipengine.server.speculation_routing import _serving_plan_route_decision
 
     plugin = Qwen35MoeGGUFModel()
     key = _key(candidate_budget=2, resident_capacity=4, artifact_sha256=None,

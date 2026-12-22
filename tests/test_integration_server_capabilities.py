@@ -70,28 +70,30 @@ from hipengine.server.api import (
     _await_with_request_control,
     _backend_scheduler_token_chunks,
     _coerce_generation_output,
-    _execution_route_for_static_intent,
-    _generation_route_for_request,
     _GenerationBatcher,
-    _MTPCircuitBreaker,
     _QueuedBatchResult,
     _QueuedGeneration,
+    _prepared_context_tokens,
+    _request_completion_cap,
+    _request_control,
+    _sampling_key,
+    _log_pretty_startup_summary,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
+    _execution_route_for_static_intent,
+    _generation_route_for_request,
+    _MTPCircuitBreaker,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -1260,7 +1262,7 @@ def test_mtp_capability_reports_an_explicit_candidate_budget() -> None:
 def test_candidate_budget_reads_the_providers_declared_default_before_load() -> None:
     """A configured provider owns its depth before the target model loads."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
     from hipengine.speculative.registry import (
         SpeculativeProviderKey,
         register_speculative_provider,
@@ -1293,7 +1295,7 @@ def test_candidate_budget_reads_the_providers_declared_default_before_load() -> 
 def test_candidate_budget_reports_pending_for_ambiguous_provider_declarations() -> None:
     """Pre-load capability reports pending, then the loaded engine resolves it."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
     from hipengine.speculative.registry import (
         SpeculativeProviderKey,
         register_speculative_provider,
@@ -1342,7 +1344,7 @@ def test_candidate_budget_reports_pending_for_ambiguous_provider_declarations() 
 def test_candidate_budget_rejects_an_unregistered_configured_provider() -> None:
     """A configured provider with no declaration is a miss, not a guess."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
 
     config = ServerConfig(
         model="target",
@@ -1357,7 +1359,7 @@ def test_candidate_budget_rejects_an_unregistered_configured_provider() -> None:
 def test_candidate_budget_pending_engine_precedes_the_provider_default() -> None:
     """An engine that has not loaded its artifact is pending, not provider-default."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
 
     class UnloadedEngine:
         @property
@@ -1384,7 +1386,7 @@ def test_candidate_budget_pending_engine_precedes_the_provider_default() -> None
 def test_candidate_budget_explicit_precedes_the_provider_default() -> None:
     """An operator-pinned depth wins over the provider's declaration."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
 
     config = ServerConfig(
         model="target",
@@ -1403,7 +1405,7 @@ def test_candidate_budget_explicit_precedes_the_provider_default() -> None:
 def test_candidate_budget_reports_pending_before_the_engine_loads() -> None:
     """An engine that has not loaded its artifact reports pending, not a depth."""
 
-    from hipengine.server.api import _candidate_budget_resolution
+    from hipengine.server.speculation_routing import _candidate_budget_resolution
 
     class UnloadedEngine:
         @property

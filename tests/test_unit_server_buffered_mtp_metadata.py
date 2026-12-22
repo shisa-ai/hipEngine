@@ -8,8 +8,8 @@ from hipengine.server.api import (
     _chat_stream_scheduler_text_chunks,
     _chat_stream_scheduler_tool_call_chunks,
     _completion_stream,
-    _MTPDispatch,
 )
+from hipengine.server.speculation_routing import _MTPDispatch
 
 
 def choices(events):

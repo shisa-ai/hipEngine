@@ -348,16 +348,16 @@ def test_engine_loop_selects_the_sampled_mode_for_a_temperature_request() -> Non
 
 
 def test_the_server_module_imports_the_serving_mode_vocabulary() -> None:
-    """The shipped server entry point imports these names from the package."""
+    """The server's routing owner imports these names from the package."""
 
-    import hipengine.server.api as server_api
+    import hipengine.server.speculation_routing as routing
 
     from hipengine.generation import (
         speculative_serving_sampling_mode,
         supports_sampled_speculative_mtp,
     )
 
-    assert server_api.speculative_serving_sampling_mode is speculative_serving_sampling_mode
+    assert routing.speculative_serving_sampling_mode is speculative_serving_sampling_mode
     assert callable(supports_sampled_speculative_mtp)
 
 
@@ -442,11 +442,11 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     table lists it for no artifact.
     """
 
-    from hipengine.server.api import (
+    from hipengine.server.api import OpenAIHTTPError
+    from hipengine.server.speculation_routing import (
         _SPECULATIVE_MTP_AUTO_ROUTE,
         _SPECULATIVE_MTP_BATCH_ROUTE,
         _SPECULATIVE_MTP_K0_ROUTE,
-        OpenAIHTTPError,
         _speculative_mtp_route_for_request,
     )
 

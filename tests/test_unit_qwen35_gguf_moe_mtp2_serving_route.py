@@ -14,7 +14,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from hipengine.models.qwen35 import Qwen35MoeGGUFModel
-from hipengine.server.api import (
+from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _speculative_mtp_route_for_request,
