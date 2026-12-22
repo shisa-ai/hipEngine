@@ -220,7 +220,77 @@ def _mistral_grammar(spec):
         )
     return json.dumps({"grammars": [{"name": "root", "lark_grammar": tool_root_lark}]})
 
+_INKLING2_SPECIAL_ROLES = ("message_model", "end_message", "content_thinking", "content_text", "content_tool_json")
+
+
+def _inkling2_grammar(spec):
+    """Inkling 2 message framing around an answer grammar and/or tool calls.
+
+    Output is a sequence of model messages (``<|message_model|>`` …
+    ``<|end_message|>``): an optional thinking message when reasoning is open,
+    then a text message holding the answer, and/or tool-call messages
+    ``NAME<|content_invoke_tool_json|>{"name":NAME,"args":{…}}``.
+    """
+
+    ids = spec.get("special_token_ids") or {}
+    missing = [role for role in _INKLING2_SPECIAL_ROLES if ids.get(role) is None]
+    if missing:
+        raise ValueError("Inkling 2 grammar needs special token ids: " + ", ".join(missing))
+    m, e = _special_token_lark(ids["message_model"]), _special_token_lark(ids["end_message"])
+    think, text = _special_token_lark(ids["content_thinking"]), _special_token_lark(ids["content_text"])
+    tool = _special_token_lark(ids["content_tool_json"])
+    grammars = []
+    rules = [f"thinking: {m} {think} /(.|\\n)*/ {e}"]
+    answer = spec.get("answer")
+    if answer is not None:
+        body = _compile_body(answer)
+        answer_grammars = json.loads(body)["grammars"] if body.lstrip().startswith("{") else [
+            {"lark_grammar": body}]
+        answer_grammars[0]["name"] = "inkling2_answer"
+        grammars.extend(answer_grammars)
+        rules.append(f"text_message: {m} {text} @inkling2_answer {e}")
+    else:
+        rules.append(f"text_message: {m} {text} /(.|\\n)*/ {e}")
+    tools = spec.get("tools") or ()
+    mode = spec.get("mode", "auto")
+    selected_name = spec.get("name")
+    calls = []
+    for tool_def in tools:
+        function = tool_def.get("function", tool_def)
+        name = function["name"]
+        if not isinstance(name, str) or not name or re.search(r"<\|", name):
+            raise ValueError("tool name cannot be represented by the Inkling 2 protocol")
+        if selected_name is not None and name != selected_name:
+            continue
+        schema = deepcopy(function.get("parameters") or {"type": "object", "properties": {}})
+        if not isinstance(schema, dict) or schema.get("type", "object") != "object":
+            raise ValueError("Inkling 2 tools require an object parameter schema")
+        prefix = _literal('{"name":' + json.dumps(name, ensure_ascii=False, separators=(",", ":")) + ',"args":')
+        rules.append(
+            f"call_{len(calls)}: {m} {_literal(name)} {tool} {prefix} "
+            f"%json {json.dumps(schema, ensure_ascii=False)} " + _literal("}") + f" {e}"
+        )
+        calls.append(f"call_{len(calls)}")
+    if tools and not calls:
+        raise ValueError("no available tool for requested tool choice")
+    lead = "thinking? " if spec.get("reasoning_open") else ""
+    if calls:
+        rules.append("call: " + " | ".join(calls))
+        parallel = bool(spec.get("parallel", True))
+        many = "call+" if parallel else "call"
+        if mode == "auto":
+            start = f"start: {lead}(text_message | text_message? {many})"
+        else:
+            start = f"start: {lead}{many}"
+    else:
+        start = f"start: {lead}text_message"
+    root = {"name": "inkling2_root", "lark_grammar": start + "\n" + "\n".join(rules)}
+    return json.dumps({"grammars": [root, *grammars]})
+
+
 def _compile_body(spec):
+    if spec["format"] == "inkling2_messages":
+        return _inkling2_grammar(spec)
     if spec["format"] in {"mistral_tools", "mistral_v15_tools"}:
         return _mistral_grammar(spec)
     if spec["format"] == "qwen4exp_tools":
@@ -243,6 +313,9 @@ def _compile_body(spec):
 
 def compile_spec(spec):
     body = _compile_body(spec)
+    if spec.get("format") == "inkling2_messages":
+        # The message framing already carries the optional thinking message.
+        return body
     thinking_markers = spec.get("thinking_markers")
     if thinking_markers and spec.get("format") not in {"mistral_tools", "mistral_v15_tools"}:
         if not isinstance(thinking_markers, (list, tuple)) or len(thinking_markers) != 2:
@@ -367,7 +440,14 @@ class _TekkenTokenizerAdapter:
         return [int(token) for token in self.tokenizer.encode_special(value)]
 
 
-def make_tokenizer(tokenizer):
+def make_tokenizer(tokenizer, *, eos_token=None):
+    from tokenizers import Tokenizer as _HFTokenizer
+
+    if isinstance(tokenizer, _HFTokenizer):
+        if eos_token is None:
+            raise ValueError("a Hugging Face tokenizers.Tokenizer needs an explicit eos_token")
+        return LLTokenizer(tokenizer.to_str(), n_vocab=int(tokenizer.get_vocab_size()),
+                           eos_token=int(eos_token))
     if hasattr(tokenizer, "encoder") and hasattr(tokenizer, "tokens"):
         return LLTokenizer(tokenizer.encoder.to_str(),n_vocab=len(tokenizer.tokens),
                            eos_token=tokenizer.eos_token_id)

@@ -96,6 +96,9 @@ class MuseGlimmerGGUFGenerator:
     vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
+    # No text-level JSON-object closer: JSON answers are validated after
+    # generation, the same with reasoning on or off.
+    supports_json_object_close_forcing = False
     supports_thinking_budget = False
     reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
@@ -320,10 +323,10 @@ class MuseGlimmerGGUFGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
         template = getattr(getattr(self, "tokenizer", None), "chat_template", "") or ""
-        spec = parse_template_reasoning_spec(template)
+        spec = template_reasoning_spec(template)
         if spec is not None:
             return spec
         # Muse Glimmer 1.0's template reads reasoning_strength directly with

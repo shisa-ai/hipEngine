@@ -53,11 +53,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=1800.0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--request-json",
+        default=None,
+        help=(
+            "JSON object merged into every request, for example "
+            "'{\"enable_thinking\": false}' to restore an earlier reasoning "
+            "default. Recorded in the artifact. Omit to measure the model's "
+            "production default."
+        ),
+    )
+    parser.add_argument(
         "--ids",
         default=None,
         help="Comma-separated case ids to run instead of the whole suite.",
     )
     args = parser.parse_args(argv)
+    extra_request: dict[str, Any] = {}
+    if args.request_json:
+        extra_request = json.loads(args.request_json)
+        if not isinstance(extra_request, dict):
+            parser.error("--request-json must be a JSON object")
 
     import httpx
 
@@ -83,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "messages": row["messages"],
                     "temperature": 0.0,
                     "max_tokens": args.max_tokens,
+                    **extra_request,
                 },
             )
             elapsed = time.perf_counter() - started
@@ -142,6 +158,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "url": args.url,
         "model": args.model,
         "max_tokens": args.max_tokens,
+        # Reasoning controls sent with every request; empty means the model's
+        # production default.
+        "request_extra": extra_request,
         "suite": str(args.suite),
         "heldouts": str(args.heldouts),
         "cases": results,

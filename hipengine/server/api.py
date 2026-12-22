@@ -1349,6 +1349,7 @@ _THINKING_EFFORT_DEFAULTS: dict[str, dict[str, int]] = {
     "max": {"hard_think_cap": 32768, "soft_close_window": 2048, "min_answer_tokens": 4096},
 }
 _THINKING_BUDGET_UNSET = object()
+_BINARY_ON_BUDGET_EFFORT = "high"
 
 
 def _thinking_effort_defaults_capability() -> dict[str, dict[str, int]]:
@@ -1392,6 +1393,20 @@ def _reasoning_controls_capability(
         model["chat_template_family"] = str(
             getattr(target, "chat_template_family", "qwen")
         )
+        # How off is enforced. A model whose native off value is only a hint
+        # declares reasoning_off_suppress_markers; the engine then also
+        # suppresses those tokens, and the native value alone is not trusted.
+        suppress = tuple(getattr(target, "reasoning_off_suppress_markers", ()) or ())
+        if not spec.supports_off:
+            model["off_mechanism"] = None
+            model["native_off_guaranteed"] = None
+        elif suppress:
+            model["off_mechanism"] = "template_and_token_suppression"
+            model["native_off_guaranteed"] = False
+            model["off_suppressed_markers"] = list(suppress)
+        else:
+            model["off_mechanism"] = "template"
+            model["native_off_guaranteed"] = True
         payload["model"] = model
     return payload
 
@@ -4730,6 +4745,9 @@ class _ThinkingControl:
     requested_effort: str | None = None
     resolved_level: str | None = None
     rounded_effort: bool = False
+    # What the rendered prompt does with reasoning, including the template
+    # default when the request omitted every control. None: unresolved.
+    effective_enabled: bool | None = None
 
 
 @dataclass
@@ -6450,6 +6468,14 @@ def create_app(
             if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
             else ()
         )
+        reasoning_off_suppress_token_ids = (
+            _reasoning_off_suppress_token_ids(
+                request, engine, prepared_thinking=prepared_thinking,
+                chat_default_max_tokens=config.chat_default_max_tokens,
+            )
+            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
+            else ()
+        )
         forced_tool_token_ids, strict_tool_schema_prefix_anchored = (
             _required_tool_sampling_forced_prefix(request, engine)
             if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
@@ -6460,6 +6486,7 @@ def create_app(
                 request,
                 engine,
                 chat_default_max_tokens=config.chat_default_max_tokens,
+                prepared_thinking=prepared_thinking,
             )
             if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
             else None
@@ -6489,6 +6516,7 @@ def create_app(
                 (
                     *(int(token) for token in (request.suppress_token_ids or ())),
                     *no_tool_suppress_token_ids,
+                    *reasoning_off_suppress_token_ids,
                 )
             )
         )
@@ -6517,9 +6545,21 @@ def create_app(
             force_sequence_completion_reason=(
                 "tool_call_sequence_completion" if force_sequence_completion_token_sequences else None
             ),
-            json_object_close_forcing=_json_object_close_forcing(request),
+            json_object_close_forcing=_json_object_close_forcing_for_phase(
+                request,
+                engine,
+                thinking_budget=thinking_budget,
+                prepared_thinking=prepared_thinking,
+                chat_default_max_tokens=config.chat_default_max_tokens,
+            ),
             tool_call_constraint=tool_call_constraint,
-            grammar=_grammar_sampling_spec(request,engine),
+            grammar=_grammar_sampling_spec(
+                request,
+                engine,
+                prepared_thinking=(
+                    prepared_thinking if isinstance(request, ChatCompletionRequest) else None
+                ),
+            ),
             ignore_eos=bool(request.ignore_eos),
             kv_storage=request.kv_storage or config.kv_storage,
             kv_scale_dtype=request.kv_scale_dtype or config.kv_scale_dtype,
@@ -10917,6 +10957,29 @@ def _thinking_control_from_request(
         if text:
             effort_assignments.append((text, param))
 
+    budget_sources: dict[str, tuple[Any, str]] = {}
+    unbounded_params: list[str] = []
+    budget_kinds = {"max_tokens": "hard_think_cap", "budget_tokens": "hard_think_cap",
+                    "thinking_budget": "hard_think_cap", "thinking_token_budget": "hard_think_cap"}
+
+    def note_budget(value: Any, param: str) -> None:
+        # Synonyms for one budget (hard_think_cap, thinking_token_budget,
+        # thinking.budget_tokens, ...) must agree; a later one must not
+        # silently replace an earlier, narrower one.
+        leaf = param.rsplit(".", 1)[-1]
+        kind = budget_kinds.get(leaf, leaf)
+        previous = budget_sources.get(kind)
+        if previous is not None and previous[0] != value:
+            raise OpenAIHTTPError(
+                400,
+                f"conflicting reasoning budgets: {previous[1]}={previous[0]!r} "
+                f"and {param}={value!r}",
+                code="invalid_request",
+                param=param,
+            )
+        if previous is None:
+            budget_sources[kind] = (value, param)
+
     def budget_alias(value: Any, current: int | None, param: str) -> tuple[int | None, bool]:
         if value is None:
             return current, False
@@ -10926,19 +10989,28 @@ def _thinking_control_from_request(
         number = _coerce_nonnegative_int(value, param=param, allow_text_alias=True)
         if number is None:
             return current, False
+        note_budget(number, param)
         return number, True
 
     def budget_int(value: Any, current: int | None, param: str) -> int | None:
         if value is None:
             return current
         budget_params.append(param)
-        return _maybe_nonnegative_int(value, current, param=param)
+        number = _maybe_nonnegative_int(value, None, param=param)
+        if number is None:
+            return current
+        note_budget(number, param)
+        return number
 
     def budget_text(value: Any, current: str | None, param: str) -> str | None:
         if value is None:
             return current
         budget_params.append(param)
-        return _maybe_text(value, current)
+        text = _maybe_text(value, None)
+        if text is None:
+            return current
+        note_budget(text, param)
+        return text
 
     if isinstance(request.chat_template_kwargs, Mapping):
         add_enabled(request.chat_template_kwargs.get("enable_thinking"),
@@ -11002,7 +11074,19 @@ def _thinking_control_from_request(
                     param=f"{prefix}.type",
                 )
         add_enabled(value.get("enabled"), f"{prefix}.enabled")
-        allow_unbounded = bool(_maybe_bool(value.get("allow_unbounded"), allow_unbounded))
+        raw_unbounded = value.get("allow_unbounded")
+        if raw_unbounded is not None:
+            param = f"{prefix}.allow_unbounded"
+            parsed_unbounded = _maybe_bool(raw_unbounded, None)
+            if parsed_unbounded is None:
+                raise OpenAIHTTPError(
+                    400, f"{param} must be a boolean", code="invalid_request", param=param
+                )
+            # Same rule as budgets: two objects must not disagree.
+            note_budget(bool(parsed_unbounded), param)
+            allow_unbounded = bool(parsed_unbounded)
+            if allow_unbounded:
+                unbounded_params.append(param)
         add_effort(value.get("effort"), f"{prefix}.effort")
         budget_tokens = value.get("budget_tokens")
         hard_think_cap, was_budget = budget_alias(
@@ -11080,13 +11164,21 @@ def _thinking_control_from_request(
             )
         resolved_entries.append((resolved, raw, param))
 
-    def effort_key(entry: ResolvedReasoning) -> tuple[str, str | None]:
-        return ("off", None) if entry.off else ("level", entry.level)
+    def effort_key(entry: ResolvedReasoning, raw: str) -> tuple[Any, ...]:
+        if entry.off:
+            return ("off", None, None)
+        # A binary model resolves every level to "on", but the host budget is
+        # still chosen from the requested name; names with different budgets
+        # are a conflict, not an equivalence.
+        budget_name = entry.level if entry.level not in (None, "on") else raw
+        defaults = _THINKING_EFFORT_DEFAULTS.get(budget_name) if apply_effort_defaults else None
+        budget = None if defaults is None else repr(sorted(defaults.items()))
+        return ("level", entry.level, budget)
 
     if resolved_entries:
         first_resolved, first_raw, first_param = resolved_entries[0]
         for resolved, raw, param in resolved_entries[1:]:
-            if effort_key(resolved) != effort_key(first_resolved):
+            if effort_key(resolved, raw) != effort_key(first_resolved, first_raw):
                 raise OpenAIHTTPError(
                     400,
                     f"conflicting reasoning controls: {first_param}={first_raw!r} "
@@ -11163,11 +11255,44 @@ def _thinking_control_from_request(
 
     if _effort_disables_thinking(effort):
         enabled = False
+    # ``enabled`` stays None on omission so the renderer keeps the template's
+    # own default; ``effective_enabled`` is what that default does, for the
+    # grammar, tool constraint and sampler.
+    effective_enabled: bool | None
+    if enabled is not None:
+        effective_enabled = bool(enabled)
+    elif spec is None:
+        # Generic renderer: no template default to know; each consumer keeps
+        # its generic omission rule.
+        effective_enabled = None
+    elif spec.is_binary:
+        effective_enabled = spec.default_enabled
+    else:
+        # Effort-scale templates open reasoning at their default level.
+        effective_enabled = True
+    if enabled is False and (budget_params or unbounded_params):
+        param = (budget_params or unbounded_params)[0]
+        raise OpenAIHTTPError(
+            400,
+            f"conflicting reasoning controls: {param} sets a reasoning budget "
+            "but reasoning is disabled",
+            code="invalid_request",
+            param=param,
+        )
+    if enabled is None and effective_enabled is False and budget_params:
+        # A reasoning budget asks for reasoning. On a template that defaults
+        # to off, open it natively instead of enforcing a budget on a prompt
+        # whose reasoning block the template already closed.
+        # ``allow_unbounded`` only lifts a host cap: it never opens
+        # reasoning, and with no host budget it is already satisfied.
+        enabled = True
+        effective_enabled = True
+        resolved_level = "on"
     # With no separately declared hard cap, max_think_tokens is an enforceable
     # limit, not just a sentence in the prompt. Explicit hard caps still win.
     if hard_think_cap is None and max_think_tokens is not None:
         hard_think_cap = max_think_tokens
-    if enabled is not False:
+    if effective_enabled is not False:
         if generation_budget is _THINKING_BUDGET_UNSET:
             generation_budget = _thinking_generation_budget(
                 request,
@@ -11178,6 +11303,15 @@ def _thinking_control_from_request(
             if resolved_level not in (None, "on", "off")
             else (requested_effort if requested_effort not in REASONING_OFF_VALUES else None)
         )
+        if budget_effort is None and enabled is None and spec is not None and not spec.is_binary:
+            # Omission renders the template's default level; give it that
+            # level's host budget too, so it matches the explicit request.
+            budget_effort = spec.default_level
+        elif budget_effort is None and effective_enabled is True and spec is not None and spec.is_binary:
+            # An on/off template has no level. "On" (omission on a default-on
+            # template, or an explicit on) uses the high budget, so reasoning
+            # is closed before max_tokens and an answer still fits.
+            budget_effort = _BINARY_ON_BUDGET_EFFORT
         if not apply_effort_defaults:
             hard_think_cap, min_answer_tokens, soft_close_window = _clamp_thinking_budget_hints(
                 generation_budget=None if generation_budget is None else int(generation_budget),
@@ -11216,6 +11350,7 @@ def _thinking_control_from_request(
         requested_effort=requested_effort,
         resolved_level=resolved_level,
         rounded_effort=rounded_effort,
+        effective_enabled=effective_enabled,
     )
     _validate_thinking_control(control)
     return control
@@ -11240,6 +11375,40 @@ def _reasoning_control_spec_for_target(target: Any | None) -> ReasoningControlSp
     return spec if isinstance(spec, ReasoningControlSpec) else None
 
 
+def _request_thinking_control(
+    request: ChatCompletionRequest,
+    engine: Any | None,
+    *,
+    chat_default_max_tokens: int | None,
+    prepared: _ThinkingControl | None = None,
+) -> _ThinkingControl:
+    """The request's reasoning control resolved against the served model.
+
+    Grammar, tool constraints and the sampler must see the same state the
+    renderer used; re-resolving generically would reject model-valid controls
+    (a binary model's ``on``) and miss the template default.
+    """
+
+    if prepared is not None:
+        return prepared
+    target = _model_chat_protocol_target(engine)
+    supports_thinking_budget = bool(getattr(target, "supports_thinking_budget", True))
+    return _thinking_control_from_request(
+        request,
+        chat_default_max_tokens=chat_default_max_tokens,
+        apply_effort_defaults=supports_thinking_budget,
+        spec=_reasoning_control_spec_for_target(target),
+        supports_thinking_budget=supports_thinking_budget,
+        strength_alias=bool(getattr(target, "chat_template_reasoning_strength", False)),
+    )
+
+
+def _thinking_effectively_open(thinking: _ThinkingControl) -> bool:
+    if thinking.effective_enabled is not None:
+        return bool(thinking.effective_enabled)
+    return _model_template_thinking_enabled(thinking)
+
+
 def _model_template_thinking_enabled(thinking: _ThinkingControl) -> bool:
     if thinking.enabled is not None:
         return bool(thinking.enabled)
@@ -11253,6 +11422,33 @@ def _model_template_thinking_enabled(thinking: _ThinkingControl) -> bool:
         or thinking.hard_close_message
         or thinking.hard_close_sequence
     )
+
+
+def _with_control_system_prompt(messages: list[Any], text: str) -> list[Any]:
+    """Add server control instructions to the leading system message.
+
+    Appends to an existing first system/developer message instead of adding a
+    second one: chat templates treat the first system message as the
+    instructions, and some reject or re-order a later one.
+    """
+
+    if messages:
+        first = messages[0]
+        role = first.get("role") if isinstance(first, Mapping) else getattr(first, "role", None)
+        if role in ("system", "developer"):
+            content = first.get("content") if isinstance(first, Mapping) else getattr(first, "content", None)
+            if isinstance(content, list):
+                merged: Any = [*content, {"type": "text", "text": "\n\n" + text}]
+            else:
+                merged = f"{content}\n\n{text}" if content else text
+            if isinstance(first, Mapping):
+                replacement: Any = {**first, "content": merged}
+            elif hasattr(first, "model_copy"):
+                replacement = first.model_copy(update={"content": merged})
+            else:
+                replacement = {"role": role, "content": merged}
+            return [replacement, *messages[1:]]
+    return [{"role": "system", "content": text}, *messages]
 
 
 def _render_chat_prompt_with_model_protocol(
@@ -11317,8 +11513,10 @@ def _render_chat_prompt_with_model_protocol(
         _render_guided_choice_prompt(request.guided_choice),
         _render_guided_patch_prompt(request.guided_patch,request.guided_diff),
     ) if value]
-    if controls and getattr(target,"supports_grammar",False):
-        messages.insert(0,{"role":"system","content":"\n\n".join(controls)})
+    if controls:
+        # Every model gets the structured-output instructions as prompt text;
+        # grammar support only adds constrained decoding on top.
+        messages = _with_control_system_prompt(messages, "\n\n".join(controls))
     renderer_kwargs = {}
     effort_param = None
     if thinking.enabled is not None:
@@ -14366,7 +14564,19 @@ def _thinking_budget_sampling_kwargs(
         )
     else:
         thinking = prepared_thinking
-    if thinking.enabled is False or (thinking.hard_think_cap is None and not thinking.min_answer_tokens):
+    # The JSON-object constraint only defers to the reasoning phase through a
+    # thinking-budget state. When the template opens reasoning and no budget
+    # was asked for, install a phase tracker (close sequence, cap at the
+    # generation budget) so the constraint starts after </think> instead of
+    # forcing "{" as the first reasoning token.
+    phase_tracking = (
+        thinking.effective_enabled is True
+        and _json_object_close_forcing(request)
+        and bool(getattr(_model_chat_protocol_target(engine), "supports_thinking_budget", True))
+    )
+    if thinking.enabled is False or thinking.effective_enabled is False or (
+        thinking.hard_think_cap is None and not thinking.min_answer_tokens and not phase_tracking
+    ):
         return {}
     if generation_budget is _THINKING_BUDGET_UNSET:
         generation_budget = _thinking_generation_budget(
@@ -14382,6 +14592,8 @@ def _thinking_budget_sampling_kwargs(
     if not close_token_ids:
         return {}
     cap = _effective_thinking_token_cap(thinking, close_token_ids, generation_budget)
+    if cap is None and phase_tracking and generation_budget is not None:
+        cap = max(0, int(generation_budget) - len(close_token_ids))
     if cap is None:
         return {}
     return {
@@ -14389,6 +14601,42 @@ def _thinking_budget_sampling_kwargs(
         "thinking_hard_token_cap": cap,
         "thinking_soft_close_window": min(int(thinking.soft_close_window or 0), cap),
     }
+
+
+def _reasoning_off_suppress_token_ids(
+    request: ChatCompletionRequest,
+    engine: Any,
+    *,
+    prepared_thinking: _ThinkingControl | None,
+    chat_default_max_tokens: int | None,
+) -> tuple[int, ...]:
+    """Tokens that open a reasoning block, suppressed while reasoning is off.
+
+    A model whose off level is only a hint (Inkling 2 at effort 0 still opens
+    its thinking channel) declares ``reasoning_off_suppress_markers``; each
+    marker must be one token.
+    """
+
+    target = _model_chat_protocol_target(engine)
+    markers = tuple(getattr(target, "reasoning_off_suppress_markers", ()) or ())
+    if not markers:
+        return ()
+    thinking = _request_thinking_control(
+        request, engine, chat_default_max_tokens=chat_default_max_tokens,
+        prepared=prepared_thinking,
+    )
+    if thinking.enabled is not False and thinking.effective_enabled is not False:
+        return ()
+    token_ids: list[int] = []
+    for marker in markers:
+        ids = _tokenize_text(engine, str(marker))
+        if len(ids) != 1:
+            raise OpenAIHTTPError(
+                500, f"reasoning-off marker {marker!r} is not a single token",
+                code="server_error",
+            )
+        token_ids.append(int(ids[0]))
+    return tuple(token_ids)
 
 
 def _no_tool_sampling_suppress_token_ids(
@@ -14409,7 +14657,7 @@ def _no_tool_sampling_suppress_token_ids(
     return (int(token_ids[0]),)
 
 
-def _grammar_sampling_spec(request, engine):
+def _grammar_sampling_spec(request, engine, *, prepared_thinking: _ThinkingControl | None = None):
     target = _model_chat_protocol_target(engine)
     if not getattr(target,"supports_grammar",False):
         return None
@@ -14441,6 +14689,11 @@ def _grammar_sampling_spec(request, engine):
             spec = {"format":grammar_format,"tools":tools,
                     "mode":"required" if mode in {"required","function"} else "auto",
                     "name":name,"answer":spec,"parallel":request.parallel_tool_calls is not False}
+    envelope = getattr(target, "grammar_envelope", None)
+    if spec is not None and envelope and spec.get("format") != envelope:
+        # Models whose output is framed (message headers, channels) own the
+        # framing; the requested format becomes the answer inside it.
+        spec = {"format": str(envelope), "answer": spec}
     if spec is not None:
         thinking_markers = getattr(target, "grammar_thinking_markers", None)
         special_ids = getattr(target, "grammar_special_token_ids", None)
@@ -14450,8 +14703,10 @@ def _grammar_sampling_spec(request, engine):
             if thinking_markers:
                 spec["thinking_markers"] = list(thinking_markers)
             else:
-                thinking = _thinking_control_from_request(request,chat_default_max_tokens=None)
-                spec["reasoning_open"] = _model_template_thinking_enabled(thinking)
+                thinking = _request_thinking_control(
+                    request, engine, chat_default_max_tokens=None, prepared=prepared_thinking
+                )
+                spec["reasoning_open"] = _thinking_effectively_open(thinking)
         from hipengine.generation.grammar import compile_spec
         from llguidance import LLMatcher
         try:
@@ -14470,6 +14725,7 @@ def _tool_call_sampling_constraint(
     engine: Any,
     *,
     chat_default_max_tokens: int | None,
+    prepared_thinking: _ThinkingControl | None = None,
 ) -> ToolCallConstraintSpec | None:
     if getattr(_model_chat_protocol_target(engine),"model_owned_tool_grammar",False):
         return None
@@ -14491,11 +14747,19 @@ def _tool_call_sampling_constraint(
         constraint_mode = "required" if mode == "required" else "auto"
     if not names:
         return None
-    thinking = _thinking_control_from_request(
+    thinking = _request_thinking_control(
         request,
+        engine,
         chat_default_max_tokens=chat_default_max_tokens,
+        prepared=prepared_thinking,
     )
-    thinking_enabled = thinking.enabled is not False
+    # Whether a reasoning block may appear: the template's effective state
+    # when known, otherwise anything not explicitly disabled.
+    thinking_enabled = (
+        thinking.effective_enabled
+        if thinking.effective_enabled is not None
+        else thinking.enabled is not False
+    )
     forbidden = (_THINKING_START_MARKER,) if not thinking_enabled else ()
     return ToolCallConstraintSpec(
         tool_names=names,
@@ -16683,6 +16947,40 @@ def _structured_json_object_prefix_validation(
     return False
 
 
+def _json_object_close_forcing_for_phase(
+    request: CompletionRequest | ChatCompletionRequest,
+    engine: Any,
+    *,
+    thinking_budget: Mapping[str, Any],
+    prepared_thinking: _ThinkingControl | None,
+    chat_default_max_tokens: int | None,
+) -> bool:
+    """JSON-object forcing, unless it would start inside an open reasoning block.
+
+    The constraint follows the reasoning phase only through a thinking-budget
+    state. Without one (a model that cannot track ``</think>`` on the host), a
+    prompt that opens reasoning would get ``{`` forced as its first reasoning
+    token, so the forcing is skipped and the structured-output check still
+    validates the answer.
+    """
+
+    if not _json_object_close_forcing(request):
+        return False
+    if not getattr(_model_chat_protocol_target(engine), "supports_json_object_close_forcing", True):
+        # The generator enforces JSON another way (its output grammar) or not
+        # at all; the answer is validated after generation either way.
+        return False
+    if not isinstance(request, ChatCompletionRequest) or thinking_budget:
+        return True
+    if request.continuation_id is not None:
+        return True
+    thinking = _request_thinking_control(
+        request, engine, chat_default_max_tokens=chat_default_max_tokens,
+        prepared=prepared_thinking,
+    )
+    return thinking.effective_enabled is not True
+
+
 def _json_object_close_forcing(request: CompletionRequest | ChatCompletionRequest) -> bool:
     response_mode = _response_format_mode(request)
     guided_mode = _guided_json_mode_from_value(getattr(request, "guided_json", None), validate=False)
@@ -17881,6 +18179,10 @@ def _reasoning_initially_open_for_prompt(
 ) -> bool:
     target = _model_chat_protocol_target(engine)
     parser = getattr(target, "chat_reasoning_parser", None)
+    source_text = getattr(prompt, "source_text", None)
+    if isinstance(source_text, str):
+        # Prepared prompts carry the exact rendered text; no decode needed.
+        prompt = source_text
     if not isinstance(prompt, str):
         ids_detector = getattr(parser, "initially_open_ids", None)
         if callable(ids_detector):

@@ -1573,12 +1573,24 @@ class Qwen35GGUFBringupGenerator:
     supports_stream_logprobs: ClassVar[bool] = True
     chat_template_reasoning_effort = True
 
+    @property
+    def chat_reasoning_parser(self):
+        # The embedded template opens <think> in the prompt; the completion
+        # starts inside the block.
+        from hipengine.chat.reasoning import ChatMLThinkReasoningParser
+
+        tokenizer = getattr(self, "tokenizer", None)
+        decode = getattr(tokenizer, "decode", None)
+        return ChatMLThinkReasoningParser(
+            None if not callable(decode) else (lambda ids: decode(ids, skip_special=False))
+        )
+
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
-        spec = parse_template_reasoning_spec(
+        spec = template_reasoning_spec(
             getattr(getattr(self, "tokenizer", None), "chat_template", "")
         )
         return spec or ReasoningControlSpec(

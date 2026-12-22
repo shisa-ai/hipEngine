@@ -78,6 +78,9 @@ class LlamaDenseGenerator:
     supports_thinking_budget = False
     server_plain_ar_max_active_requests = 1
     chat_template_family = "chatml"
+    # No text-level JSON-object closer: JSON answers are validated after
+    # generation, the same with reasoning on or off.
+    supports_json_object_close_forcing = False
     execution_path = _LLAMA_DENSE_RESIDENT_PATH
 
     def __post_init__(self) -> None:

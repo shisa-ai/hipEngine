@@ -8,7 +8,8 @@ encode per-model dispatch tables.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 import re
 from typing import Any, Iterable, Mapping
 
@@ -97,6 +98,9 @@ class ReasoningControlSpec:
     numeric_strengths: tuple[tuple[str, int], ...] = ()
     system_override: str = "none"
     round_standard_levels: bool = True
+    # Standard names the template accepts but renders identically to another
+    # native level (Qwen3.8: ``high`` renders as ``xhigh``).
+    aliases: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_binary(self) -> bool:
@@ -118,9 +122,12 @@ class ReasoningControlSpec:
         if self.is_binary:
             resolution = {name: "on" for name in STANDARD_REASONING_LEVELS}
         else:
+            alias = dict(self.aliases)
             resolution = {
                 name: (
-                    nearest_native_level(name, self.native_levels)
+                    alias[name]
+                    if name in alias
+                    else nearest_native_level(name, self.native_levels)
                     if self.round_standard_levels or name in self.native_levels
                     else "unsupported"
                 )
@@ -199,6 +206,15 @@ class ReasoningControlSpec:
                 level=name,
                 requested=raw,
                 rounded=False,
+                off=False,
+            )
+        alias = dict(self.aliases)
+        if lowered in alias:
+            return ResolvedReasoning(
+                enabled=True,
+                level=alias[lowered],
+                requested=lowered,
+                rounded=True,
                 off=False,
             )
         if lowered in self.native_levels:
@@ -362,7 +378,154 @@ def parse_template_reasoning_spec(template: str | None) -> ReasoningControlSpec 
     )
 
 
+_PROBE_SENTINEL = "__hipengine_reasoning_probe__"
+_PROBE_OFF_ORDER: tuple[str, ...] = (
+    "off", "none", "no_think", "nothink", "disabled", "disable", "false", "0",
+)
+
+
+def probe_template_reasoning_spec(
+    template: str | None,
+    hints: ReasoningControlSpec | None = None,
+) -> ReasoningControlSpec | None:
+    """Derive the reasoning capability from what the template actually renders.
+
+    Renders a one-turn conversation with no control, with ``enable_thinking``
+    true/false, with each standard level, with each off alias, and with a
+    nonsense level. The levels the template accepts, which of them render the
+    same prompt, which one matches the no-control render (the default) and
+    whether an off render exists all come from those renders, so a template
+    that phrases its checks differently cannot be misread.
+
+    ``hints`` (normally ``parse_template_reasoning_spec``) supplies what renders
+    cannot show (numeric strengths, system-override wording) and is returned
+    unchanged when renders cannot decide: the template fails to render, or it
+    accepts any string as a level (Muse Glimmer 1.0), so a trained level cannot
+    be told from a typo.
+    """
+
+    if not template:
+        return hints
+    from hipengine.chat.embedded_template import render_embedded_chat_template
+
+    messages = [{"role": "user", "content": "Hi"}]
+
+    def render(*, effort: str | None = None, enabled: bool | None = None) -> str | None:
+        try:
+            return render_embedded_chat_template(
+                template,
+                messages,
+                enable_thinking=enabled,
+                reasoning_effort=effort,
+                # Muse templates read reasoning_strength as well.
+                extra_kwargs=None if effort is None else {"reasoning_strength": effort},
+            )
+        except Exception:  # noqa: BLE001 - a refused value is the answer
+            return None
+
+    baseline = render()
+    if baseline is None:
+        return hints
+    on = render(enabled=True)
+    off = render(enabled=False)
+    sentinel = render(effort=_PROBE_SENTINEL)
+    named = {name: render(effort=name) for name in STANDARD_REASONING_LEVELS}
+    base = hints or ReasoningControlSpec()
+
+    ignores_effort = sentinel == baseline and all(r == baseline for r in named.values())
+    if ignores_effort:
+        if on is None or off is None or on == off:
+            return hints
+        default_enabled = True if baseline == on else False if baseline == off else None
+        return replace(
+            base,
+            native_levels=(),
+            default_level=None,
+            default_enabled=default_enabled,
+            supports_off=True,
+            numeric_strengths=(),
+            aliases=(),
+        )
+    if sentinel is not None:
+        return hints
+
+    accepted = {name: text for name, text in named.items() if text is not None}
+    if not accepted:
+        return hints
+    groups: dict[str, list[str]] = {}
+    for name, text in accepted.items():
+        if text not in groups:
+            groups[text] = []
+        groups[text].append(name)
+    canonical: dict[str, str] = {}
+    for names in groups.values():
+        top = max(names, key=_level_index)
+        for name in names:
+            canonical[name] = top
+    native = tuple(sorted(set(canonical.values()), key=_level_index))
+    aliases = tuple(
+        (name, target) for name, target in sorted(canonical.items(), key=lambda i: _level_index(i[0]))
+        if name != target
+    )
+    default = groups.get(baseline)
+    default_level = canonical[default[0]] if default else base.default_level
+    if default_level not in native:
+        default_level = native[-1]
+
+    off_value = None
+    for name in _PROBE_OFF_ORDER:
+        text = render(effort=name)
+        if text is not None and text not in groups:
+            off_value = name
+            break
+    off_by_flag = off is not None and off != baseline and off not in groups
+    numeric = tuple(
+        (name, value) for name, value in base.numeric_strengths if name in native
+    )
+    return replace(
+        base,
+        native_levels=native,
+        default_level=default_level,
+        default_enabled=None,
+        supports_off=off_value is not None or off_by_flag,
+        off_value=off_value,
+        numeric_strengths=numeric,
+        aliases=aliases,
+    )
+
+
+@lru_cache(maxsize=32)
+def template_reasoning_spec(template: str | None) -> ReasoningControlSpec | None:
+    """The reasoning capability of ``template``: renders first, text second."""
+
+    return probe_template_reasoning_spec(template, parse_template_reasoning_spec(template))
+
+
+class ChatMLThinkReasoningParser:
+    """Reasoning state for ChatML templates whose prompt may open ``<think>``.
+
+    Qwen3.x embedded templates end the generation prompt with ``<think>\n``
+    when reasoning is on, so the completion starts inside the block and never
+    emits the opening tag. The server asks this parser whether the prompt's
+    last assistant turn left a block open.
+    """
+
+    def __init__(self, decode: Any | None = None) -> None:
+        self._decode = decode
+
+    def initially_open(self, prompt: Any) -> bool:
+        text = str(getattr(prompt, "source_text", prompt))
+        assistant = text.rsplit("<|im_start|>assistant", 1)[-1]
+        return assistant.rfind("<think>") > assistant.rfind("</think>")
+
+    def initially_open_ids(self, ids: Iterable[int]) -> bool:
+        if self._decode is None:
+            return False
+        return self.initially_open(self._decode(tuple(int(token) for token in ids)))
+
+
 __all__ = [
+    "ChatMLThinkReasoningParser",
     "REASONING_OFF_VALUES",
     "ReasoningControlError",
     "ReasoningControlSpec",
@@ -370,4 +533,6 @@ __all__ = [
     "STANDARD_REASONING_LEVELS",
     "nearest_native_level",
     "parse_template_reasoning_spec",
+    "probe_template_reasoning_spec",
+    "template_reasoning_spec",
 ]

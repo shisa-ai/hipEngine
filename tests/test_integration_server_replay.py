@@ -523,7 +523,7 @@ def test_replay_artifact_counts_chat_prompt_when_engine_loaded(tmp_path) -> None
             "model": "fake-model",
             "messages": [{"role": "user", "content": "secret chat prompt"}],
             "chat_template_kwargs": {"thinking_budget": "low"},
-            "thinking": {"budget_tokens": 32},
+            "thinking": {"budget_tokens": 12},
             "reasoning": {
                 "allow_unbounded": True,
                 "max_tokens": 12,
@@ -555,7 +555,7 @@ def test_replay_artifact_counts_chat_prompt_when_engine_loaded(tmp_path) -> None
     assert artifact["token_counts"]["prompt_tokens"] > 0
     assert artifact["sampling"]["chat_template_kwargs"]["thinking_budget"]["redacted"] == "sha256"
     assert artifact["sampling"]["chat_template_kwargs"]["thinking_budget"]["length"] == len("low")
-    assert artifact["sampling"]["thinking"] == {"budget_tokens": 32}
+    assert artifact["sampling"]["thinking"] == {"budget_tokens": 12}
     assert artifact["sampling"]["reasoning"]["allow_unbounded"] is True
     assert artifact["sampling"]["reasoning"]["max_tokens"] == 12
     assert artifact["sampling"]["reasoning"]["min_answer_tokens"] == 4

@@ -151,12 +151,20 @@ class Qwen35ParoOneTokenGenerator:
         from hipengine.tokenization.qwen35_paro import load_tokenizer_chat_template
         return load_tokenizer_chat_template(self.model_path)
 
+    @property
+    def chat_reasoning_parser(self):
+        # The embedded template opens <think> in the prompt; rendered prompts
+        # reach the server as text, so no decoder is needed.
+        from hipengine.chat.reasoning import ChatMLThinkReasoningParser
+
+        return ChatMLThinkReasoningParser()
+
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
-        spec = parse_template_reasoning_spec(self._chat_template())
+        spec = template_reasoning_spec(self._chat_template())
         return spec or ReasoningControlSpec(
             native_levels=(), supports_off=True, default_enabled=True
         )

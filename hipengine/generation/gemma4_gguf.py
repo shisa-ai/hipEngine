@@ -358,9 +358,9 @@ class Gemma4GGUFGenerator:
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import (
             ReasoningControlSpec,
-            parse_template_reasoning_spec,
+            template_reasoning_spec,
         )
-        spec = parse_template_reasoning_spec(getattr(self.tokenizer, "chat_template", ""))
+        spec = template_reasoning_spec(getattr(self.tokenizer, "chat_template", ""))
         return spec or ReasoningControlSpec(
             native_levels=(), supports_off=True, default_enabled=False
         )

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime
 from functools import lru_cache
 import json
 import re
 from typing import Any
 
+from jinja2.ext import loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from hipengine.chat.errors import ChatRequestError
@@ -25,8 +27,13 @@ def _raise_template_error(message: object) -> None:
 
 @lru_cache(maxsize=16)
 def _compile_template(source: str):
-    environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    # Same environment shape as transformers' render_jinja_template: loop
+    # controls and strftime_now are part of the chat-template contract.
+    environment = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
+    )
     environment.globals["raise_exception"] = _raise_template_error
+    environment.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
     environment.filters["tojson"] = lambda value, **kwargs: json.dumps(
         value, ensure_ascii=False, **kwargs
     )

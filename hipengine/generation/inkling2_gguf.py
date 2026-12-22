@@ -249,7 +249,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         request, rows = self._prepare_text_rows(request)
         if len(rows) != 1:
             raise ValueError("Inkling 2 GGUF streaming requires exactly one prompt")
-        decoder = DecodeStream(skip_special_tokens=True)
+        decoder = DecodeStream(skip_special_tokens=False)
         prefixes = {sequence[:n] for sequence in request.stop_token_sequences for n in range(1, len(sequence))}
         max_prefix = max(map(len, prefixes), default=0)
         pending = []

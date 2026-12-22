@@ -872,8 +872,10 @@ def test_chat_completion_accepts_thinking_budget_prompt_hints() -> None:
         json={
             "model": "fake-model",
             "messages": [{"role": "user", "content": "think, then answer"}],
-            "chat_template_kwargs": {"thinking_budget": 99, "reasoning_effort": "low"},
-            "thinking_token_budget": 123,
+            # Hard-cap synonyms must agree (lead decision 2026-12-22:
+            # conflicting controls are a 400, not a silent override).
+            "chat_template_kwargs": {"thinking_budget": 456, "reasoning_effort": "low"},
+            "thinking_token_budget": 456,
             "max_think_tokens": 32,
             "min_answer_tokens": 8,
             "soft_close_window": 4,
@@ -894,8 +896,39 @@ def test_chat_completion_accepts_thinking_budget_prompt_hints() -> None:
     assert "begin closing during the final 4 hidden reasoning tokens" in prompt
     assert "use the close message 'closing now' only if budget pressure requires it" in prompt
     assert "use 'closing now</think>\\n' as the close sequence if budget pressure requires it" in prompt
-    assert "exceeding 99 hidden reasoning tokens" not in prompt
-    assert "exceeding 123 hidden reasoning tokens" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("body", "param"),
+    [
+        (
+            {"chat_template_kwargs": {"thinking_budget": 99}, "thinking_token_budget": 123},
+            "thinking_token_budget",
+        ),
+        ({"thinking_token_budget": 123, "thinking": {"budget_tokens": 456}}, "thinking.budget_tokens"),
+        (
+            {"hard_think_cap": 80, "thinking": {"budget_tokens": 50}, "reasoning": {"max_tokens": 12}},
+            "thinking.budget_tokens",
+        ),
+        ({"min_answer_tokens": 70, "thinking": {"min_answer_tokens": 30}}, "thinking.min_answer_tokens"),
+        ({"soft_close_window": 60, "reasoning": {"soft_close_window": 3}}, "reasoning.soft_close_window"),
+    ],
+)
+def test_chat_completion_conflicting_budget_synonyms_are_400(body, param) -> None:
+    fake = FakeLLM(outputs=["answer"])
+    app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={"model": "fake-model", "messages": [{"role": "user", "content": "think"}], **body},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["param"] == param
+    assert "conflicting reasoning budgets" in error["message"]
+    assert fake.calls == []
 
 
 def test_chat_completion_lowers_thinking_budget_into_sampling_params() -> None:
@@ -999,7 +1032,7 @@ def test_chat_completion_allow_unbounded_preserves_explicit_hard_cap() -> None:
     assert fake.tokenize_calls == ["</think>"]
 
 
-def test_chat_completion_reasoning_object_budget_overrides_top_level_controls() -> None:
+def test_chat_completion_reasoning_object_budget_controls_lower_to_sampling() -> None:
     fake = FakeLLM(outputs=["answer"], token_map={"closing</think>\n": [42, 43, 44]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
@@ -1010,12 +1043,8 @@ def test_chat_completion_reasoning_object_budget_overrides_top_level_controls() 
             "model": "fake-model",
             "messages": [{"role": "user", "content": "think"}],
             "max_tokens": 100,
-            "chat_template_kwargs": {"thinking_budget": 99},
-            "thinking_token_budget": 123,
-            "hard_think_cap": 80,
-            "min_answer_tokens": 70,
-            "soft_close_window": 60,
-            "thinking": {"budget_tokens": 50, "min_answer_tokens": 30},
+            "hard_think_cap": 12,
+            "thinking": {"budget_tokens": 12, "min_answer_tokens": 4},
             "reasoning": {
                 "effort": "high",
                 "max_tokens": 12,
@@ -1033,10 +1062,6 @@ def test_chat_completion_reasoning_object_budget_overrides_top_level_controls() 
     assert "reserve at least 4 tokens for the final answer or tool call" in prompt
     assert "begin closing during the final 3 hidden reasoning tokens" in prompt
     assert "use 'closing</think>\\n' as the close sequence if budget pressure requires it" in prompt
-    assert "exceeding 99 hidden reasoning tokens" not in prompt
-    assert "exceeding 123 hidden reasoning tokens" not in prompt
-    assert "exceeding 80 hidden reasoning tokens" not in prompt
-    assert "exceeding 50 hidden reasoning tokens" not in prompt
     sampling = fake.calls[-1][1]
     assert sampling.thinking_hard_token_cap == 12
     assert sampling.thinking_soft_close_window == 3
