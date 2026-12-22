@@ -3540,7 +3540,11 @@ def _prompt_context_tokens(prompt: PromptInput) -> int | None:
 
 
 class _MTPCircuitBreaker:
-    """Restart-scoped protection for repeated MTP backend/runtime failures."""
+    """Restart-scoped protection for consecutive MTP backend/runtime failures.
+
+    A request that really speculated and never had to recover clears its scope's
+    count. An open scope stays open until restart.
+    """
 
     def __init__(self, *, threshold: int = 3) -> None:
         if int(threshold) <= 0:
@@ -3619,6 +3623,28 @@ class _MTPCircuitBreaker:
                     "error_type": type(exc).__name__,
                 }
             )
+
+    def record_success(
+        self,
+        scope: tuple[str, str, str, str],
+        outputs: Sequence[Any],
+    ) -> None:
+        """Clear the count only on proof that MTP worked.
+
+        A request can finish without drafting, or by falling back to AR after a
+        failed cycle. Neither says the provider recovered.
+        """
+
+        if scope in self._opened or scope not in self._failures:
+            return
+        blocks = [
+            block for output in outputs
+            if (block := _mtp_execution_accounting(output)) is not None
+        ]
+        if any(_mtp_counted_int(block.get("recoverable_failures")) for block in blocks):
+            return
+        if any(_mtp_counted_int(block.get("generated_draft_tokens")) for block in blocks):
+            del self._failures[scope]
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -4616,7 +4642,8 @@ class _GenerationBatcher:
                     breaker.attach(engine)
                 raise
             else:
-                if breaker is not None:
+                if breaker is not None and scope is not None:
+                    breaker.record_success(scope, raw_outputs)
                     breaker.attach(engine)
         elif str(route) == _SPECULATIVE_PROVIDER_ROUTE:
             # Generic providers receive the original budget, even under hint.
@@ -4662,6 +4689,8 @@ class _GenerationBatcher:
             item.mtp_dispatch.record(item.thinking_policy, sampling, sampling)
         if engine is None:
             engine = self._engine_factory()
+        breaker = self._mtp_circuit_breaker if route == _SPECULATIVE_MTP_BATCH_ROUTE else None
+        accounted: Any = None
         try:
             async for chunk in _stream_engine_text(
                 engine,
@@ -4671,16 +4700,20 @@ class _GenerationBatcher:
             ):
                 if _queued_generation_cancelled(item):
                     raise GenerationCancelled(_queued_generation_finish_details(item))
+                if breaker is not None and _mtp_execution_accounting(chunk) is not None:
+                    accounted = chunk  # Counts are cumulative; keep the last.
                 await item.stream_queue.put(chunk)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            breaker = self._mtp_circuit_breaker
-            if route == _SPECULATIVE_MTP_BATCH_ROUTE and breaker is not None:
+            if breaker is not None:
                 breaker.record_failure(breaker.scope(engine, item.prompts), exc)
                 breaker.attach(engine)
             await _finish_stream_queued_generation(item, exception=exc)
             return
+        if breaker is not None and accounted is not None:
+            breaker.record_success(breaker.scope(engine, item.prompts), (accounted,))
+            breaker.attach(engine)
         await _finish_stream_queued_generation(item)
 
     async def _stream_many(self, item: _QueuedGeneration, engine: Any) -> None:

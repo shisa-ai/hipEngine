@@ -106,6 +106,7 @@ from tests.support.server_api_fakes import (
     RealizedGroupArtifactScopedSpeculativeMTPFakeLLM,
     ResidentSessionPromptFakeLLM,
     SpeculativeMTPFakeLLM,
+    _speculative_mtp_execution_block,
 )
 from tests.support.server_api_support import (
     _asgi_chat_post,
@@ -304,6 +305,85 @@ def test_mtp_circuit_breaker_opens_by_scope_and_restart_resets() -> None:
     restarted = _MTPCircuitBreaker(threshold=2)
     assert restarted.snapshot()["state"] == "closed"
     assert restarted.is_open(scope) is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("counts", "clears"),
+    [
+        ({}, True),
+        ({"generated_draft_tokens": 0, "cycles": 0}, False),
+        ({"recoverable_failures": 1}, False),
+    ],
+    ids=["speculated", "never-drafted", "fell-back-to-ar"],
+)
+def test_only_a_working_mtp_request_clears_the_breaker_count(stream, counts, clears) -> None:
+    class Flaky(FailingSpeculativeMTPFakeLLM):
+        fail = True
+
+        def _output(self, kind):
+            return kind(text="ok", telemetry=GenerationTelemetry.from_decode_counts(
+                prompt_tokens=1, generated_tokens=1, row_index=0, phase="answer",
+                sampler_mode="greedy_fast", execution_path="test",
+                diagnostics={"specdec2_mtp2": {**_speculative_mtp_execution_block(), **counts}},
+            ))
+
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            if self.fail:
+                return super().generate_speculative_mtp_detailed(prompts, sampling_params)
+            return [self._output(GenerationOutput) for _ in prompts]
+
+        def stream_speculative_mtp_detailed(self, prompts, sampling_params):
+            if self.fail:
+                yield from super().stream_speculative_mtp_detailed(prompts, sampling_params)
+            yield self._output(GenerationStreamChunk)
+            yield GenerationStreamChunk(text="")  # no telemetry on the last chunk
+
+    async def run() -> None:
+        fake = Flaky()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        scope = breaker.scope(fake, ("prompt",))
+        other = (*scope[:3], "4096")
+        breaker.record_failure(other, RuntimeError("another prompt length"))
+
+        async def send() -> None:
+            args = (("prompt",), SamplingParams(max_tokens=2))
+            if stream:
+                async for _ in batcher.stream(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE):
+                    pass
+            else:
+                await batcher.submit(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+
+        for fail in (True, False, True):
+            fake.fail = fail
+            if fail:
+                with pytest.raises(RuntimeError, match="injected MTP"):
+                    await send()
+            else:
+                await send()
+        # Two failures around one success: consecutive only if it proved nothing.
+        assert breaker.is_open(scope) is (not clears)
+        counted = {tuple(row["scope"]): row["count"] for row in fake.mtp_circuit_breaker_state["failures"]}
+        assert counted == {scope: 1 if clears else 2, other: 1}
+
+    asyncio.run(run())
+
+
+def test_a_late_success_does_not_close_an_open_breaker() -> None:
+    breaker = _MTPCircuitBreaker(threshold=1)
+    scope = ("model", "backend", "production", "256")
+    breaker.record_failure(scope, RuntimeError("failed"))
+    working = GenerationOutput(text="ok", telemetry=GenerationTelemetry.from_decode_counts(
+        prompt_tokens=1, generated_tokens=1, row_index=0, phase="answer",
+        sampler_mode="greedy_fast", execution_path="test",
+        diagnostics={"specdec2_mtp2": _speculative_mtp_execution_block()},
+    ))
+    breaker.record_success(scope, (working,))
+    assert breaker.is_open(scope)
+    assert breaker.snapshot()["failures"][0]["count"] == 1
 
 
 @pytest.mark.parametrize("stream", [False, True])
