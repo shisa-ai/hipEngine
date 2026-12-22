@@ -3575,17 +3575,16 @@ class _MTPCircuitBreaker:
             or getattr(engine, "backend", "unknown")
         )
         profile = str(getattr(engine, "resolved_execution_profile", None) or "strict")
+        return model, backend, profile, self.context_bucket(prompts)
+
+    @staticmethod
+    def context_bucket(prompts: Sequence[PromptInput]) -> str:
         lengths = [
             int(length)
             for length in (_prompt_context_tokens(prompt) for prompt in prompts)
             if length is not None and int(length) > 0
         ]
-        context_bucket = (
-            "unknown"
-            if not lengths
-            else str(((max(lengths) + 255) // 256) * 256)
-        )
-        return model, backend, profile, context_bucket
+        return "unknown" if not lengths else str(((max(lengths) + 255) // 256) * 256)
 
     @property
     def operator_disabled(self) -> bool:
@@ -3869,9 +3868,19 @@ class _GenerationBatcher:
     def _group_key(self, item: _QueuedGeneration) -> tuple[str, tuple[Any, ...]]:
         route = str(item.route)
         decision = item.route_decision or {}
+        # Availability and success/failure accounting use one scope per
+        # dispatch. A longer peer must not replace a shorter request's bucket.
+        breaker = self._mtp_circuit_breaker
+        bucket = None
+        if breaker is not None and (
+            route in {_SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_MTP_AUTO_ROUTE, _SPECULATIVE_MTP_K0_ROUTE}
+            or decision.get("static_intent_allowed")
+        ):
+            bucket = breaker.context_bucket(item.prompts)
         return (
             route,
             (
+                bucket,
                 decision.get("plan_fingerprint") or decision.get("policy_fingerprint"),
                 decision.get("static_intent_allowed"),
                 # MTP intent is attached once per group from the group's route

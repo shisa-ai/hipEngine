@@ -372,6 +372,58 @@ def test_only_a_working_mtp_request_clears_the_breaker_count(stream, counts, cle
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('blocked', [0, 1])
+def test_late_breaker_only_affects_its_queued_prompt_bucket(monkeypatch, explicit, blocked):
+    async def run():
+        fake = SpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ((7,) * 256, (8,) * 257)
+        dispatch = batcher._run
+        ready = asyncio.Event()
+
+        async def dispatch_pair():
+            await ready.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, '_run', dispatch_pair)
+        receipts = [_MTPDispatch(), _MTPDispatch()]
+
+        async def request(index):
+            return [chunk async for chunk in batcher.stream(
+                (prompts[index],), SamplingParams(max_tokens=3),
+                route=_SPECULATIVE_MTP_BATCH_ROUTE, mtp_dispatch=receipts[index],
+                route_decision={'request_mode': 'explicit' if explicit else 'automatic'},
+            )]
+
+        async with asyncio.timeout(5):
+            tasks = [asyncio.create_task(request(i)) for i in range(2)]
+            while batcher.queue_depth() < 2:
+                await asyncio.sleep(0)
+            breaker.record_failure(breaker.scope(fake, (prompts[blocked],)), RuntimeError('late'))
+            ready.set()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        peer = 1 - blocked
+        # The single-stream fake receives a flat sequence of token IDs.
+        assert [call[0] for call in fake.mtp_calls] == [tuple(map(str, prompts[peer]))]
+        assert isinstance(results[peer], list) and results[peer]
+        assert receipts[peer].stream_route == _SPECULATIVE_MTP_BATCH_ROUTE
+        if explicit:
+            assert isinstance(results[blocked], OpenAIHTTPError)
+            assert 'mtp_circuit_breaker_open' in str(results[blocked])
+            assert not fake.stream_calls
+        else:
+            assert isinstance(results[blocked], list) and results[blocked]
+            assert receipts[blocked].stream_route == 'default'
+            assert receipts[blocked].stream_decision['reason'] == 'mtp_circuit_breaker_open'
+
+    asyncio.run(run())
+
+
 def test_a_late_success_does_not_close_an_open_breaker() -> None:
     breaker = _MTPCircuitBreaker(threshold=1)
     scope = ("model", "backend", "production", "256")
