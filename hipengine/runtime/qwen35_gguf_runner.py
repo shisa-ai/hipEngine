@@ -1608,6 +1608,60 @@ class Qwen35GGUFBlockVerifyResult:
 
 
 @dataclass(frozen=True)
+class Qwen35GGUFDraftProposalResult:
+    """Host-visible SoloSpec chain draft proposal result.
+
+    ``input_token_ids`` is the full draft block, with the visible pending root
+    token at row 0.  ``proposal_token_ids`` and ``hidden_seeds`` cover only
+    rows ``1..B-1``, the masked proposal rows.  ``hidden_seeds[row]`` is the
+    FP32 post-output_norm LM-head input for draft row ``row + 1``.
+    """
+
+    input_token_ids: list[int]
+    proposal_token_ids: list[int]
+    hidden_seeds: np.ndarray
+    start_position: int
+    lm_head_logits_f32: np.ndarray | None = None
+    pre_output_norm_hidden: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.start_position < 0:
+            raise ValueError("start_position must be non-negative")
+        if len(self.input_token_ids) < 2:
+            raise ValueError("draft proposal block requires at least two rows")
+        if len(self.proposal_token_ids) != len(self.input_token_ids) - 1:
+            raise ValueError("proposal_token_ids must match the B-1 masked rows")
+        if self.hidden_seeds.ndim != 2 or self.hidden_seeds.dtype != np.float32:
+            raise ValueError("hidden_seeds must be a rank-2 float32 array")
+        if self.hidden_seeds.shape[0] != len(self.proposal_token_ids):
+            raise ValueError("hidden_seeds rows must match proposal_token_ids length")
+        if self.pre_output_norm_hidden is not None:
+            if self.pre_output_norm_hidden.shape != self.hidden_seeds.shape:
+                raise ValueError("pre_output_norm_hidden shape must match hidden_seeds")
+            if self.pre_output_norm_hidden.dtype != np.float32:
+                raise ValueError("pre_output_norm_hidden must be float32")
+        if self.lm_head_logits_f32 is not None:
+            if self.lm_head_logits_f32.ndim != 2:
+                raise ValueError("lm_head_logits_f32 must be rank-2")
+            if self.lm_head_logits_f32.shape[0] != len(self.proposal_token_ids):
+                raise ValueError("lm_head_logits_f32 rows must match proposal_token_ids length")
+            if self.lm_head_logits_f32.dtype != np.float32:
+                raise ValueError("lm_head_logits_f32 must be float32")
+
+
+@dataclass(frozen=True)
+class _Qwen35GGUFDraftRunResult:
+    """Internal host-visible draft trunk output for a selected LM-head row slice."""
+
+    input_token_ids: list[int]
+    hidden_seeds: np.ndarray
+    start_position: int
+    lm_head_token_ids: np.ndarray
+    pre_output_norm_hidden: np.ndarray | None = None
+    lm_head_logits_f32: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
 class Qwen35GGUFPackedVerifyDeviceResult:
     """Stable packed target rows retained on device through selected commit."""
 
@@ -21621,6 +21675,113 @@ class Qwen35GGUFResidentSession:
         cache until that verify pass overwrites them.
         """
 
+        tokens = [int(token) for token in input_token_ids]
+        result = self._run_draft_block(
+            tokens,
+            bidirectional=bidirectional,
+            lora_state=lora_state,
+            capture_pre_output_norm_hidden=capture_pre_output_norm_hidden,
+            capture_lm_head_logits=capture_lm_head_logits,
+            record_stage_timings=record_stage_timings,
+            stream=stream,
+            lm_head_start_row=0,
+            lm_head_row_count=len(tokens),
+        )
+        return Qwen35GGUFBlockVerifyResult(
+            input_token_ids=result.input_token_ids,
+            token_ids=[int(token) for token in result.lm_head_token_ids.tolist()],
+            hidden_seeds=np.ascontiguousarray(result.hidden_seeds, dtype=np.float32),
+            start_position=result.start_position,
+            pre_output_norm_hidden=result.pre_output_norm_hidden,
+            lm_head_logits_f32=result.lm_head_logits_f32,
+        )
+
+    def propose_draft_block(
+        self,
+        pending_token_id: int,
+        *,
+        width: int = 32,
+        mask_token_id: int = 248063,
+        lora_state: object | None = None,
+        capture_pre_output_norm_hidden: bool = False,
+        capture_lm_head_logits: bool = False,
+        record_stage_timings: bool = False,
+        stream: int = 0,
+    ) -> Qwen35GGUFDraftProposalResult:
+        """Run one bidirectional SoloSpec draft pass and return chain proposals.
+
+        Row 0 is the visible pending root token; rows ``1..width-1`` are the
+        mask token.  The LM head runs only over the ``width-1`` masked hidden
+        rows, and the mask token is suppressed before greedy argmax, matching
+        the reference chain rollout.  Committed target state is restored before
+        returning, so verification can start from the unchanged prefix.
+        """
+
+        width = int(width)
+        if width < 2:
+            raise ValueError("SoloSpec draft width must be at least 2")
+        pending = int(pending_token_id)
+        mask = int(mask_token_id)
+        if self.runner is None or self.runner.weights is None:
+            raise RuntimeError("GGUF resident session is closed")
+        vocab_size = int(self.runner.vocab_size)
+        for name, token in (("pending_token_id", pending), ("mask_token_id", mask)):
+            if token < 0 or token >= vocab_size:
+                raise ValueError(f"{name} must lie in [0, {vocab_size})")
+        tokens = [pending] + [mask] * (width - 1)
+        result = self._run_draft_block(
+            tokens,
+            bidirectional=True,
+            lora_state=lora_state,
+            capture_pre_output_norm_hidden=capture_pre_output_norm_hidden,
+            capture_lm_head_logits=capture_lm_head_logits,
+            record_stage_timings=record_stage_timings,
+            stream=stream,
+            lm_head_start_row=1,
+            lm_head_row_count=width - 1,
+        )
+        logits = result.lm_head_logits_f32
+        if logits is None and np.any(result.lm_head_token_ids == mask):
+            result = self._run_draft_block(
+                tokens,
+                bidirectional=True,
+                lora_state=lora_state,
+                capture_pre_output_norm_hidden=capture_pre_output_norm_hidden,
+                capture_lm_head_logits=True,
+                record_stage_timings=record_stage_timings,
+                stream=stream,
+                lm_head_start_row=1,
+                lm_head_row_count=width - 1,
+            )
+            logits = result.lm_head_logits_f32
+        if logits is not None:
+            proposal_logits = np.array(logits, dtype=np.float32, copy=True)
+            proposal_logits[:, mask] = -np.inf
+            proposals = [int(token) for token in np.argmax(proposal_logits, axis=-1).tolist()]
+        else:
+            proposals = [int(token) for token in result.lm_head_token_ids.tolist()]
+        return Qwen35GGUFDraftProposalResult(
+            input_token_ids=list(tokens),
+            proposal_token_ids=proposals,
+            hidden_seeds=np.ascontiguousarray(result.hidden_seeds, dtype=np.float32),
+            start_position=result.start_position,
+            lm_head_logits_f32=result.lm_head_logits_f32,
+            pre_output_norm_hidden=result.pre_output_norm_hidden,
+        )
+
+    def _run_draft_block(
+        self,
+        input_token_ids: list[int] | tuple[int, ...],
+        *,
+        bidirectional: bool,
+        lora_state: object | None,
+        capture_pre_output_norm_hidden: bool,
+        capture_lm_head_logits: bool,
+        record_stage_timings: bool,
+        stream: int,
+        lm_head_start_row: int,
+        lm_head_row_count: int,
+    ) -> _Qwen35GGUFDraftRunResult:
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
         if self.kv_storage_dtype != DType.BF16:
@@ -21634,6 +21795,17 @@ class Qwen35GGUFResidentSession:
         vocab_size = int(self.runner.vocab_size)
         if any(token < 0 or token >= vocab_size for token in tokens):
             raise ValueError(f"draft token ids must lie in [0, {vocab_size})")
+        lm_head_start_row = int(lm_head_start_row)
+        lm_head_row_count = int(lm_head_row_count)
+        if lm_head_start_row < 0 or lm_head_start_row >= rows:
+            raise ValueError(
+                f"draft LM-head start row {lm_head_start_row} must lie in [0, {rows})"
+            )
+        if lm_head_row_count <= 0 or lm_head_start_row + lm_head_row_count > rows:
+            raise ValueError(
+                f"draft LM-head row slice [{lm_head_start_row}, "
+                f"{lm_head_start_row + lm_head_row_count}) exceeds draft rows={rows}"
+            )
         start = int(self._position)
         end = start + rows
         if end > int(self.scratch.max_positions):
@@ -21853,29 +22025,32 @@ class Qwen35GGUFResidentSession:
                         )
                     src, dst = dst, src
             recorder.mark("draft_trunk_done")
+            selected_hidden_ptr = (
+                src.ptr + lm_head_start_row * int(self.runner.hidden_size) * 2
+            )
             if capture_pre_output_norm_hidden:
                 pre_output_norm_hidden_host = _copy_bf16_rows_to_host_f32(
-                    src.ptr,
-                    rows,
+                    selected_hidden_ptr,
+                    lm_head_row_count,
                     self.runner.hidden_size,
                     runtime=runtime,
                 )
             output_norm_weight_ptr = self.runner.weights.root("output_norm").allocation().tensor.ptr
             gguf_rmsnorm_bf16_f32_weight(
-                src.ptr,
+                selected_hidden_ptr,
                 output_norm_weight_ptr,
                 bulk_scratch.norm.ptr,
-                rows=rows,
+                rows=lm_head_row_count,
                 hidden_size=self.runner.hidden_size,
                 eps=self.runner.weights.config.rms_norm_eps,
                 stream=stream,
                 runtime=runtime,
             )
             gguf_rmsnorm_bf16_f32_weight_out_f32(
-                src.ptr,
+                selected_hidden_ptr,
                 output_norm_weight_ptr,
                 hidden_seed_buf.ptr,
-                rows=rows,
+                rows=lm_head_row_count,
                 hidden_size=self.runner.hidden_size,
                 eps=self.runner.weights.config.rms_norm_eps,
                 stream=stream,
@@ -21883,14 +22058,14 @@ class Qwen35GGUFResidentSession:
             )
             self._enqueue_target_block_rows_from_hidden(
                 bulk_scratch.norm.ptr,
-                rows,
+                lm_head_row_count,
                 activation_dtype=GGUF_ACTIVATION_BF16,
                 stream=stream,
                 require_logits=bool(capture_lm_head_logits),
             )
             recorder.mark("draft_lm_head")
             token_host = self._read_target_block_row_tokens(
-                rows,
+                lm_head_row_count,
                 stream=stream,
                 update_decode_index=False,
             )
@@ -21898,7 +22073,7 @@ class Qwen35GGUFResidentSession:
                 if self._verify_logits_buf is None:
                     raise RuntimeError("GGUF verifier logits buffer is closed")
                 lm_head_logits_host = np.empty(
-                    (rows, int(self.runner.vocab_size)), dtype=np.float32
+                    (lm_head_row_count, int(self.runner.vocab_size)), dtype=np.float32
                 )
                 copy_device_to_host(
                     host_array_ptr(lm_head_logits_host),
@@ -21906,7 +22081,9 @@ class Qwen35GGUFResidentSession:
                     lm_head_logits_host.nbytes,
                     runtime=runtime,
                 )
-            hidden_host = np.empty((rows, self.runner.hidden_size), dtype=np.float32)
+            hidden_host = np.empty(
+                (lm_head_row_count, self.runner.hidden_size), dtype=np.float32
+            )
             copy_device_to_host(
                 host_array_ptr(hidden_host),
                 hidden_seed_buf,
@@ -21926,11 +22103,11 @@ class Qwen35GGUFResidentSession:
             finally:
                 for buffer in draft_span_buffers:
                     free(buffer, runtime=runtime)
-        return Qwen35GGUFBlockVerifyResult(
+        return _Qwen35GGUFDraftRunResult(
             input_token_ids=tokens,
-            token_ids=[int(token) for token in token_host.tolist()],
             hidden_seeds=np.ascontiguousarray(hidden_host, dtype=np.float32),
             start_position=start,
+            lm_head_token_ids=token_host,
             pre_output_norm_hidden=(
                 None
                 if pre_output_norm_hidden_host is None

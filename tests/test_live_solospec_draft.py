@@ -20,6 +20,8 @@ ADAPTER = Path("/models/solospec/Qwen3.8-27B-SoloSpec")
 SEED = [1, 2, 13, 14, 198, 264, 374, 11, 323, 279, 304, 369, 429, 1, 13, 198]
 BLOCK = [101, 202, 303, 404, 505, 606, 707, 808]
 BLOCK16 = BLOCK + [909, 1010, 1111, 1212, 1313, 1414, 1515, 1616]
+MASK_TOKEN_ID = 248063
+STOP_IDS = frozenset((248044, 248046))
 
 
 def _require_hip_arch() -> str:
@@ -243,3 +245,161 @@ def test_draft_block_bidirectional_lora_and_state_isolation(session) -> None:
         if lora is not None:
             lora.close()
         session._free_linear_state_snapshot(snapshot)
+
+
+def _fixed_chat_prompts() -> tuple[list[int], ...]:
+    from hipengine.loading.gguf import scan_gguf
+    from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+
+    tokenizer = Qwen35GGUFTokenizer.from_gguf_info(scan_gguf(MODEL))
+    # Qwen3.8-27B SoloSpec training and evaluation use thinking off, which
+    # renders an empty think block before the assistant content.
+    texts = (
+        "<|im_start|>user\nThe capital of France is<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "<|im_start|>user\nWrite a short poem about the sea.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    )
+    return tuple(tokenizer.encode(text, allow_special=True) for text in texts)
+
+
+def _run_chain_acceptance(
+    session, lora, prompt_ids: list[int], *, width: int, max_new_tokens: int
+) -> dict[str, float]:
+    prefill = session.prefill(
+        prompt_ids, return_logits=False, capture_hidden_seed_fp32=True
+    )
+    pending = int(prefill.token_id)
+    generated = 0
+    cycles = 0
+    proposed_draft_tokens = 0
+    accepted_draft_tokens = 0
+    checked_isolation = False
+    while generated < max_new_tokens:
+        pos = int(session._position)
+        snapshot = session._linear_state_snapshot()
+        try:
+            proposal = session.propose_draft_block(
+                pending,
+                width=width,
+                mask_token_id=MASK_TOKEN_ID,
+                lora_state=lora,
+            )
+            assert proposal.input_token_ids == [pending] + [MASK_TOKEN_ID] * (width - 1)
+            assert len(proposal.proposal_token_ids) == width - 1
+            assert proposal.hidden_seeds.shape == (width - 1, session.runner.hidden_size)
+            assert np.all(np.isfinite(proposal.hidden_seeds))
+            assert MASK_TOKEN_ID not in proposal.proposal_token_ids
+            if not checked_isolation:
+                _assert_committed_position(session, pos)
+                _assert_linear_state_matches_snapshot(session, snapshot)
+                checked_isolation = True
+            verify_input = [pending] + proposal.proposal_token_ids
+            verified = session.verify_target_block(verify_input)
+            accepted = 0
+            for draft_token, target_token in zip(
+                proposal.proposal_token_ids, verified.token_ids
+            ):
+                if draft_token != target_token:
+                    break
+                accepted += 1
+            emitted = verify_input[: 1 + accepted]
+            bonus = int(verified.token_ids[accepted])
+            proposed_draft_tokens += width - 1
+            accepted_draft_tokens += accepted
+            cycles += 1
+            terminal = next(
+                (token for token in emitted if token in STOP_IDS), None
+            )
+            visible = emitted if terminal is None else emitted[: emitted.index(terminal)]
+            generated += len(visible)
+            session._restore_linear_state_snapshot(snapshot, position=pos)
+            if visible:
+                session.verify_target_block(visible, advance_state_only=True)
+            pending = bonus
+            if terminal is not None or pending in STOP_IDS:
+                break
+            if generated >= max_new_tokens:
+                break
+        finally:
+            session._free_linear_state_snapshot(snapshot)
+    return {
+        "generated": generated,
+        "cycles": cycles,
+        "proposed_draft_tokens": proposed_draft_tokens,
+        "accepted_draft_tokens": accepted_draft_tokens,
+    }
+
+
+def test_draft_proposals_and_chain_acceptance(session) -> None:
+    prompts = _fixed_chat_prompts()
+    lora = None
+    try:
+        prefill = session.prefill(
+            SEED, return_logits=False, capture_hidden_seed_fp32=True
+        )
+        pending = int(prefill.token_id)
+        pos = int(session._position)
+        snapshot = session._linear_state_snapshot()
+        try:
+            lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+            width = 32
+            input_tokens = [pending] + [MASK_TOKEN_ID] * (width - 1)
+            full = session.draft_block(
+                input_tokens,
+                bidirectional=True,
+                lora_state=lora,
+                capture_lm_head_logits=True,
+            )
+            proposal = session.propose_draft_block(
+                pending,
+                width=width,
+                mask_token_id=MASK_TOKEN_ID,
+                lora_state=lora,
+                capture_lm_head_logits=True,
+            )
+            _assert_committed_position(session, pos)
+            _assert_linear_state_matches_snapshot(session, snapshot)
+            assert proposal.input_token_ids == input_tokens
+            assert proposal.lm_head_logits_f32 is not None
+            assert proposal.lm_head_logits_f32.shape == (
+                width - 1,
+                session.runner.vocab_size,
+            )
+            assert np.array_equal(
+                proposal.lm_head_logits_f32, full.lm_head_logits_f32[1:]
+            )
+            assert np.array_equal(proposal.hidden_seeds, full.hidden_seeds[1:])
+            suppressed = proposal.lm_head_logits_f32.copy()
+            suppressed[:, MASK_TOKEN_ID] = -np.inf
+            expected = np.argmax(suppressed, axis=-1).tolist()
+            assert proposal.proposal_token_ids == expected
+            print(
+                f"solospec chain proposals width={width}: "
+                f"lm_head_rows={proposal.lm_head_logits_f32.shape[0]} "
+                f"slice_parity=exact"
+            )
+        finally:
+            if lora is not None:
+                session._restore_linear_state_snapshot(snapshot, position=pos)
+            session._free_linear_state_snapshot(snapshot)
+
+        for prompt_index, prompt_ids in enumerate(prompts):
+            stats = _run_chain_acceptance(
+                session, lora, prompt_ids, width=32, max_new_tokens=48
+            )
+            rate = stats["accepted_draft_tokens"] / stats["proposed_draft_tokens"]
+            accepted_per_cycle = stats["accepted_draft_tokens"] / stats["cycles"]
+            tokens_per_cycle = stats["generated"] / stats["cycles"]
+            print(
+                f"solospec chain prompt={prompt_index} "
+                f"generated={stats['generated']:.0f} cycles={stats['cycles']:.0f} "
+                f"accepted={stats['accepted_draft_tokens']:.0f}/"
+                f"{stats['proposed_draft_tokens']:.0f} "
+                f"rate={rate:.4f} accepted_drafts_per_cycle={accepted_per_cycle:.3f} "
+                f"tokens_per_cycle={tokens_per_cycle:.3f}"
+            )
+            assert stats["cycles"] > 0
+            assert stats["generated"] > 0
+            assert 0.0 <= rate <= 1.0
+    finally:
+        if lora is not None:
+            lora.close()
