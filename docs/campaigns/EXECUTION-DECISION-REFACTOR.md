@@ -242,6 +242,25 @@ pass fails the suite: verify the fix, remove the marker and refresh the baseline
 | The migration introduced the failure | Repair or revert the responsible move. Keep the approved baseline and expectations unchanged. |
 | The defect is unrelated to the step | Record it in the step's worklog entry for separate triage. Continue only where it cannot invalidate the comparison. |
 
+## Proposed campaign roles and review process
+
+| Role | Proposed model | Responsibility |
+| --- | --- | --- |
+| Orchestrator | `gpt-6.3-astra` | Scope each change, pin the baseline, verify results and resolve review findings. |
+| Coding subagent | `ds41f` | Write the regression test first, implement the scoped change and report the checks run. |
+| Review subagent | `gpt-6.3-astra` | Start with fresh context. Trace decision ownership and find regressions the tests could miss. |
+| Additional independent reviewer | Claude Opus 5.6 | Challenge fallback behavior and the evidence for preserved speed and output quality. |
+
+At regression readiness and before accepting a migration, give both reviewers
+the same revision, diff, requirements and test or benchmark evidence. Ask them
+to answer the [review questions](#questions-for-reviewers) independently before
+sharing findings. The orchestrator checks findings against the code or a
+reproducer and records the outcome. Review does not grant migration approval.
+
+For Opus, confirm the model ID and pipe the review brief and diff to Claude
+Code directly with `claude -p --model "$OPUS_MODEL_ID" --tools "Read,Grep,Glob"`.
+No ACP adapter is required.
+
 ## Regression readiness before migration
 
 **One lead go/no-go per substantive migration:** one each for 1A, 1B, 2, 3
