@@ -167,7 +167,8 @@ def test_dual_rotate_staged_bf16_matches_separate_and_keyed_reuse(_libs, _runtim
         keyed_barrier_dev = _alloc(_runtime, bufs, 8)
         from hipengine.core.memory import copy_host_to_device, host_array_ptr
 
-        copy_host_to_device(keyed_barrier_dev, host_array_ptr(np.zeros(2, dtype=np.int32)), runtime=_runtime)
+        barrier_init = np.zeros(2, dtype=np.int32)
+        copy_host_to_device(keyed_barrier_dev, host_array_ptr(barrier_init), runtime=_runtime)
 
         paro_rotate1_bf16(
             x_dev.ptr, rot_ref_a.ptr, pa_dev.ptr, ta_dev.ptr, sa_dev.ptr,

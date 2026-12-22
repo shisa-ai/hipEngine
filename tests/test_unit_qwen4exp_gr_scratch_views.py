@@ -27,8 +27,10 @@ def test_scale_views_preserve_fallback_capacity_and_single_ownership(monkeypatch
     assert scale == DeviceBuffer(scratch.gate.ptr, rows * 4 * 4)
     assert mirror == DeviceBuffer(scratch.normalized.ptr, rows * 2560 * 2)
     assert scratch.gate.nbytes == scratch.normalized.nbytes == rows * 4 * 2560 * 4
-    assert len(allocated) == 6
-    assert scratch.barrier == allocated[-1]
+    assert len(allocated) == 7
+    assert scratch.barrier == allocated[-2]
+    assert scratch.wmma_partial == allocated[-1]
+    assert scratch.wmma_partial.nbytes == 8 * 8 * 320 * 4
     assert scratch.barrier.nbytes == 256
     assert memset_calls == [(scratch.barrier.ptr, 0, 256)]
     for kwargs in ({"rows": 0, "branches": 4}, {"rows": rows, "branches": -1},

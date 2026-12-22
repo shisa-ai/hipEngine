@@ -72,6 +72,7 @@ def _fake_session(
     )
     runner = _fake_dense_qwen36_runner()
     runner.vocab_size = 248_320
+    runner.weights.config.layer_types = (gguf_runner.FULL_ATTENTION,)
     session = object.__new__(Qwen35GGUFResidentSession)
     session.__dict__.update(
         runner=runner,
