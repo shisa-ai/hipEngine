@@ -27,6 +27,11 @@ from hipengine.benchmark.provenance import collect_model_identity, detect_device
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
 from hipengine.speculative.delegation import StagedAdapterDelegation
 import hipengine.generation.qwen35_gguf_mtp2 as _qwen35_gguf_mtp2_module
+from hipengine.generation.speculative_failure import (
+    SharedPrefixReplayUnavailable,
+    TargetReplayOwnershipError,
+    has_device_fault,
+)
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipError
 from hipengine.core.memory import free, malloc, memory_stats
@@ -10088,24 +10093,24 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if allocation is None and getattr(row, "kv_allocation", None) is None:
             return None
         if allocation is not row.kv_allocation or self._kv_pool is None:
-            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+            raise TargetReplayOwnershipError(
                 "SPECDEC2 target replay lost its KV lease"
             )
         # A live refcount only shows that someone holds the page.
         if self._kv_pool.allocations.get(int(row.request_id)) is not allocation:
-            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+            raise TargetReplayOwnershipError(
                 "SPECDEC2 target replay lease is not the pool's allocation"
             )
         blocks = allocation.block_ids
         if len(tokens) > len(blocks) * 256:
-            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+            raise TargetReplayOwnershipError(
                 "SPECDEC2 target replay exceeds its KV lease"
             )
         boundary = 0
         for index, block in enumerate(blocks):
             refs = self._kv_pool.refcount(block)
             if refs < 1:
-                raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+                raise TargetReplayOwnershipError(
                     "SPECDEC2 target replay found an unowned page"
                 )
             if refs > 1:
@@ -10120,7 +10125,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             or entry.snapshot.position != boundary
             or entry.snapshot.block_ids != blocks[:boundary // 256]
         ):
-            raise _qwen35_gguf_mtp2_module.SharedPrefixReplayUnavailable(
+            raise SharedPrefixReplayUnavailable(
                 "no exact target snapshot before the private suffix"
             )
         return entry.snapshot
@@ -10183,7 +10188,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         except NotImplementedError:
             if any(snapshot is not None for snapshot in snapshots):
                 # Scalar prefill resets to zero and cannot preserve shared pages.
-                raise _qwen35_gguf_mtp2_module.SharedPrefixReplayUnavailable(
+                raise SharedPrefixReplayUnavailable(
                     "packed target replay refused the private suffix"
                 )
             # This rebuild runs after the cycle already published committed
@@ -10581,7 +10586,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """
 
         rows = tuple(int(request_id) for request_id in request_ids)
-        if not rows or _qwen35_gguf_mtp2_module._has_device_fault(error):
+        if not rows or has_device_fault(error):
             return None
         if str(phase) not in {"prefill", "decode"}:
             return self._contain_speculative_execution_failure(

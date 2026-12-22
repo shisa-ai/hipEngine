@@ -10,6 +10,7 @@ import pytest
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.hip import HipError
 from hipengine.core.memory import DeviceBuffer
 from hipengine.core.tensor import Tensor
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
@@ -2129,7 +2130,7 @@ def test_packed_provider_restore_failure_disables_fallback_and_drop_retries(
     assert row.mtp2_recoverable_failures == 0
     # Only this request is lost. A device fault still leaves the scope unproven.
     assert adapter.containment_evidence(plan, RuntimeError("cycle failed")) == ("partial", (10,))
-    assert adapter.containment_evidence(plan, mtp2_module.HipError(719, "copy")) is None
+    assert adapter.containment_evidence(plan, HipError(719, "copy")) is None
 
     # A target rebuild that worked does not make the draft undo complete.
     physical = mtp2_module._PhysicalTargetCommitError("commit failed")
@@ -3105,8 +3106,6 @@ def test_adapter_recovers_only_precommit_failure_with_canonical_target_cursors()
     rows[20].lease.session.position = 10
     assert adapter.recover_cycle_failure(plan, RuntimeError("late")) is False
 
-    from hipengine.core.hip import HipError
-
     fault = HipError(719, "unspecified launch failure")
     wrapped = RuntimeError("commit failed")
     wrapped.__cause__ = fault
@@ -3398,7 +3397,6 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
 )
 def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure, retired) -> None:
     """A failed rebuild ends its own rows; shared-state faults stay fatal."""
-    from hipengine.core.hip import HipError
     from hipengine.core.hipblaslt import HipblasLtError
 
     synced = []
@@ -3491,7 +3489,6 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
 @pytest.mark.parametrize("fault", [None, "context", "rollback"])
 def test_rollback_failure_does_not_hide_an_uncertain_target_commit(fault) -> None:
     """The host cursor still looks canonical, but the device state moved."""
-    from hipengine.core.hip import HipError
 
     row = SimpleNamespace(
         slot=SimpleNamespace(seq_position=9),

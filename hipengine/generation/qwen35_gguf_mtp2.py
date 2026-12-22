@@ -7,14 +7,13 @@ from dataclasses import dataclass, field, replace
 import os
 import sys
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipError, HipMemcpyKind
-from hipengine.core.hipblaslt import HipblasLtError
+from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -52,6 +51,17 @@ from hipengine.generation.sampling import (
     constraint_skips_token_text,
     logprobs_requested,
     speculative_sampling_mode,
+)
+from hipengine.generation.speculative_failure import (
+    CycleFailure,
+    SharedPrefixReplayUnavailable,
+    TargetReplayOwnershipError,
+    _PhysicalTargetCommitError,
+    assess_cycle_failure,
+    error_chain,
+    has_device_fault,
+    physical_commit_failure,
+    record_failure_reason,
 )
 from hipengine.speculative.accounting import (
     PRIMING_SOURCE_ABSENT,
@@ -103,7 +113,6 @@ from hipengine.speculative.interfaces import (
     TargetVerifyBuffers,
 )
 from hipengine.speculative.mtp import MtpProposalContext
-from hipengine.speculative.native_cycle import NativeSpecTargetCommitUncertainError
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
 from hipengine.speculative.provider import (
     SpeculativeRequestSemantics,
@@ -402,71 +411,6 @@ class _C1ShadowAdapterState:
     lifecycle: C1ShadowSessionLifecycle
     provider: Any
     resource_bundle: Mapping[str, Any]
-
-
-class _PhysicalTargetCommitError(RuntimeError):
-    """Target state may be committed; AR fallback requires canonical rebuild."""
-
-    target_ids: tuple[int, ...] = ()
-    retire_ids: tuple[int, ...] = ()
-    rebuild_failure: str | None = None
-
-    def __str__(self) -> str:
-        message = super().__str__()
-        if self.rebuild_failure is None:
-            return message
-        return f"{message}; target rebuild failed: {self.rebuild_failure}"
-
-
-def _error_chain(error: BaseException) -> Iterator[BaseException]:
-    """Walk every cause, context and group member of a failure once."""
-    pending: list[BaseException | None] = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        yield current
-        pending.extend((current.__cause__, current.__context__))
-        if isinstance(current, BaseExceptionGroup):
-            pending.extend(current.exceptions)
-
-
-def _has_device_fault(error: BaseException) -> bool:
-    """Whether a failure involves a device fault or a non-recoverable interrupt."""
-    return any(
-        not isinstance(item, Exception) or isinstance(item, (HipError, HipblasLtError))
-        for item in _error_chain(error)
-    )
-
-
-def _uncertain_target_commit(error: BaseException) -> bool:
-    """Whether a target graph may have advanced a row nobody restored.
-
-    The host cursor cannot show this: it moves only after the graph's result is
-    read back.
-    """
-    return any(
-        isinstance(item, NativeSpecTargetCommitUncertainError) and not item.target_restored
-        for item in _error_chain(error)
-    )
-
-
-def _physical_commit_failure(error: BaseException) -> _PhysicalTargetCommitError | None:
-    """Find an uncertain target commit, even behind a later rollback failure."""
-    return next(
-        (item for item in _error_chain(error) if isinstance(item, _PhysicalTargetCommitError)),
-        None,
-    )
-
-
-class SharedPrefixReplayUnavailable(RuntimeError):
-    """The target group cannot replay without rewriting a shared page."""
-
-
-class TargetReplayOwnershipError(RuntimeError):
-    """KV lease ownership is inconsistent, so no row can be safely retired."""
 
 
 def _row_eos_token_id(row: Any, tokenizer: Any = None) -> int | None:
@@ -6627,7 +6571,7 @@ class Qwen35GGUFMTP2Adapter:
             return False
         # Rollback runs first and can fail too. Its error must not hide a commit
         # that already moved the target: the cursors alone still look canonical.
-        physical = _physical_commit_failure(error)
+        physical = physical_commit_failure(error)
         if physical is not None:
             if physical is not error:
                 reason = f"{reason}; commit={type(physical).__name__}:{physical}"
@@ -6637,7 +6581,7 @@ class Qwen35GGUFMTP2Adapter:
                 None,
             )
             category = "postcommit_rebuild_failed"
-            retirable = not _has_device_fault(error)
+            retirable = not has_device_fault(error)
             restored = False
             if retirable:
                 try:
@@ -6649,9 +6593,9 @@ class Qwen35GGUFMTP2Adapter:
                         category = "shared_prefix_replay_unavailable"
                     physical.rebuild_failure = f"{type(rebuild_error).__name__}: {rebuild_error}"
                     # Device faults and broken page ownership can affect peers.
-                    retirable = not _has_device_fault(rebuild_error) and not any(
+                    retirable = not has_device_fault(rebuild_error) and not any(
                         isinstance(item, TargetReplayOwnershipError)
-                        for item in _error_chain(rebuild_error)
+                        for item in error_chain(rebuild_error)
                     )
             if not restored:
                 if physical.rebuild_failure is not None:
@@ -6662,61 +6606,30 @@ class Qwen35GGUFMTP2Adapter:
                     physical.retire_ids = physical.target_ids
                 else:
                     category = "postcommit_failure_fatal"
-                for row in rows:
-                    row.mtp2_failure_reasons.extend((category, reason))
+                record_failure_reason(rows, category, reason)
                 return False
             if self._pending_provider_restore(plan):
                 # The rebuild restored the target, but the draft undo failed.
                 physical.retire_ids = tuple(plan.speculative_request_ids)
-                for row in rows:
-                    row.mtp2_failure_reasons.extend(
-                        ("provider_restore_pending_ar_fallback_refused", reason)
-                    )
+                record_failure_reason(
+                    rows, "provider_restore_pending_ar_fallback_refused", reason
+                )
                 return False
-            for row in rows:
-                row.mtp2_recoverable_failures += 1
-                row.mtp2_failure_reasons.extend(
-                    ("postcommit_target_rebuild_ar_fallback", reason)
-                )
-            return True
-        # A matching cursor only proves row position, not device health.
-        if _has_device_fault(error):
-            return False
-        committed = self._committed_request_ids(plan)
-        if committed:
-            # A row of this cycle already published its committed tokens and
-            # advanced its cursor, so the outer scheduler is behind it.  An
-            # autoregressive fallback would decode from the advanced position
-            # and drop the committed tokens from the client stream; containment
-            # retires exactly those rows instead.
-            for row in rows:
-                row.mtp2_failure_reasons.extend(
-                    ("postcommit_eager_commit_ar_fallback_refused", reason)
-                )
-            return False
-        if _uncertain_target_commit(error):
-            for row in rows:
-                row.mtp2_failure_reasons.extend(
-                    ("uncertain_target_commit_ar_fallback_refused", reason)
-                )
-            return False
-        if self._pending_provider_restore(plan):
-            for row in rows:
-                row.mtp2_failure_reasons.extend(
-                    ("provider_restore_pending_ar_fallback_refused", reason)
-                )
-            return False
-        for row in rows:
-            if row.slot is None or row.lease is None:
-                return False
-            if int(row.lease.session.position) != int(row.slot.seq_position):
-                return False
-        for row in rows:
-            row.mtp2_recoverable_failures += 1
-            row.mtp2_failure_reasons.extend(
-                ("precommit_failure_ar_fallback", reason)
+            record_failure_reason(
+                rows, "postcommit_target_rebuild_ar_fallback", reason, recovered=True
             )
+            return True
+        refusal = self._assess_cycle_failure(plan, error).fallback_refusal
+        if refusal is not None:
+            record_failure_reason(rows, refusal, reason)
+            return False
+        record_failure_reason(rows, "precommit_failure_ar_fallback", reason, recovered=True)
         return True
+
+    def _assess_cycle_failure(self, plan: SpecRequestPlan, error: BaseException) -> CycleFailure:
+        return assess_cycle_failure(
+            self.owner, plan, error, pending_undo=self._pending_provider_restore
+        )
 
     def _pending_provider_restore(self, plan: SpecRequestPlan) -> tuple[int, ...]:
         """Cycle requests whose undo has not completed yet."""
@@ -6735,64 +6648,14 @@ class Qwen35GGUFMTP2Adapter:
                 pending.append(int(request_id))
         return tuple(pending)
 
-    def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
-        """Rows of this cycle whose canonical commit the owner already recorded."""
-
-        committed = getattr(self.owner, "execution_committed_request_ids", None)
-        recorded = (
-            frozenset() if not callable(committed) else frozenset(committed())
-        )
-        if not recorded:
-            return ()
-        return tuple(
-            int(request_id)
-            for request_id in plan.speculative_request_ids
-            if int(request_id) in recorded
-        )
-
     def containment_evidence(
         self,
         plan: SpecRequestPlan,
         error: BaseException,
     ) -> tuple[str, tuple[int, ...]] | None:
-        """Mutation class and retirable rows for a failed speculative cycle.
+        """Mutation class and retirable rows for a failed speculative cycle."""
 
-        Returns ``("committed", rows)`` when this cycle recorded a canonical
-        commit before the failure, ``("partial", rows)`` when no commit was
-        recorded but rows cannot be proven canonical (their device cursor moved
-        past the slot record, their undo did not complete, or their lease is
-        unreachable), and ``None`` when
-        the mutation window stays unresolved. A failed physical commit is
-        retirable only when the executor identified the exact group and its
-        rebuild failed without a device fault or broken KV ownership.
-        Canonical rows are recovery's responsibility.
-        """
-
-        if _has_device_fault(error):
-            return None
-        physical = _physical_commit_failure(error)
-        if physical is not None:
-            if physical.retire_ids and physical.retire_ids == tuple(plan.speculative_request_ids):
-                return "partial", physical.retire_ids
-            return None
-        committed = self._committed_request_ids(plan)
-        uncertain = _uncertain_target_commit(error)
-        pending = self._pending_provider_restore(plan)
-        retirable: list[int] = []
-        for request_id in plan.speculative_request_ids:
-            rid = int(request_id)
-            if rid in committed:
-                continue
-            row = self.owner._row(rid)
-            if uncertain or rid in pending or row is None or row.slot is None or row.lease is None:
-                retirable.append(rid)
-                continue
-            if int(row.lease.session.position) != int(row.slot.seq_position):
-                retirable.append(rid)
-        if not committed and not retirable:
-            return None
-        rows = (*committed, *retirable)
-        return ("committed" if committed else "partial", rows)
+        return self._assess_cycle_failure(plan, error).containment()
 
     def release_request(self, request_id: int) -> None:
         rid = int(request_id)
