@@ -25,6 +25,15 @@ def _raise_template_error(message: object) -> None:
     raise ChatRequestError(str(message), param="messages")
 
 
+def _tojson(value: Any, ensure_ascii: bool = False, indent: Any = None,
+            separators: Any = None, sort_keys: bool = False) -> str:
+    """transformers' ``tojson``: templates may pass any of these explicitly."""
+
+    return json.dumps(
+        value, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys
+    )
+
+
 @lru_cache(maxsize=16)
 def _compile_template(source: str):
     # Same environment shape as transformers' render_jinja_template: loop
@@ -34,9 +43,7 @@ def _compile_template(source: str):
     )
     environment.globals["raise_exception"] = _raise_template_error
     environment.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
-    environment.filters["tojson"] = lambda value, **kwargs: json.dumps(
-        value, ensure_ascii=False, **kwargs
-    )
+    environment.filters["tojson"] = _tojson
     return environment.from_string(
         _GENERATION_TAG.sub(
             lambda match: "{} {} {}".format(

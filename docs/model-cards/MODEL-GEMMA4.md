@@ -58,14 +58,30 @@ contract and response metadata.
 
 - Multi-token stop sequences, forced-token queues, structured constraints,
   thinking budgets, `min_tokens`, and log probabilities are not implemented and
-  fail with a named error instead of silently changing the request.
+  fail with a named error instead of silently changing the request. The
+  capabilities manifest reports `token_budget: false` and
+  `budget_policy: prompt_hint_only` for this model.
+- JSON `response_format` is not constrained during decoding: the prompt asks
+  for bare JSON and the answer is validated after generation, with reasoning
+  on or off; a failing answer reports `schema_violation`.
 - A sampled request, or a greedy one with a penalty, a logit bias or suppressed
   tokens, copies each step's logits row to the host and selects the token
   there. A greedy request without them selects on the device.
 - KV storage is BF16. Other KV storage policies are not implemented for this
   generator.
-- Tool-call response parsing is not implemented. A server request containing
-  tools returns HTTP 400 `unsupported_parameter`.
+- Tool calls use the model's native
+  `<|tool_call>call:NAME{key:VALUE}<tool_call|>` form, rendered by the
+  embedded template and parsed after generation (`Gemma4ToolParser`,
+  `hipengine/chat/gemma4.py`), streaming and non-streaming, with reasoning on
+  or off. Parallel calls and OpenAI-style JSON-string arguments in the history
+  are supported. There is no decode-time tool grammar or forced prefix, so
+  `tool_choice: "required"` and a named function are prompt directives only:
+  a turn without the required call reports `tool_required_not_satisfied`, and
+  a call to another function reports `invalid_tool_call`. Live on gfx1151
+  (UD-Q4_K_XL): `auto`, reasoning on, parallel, streaming, `none` and a
+  tool-result follow-up behave correctly; a general `required` prompt was
+  answered in prose, and a named `get_time` call came with an extra
+  `get_weather` call.
 - BF16 attention uses request-owned global score scratch for 256/512-wide
   heads when a resident score row would exceed 64 KiB of shared memory. The
   fallback preserves the strict reduction order and batches at most four query
@@ -87,8 +103,9 @@ contract and response metadata.
 The review exercised direct generation, a 793-token prompt crossing the
 then-default 512-token prefill block, server chat with thinking enabled and disabled, SSE
 answer/reasoning separation, and an unsupported-tool request. The final live
-server returned a clean Paris answer with end-of-turn stopping and HTTP 400 for
-the unsupported tool request. Targeted Gemma regression tests cover request
+server returned a clean Paris answer with end-of-turn stopping and, at the
+time, HTTP 400 for the tool request; tool calls are now parsed (see
+Implementation limits). Targeted Gemma regression tests cover request
 controls, allocation cleanup, staging reuse, FFN and output-head geometry, and
 attention reduction/shared-memory boundaries.
 

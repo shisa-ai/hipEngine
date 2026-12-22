@@ -1947,7 +1947,8 @@ def test_chat_completion_tool_constraint_requires_tokenize_and_detokenize() -> N
 
 
 def test_chat_completion_tool_choice_none_suppresses_tool_call_start_token() -> None:
-    fake = FakeLLM(outputs=["plain answer"], token_map={"<tool_call>": [77, 78]})
+    # Qwen's <tool_call> is one special token.
+    fake = FakeLLM(outputs=["plain answer"], token_map={"<tool_call>": [77]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
 
@@ -1968,6 +1969,27 @@ def test_chat_completion_tool_choice_none_suppresses_tool_call_start_token() -> 
     assert fake.tokenize_calls == ["<tool_call>"]
     assert fake.calls[-1][1].suppress_token_ids == (13, 77)
     assert response.json()["choices"][0]["message"]["content"] == "plain answer"
+
+
+def test_chat_completion_tool_choice_none_never_suppresses_part_of_a_text_marker() -> None:
+    # A tokenizer without the special token splits the marker into ordinary
+    # text; suppressing its first piece ("<") would break ordinary output.
+    fake = FakeLLM(outputs=["plain answer"], token_map={"<tool_call>": [77, 78]})
+    app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        json={
+            "model": "fake-model",
+            "messages": [{"role": "user", "content": "answer without tools"}],
+            "tool_choice": "none",
+            "suppress_token_ids": [13],
+            "tools": [
+                {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert fake.calls[-1][1].suppress_token_ids == (13,)
 
 
 @pytest.mark.parametrize(

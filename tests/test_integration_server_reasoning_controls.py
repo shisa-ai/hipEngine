@@ -71,7 +71,7 @@ _LAGUNA_TEMPLATE = """\
 _HY4_TEMPLATE = """\
 {%- if reasoning_effort == 'no_think' -%}NO_THINK{%- else -%}THINK:{{ reasoning_effort }}{%- endif -%}
 |{{ messages[0]['content'] }}
-"""
+ASSISTANT:{% if reasoning_effort == 'no_think' %}<think:opensource></think:opensource>{% else %}<think:opensource>{% endif %}"""
 
 _INKLING2_TEMPLATE = """\
 {%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.3, "medium": 0.6, "high": 0.9, "xhigh": 1.0, "max": 1.2} -%}
@@ -125,9 +125,14 @@ def _laguna_target():
 
 
 def _hy4_target():
+    from hipengine.chat.hy4 import HY4_GRAMMAR_MARKERS
+
     target = object.__new__(Hy4GGUFGenerator)
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    target._template = env.from_string(_HY4_TEMPLATE)
+    target.tokenizer = SimpleNamespace(
+        chat_template=_HY4_TEMPLATE,
+        token_to_id={marker: 120030 + i for i, marker in enumerate(HY4_GRAMMAR_MARKERS.values())},
+    )
+    target._grammar_tokenizer = object()  # validation is stubbed by captured_grammar
     return target
 
 
@@ -571,6 +576,9 @@ def test_model_owned_renderer_keeps_structured_output_instructions(
     assert response.status_code == 200, response.text
     prompt = _prompt_text(engine)
     assert "Return only JSON that satisfies this JSON schema" in prompt
+    # Live gfx1151 Gemma 4 fenced its JSON in Markdown under the bare schema
+    # instruction and failed validation; it answers bare JSON with this one.
+    assert "Do not wrap it in Markdown or prose." in prompt
     # One system message, whatever the model's framing.
     assert prompt.count("<|im_start|>system") + prompt.count("<system>") == 1
     if with_system:
@@ -948,6 +956,41 @@ def test_omission_gets_the_default_level_host_budget():
     assert _sampling(_engine).thinking_hard_token_cap is None
 
 
+_BUDGET_FIELDS = ("thinking_close_token_ids", "thinking_hard_token_cap", "thinking_soft_close_window")
+
+
+def _qwen36_budget(body):
+    engine, response = _post(_qwen36_target(), {"max_tokens": 40000, **body})
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    return tuple(getattr(sampling, name) for name in _BUDGET_FIELDS)
+
+
+@pytest.mark.parametrize("alias", ["on", "ON", "enable", "enabled", "true"])
+def test_binary_on_aliases_get_the_high_budget(alias):
+    # Review: reasoning_effort="on" looked up "on" in the budget table and
+    # got no cap (16384 for omission and explicit high, None for "on"),
+    # and "on" plus nested "high" was rejected as a conflict.
+    high = _qwen36_budget({"reasoning_effort": "high"})
+    assert high[1] == 16384
+    assert _qwen36_budget({"reasoning_effort": alias}) == high
+    assert _qwen36_budget({"reasoning_effort": alias, "thinking": {"effort": "high"}}) == high
+    assert _qwen36_budget({"reasoning_effort": alias, "enable_thinking": True}) == high
+
+
+def test_binary_named_levels_keep_their_own_budget():
+    # Validate the space: a named level on an on/off template still picks
+    # its own budget, and a different-budget pair stays a conflict.
+    low = _qwen36_budget({"reasoning_effort": "low"})
+    assert low[1] == 512
+    assert low != _qwen36_budget({"reasoning_effort": "on"})
+    _engine, response = _post(
+        _qwen36_target(),
+        {"max_tokens": 40000, "reasoning_effort": "on", "thinking": {"effort": "low"}},
+    )
+    assert response.status_code == 400
+
+
 def _inkling2_grammar_target():
     target = _inkling2_target()
     ids = iter(range(200001, 200100))
@@ -986,3 +1029,255 @@ def test_inkling2_tools_use_its_message_grammar(captured_grammar):
     spec = captured_grammar[-1]
     assert spec["format"] == "inkling2_messages"
     assert spec["mode"] == "required" and spec["tools"] == tools
+
+
+@pytest.mark.parametrize("body", [{}, {"enable_thinking": False}, {"reasoning_effort": "high"}])
+def test_gemma4_json_is_admitted_the_same_with_reasoning_on_or_off(body):
+    # Live gfx1151 Gemma 4: JSON with reasoning on was admitted (forcing is
+    # skipped inside reasoning) while default/off JSON got a 400 from the
+    # runner's "structured constraints" refusal. The generator has no JSON
+    # closer, so the server never asks for one and validates the answer.
+    engine, response = _post(_gemma4_target(), {"response_format": _JSON_FORMAT, **body})
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is False
+
+
+def test_capability_report_follows_thinking_budget_support():
+    from hipengine.server.api import _reasoning_controls_capability
+
+    gemma = _reasoning_controls_capability(
+        tokenizer_backed=True, engine=RecordingEngine(_gemma4_target())
+    )
+    assert gemma["model"]["supports_thinking_budget"] is False
+    assert gemma["token_budget"] is False
+    assert gemma["token_budget_enforced"] is False
+    assert gemma["budget_policy"] == "prompt_hint_only"
+    assert gemma["effort_defaults"] == {}
+    assert not any(gemma[name] for name in ("hard_close_token_forcing", "soft_close_bias", "eos_suppression"))
+
+    budgeted = _reasoning_controls_capability(tokenizer_backed=True, engine=None)
+    assert budgeted["token_budget"] is True
+    assert budgeted["effort_defaults"]["high"]["hard_think_cap"] == 16384
+    assert _reasoning_controls_capability(tokenizer_backed=False, engine=None)["token_budget"] is False
+
+
+_GEMMA_TOOLS = [{"type": "function", "function": {
+    "name": "get_weather", "description": "weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+_GEMMA_CALL = '<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>}<tool_call|>'
+
+
+@pytest.mark.parametrize("tool_choice", [
+    "auto", "required", {"type": "function", "function": {"name": "get_weather"}},
+])
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "high"}, {"enable_thinking": False}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_gemma4_native_tool_calls(tool_choice, controls, stream):
+    engine = RecordingEngine(_gemma4_target(), reply=_GEMMA_CALL)
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": tool_choice, **controls},
+                        stream=stream, engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    sampling = engine.calls[-1][1]
+    # Nothing the Gemma runner refuses: no decode-time constraint or forcing.
+    assert sampling.tool_call_constraint is None
+    assert not sampling.forced_tokens_pending and not sampling.post_thinking_forced_tokens_pending
+    assert not sampling.force_sequence_completion_token_sequences
+    if stream:
+        import json
+        choices = [json.loads(line[6:])["choices"][0] for line in response.text.splitlines()
+                   if line.startswith("data: {") and json.loads(line[6:]).get("choices")]
+        calls = [c["function"] for ch in choices for c in ch["delta"].get("tool_calls") or []]
+        finish = choices[-1]["finish_reason"]
+        content = "".join(ch["delta"].get("content") or "" for ch in choices)
+    else:
+        message = response.json()["choices"][0]["message"]
+        calls = [c["function"] for c in message["tool_calls"]]
+        finish = response.json()["choices"][0]["finish_reason"]
+        content = message.get("content") or ""
+    assert calls[0]["name"] == "get_weather"
+    import json as _json
+    assert _json.loads("".join(c.get("arguments", "") for c in calls)) == {"city": "Osaka"}
+    assert finish == "tool_calls" and content == ""
+
+
+def test_gemma4_required_tool_without_a_call_is_reported():
+    engine = RecordingEngine(_gemma4_target(), reply="It is sunny.")
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": "required"},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_details"]["reason"] == "tool_required_not_satisfied"
+
+
+def test_gemma4_tool_choice_none_suppresses_only_its_own_call_marker():
+    engine = RecordingEngine(_gemma4_target(), reply="plain")
+    engine.tokenize = lambda text: [48] if text == "<|tool_call>" else [1, 2, 3]
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": "none"},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    assert engine.calls[-1][1].suppress_token_ids == (48,)
+
+
+@pytest.mark.parametrize(("tool_choice", "directive"), [
+    ("required", "You must call at least one function."),
+    ({"type": "function", "function": {"name": "get_weather"}}, "You must call the function named 'get_weather'."),
+    ("auto", None),
+])
+def test_gemma4_states_an_unenforced_tool_choice_in_the_prompt(tool_choice, directive):
+    engine = RecordingEngine(_gemma4_target(), reply=_GEMMA_CALL)
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": tool_choice},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    prompt = str(engine.calls[-1][0][0])
+    if directive is None:
+        assert "You must call" not in prompt
+    else:
+        assert directive in prompt
+
+
+@pytest.mark.parametrize(("max_tokens", "cap"), [(1, None), (3, 0), (4, 1), (64, 29)])
+def test_default_budget_yields_to_a_short_max_tokens(max_tokens, cap):
+    # Hy4 thinks by default and its close sequence is three tokens here; the
+    # server's default budget must not refuse a request (or the startup smoke)
+    # whose max_tokens cannot hold that sequence plus the answer reserve.
+    engine, response = _post(_hy4_target(), {"max_tokens": max_tokens})
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert getattr(sampling, "thinking_hard_token_cap", None) == cap
+
+
+def test_explicit_reserve_that_cannot_fit_is_still_refused():
+    _engine, response = _post(_hy4_target(), {"max_tokens": 2, "min_answer_tokens": 1})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "max_tokens"
+
+
+class _Hy4Engine(RecordingEngine):
+    def tokenize(self, text: str) -> list[int]:
+        return [120030] if text == "</think:opensource>" else [1, 2, 3]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_hy4_reasoning_uses_its_own_markers(stream):
+    engine, response = _post(
+        _hy4_target(), {"max_tokens": 64}, stream=stream,
+        engine_type=lambda target: _Hy4Engine(target, reply="plan it</think:opensource>Canberra"),
+    )
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think:opensource>")
+    sampling = _sampling(engine)
+    assert tuple(sampling.thinking_close_token_ids) == (120030,)
+    if stream:
+        events = _stream_events(response)
+        deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
+        reasoning = "".join(d.get("reasoning_content") or "" for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+    else:
+        message = response.json()["choices"][0]["message"]
+        reasoning, content = message.get("reasoning_content"), message["content"]
+    assert (reasoning, content) == ("plan it", "Canberra")
+
+
+def test_hy4_no_think_answer_is_content():
+    engine, response = _post(
+        _hy4_target(), {"reasoning_effort": "off"},
+        engine_type=lambda target: _Hy4Engine(target, reply="Canberra"),
+    )
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert message["content"] == "Canberra" and not message.get("reasoning_content")
+
+
+@pytest.mark.parametrize(("sequence", "status"), [
+    ("</think:opensource>", 200), ("\n</think:opensource>", 200), ("</think>", 400),
+])
+def test_hy4_hard_close_sequence_must_contain_its_marker(sequence, status):
+    _engine, response = _post(
+        _hy4_target(), {"hard_close_sequence": sequence},
+        engine_type=lambda target: _Hy4Engine(target),
+    )
+    assert response.status_code == status, response.text
+    if status == 400:
+        assert "</think:opensource>" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(("effort", "rendered", "rounded"), [
+    ("max", "THINK:max", False), ("xhigh", "THINK:max", True), ("medium", "THINK:high", True),
+])
+def test_hy4_serves_the_template_max_level(effort, rendered, rounded):
+    engine, response = _post(_hy4_target(), {"reasoning_effort": effort})
+    assert response.status_code == 200, response.text
+    assert rendered in _prompt_text(engine)
+    metadata = response.json()["hipengine"]["reasoning_controls"]
+    assert metadata["resolved_level"] == rendered.split(":")[1]
+    assert bool(metadata.get("rounded")) is rounded
+
+
+_HY4_CALL = (
+    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource>"
+    "<arg_value:opensource>5 <b></arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "off"}])
+@pytest.mark.parametrize(("tool_choice", "mode", "name"), [
+    (None, "auto", None), ("required", "required", None),
+    ({"type": "function", "function": {"name": "get_weather"}}, "required", "get_weather"),
+])
+def test_hy4_native_tool_calls(tool_choice, mode, name, controls, stream, captured_grammar):
+    reasoning = "" if controls else "look it up</think:opensource>"
+    body = {"tools": _GEMMA_TOOLS, "max_tokens": 64, **controls}
+    if tool_choice is not None:
+        body["tool_choice"] = tool_choice
+    engine, response = _post(
+        _hy4_target(), body, stream=stream,
+        engine_type=lambda target: _Hy4Engine(target, reply=reasoning + _HY4_CALL),
+    )
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert sampling.tool_call_constraint is None and not sampling.forced_tokens_pending
+    # Decoding enforces the choice, so the prompt does not have to plead for it.
+    assert "You must call" not in _prompt_text(engine)
+    spec = captured_grammar[-1]
+    assert (spec["format"], spec["mode"], spec["name"]) == ("hy4_tools", mode, name)
+    assert spec["reasoning_open"] is (not controls)
+    if stream:
+        choices = [e["choices"][0] for e in _stream_events(response) if e.get("choices")]
+        deltas = [c["delta"] for c in choices]
+        fragments = [call for d in deltas for call in d.get("tool_calls") or ()]
+        called = fragments[0]["function"]["name"]
+        arguments = "".join(f["function"].get("arguments") or "" for f in fragments)
+        thought = "".join(d.get("reasoning_content") or "" for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+        finish = choices[-1]["finish_reason"]
+    else:
+        choice = response.json()["choices"][0]
+        called = choice["message"]["tool_calls"][0]["function"]["name"]
+        arguments = choice["message"]["tool_calls"][0]["function"]["arguments"]
+        thought = choice["message"].get("reasoning_content") or ""
+        content, finish = choice["message"]["content"], choice["finish_reason"]
+    assert (called, json.loads(arguments), finish) == ("get_weather", {"city": "5 <b>"}, "tool_calls")
+    assert (thought, content or "") == ("" if controls else "look it up", "")
+
+
+def test_hy4_tool_choice_none_suppresses_its_call_marker(captured_grammar):
+    class Engine(_Hy4Engine):
+        def tokenize(self, text: str) -> list[int]:
+            return [120035] if text == "<tool_calls:opensource>" else super().tokenize(text)
+
+    engine, response = _post(_hy4_target(), {"tools": _GEMMA_TOOLS, "tool_choice": "none", "max_tokens": 64},
+                             engine_type=lambda target: Engine(target, reply="ok</think:opensource>No."))
+    assert response.status_code == 200, response.text
+    assert 120035 in _sampling(engine).suppress_token_ids
+    assert not captured_grammar
+
+
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "off"}])
+def test_hy4_json_runs_through_the_grammar_not_the_text_closer(controls, captured_grammar):
+    engine, response = _post(_hy4_target(), {"response_format": _JSON_FORMAT, "max_tokens": 64, **controls},
+                             engine_type=lambda target: _Hy4Engine(target))
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is False
+    assert captured_grammar[-1]["format"] == "json_schema"
+    assert captured_grammar[-1]["reasoning_open"] is (not controls)

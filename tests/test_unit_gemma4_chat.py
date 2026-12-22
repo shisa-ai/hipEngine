@@ -9,6 +9,8 @@ on the rendered markers rather than only on the absence of an exception.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from hipengine.chat.gemma4 import render_gemma4_chat
@@ -140,31 +142,24 @@ def test_server_splits_gemma_thought_channels_across_chunks(split) -> None:
     assert _strip_chat_terminal_markers("Paris.<turn|>") == "Paris."
 
 
-def test_server_tools_fail_with_the_missing_parser_capability() -> None:
+def test_server_tools_render_native_declarations() -> None:
+    from types import SimpleNamespace
+
     from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 
-    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object())
-    with pytest.raises(NotImplementedError, match="tool-call parsing"):
-        generator.render_chat_prompt(_MESSAGES, tools=[{"type": "function"}])
-
-    from hipengine.server.api import (
-        OpenAIHTTPError,
-        _render_chat_prompt_with_model_protocol, _thinking_control_from_request,
+    template = Path(
+        "/models/hf-hub/models--google--gemma-4-26B-A4B-it/snapshots/"
+        "4d7ae4984b7db7de8f8457170b3f1a419ee76d52/chat_template.jinja"
     )
-    from hipengine.server.schemas import ChatCompletionRequest
-    request = ChatCompletionRequest(
-        model="test", messages=_MESSAGES,
-        tools=[{"type": "function", "function": {
-            "name": "lookup", "parameters": {"type": "object", "properties": {}},
-        }}],
-    )
-    with pytest.raises(OpenAIHTTPError) as error:
-        _render_chat_prompt_with_model_protocol(
-            request, engine=generator, validate_tool_transcript=True,
-            thinking=_thinking_control_from_request(request, chat_default_max_tokens=None),
-        )
-    assert error.value.status_code == 400
-    assert "tool-call parsing" in str(error.value.message)
+    if not template.exists():
+        pytest.skip(f"local Gemma 4 template missing: {template}")
+    generator = object.__new__(Gemma4GGUFGenerator)
+    generator._tokenizer = SimpleNamespace(chat_template=template.read_text())
+    prompt = generator.render_chat_prompt(_MESSAGES, tools=[{"type": "function", "function": {
+        "name": "lookup", "description": "find", "parameters": {"type": "object", "properties": {}},
+    }}])
+    assert "<|tool>declaration:lookup" in prompt
+    assert generator.chat_tool_parser.name == "gemma4_tool_call"
 
 
 def test_gemma_reasoning_spans_and_length_phase_agree() -> None:

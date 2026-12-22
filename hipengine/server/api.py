@@ -44,6 +44,7 @@ from hipengine.llm import resolve_generation_surfaces
 from hipengine.chat.errors import ChatRequestError
 from hipengine.chat.reasoning import (
     REASONING_OFF_VALUES,
+    REASONING_ON_VALUES,
     STANDARD_REASONING_LEVELS,
     ReasoningControlError,
     ReasoningControlSpec,
@@ -236,6 +237,13 @@ _LOGGER = logging.getLogger("uvicorn.error")
 _SOLO_DISPATCH_SLICE_SECONDS = 0.002
 _THINKING_START_MARKER = "<think>"
 _THINKING_CLOSE_MARKER = "</think>"
+
+
+def _thinking_close_marker(target: Any) -> str:
+    """The text that closes reasoning for ``target`` (default ``</think>``)."""
+
+    marker = getattr(target, "thinking_close_marker", None)
+    return str(marker) if marker else _THINKING_CLOSE_MARKER
 _LOGPROB_OMISSION_REASON = "backend_omitted_logprob"
 _PROMPT_LOGPROB_OMISSION_REASON = "prompt_logprob_unavailable"
 _CONTINUATION_TTL_SECONDS = 15 * 60
@@ -330,7 +338,7 @@ _AGENTIC_REPLAY_FAILURE_REASONS = frozenset(
 )
 _GENERATION_SCHEDULER_FAIRNESS_POLICY = "fifo_compatible_sampling_key"
 _SPECULATIVE_MTP_SERVING_MODES = ("off", "opt_in", "auto", "enabled")
-_SPECULATIVE_MTP_THINKING_MODES = ("hint", "hard")
+_SPECULATIVE_MTP_THINKING_MODES = ("auto", "hint", "hard")
 _SPECULATIVE_MTP_DEFAULT_ROUTE = "default"
 _SPECULATIVE_MTP_BATCH_ROUTE = "speculative_mtp"
 _SPECULATIVE_MTP_AUTO_ROUTE = "speculative_mtp_auto"
@@ -452,7 +460,7 @@ class ServerConfig:
     max_chat_sessions: int | None = None
     queue_retry_after_seconds: int = 1
     speculative_mtp_serving: str = "auto"
-    speculative_mtp_thinking: str = "hint"
+    speculative_mtp_thinking: str = "auto"
     speculative_provider: str | None = None
     draft_model: str | None = None
     speculative_candidate_budget: int | None = None
@@ -1352,6 +1360,25 @@ _THINKING_BUDGET_UNSET = object()
 _BINARY_ON_BUDGET_EFFORT = "high"
 
 
+def _budget_effort_name(level: str | None, requested: str | None) -> str | None:
+    """Host-budget table key for a resolved level and the name that was asked for.
+
+    A binary template resolves every level to "on"; its budget then follows the
+    requested name ("low" keeps the low budget), and a bare on alias ("on",
+    "enable", "enabled", "true") takes the binary-on budget.
+    """
+    if level not in (None, "on", "off"):
+        return level
+    if requested is None:
+        return None
+    name = requested.strip().lower()
+    if name in REASONING_OFF_VALUES:
+        return None
+    if name in REASONING_ON_VALUES:
+        return _BINARY_ON_BUDGET_EFFORT
+    return name
+
+
 def _thinking_effort_defaults_capability() -> dict[str, dict[str, int]]:
     return {name: dict(values) for name, values in _THINKING_EFFORT_DEFAULTS.items()}
 
@@ -1364,25 +1391,30 @@ def _reasoning_controls_capability(
 ) -> dict[str, Any]:
     target = _model_chat_protocol_target(engine)
     spec = _reasoning_control_spec_for_target(target)
+    # A model without thinking-budget support refuses budget fields (400) and
+    # gets no effort defaults, so nothing below is enforced for it.
+    budget = tokenizer_backed and bool(getattr(target, "supports_thinking_budget", True))
     payload: dict[str, Any] = {
         "enabled": True,
         "fields": _reasoning_control_fields(),
-        "budget_policy": "prompt_hint_plus_tokenized_soft_and_hard_close",
-        "token_budget": tokenizer_backed,
-        "token_budget_enforced": tokenizer_backed,
-        "effort_defaults": _thinking_effort_defaults_capability(),
+        "budget_policy": (
+            "prompt_hint_plus_tokenized_soft_and_hard_close" if budget else "prompt_hint_only"
+        ),
+        "token_budget": budget,
+        "token_budget_enforced": budget,
+        "effort_defaults": _thinking_effort_defaults_capability() if budget else {},
         "effort_default_clamp": "request_max_tokens_chat_default_or_remaining_context",
         "hard_close_validation": True,
-        "hard_close_token_forcing": tokenizer_backed,
-        "soft_close_bias": tokenizer_backed,
-        "eos_suppression": tokenizer_backed,
+        "hard_close_token_forcing": budget,
+        "soft_close_bias": budget,
+        "eos_suppression": budget,
     }
     if include_diagnostics:
         payload.update(
             {
-                "hard_close_marker": _THINKING_CLOSE_MARKER,
-                "diagnostic_close_token_lowering": tokenizer_backed,
-                "diagnostic_initial_state": tokenizer_backed,
+                "hard_close_marker": _thinking_close_marker(target),
+                "diagnostic_close_token_lowering": budget,
+                "diagnostic_initial_state": budget,
             }
         )
     if spec is not None:
@@ -1805,6 +1837,11 @@ def _speculative_mtp_capability(config: ServerConfig, *, engine: Any | None = No
         "incompatible_fields": list(SPECULATIVE_MTP_INCOMPATIBLE_FIELDS),
         "incompatible_conditions": dict(SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS),
         "thinking_policy": str(config.speculative_mtp_thinking),
+        "thinking_policy_resolved": (
+            ("hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint")
+            if str(config.speculative_mtp_thinking) == "auto"
+            else str(config.speculative_mtp_thinking)
+        ),
         "processed_target_verification": False,
         "candidate_budget": _candidate_budget_resolution(config, engine=engine),
         "context_window": _mtp2_context_window_resolution(),    }
@@ -4794,6 +4831,9 @@ class _ThinkingControl:
     # What the rendered prompt does with reasoning, including the template
     # default when the request omitted every control. None: unresolved.
     effective_enabled: bool | None = None
+    # The request named a budget field; otherwise the cap and reserve are
+    # server effort defaults.
+    explicit_budget: bool = False
 
 
 @dataclass
@@ -6765,7 +6805,7 @@ def create_app(
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -7056,7 +7096,7 @@ def create_app(
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -7413,7 +7453,7 @@ def create_app(
                 generation_route,
                 backend_detail,
                 route_decision=generation_route_decision,
-                thinking_policy=_request_speculative_mtp_thinking(config, request),
+                thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
             ),
             stream_started_at=stream_started_at,
             routing=routing_metadata,
@@ -8442,7 +8482,7 @@ def create_app(
                 else batch.generation_shape.get("route_decision")
             ),
             thinking_policy=(
-                _request_speculative_mtp_thinking(config, request)
+                _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
                 if batch.generation_shape is not None
                 and batch.generation_shape.get("route")
                 == _SPECULATIVE_MTP_BATCH_ROUTE
@@ -8473,7 +8513,7 @@ def create_app(
                     choices,
                     details=batch.details,
                     generation_shape=batch.generation_shape,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     usage=batch.usage if _stream_include_usage(request) else None,
                     token_accounting=token_accounting,
                     include_hipengine=include_hipengine,
@@ -9036,7 +9076,7 @@ def create_app(
                     else batch.generation_shape.get("route_decision")
                 ),
                 thinking_policy=(
-                    _request_speculative_mtp_thinking(config, request)
+                    _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
                     if batch.generation_shape is not None
                     and batch.generation_shape.get("route")
                     == _SPECULATIVE_MTP_BATCH_ROUTE
@@ -9508,7 +9548,7 @@ def create_app(
                     (batch.generation_shape or {}).get("route", _SPECULATIVE_MTP_DEFAULT_ROUTE),
                     detail,
                     route_decision=(batch.generation_shape or {}).get("route_decision"),
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                 )
                 for payload in (withheld_scheduler_tool_chunks, withheld_scheduler_logprob_chunks):
                     if payload is not None:
@@ -9970,7 +10010,7 @@ def create_app(
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -10550,7 +10590,7 @@ def create_app(
                         generation_route,
                         backend_detail,
                         route_decision=generation_route_decision,
-                        thinking_policy=_request_speculative_mtp_thinking(config, request),
+                        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     ),
                     reasoning_metadata,
                 ),
@@ -10583,6 +10623,7 @@ def create_app(
                         thinking_policy=_request_speculative_mtp_thinking(
                             config,
                             request,
+                            engine=_loaded_engine(app),
                         ),
                     ),
                     reasoning_metadata,
@@ -10967,6 +11008,7 @@ def _thinking_control_from_request(
     spec: ReasoningControlSpec | None = None,
     supports_thinking_budget: bool = True,
     strength_alias: bool = False,
+    close_marker: str = _THINKING_CLOSE_MARKER,
 ) -> _ThinkingControl:
     enabled_assignments: list[tuple[bool, str]] = []
     effort_assignments: list[tuple[str, str]] = []
@@ -11219,7 +11261,7 @@ def _thinking_control_from_request(
         # A binary model resolves every level to "on", but the host budget is
         # still chosen from the requested name; names with different budgets
         # are a conflict, not an equivalence.
-        budget_name = entry.level if entry.level not in (None, "on") else raw
+        budget_name = _budget_effort_name(entry.level, raw)
         defaults = _THINKING_EFFORT_DEFAULTS.get(budget_name) if apply_effort_defaults else None
         budget = None if defaults is None else repr(sorted(defaults.items()))
         return ("level", entry.level, budget)
@@ -11347,11 +11389,7 @@ def _thinking_control_from_request(
                 request,
                 chat_default_max_tokens=chat_default_max_tokens,
             )
-        budget_effort = (
-            resolved_level
-            if resolved_level not in (None, "on", "off")
-            else (requested_effort if requested_effort not in REASONING_OFF_VALUES else None)
-        )
+        budget_effort = _budget_effort_name(resolved_level, requested_effort)
         if budget_effort is None and enabled is None and spec is not None and not spec.is_binary:
             # Omission renders the template's default level; give it that
             # level's host budget too, so it matches the explicit request.
@@ -11400,8 +11438,9 @@ def _thinking_control_from_request(
         resolved_level=resolved_level,
         rounded_effort=rounded_effort,
         effective_enabled=effective_enabled,
+        explicit_budget=bool(budget_params),
     )
-    _validate_thinking_control(control)
+    _validate_thinking_control(control, close_marker=close_marker)
     return control
 
 def _model_chat_protocol_target(engine: Any | None, *, initialize: bool = False) -> Any | None:
@@ -11449,6 +11488,7 @@ def _request_thinking_control(
         spec=_reasoning_control_spec_for_target(target),
         supports_thinking_budget=supports_thinking_budget,
         strength_alias=bool(getattr(target, "chat_template_reasoning_strength", False)),
+        close_marker=_thinking_close_marker(target),
     )
 
 
@@ -11562,6 +11602,15 @@ def _render_chat_prompt_with_model_protocol(
         _render_guided_choice_prompt(request.guided_choice),
         _render_guided_patch_prompt(request.guided_patch,request.guided_diff),
     ) if value]
+    if (
+        tools
+        and _tool_choice_name(request.tool_choice) not in (None, "auto", "none")
+        and getattr(target, "model_owned_tool_grammar", False)
+        and not getattr(target, "supports_grammar", False)
+    ):
+        # No decode-time tool grammar or forced prefix enforces this choice, so
+        # the prompt states it; the parsed result is still validated.
+        controls.append(_tool_choice_directive(request.tool_choice))
     if controls:
         # Every model gets the structured-output instructions as prompt text;
         # grammar support only adds constrained decoding on top.
@@ -11665,6 +11714,7 @@ def _render_prepared_chat_prompt_for_request(
     apply_effort_defaults = supports_thinking_budget
     reasoning_spec = _reasoning_control_spec_for_target(target)
     strength_alias = bool(getattr(target, "chat_template_reasoning_strength", False))
+    close_marker = _thinking_close_marker(target)
     thinking = _thinking_control_from_request(
         request,
         chat_default_max_tokens=chat_default_max_tokens,
@@ -11672,6 +11722,7 @@ def _render_prepared_chat_prompt_for_request(
         spec=reasoning_spec,
         supports_thinking_budget=supports_thinking_budget,
         strength_alias=strength_alias,
+        close_marker=close_marker,
     )
     prompt = render(thinking)
     if engine is None:
@@ -11694,6 +11745,7 @@ def _render_prepared_chat_prompt_for_request(
             spec=reasoning_spec,
             supports_thinking_budget=supports_thinking_budget,
             strength_alias=strength_alias,
+            close_marker=close_marker,
         )
         if adjusted == thinking:
             return finish(prompt, thinking, prepared)
@@ -11889,12 +11941,14 @@ def _effort_disables_thinking(effort: str | None) -> bool:
     return effort in {"0", "false", "none", "off", "disabled", "disable", "nothink", "no_think"}
 
 
-def _validate_thinking_control(control: _ThinkingControl) -> None:
+def _validate_thinking_control(
+    control: _ThinkingControl, *, close_marker: str = _THINKING_CLOSE_MARKER,
+) -> None:
     sequence = control.hard_close_sequence
-    if sequence is not None and _THINKING_CLOSE_MARKER not in sequence:
+    if sequence is not None and close_marker not in sequence:
         raise OpenAIHTTPError(
             400,
-            f"hard_close_sequence must contain {_THINKING_CLOSE_MARKER!r}",
+            f"hard_close_sequence must contain {close_marker!r}",
             code="invalid_request",
             param="hard_close_sequence",
         )
@@ -11976,9 +12030,15 @@ def _render_response_format_prompt(response_format: Any | None) -> str:
     if response_type == "json_schema":
         schema = _response_format_json_schema_from_value(response_format)
         if schema is None:
-            return "Return only JSON that satisfies the requested JSON schema."
+            return (
+                "Return only JSON that satisfies the requested JSON schema. "
+                "Do not wrap it in Markdown or prose."
+            )
         schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        return f"Return only JSON that satisfies this JSON schema: {schema_text}"
+        return (
+            f"Return only JSON that satisfies this JSON schema: {schema_text}. "
+            "Do not wrap it in Markdown or prose."
+        )
     return ""
 
 
@@ -11993,9 +12053,15 @@ def _render_guided_json_prompt(guided_json: Any | None) -> str:
         )
     schema = _guided_json_schema_from_value(guided_json)
     if schema is None:
-        return "Return only JSON that satisfies the requested JSON schema."
+        return (
+            "Return only JSON that satisfies the requested JSON schema. "
+            "Do not wrap it in Markdown or prose."
+        )
     schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-    return f"Return only JSON that satisfies this JSON schema: {schema_text}"
+    return (
+        f"Return only JSON that satisfies this JSON schema: {schema_text}. "
+        "Do not wrap it in Markdown or prose."
+    )
 
 
 def _render_guided_choice_prompt(guided_choice: Any | None) -> str:
@@ -14469,7 +14535,9 @@ def _diagnostic_thinking_budget_payload(
     )
     if thinking.enabled is False or not has_budget_policy:
         return None
-    close_text = thinking.hard_close_sequence or _THINKING_CLOSE_MARKER
+    close_text = thinking.hard_close_sequence or _thinking_close_marker(
+        _model_chat_protocol_target(engine)
+    )
     payload: dict[str, Any] = {
         "enabled": True,
         "effort": thinking.effort,
@@ -14585,6 +14653,12 @@ def _effective_thinking_token_cap(thinking, close_token_ids, generation_budget):
         return None
     if generation_budget is not None:
         available = int(generation_budget) - reserve - len(close_token_ids)
+        if available < 0 and not thinking.explicit_budget:
+            # Server defaults yield to a short max_tokens: drop the answer
+            # reserve, and with no room for the close sequence enforce nothing.
+            available = int(generation_budget) - len(close_token_ids)
+            if available < 0:
+                return None
         if available < 0:
             raise OpenAIHTTPError(
                 400, "generation budget cannot fit the thinking close sequence and answer reserve",
@@ -14633,7 +14707,9 @@ def _thinking_budget_sampling_kwargs(
         )
     if generation_budget == 0:
         return {}  # No tokens will be selected, including closing tokens.
-    close_text = thinking.hard_close_sequence or _THINKING_CLOSE_MARKER
+    close_text = thinking.hard_close_sequence or _thinking_close_marker(
+        _model_chat_protocol_target(engine)
+    )
     try:
         close_token_ids = _tokenize_text(engine, close_text)
     except OpenAIHTTPError:
@@ -14697,11 +14773,17 @@ def _no_tool_sampling_suppress_token_ids(
     mode, _name = tool_choice_mode(request.tool_choice)
     if mode != "none":
         return ()
+    marker = str(
+        getattr(_model_chat_protocol_target(engine), "tool_call_start_marker", None)
+        or _TOOL_CALL_START_MARKER
+    )
     try:
-        token_ids = _tokenize_text(engine, _TOOL_CALL_START_MARKER)
+        token_ids = _tokenize_text(engine, marker)
     except OpenAIHTTPError:
         return ()
-    if not token_ids:
+    # Only a marker that is one token can be suppressed without side effects:
+    # the first piece of a multi-token marker is ordinary text (such as "<").
+    if len(token_ids) != 1:
         return ()
     return (int(token_ids[0]),)
 
@@ -15068,11 +15150,35 @@ def _request_speculative_mtp_enabled(request: CompletionRequest | ChatCompletion
     )
 
 
+def _loaded_engine(app: FastAPI) -> Any | None:
+    return getattr(app.state, "hipengine_llm", None)
+
+
+def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
+    """Whether the loaded MTP provider verifies a thinking budget itself.
+
+    Such a provider (processed target verification declaring
+    ``thinking_budget``) serves the budget on its own speculative route, so
+    relaxing the budget buys no route and only drops enforcement.
+    """
+
+    for name in ("speculative_mtp_verifier_capabilities", "speculative_capabilities"):
+        raw = getattr(engine, name, None) if engine is not None else None
+        capabilities = raw() if callable(raw) else raw
+        if isinstance(capabilities, Mapping) and "thinking_budget" in (
+            _provider_supported_sampling_fields(capabilities)
+        ):
+            return True
+    return False
+
+
 def _request_speculative_mtp_thinking(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
+    *,
+    engine: Any | None = None,
 ) -> str:
-    """Return the per-request MTP thinking policy ("hint" or "hard").
+    """Return the per-request MTP thinking policy, resolved to "hint" or "hard".
 
     ``hint`` keeps the thinking hints in the rendered prompt but relaxes the
     host-sampler thinking-budget enforcement (soft-close bias, EOS
@@ -15080,8 +15186,19 @@ def _request_speculative_mtp_thinking(
     raw-argmax MTP route.  ``hard`` keeps full host-sampler enforcement; a
     budget-carrying request is served by the sampled route, which applies the
     request's own per-row law, and the raw-argmax route keeps refusing it.
+
+    ``auto`` (the default) resolves to ``hard`` when the loaded provider
+    verifies the budget itself, and to ``hint`` otherwise: relaxation exists to
+    reach the MTP route, and such a provider serves the budgeted request on it.
+    Measured on Qwen3.8-Flash-Next (gfx1151): the two policies give identical
+    tokens below the cap at the same speed, while ``hint`` let an ``xhigh``
+    request reason through all of ``max_tokens`` without answering. On
+    Qwen3.8-27B, whose route serves a budget through host processing, ``hard``
+    cost 16-36% wall time, so ``auto`` keeps ``hint`` there. An explicit
+    ``hint`` or ``hard`` (server flag or request) is honored as given.
     """
 
+    mode = str(config.speculative_mtp_thinking)
     raw = getattr(request, "speculative_mtp", None)
     if isinstance(raw, Mapping):
         thinking = raw.get("thinking")
@@ -15090,12 +15207,13 @@ def _request_speculative_mtp_thinking(
             if mode not in _SPECULATIVE_MTP_THINKING_MODES:
                 raise OpenAIHTTPError(
                     400,
-                    "speculative_mtp.thinking must be 'hint' or 'hard'",
+                    "speculative_mtp.thinking must be 'auto', 'hint' or 'hard'",
                     code="unsupported_parameter",
                     param="speculative_mtp",
                 )
-            return mode
-    return str(config.speculative_mtp_thinking)
+    if mode == "auto":
+        return "hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint"
+    return mode
 
 
 def _speculative_mtp_route_for_request(
@@ -15139,7 +15257,7 @@ def _speculative_mtp_route_for_request(
         # Missing typed automatic evidence stays K0 so enabled/capabilities/
         # response reporting agree.
         return _SPECULATIVE_MTP_K0_ROUTE
-    thinking_policy = _request_speculative_mtp_thinking(config, request)
+    thinking_policy = _request_speculative_mtp_thinking(config, request, engine=engine)
     if thinking_policy == "hint":
         # The host-sampler thinking budget is relaxed to prompt-hint-only for
         # the raw-argmax MTP route: the rendered prompt keeps its thinking
@@ -15413,9 +15531,20 @@ def _engine_speculative_mtp_serving_plan(
     if not callable(resolver) or not prompts:
         return None
     effective_sampling = sampling
-    if _request_speculative_mtp_thinking(config, request) == "hint":
+    if _request_speculative_mtp_thinking(config, request, engine=engine) == "hint":
         effective_sampling = relax_thinking_budget_for_mtp(sampling)
     sampling_mode = speculative_serving_sampling_mode(effective_sampling)
+    if (
+        sampling_mode == "sampled"
+        and float(effective_sampling.temperature) <= 0.0
+        and set(speculative_mtp_sampling_blockers(effective_sampling))
+        <= {"thinking_budget", "ignore_eos"}
+        and _mtp_provider_verifies_thinking_budget(engine)
+    ):
+        # Argmax with a budget samples nothing; a provider that verifies the
+        # budget serves it as processed argmax, which its plan may admit
+        # automatically where plain sampling is explicit-only.
+        sampling_mode = "processed_argmax"
     decision = resolver(
         realized_group_rows=len(prompts),
         sampling_mode=sampling_mode,

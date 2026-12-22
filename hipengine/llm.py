@@ -1295,6 +1295,24 @@ class LLM:
             raise TypeError("speculative_capabilities must return a mapping")
         return dict(payload)
 
+    @property
+    def speculative_mtp_verifier_capabilities(self) -> dict[str, Any]:
+        """Return the loaded generator's MTP verifier metadata, or ``{}``.
+
+        Unlike ``speculative_capabilities`` this also covers a head the
+        generator attached itself (no ``speculative_provider`` named), and it
+        never loads weights: before the generator exists it reports nothing.
+        """
+
+        generator = self._text_generator
+        capabilities = getattr(generator, "speculative_capabilities", None)
+        if generator is None or not callable(capabilities):
+            return {}
+        payload = capabilities()
+        if not isinstance(payload, Mapping):
+            raise TypeError("speculative_capabilities must return a mapping")
+        return dict(payload)
+
     def stream(
         self,
         prompt: Any,

@@ -282,3 +282,66 @@ def test_muse_15_image_parts_render_native_markers(parts, expected_user, images)
     assert engine.prompt.count('<|patch|>') == images
     assert engine.prompt.startswith('<|begin_of_text|><|start|>system<|message|>')
     assert response.json()['choices'][0]['message']['content'] == 'black'
+
+
+@pytest.mark.parametrize(('body', 'expected_strength'), [
+    ({'thinking': {'effort': '32'}}, '32'),
+    ({'reasoning': {'effort': '256'}}, '256'),
+    ({'thinking': {'effort': 'medium'}}, '32'),
+    ({'chat_template_kwargs': {'reasoning_strength': '512'}}, '512'),
+])
+def test_muse_15_nested_and_numeric_strengths(body, expected_strength):
+    engine, response = _post_15(body)
+    assert response.status_code == 200, response.text
+    assert f'Reasoning strength: {expected_strength}.' in str(engine.prompt)
+
+
+@pytest.mark.parametrize('body', [
+    {'reasoning_effort': 'low', 'thinking': {'effort': 'high'}},
+    {'reasoning_effort': 'low', 'reasoning': {'effort': '256'}},
+    {'thinking': {'effort': 'medium'}, 'chat_template_kwargs': {'reasoning_strength': '8'}},
+])
+def test_muse_15_nested_conflicts_are_400(body):
+    engine, response = _post_15(body)
+    assert response.status_code == 400, response.text
+    assert 'conflicting reasoning controls' in response.json()['error']['message']
+    assert not hasattr(engine, 'prompt')
+
+
+@pytest.mark.parametrize('body', [
+    {'reasoning_effort': 'low', 'thinking': {'effort': '8'}},
+    {'reasoning_effort': 'xhigh', 'chat_template_kwargs': {'reasoning_strength': '512'}},
+])
+def test_muse_15_equivalent_spellings_do_not_conflict(body):
+    engine, response = _post_15(body)
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize('field', [
+    'max_think_tokens', 'hard_think_cap', 'soft_close_window', 'thinking_token_budget',
+])
+def test_muse_15_every_budget_field_is_400(field):
+    engine, response = _post_15({field: 12})
+    assert response.status_code == 400, response.text
+    assert response.json()['error']['param'] == field
+    assert not hasattr(engine, 'prompt')
+
+
+def test_muse_15_streaming_commentary_reasoning_and_tool():
+    reply = (' to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Checking.'
+             '<|eom|><|start|>assistant to=weather<|message|><atem:function_calls>'
+             '<atem:invoke name="weather"><atem:parameter name="city">Paris</atem:parameter>'
+             '</atem:invoke></atem:function_calls><|eot|>')
+    tools = [dict(type='function', function=dict(name='weather', parameters={
+        'type': 'object', 'properties': {'city': {'type': 'string'}}}))]
+    engine, response = _post_15({'tools': tools, 'stream': True}, reply=reply)
+    assert response.status_code == 200, response.text
+    choices = [json.loads(line[6:])['choices'][0] for line in response.text.splitlines()
+               if line.startswith('data: {') and json.loads(line[6:]).get('choices')]
+    deltas = [c['delta'] for c in choices]
+    assert ''.join(d.get('reasoning_content') or '' for d in deltas) == 'plan'
+    assert ''.join(d.get('content') or '' for d in deltas) == 'Checking.'
+    calls = [c['function'] for d in deltas for c in d.get('tool_calls') or []]
+    assert calls[0]['name'] == 'weather'
+    assert json.loads(''.join(c.get('arguments', '') for c in calls)) == {'city': 'Paris'}
+    assert choices[-1]['finish_reason'] == 'tool_calls'

@@ -1,0 +1,1307 @@
+{
+ "kind": "mtp_thinking_policy_comparison",
+ "date": "2026-12-22",
+ "host": {
+  "gpu": "Radeon 8060S gfx1151",
+  "server": "hipengine serve",
+  "sampling": "greedy",
+  "max_context_tokens": 32768
+ },
+ "code": {
+  "base": "8be87cd67",
+  "change": "auto MTP thinking policy (this commit)"
+ },
+ "artifacts": {
+  "flashnext": "unsloth/Qwen3.8-Flash-Next-GGUF UD-Q4_K_XL (4 shards, LFS SHA-256 identical to revision 8bdc666) + mtp-Qwen3.8-Flash-Next-Q8_0.gguf sha256 9db03a687670608286e99b563fcc86d0ee76c8dd863f64b2afc0b54eb0eb975d",
+  "qwen38_27b": "unsloth/Qwen3.8-27B-GGUF@65ca473 Qwen3.8-27B-Q4_K_M.gguf",
+  "qwen4": "unsloth Qwen4-35B-A3B UD-Q4_K_XL"
+ },
+ "prompts": "benchmarks/prompts/gdn-prefill-category-heldouts.jsonl and benchmarks/prompts/mtpbench-code-general-ja.jsonl",
+ "runs": {
+  "flashnext_hint_vs_hard_before_change": {
+   "note": "per-request speculative_mtp.thinking on base code; max_tokens 30000",
+   "rows": [
+    {
+     "prompt": "heldout_general_en_incident",
+     "level": "default",
+     "policy": "hint",
+     "seconds": 37.8,
+     "completion_tokens": 1045,
+     "usage_details": {
+      "accepted_prediction_tokens": 660,
+      "rejected_prediction_tokens": 880,
+      "reasoning_tokens": 91
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_speculative_mtp",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 461,
+     "content_chars": 3874,
+     "reasoning_sha": "96ab4b4b09817b5b",
+     "content_sha": "02a24c0471d3c1da",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_general_en_incident",
+     "level": "default",
+     "policy": "hard",
+     "seconds": 36.3,
+     "completion_tokens": 1045,
+     "usage_details": {
+      "reasoning_tokens": 91,
+      "accepted_prediction_tokens": 660,
+      "rejected_prediction_tokens": 880
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 92,
+      "answer_tokens": 953,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 461,
+     "content_chars": 3874,
+     "reasoning_sha": "96ab4b4b09817b5b",
+     "content_sha": "02a24c0471d3c1da",
+     "route": "speculative_mtp",
+     "hard_reasoning_is_prefix_of_hint": true,
+     "common_reasoning_prefix_chars": 461
+    },
+    {
+     "prompt": "heldout_general_ja_migration",
+     "level": "default",
+     "policy": "hint",
+     "seconds": 36.2,
+     "completion_tokens": 956,
+     "usage_details": {
+      "accepted_prediction_tokens": 599,
+      "rejected_prediction_tokens": 829,
+      "reasoning_tokens": 126
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_speculative_mtp",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 478,
+     "content_chars": 1411,
+     "reasoning_sha": "f4ff7e323cf8dc76",
+     "content_sha": "42189dc61c6e8fed",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_general_ja_migration",
+     "level": "default",
+     "policy": "hard",
+     "seconds": 35.7,
+     "completion_tokens": 956,
+     "usage_details": {
+      "reasoning_tokens": 126,
+      "accepted_prediction_tokens": 599,
+      "rejected_prediction_tokens": 829
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 127,
+      "answer_tokens": 829,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 478,
+     "content_chars": 1411,
+     "reasoning_sha": "f4ff7e323cf8dc76",
+     "content_sha": "42189dc61c6e8fed",
+     "route": "speculative_mtp",
+     "hard_reasoning_is_prefix_of_hint": true,
+     "common_reasoning_prefix_chars": 478
+    },
+    {
+     "prompt": "heldout_mixed_summary",
+     "level": "default",
+     "policy": "hint",
+     "seconds": 8.6,
+     "completion_tokens": 240,
+     "usage_details": {
+      "accepted_prediction_tokens": 156,
+      "rejected_prediction_tokens": 176,
+      "reasoning_tokens": 193
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_speculative_mtp",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 878,
+     "content_chars": 126,
+     "reasoning_sha": "4cc4408cdc1d3bf4",
+     "content_sha": "1a36d97202e74ab5",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_mixed_summary",
+     "level": "default",
+     "policy": "hard",
+     "seconds": 8.5,
+     "completion_tokens": 240,
+     "usage_details": {
+      "reasoning_tokens": 193,
+      "accepted_prediction_tokens": 156,
+      "rejected_prediction_tokens": 176
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 878,
+     "content_chars": 126,
+     "reasoning_sha": "4cc4408cdc1d3bf4",
+     "content_sha": "1a36d97202e74ab5",
+     "route": "speculative_mtp",
+     "hard_reasoning_is_prefix_of_hint": true,
+     "common_reasoning_prefix_chars": 878
+    },
+    {
+     "prompt": "heldout_code_rate_limiter",
+     "level": "xhigh",
+     "policy": "hint",
+     "seconds": 1137.5,
+     "completion_tokens": 29062,
+     "usage_details": {
+      "accepted_prediction_tokens": 19557,
+      "rejected_prediction_tokens": 18459,
+      "reasoning_tokens": 28441
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_speculative_mtp",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 105844,
+     "content_chars": 2201,
+     "reasoning_sha": "a78516944c0159e6",
+     "content_sha": "37228dabaa28d62e",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_code_rate_limiter",
+     "level": "xhigh",
+     "policy": "hard",
+     "seconds": 1048.6,
+     "completion_tokens": 26527,
+     "usage_details": {
+      "reasoning_tokens": 25903,
+      "accepted_prediction_tokens": 17765,
+      "rejected_prediction_tokens": 17279
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "forced_close": true,
+      "reasoning_tokens": 25904,
+      "answer_tokens": 623,
+      "budget_pressure": "hard_close",
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 96711,
+     "content_chars": 2214,
+     "reasoning_sha": "8e3305e4defc29f0",
+     "content_sha": "238e2810b7c104b1",
+     "route": "speculative_mtp",
+     "hard_reasoning_is_prefix_of_hint": true,
+     "common_reasoning_prefix_chars": 96711
+    }
+   ]
+  },
+  "flashnext_xhigh_8192_before_change": {
+   "note": "heldout_code_rate_limiter, reasoning_effort xhigh, max_tokens 8192, base code",
+   "rows": [
+    {
+     "policy": "hint (default)",
+     "completion_tokens": 8192,
+     "reasoning_tokens": 8192,
+     "content_chars": 0,
+     "finish": "length",
+     "sampler_mode": "greedy_speculative_mtp",
+     "seconds": 311
+    },
+    {
+     "policy": "speculative_mtp false",
+     "completion_tokens": 4617,
+     "reasoning_tokens": 4096,
+     "answer_tokens": 521,
+     "finish": "stop",
+     "forced_close": true,
+     "sampler_mode": "processed_argmax",
+     "seconds": 308
+    },
+    {
+     "policy": "hard (per request)",
+     "completion_tokens": 4719,
+     "reasoning_tokens": 4096,
+     "answer_tokens": 623,
+     "finish": "stop",
+     "forced_close": true,
+     "sampler_mode": "processed_speculative_mtp",
+     "accepted": 3103,
+     "rejected": 3357,
+     "seconds": 160
+    }
+   ]
+  },
+  "qwen38_27b_hint_vs_hard_before_change": {
+   "note": "max_tokens 6000, base code",
+   "rows": [
+    {
+     "prompt": "heldout_mixed_summary",
+     "level": "default",
+     "policy": "hint",
+     "seconds": 7.3,
+     "completion_tokens": 187,
+     "usage_details": {
+      "accepted_prediction_tokens": 122,
+      "rejected_prediction_tokens": 70,
+      "reasoning_tokens": 135
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_fast",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 589,
+     "content_chars": 164,
+     "reasoning_sha": "628b2504fc254fca",
+     "content_sha": "a4f0f19226871031",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_mixed_summary",
+     "level": "default",
+     "policy": "hard",
+     "seconds": 9.8,
+     "completion_tokens": 187,
+     "usage_details": {
+      "reasoning_tokens": 135,
+      "accepted_prediction_tokens": 122,
+      "rejected_prediction_tokens": 70
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 136,
+      "answer_tokens": 51,
+      "sampler_mode": "processed_argmax",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 589,
+     "content_chars": 164,
+     "reasoning_sha": "628b2504fc254fca",
+     "content_sha": "a4f0f19226871031",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_general_en_incident",
+     "level": "default",
+     "policy": "hint",
+     "seconds": 61.9,
+     "completion_tokens": 1349,
+     "usage_details": {
+      "accepted_prediction_tokens": 826,
+      "rejected_prediction_tokens": 740,
+      "reasoning_tokens": 726
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_fast",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 3094,
+     "content_chars": 2529,
+     "reasoning_sha": "0b85e76f0240f7c5",
+     "content_sha": "90e5388dfc34410b",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_general_en_incident",
+     "level": "default",
+     "policy": "hard",
+     "seconds": 84.3,
+     "completion_tokens": 1349,
+     "usage_details": {
+      "reasoning_tokens": 726,
+      "accepted_prediction_tokens": 826,
+      "rejected_prediction_tokens": 740
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 727,
+      "answer_tokens": 622,
+      "sampler_mode": "processed_argmax",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 3094,
+     "content_chars": 2529,
+     "reasoning_sha": "0b85e76f0240f7c5",
+     "content_sha": "90e5388dfc34410b",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_code_rate_limiter",
+     "level": "xhigh",
+     "policy": "hint",
+     "seconds": 179.7,
+     "completion_tokens": 3738,
+     "usage_details": {
+      "accepted_prediction_tokens": 2369,
+      "rejected_prediction_tokens": 1735,
+      "reasoning_tokens": 3231
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "sampler_mode": "greedy_fast",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 12223,
+     "content_chars": 1812,
+     "reasoning_sha": "b30b7b487e7abfc8",
+     "content_sha": "09c01686ea45068a",
+     "route": "speculative_mtp"
+    },
+    {
+     "prompt": "heldout_code_rate_limiter",
+     "level": "xhigh",
+     "policy": "hard",
+     "seconds": 201.7,
+     "completion_tokens": 3520,
+     "usage_details": {
+      "reasoning_tokens": 2999,
+      "accepted_prediction_tokens": 2235,
+      "rejected_prediction_tokens": 1617
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "forced_close": true,
+      "reasoning_tokens": 3000,
+      "answer_tokens": 520,
+      "budget_pressure": "hard_close",
+      "sampler_mode": "processed_argmax",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 11353,
+     "content_chars": 1854,
+     "reasoning_sha": "cd4801d2db304d5b",
+     "content_sha": "5a42e12032cc53a1",
+     "route": "speculative_mtp"
+    }
+   ]
+  },
+  "flashnext_default_after_change": {
+   "note": "final code, no policy field; compared with the hint rows of the first run",
+   "rows": [
+    {
+     "prompt": "heldout_general_en_incident",
+     "level": "default",
+     "max_tokens": 30000,
+     "seconds": 38.6,
+     "completion_tokens": 1045,
+     "usage_details": {
+      "reasoning_tokens": 91,
+      "accepted_prediction_tokens": 660,
+      "rejected_prediction_tokens": 880
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 92,
+      "answer_tokens": 953,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 461,
+     "content_chars": 3874,
+     "reasoning_sha": "96ab4b4b09817b5b",
+     "content_sha": "02a24c0471d3c1da",
+     "mtp": {
+      "used": true,
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.42857142857142855
+     },
+     "matches_before_hint": true,
+     "before_seconds": 37.8
+    },
+    {
+     "prompt": "heldout_general_ja_migration",
+     "level": "default",
+     "max_tokens": 30000,
+     "seconds": 36.0,
+     "completion_tokens": 956,
+     "usage_details": {
+      "reasoning_tokens": 126,
+      "accepted_prediction_tokens": 599,
+      "rejected_prediction_tokens": 829
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 127,
+      "answer_tokens": 829,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 478,
+     "content_chars": 1411,
+     "reasoning_sha": "f4ff7e323cf8dc76",
+     "content_sha": "42189dc61c6e8fed",
+     "mtp": {
+      "used": true,
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.41946778711484595
+     },
+     "matches_before_hint": true,
+     "before_seconds": 36.2
+    },
+    {
+     "prompt": "heldout_mixed_summary",
+     "level": "default",
+     "max_tokens": 30000,
+     "seconds": 8.9,
+     "completion_tokens": 240,
+     "usage_details": {
+      "reasoning_tokens": 193,
+      "accepted_prediction_tokens": 156,
+      "rejected_prediction_tokens": 176
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46,
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 878,
+     "content_chars": 126,
+     "reasoning_sha": "4cc4408cdc1d3bf4",
+     "content_sha": "1a36d97202e74ab5",
+     "mtp": {
+      "used": true,
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917
+     },
+     "matches_before_hint": true,
+     "before_seconds": 8.6
+    },
+    {
+     "prompt": "heldout_code_rate_limiter",
+     "level": "default",
+     "max_tokens": 8192,
+     "seconds": 172.4,
+     "completion_tokens": 4719,
+     "usage_details": {
+      "reasoning_tokens": 4095,
+      "accepted_prediction_tokens": 3103,
+      "rejected_prediction_tokens": 3357
+     },
+     "finish_details": {
+      "reason": "eos",
+      "eos_token_id": 248046,
+      "forced_close": true,
+      "reasoning_tokens": 4096,
+      "answer_tokens": 623,
+      "budget_pressure": "hard_close",
+      "sampler_mode": "processed_speculative_mtp",
+      "phase": "answer",
+      "cache_action": "append_none"
+     },
+     "reasoning_chars": 15700,
+     "content_chars": 2335,
+     "reasoning_sha": "af5fa015aff773b6",
+     "content_sha": "9453bc04c774d5cc",
+     "mtp": {
+      "used": true,
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.4803405572755418
+     },
+     "matches_before_hint": null,
+     "before_seconds": null
+    }
+   ]
+  },
+  "qwen4_head_vs_final": {
+   "note": "fresh server per code version; default arm; final server also ran explicit hint (its JSON request is a 400: explicit MTP cannot serve grammar)",
+   "head": [
+    {
+     "arm": "default",
+     "prompt": "code_lru_cache",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.7800546448087432,
+     "mtp_coverage": 0.9986737400530504,
+     "mtp_fallbacks": {},
+     "completion_tokens": 754,
+     "reasoning_tokens": 188,
+     "accepted": 571,
+     "seconds": 9.35,
+     "tok_s": 80.7,
+     "content_head": "```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-Rec"
+    },
+    {
+     "arm": "default",
+     "prompt": "general_en_plan",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.40913921360255046,
+     "mtp_coverage": 0.999597099113618,
+     "mtp_fallbacks": {},
+     "completion_tokens": 2482,
+     "reasoning_tokens": 876,
+     "accepted": 1540,
+     "seconds": 56.39,
+     "tok_s": 44.0,
+     "content_head": "# Flask: SQLite → PostgreSQL Migration Plan\n\n## 0. Scope assumptions\nSmall app ("
+    },
+    {
+     "arm": "default",
+     "prompt": "mixed_ja_en_translate",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.47953216374269003,
+     "mtp_coverage": 0.9979959919839679,
+     "mtp_fallbacks": {},
+     "completion_tokens": 499,
+     "reasoning_tokens": 238,
+     "accepted": 328,
+     "seconds": 10.45,
+     "tok_s": 47.8,
+     "content_head": "**Summary (English)**\n\nFor next week's release, the note says they want to focus"
+    },
+    {
+     "arm": "default",
+     "prompt": "heldout_code_rate_limiter",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.6577540106951871,
+     "mtp_coverage": 0.9997054491899853,
+     "mtp_fallbacks": {},
+     "completion_tokens": 3395,
+     "reasoning_tokens": 1303,
+     "accepted": 2460,
+     "seconds": 54.99,
+     "tok_s": 61.7,
+     "content_head": "```python\n\"\"\"\nsliding_window.py — Sliding-window-log rate limiter.\n\nDesign\n-----"
+    },
+    {
+     "arm": "default",
+     "prompt": "json_schema",
+     "finish": "stop",
+     "sampler_mode": "grammar_greedy",
+     "route": "default",
+     "mtp_used": false,
+     "mtp_acceptance": null,
+     "mtp_coverage": null,
+     "mtp_fallbacks": null,
+     "completion_tokens": 210,
+     "reasoning_tokens": 190,
+     "accepted": null,
+     "seconds": 5.53,
+     "tok_s": 38.0,
+     "content_head": "{\"capital\": \"Tokyo\", \"population_millions\": 123.3}"
+    }
+   ],
+   "final": [
+    {
+     "arm": "default",
+     "prompt": "code_lru_cache",
+     "finish": "stop",
+     "sampler_mode": "processed_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.7800546448087432,
+     "mtp_coverage": 0.9986737400530504,
+     "mtp_fallbacks": {},
+     "completion_tokens": 754,
+     "reasoning_tokens": 188,
+     "accepted": 571,
+     "seconds": 9.78,
+     "tok_s": 77.1,
+     "content_head": "```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-Rec"
+    },
+    {
+     "arm": "default",
+     "prompt": "general_en_plan",
+     "finish": "stop",
+     "sampler_mode": "processed_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.40913921360255046,
+     "mtp_coverage": 0.999597099113618,
+     "mtp_fallbacks": {},
+     "completion_tokens": 2482,
+     "reasoning_tokens": 876,
+     "accepted": 1540,
+     "seconds": 55.45,
+     "tok_s": 44.8,
+     "content_head": "# Flask: SQLite → PostgreSQL Migration Plan\n\n## 0. Scope assumptions\nSmall app ("
+    },
+    {
+     "arm": "default",
+     "prompt": "mixed_ja_en_translate",
+     "finish": "stop",
+     "sampler_mode": "processed_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.47953216374269003,
+     "mtp_coverage": 0.9979959919839679,
+     "mtp_fallbacks": {},
+     "completion_tokens": 499,
+     "reasoning_tokens": 238,
+     "accepted": 328,
+     "seconds": 10.54,
+     "tok_s": 47.3,
+     "content_head": "**Summary (English)**\n\nFor next week's release, the note says they want to focus"
+    },
+    {
+     "arm": "default",
+     "prompt": "heldout_code_rate_limiter",
+     "finish": "stop",
+     "sampler_mode": "processed_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.6577540106951871,
+     "mtp_coverage": 0.9997054491899853,
+     "mtp_fallbacks": {},
+     "completion_tokens": 3395,
+     "reasoning_tokens": 1303,
+     "accepted": 2460,
+     "seconds": 56.98,
+     "tok_s": 59.6,
+     "content_head": "```python\n\"\"\"\nsliding_window.py — Sliding-window-log rate limiter.\n\nDesign\n-----"
+    },
+    {
+     "arm": "default",
+     "prompt": "json_schema",
+     "finish": "stop",
+     "sampler_mode": "grammar_greedy",
+     "route": "default",
+     "mtp_used": false,
+     "mtp_acceptance": null,
+     "mtp_coverage": null,
+     "mtp_fallbacks": null,
+     "completion_tokens": 210,
+     "reasoning_tokens": 190,
+     "accepted": null,
+     "seconds": 5.79,
+     "tok_s": 36.2,
+     "content_head": "{\"capital\": \"Tokyo\", \"population_millions\": 123.3}"
+    },
+    {
+     "arm": "explicit_hint",
+     "prompt": "code_lru_cache",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.7800546448087432,
+     "mtp_coverage": 0.9986737400530504,
+     "mtp_fallbacks": {},
+     "completion_tokens": 754,
+     "reasoning_tokens": 188,
+     "accepted": 571,
+     "seconds": 11.21,
+     "tok_s": 67.2,
+     "content_head": "```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-Rec"
+    },
+    {
+     "arm": "explicit_hint",
+     "prompt": "general_en_plan",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.40913921360255046,
+     "mtp_coverage": 0.999597099113618,
+     "mtp_fallbacks": {},
+     "completion_tokens": 2482,
+     "reasoning_tokens": 876,
+     "accepted": 1540,
+     "seconds": 57.14,
+     "tok_s": 43.4,
+     "content_head": "# Flask: SQLite → PostgreSQL Migration Plan\n\n## 0. Scope assumptions\nSmall app ("
+    },
+    {
+     "arm": "explicit_hint",
+     "prompt": "mixed_ja_en_translate",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.47953216374269003,
+     "mtp_coverage": 0.9979959919839679,
+     "mtp_fallbacks": {},
+     "completion_tokens": 499,
+     "reasoning_tokens": 238,
+     "accepted": 328,
+     "seconds": 10.57,
+     "tok_s": 47.2,
+     "content_head": "**Summary (English)**\n\nFor next week's release, the note says they want to focus"
+    },
+    {
+     "arm": "explicit_hint",
+     "prompt": "heldout_code_rate_limiter",
+     "finish": "stop",
+     "sampler_mode": "greedy_speculative_mtp",
+     "route": "speculative_mtp",
+     "mtp_used": true,
+     "mtp_acceptance": 0.6577540106951871,
+     "mtp_coverage": 0.9997054491899853,
+     "mtp_fallbacks": {},
+     "completion_tokens": 3395,
+     "reasoning_tokens": 1303,
+     "accepted": 2460,
+     "seconds": 57.81,
+     "tok_s": 58.7,
+     "content_head": "```python\n\"\"\"\nsliding_window.py — Sliding-window-log rate limiter.\n\nDesign\n-----"
+    }
+   ]
+  },
+  "flashnext_policy_matrix_final": {
+   "note": "final code, fresh server: cold first request then warm repeats; auto / explicit hint / explicit hard over below-cap, cap-binding (max_tokens 6144), json_object and tool cases; generated_token_sha hashes the response's generated token ids",
+   "rows": [
+    {
+     "phase": "cold",
+     "case": "below_cap_summary",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 8.72,
+     "tok_s": 27.5,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "warm1",
+     "case": "below_cap_summary",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 8.42,
+     "tok_s": 28.5,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "warm2",
+     "case": "below_cap_summary",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 8.25,
+     "tok_s": 29.1,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_summary",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 8.91,
+     "tok_s": 26.9,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_summary",
+     "arm": "explicit_hint",
+     "status": 200,
+     "seconds": 9.0,
+     "tok_s": 26.7,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "greedy_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": null,
+      "answer_tokens": null
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hint",
+      "thinking_controls": "prompt_hint_only",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_summary",
+     "arm": "explicit_hard",
+     "status": 200,
+     "seconds": 9.39,
+     "tok_s": 25.6,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 194,
+      "answer_tokens": 46
+     },
+     "completion_tokens": 240,
+     "accepted": 156,
+     "rejected": 176,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.46987951807228917,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3a3939e0cd8a5f79",
+     "text_sha": "115310b3b592bbd9",
+     "content_head": "\n\n要約: リージョン別キー名空間化後にキャッシュヒット率が低下し、DB負荷とタイムアウトエラーが増加した。\n\nMitigation: Warm the cac",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_incident",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 37.96,
+     "tok_s": 27.5,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 92,
+      "answer_tokens": 953
+     },
+     "completion_tokens": 1045,
+     "accepted": 660,
+     "rejected": 880,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.42857142857142855,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "c74be53b373cdbbc",
+     "text_sha": "2cd57c2e18050bb2",
+     "content_head": "\n\n## Incident-Response Checklist: Production API p99 Latency Doubled After Deplo",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_incident",
+     "arm": "explicit_hint",
+     "status": 200,
+     "seconds": 37.0,
+     "tok_s": 28.2,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "greedy_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": null,
+      "answer_tokens": null
+     },
+     "completion_tokens": 1045,
+     "accepted": 660,
+     "rejected": 880,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hint",
+      "thinking_controls": "prompt_hint_only",
+      "acceptance_rate": 0.42857142857142855,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "c74be53b373cdbbc",
+     "text_sha": "2cd57c2e18050bb2",
+     "content_head": "\n\n## Incident-Response Checklist: Production API p99 Latency Doubled After Deplo",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "below_cap_incident",
+     "arm": "explicit_hard",
+     "status": 200,
+     "seconds": 36.61,
+     "tok_s": 28.5,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "eos",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 92,
+      "answer_tokens": 953
+     },
+     "completion_tokens": 1045,
+     "accepted": 660,
+     "rejected": 880,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.42857142857142855,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "c74be53b373cdbbc",
+     "text_sha": "2cd57c2e18050bb2",
+     "content_head": "\n\n## Incident-Response Checklist: Production API p99 Latency Doubled After Deplo",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "cap_binding_rate_limiter",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 219.11,
+     "tok_s": 28.0,
+     "finish": "length",
+     "finish_details": {
+      "reason": "length",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": true,
+      "budget_pressure": "hard_close",
+      "reasoning_tokens": 3072,
+      "answer_tokens": 3072
+     },
+     "completion_tokens": 6144,
+     "accepted": 3993,
+     "rejected": 4600,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.4646805539392529,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "797c321c5d2a5f47",
+     "text_sha": "4c36fc93b68af797",
+     "content_head": "\n\nlimit(\"b\", 5)\n    assert not limiter.allow(\"b\", 6)\n    assert limiter.allow(\"a",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "cap_binding_rate_limiter",
+     "arm": "explicit_hint",
+     "status": 200,
+     "seconds": 233.04,
+     "tok_s": 26.4,
+     "finish": "length",
+     "finish_details": {
+      "reason": "length",
+      "sampler_mode": "greedy_speculative_mtp",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": null,
+      "answer_tokens": null
+     },
+     "completion_tokens": 6144,
+     "accepted": 3879,
+     "rejected": 5172,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hint",
+      "thinking_controls": "prompt_hint_only",
+      "acceptance_rate": 0.42857142857142855,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "e0e3c8ff7b49556f",
+     "text_sha": "7b89911a33768319",
+     "content_head": "",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "cap_binding_rate_limiter",
+     "arm": "explicit_hard",
+     "status": 200,
+     "seconds": 214.11,
+     "tok_s": 28.7,
+     "finish": "length",
+     "finish_details": {
+      "reason": "length",
+      "sampler_mode": "processed_speculative_mtp",
+      "forced_close": true,
+      "budget_pressure": "hard_close",
+      "reasoning_tokens": 3072,
+      "answer_tokens": 3072
+     },
+     "completion_tokens": 6144,
+     "accepted": 3993,
+     "rejected": 4600,
+     "mtp": {
+      "used": true,
+      "effective_route": "speculative_mtp",
+      "thinking_policy": "hard",
+      "thinking_controls": "hard_controls_preserved",
+      "acceptance_rate": 0.4646805539392529,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "797c321c5d2a5f47",
+     "text_sha": "4c36fc93b68af797",
+     "content_head": "\n\nlimit(\"b\", 5)\n    assert not limiter.allow(\"b\", 6)\n    assert limiter.allow(\"a",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "json_object",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 10.6,
+     "tok_s": 15.8,
+     "finish": "stop",
+     "finish_details": {
+      "reason": "stop",
+      "sampler_mode": "grammar_greedy",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 143,
+      "answer_tokens": 24
+     },
+     "completion_tokens": 167,
+     "accepted": null,
+     "rejected": null,
+     "mtp": {
+      "used": false,
+      "effective_route": "default",
+      "thinking_policy": null,
+      "thinking_controls": null,
+      "acceptance_rate": null,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "3de6fffcbc69e4f9",
+     "text_sha": "458a3981495c631c",
+     "content_head": "{\n  \"capital\": \"Tokyo\",\n  \"population_millions\": 14.0\n}",
+     "tool_calls": []
+    },
+    {
+     "phase": "matrix",
+     "case": "json_object",
+     "arm": "explicit_hint",
+     "status": 400,
+     "error": "requested speculative_mtp does not support these sampling controls: thinking_budget, json_object_close_forcing, grammar"
+    },
+    {
+     "phase": "matrix",
+     "case": "json_object",
+     "arm": "explicit_hard",
+     "status": 400,
+     "error": "requested speculative_mtp does not support these sampling controls: thinking_budget, json_object_close_forcing, grammar"
+    },
+    {
+     "phase": "matrix",
+     "case": "tool_auto",
+     "arm": "auto",
+     "status": 200,
+     "seconds": 4.06,
+     "tok_s": 12.1,
+     "finish": "tool_calls",
+     "finish_details": {
+      "reason": "tool_calls",
+      "sampler_mode": "grammar_greedy",
+      "forced_close": null,
+      "budget_pressure": null,
+      "reasoning_tokens": 21,
+      "answer_tokens": 28
+     },
+     "completion_tokens": 49,
+     "accepted": null,
+     "rejected": null,
+     "mtp": {
+      "used": false,
+      "effective_route": "default",
+      "thinking_policy": null,
+      "thinking_controls": null,
+      "acceptance_rate": null,
+      "decision_reason": "implemented_gguf_qwen4exp_mtp_bf16_c1_chain",
+      "selection_reason": null
+     },
+     "generated_token_sha": "11286bd870e6e6ec",
+     "text_sha": "c124d26faf3a5839",
+     "content_head": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ]
+    },
+    {
+     "phase": "matrix",
+     "case": "tool_auto",
+     "arm": "explicit_hint",
+     "status": 400,
+     "error": "requested speculative_mtp does not support these sampling controls: grammar"
+    },
+    {
+     "phase": "matrix",
+     "case": "tool_auto",
+     "arm": "explicit_hard",
+     "status": 400,
+     "error": "requested speculative_mtp does not support these sampling controls: thinking_budget, grammar"
+    }
+   ]
+  }
+ }
+}

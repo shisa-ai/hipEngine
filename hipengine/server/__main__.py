@@ -104,7 +104,7 @@ def _env_speculative_mtp_serving(name: str, default: str = "auto") -> str:
     return mode.strip().lower().replace("-", "_")
 
 
-def _env_speculative_mtp_thinking(name: str, default: str = "hint") -> str:
+def _env_speculative_mtp_thinking(name: str, default: str = "auto") -> str:
     raw = os.environ.get(name)
     mode = default if raw is None or raw == "" else raw
     return mode.strip().lower().replace("-", "_")
@@ -255,10 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dms-prefill-mode", choices=("dense_pool", "layer_outer"), default="dense_pool")
     parser.add_argument(
         "--kv-storage",
-        default=os.environ.get("HIPENGINE_KV_STORAGE", "bf16"),
+        default=os.environ.get("HIPENGINE_KV_STORAGE", "auto"),
         help=(
             "Server-wide KV storage: auto, bf16, or int8_per_token_head "
-            "(default: bf16). With --dms-metadata-path, selects the compact DMS "
+            "(default: auto, which is BF16 for dense KV and the model's own "
+            "format where it has one, such as Hy4's FP32 latent KV). With --dms-metadata-path, selects the compact DMS "
             "codec; otherwise selects dense KV storage. BF16 uses higher-precision "
             "payloads. INT8 uses per-token/head scales; requested and effective "
             "storage are reported in diagnostics."
@@ -352,14 +353,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--speculative-mtp-thinking",
-        choices=("hint", "hard"),
+        choices=("auto", "hint", "hard"),
         default=_env_speculative_mtp_thinking("HIPENGINE_SPECULATIVE_MTP_THINKING"),
         help=(
             "MTP thinking policy: hint keeps the thinking hints in the prompt but "
             "relaxes host-sampler thinking-budget enforcement so thinking requests "
-            "can use the exact raw-argmax MTP route; hard keeps full enforcement and "
-            "treats the thinking budget as a hard MTP blocker (falls back to AR). "
-            "(env HIPENGINE_SPECULATIVE_MTP_THINKING; default: hint)"
+            "can use the exact raw-argmax MTP route; hard keeps full enforcement, "
+            "served on MTP where the route can apply the budget and on AR otherwise; "
+            "auto is hard where the loaded MTP provider verifies the budget itself "
+            "and hint elsewhere "
+            "(env HIPENGINE_SPECULATIVE_MTP_THINKING; default: auto)"
         ),
     )
     parser.add_argument(

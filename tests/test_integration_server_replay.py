@@ -470,7 +470,8 @@ def test_replay_artifact_redacts_failed_request(tmp_path) -> None:
             "logprobs": "logprobs requested",
             "top_logprobs": "top_logprobs > 0",
         },
-        "thinking_policy": "hint",
+        "thinking_policy": "auto",
+        "thinking_policy_resolved": "hint",
         "processed_target_verification": False,
         "candidate_budget": {
             "requested": None,

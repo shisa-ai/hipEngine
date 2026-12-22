@@ -85,8 +85,10 @@ The resident KV policy is server-wide: set `--kv-storage` (`auto`, `bf16`, or
 startup. Requests that ask for a different KV policy are rejected instead of
 rebuilding the resident model.
 
-The defaults are `--kv-storage bf16`, `--kv-scale-dtype fp32`, and
-`--kv-scale-granularity per_token_head`. Dense GGUF automatically chooses up
+The defaults are `--kv-storage auto`, `--kv-scale-dtype fp32`, and
+`--kv-scale-granularity per_token_head`. `auto` is BF16 for dense KV; a model
+with its own KV format (Hy4's FP32 latent KV) uses that format, and refuses an
+explicit `bf16` or `int8_per_token_head`. Dense GGUF automatically chooses up
 to four resident request slots, reducing the count when needed to preserve a
 usable context on smaller GPUs. Pass `--max-active-requests` to set the count
 explicitly. Compact DMS uses one resident request; Flash-Next has its own
@@ -109,7 +111,8 @@ without a matching measurement runs as `unmeasured`, not as a qualified quality
 guarantee. Artifact SHA-256 and size remain provenance. The current dense
 declarations use `fp32` scales, so `--kv-scale-dtype fp16` falls back to BF16.
 The reason and requested/effective storage are recorded in `/ready` and the
-KVCache summary. Passing `--kv-storage bf16` explicitly matches the default.
+KVCache summary. On dense KV, passing `--kv-storage bf16` explicitly matches
+the default.
 
 Resident memory is admitted as one budget. A request's target KV and scales, its
 draft KV, the verifier scratch, the decode graph, and the retained prefix
@@ -329,28 +332,43 @@ use the loaded metadata rather than the sidecar's name to identify it.
 
 **MTP + thinking (reasoning effort).** The Qwen raw-argmax MTP proposer/verifier is
 exact only for the greedy fast path, so host-sampler thinking-budget enforcement
-(soft-close bias, EOS suppression, hard-close forcing) would make MTP inexact.
-When MTP is explicitly selected, the default **hint** policy
-(`--speculative-mtp-thinking hint`, env
-`HIPENGINE_SPECULATIVE_MTP_THINKING=hint`) keeps reasoning hints in the rendered
-prompt but relaxes host-sampler enforcement, so the request can remain
-raw-greedy-compatible. The complete typed plan and target capacity still apply;
+(soft-close bias, EOS suppression, hard-close forcing) would make it inexact.
+`--speculative-mtp-thinking` (env `HIPENGINE_SPECULATIVE_MTP_THINKING`) chooses
+what an MTP request does with its budget:
+
+- **auto** (default): **hard** where the loaded MTP provider verifies a thinking
+  budget itself (it declares processed target verification with
+  `thinking_budget`: the Qwen4 / Qwen3.8 Flash-Next head), **hint** elsewhere.
+  Such a provider serves the budgeted request on MTP: measured on Flash-Next
+  and Qwen4 (gfx1151), outputs below the cap are token-identical to the relaxed
+  form with no consistent throughput change, and a request that reaches its cap
+  closes reasoning and answers instead of reasoning through `max_tokens`. On
+  Qwen3.8-27B the budget is served by host processing at a 16-36% wall-time
+  cost, so auto keeps hint there.
+- **hint**: keep the reasoning hints in the rendered prompt and relax
+  host-sampler enforcement so the request stays raw-greedy-compatible.
+  Reasoning can then run until `max_tokens`. Responses report
+  `thinking_controls="prompt_hint_only"`.
+- **hard**: keep full host-sampler enforcement. A provider that verifies the
+  budget serves it on MTP; elsewhere automatic selection uses AR and explicit
+  MTP returns a named capability error. Responses report
+  `thinking_controls="hard_controls_preserved"`.
+
+A request with JSON-object close forcing keeps its budget under every policy:
+the budget's phase tracker is what keeps the forced JSON out of an open
+reasoning block. The complete typed plan and target capacity still apply;
 prompt length alone is not an MTP qualification gate.
-Responses that realize MTP report `thinking_policy` and
-`thinking_controls="prompt_hint_only"`. Set `--speculative-mtp-thinking hard`
-(or
-`HIPENGINE_SPECULATIVE_MTP_THINKING=hard`) to keep full host-sampler
-enforcement. The budget then stays a hard blocker for the raw-argmax MTP route,
-which cannot enforce it: automatic selection can use AR, while explicit MTP
-returns a named capability error. A request that actually samples is served by
-the sampled MTP route, which applies
-the budget per verified row: the phase machine, EOS suppression, and soft-close
-bias run on each row's own state, and a reached hard cap queues its close
-sequence from inside the cycle that reaches it. A request can override the server
-policy with
-`"speculative_mtp": {"enabled": true, "thinking": "hint" | "hard"}`; the
-capabilities manifest reports the active policy as
-`sampling.speculative_mtp.thinking_policy`.
+A request that actually samples is served by the sampled MTP route, which
+applies the budget per verified row: the phase machine, EOS suppression, and
+soft-close bias run on each row's own state, and a reached hard cap queues its
+close sequence from inside the cycle that reaches it. A request can override
+the server policy with
+`"speculative_mtp": {"enabled": true, "thinking": "auto" | "hint" | "hard"}`;
+an explicit `hint` or `hard` is honored as given. The capabilities manifest
+reports the configured policy as `sampling.speculative_mtp.thinking_policy` and
+what it resolves to for the loaded model as
+`sampling.speculative_mtp.thinking_policy_resolved`; each MTP response reports
+the resolved `thinking_policy`.
 
 Gemma 4 MTP applies the autoregressive controls to each verified target row,
 including thinking budgets, forced closing sequences, `min_tokens`, logprobs,
@@ -570,7 +588,11 @@ for prompt attention, with FP16 inputs and FP32 accumulation. `strict` uses
 FP32 products. Both store the latent cache in FP32. Engram offload does not
 offload the expert weights. Greedy output is not necessarily identical to
 llama.cpp: the two runtimes use different projection arithmetic. The
-implementation does not include speculative drafting, vision, or tool-call serving.
+implementation does not include speculative drafting or vision.
+
+`hipengine serve` supports [tool calling](#tool-calling), JSON schema, regex
+and choice output on Hy4, with reasoning on or off. All of them are enforced
+while decoding by an output grammar.
 
 ## Endpoints
 
@@ -1608,7 +1630,8 @@ full, and deleting a session frees capacity.
 `POST /v1/chat/completions` accepts OpenAI-style `tools`, `tool_choice`, and
 `parallel_tool_calls` for local-agent clients such as pi. The format on the
 model side depends on the checkpoint. [NemoChonk](#nemochonk-on-strix-halo)
-uses Mistral v15, not XML. For Qwen, hipEngine injects a Qwen-style tool
+uses Mistral v15, not XML. [Hy4 Flash](#hy4-flash-text-inference) uses its own
+markers, described [below](#hy4-tool-calls). For Qwen, hipEngine injects a Qwen-style tool
 block into the rendered chat prompt and expects the model to emit tool calls as:
 
 ```text
@@ -1777,6 +1800,30 @@ accepted but ignored by validation. Apart from canonical envelope/name/root-
 object syntax and the selected strict-schema first-string-key anchor described
 above, schema semantics are result validation only; full decode-time JSON Schema
 grammars remain unsupported.
+
+#### Hy4 tool calls
+
+Hy4 writes calls between its own single-token markers
+(`<tool_calls:opensource>`, `<tool_call:opensource>`, `<arg_key:opensource>`,
+`<arg_value:opensource>`). The embedded chat template renders the tools and the
+tool history. The XML rules above (host constraint, forced prefix, repairs) do
+not apply; an output grammar enforces the call instead:
+
+- **`tool_choice`:** `auto` admits text, a call, or text followed by calls.
+  `required` admits only calls, after reasoning if it is on. A named function
+  admits exactly one call to it. `none` suppresses the call marker.
+- **Parallel calls:** allowed unless `parallel_tool_calls` is `false`.
+- **Arguments:** declared names, required parameters, integers, booleans,
+  arrays, objects and string enums are enforced. Strings are written without
+  quotes or escapes and returned verbatim.
+- **Not enforced while decoding:** string `format`, string-or-other unions, and
+  schemas with top-level combinators or undeclared required keys. The function
+  name and call framing still are, and strict requests validate the arguments
+  afterwards.
+- **Union arguments:** for a string-or-null parameter, the bare text `null` is
+  read as JSON null.
+- **Streaming:** a request with tools is buffered and its calls are sent once
+  the turn is complete.
 
 ### Structured outputs
 

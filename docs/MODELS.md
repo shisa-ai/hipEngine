@@ -37,7 +37,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Qwen3.6 MoE | 35B-A3B: GGUF `Q4_K_M`, `Q4_K_S`, `UD-Q3_K_M`, `UD-Q4_K_M`<br>For MTP, choose [Unsloth’s `-MTP-GGUF` repository](reference/GGUF.md#qwen36-35b-a3b-with-mtp). The ordinary file has the same name.<br>35B-A3B: [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | Yes | Yes | — | [GGUF](reference/GGUF.md) |
 | Qwen3.8 Flash-Next | 125B-A6B + sparse per-layer embeddings: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Text, sparse attention, opt-in MTP, 32K served context, four-request serving; image/video up to 1K | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
 | Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head or DFlash2 GGUF | Text, chat and explicit MTP on W7900; DFlash2 registered | Text, chat and explicit MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
-| Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
+| Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text and tool calls, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
 | Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
 | Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
 | Muse Glimmer 1.5 30B | GGUF `UD-Q4_K_XL` or packed INT4; use the matching DFlash2 assistant | Text and opt-in `dflash` on W7900 | GGUF text, images and opt-in `dflash`; packed text path cross-compiled only | — | [Setup](API.md#muse-glimmer-15) |
@@ -68,7 +68,7 @@ matrix.
 | NemoChonk | `low`/`high`/`max` | No (400) | `high` | No |
 | Gemma 4 | `enable_thinking` | Yes | Off | No |
 | Laguna S 2.1 | `enable_thinking` | Yes | On | No |
-| Hy4 Flash | `high` / `no_think` | Yes | `high` | Yes |
+| Hy4 Flash | `high`/`max` | Yes (`no_think`) | `high` | Yes |
 | Inkling 2 Mini | numeric effort map | Yes (`none`) | `high` | No |
 | Generic Qwen-style / Maple / dense Llama | standard prompt hints | Yes | Artifact/generic | Per generator |
 

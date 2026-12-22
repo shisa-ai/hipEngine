@@ -1020,7 +1020,8 @@ def test_capabilities_endpoint_reports_manifest_and_auth(monkeypatch) -> None:
             "logprobs": "logprobs requested",
             "top_logprobs": "top_logprobs > 0",
         },
-        "thinking_policy": "hint",
+        "thinking_policy": "auto",
+        "thinking_policy_resolved": "hint",
         "processed_target_verification": False,
         "candidate_budget": {
             "requested": None,
@@ -1140,7 +1141,8 @@ def test_capabilities_endpoint_reports_speculative_mtp_when_config_and_engine_su
         "allowed_execution_modes": ["greedy_fast"],
         "incompatible_fields": list(SPECULATIVE_MTP_INCOMPATIBLE_FIELDS),
         "incompatible_conditions": dict(SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS),
-        "thinking_policy": "hint",
+        "thinking_policy": "auto",
+        "thinking_policy_resolved": "hint",
         "processed_target_verification": False,
         "candidate_budget": {
             "requested": None,

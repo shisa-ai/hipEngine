@@ -238,3 +238,43 @@ def test_structured_chat_controls_execute_mtp(monkeypatch, spelling, stream, tem
             assert details['phase'] == 'answer'
     finally:
         api.close()
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('request_policy', [None, 'auto', 'hint'])
+def test_auto_keeps_the_budget_when_the_provider_verifies_it(monkeypatch, stream, request_policy):
+    # The model keeps reasoning past the cap. Relaxing the budget would let it
+    # reason through max_tokens; this provider verifies the budget itself, so
+    # auto resolves to hard, the cap closes reasoning, and MTP still runs. An
+    # explicit hint is honored: the budget is relaxed and reasoning runs on.
+    api, llm, target, draft, _ = setup(monkeypatch, 'abcdefgh</think>ok')
+    cfg = _config(speculative_provider='qwen4_exp_mtp', speculative_candidate_budget=3,
+                  speculative_mtp_serving='opt_in')
+    assert cfg.speculative_mtp_thinking == 'auto'
+    body = dict(model='fake-model', messages=[dict(role='user', content='request')], max_tokens=40,
+                temperature=0, enable_thinking=True, hard_think_cap=2, min_answer_tokens=4,
+                stream=stream,
+                speculative_mtp=True if request_policy is None else {'enabled': True, 'thinking': request_policy})
+    if stream:
+        body['stream_options'] = dict(include_usage=True, include_hipengine=True)
+    try:
+        with TestClient(create_app(cfg, llm=llm)) as client:
+            response = client.post('/v1/chat/completions', json=body)
+        choice, extra, payloads = extract(response, stream)
+        prove_mtp(llm, target, draft, extra, 'speculative_mtp')
+        messages = [c.get('delta', c.get('message', {})) for p in payloads for c in p.get('choices', [])]
+        reasoning = ''.join(m.get('reasoning_content') or '' for m in messages)
+        details = extra['finish_details']
+        if request_policy == 'hint':
+            assert reasoning == 'abcdefgh'
+            assert not details.get('forced_close')
+            assert extra['speculative_mtp']['thinking_policy'] == 'hint'
+            assert extra['speculative_mtp']['thinking_controls'] == 'prompt_hint_only'
+        else:
+            assert reasoning == 'ab'
+            assert details['forced_close'] is True
+            assert details['budget_pressure'] == 'hard_close'
+            assert extra['speculative_mtp']['thinking_policy'] == 'hard'
+            assert extra['speculative_mtp']['thinking_controls'] == 'hard_controls_preserved'
+    finally:
+        api.close()

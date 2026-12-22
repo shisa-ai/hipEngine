@@ -1,7 +1,6 @@
 """Native Hy4 Flash text generation with file-backed Engram lookups."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -10,8 +9,9 @@ from typing import NamedTuple
 
 import numpy as np
 
-from jinja2.sandbox import ImmutableSandboxedEnvironment
-
+from hipengine.chat.hy4 import (
+    HY4_GRAMMAR_MARKERS, HY4_THINK_CLOSE, HY4_THINK_OPEN, HY4_TOOL_CALLS_OPEN, Hy4ToolParser,
+)
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.registry import FinishDetails, GenerationOutput, TokenLogprob, register_text_generator
@@ -22,10 +22,6 @@ from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, s
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.runtime.hy4_weights import Hy4Weights
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
-
-
-def _raise_template_error(message):
-    raise ValueError(message)
 
 
 class _Prediction(NamedTuple):
@@ -94,11 +90,6 @@ class Hy4GGUFGenerator:
         self._fast_prefill = False
         self._fast_decode = False
         self._fast_routes = False
-        self._template = None
-        if self.tokenizer.chat_template:
-            env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-            env.globals["raise_exception"] = _raise_template_error
-            self._template = env.from_string(self.tokenizer.chat_template)
 
     def tokenize(self, text):
         return tuple(self.tokenizer.encode(text))
@@ -107,11 +98,49 @@ class Hy4GGUFGenerator:
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
 
     chat_template_reasoning_effort = True
+    # Hy4 reasons between single special tokens, not <think>...</think>.
+    thinking_open_marker = HY4_THINK_OPEN
+    thinking_close_marker = HY4_THINK_CLOSE
+    # Tool calls, JSON schema, regex and choice all run through an llguidance
+    # mask (hipengine/generation/grammar.py). The text-level JSON closer could
+    # force a token the schema forbids, so it is never requested.
+    supports_grammar = True
+    supports_json_object_close_forcing = False
+    model_owned_tool_grammar = True
+    model_owned_tool_grammar_format = "hy4_tools"
+    chat_tool_parser = Hy4ToolParser()
+    tool_call_start_marker = HY4_TOOL_CALLS_OPEN
+    _grammar_tokenizer = None
+
+    @property
+    def grammar_special_token_ids(self):
+        ids = {role: self.tokenizer.token_to_id.get(token) for role, token in HY4_GRAMMAR_MARKERS.items()}
+        missing = [HY4_GRAMMAR_MARKERS[role] for role, token_id in ids.items() if token_id is None]
+        if missing:
+            raise ValueError("Hy4 tokenizer is missing grammar control tokens: " + ", ".join(missing))
+        return {role: int(token_id) for role, token_id in ids.items()}
+
+    @property
+    def grammar_tokenizer(self):
+        if self._grammar_tokenizer is None:
+            from hipengine.generation.grammar import make_tokenizer
+            self._grammar_tokenizer = make_tokenizer(self.tokenizer)
+        return self._grammar_tokenizer
+
+    @property
+    def chat_reasoning_parser(self):
+        from hipengine.chat.reasoning import MarkerReasoningParser
+        return MarkerReasoningParser(
+            self.thinking_open_marker,
+            self.thinking_close_marker,
+            lambda ids: self.tokenizer.decode(ids, skip_special=False),
+        )
 
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import ReasoningControlSpec
+        # The embedded template validates no_think, high and max.
         return ReasoningControlSpec(
-            native_levels=("high",),
+            native_levels=("high", "max"),
             supports_off=True,
             default_level="high",
             off_value="no_think",
@@ -121,23 +150,13 @@ class Hy4GGUFGenerator:
         self, messages, *, tools=None, enable_thinking=None,
         add_generation_prompt=True, reasoning_effort=None,
     ):
-        if self._template is None:
-            raise ValueError("Hy4 chat requires an embedded GGUF chat template")
-        if tools:
-            raise NotImplementedError("Hy4 tool-call serving is not implemented")
+        from hipengine.chat.embedded_template import render_embedded_chat_template
         if reasoning_effort is None:
             reasoning_effort = "no_think" if enable_thinking is False else "high"
-        try:
-            return self._template.render(
-                messages=[dict(m) if isinstance(m, Mapping) else m.model_dump() for m in messages],
-                tools=None, reasoning_effort=reasoning_effort,
-                add_generation_prompt=add_generation_prompt,
-            )
-        except Exception as exc:
-            from hipengine.chat.errors import ChatRequestError
-            # The server validates reasoning_effort against the spec before
-            # rendering, so a template failure here is about the messages.
-            raise ChatRequestError(str(exc), param="messages") from exc
+        return render_embedded_chat_template(
+            self.tokenizer.chat_template, messages, tools=tools,
+            reasoning_effort=reasoning_effort, add_generation_prompt=add_generation_prompt,
+        )
 
     def _check_capacity(self, capacity):
         if not 0 < capacity <= self.context_length:
@@ -209,8 +228,8 @@ class Hy4GGUFGenerator:
 
     def validate_request(self, request):
         self._validate_kv(request.kv_storage)
-        if request.grammar is not None or request.tool_call_constraint is not None:
-            raise NotImplementedError("Hy4 does not implement grammar or tool-call serving")
+        if request.tool_call_constraint is not None:
+            raise NotImplementedError("Hy4 enforces tool calls with its output grammar, not the XML constraint")
         if request.resident_session_key is not None:
             raise NotImplementedError("Hy4 does not implement reusable resident sessions")
 
@@ -249,6 +268,10 @@ class Hy4GGUFGenerator:
         if not request.max_tokens:
             return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),
                                     generated_token_ids=(), prompt_tokens=len(ids))
+        grammar = None
+        if request.grammar is not None:
+            from hipengine.generation.grammar import GrammarSession
+            grammar = GrammarSession(self.grammar_tokenizer, request.grammar)
         self.prepare()
         session = self._make_session(needed, len(ids))
         try:
@@ -271,8 +294,13 @@ class Hy4GGUFGenerator:
             incremental = self.tokenizer.incremental_decoder()
             for i in range(request.max_tokens):
                 raise_if_generation_deadline_expired(request)
-                sample = select_token(logits, request, state, token_text_for_id=lambda token: decode((token,)))
+                scores = logits if grammar is None else grammar.mask_logits(logits)
+                sample = select_token(scores, request, state, token_text_for_id=lambda token: decode((token,)))
                 token = sample.token_id
+                if grammar is not None:
+                    if not np.isfinite(scores[token]):
+                        raise ValueError("Hy4 selected a token outside the output grammar")
+                    grammar.accept_token(token)
                 state.observe_selected_token_text(incremental.feed((token,)), remaining_tokens=request.max_tokens - i - 1,
                                                   encode_text=self.tokenize)
                 generated = state.generated_tokens
@@ -283,6 +311,12 @@ class Hy4GGUFGenerator:
                         tuple(self.tokenizer.decode_token_bytes(token)),
                         tuple(tuple(self.tokenizer.decode_token_bytes(t)) for t, _ in sample.top_logprobs),
                     ))
+                if grammar is not None and grammar.done:
+                    if token == request.eos_token_id:
+                        details, suppressed = FinishDetails("eos", eos_token_id=token), 1
+                    else:
+                        details = FinishDetails("stop")
+                    break
                 if len(generated) >= request.min_tokens:
                     if not request.ignore_eos and token == request.eos_token_id:
                         details, suppressed = FinishDetails("eos", eos_token_id=token), 1
@@ -302,7 +336,10 @@ class Hy4GGUFGenerator:
             close = getattr(session, "close", None)
             if close is not None:
                 close()
-        details = finish_details_with_sampling_state(replace(details, sampler_mode=sample.mode.value), state)
+        mode = sample.mode.value
+        if grammar is not None:
+            mode = "grammar_greedy" if request.temperature == 0 else "grammar_host_logits_sample"
+        details = finish_details_with_sampling_state(replace(details, sampler_mode=mode), state)
         visible = len(state.generated_tokens) - suppressed
         return GenerationOutput(
             text=decode(state.generated_tokens[:visible]), token_logprobs=tuple(logprobs[:visible]),

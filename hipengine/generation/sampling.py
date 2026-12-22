@@ -1071,6 +1071,12 @@ def relax_thinking_budget_for_mtp(params: Any) -> Any:
 
     if not thinking_budget_active(params):
         return params
+    if bool(getattr(params, "json_object_close_forcing", False)):
+        # JSON-object forcing has no reasoning markers of its own: the budget's
+        # phase tracker is what keeps it out of an open reasoning block.
+        # Clearing the budget would force JSON from the first token, so the
+        # request keeps it; the route then serves the budget or falls back to AR.
+        return params
     import dataclasses
 
     return dataclasses.replace(
