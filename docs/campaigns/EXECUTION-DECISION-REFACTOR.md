@@ -4,7 +4,8 @@ owns: Locality, runtime diagnostics, work order and regression readiness for ref
 ---
 # Refactor campaign: keep changes local, keep the speed
 
-**2026-12-22 · Plan for review.** Server first. No area has migration approval.
+**2026-12-22 · Campaign plan.** Start with the 1A correctness fix and baseline.
+Migration approval is separate.
 Source examples use `6008e787d` unless noted. Refresh each baseline when work
 starts, especially where the server and prefix-cache investigations overlap.
 
@@ -228,11 +229,12 @@ commit with the [lighter check](#regression-readiness-before-migration). Any
 other change the test needs belongs in the fix. Neither needs the step's
 go/no-go. Do not use this exception to start the wider migration.
 
-**If a defect cannot be fixed yet,** the lead may approve continuing. Commit its
-regression test as `xfail(strict=True)`, with the reason and the owner of the
-fix. The defect stays visible, is never the expected result, and the test fails
-as soon as the fix lands, so the marker gets removed. Exclude the affected
-behavior from the before/after comparison, and refresh the baseline after the fix.
+**If a defect cannot be fixed yet,** the lead may approve continuing. Isolate
+that failure in a focused test or a single parameter case. Mark only that case
+`xfail(strict=True)` with the reason and fix owner. Keep setup, route checks
+and unrelated assertions outside the expected failure so other regressions
+still fail. Exclude only the known defect from the comparison. An unexpected
+pass fails the suite: verify the fix, remove the marker and refresh the baseline.
 
 | Discovery during migration | Action |
 | --- | --- |
@@ -242,13 +244,15 @@ behavior from the before/after comparison, and refresh the baseline after the fi
 
 ## Regression readiness before migration
 
-**Each work-order step requires one lead go/no-go before its production code
-moves.** One decision covers all the extractions in 1A, 1B, 2, 3 or 4; step 5
-needs one per subsystem or model family. Reopen it only if the step's scope,
-behavior or routes change. A series of small extractions still counts as the
-step, not as pure moves. Inventory and test improvements can start first. Urgent
-fixes and unrelated performance work proceed separately. This is work
-sequencing, never a runtime admission rule.
+**One lead go/no-go per substantive migration:** one each for 1A, 1B, 2, 3
+and 4, then one per subsystem or model family in step 5. Approval covers all
+extractions within that step. Reopen it only if scope, behavior or routes
+change. A migration split into small extractions is still a migration.
+
+Inventory, reproduction, regression tests, confirmed fixes and pure moves do
+not need migration sign-off. The lead still decides product behavior, whether
+to proceed with an unresolved defect and whether to accept a measured slowdown.
+These decisions govern the work, never runtime admission.
 
 1. Pin the revision, callers, supported routes and invariants, including
    failure, cancellation, fallback and cleanup. Record exclusions and why.
