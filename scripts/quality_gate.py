@@ -22,7 +22,8 @@ profile resolution), and teacher forcing drives the generator's single-request
 runner: ``reset()``, ``prefill(ids)`` and ``step(token)``, each returning a
 result with full-vocabulary ``logits``. Inkling GGUF uses a fresh text session
 per item and its profile's prompt block width instead. Muse Glimmer reuses its
-resident session and budgets graph creation by the remaining decode steps.
+resident session and budgets graph creation by the remaining decode steps. Qwen
+hybrid GGUF acquires a session and prefills through the call serving makes.
 
 Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
 
@@ -373,11 +374,38 @@ class _MuseForcingRunner:
         return SimpleNamespace(logits=logits)
 
 
+class _Qwen35ForcingRunner:
+    """Score a Qwen hybrid GGUF generator through the prefill call serving makes.
+
+    ``session.prefill`` is the scalar route; ``prefill_batch_native`` chooses
+    the attention kernel the way a served request does.
+    """
+
+    def __init__(self, generator):
+        self.session, _key, _reused = generator._acquire_shared_session(
+            generator._get_shared_runner(), pool_name="quality_gate")
+
+    def reset(self):
+        self.session.reset()
+
+    def prefill(self, ids):
+        (result,) = self.session.prefill_batch_native(
+            [ids], sessions=[self.session], full_prompt_lengths=[len(ids)],
+            return_logits=True, require_logits=True)
+        return result
+
+    def step(self, token):
+        return self.session.step(token, return_logits=True)
+
+
 def forcing_runner(generator: Any) -> Any:
     from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+    from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 
     if isinstance(generator, MuseGlimmerGGUFGenerator):
         return _MuseForcingRunner(generator)
+    if isinstance(generator, Qwen35GGUFBringupGenerator):
+        return _Qwen35ForcingRunner(generator)
     runner = getattr(generator, "runner", None)
     missing = [name for name in ("reset", "prefill", "step")
                if not callable(getattr(runner, name, None))]

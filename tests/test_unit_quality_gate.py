@@ -236,6 +236,34 @@ def test_muse_gate_feeds_gold_with_remaining_step_budget():
     assert calls == ['reset', (4, 2), (10, 1)]
 
 
+def test_qwen35_gate_prefills_through_the_serving_call() -> None:
+    from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
+
+    calls = []
+
+    class Session:
+        def reset(self):
+            calls.append("reset")
+
+        def prefill_batch_native(self, prompts, *, sessions, full_prompt_lengths,
+                                 return_logits, require_logits):
+            assert sessions == [self] and return_logits and require_logits
+            calls.append(("prefill", prompts, full_prompt_lengths))
+            return [SimpleNamespace(logits=np.array([0.0, 1.0, 0.0, 0.0]))]
+
+        def step(self, token, *, return_logits):
+            assert return_logits
+            calls.append(("step", token))
+            return SimpleNamespace(logits=np.array([0.0, 0.0, 1.0, 0.0]))
+
+    generator = object.__new__(Qwen35GGUFBringupGenerator)
+    generator._get_shared_runner = lambda: "runner"
+    generator._acquire_shared_session = lambda runner, pool_name: (Session(), "key", False)
+    result = gate.teacher_force(gate.forcing_runner(generator), [3, 3], [1, 2])
+    assert calls == ["reset", ("prefill", [[3, 3]], [2]), ("step", 1)]
+    assert result.argmax == [1, 2]
+
+
 def test_a_generator_without_a_forcing_runner_is_refused_by_name() -> None:
     with pytest.raises(gate.GateError, match="reset, prefill, step"):
         gate.forcing_runner(SimpleNamespace(runner=None))
