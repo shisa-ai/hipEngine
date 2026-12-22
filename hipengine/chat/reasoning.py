@@ -526,8 +526,31 @@ class ChatMLThinkReasoningParser:
         return self.initially_open(self._decode(tuple(int(token) for token in ids)))
 
 
+class MarkerReasoningParser:
+    """Reasoning state for templates that open and close with fixed markers.
+
+    The prompt leaves reasoning open when its last open marker comes after its
+    last close marker (a generation prompt ending in the open marker).
+    """
+
+    def __init__(self, open_marker: str, close_marker: str, decode: Any | None = None) -> None:
+        self.open_marker = str(open_marker)
+        self.close_marker = str(close_marker)
+        self._decode = decode
+
+    def initially_open(self, prompt: Any) -> bool:
+        text = str(getattr(prompt, "source_text", prompt))
+        return text.rfind(self.open_marker) > text.rfind(self.close_marker)
+
+    def initially_open_ids(self, ids: Iterable[int]) -> bool:
+        if self._decode is None:
+            return False
+        return self.initially_open(self._decode(tuple(int(token) for token in ids)))
+
+
 __all__ = [
     "ChatMLThinkReasoningParser",
+    "MarkerReasoningParser",
     "REASONING_OFF_VALUES",
     "REASONING_ON_VALUES",
     "ReasoningControlError",

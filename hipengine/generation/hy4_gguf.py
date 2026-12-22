@@ -107,11 +107,24 @@ class Hy4GGUFGenerator:
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
 
     chat_template_reasoning_effort = True
+    # Hy4 reasons between single special tokens, not <think>...</think>.
+    thinking_open_marker = "<think:opensource>"
+    thinking_close_marker = "</think:opensource>"
+
+    @property
+    def chat_reasoning_parser(self):
+        from hipengine.chat.reasoning import MarkerReasoningParser
+        return MarkerReasoningParser(
+            self.thinking_open_marker,
+            self.thinking_close_marker,
+            lambda ids: self.tokenizer.decode(ids, skip_special=False),
+        )
 
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import ReasoningControlSpec
+        # The embedded template validates no_think, high and max.
         return ReasoningControlSpec(
-            native_levels=("high",),
+            native_levels=("high", "max"),
             supports_off=True,
             default_level="high",
             off_value="no_think",

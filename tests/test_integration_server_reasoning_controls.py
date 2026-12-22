@@ -71,7 +71,7 @@ _LAGUNA_TEMPLATE = """\
 _HY4_TEMPLATE = """\
 {%- if reasoning_effort == 'no_think' -%}NO_THINK{%- else -%}THINK:{{ reasoning_effort }}{%- endif -%}
 |{{ messages[0]['content'] }}
-"""
+ASSISTANT:{% if reasoning_effort == 'no_think' %}<think:opensource></think:opensource>{% else %}<think:opensource>{% endif %}"""
 
 _INKLING2_TEMPLATE = """\
 {%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.3, "medium": 0.6, "high": 0.9, "xhigh": 1.0, "max": 1.2} -%}
@@ -1145,3 +1145,64 @@ def test_explicit_reserve_that_cannot_fit_is_still_refused():
     _engine, response = _post(_hy4_target(), {"max_tokens": 2, "min_answer_tokens": 1})
     assert response.status_code == 400, response.text
     assert response.json()["error"]["param"] == "max_tokens"
+
+
+class _Hy4Engine(RecordingEngine):
+    def tokenize(self, text: str) -> list[int]:
+        return [120030] if text == "</think:opensource>" else [1, 2, 3]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_hy4_reasoning_uses_its_own_markers(stream):
+    engine, response = _post(
+        _hy4_target(), {"max_tokens": 64}, stream=stream,
+        engine_type=lambda target: _Hy4Engine(target, reply="plan it</think:opensource>Canberra"),
+    )
+    assert response.status_code == 200, response.text
+    assert _prompt_text(engine).endswith("<think:opensource>")
+    sampling = _sampling(engine)
+    assert tuple(sampling.thinking_close_token_ids) == (120030,)
+    if stream:
+        events = _stream_events(response)
+        deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
+        reasoning = "".join(d.get("reasoning_content") or "" for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+    else:
+        message = response.json()["choices"][0]["message"]
+        reasoning, content = message.get("reasoning_content"), message["content"]
+    assert (reasoning, content) == ("plan it", "Canberra")
+
+
+def test_hy4_no_think_answer_is_content():
+    engine, response = _post(
+        _hy4_target(), {"reasoning_effort": "off"},
+        engine_type=lambda target: _Hy4Engine(target, reply="Canberra"),
+    )
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert message["content"] == "Canberra" and not message.get("reasoning_content")
+
+
+@pytest.mark.parametrize(("sequence", "status"), [
+    ("</think:opensource>", 200), ("\n</think:opensource>", 200), ("</think>", 400),
+])
+def test_hy4_hard_close_sequence_must_contain_its_marker(sequence, status):
+    _engine, response = _post(
+        _hy4_target(), {"hard_close_sequence": sequence},
+        engine_type=lambda target: _Hy4Engine(target),
+    )
+    assert response.status_code == status, response.text
+    if status == 400:
+        assert "</think:opensource>" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(("effort", "rendered", "rounded"), [
+    ("max", "THINK:max", False), ("xhigh", "THINK:max", True), ("medium", "THINK:high", True),
+])
+def test_hy4_serves_the_template_max_level(effort, rendered, rounded):
+    engine, response = _post(_hy4_target(), {"reasoning_effort": effort})
+    assert response.status_code == 200, response.text
+    assert rendered in _prompt_text(engine)
+    metadata = response.json()["hipengine"]["reasoning_controls"]
+    assert metadata["resolved_level"] == rendered.split(":")[1]
+    assert bool(metadata.get("rounded")) is rounded

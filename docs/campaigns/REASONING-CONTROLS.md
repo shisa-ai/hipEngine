@@ -21,7 +21,7 @@ Status by area (2026-12-22):
 | Gemma 4 | Live probe 7/7 at every control after the JSON fix and native tool-call parsing; `required` and named tool choice are unenforced (reported when violated) |
 | Qwen3.8-Flash-Next | Live probe ✅ (7/7 at every control, no fix needed) |
 | MTP thinking budget | `auto` policy: the budget is kept on MTP where the provider verifies it (Qwen4, Flash-Next), relaxed elsewhere; see [MTP thinking policy](#mtp-thinking-policy) |
-| Hy4 | Live coverage outstanding (weights being fetched) |
+| Hy4 | Live probe 6/6 at every control after three fixes (server start, own reasoning markers, `max` level); tool calls not implemented (400) |
 | Laguna | Excluded by the lead; the local artifact is Q8_0 |
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
@@ -165,7 +165,9 @@ renders `8`. For `thinking.type=disabled` alone the server returns 400 but names
 - **NemoChonk** model settings declare `low`, `high`, `max` (default `high`).
   `accepts_none: true` means an omitted request setting resolves to the default;
   it is not an off mode. The model has no documented off mode.
-- **Hy4 Flash** accepts only `high` and `no_think`.
+- **Hy4 Flash**: the upstream README lists `high` and `no_think`; the
+  embedded GGUF template (nace-ai `Hy4-flash-GGUF@4ae9e2a451`) also validates
+  `max`.
 - **Gemma 4**, **Laguna S 2.1**, **Qwen3.5**, and **Qwen3.6** templates expose
   `enable_thinking` only; they have no native effort scale.
 - **Inkling 2 Mini** has an embedded template with a full effort map
@@ -420,7 +422,7 @@ match.
 | NemoChonk | `/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json` `model_settings_builder`; checkpoint README; Mistral reasoning docs | `low`, `high`, `max`; default `high`; no off mode |
 | Gemma 4 | Local Gemma 4 GGUF template; `hipengine/chat/gemma4.py` | `enable_thinking` only; template default false, hipEngine direct renderer default true |
 | Laguna S 2.1 | Local Laguna GGUF template; `hipengine/chat/poolside_v1.py` | `enable_thinking` only; template default true |
-| Hy4 Flash | Hy4 upstream `finetune` README and model card; `hipengine/generation/hy4_gguf.py` | `reasoning_effort` `high` or `no_think`; default `high` |
+| Hy4 Flash | Hy4 upstream `finetune` README and model card; embedded GGUF template; `hipengine/generation/hy4_gguf.py` | `reasoning_effort` `high`, `max` (template) or `no_think`; default `high` |
 | Inkling 2 Mini | Local `Inkling-2-Mini-UD-Q4_K_M.gguf` template | Numeric effort map covering `none` through `max`; default `high` (`0.9`) |
 | Generic Qwen-style path | `hipengine/server/api.py` `render_chat_prompt` | Pre-closed `<think>` for off; prompt hint plus host budget for levels |
 | LlamaDense | Checkpoint ChatML template; `hipengine/tokenization/llama_dense.py` | Template may use `enable_thinking`; no effort scale |
@@ -432,7 +434,7 @@ External evidence used for the two non-template cases:
   always reasons. NemoChonk's checkpoint README lists only `low`, `high`, and
   `max`.
 - Tencent Hy4 documentation: Hy4 accepts only `no_think` and `high`; other
-  values raise an error.
+  values raise an error. The GGUF's embedded template also accepts `max`.
 - oMLX issue #6607 records the same NemoChonk aliasing problem: generic levels
   reached `[MODEL_SETTINGS]` unchanged. Its fix aliases off/minimal to `low`,
   which leaves reasoning on for `off`; this campaign rejects that.
@@ -612,12 +614,41 @@ from source or template, not measured.
 
 ### Hy4 Flash
 
-- **Controls**: `reasoning_effort` `high` or `no_think`; other values raise
-  upstream; default `high`.
-- **Current behavior**: no-control requests render `no_think`.
-- **Mapping (decided)**: any level→`high`; off→`no_think`; default `high`
-  after the gate.
-- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+- **Controls**: the embedded GGUF template (nace-ai
+  `Hy4-flash-GGUF@4ae9e2a451`, `Hy4-flash-Q4_K_M`, 3 shards) validates
+  `no_think`, `high` and `max`, default `high`; the upstream README lists only
+  `high` and `no_think`. The template writes `reasoning_effort:<level>` into
+  the system turn and ends the generation prompt with `<think:opensource>`
+  (`<think:opensource></think:opensource>` for `no_think`).
+- **Mapping (shipped)**: `minimal`–`high`→`high`; `xhigh`/`max`→`max`;
+  off→`no_think`; default `high`. `max` was added after the live run showed
+  the template accepts it; before, every level resolved to `high`.
+- **Fixed (live, 2026-12-22)**:
+  - `hipengine serve` could not start Hy4: the CLI defaulted to
+    `--kv-storage bf16`, which Hy4's FP32 latent KV refuses. The CLI default is
+    now `auto` (BF16 for dense KV, the model's own format otherwise). Qwen4
+    under `auto`: same route, tokens and accepted drafts as under `bf16`.
+  - The startup chat smoke then failed: the default `high` budget, clamped to
+    the 1-token smoke, could not fit Hy4's close sequence and the server
+    refused its own request. Server defaults now yield to a short
+    `max_tokens`; an explicit budget still gets the 400 (`6008e787d`).
+  - Hy4 reasons between the single special tokens `<think:opensource>` and
+    `</think:opensource>`; the server only knew `</think>`. Every thinking
+    response came back as content, and the forced close (`</think>`, three
+    ordinary tokens on Hy4) did not end reasoning, so each row ran to the
+    1024-token cap; JSON and choice failed at every thinking level (4/6).
+    Targets now declare `thinking_close_marker`; the splitter knows Hy4's
+    tags; Hy4 reports prompt-opened reasoning with `MarkerReasoningParser`.
+- **Live** (gfx1151, greedy, `max_tokens` 2048): 6/6 at default, `high`,
+  `max`, and both off controls; off gives 0 reasoning. Fact question: 47
+  reasoning tokens, natural close, clean answer (was 1024 tokens to the cap).
+  `max` reasons longer than `high` where the task needs it (code 536→619,
+  JSON 253→847 reasoning tokens) and the same on short prompts. Tool calls
+  are a 400 (Hy4 tool-call parsing not implemented); JSON has no grammar and
+  is validated after generation.
+- **Status**: Tier A ✅ (the renderer is the embedded template); Tier B ✅
+  (markers, `max`, off, budgets, short `max_tokens`); Tier C ✅ (text, JSON,
+  choice); tools outstanding.
 
 ### Inkling 2 Mini
 

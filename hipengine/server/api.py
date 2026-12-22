@@ -234,6 +234,13 @@ _LOGGER = logging.getLogger("uvicorn.error")
 _SOLO_DISPATCH_SLICE_SECONDS = 0.002
 _THINKING_START_MARKER = "<think>"
 _THINKING_CLOSE_MARKER = "</think>"
+
+
+def _thinking_close_marker(target: Any) -> str:
+    """The text that closes reasoning for ``target`` (default ``</think>``)."""
+
+    marker = getattr(target, "thinking_close_marker", None)
+    return str(marker) if marker else _THINKING_CLOSE_MARKER
 _LOGPROB_OMISSION_REASON = "backend_omitted_logprob"
 _PROMPT_LOGPROB_OMISSION_REASON = "prompt_logprob_unavailable"
 _CONTINUATION_TTL_SECONDS = 15 * 60
@@ -1401,7 +1408,7 @@ def _reasoning_controls_capability(
     if include_diagnostics:
         payload.update(
             {
-                "hard_close_marker": _THINKING_CLOSE_MARKER,
+                "hard_close_marker": _thinking_close_marker(target),
                 "diagnostic_close_token_lowering": budget,
                 "diagnostic_initial_state": budget,
             }
@@ -10669,6 +10676,7 @@ def _thinking_control_from_request(
     spec: ReasoningControlSpec | None = None,
     supports_thinking_budget: bool = True,
     strength_alias: bool = False,
+    close_marker: str = _THINKING_CLOSE_MARKER,
 ) -> _ThinkingControl:
     enabled_assignments: list[tuple[bool, str]] = []
     effort_assignments: list[tuple[str, str]] = []
@@ -11100,7 +11108,7 @@ def _thinking_control_from_request(
         effective_enabled=effective_enabled,
         explicit_budget=bool(budget_params),
     )
-    _validate_thinking_control(control)
+    _validate_thinking_control(control, close_marker=close_marker)
     return control
 
 def _model_chat_protocol_target(engine: Any | None, *, initialize: bool = False) -> Any | None:
@@ -11148,6 +11156,7 @@ def _request_thinking_control(
         spec=_reasoning_control_spec_for_target(target),
         supports_thinking_budget=supports_thinking_budget,
         strength_alias=bool(getattr(target, "chat_template_reasoning_strength", False)),
+        close_marker=_thinking_close_marker(target),
     )
 
 
@@ -11348,6 +11357,7 @@ def _render_prepared_chat_prompt_for_request(
     apply_effort_defaults = supports_thinking_budget
     reasoning_spec = _reasoning_control_spec_for_target(target)
     strength_alias = bool(getattr(target, "chat_template_reasoning_strength", False))
+    close_marker = _thinking_close_marker(target)
     thinking = _thinking_control_from_request(
         request,
         chat_default_max_tokens=chat_default_max_tokens,
@@ -11355,6 +11365,7 @@ def _render_prepared_chat_prompt_for_request(
         spec=reasoning_spec,
         supports_thinking_budget=supports_thinking_budget,
         strength_alias=strength_alias,
+        close_marker=close_marker,
     )
     prompt = render(thinking)
     if engine is None:
@@ -11377,6 +11388,7 @@ def _render_prepared_chat_prompt_for_request(
             spec=reasoning_spec,
             supports_thinking_budget=supports_thinking_budget,
             strength_alias=strength_alias,
+            close_marker=close_marker,
         )
         if adjusted == thinking:
             return finish(prompt, thinking, prepared)
@@ -11572,12 +11584,14 @@ def _effort_disables_thinking(effort: str | None) -> bool:
     return effort in {"0", "false", "none", "off", "disabled", "disable", "nothink", "no_think"}
 
 
-def _validate_thinking_control(control: _ThinkingControl) -> None:
+def _validate_thinking_control(
+    control: _ThinkingControl, *, close_marker: str = _THINKING_CLOSE_MARKER,
+) -> None:
     sequence = control.hard_close_sequence
-    if sequence is not None and _THINKING_CLOSE_MARKER not in sequence:
+    if sequence is not None and close_marker not in sequence:
         raise OpenAIHTTPError(
             400,
-            f"hard_close_sequence must contain {_THINKING_CLOSE_MARKER!r}",
+            f"hard_close_sequence must contain {close_marker!r}",
             code="invalid_request",
             param="hard_close_sequence",
         )
@@ -14145,7 +14159,9 @@ def _diagnostic_thinking_budget_payload(
     )
     if thinking.enabled is False or not has_budget_policy:
         return None
-    close_text = thinking.hard_close_sequence or _THINKING_CLOSE_MARKER
+    close_text = thinking.hard_close_sequence or _thinking_close_marker(
+        _model_chat_protocol_target(engine)
+    )
     payload: dict[str, Any] = {
         "enabled": True,
         "effort": thinking.effort,
@@ -14315,7 +14331,9 @@ def _thinking_budget_sampling_kwargs(
         )
     if generation_budget == 0:
         return {}  # No tokens will be selected, including closing tokens.
-    close_text = thinking.hard_close_sequence or _THINKING_CLOSE_MARKER
+    close_text = thinking.hard_close_sequence or _thinking_close_marker(
+        _model_chat_protocol_target(engine)
+    )
     try:
         close_token_ids = _tokenize_text(engine, close_text)
     except OpenAIHTTPError:

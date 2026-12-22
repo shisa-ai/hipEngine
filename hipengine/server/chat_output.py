@@ -57,8 +57,10 @@ class _ReasoningPart:
     source_end: int
 
 
-_REASONING_OPEN_TAGS = ("<think>", "<|channel>thought\n")
-_REASONING_CLOSE_TAGS = ("</think>", "<channel|>")
+# Hy4 reasons between its own special tokens <think:opensource> and
+# </think:opensource>.
+_REASONING_OPEN_TAGS = ("<think>", "<|channel>thought\n", "<think:opensource>")
+_REASONING_CLOSE_TAGS = ("</think>", "<channel|>", "</think:opensource>")
 
 
 class _ReasoningSplitter:
