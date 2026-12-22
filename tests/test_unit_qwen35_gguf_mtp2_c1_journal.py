@@ -1192,7 +1192,7 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
     harness.log.events.clear()
 
     with pytest.raises(ExceptionGroup, match="rollback failed"):
-        harness.adapter.release_request(_RID)
+        harness.adapter._drop_request(_RID, disable=True)
 
     # Nothing was freed or closed: the journal, the backup, the target and the
     # provider are all still reachable for a retry.
@@ -1206,7 +1206,7 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
 
     harness.executor.restore_error = None
     harness.log.events.clear()
-    harness.adapter.release_request(_RID)
+    harness.adapter._drop_request(_RID, disable=True)
 
     assert harness.log.names() == [
         "restore:provider",
@@ -1218,6 +1218,27 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
     assert harness.state.state_journal is None
     assert harness.state.proposal_checkpoint is None
     assert _RID not in harness.adapter._states
+
+
+def test_release_request_does_not_need_a_failed_restore_to_succeed(monkeypatch) -> None:
+    """A leaving request's slot is reset, so its undo cannot block the release."""
+
+    harness = _Harness(monkeypatch, restore_error=RuntimeError("restore failed"))
+    harness.propose()
+    with pytest.raises(ExceptionGroup, match="rollback failed"):
+        harness.execute()
+    harness.log.events.clear()
+
+    harness.adapter.release_request(_RID)
+
+    assert harness.log.names() == [
+        "release:provider",
+        "close:verifier",
+        "free",
+        "release_request",
+    ]
+    assert _RID not in harness.adapter._states
+    assert _RID not in harness.adapter._disabled_requests
 
 
 def test_drop_request_retains_the_backup_when_its_release_fails(monkeypatch) -> None:
@@ -1239,10 +1260,7 @@ def test_drop_request_retains_the_backup_when_its_release_fails(monkeypatch) -> 
     with pytest.raises(RuntimeError, match="release failed"):
         harness.adapter.release_request(_RID)
 
-    assert harness.log.names() == [
-        "restore:provider",
-        "release:provider",
-    ]
+    assert harness.log.names() == ["release:provider"]
     assert harness.state.proposal_checkpoint == f"checkpoint-{_RID}"
     assert harness.adapter._states[_RID] is harness.state
     assert _RID in harness.adapter._disabled_requests

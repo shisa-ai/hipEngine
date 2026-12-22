@@ -6654,6 +6654,8 @@ class Qwen35GGUFMTP2Adapter:
                     row.mtp2_failure_reasons.extend((category, reason))
                 return False
             if self._pending_provider_restore(plan):
+                # The rebuild restored the target, but the draft undo failed.
+                physical.retire_ids = tuple(plan.speculative_request_ids)
                 for row in rows:
                     row.mtp2_failure_reasons.extend(
                         ("provider_restore_pending_ar_fallback_refused", reason)
@@ -6701,10 +6703,11 @@ class Qwen35GGUFMTP2Adapter:
             )
         return True
 
-    def _pending_provider_restore(self, plan: SpecRequestPlan) -> bool:
-        """Whether any cycle request still has a pending provider restore."""
+    def _pending_provider_restore(self, plan: SpecRequestPlan) -> tuple[int, ...]:
+        """Cycle requests whose undo has not completed yet."""
 
         states = getattr(self, "_states", {})
+        pending: list[int] = []
         for request_id in plan.speculative_request_ids:
             state = states.get(int(request_id))
             if state is not None and (
@@ -6714,8 +6717,8 @@ class Qwen35GGUFMTP2Adapter:
                     and state.proposal_checkpoint_restorable
                 )
             ):
-                return True
-        return False
+                pending.append(int(request_id))
+        return tuple(pending)
 
     def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
         """Rows of this cycle whose canonical commit the owner already recorded."""
@@ -6742,7 +6745,8 @@ class Qwen35GGUFMTP2Adapter:
         Returns ``("committed", rows)`` when this cycle recorded a canonical
         commit before the failure, ``("partial", rows)`` when no commit was
         recorded but rows cannot be proven canonical (their device cursor moved
-        past the slot record, or their lease is unreachable), and ``None`` when
+        past the slot record, their undo did not complete, or their lease is
+        unreachable), and ``None`` when
         the mutation window stays unresolved. A failed physical commit is
         retirable only when the executor identified the exact group and its
         rebuild failed without a device fault or broken KV ownership.
@@ -6756,7 +6760,8 @@ class Qwen35GGUFMTP2Adapter:
             return None
         committed = self._committed_request_ids(plan)
         uncertain = _uncertain_target_commit(error)
-        if uncertain and _has_device_fault(error):
+        pending = self._pending_provider_restore(plan)
+        if (uncertain or pending) and _has_device_fault(error):
             return None
         retirable: list[int] = []
         for request_id in plan.speculative_request_ids:
@@ -6764,7 +6769,7 @@ class Qwen35GGUFMTP2Adapter:
             if rid in committed:
                 continue
             row = self.owner._row(rid)
-            if uncertain or row is None or row.slot is None or row.lease is None:
+            if uncertain or rid in pending or row is None or row.slot is None or row.lease is None:
                 retirable.append(rid)
                 continue
             if int(row.lease.session.position) != int(row.slot.seq_position):
@@ -6778,6 +6783,14 @@ class Qwen35GGUFMTP2Adapter:
         rid = int(request_id)
         if rid in self._prompt_streaming_sinks:
             self._abort_prompt_streaming((rid,), stream=0)
+        state = self._states.get(rid)
+        if state is not None:
+            # The request is leaving and the provider resets its slot, so an
+            # undo that failed earlier has nothing left to protect. Retrying it
+            # here could only fail again, with every other request's service at
+            # stake. An open target transaction is closed by its verifier.
+            state.state_journal = None
+            state.proposal_checkpoint_restorable = False
         self._drop_request(rid, disable=False)
         self._intents.pop(rid, None)
         getattr(self, "_static_eligibility_by_request", {}).pop(rid, None)

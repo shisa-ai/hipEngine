@@ -2127,6 +2127,16 @@ def test_packed_provider_restore_failure_disables_fallback_and_drop_retries(
     assert adapter.recover_cycle_failure(plan, RuntimeError("cycle failed")) is False
     assert "provider_restore_pending_ar_fallback_refused" in row.mtp2_failure_reasons
     assert row.mtp2_recoverable_failures == 0
+    # Only this request is lost. A device fault still leaves the scope unproven.
+    assert adapter.containment_evidence(plan, RuntimeError("cycle failed")) == ("partial", (10,))
+    assert adapter.containment_evidence(plan, mtp2_module.HipError(719, "copy")) is None
+
+    # A target rebuild that worked does not make the draft undo complete.
+    physical = mtp2_module._PhysicalTargetCommitError("commit failed")
+    physical.target_ids = (10,)
+    adapter.owner.restore_speculative_target_rows = lambda _plan: True
+    assert adapter.recover_cycle_failure(plan, physical) is False
+    assert adapter.containment_evidence(plan, physical) == ("partial", (10,))
 
     restore_error[0] = None
     adapter._drop_request(10, disable=True)
