@@ -326,9 +326,26 @@ cache:
   `default` while `"speculative": true` takes route `speculative` with the same
   text; an explicit temperature=0.2 speculative request is rejected with
   `temperature` in the blockers.
-- [ ] **S4.1 Same-host benchmark.** Paired A/B vs AR and MTP on the fixed
+- [x] **S4.1 Same-host benchmark.** Paired A/B vs AR and MTP on the fixed
   workload: accepted length, block cost in AR steps, draft/verify split,
   decode tok/s; record the artifact and experiment row.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  clean commit `72676a561`, artifact
+  `benchmarks/results/2026-12-23-solospec-gfx1151/paired.json`):**
+  `scripts/run_gfx1151_bench.sh scripts/qwen38_solospec_bench.py --reps 3
+  --max-new-tokens 25 --output /tmp/solospec-bench/paired.json` ran the fixed
+  mtpbench code/general/ja 10-prompt suite through public LLM routes, rotating
+  arm order each repetition with one discarded warmup per arm. AR **12.86
+  tok/s weighted** (per-run median 12.86, range 12.86-12.87); SoloSpec **6.53
+  tok/s weighted** (median 6.54, range 5.44-8.19; **0.51x AR**); MTP **29.07
+  tok/s weighted** (median 28.71, range 25.74-32.38; **2.26x AR**). SoloSpec
+  accepted length **5.00 tokens/cycle** median (range 4.17-6.25), block cost
+  **9.84 AR steps** median (range 9.81-9.86): draft 274.4 ms/cycle, verify
+  490.3 ms/cycle, commit 0.18 ms/cycle, draft fraction 0.359. SoloSpec greedy
+  token IDs matched paired AR on **30/30** runs; the MTP comparator matched
+  27/30 (all three `code_lru_cache` reps diverge at token 8, a route-arithmetic
+  near-tie vs packed AR). The block cost is ~4x the paper's 2-2.8 AR steps, so
+  width/verify-cost tuning is required before SoloSpec can approach MTP.
 - [ ] **S4.2 Tuning.** Sweep block width (8/16/32), verify width, LM-head
   batching and LoRA kernel; add prediction carry if accepted length lags;
   keep only measured wins.
