@@ -318,13 +318,14 @@ def capture_mtp_dispatch(monkeypatch, llm):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('response_format,relaxed', [
-    (None, True),
-    (JSON_OBJECT_FORMAT, False),
-    (JSON_OBJECT_SCHEMA, False),
-], ids=['omitted', 'json_object', 'json_schema_object'])
+@pytest.mark.parametrize('response_format,cap', [
+    (None, 2),
+    (JSON_OBJECT_FORMAT, 2),
+    (JSON_OBJECT_SCHEMA, 2),
+    (JSON_OBJECT_FORMAT, 32),
+], ids=['omitted', 'json_object', 'json_schema_object', 'nonbinding'])
 def test_hint_mtp_reports_dispatched_controls_and_json_force_close(
-    monkeypatch, stream, response_format, relaxed,
+    monkeypatch, stream, response_format, cap,
 ):
     api, llm, target, draft, cfg = setup(monkeypatch, 'ab</think>{"x":7}')
     dispatched = capture_mtp_dispatch(monkeypatch, llm)
@@ -334,7 +335,7 @@ def test_hint_mtp_reports_dispatched_controls_and_json_force_close(
         max_tokens=80,
         temperature=0,
         enable_thinking=True,
-        hard_think_cap=2,
+        hard_think_cap=cap,
         min_answer_tokens=7,
         stream=stream,
         speculative_mtp={'enabled': True, 'thinking': 'hint'},
@@ -360,7 +361,7 @@ def test_hint_mtp_reports_dispatched_controls_and_json_force_close(
         assert choice['finish_reason'] == 'stop'
         assert reasoning == 'ab'
         assert content == '{"x":7}'
-        if relaxed:
+        if response_format is None:
             assert sampling.thinking_hard_token_cap is None
             assert sampling.thinking_close_token_ids == ()
             assert sampling.json_object_close_forcing is False
@@ -372,10 +373,13 @@ def test_hint_mtp_reports_dispatched_controls_and_json_force_close(
             # the fixture's const-only schema did not, so this is the
             # precondition for retaining the budget under an explicit hint.
             assert sampling.json_object_close_forcing is True
-            assert sampling.thinking_hard_token_cap == 2
+            assert sampling.thinking_hard_token_cap == cap
             assert sampling.thinking_close_token_ids
-            assert details['forced_close'] is True
-            assert details['budget_pressure'] == 'hard_close'
+            if cap == 2:
+                assert details['forced_close'] is True
+                assert details['budget_pressure'] == 'hard_close'
+            else:
+                assert not details.get('forced_close')
             assert details['phase'] == 'answer'
             assert summary['thinking_controls'] == 'hard_controls_preserved'
     finally:

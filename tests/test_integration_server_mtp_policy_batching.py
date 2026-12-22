@@ -58,6 +58,7 @@ def test_mixed_policy_requests_do_not_coalesce_into_one_dispatch(first: str) -> 
                 batcher.submit(
                     (f"prompt-{policy}",),
                     _budgeted(),
+                    include_batch_metadata=True,
                     route="speculative_mtp",
                     thinking_policy=policy,
                 )
@@ -65,6 +66,11 @@ def test_mixed_policy_requests_do_not_coalesce_into_one_dispatch(first: str) -> 
             )
         )
         assert len(results) == 2
+        for policy, result in zip(policies, results, strict=True):
+            assert result.mtp_dispatch.policy == policy
+            assert result.mtp_dispatch.controls == (
+                "hard_controls_preserved" if policy == "hard" else "prompt_hint_only"
+            )
         calls = fake.mtp_calls
         assert len(calls) == 2, {
             "mixed_policy_requests_coalesced": {
