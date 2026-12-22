@@ -3979,6 +3979,9 @@ class _GenerationBatcher:
             prompts=prompt_tuple,
             sampling=sampling,
             stream_queue=queue,
+            # A stream coalesced into a buffered call still needs per-row
+            # telemetry, token IDs and finish details, not just the text.
+            detailed=True,
             mtp_dispatch=mtp_dispatch,
             route=str(route),
             route_decision=(
@@ -4481,6 +4484,12 @@ class _GenerationBatcher:
             outputs = batch_result.outputs
             for item_index, (item, start, end) in enumerate(slices):
                 item_outputs: Sequence[Any] = outputs[start:end]
+                if item.mtp_dispatch is not None:
+                    item.mtp_dispatch.stream_route = route
+                    item.mtp_dispatch.stream_decision = route_decision
+                    if batch_result.mtp_dispatch is not None:
+                        item.mtp_dispatch.policy = batch_result.mtp_dispatch.policy
+                        item.mtp_dispatch.controls = batch_result.mtp_dispatch.controls
                 if not item.detailed:
                     item_outputs = [_coerce_generation_output(output).text for output in item_outputs]
                 if item.include_batch_metadata:

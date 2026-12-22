@@ -74,6 +74,8 @@ from hipengine.server.api import (
     _generation_route_for_request,
     _GenerationBatcher,
     _MTPCircuitBreaker,
+    _MTPDispatch,
+    _stream_speculative_mtp_metadata,
     _QueuedBatchResult,
     _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
@@ -775,6 +777,104 @@ def test_generation_batcher_default_zero_window_queues_without_lifetime_lock() -
         assert [chunk.text for chunk in streamed] == ["generated:three"]
         assert all(isinstance(chunk, GenerationStreamChunk) for chunk in streamed)
         assert fake.calls == [(("one", "two"), sampling), (("three",), sampling)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('rollback', [False, True])
+def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None:
+    async def run() -> None:
+        fake = SpeculativeMTPFakeLLM()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0.001,
+            mtp_circuit_breaker=breaker,
+        )
+        sampling = SamplingParams(max_tokens=2, temperature=0.0)
+        receipt = _MTPDispatch()
+        route = _SPECULATIVE_MTP_BATCH_ROUTE
+        decision = {'request_mode': 'automatic'}
+        kwargs = dict(route=route, route_decision=decision, thinking_policy='hard')
+        if rollback:
+            breaker.disable_new_mtp(reason='mtp_operator_rollback')
+
+        async def collect():
+            return [chunk async for chunk in batcher.stream(
+                ('stream',), sampling, mtp_dispatch=receipt, **kwargs
+            )]
+
+        chunks, batch = await asyncio.gather(
+            collect(), batcher.submit(('batch',), sampling, **kwargs),
+        )
+        calls = fake.calls if rollback else fake.mtp_calls
+        assert len(calls) == 1 and set(calls[0][0]) == {'stream', 'batch'}
+        assert len(chunks) == len(batch) == 1
+        meta = _stream_speculative_mtp_metadata(
+            route, _coerce_generation_output(chunks[0]),
+            route_decision=decision, mtp_dispatch=receipt,
+        )
+        summary = meta['speculative_mtp']
+        if rollback:
+            assert meta['generation_shape']['route'] == 'default'
+            assert summary['decision_reason'] == 'mtp_operator_rollback'
+            assert not summary['used']
+        else:
+            assert summary['used']
+            assert summary['thinking_policy'] == 'hard'
+            assert summary['thinking_controls'] == 'not_applicable'
+            assert chunks[0].telemetry is not None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_mtp_rollback_while_stream_waits_for_capacity(explicit: bool) -> None:
+    class HeldStream(SpeculativeMTPFakeLLM):
+        supports_controlled_streaming = True
+
+        def stream_detailed(self, prompt, sampling_params):
+            if prompt == 'held':
+                started.set()
+                assert release.wait(timeout=5)
+            yield GenerationStreamChunk(text=str(prompt))
+
+    started, release = threading.Event(), threading.Event()
+
+    async def run() -> None:
+        fake = HeldStream()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0,
+            max_active_requests=1, mtp_circuit_breaker=breaker,
+        )
+        receipt = _MTPDispatch()
+
+        async def collect(prompt, **kwargs):
+            return [chunk.text async for chunk in batcher.stream(
+                (prompt,), SamplingParams(max_tokens=2), **kwargs
+            )]
+
+        held = asyncio.create_task(collect('held'))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            pending = asyncio.create_task(collect(
+                'waiting', route=_SPECULATIVE_MTP_BATCH_ROUTE, mtp_dispatch=receipt,
+                route_decision={'request_mode': 'explicit' if explicit else 'automatic'},
+            ))
+            await asyncio.sleep(0)
+            assert batcher.active_requests() == batcher.queue_depth() == 1
+            breaker.disable_new_mtp(reason='mtp_operator_rollback')
+        finally:
+            release.set()
+        assert await held == ['held']
+        if explicit:
+            with pytest.raises(OpenAIHTTPError, match='mtp_operator_rollback'):
+                await pending
+        else:
+            assert await pending == ['waiting']
+            assert receipt.stream_route == 'default'
+        assert fake.mtp_calls == []
+        assert batcher.active_requests() == batcher.queue_depth() == 0
 
     asyncio.run(run())
 
