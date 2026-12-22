@@ -6495,7 +6495,16 @@ class Qwen35GGUFMTP2Adapter:
             state.proposal_checkpoint_restorable = False
             return
         if state.proposal_checkpoint_restorable:
-            state.provider.executor.restore_request_checkpoint(checkpoint)
+            try:
+                state.provider.executor.restore_request_checkpoint(checkpoint)
+            except BaseException:
+                # An unrestored provider backup makes this request unsafe to plan
+                # again. Keep the state registered with its backup and flag so a
+                # later drop or explicit retry can restore it.
+                disabled = getattr(self, "_disabled_requests", None)
+                if disabled is not None:
+                    disabled.add(int(state.request_id))
+                raise
             state.proposal_checkpoint_restorable = False
         self._release_provider_checkpoint(state)
 
@@ -6568,7 +6577,11 @@ class Qwen35GGUFMTP2Adapter:
             if restore_failed:
                 # Keep the state registered with its backup and restorable flag
                 # so a retry can reach the failed restore; dropping it would
-                # release the only handle to a live device backup.
+                # release the only handle to a live device backup. Disabling it
+                # also keeps planning and AR fallback away from unrestored state.
+                disabled = getattr(self, "_disabled_requests", None)
+                if disabled is not None:
+                    disabled.add(rid)
                 continue
             try:
                 self._drop_request(rid, disable=True)
@@ -6640,6 +6653,12 @@ class Qwen35GGUFMTP2Adapter:
                 for row in rows:
                     row.mtp2_failure_reasons.extend((category, reason))
                 return False
+            if self._pending_provider_restore(plan):
+                for row in rows:
+                    row.mtp2_failure_reasons.extend(
+                        ("provider_restore_pending_ar_fallback_refused", reason)
+                    )
+                return False
             for row in rows:
                 row.mtp2_recoverable_failures += 1
                 row.mtp2_failure_reasons.extend(
@@ -6664,6 +6683,12 @@ class Qwen35GGUFMTP2Adapter:
                     ("uncertain_target_commit_ar_fallback_refused", reason)
                 )
             return False
+        if self._pending_provider_restore(plan):
+            for row in rows:
+                row.mtp2_failure_reasons.extend(
+                    ("provider_restore_pending_ar_fallback_refused", reason)
+                )
+            return False
         for row in rows:
             if row.slot is None or row.lease is None:
                 return False
@@ -6675,6 +6700,26 @@ class Qwen35GGUFMTP2Adapter:
                 ("precommit_failure_ar_fallback", reason)
             )
         return True
+
+    def _pending_provider_restore(self, plan: SpecRequestPlan) -> bool:
+        """Whether any cycle request still needs a provider restore or is disabled."""
+
+        disabled = getattr(self, "_disabled_requests", ())
+        states = getattr(self, "_states", {})
+        for request_id in plan.speculative_request_ids:
+            rid = int(request_id)
+            if rid in disabled:
+                return True
+            state = states.get(rid)
+            if state is not None and (
+                state.state_journal is not None
+                or (
+                    state.proposal_checkpoint is not None
+                    and state.proposal_checkpoint_restorable
+                )
+            ):
+                return True
+        return False
 
     def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
         """Rows of this cycle whose canonical commit the owner already recorded."""
@@ -7328,6 +7373,11 @@ class Qwen35GGUFMTP2Adapter:
                 state.pending_sampling_accept = None
                 if state.state_journal is not None:
                     self._rollback_state_journal(state)
+                else:
+                    # A packed request may still hold an un-restored provider
+                    # backup. Restore it before releasing; a failed restore
+                    # keeps the state and backup reachable for a retry.
+                    self._restore_provider_checkpoint(state)
                 self._release_provider_checkpoint(state)
                 self._release_request_owners(rid, state)
             except BaseException:
