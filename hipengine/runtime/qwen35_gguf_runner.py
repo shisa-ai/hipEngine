@@ -15825,6 +15825,9 @@ class Qwen35GGUFResidentSession:
         owned by this batch session; only recurrent state, metadata, cursor,
         graph bookkeeping, and the eventual KV lease are slot-local. Execution
         is scheduler-serialized, so sharing temporary buffers is intentional.
+        Repeated calls for the same physical slot return the already-registered
+        view so each slot has a single logical owner for capture checks and
+        teardown.
         """
 
         owner = self._target_scratch_owner
@@ -15835,6 +15838,9 @@ class Qwen35GGUFResidentSession:
             raise ValueError(
                 f"resident slot view {index} outside [1, {int(owner.slot_count)})"
             )
+        for existing in self.__dict__.get("_resident_slot_views", ()):
+            if getattr(existing, "_resident_slot_index", None) == index:
+                return existing
         view = copy(self)
         view._prefill_fullgemm_workspace = None
         view.__dict__["_resident_state_storage"] = ResidentStateStorage()
@@ -15911,11 +15917,7 @@ class Qwen35GGUFResidentSession:
         view._resident_batch_owner = self
         view._resident_slot_index = index
         views = self.__dict__.setdefault("_resident_slot_views", [])
-        if not any(
-            getattr(candidate, "_resident_slot_index", None) == index
-            for candidate in views
-        ):
-            views.append(view)
+        views.append(view)
         return view
 
     @property

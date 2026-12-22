@@ -723,3 +723,59 @@ def test_resident_slot_view_does_not_inherit_or_close_owner_prefix_arena_pool(
     assert view._native_sampler_workspace is None
     assert owner._native_sampler_workspace is owner_sampler
     assert pool.close_calls == 0
+
+
+def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    allocator = _FakeDeviceAllocator()
+    allocator.install(monkeypatch)
+    runtime = SimpleNamespace(memcpy=lambda *args: None)
+    owner = _minimal_session(
+        runtime=runtime,
+        _int8_prefill_oracle_buffers={},
+        _int8_prefill_retained_block_table=None,
+        _dms_prefill_oracle_lease=None,
+        _moe_graph=None,
+        _dms_backend=None,
+        _dms_decode_projector=None,
+        _dms_decode_decisions=None,
+        _dms_decode_logits=None,
+        _device_kv_allocation=None,
+        _device_kv_pool=None,
+        _dms_dense_prefill_pool=None,
+    )
+    scratch_owner = _FakeSlotScratchOwner(slot_count=3)
+    owner._target_scratch_owner = scratch_owner
+    owner.scratch = scratch_owner.for_slot(0)
+
+    view = owner.resident_slot_view(1)
+    second = owner.resident_slot_view(1)
+
+    assert second is view, (
+        "a repeated resident_slot_view call for the same physical slot must"
+        " return the already-registered view"
+    )
+    assert owner._resident_slot_views == [view], (
+        "only one view may be registered per physical slot"
+    )
+
+    view.scratch.layer_conv_states = (DeviceBuffer(0x1000, 16),)
+    view.scratch.layer_recurrent_states = (DeviceBuffer(0x2000, 32),)
+    view._linear_state_snapshot()
+    backups = view._linear_state_snapshot_backups
+    assert len(backups) == 2
+    allocator.assert_live(tuple(backups), context="slot view rollback buffers")
+
+    second._verify_linear_initial_snapshot_users = 1
+    with pytest.raises(RuntimeError, match="active initial-state"):
+        owner.close()
+    allocator.assert_live(
+        tuple(backups), context="root close refused while view capture active"
+    )
+    assert owner._resident_slot_views == [view]
+
+    second._release_verify_initial_state_capture()
+    owner.close()
+    assert allocator.live == {}
+    assert all(allocator.release_count(buffer) == 1 for buffer in backups)
