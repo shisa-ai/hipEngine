@@ -15595,6 +15595,30 @@ def _speculative_provider_route_for_request(
     return _SPECULATIVE_PROVIDER_ROUTE
 
 
+def _mtp_plan_sampling_mode(
+    config: ServerConfig,
+    request: CompletionRequest | ChatCompletionRequest,
+    *,
+    engine: Any | None,
+    sampling: SamplingParams,
+) -> str:
+    effective_sampling = _mtp_dispatch_sampling(
+        sampling,
+        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
+    )
+    mode = speculative_serving_sampling_mode(effective_sampling)
+    if (
+        mode == "sampled"
+        and float(effective_sampling.temperature) <= 0.0
+        and set(speculative_mtp_sampling_blockers(effective_sampling))
+        <= {"thinking_budget", "ignore_eos"}
+        and _mtp_provider_verifies_thinking_budget(engine)
+    ):
+        # A verifying provider can serve budgeted argmax without sampling.
+        return "processed_argmax"
+    return mode
+
+
 def _engine_speculative_mtp_serving_plan(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
@@ -15608,32 +15632,26 @@ def _engine_speculative_mtp_serving_plan(
     resolver = getattr(engine, "resolve_speculative_mtp_serving_plan", None)
     if not callable(resolver) or not prompts:
         return None
-    effective_sampling = _mtp_dispatch_sampling(
-        sampling,
-        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
-    )
-    sampling_mode = speculative_serving_sampling_mode(effective_sampling)
-    if (
-        sampling_mode == "sampled"
-        and float(effective_sampling.temperature) <= 0.0
-        and set(speculative_mtp_sampling_blockers(effective_sampling))
-        <= {"thinking_budget", "ignore_eos"}
-        and _mtp_provider_verifies_thinking_budget(engine)
-    ):
-        # Argmax with a budget samples nothing; a provider that verifies the
-        # budget serves it as processed argmax, which its plan may admit
-        # automatically where plain sampling is explicit-only.
-        sampling_mode = "processed_argmax"
-    decision = resolver(
-        realized_group_rows=len(prompts),
-        sampling_mode=sampling_mode,
-        kv_storage=str(effective_sampling.kv_storage),
-        memory_fit=True,
-        request_mode=(
-            "explicit" if _request_speculative_mtp_enabled(request) is True
-            else "automatic"
-        ),
-    )
+    sampling_mode = _mtp_plan_sampling_mode(config, request, engine=engine, sampling=sampling)
+    request_mode = "explicit" if _request_speculative_mtp_enabled(request) is True else "automatic"
+    for attempt in range(2):
+        decision = resolver(
+            realized_group_rows=len(prompts),
+            sampling_mode=sampling_mode,
+            kv_storage=str(sampling.kv_storage),
+            memory_fit=True,
+            request_mode=request_mode,
+        )
+        if decision is None or not thinking_budget_active(sampling):
+            break
+        # Loading a cold verifier can change the budget's sampling class.
+        # Replan before either HTTP path consumes a stale admission or refusal.
+        current = _mtp_plan_sampling_mode(config, request, engine=engine, sampling=sampling)
+        if current == sampling_mode:
+            break
+        if attempt:
+            raise RuntimeError("MTP verifier capabilities changed repeatedly during planning")
+        sampling_mode = current
     if decision is None:
         return None
     payload = decision.as_dict() if callable(getattr(decision, "as_dict", None)) else decision

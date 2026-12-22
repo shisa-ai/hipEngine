@@ -35,7 +35,8 @@ def _budgeted(**overrides) -> SamplingParams:
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('mode', ['auto', 'hint'])
-def test_dispatch_uses_verifier_published_during_planning(stream, mode):
+@pytest.mark.parametrize('greedy_only', [False, True])
+def test_dispatch_uses_verifier_published_during_planning(stream, mode, greedy_only):
     from fastapi.testclient import TestClient
 
     from hipengine.server import ServerConfig, create_app
@@ -51,7 +52,14 @@ def test_dispatch_uses_verifier_published_during_planning(stream, mode):
                 'supported_sampling_fields': ['thinking_budget'],
             }
             self.speculative_capabilities = self.speculative_mtp_verifier_capabilities
-            return None
+            if not greedy_only:
+                return None
+            admitted = kwargs['sampling_mode'] == 'greedy_fast'
+            return dict(
+                plan_fingerprint='sha256:' + ('a' if admitted else 'b') * 64,
+                key=kwargs, admitted=admitted, selected_candidate_count=2 if admitted else 0,
+                reason='qualified' if admitted else 'mtp_sampling_unsupported',
+            )
 
     fake = ColdProvider(token_map={_THINKING_CLOSE_MARKER: [42, 43]})
     config = ServerConfig(
@@ -70,6 +78,11 @@ def test_dispatch_uses_verifier_published_during_planning(stream, mode):
     with TestClient(create_app(config, llm=fake)) as client:
         for count in (1, 2):  # Cold and warm must agree.
             response = client.post('/v1/chat/completions', json=body)
+            if greedy_only and mode == 'auto':
+                assert not fake.mtp_calls and not fake.calls
+                assert response.status_code == (200 if stream else 501)
+                assert 'mtp_sampling_unsupported' in response.text
+                continue
             assert response.status_code == 200, response.text
             assert len(fake.mtp_calls) == count
             sampling = fake.mtp_calls[-1][1]
