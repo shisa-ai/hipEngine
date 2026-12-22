@@ -193,6 +193,42 @@ turn a suspected P1 mechanism into an expected test result.
    after each pilot. Stop if tests and diagnostics already make the change
    local. Share only when real consumers have compatible contracts.
 
+## Fix first, establish the baseline, then refactor
+
+**Reverting a refactor must leave the correctness fix and its regression test
+intact.** Never make a known defect the expected result of a migration.
+
+1. **Reproduce.** Name the violated contract and the independent oracle. Write
+   a [failing regression test](../TESTING.md#2-red--green) and verify that it
+   fails for the intended reason on the affected route.
+2. **Fix the cause.** Make the smallest coherent correction, including any
+   structural change needed to fix it properly. In 1A, pass the actual outcome
+   from dispatch rather than copying the sampler's JSON exception into the
+   formatter. Leave the wider consolidation for the refactor.
+3. **Validate and commit `fix:`.** Run the regression and affected suites.
+   Exercise the production path through `hipengine serve` or
+   `hipengine.LLM.generate()` and confirm which route ran. Commit the fix,
+   regression test and any required contract updates together.
+4. **Establish the corrected baseline.** Pin the fix revision. Record the
+   intended behavior change, the checks that now pass and the production cost
+   under the same workload. Use that revision for the readiness review and
+   before/after comparison, not the faster or slower defective run.
+5. **Refactor against that baseline.** After the step's readiness decision,
+   keep each `refactor:` commit behavior-preserving and independently
+   reversible. Keep deliberate execution optimizations in separate `perf:`
+   commits with their own speed and quality evidence.
+
+If the existing structure prevents isolation, first characterize the unaffected
+behavior and extract only what makes the defect testable. Commit that preparatory
+move separately, apply the readiness rules below, then return to the failing
+test. Do not use this exception to start the wider migration.
+
+| Discovery during migration | Action |
+| --- | --- |
+| The same failure reproduces on the pre-migration revision | Pause the affected work. Fix it independently against that revision, refresh the baseline and rerun the affected checks before resuming. |
+| The migration introduced the failure | Repair or revert the responsible move. Keep the approved baseline and expectations unchanged. |
+| The defect is unrelated to the step | Record it for separate triage. Continue only where it cannot invalidate the comparison. |
+
 ## Regression readiness before migration
 
 **Each work-order step requires one lead go/no-go before its production code
