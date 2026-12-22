@@ -4,6 +4,8 @@ owns: Locality, runtime diagnostics, work order and regression readiness for ref
 ---
 # Refactor campaign: keep changes local, keep the speed
 
+For the outcome, defect inventory and regression lessons, see the [campaign post-mortem](EXECUTION-DECISION-POSTMORTEM.md).
+
 **2026-12-22 · Campaign plan.** Start with the 1A correctness fix and baseline.
 Migration approval is separate.
 Source examples use `6008e787d` unless noted. Refresh each baseline when work
