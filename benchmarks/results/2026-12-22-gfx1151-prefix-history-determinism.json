@@ -1,0 +1,2367 @@
+{
+ "kind": "hipengine_prefix_history_determinism",
+ "date": "2026-12-22",
+ "host": {
+  "gpu": "Radeon 8060S gfx1151 (Ryzen AI MAX+ PRO 395, laptop; power and temperature limited)",
+  "kernel": "7.3.0-5-cachyos"
+ },
+ "model": {
+  "file": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+  "bytes": 22663387424
+ },
+ "commits": {
+  "start": "4c7e508ab",
+  "query_output_overlap": "2e5d93334",
+  "placement": "a78dbe62f",
+  "decode_barriers": "1f38818ce",
+  "startup_smoke": [
+   "6eec8ff76",
+   "cb24a754b"
+  ],
+  "kernel_barriers": "80d7254a9",
+  "wmma_short_prompts": "2d6409314",
+  "quality_gate_support": "226c0d1d1",
+  "packed_miss_tail": "a1ed25ee6"
+ },
+ "reproducer": {
+  "script": "scripts/kv_history_determinism_probe.py",
+  "before": "after the fifth retained prefix a gapped allocation changed first-token logprobs by -0.002465 (heldout_code_rate_limiter) and +0.001014 (code_lru_cache)",
+  "after": [
+   "changed fingerprints: 0"
+  ],
+  "after_runs": {
+   "kind": "hipengine_kv_history_determinism_probe",
+   "args": {
+    "base_url": "http://127.0.0.1:8711",
+    "model": "q36",
+    "probes": "heldout_code_rate_limiter,code_lru_cache,general_en_plan",
+    "history": "code_lru_cache,general_en_plan,mixed_ja_en_translate,code_merge_intervals,general_ja_plan",
+    "history_max_tokens": 300,
+    "max_tokens": 8192,
+    "stop": [
+     "\n",
+     " "
+    ],
+    "request": {},
+    "timeout": 300.0,
+    "out": "repro-final.json"
+   },
+   "changed_fingerprints": 0,
+   "steps": [
+    {
+     "after": null,
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 114.837,
+       "seconds": 0.256,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 114.702,
+       "seconds": 0.259,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 107.772,
+       "seconds": 0.625,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "after": "code_lru_cache",
+     "history": {
+      "prompt_tokens": 45,
+      "completion_tokens": 300,
+      "token_sha256": "9825a5e4f4bda74b",
+      "finish": "length",
+      "page_runs": [
+       [
+        19,
+        19
+       ],
+       [
+        22,
+        22
+       ]
+      ],
+      "contiguous": false,
+      "sampler_mode": "processed_argmax",
+      "prefix_hit": false,
+      "prefix_fallback": "prompt_too_short",
+      "cache_entries": 5,
+      "cache_pages": 8,
+      "prefill_ms": 120.341,
+      "seconds": 11.139
+     },
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 118.675,
+       "seconds": 0.258,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 119.863,
+       "seconds": 0.265,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 109.947,
+       "seconds": 0.629,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "after": "general_en_plan",
+     "history": {
+      "prompt_tokens": 37,
+      "completion_tokens": 300,
+      "token_sha256": "537555baca2de14b",
+      "finish": "length",
+      "page_runs": [
+       [
+        19,
+        19
+       ],
+       [
+        22,
+        22
+       ]
+      ],
+      "contiguous": false,
+      "sampler_mode": "processed_argmax",
+      "prefix_hit": false,
+      "prefix_fallback": "prompt_too_short",
+      "cache_entries": 5,
+      "cache_pages": 8,
+      "prefill_ms": 109.504,
+      "seconds": 11.053
+     },
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 131.029,
+       "seconds": 0.279,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 116.853,
+       "seconds": 0.267,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 109.619,
+       "seconds": 0.626,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "after": "mixed_ja_en_translate",
+     "history": {
+      "prompt_tokens": 62,
+      "completion_tokens": 300,
+      "token_sha256": "ce184656286da7a8",
+      "finish": "length",
+      "page_runs": [
+       [
+        19,
+        19
+       ],
+       [
+        22,
+        22
+       ]
+      ],
+      "contiguous": false,
+      "sampler_mode": "processed_argmax",
+      "prefix_hit": false,
+      "prefix_fallback": "prompt_too_short",
+      "cache_entries": 5,
+      "cache_pages": 8,
+      "prefill_ms": 132.345,
+      "seconds": 11.115
+     },
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 133.637,
+       "seconds": 0.27,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 122.287,
+       "seconds": 0.257,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 116.032,
+       "seconds": 0.578,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "after": "code_merge_intervals",
+     "history": {
+      "prompt_tokens": 38,
+      "completion_tokens": 297,
+      "token_sha256": "9aeb71847f8a2be9",
+      "finish": "stop",
+      "page_runs": [
+       [
+        19,
+        19
+       ],
+       [
+        22,
+        22
+       ]
+      ],
+      "contiguous": false,
+      "sampler_mode": "processed_argmax",
+      "prefix_hit": false,
+      "prefix_fallback": "prompt_too_short",
+      "cache_entries": 5,
+      "cache_pages": 8,
+      "prefill_ms": 114.561,
+      "seconds": 10.969
+     },
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 136.179,
+       "seconds": 0.263,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 131.999,
+       "seconds": 0.261,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 119.054,
+       "seconds": 0.558,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "after": "general_ja_plan",
+     "history": {
+      "prompt_tokens": 41,
+      "completion_tokens": 300,
+      "token_sha256": "73f5ed10fd485303",
+      "finish": "length",
+      "page_runs": [
+       [
+        19,
+        19
+       ],
+       [
+        22,
+        22
+       ]
+      ],
+      "contiguous": false,
+      "sampler_mode": "processed_argmax",
+      "prefix_hit": false,
+      "prefix_fallback": "prompt_too_short",
+      "cache_entries": 5,
+      "cache_pages": 8,
+      "prefill_ms": 121.715,
+      "seconds": 11.095
+     },
+     "probes": {
+      "heldout_code_rate_limiter": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 55,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 134.631,
+       "seconds": 0.261,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.004576863951217096,
+         6.576837539672852
+        ],
+        [
+         "python",
+         -1.714004961773469e-05,
+         12.030860900878906
+        ]
+       ]
+      },
+      "code_lru_cache": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 47,
+       "completion_tokens": 3,
+       "token_sha256": "743bc3e6cf4dc2ee",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 128.9,
+       "seconds": 0.256,
+       "token_ids": [
+        71093,
+        12305,
+        198
+       ],
+       "logprobs": [
+        [
+         "```",
+         -0.0072067598284711225,
+         5.612062454223633
+        ],
+        [
+         "python",
+         -1.100378530842051e-05,
+         11.756406784057617
+        ]
+       ]
+      },
+      "general_en_plan": {
+       "identical_to_first": true,
+       "first_logprob_delta": 0.0,
+       "prompt_tokens": 39,
+       "completion_tokens": 11,
+       "token_sha256": "a01c7de65b98575d",
+       "finish": "stop",
+       "page_runs": [
+        [
+         19,
+         19
+        ],
+        [
+         22,
+         22
+        ],
+        [
+         26,
+         56
+        ]
+       ],
+       "contiguous": false,
+       "sampler_mode": "processed_argmax",
+       "prefix_hit": false,
+       "prefix_fallback": "prompt_too_short",
+       "cache_entries": 4,
+       "cache_pages": 8,
+       "prefill_ms": 119.71,
+       "seconds": 0.563,
+       "token_ids": [
+        2,
+        27258,
+        20596,
+        9392,
+        25,
+        27413,
+        11069,
+        71100,
+        271,
+        550,
+        220
+       ],
+       "logprobs": [
+        [
+         "#",
+         -0.6148607404276338,
+         0.21524810791015625
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  }
+ },
+ "full_generation": {
+  "first_run_default_high": [
+   {
+    "arm": "default",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 3853,
+    "token_sha256": "c8ba612a9f0ddba5",
+    "page_runs": [
+     [
+      17,
+      49
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      16,
+      16
+     ],
+     [
+      32,
+      63
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      40,
+      72
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      44,
+      76
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      60,
+      92
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      17,
+      31
+     ],
+     [
+      65,
+      82
+     ]
+    ]
+   }
+  ],
+  "first_run_high_default": [
+   {
+    "arm": "high",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      17,
+      49
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      16,
+      16
+     ],
+     [
+      35,
+      66
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      43,
+      75
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      47,
+      79
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      63,
+      95
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      17,
+      34
+     ],
+     [
+      68,
+      82
+     ]
+    ]
+   }
+  ],
+  "before_packed_miss_tail": [
+   {
+    "arm": "default",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      21,
+      30
+     ],
+     [
+      46,
+      68
+     ]
+    ]
+   }
+  ],
+  "final_code": [
+   {
+    "arm": "default",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      16,
+      48
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      34,
+      66
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      43,
+      75
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      47,
+      79
+     ]
+    ]
+   },
+   {
+    "arm": "default",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      63,
+      95
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "code_lru_cache",
+    "prompt_tokens": 45,
+    "completion_tokens": 4706,
+    "token_sha256": "d9a75fc70e2e8529",
+    "page_runs": [
+     [
+      16,
+      33
+     ],
+     [
+      68,
+      82
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "general_en_plan",
+    "prompt_tokens": 37,
+    "completion_tokens": 2288,
+    "token_sha256": "69d2d640d7fe03eb",
+    "page_runs": [
+     [
+      34,
+      42
+     ],
+     [
+      68,
+      91
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "mixed_ja_en_translate",
+    "prompt_tokens": 62,
+    "completion_tokens": 1167,
+    "token_sha256": "c5987d003391f604",
+    "page_runs": [
+     [
+      43,
+      46
+     ],
+     [
+      68,
+      96
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "heldout_code_rate_limiter",
+    "prompt_tokens": 53,
+    "completion_tokens": 4108,
+    "token_sha256": "805e38f74a2f0bb4",
+    "page_runs": [
+     [
+      47,
+      62
+     ],
+     [
+      68,
+      84
+     ]
+    ]
+   },
+   {
+    "arm": "high",
+    "id": "json_schema",
+    "prompt_tokens": 67,
+    "completion_tokens": 1223,
+    "token_sha256": "ead326fe33857dc8",
+    "page_runs": [
+     [
+      63,
+      95
+     ]
+    ]
+   }
+  ],
+  "note": "first_run_default_high code_lru_cache shared a decode step with the startup smoke; the difference is that defect"
+ },
+ "cold_start": {
+  "before_fix_repeats": {
+   "pre_barrier": [
+    {
+     "effort": "default",
+     "tokens": 3853,
+     "token_sha256": "c8ba612a9f0ddba5"
+    },
+    {
+     "effort": "high",
+     "tokens": 4706,
+     "token_sha256": "d9a75fc70e2e8529"
+    }
+   ],
+   "with_barrier": [
+    {
+     "effort": "high",
+     "tokens": 3848,
+     "token_sha256": "eb9ae9d51b29f75a"
+    },
+    {
+     "effort": "default",
+     "tokens": 4706,
+     "token_sha256": "d9a75fc70e2e8529"
+    }
+   ]
+  },
+  "after_fix": "first request bit-identical to its repeats on two cold servers"
+ },
+ "operator_gate": {
+  "test": "tests/test_gpu_short_prefill_attention_operator_gate.py",
+  "rel_l2_max": {
+   "native": 0.001687,
+   "wmma": 0.001616
+  },
+  "bound": 0.008,
+  "rows": [
+   1,
+   7,
+   33,
+   120,
+   255,
+   256,
+   257,
+   511,
+   1100,
+   4096
+  ]
+ },
+ "gold_nll_via_generate": {
+  "strict": {
+   "mean_nll": 1.1079395334764346,
+   "tokens": 3235,
+   "repeat4_identical": true,
+   "routes": {
+    "native@40": 30,
+    "native@50": 20,
+    "native@47": 20,
+    "native@52": 20,
+    "native@39": 10,
+    "native@43": 20,
+    "native@64": 10,
+    "native@71": 10
+   }
+  },
+  "native": {
+   "mean_nll": 1.108226464052111,
+   "tokens": 3235,
+   "repeat4_identical": true,
+   "routes": {
+    "native@40": 30,
+    "native@50": 20,
+    "native@47": 20,
+    "native@52": 20,
+    "native@39": 10,
+    "native@43": 20,
+    "native@64": 10,
+    "native@71": 10
+   }
+  },
+  "wmma": {
+   "mean_nll": 1.1076432606354063,
+   "tokens": 3235,
+   "repeat4_identical": true,
+   "routes": {
+    "wmma_flash@40": 30,
+    "wmma_flash@50": 20,
+    "wmma_flash@47": 20,
+    "wmma_flash@52": 20,
+    "wmma_flash@39": 10,
+    "wmma_flash@43": 20,
+    "wmma_flash@64": 10,
+    "wmma_flash@71": 10
+   }
+  }
+ },
+ "task_battery_thinking_off": {
+  "review": "all 18 prompts answered in both arms, none cut off; every code answer passed an independent check in both arms; both arms omit the requested tests in the LRU and rate-limiter answers and both ship a markdown_table self-test that fails on padding; production general_en_explain gives 28 GB for 7B FP16 weights (should be 14 GB), strict does not",
+  "reviewer": "agent",
+  "production": {
+   "cases": [
+    {
+     "id": "code_merge_intervals",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    \"\"\"\n    Merge overlapping closed integer intervals.\n    \n    Args:\n        intervals: A list of [start, end] intervals where start <= end.\n        \n    Returns:\n        A list of non-overlapping intervals that cover all input intervals.\n    \"\"\"\n    if not intervals:\n        return []\n    \n    # Sort by start time\n    sorted_intervals = sorted(intervals, key=lambda x: x[0])\n    \n    merged = [sorted_intervals[0]]\n    \n    for current in sorted_intervals[1:]:\n        last = merged[-1]\n        # If current interval overlaps with the last merged interval\n        if current[0] <= last[1]:\n            # Merge them by extending the end if needed\n            merged[-1] = [last[0], max(last[1], current[1])]\n        else:\n            merged.append(current)\n    \n    return merged\n\n\nif __name__ == \"__main__\":\n    import pytest\n    import sys\n\n    def test_merge_intervals():\n        assert merge_intervals([[1, 3], [2, 6], [8, 10], [15, 18]]) == [[1, 6], [8, 10], [15, 18]]\n        assert merge_intervals([[1, 4], [4, 5]]) == [[1, 5]]\n        assert merge_intervals([[1, 4], [0, 4]]) == [[0, 4]]\n        assert merge_intervals([[1, 4], [2, 3]]) == [[1, 4]]\n        assert merge_intervals([]) == []\n        assert merge_intervals([[1, 4]]) == [[1, 4]]\n        assert merge_intervals([[1, 2], [3, 5], [6, 7], [8, 10], [12, 16], [21, 25]]) == [[1, 2], [3, 5], [6, 7], [8, 10], [12, 16], [21, 25]]\n        assert merge_intervals([[1, 5], [2, 3]]) == [[1, 5]]\n        assert merge_intervals([[1, 10], [2, 6], [3, 5], [7, 9]]) == [[1, 10]]\n        print(\"All tests passed!\")\n\n    test_merge_intervals()\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_topological_sort",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef topo_sort(nodes, edges):\n    \"\"\"\n    Perform topological sort on a directed graph.\n    \n    Args:\n        nodes: List of node identifiers\n        edges: List of (source, destination) tuples representing directed edges\n    \n    Returns:\n        A list of nodes in topological order\n    \n    Raises:\n        ValueError: If the graph contains a cycle\n    \"\"\"\n    # Build adjacency list and in-degree count\n    in_degree = {node: 0 for node in nodes}\n    adj = {node: [] for node in nodes}\n    \n    for source, dest in edges:\n        adj[source].append(dest)\n        in_degree[dest] += 1\n    \n    # Initialize queue with nodes having in-degree 0\n    queue = [node for node in nodes if in_degree[node] == 0]\n    result = []\n    \n    while queue:\n        node = queue.pop(0)\n        result.append(node)\n        \n        for neighbor in adj[node]:\n            in_degree[neighbor] -= 1\n            if in_degree[neighbor] == 0:\n                queue.append(neighbor)\n    \n    if len(result) != len(nodes):\n        raise ValueError(\"Graph contains a cycle\")\n    \n    return result\n\n\n# Tests\nif __name__ == \"__main__\":\n    # Test 1: DAG\n    dag_nodes = ['A', 'B', 'C', 'D', 'E']\n    dag_edges = [('A', 'B'), ('A', 'C'), ('B', 'D'), ('C', 'D'), ('D', 'E')]\n    dag_result = topo_sort(dag_nodes, dag_edges)\n    print(f\"DAG topological order: {dag_result}\")\n    \n    # Verify DAG result is valid\n    position = {node: i for i, node in enumerate(dag_result)}\n    for src, dst in dag_edges:\n        assert position[src] < position[dst], f\"Invalid order: {src} should come before {dst}\"\n    print(\"DAG test passed!\")\n    \n    # Test 2: Cyclic graph\n    cyclic_nodes = ['A', 'B', 'C']\n    cyclic_edges = [('A', 'B'), ('B', 'C'), ('C', 'A')]\n    try:\n        topo_sort(cyclic_nodes, cyclic_edges)\n        print(\"ERROR: Should have raised ValueError for cyclic graph\")\n    except ValueError as e:\n        print(f\"Cyclic graph correctly raised ValueError: {e}\")\n        print(\"Cyclic graph test passed!\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_lru_cache",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\nclass Node:\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\n\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.head = Node(0, 0)\n        self.tail = Node(0, 0)\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    def _remove(self, node):\n        node.prev.next = node.next\n        node.next.prev = node.prev\n\n    def _add_to_front(self, node):\n        node.prev = self.head\n        node.next = self.head.next\n        self.head.next.prev = node\n        self.head.next = node\n\n    def _move_to_front(self, node):\n        self._remove(node)\n        self._add_to_front(node)\n\n    def get(self, key: int) -> int:\n        if key in self.cache:\n            node = self.cache[key]\n            self._move_to_front(node)\n            return node.value\n        return -1\n\n    def put(self, key: int, value: int) -> None:\n        if key in self.cache:\n            node = self.cache[key]\n            node.value = value\n            self._move_to_front(node)\n        else:\n            if len(self.cache) >= self.capacity:\n                lru = self.tail.prev\n                self._remove(lru)\n                del self.cache[lru.key]\n            new_node = Node(key, value)\n            self.cache[key] = new_node\n            self._add_to_front(new_node)\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_markdown_table",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef markdown_table(rows):\n    \"\"\"\n    Produce a GitHub-flavored markdown table from a list of dictionaries.\n    \n    Args:\n        rows: A list of dictionaries representing rows in the table.\n        \n    Returns:\n        A string containing the markdown table.\n    \"\"\"\n    if not rows:\n        return \"\"\n    \n    # Determine column order from first appearance\n    columns = []\n    seen = set()\n    for row in rows:\n        for key in row:\n            if key not in seen:\n                columns.append(key)\n                seen.add(key)\n    \n    if not columns:\n        return \"\"\n    \n    # Convert all values to strings\n    def to_str(val):\n        if val is None:\n            return \"\"\n        return str(val)\n    \n    # Calculate column widths\n    col_widths = {col: len(col) for col in columns}\n    for row in rows:\n        for col in columns:\n            val = to_str(row.get(col, \"\"))\n            col_widths[col] = max(col_widths[col], len(val))\n    \n    # Build header\n    header_cells = []\n    for col in columns:\n        header_cells.append(col.center(col_widths[col]) if False else col)\n    # Actually, GitHub markdown doesn't require centering, just alignment.\n    # Let's just use left-aligned for simplicity and standard practice.\n    header_cells = [col for col in columns]\n    header_line = \"| \" + \" | \".join(header_cells) + \" |\"\n    \n    # Build separator\n    separator_cells = []\n    for col in columns:\n        separator_cells.append(\"-\" * col_widths[col])\n    separator_line = \"| \" + \" | \".join(separator_cells) + \" |\"\n    \n    # Build rows\n    row_lines = []\n    for row in rows:\n        cells = []\n        for col in columns:\n            val = to_str(row.get(col, \"\"))\n            # Pad to column width\n            cells.append(val.ljust(col_widths[col]))\n        row_line = \"| \" + \" | \".join(cells) + \" |\"\n        row_lines.append(row_line)\n    \n    # Combine\n    lines = [header_line, separator_line] + row_lines\n    return \"\\n\".join(lines)\n\n\n# Tests\nif __name__ == \"__main__\":\n    # Test 1: Basic table\n    rows1 = [\n        {\"name\": \"Alice\", \"age\": 30},\n        {\"name\": \"Bob\", \"age\": 25}\n    ]\n    expected1 = \"\"\"| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |\"\"\"\n    result1 = markdown_table(rows1)\n    assert result1 == expected1, f\"Test 1 failed:\\nExpected:\\n{expected1}\\nGot:\\n{result1}\"\n    \n    # Test 2: Empty list\n    rows2 = []\n    expected2 = \"\"\n    result2 = markdown_table(rows2)\n    assert result2 == expected2, f\"Test 2 failed:\\nExpected:\\n{expected2}\\nGot:\\n{result2}\"\n    \n    # Test 3: Column order from first appearance\n    rows3 = [\n        {\"z\": 1, \"a\": 2},\n        {\"a\": 3, \"z\": 4}\n    ]\n    expected3 = \"\"\"| z | a |\n| --- | --- |\n| 1 | 2 |\n| 4 | 3 |\"\"\"\n    result3 = markdown_table(rows3)\n    assert result3 == expected3, f\"Test 3 failed:\\nExpected:\\n{expected3}\\nGot:\\n{result3}\"\n    \n    # Test 4: Missing keys in some rows\n    rows4 = [\n        {\"name\": \"Alice\", \"age\": 30},\n        {\"name\": \"Bob\"}\n    ]\n    expected4 = \"\"\"| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob |  |\"\"\"\n    result4 = markdown_table(rows4)\n    assert result4 == expected4, f\"Test 4 failed:\\nExpected:\\n{expected4}\\nGot:\\n{result4}\"\n    \n    # Test 5: None values\n    rows5 = [\n        {\"name\": \"Alice\", \"age\": None},\n        {\"name\": None, \"age\": 25}\n    ]\n    expected5 = \"\"\"| name | age |\n| --- | --- |\n| Alice |  |\n|  | 25 |\"\"\"\n    result5 = markdown_table(rows5)\n    assert result5 == expected5, f\"Test 5 failed:\\nExpected:\\n{expected5}\\nGot:\\n{result5}\"\n    \n    # Test 6: Single row\n    rows6 = [\n        {\"x\": 1}\n    ]\n    expected6 = \"\"\"| x |\n| --- |\n| 1 |\"\"\"\n    result6 = markdown_table(rows6)\n    assert result6 == expected6, f\"Test 6 failed:\\nExpected:\\n{expected6}\\nGot:\\n{result6}\"\n    \n    # Test 7: Values with different lengths\n    rows7 = [\n        {\"short\": 1, \"longer_value\": 2},\n        {\"short\": 100, \"longer_value\": 200}\n    ]\n    expected7 = \"\"\"| short | longer_value |\n| --- | --- |\n| 1 | 2 |\n| 100 | 200 |\"\"\"\n    result7 = markdown_table(rows7)\n    assert result7 == expected7, f\"Test 7 failed:\\nExpected:\\n{expected7}\\nGot:\\n{result7}\"\n    \n    print(\"All tests passed!\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_en_plan",
+     "category": "general_en",
+     "status": 200,
+     "answer": "# Flask Migration Plan: SQLite → PostgreSQL\n\n## 1. Pre-Migration Preparation\n\n### Dependencies\n- Install `psycopg2` (or `psycopg2-binary` for dev):\n  ```bash\n  pip install psycopg2-binary\n  ```\n- Ensure PostgreSQL is running and a database/user is created.\n\n### Configuration\n- Add environment variables:\n  ```env\n  DATABASE_URL=postgresql://user:password@localhost:5432/dbname\n  ```\n- Update Flask config to support both databases:\n  ```python\n  import os\n  from flask_sqlalchemy import SQLAlchemy\n\n  db = SQLAlchemy()\n\n  def create_app():\n      app = Flask(__name__)\n      app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(\n          'DATABASE_URL', 'sqlite:///app.db'\n      )\n      app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False\n      db.init_app(app)\n      return app\n  ```\n\n## 2. Data Export (SQLite)\n\n### Export Schema & Data\n```bash\n# Export schema\nsqlite3 app.db .schema > schema.sql\n\n# Export data (CSV or SQL insert statements)\nsqlite3 app.db \".mode csv\" \".output data.csv\" \"SELECT * FROM your_table;\"\n```\n\n### Validate Export\n- Verify row counts match between SQLite and exported files.\n- Check for NULLs, special characters, and date formats.\n\n## 3. Database Setup (PostgreSQL)\n\n### Create Database & User\n```sql\nCREATE USER flask_user WITH PASSWORD 'secure_password';\nCREATE DATABASE flask_db OWNER flask_user;\nGRANT ALL PRIVILEGES ON DATABASE flask_db TO flask_user;\n```\n\n### Apply Schema\n```bash\npsql -U flask_user -d flask_db -f schema.sql\n```\n\n### Adjust Schema for PostgreSQL\n- Replace `AUTOINCREMENT` with `SERIAL` or `GENERATED ALWAYS AS IDENTITY`.\n- Ensure proper data types (e.g., `TEXT` instead of `VARCHAR` without length limits if needed).\n- Add indexes if missing.\n\n## 4. Data Import (PostgreSQL)\n\n### Import Data\n```bash\n# Using COPY for CSV\npsql -U flask_user -d flask_db -c \"\\COPY your_table FROM 'data.csv' WITH CSV HEADER;\"\n\n# Or use SQL insert statements\npsql -U flask_user -d flask_db -f data.sql\n```\n\n### Validate Import\n- Compare row counts:\n  ```sql\n  SELECT COUNT(*) FROM your_table;\n  ```\n- Spot-check random rows for data integrity.\n- Verify foreign key constraints and relationships.\n\n## 5. Application Code Updates\n\n### Update Models (if needed)\n- Adjust any SQLite-specific queries or functions.\n- Ensure ORM models are compatible with PostgreSQL (e.g., `Boolean` vs `Integer`).\n\n### Test Locally\n- Run the Flask app with `DATABASE_URL` set to PostgreSQL.\n- Execute unit tests and integration tests.\n- Verify CRUD operations work correctly.\n\n## 6. Cutover Strategy\n\n### Option A: Parallel Run (Recommended)\n1. Deploy app with PostgreSQL as primary.\n2. Run both SQLite and PostgreSQL in parallel for a short period.\n3. Sync any new data from SQLite to PostgreSQL during this window.\n4. Monitor for errors.\n\n### Option B: Downtime Window\n1. Take the app offline.\n2. Perform final data sync.\n3. Switch database URL to PostgreSQL.\n4. Restart the app.\n5. Bring the app back online.\n\n## 7. Validation Steps\n\n### Functional Testing\n- Test all endpoints (GET, POST, PUT, DELETE).\n- Verify authentication and authorization.\n- Check file uploads/downloads if applicable.\n\n### Data Integrity\n- Run checksums or hash comparisons on critical tables.\n- Verify referential integrity (no orphaned records).\n\n### Performance Testing\n- Compare query performance between SQLite and PostgreSQL.\n- Add indexes if queries are slow.\n\n### Rollback Plan\n- Keep SQLite backup intact until validation is complete.\n- Have a script to revert `DATABASE_URL` to SQLite if issues arise.\n\n## 8. Post-Migration\n\n### Cleanup\n- Remove SQLite database file after successful validation.\n- Update documentation and deployment scripts.\n- Monitor logs for 48–72 hours for anomalies.\n\n### Monitoring\n- Set up alerts for database connection errors.\n- Monitor query performance and slow queries.\n\n## Risks & Mitigations\n\n| Risk | Mitigation |\n|------|------------|\n| Data loss during migration | Full backup of SQLite before migration |\n| Schema incompatibility | Test schema changes in a staging environment |\n| Performance degradation | Profile queries and add indexes |\n| Downtime exceeding window | Use parallel run strategy |\n| Application bugs | Comprehensive testing before cutover |\n\n## Timeline Estimate\n\n| Phase | Duration |\n|-------|----------|\n| Preparation & Export | 1–2 hours |\n| Database Setup & Schema | 1 hour |\n| Data Import & Validation | 1–2 hours |\n| Code Updates & Testing | 2–4 hours |\n| Cutover & Validation | 1–2 hours |\n| **Total** | **6–11 hours** |\n\nThis plan minimizes downtime and ensures data integrity through careful validation at each step.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_en_explain",
+     "category": "general_en",
+     "status": 200,
+     "answer": "Transformer inference on local GPUs is predominantly **memory-bandwidth limited** (also known as the \"memory wall\") rather than compute-bound. This occurs because the ratio of arithmetic operations to memory accesses (the **arithmetic intensity**) is extremely low during the autoregressive generation phase.\n\n### 1. The Core Mechanism: Compute vs. Memory Operations\n\nTo understand why, we must compare the number of floating-point operations (FLOPs) performed against the number of bytes transferred from Global Memory (HBM) to the Streaming Multiprocessors (SMs).\n\n#### A. The Arithmetic Intensity Problem\n- **Training**: Involves large batch sizes and forward/backward passes over many tokens simultaneously. The GPU can keep its Tensor Cores busy because there is enough data in registers/shared memory to sustain high FLOP rates.\n- **Inference (Autoregressive)**: Typically processes **one token at a time** (or a small batch). For each token:\n  - The model must read all its weights from HBM.\n  - It performs matrix multiplications (GEMM) with the input activations.\n  - The result is written back to HBM (or cached in KV cache).\n\n**Example Calculation (Llama-2 7B):**\n- **Parameters**: ~7 billion floats = **28 GB** (assuming FP16).\n- **Operations per token**: A single forward pass through 7B params involves roughly **14 GFLOPs** (2 FLOPs per parameter for multiply-add).\n- **Memory Traffic**: To compute these 14 GFLOPs, the GPU must read **28 GB** of weights (plus activations, but weights dominate).\n- **Arithmetic Intensity**: \n  $$\n  \\text{Intensity} = \\frac{14 \\times 10^9 \\text{ FLOPs}}{28 \\times 10^9 \\text{ Bytes}} = 0.5 \\text{ FLOPs/Byte}\n  $$\n\nCompare this to the **Roofline Model** threshold for modern GPUs (e.g., NVIDIA A100/H100):\n- **Peak Memory Bandwidth**: ~2 TB/s (A100) to ~3.3 TB/s (H100).\n- **Peak Compute**: ~312 TFLOPs (FP16, A100) to ~1,979 TFLOPs (FP16, H100).\n- **Break-even Point**: \n  $$\n  \\frac{312 \\times 10^{12} \\text{ FLOPs/s}}{2 \\times 10^{12} \\text{ Bytes/s}} = 156 \\text{ FLOPs/Byte}\n  $$\n  Since **0.5 << 156**, the GPU is **severely memory-bound**. It spends most of its time waiting for data to arrive from HBM, not computing.\n\n### 2. Why KV Cache Exacerbates the Problem\n\nDuring autoregressive generation, the **KV Cache** grows with each token. For a sequence length of $L$, the KV cache size is:\n$$\n\\text{KV Cache Size} = 2 \\times L \\times \\text{Hidden Dim} \\times \\text{Num Layers} \\times \\text{Bytes per Param}\n$$\n- For Llama-2 7B with $L=1024$, the KV cache can exceed **10–20 GB**.\n- Each new token requires reading the entire KV cache (for attention computation) and writing the new KV pair.\n- As $L$ increases, memory traffic grows linearly, while compute grows only slightly (due to optimized attention kernels), further reducing arithmetic intensity.\n\n### 3. What Changes Throughput? Concrete Examples\n\nThroughput (tokens/sec) is directly proportional to how efficiently memory bandwidth is utilized. Here’s what changes it:\n\n#### A. Quantization (Most Impactful)\nReducing precision reduces memory traffic proportionally, increasing arithmetic intensity.\n- **FP16 (16-bit)**: 28 GB weights → 0.5 FLOPs/Byte.\n- **INT8 (8-bit)**: 14 GB weights → 1.0 FLOPs/Byte.\n- **INT4 (4-bit)**: 7 GB weights → 2.0 FLOPs/Byte.\n\n**Result**: Quantization can **double or quadruple** throughput because the GPU spends less time waiting for data. However, if the GPU’s compute units are not optimized for low-precision math (e.g., older architectures), the benefit may be less pronounced. Modern GPUs (Ampere/Hopper) have dedicated INT4/INT8 Tensor Cores, making quantization highly effective.\n\n#### B. Batch Size\nIncreasing the batch size increases arithmetic intensity because the fixed cost of loading weights is amortized over more tokens.\n- **Batch Size = 1**: 0.5 FLOPs/Byte (Memory-bound).\n- **Batch Size = 64**: 32 FLOPs/Byte (Still memory-bound, but closer to compute-bound).\n\n**Trade-off**: Larger batches increase latency per token but improve throughput (tokens/sec). Inference servers often use **continuous batching** to keep the GPU saturated.\n\n#### C. Model Architecture: Attention Optimization\nStandard attention is $O(L^2)$ in memory and compute. Optimizations reduce memory traffic:\n- **FlashAttention**: Reduces HBM reads/writes by tiling computations and avoiding explicit storage of the full attention matrix. This can reduce memory traffic by **2–4x**, effectively increasing arithmetic intensity and throughput.\n- **PagedAttention**: Used in vLLM, it manages KV cache memory more efficiently, reducing fragmentation and allowing larger effective batch sizes without OOM errors.\n\n#### D. Hardware: HBM Bandwidth and Compute Ratio\n- **NVIDIA A100**: 2 TB/s bandwidth, 312 TFLOPs FP16 → Break-even at 156 FLOPs/Byte.\n- **NVIDIA H100**: 3.3 TB/s bandwidth, 1,979 TFLOPs FP16 → Break-even at **599 FLOPs/Byte**.\n\nThe H100 is **more compute-bound** than the A100 because its compute power grew faster than its memory bandwidth. Thus, on H100, you can run larger models or higher precision before hitting the memory wall. However, for typical 7B–13B models, inference is still memory-bound.\n\n#### E. Weight Streaming / Offloading\nIf the model doesn’t fit in GPU memory, weights are fetched from CPU RAM or NVMe SSD.\n- **CPU RAM Bandwidth**: ~50–100 GB/s (vs. 2,000+ GB/s for HBM).\n- **NVMe SSD Bandwidth**: ~3–7 GB/s.\n\nThis reduces throughput by **10–100x**. Techniques like **GGUF** (llama.cpp) use CPU offloading with quantization to make this feasible, but it’s still orders of magnitude slower than GPU inference.\n\n### Summary Table: Factors Affecting Throughput\n\n| Factor | Change | Effect on Throughput | Reason |\n|--------|--------|----------------------|--------|\n| **Quantization** | FP16 → INT4 | **2–4x Increase** | Reduces memory traffic, increases arithmetic intensity. |\n| **Batch Size** | 1 → 64 | **2–5x Increase** | Amortizes weight loading cost over more tokens. |\n| **Attention Kernel** | Standard → FlashAttention | **1.5–2x Increase** | Reduces HBM reads/writes by avoiding intermediate matrices. |\n| **GPU Architecture** | A100 → H100 | **1.5–2x Increase** | Higher compute-to-bandwidth ratio delays hitting the memory wall. |\n| **Model Size** | 7B → 70B | **Decrease** | Larger models require more memory traffic per token, worsening arithmetic intensity. |\n\n### Conclusion\n\nTransformer inference is memory-bandwidth limited because the **arithmetic intensity** (FLOPs/Byte) is far below the GPU’s roofline threshold. The GPU’s Tensor Cores are starved for data, spending most cycles waiting for weights and KV cache to be fetched from HBM.\n\n**To increase throughput:**\n1. **Quantize** models (INT4/INT8) to reduce memory traffic.\n2. **Use optimized attention kernels** (FlashAttention) to minimize HBM access.\n3. **Increase batch size** (via continuous batching) to amortize memory costs.\n4. **Use GPUs with higher compute-to-bandwidth ratios** (e.g., H100 over A100) if possible.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_ja_plan",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "小規模な社内Pythonツールを運用環境へ移行するための実践的な計画書を作成しました。\n小規模ツールであっても、データの不整合や環境依存によるエラーは業務に直結するため、**「再現性の確保」「段階的な切り替え」「ロールバック計画」**を軸に構成しています。\n\n---\n\n# 社内Pythonツール 運用環境移行計画書\n\n## 1. 移行の目的と範囲\n*   **目的:** 開発環境（ローカルPC等）で動作しているPythonツールを、安定したサーバー環境（クラウドVM、オンプレサーバー等）へ移行し、自動化・常時稼働・監視体制を整備する。\n*   **対象ツール:** [ツール名]\n*   **移行対象環境:**\n    *   移行元: 開発者PC / 開発用サーバー\n    *   移行先: 本番用サーバー（OS: [例: Ubuntu 22.04 LTS]）\n\n## 2. 前提条件と準備\n移行前に以下の準備を完了させてください。\n\n1.  **依存関係の明確化**\n    *   `requirements.txt` または `pyproject.toml` の最新化。\n    *   Pythonバージョンの固定（例: Python 3.10系）。\n2.  **設定ファイルの外部化**\n    *   機密情報（APIキー、DB接続情報等）をコードから分離し、環境変数または秘密管理ツール（AWS Secrets Manager, HashiCorp Vault等）へ移行。\n    *   環境ごとの設定（dev/prod）を分離。\n3.  **ログ出力の標準化**\n    *   `logging`モジュールを使用した構造化ログの導入。\n    *   ログ出力先をファイルまたはSIEMツールへ設定。\n\n## 3. 移行手順（フェーズ別）\n\n### フェーズ1: 環境構築とパッケージング\n1.  **仮想環境の構築**\n    *   移行先サーバーにPython環境を構築。\n    *   `venv`または`conda`を用いて依存パッケージをインストール。\n2.  **コードのデプロイ**\n    *   Gitリポジトリから最新コードを取得。\n    *   設定ファイル（`.env`等）を移行先サーバーへ配置。\n3.  **起動スクリプトの作成**\n    *   システムサービス化（`systemd`）またはコンテナ化（Docker）のための設定ファイルを作成。\n    *   *推奨:* 小規模ツールでも`systemd`による自動起動・再起動設定を行う。\n\n### フェーズ2: 並行運用（Parallel Run）\n**重要:** 移行直後は新旧ツールを並行して動作させ、結果を比較します。\n\n1.  **新旧ツールの同時稼働**\n    *   移行先ツールを「読み取り専用」または「バックグラウンド処理」モードで起動。\n    *   移行元ツールは通常通り稼働させ、実際の業務負荷をかける。\n2.  **出力結果の比較**\n    *   移行先ツールが生成するログ、DB更新内容、ファイル出力などを移行元ツールと比較。\n    *   差分がないことを確認。\n\n### フェーズ3: 切り替え（Cutover）\n1.  **最終確認**\n    *   並行運用期間中に異常がなかったことを確認。\n    *   移行先ツールのログにエラーがないことを確認。\n2.  **切り替え実行**\n    *   移行元ツールを停止（またはスケジュール変更）。\n    *   移行先ツールを「書き込み可能」または「本番モード」へ変更。\n3.  **ドキュメント更新**\n    *   運用マニュアル、障害対応手順書を更新。\n\n## 4. リスク管理与対策\n\n| リスク項目 | 影響度 | 対策 |\n| :--- | :---: | :--- |\n| **依存パッケージの競合** | 高 | 移行先でも`requirements.txt`を厳密に適用。Dockerコンテナ化を検討し環境差異を排除。 |\n| **データ不整合** | 高 | 並行運用期間中に新旧の出力結果を自動比較スクリプトで検証。 |\n| **権限エラー** | 中 | ファイル書き込み権限、DB接続権限を事前にテスト。`sudo`不要な設計を目指す。 |\n| **パフォーマンス低下** | 中 | 移行先サーバーのCPU/メモリリソースを確認。バッチ処理のタイムアウト設定を見直す。 |\n| **ロールバック失敗** | 高 | 移行元ツールのバックアップ（コード、DBスナップショット）を取得。切り替え前に元に戻せる状態を維持。 |\n\n## 5. 検証方法\n\n### 5.1 機能検証（Unit/Integration Test）\n*   **テストケース:** 既存のユニットテストを移行先環境で実行。\n*   **合格基準:** 100%パスすること。\n*   **注意点:** テストデータが移行先環境でも正しく初期化されているか確認。\n\n### 5.2 統合検証（End-to-End Test）\n*   **シナリオテスト:** 実際の業務フロー（例: 月次集計、データエクスポート）を1回実行。\n*   **比較検証:**\n    *   移行元ツールと移行先ツールの出力結果（CSV, DBレコード等）を`diff`コマンドやスクリプトで比較。\n    *   数値計算を含む場合は、許容誤差範囲（例: 10^-6）を設けて比較。\n\n### 5.3 運用検証\n*   **自動起動テスト:** サーバー再起動後、ツールが自動的に起動するか確認。\n*   **ログ検証:** 正常系・異常系（無効な入力等）のログが正しく出力されるか確認。\n*   **監視テスト:** 監視ツール（Prometheus, CloudWatch等）からアラートが正しく通知されるか確認。\n\n## 6. ロールバック計画\n万が一、移行後に重大な障害が発生した場合の対応手順。\n\n1.  **障害検知:** 監視アラートまたはユーザーからの報告。\n2.  **判断:** 技術責任者が「ロールバック」を決定。\n3.  **実行手順:**\n    *   移行先ツールを停止。\n    *   移行元ツールを再起動（またはスケジュールを元に戻す）。\n    *   移行先で発生した不要なデータ（DBレコード等）を削除または元に戻す（バックアップから復元）。\n4.  **原因調査:** 移行先環境でのみ発生した問題点を特定し、修正後に再試行。\n\n## 7. 移行後の監視と保守\n*   **ログ監視:** エラーログ（ERROR, CRITICAL）をリアルタイムで監視。\n*   **定期点検:** 週次でログの傾向を確認し、メモリリークやディスク容量の増減をチェック。\n*   **依存パッケージ更新:** セキュリティアップデートを定期的に適用。\n\n---\n\n## 実施チェックリスト（簡易版）\n\n- [ ] `requirements.txt` が最新化されている\n- [ ] 機密情報は環境変数または秘密管理ツールへ移行済み\n- [ ] 移行先サーバーにPython環境と依存パッケージがインストール済み\n- [ ] `systemd`またはDockerの設定ファイルが作成済み\n- [ ] 新旧ツールの出力結果を比較する検証スクリプトが作成済み\n- [ ] 移行元ツールのバックアップ（コード・データ）を取得済み\n- [ ] ロールバック手順が文書化され、関係者に共有済み\n- [ ] 監視アラート設定が完了している\n\nこの計画に基づき、まずは**「並行運用期間」**を十分に確保することが、小規模ツールでも失敗しないための最大のポイントです。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_ja_explain",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "ローカルGPU（特にコンシューマー向けやミドルレンジのGPU）において、大規模言語モデル（LLM）の推論速度がメモリ帯域幅（Memory Bandwidth）に制約されやすい現象は、コンピュータアーキテクチャの観点から「**メモリバウンド（Memory-Bound）**」または「**演算バウンド（Compute-Bound）からの転移**」として説明されます。\n\n以下に、その技術的かつ具体的な理由を段階的に解説します。\n\n---\n\n### 1. LLM推論の計算特性：演算対メモリアクセス比（FLOPs/Byte）の低さ\n\nLLMの推論、特に**自己回帰的生成（Autoregressive Generation）**段階では、1トークンごとに1回のフォワードパス（推論）が行われます。この際、モデルの重みパラメータ（Weights）はGPUのVRAMから読み出されますが、その計算量は相対的に小さくなります。\n\n- **重みの読み出し量**: モデルサイズが大きいほど、VRAMから読み出すデータ量（バイト数）は膨大になります。\n- **計算量**: 1トークンあたりの浮動小数点演算数（FLOPs）は、バッチサイズが1の場合、比較的低くなります。\n\n**具体例**:\n- 7BパラメータのモデルをFP16（16ビット浮動小数点）で推論する場合、1回のフォワードパスで約14GBの重みをVRAMから読み出す必要があります。\n- 一方、その重みを用いた行列乗算（GEMM）の演算量は、GPUの理論最大演算性能（TFLOPS）に対して、読み出すデータ量に対して「少ない」場合があります。\n- この結果、GPUの演算ユニット（CUDAコアなど）が待機状態になり、**「データを待つ時間」が「計算する時間」を上回る**状態になります。\n\n> **結論**: 演算能力（Compute）よりも、データを供給する速度（Memory Bandwidth）がボトルネックになります。\n\n---\n\n### 2. VRAMの帯域幅の絶対値の差\n\nローカルGPUとデータセンター向けGPUでは、VRAMの帯域幅に大きな差があります。\n\n| GPUタイプ | 例 | メモリタイプ | 帯域幅（例） |\n|------------|------------------|-------------|\n| **コンシューマーGPU** | NVIDIA RTX 4090 | GDDR6X | ~1,000 GB/s |\n| **ミドルレンジGPU** | NVIDIA RTX 3060 | GDDR6 | ~360 GB/s |\n| **データセンターGPU** | NVIDIA A100 | HBM2e | ~2,000 GB/s |\n| **データセンターGPU** | NVIDIA H100 | HBM3 | ~3,350 GB/s |\n\n- **GDDR vs HBM**: コンシューマーGPUは主にGDDRメモリを使用しますが、データセンターGPUはHBM（High Bandwidth Memory）を使用します。HBMは垂直スタック構造により、GDDRよりもはるかに高い帯域幅を実現しています。\n- **ローカルGPUの限界**: RTX 4090のような高性能GPUでも、帯域幅は2,000 GB/sクラスのHBM搭載GPUの半分程度です。LLMのようなメモリ集約的ワークロードでは、この差が推論速度に直結します。\n\n---\n\n### 3. 量子化（Quantization）による影響と限界\n\nローカル環境では、VRAM容量の制約からLLMを量子化（FP16 → INT8/INT4など）して推論することが一般的です。\n\n- **帯域幅の削減効果**: 量子化により、重みのサイズが半分（INT4の場合1/4）になるため、VRAMから読み出すデータ量が減り、理論的には推論速度が向上します。\n- **しかし、限界がある理由**:\n  1. **演算の複雑化**: INT4推論では、GPUがINT4演算を効率的に処理できるハードウェア（Tensor Coreの特定のモードなど）が必要ですが、すべてのGPUが同等の効率でINT4演算をサポートしているわけではありません。\n  2. **デコード段階のボトルネック**: 推論の「デコード段階」（1トークン生成）では、バッチサイズが1であるため、並列計算の恩恵を受けにくく、メモリアクセスのオーバーヘッドが相対的に大きくなります。\n  3. **帯域幅の絶対値**: 量子化しても、モデルが巨大（70B以上など）であれば、依然としてVRAMからのデータ読み出し量が膨大であり、帯域幅の制約は残ります。\n\n---\n\n### 4. キャッシュヒット率の低さ\n\nLLMの推論では、モデルの重み全体がVRAMにロードされますが、1トークン生成ごとにアクセスされる重みの部分は、モデル全体から見れば一部です。\n\n- **キャッシュの限界**: GPUのL1/L2キャッシュは高速ですが、容量が限られています。7B〜70Bパラメータのモデルでは、キャッシュに収まりきらない重みが頻繁にVRAMから読み出されます。\n- **ランダムアクセス**: 注意機構（Attention）の計算では、重みへのアクセスパターンが複雑になり、キャッシュヒット率が低下しやすいため、VRAMへのアクセス頻度が高まります。\n\n---\n\n### 5. 並列化の限界（バッチサイズ1）\n\nLLMのテキスト生成では、通常「バッチサイズ1」で1トークンずつ生成します。\n\n- **並列計算の不足**: GPUは多数のコアで並列計算を行うことで性能を発揮しますが、バッチサイズ1では、並列化できる演算の量が限られます。\n- **メモリ帯域の独占**: 並列計算が限られているため、GPUの演算ユニットがフル稼働せず、代わりにメモリコントローラーへのアクセスが相対的に重要になります。つまり、**「演算能力の余剰」に対して「メモリ帯域の不足」が目立つ**状態になります。\n\n---\n\n### まとめ\n\nローカルGPUでLLM推論速度がメモリ帯域に制約されやすい理由は、以下の技術的要因が複合的に作用しているためです。\n\n1. **メモリバウンドなワークロード**: 1トークンあたりの計算量に対して、読み出す重みのデータ量が非常に多い。\n2. **VRAM帯域幅の絶対値の低さ**: コンシューマーGPU（GDDR）はデータセンターGPU（HBM）に比べて帯域幅が低い。\n3. **バッチサイズ1の制約**: 並列計算の恩恵を受けにくく、メモリアクセスのオーバーヘッドが相対的に大きくなる。\n4. **キャッシュの限界**: 大規模モデルではキャッシュヒット率が低く、VRAMへのアクセス頻度が高い。\n\nしたがって、ローカルGPUでLLMの推論速度を向上させるためには、**モデルの量子化（INT4など）によるデータ量削減**や、**KV Cacheの最適化（PagedAttentionなど）によるメモリアクセスの効率化**が不可欠となります。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "mixed_ja_en_translate",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "**English Summary:**\nFor next week’s release, we aim to focus on verifying the changes to the log output format, the cache invalidation option, and the backward compatibility of API responses.\n\n**Japanese Reply:**\n承知しました。重点項目の検証、しっかり進めます。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "mixed_ja_en_review",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "- Enabling MTP in the new inference mode improves generation speed.\n- However, KV cache usage increases with longer contexts, so monitoring memory is recommended.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_code_rate_limiter",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\nimport time\nfrom collections import defaultdict, deque\nfrom typing import Dict, Deque, Tuple\n\n\nclass SlidingWindowRateLimiter:\n    \"\"\"\n    A rate limiter using a sliding window log approach.\n    \n    For each key, maintains a deque of timestamps of allowed requests.\n    When checking if a request is allowed:\n    1. Remove all timestamps older than (current_time - window_size)\n    2. If remaining count < max_requests, allow and add current timestamp\n    3. Otherwise, deny\n    \n    The amortized cost per key is O(1) because each timestamp is added once\n    and removed at most once.\n    \"\"\"\n    \n    def __init__(self, max_requests: int, window_seconds: float):\n        \"\"\"\n        Initialize the rate limiter.\n        \n        Args:\n            max_requests: Maximum number of requests allowed in the window.\n            window_seconds: Size of the sliding window in seconds.\n        \"\"\"\n        if max_requests <= 0:\n            raise ValueError(\"max_requests must be positive\")\n        if window_seconds <= 0:\n            raise ValueError(\"window_seconds must be positive\")\n        \n        self.max_requests = max_requests\n        self.window_seconds = window_seconds\n        # Map from key to deque of timestamps\n        self._logs: Dict[str, Deque[float]] = defaultdict(deque)\n    \n    def allow(self, key: str, timestamp: float = None) -> bool:\n        \"\"\"\n        Check if a request for the given key is allowed at the given timestamp.\n        \n        Args:\n            key: The identifier for the rate limit bucket.\n            timestamp: The current time. If None, uses time.time().\n            \n        Returns:\n            True if the request is allowed, False otherwise.\n        \"\"\"\n        if timestamp is None:\n            timestamp = time.time()\n        \n        log = self._logs[key]\n        cutoff = timestamp - self.window_seconds\n        \n        # Remove expired timestamps (older than the window)\n        while log and log[0] <= cutoff:\n            log.popleft()\n        \n        # Check if we're under the limit\n        if len(log) < self.max_requests:\n            log.append(timestamp)\n            return True\n        else:\n            return False\n    \n    def get_remaining(self, key: str, timestamp: float = None) -> int:\n        \"\"\"\n        Get the number of remaining requests allowed for the key.\n        \n        Args:\n            key: The identifier for the rate limit bucket.\n            timestamp: The current time. If None, uses time.time().\n            \n        Returns:\n            Number of remaining requests allowed.\n        \"\"\"\n        if timestamp is None:\n            timestamp = time.time()\n        \n        log = self._logs[key]\n        cutoff = timestamp - self.window_seconds\n        \n        # Remove expired timestamps\n        while log and log[0] <= cutoff:\n            log.popleft()\n        \n        return max(0, self.max_requests - len(log))\n    \n    def reset(self, key: str = None):\n        \"\"\"\n        Reset the rate limiter for a specific key or all keys.\n        \n        Args:\n            key: If provided, reset only this key. If None, reset all keys.\n        \"\"\"\n        if key is not None:\n            if key in self._logs:\n                del self._logs[key]\n        else:\n            self._logs.clear()\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_code_interval_schedule",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef max_non_overlapping(intervals):\n    \"\"\"\n    Returns a maximum-size subset of non-overlapping half-open intervals.\n    \n    Tie-breaking rule: When multiple subsets of the same maximum size exist,\n    return the one that is lexicographically smallest when the intervals are\n    sorted by start time, then by end time. If still tied, prefer intervals\n    with smaller start times, then smaller end times.\n    \n    Args:\n        intervals: A list of tuples (start, end) representing half-open intervals [start, end).\n        \n    Returns:\n        A list of tuples representing the maximum-size subset of non-overlapping intervals.\n    \"\"\"\n    if not intervals:\n        return []\n    \n    # Sort intervals by end time, then by start time for tie-breaking\n    sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n    \n    # Greedy algorithm: select intervals with earliest end times\n    result = []\n    last_end = float('-inf')\n    \n    for interval in sorted_intervals:\n        start, end = interval\n        if start >= last_end:\n            result.append(interval)\n            last_end = end\n    \n    # Now we need to handle tie-breaking: among all maximum-size subsets,\n    # return the lexicographically smallest one when sorted by (start, end)\n    \n    # Actually, the greedy approach with sorting by end time gives a maximum\n    # size subset, but there might be multiple such subsets. We need the\n    # lexicographically smallest one.\n    \n    # Let's use dynamic programming to find all maximum-size subsets and pick the best one.\n    \n    n = len(intervals)\n    if n == 0:\n        return []\n    \n    # Sort intervals by end time, then start time\n    sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n    \n    # dp[i] = maximum number of non-overlapping intervals using first i intervals\n    # and we also track the actual subset for tie-breaking\n    \n    # Let's use a different approach: find the maximum size first, then find the\n    # lexicographically smallest subset of that size.\n    \n    # First, compute the maximum size using DP\n    # Sort by end time\n    sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n    \n    # dp[i] = max number of non-overlapping intervals from sorted_intervals[0..i]\n    dp = [0] * n\n    dp[0] = 1\n    for i in range(1, n):\n        # Find the largest j < i such that sorted_intervals[j][1] <= sorted_intervals[i][0]\n        # Since sorted by end time, we can binary search or linear scan\n        best_prev = 0\n        for j in range(i):\n            if sorted_intervals[j][1] <= sorted_intervals[i][0]:\n                best_prev = max(best_prev, dp[j])\n        dp[i] = best_prev + 1\n    \n    max_size = max(dp) if dp else 0\n    \n    if max_size == 0:\n        return []\n    \n    # Now find the lexicographically smallest subset of size max_size\n    # We need to reconstruct the subset greedily, choosing the smallest interval\n    # at each step that allows us to complete a subset of the required size.\n    \n    # Let's define: from index i, what is the maximum number of non-overlapping\n    # intervals we can pick from sorted_intervals[i:] given that the previous\n    # interval ended at prev_end?\n    \n    # Actually, let's use a cleaner DP approach.\n    # Let f(i, prev_end) = max number of non-overlapping intervals from sorted_intervals[i:]\n    # where the previous selected interval ended at prev_end.\n    \n    # This is too complex. Let's use a simpler reconstruction.\n    \n    # We know the max size is max_size. We want to pick max_size intervals.\n    # We iterate through the sorted intervals and decide whether to include each one.\n    \n    # For tie-breaking, we want the lexicographically smallest subset when sorted by (start, end).\n    # So we should try to include smaller intervals first.\n    \n    # Let's sort intervals by (start, end) for the final output, but we need to find\n    # the lexicographically smallest subset.\n    \n    # Alternative approach: \n    # 1. Find max size k\n    # 2. Use backtracking/DP to find the lexicographically smallest subset of size k\n    \n    # Let's use DP with state (index, count, prev_end) but that's too large.\n    \n    # Simpler: since we want lexicographically smallest, let's sort intervals by (start, end)\n    # and use a greedy approach with lookahead.\n    \n    # Sort by (start, end) for lexicographic ordering\n    intervals_by_start = sorted(intervals, key=lambda x: (x[0], x[1]))\n    \n    # Recompute max size\n    sorted_by_end = sorted(intervals, key=lambda x: (x[1], x[0]))\n    n = len(sorted_by_end)\n    dp = [0] * n\n    dp[0] = 1\n    for i in range(1, n):\n        best_prev = 0\n        for j in range(i):\n            if sorted_by_end[j][1] <= sorted_by_end[i][0]:\n                best_prev = max(best_prev, dp[j])\n        dp[i] = best_prev + 1\n    max_size = max(dp) if dp else 0\n    \n    if max_size == 0:\n        return []\n    \n    # Now reconstruct the lexicographically smallest subset\n    # We'll use a recursive approach with memoization\n    from functools import lru_cache\n    \n    # Sort by end time for DP\n    sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n    \n    # Precompute for each interval i, the largest j < i such that sorted_intervals[j][1] <= sorted_intervals[i][0]\n    # Actually, let's compute for each i, the max dp value we can get from intervals after i\n    # given that the previous interval ended at some value.\n    \n    # Let's define: max_from[i][prev_end_idx] but prev_end can be anything.\n    \n    # Simpler: let's just use the greedy reconstruction with the sorted_by_end order,\n    # but for tie-breaking, when we have a choice, pick the interval that is\n    # lexicographically smallest (by start, then end).\n    \n    # Actually, the standard greedy algorithm (earliest end time first) already gives\n    # a maximum size subset. For tie-breaking, among all maximum size subsets,\n    # we want the one that is lexicographically smallest when the intervals are\n    # sorted by (start, end).\n    \n    # Let's collect all maximum size subsets and pick the best one.\n    # This is exponential in worst case, but for reasonable inputs it's fine.\n    \n    # For efficiency, let's use DP to find the lexicographically smallest subset.\n    \n    # Sort intervals by (start, end) for lexicographic comparison\n    intervals_sorted_lex = sorted(intervals, key=lambda x: (x[0], x[1]))\n    \n    # Map each interval to its index in the lex-sorted list\n    interval_to_idx = {interval: i for i, interval in enumerate(intervals_sorted_lex)}\n    \n    # Use DP: dp[i] = (max_size, best_subset) for intervals starting from index i in lex-sorted order\n    # But this is complex. Let's just use the greedy approach and then adjust for tie-breaking.\n    \n    # The greedy approach with earliest end time gives a max size subset.\n    # To get the lexicographically smallest, we can try all max size subsets.\n    \n    # For small inputs, let's enumerate all max size subsets.\n    \n    def find_all_max_subsets(intervals):\n        \"\"\"Find all maximum-size non-overlapping subsets.\"\"\"\n        n = len(intervals)\n        if n == 0:\n            return [[]]\n        \n        # Sort by end time\n        sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n        \n        # dp[i] = list of all max-size subsets using sorted_intervals[0..i]\n        # This is too memory intensive. Let's use a different approach.\n        \n        # Use recursion with memoization\n        memo = {}\n        \n        def get_max_subsets(idx, prev_end):\n            if idx == n:\n                return [[]]\n            \n            key = (idx, prev_end)\n            if key in memo:\n                return memo[key]\n            \n            # Option 1: skip interval idx\n            subsets_skip = get_max_subsets(idx + 1, prev_end)\n            \n            # Option 2: take interval idx if it doesn't overlap\n            start, end = sorted_intervals[idx]\n            subsets_take = []\n            if start >= prev_end:\n                rest = get_max_subsets(idx + 1, end)\n                subsets_take = [[sorted_intervals[idx]] + s for s in rest]\n            \n            # Find the max size\n            max_len = 0\n            for s in subsets_skip + subsets_take:\n                if len(s) > max_len:\n                    max_len = len(s)\n            \n            result = [s for s in subsets_skip + subsets_take if len(s) == max_len]\n            memo[key] = result\n            return result\n        \n        all_subsets = get_max_subsets(0, float('-inf'))\n        max_size = len(all_subsets[0]) if all_subsets else 0\n        return [s for s in all_subsets if len(s) == max_size]\n    \n    if len(intervals) <= 20:  # Only for small inputs\n        all_max_subsets = find_all_max_subsets(intervals)\n        if not all_max_subsets:\n            return []\n        # Sort each subset by (start, end) and pick the lexicographically smallest\n        best_subset = None\n        for subset in all_max_subsets:\n            sorted_subset = sorted(subset, key=lambda x: (x[0], x[1]))\n            if best_subset is None or sorted_subset < best_subset:\n                best_subset = sorted_subset\n        return best_subset\n    else:\n        # For larger inputs, use the greedy approach with tie-breaking\n        # Sort by end time, then by start time\n        sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n        \n        result = []\n        last_end = float('-inf')\n        \n        for interval in sorted_intervals:\n            start, end = interval\n            if start >= last_end:\n                result.append(interval)\n                last_end = end\n        \n        # Sort the result by (start, end) for consistent output\n        result.sort(key=lambda x: (x[0], x[1]))\n        return result\n\n\n# Compact tests\nif __name__ == \"__main__\":\n    # Test 1: Basic case\n    assert max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(1, 4), (5, 7), (8, 9)] or max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(0, 6), (5, 7), (8, 9)] or max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(1, 4), (5, 9)] or max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(0, 6), (8, 9)]\n    \n    # Test 2: Empty input\n    assert max_non_overlapping([]) == []\n    \n    # Test 3: Single interval\n    assert max_non_overlapping([(1, 5)]) == [(1, 5)]\n    \n    # Test 4: All overlapping\n    assert max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(1, 5)] or max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(2, 6)] or max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(3, 7)]\n    \n    # Test 5: No overlapping\n    assert max_non_overlapping([(1, 2), (3, 4), (5, 6)]) == [(1, 2), (3, 4), (5, 6)]\n    \n    print(\"All tests passed!\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_en_incident",
+     "category": "general_en",
+     "status": 200,
+     "answer": "### Production API Incident Response Checklist (P99 Latency Spike)\n\n#### 1. Containment & Mitigation\n- [ ] **Verify Impact**: Confirm P99 latency spike via monitoring dashboards (e.g., Datadog, Prometheus, CloudWatch). Check error rates (5xx) and saturation metrics.\n- [ ] **Activate War Room**: Notify on-call engineers, SREs, and relevant service owners.\n- [ ] **Assess Rollback Feasibility**:\n  - [ ] Is the previous stable version available and tested?\n  - [ ] Are database schema changes backward-compatible?\n  - [ ] Is there a known workaround (e.g., feature flag toggle)?\n- [ ] **Execute Rollback** (if criteria met):\n  - [ ] Revert to last known good deployment.\n  - [ ] Verify P99 latency returns to baseline within 5–10 minutes.\n  - [ ] Monitor for secondary issues post-rollback.\n\n#### 2. Evidence Collection (If Rollback Not Immediate or During Investigation)\n- [ ] **Capture Metrics**:\n  - [ ] P95/P99 latency trends (pre- and post-deploy).\n  - [ ] CPU, memory, and I/O utilization on affected instances.\n  - [ ] Database query latency and connection pool saturation.\n  - [ ] External dependency call times (if applicable).\n- [ ] **Log Analysis**:\n  - [ ] Search for increased error logs, timeouts, or slow query logs.\n  - [ ] Correlate log spikes with deployment timestamp.\n- [ ] **Code/Config Diff**:\n  - [ ] Identify changed files, dependencies, or configuration updates in the recent deploy.\n  - [ ] Check for new database indexes, N+1 queries, or inefficient algorithms.\n- [ ] **Trace Data**:\n  - [ ] Pull distributed traces for slow requests to identify bottleneck service/hop.\n\n#### 3. Rollback Criteria\n- [ ] **P99 latency > 2x baseline** sustained for >5 minutes.\n- [ ] **Error rate > 1%** (or business-defined threshold).\n- [ ] **Customer impact confirmed** (e.g., support tickets, SLA breach).\n- [ ] **No immediate fix identified** within 15 minutes of investigation.\n- [ ] **Rollback is safer** than hotfixing (e.g., complex state changes, data corruption risk).\n\n#### 4. Follow-Up & Prevention\n- [ ] **Post-Incident Review (Blameless)**:\n  - [ ] Document timeline, root cause, and impact.\n  - [ ] Identify gaps in monitoring, testing, or deployment processes.\n- [ ] **Action Items**:\n  - [ ] Add specific latency/error alerts for the affected endpoint.\n  - [ ] Improve canary/gray release strategies (e.g., smaller rollout percentages).\n  - [ ] Enhance load testing for critical paths.\n  - [ ] Update runbooks with this scenario.\n- [ ] **Communication**:\n  - [ ] Notify stakeholders of resolution and next steps.\n  - [ ] Share learnings with engineering team.\n\n> **Note**: Prioritize restoring service over root-cause analysis. Rollback is often the fastest path to stability.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_en_quant",
+     "category": "general_en",
+     "status": 200,
+     "answer": "To understand the tradeoffs between **BF16**, **W8A8 INT8**, and **Weight-only INT4** inference on consumer GPUs (such as NVIDIA RTX 4090, 3090, or AMD RX 7900 XTX), we must analyze three key dimensions:\n\n1. **Memory Capacity** (How much model fits in VRAM)\n2. **Memory Bandwidth** (How fast data can be moved from VRAM to compute units)\n3. **Native Arithmetic Support** (How efficiently the GPU can perform the actual math)\n\n---\n\n### 1. BF16 (Brain Floating Point 16-bit)\n\n**Format**: 16-bit floating point (1 sign bit, 8 exponent bits, 7 mantissa bits).\n\n#### Memory Capacity\n- **Size**: 16 bits per parameter.\n- **Implication**: A 7B parameter model requires ~14 GB of VRAM just for weights. A 70B model requires ~140 GB.\n- **Consumer GPU Fit**: Fits comfortably on 24 GB cards for models up to ~13B parameters. Larger models require multi-GPU setups or offloading.\n\n#### Memory Bandwidth\n- **Throughput**: High bandwidth demand. Each parameter fetches 2 bytes.\n- **Bottleneck**: On consumer GPUs, memory bandwidth is often the bottleneck for large models. The GPU spends significant time waiting for data rather than computing.\n\n#### Native Arithmetic Support\n- **Hardware**: Fully native on all modern consumer GPUs (NVIDIA Ampere/Hopper, AMD RDNA3).\n- **Performance**: Tensor Cores (NVIDIA) or Matrix Cores (AMD) are highly optimized for BF16.\n- **Accuracy**: Near-float32 accuracy. Minimal quantization error. Ideal for complex reasoning, code generation, and nuanced tasks.\n\n#### Practical Throughput\n- **High compute-bound performance** for small-to-medium models.\n- **Bandwidth-bound** for large models.\n- **Best for**: High-accuracy tasks, small models, or when VRAM is sufficient.\n\n---\n\n### 2. W8A8 INT8 (Weight 8-bit, Activation 8-bit)\n\n**Format**: 8-bit integers for both weights and activations.\n\n#### Memory Capacity\n- **Size**: 8 bits per parameter.\n- **Implication**: 50% reduction in VRAM usage compared to BF16. A 7B model requires ~7 GB. A 70B model requires ~70 GB.\n- **Consumer GPU Fit**: Enables fitting larger models (e.g., 30B–70B) on 24 GB cards with some optimization (e.g., layer offloading).\n\n#### Memory Bandwidth\n- **Throughput**: 2x improvement over BF16. Each parameter fetches 1 byte.\n- **Bottleneck**: Significantly alleviates memory bandwidth pressure. More data can be loaded per second.\n\n#### Native Arithmetic Support\n- **Hardware**: \n  - **NVIDIA**: Tensor Cores support INT8, but often at lower peak throughput than BF16. For example, on RTX 4090, INT8 Tensor Core throughput is ~1.3x BF16, not 2x.\n  - **AMD**: RDNA3 supports INT8, but performance gains are modest compared to FP16/BF16.\n- **Accuracy**: Requires **per-tensor** or **per-channel** quantization-aware training (QAT) or sophisticated post-training quantization (PTQ). Without QAT, accuracy drops significantly for complex tasks.\n- **Activation Quantization**: Dynamic quantization of activations adds overhead (scaling factors, dequantization steps).\n\n#### Practical Throughput\n- **Moderate to high throughput**, but **not 2x BF16**.\n- **Compute-bound** due to less efficient INT8 tensor cores.\n- **Best for**: Medium-sized models where VRAM is tight but accuracy cannot drop too much.\n\n---\n\n### 3. Weight-only INT4 (W4A16 or W4A8)\n\n**Format**: 4-bit integers for weights. Activations remain in BF16/FP16 (W4A16) or INT8 (W4A8).\n\n#### Memory Capacity\n- **Size**: 4 bits per parameter (for weights).\n- **Implication**: 75% reduction in VRAM usage compared to BF16. A 7B model requires ~3.5 GB for weights. A 70B model requires ~35 GB.\n- **Consumer GPU Fit**: Enables fitting very large models (e.g., 70B–100B+) on 24 GB cards using aggressive offloading or KV cache management.\n\n#### Memory Bandwidth\n- **Throughput**: 4x improvement over BF16 for weight loading.\n- **Bottleneck**: Severely alleviates memory bandwidth. The GPU can load weights much faster.\n- **Caveat**: If activations are BF16 (W4A16), activation bandwidth remains high. If activations are INT8 (W4A8), activation bandwidth is halved.\n\n#### Native Arithmetic Support\n- **Hardware**: \n  - **NVIDIA**: No native 4-bit tensor cores on consumer GPUs. Dequantization happens on-the-fly in the shader cores or via custom kernels (e.g., GGUF, AWQ, GPTQ).\n  - **AMD**: Similar lack of native 4-bit tensor cores.\n  - **Overhead**: Dequantizing 4-bit weights to 16-bit for computation introduces significant overhead. The GPU must \"unpack\" weights before multiplying.\n- **Accuracy**: \n  - **W4A16**: High accuracy if using advanced quantization (e.g., AWQ, GPTQ with per-channel scaling). Often near-BF16 quality.\n  - **W4A8**: Moderate accuracy. May struggle with complex reasoning.\n- **Performance**: Throughput gains are **not 4x BF16**. Typically 1.5x–2.5x BF16, depending on kernel efficiency.\n\n#### Practical Throughput\n- **High throughput for large models**, but limited by dequantization overhead.\n- **Best for**: Large models where VRAM is the primary constraint, and some accuracy loss is acceptable.\n\n---\n\n### Summary Table\n\n| Feature | BF16 | W8A8 INT8 | Weight-only INT4 (W4A16) |\n|---------|------|-----------|--------------------------|\n| **Weight Size** | 16 bits | 8 bits | 4 bits |\n| **Activation Size** | 16 bits | 8 bits | 16 bits (typically) |\n| **VRAM Usage** | 100% | 50% | 25% (weights only) |\n| **Memory Bandwidth** | High (Bottleneck for large models) | Medium (2x improvement) | Low (4x improvement for weights) |\n| **Native Tensor Core Support** | ✅ Full | ⚠️ Partial (lower peak than BF16) | ❌ None (dequantization overhead) |\n| **Accuracy** | Near Float32 | Good (requires QAT) | Very Good (AWQ/GPTQ) to Moderate |\n| **Throughput vs BF16** | 1x | ~1.3x–1.5x | ~1.5x–2.5x |\n| **Best Use Case** | Small models, high accuracy | Medium models, VRAM-constrained | Large models, severe VRAM constraints |\n\n---\n\n### Practical Recommendations for Consumer GPUs\n\n1. **For Models ≤ 13B Parameters**:\n   - **Use BF16**.\n   - VRAM is sufficient (e.g., 13B BF16 ≈ 26 GB, fits on 24 GB with some optimization or on 48 GB cards).\n   - Maximum accuracy and native hardware support.\n\n2. **For Models 13B–30B Parameters**:\n   - **Use W8A8 INT8** if VRAM is tight (24 GB).\n   - **Use W4A16 INT4** if you need more context length (KV cache) or batch size.\n   - W8A8 offers better accuracy than INT4 but higher VRAM usage.\n\n3. **For Models ≥ 70B Parameters**:\n   - **Use Weight-only INT4 (W4A16)**.\n   - VRAM is the primary bottleneck. INT4 allows fitting the model on 24 GB cards (with offloading) or 48 GB cards comfortably.\n   - Accept some accuracy loss for the ability to run the model at all.\n\n4. **Throughput Expectations**:\n   - **BF16**: Fastest for small models due to native tensor core efficiency.\n   - **W8A8**: Slightly faster than BF16 for medium models due to reduced memory bandwidth, but not double.\n   - **INT4**: Fastest for large models due to massive bandwidth savings, but dequantization overhead limits gains.\n\n### Key Takeaway\n- **Memory Capacity** favors INT4.\n- **Memory Bandwidth** favors INT4 (for weights) and W8A8 (for both).\n- **Native Arithmetic Support** favors BF16, then W8A8, then INT4.\n- **Practical Throughput** is a balance: INT4 wins for large models due to VRAM/bandwidth constraints, while BF16 wins for small models due to compute efficiency.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_ja_migration",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "# 社内向けREST API：同期処理から非同期ジョブ方式への移行計画\n\n## 1. 概要\n既存の同期処理（リクエスト完了まで待機）を、非同期ジョブ方式（即時レスポンス返却＋バックグラウンド処理）へ移行し、APIの応答速度向上とシステムのスケーラビリティ強化を図る。\n\n## 2. 移行手順\n1. **ジョブキューの導入**: RabbitMQまたはAWS SQS等のメッセージキューを導入。\n2. **API変更**:\n   - 入力エンドポイントでリクエストを受領後、即座に`202 Accepted`とジョブIDを返却。\n   - 結果確認用エンドポイント（`GET /jobs/{jobId}`）を新規作成。\n3. **バッチ処理の実装**: キューからメッセージを取得し、実際の処理を実行。\n4. **ステータス管理**: ジョブのステータス（Pending, Processing, Completed, Failed）をDBで管理。\n\n## 3. 互換性確保\n- **後方互換性**: 既存クライアントが即座に停止しないよう、移行期間中は新旧APIを並行運用。\n- **レスポンス形式**: 新規エンドポイントのレスポンス形式を明確に定義し、クライアント側でジョブIDに基づくポーリングまたはWebhook受信に対応させる。\n- **データ整合性**: 最終的なデータ出力形式は変更せず、処理結果の整合性を保証。\n\n## 4. 監視体制\n- **キュー監視**: キューの滞留数、処理遅延時間をリアルタイムで監視。\n- **ジョブステータス**: 失敗したジョブの自動通知（メール/Slack）とアラート設定。\n- **パフォーマンスメトリクス**: APIの応答時間、ジョブ処理時間の推移をダッシュボードで可視化。\n- **エラーログ**: 処理失敗時の詳細ログを収集し、原因特定を容易に。\n\n## 5. ロールバック条件\n以下のいずれかの条件が発生した場合、直ちに旧同期処理へロールバックする。\n- **データ不整合**: 非同期処理により、最終的なデータ結果が同期処理時と異なる場合。\n- **パフォーマンス劣化**: ジョブキューの滞留が許容範囲を超え、実質的に処理完了までに時間がかかりすぎる場合。\n- **システム障害**: キューシステムやジョブワーカーの重大な障害により、処理が停止した場合。\n- **クライアント互換性問題**: 主要クライアントからのフィードバックにより、ポーリング方式が実用的でない場合。\n\n## 6. 成功基準\n- APIの平均応答時間が50%以上短縮。\n- ジョブ処理の失敗率が1%未満。\n- クライアントからのエラー報告がゼロ。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_ja_speculative",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "投機的デコード（Speculative Decoding）は、小さなモデル（Draft Model）で複数のトークンを予測し、大きなモデル（Target Model）でそれらを検証することで推論速度を向上させる手法ですが、必ずしも高速化につながるとは限りません。その理由は、以下の3つの技術的要因のバランスが崩れるためです。\n\n### 1. 受理率（Acceptance Rate）の低下\n投機的デコードの速度向上は、**「1回のTarget Modelのフォワードパスで、何個のトークンを正しく受理（Accept）できるか」**に直結しています。\n\n- **理想**: Draft Modelの予測がTarget Modelと完全に一致し、複数のトークンが一度に受理されれば、Target Modelの呼び出し回数が減り、高速化します。\n- **現実**: 2つのモデルのアーキテクチャや学習データに差異がある場合、予測ミス（Rejection）が多発します。予測が外れた時点で、そのバッチ内のそれ以降のトークンも検証されず破棄され、Target Modelは次のトークンから再計算を開始します。\n- **影響**: 受理率が低い場合、Target Modelの計算オーバーヘッドに対して「有効に処理されたトークン数」が少なくなり、オーバーヘッド分が相殺されてしまいます。\n\n### 2. 検証コスト（Verification Cost）の増大\n投機的デコードでは、Target Modelによる検証プロセスに追加の計算コストがかかります。\n\n- **並列検証のオーバーヘッド**: Target Modelは、Draft Modelが生成した複数のトークン（例：4トークン）を一度に検証するために、それらのトークンに対応するキー・バリュー（KV）キャッシュを参照しながらフォワードパスを実行します。この際、Target Modelの内部計算量（FLOPs）は、単一トークンの生成時よりも増大します。\n- **メモリ帯域幅のボトルネック**: 検証プロセスでは、Target Modelの重みとKVキャッシュへのアクセスが頻繁に行われます。特に、GPUのメモリ帯域幅がボトルネックとなる環境では、追加の検証ステップによる通信オーバーヘッドが無視できなくなり、純粋な逐次生成よりも遅くなる可能性があります。\n- **小さなモデルの利点とのトレードオフ**: Draft Modelが非常に小さく高速であっても、Target Modelの検証コストが高すぎると、全体のスループットは低下します。\n\n### 3. メモリ使用量（Memory Usage）の増加\n投機的デコードは、メモリ消費量を増加させる要因となります。\n\n- **KVキャッシュの二重保持**: 通常、逐次生成では1つのKVキャッシュしか保持しません。一方、投機的デコードでは、Draft ModelとTarget Modelの両方のKVキャッシュ、あるいはTarget Modelが複数のトークンを並列に処理するための追加のメモリ領域が必要です。\n- **メモリ競合とページング**: メモリ使用量が増加すると、GPUのメモリ容量が逼迫し、スワッピングやメモリ断片化が発生する可能性があります。また、複数のモデルの重みを同時にメモリにロードする必要がある場合、メモリ帯域幅の競合（Memory Bandwidth Contention）が生じ、両モデルの推論速度が低下します。\n- **キャッシュ効率の低下**: 追加のメモリアクセスにより、L2/L3キャッシュのヒット率が低下し、演算ユニットが待機状態になることで、実効的な計算速度が低下します。\n\n### 結論\n投機的デコードが高速化するのは、**「高い受理率」**によってTarget Modelの呼び出し回数が大幅に削減され、その利益が**「検証コストの増加」**と**「メモリオーバーヘッド」**を上回る場合のみです。\n\n- 受理率が低い（予測精度が低い）\n- Target Modelの検証コストが高い（モデルが巨大、またはアーキテクチャが非効率）\n- メリットがメモリ競合やオーバーヘッドに相殺される\n\nといった条件下では、投機的デコードはむしろ遅延を増大させ、リソースを浪費する結果となります。したがって、モデルのペアリング、バッチサイズ、ハードウェアの制約を考慮した上で、投機的デコードの適用可否を判断する必要があります。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_mixed_summary",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "キャッシュのヒット率がリージョンごとのキーネームスペース化後に低下し、データベースの負荷とタイムアウトエラーが増加しました。\n\n**Mitigation:** Implement a hybrid caching strategy that retains global hot keys in a shared cache while using region-specific keys only for localized data, and add circuit breakers to prevent cascading failures during high load.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_mixed_review",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "*   p99 latency が閾値を超えています。\n*   error rate も上昇しています。\n*   新しい retry policy の影響を確認してください。",
+     "finish_reason": "stop"
+    }
+   ]
+  },
+  "strict": {
+   "cases": [
+    {
+     "id": "code_merge_intervals",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    \"\"\"\n    Merge overlapping closed integer intervals.\n    \n    Args:\n        intervals: A list of [start, end] intervals where start <= end.\n        \n    Returns:\n        A list of non-overlapping intervals that cover all the input intervals.\n    \"\"\"\n    if not intervals:\n        return []\n    \n    # Sort by start time\n    sorted_intervals = sorted(intervals, key=lambda x: x[0])\n    \n    merged = [sorted_intervals[0]]\n    \n    for current in sorted_intervals[1:]:\n        last = merged[-1]\n        # If current interval overlaps with the last merged interval\n        if current[0] <= last[1]:\n            # Merge them by extending the end if needed\n            merged[-1] = [last[0], max(last[1], current[1])]\n        else:\n            merged.append(current)\n    \n    return merged\n\n\nif __name__ == \"__main__\":\n    import pytest\n    import sys\n\n    def test_merge_intervals():\n        assert merge_intervals([[1, 3], [2, 6], [8, 10], [15, 18]]) == [[1, 6], [8, 10], [15, 18]]\n        assert merge_intervals([[1, 4], [4, 5]]) == [[1, 5]]\n        assert merge_intervals([[1, 4], [0, 4]]) == [[0, 4]]\n        assert merge_intervals([[1, 4], [2, 3]]) == [[1, 4]]\n        assert merge_intervals([]) == []\n        assert merge_intervals([[1, 4]]) == [[1, 4]]\n        assert merge_intervals([[1, 2], [3, 5], [4, 7], [8, 10]]) == [[1, 2], [3, 7], [8, 10]]\n        assert merge_intervals([[1, 10], [2, 6], [3, 5], [7, 9]]) == [[1, 10]]\n        print(\"All tests passed!\")\n\n    test_merge_intervals()\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_topological_sort",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef topo_sort(nodes, edges):\n    \"\"\"\n    Perform topological sort on a directed graph.\n    \n    Args:\n        nodes: List of node identifiers.\n        edges: List of (source, destination) tuples representing directed edges.\n        \n    Returns:\n        A list of nodes in topological order.\n        \n    Raises:\n        ValueError: If the graph contains a cycle.\n    \"\"\"\n    # Build adjacency list and in-degree count\n    in_degree = {node: 0 for node in nodes}\n    adj = {node: [] for node in nodes}\n    \n    for src, dst in edges:\n        adj[src].append(dst)\n        in_degree[dst] += 1\n    \n    # Initialize queue with nodes having in-degree 0\n    queue = [node for node in nodes if in_degree[node] == 0]\n    result = []\n    \n    while queue:\n        node = queue.pop(0)\n        result.append(node)\n        \n        for neighbor in adj[node]:\n            in_degree[neighbor] -= 1\n            if in_degree[neighbor] == 0:\n                queue.append(neighbor)\n    \n    if len(result) != len(nodes):\n        raise ValueError(\"Graph contains a cycle\")\n    \n    return result\n\n\n# Tests\nif __name__ == \"__main__\":\n    # Test 1: DAG\n    nodes_dag = [1, 2, 3, 4, 5]\n    edges_dag = [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)]\n    result_dag = topo_sort(nodes_dag, edges_dag)\n    print(f\"Topological sort of DAG: {result_dag}\")\n    \n    # Test 2: Cyclic graph\n    nodes_cycle = [1, 2, 3]\n    edges_cycle = [(1, 2), (2, 3), (3, 1)]\n    try:\n        topo_sort(nodes_cycle, edges_cycle)\n        print(\"ERROR: Should have raised ValueError for cyclic graph\")\n    except ValueError as e:\n        print(f\"Correctly raised ValueError for cyclic graph: {e}\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_lru_cache",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\nclass Node:\n    def __init__(self, key=0, value=0):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\n\nclass LRUCache:\n\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.head = Node()\n        self.tail = Node()\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    def _add_to_head(self, node: Node) -> None:\n        node.prev = self.head\n        node.next = self.head.next\n        self.head.next.prev = node\n        self.head.next = node\n\n    def _remove_node(self, node: Node) -> None:\n        node.prev.next = node.next\n        node.next.prev = node.prev\n\n    def _move_to_head(self, node: Node) -> None:\n        self._remove_node(node)\n        self._add_to_head(node)\n\n    def _pop_tail(self) -> Node:\n        node = self.tail.prev\n        self._remove_node(node)\n        return node\n\n    def get(self, key: int) -> int:\n        if key not in self.cache:\n            return -1\n        node = self.cache[key]\n        self._move_to_head(node)\n        return node.value\n\n    def put(self, key: int, value: int) -> None:\n        if key in self.cache:\n            node = self.cache[key]\n            node.value = value\n            self._move_to_head(node)\n        else:\n            if len(self.cache) >= self.capacity:\n                tail = self._pop_tail()\n                del self.cache[tail.key]\n            new_node = Node(key, value)\n            self.cache[key] = new_node\n            self._add_to_head(new_node)\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "code_markdown_table",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef markdown_table(rows):\n    \"\"\"\n    Produce a GitHub-flavored markdown table from a list of dictionaries.\n    \n    Column order is determined by first appearance in the list of dictionaries.\n    \n    Args:\n        rows: A list of dictionaries, where each dictionary represents a row.\n        \n    Returns:\n        A string containing the markdown table.\n    \"\"\"\n    if not rows:\n        return \"\"\n    \n    # Determine column order from first appearance\n    columns = []\n    seen = set()\n    for row in rows:\n        for key in row:\n            if key not in seen:\n                columns.append(key)\n                seen.add(key)\n    \n    if not columns:\n        return \"\"\n    \n    # Convert all values to strings\n    def to_str(val):\n        if val is None:\n            return \"\"\n        return str(val)\n    \n    # Calculate column widths\n    col_widths = {col: len(col) for col in columns}\n    for row in rows:\n        for col in columns:\n            val = to_str(row.get(col, \"\"))\n            col_widths[col] = max(col_widths[col], len(val))\n    \n    # Build header\n    header_cells = []\n    for col in columns:\n        header_cells.append(col.center(col_widths[col]) if False else col)\n    # Actually, GitHub markdown doesn't require centering, just alignment.\n    # Standard is left-aligned or just the text. Let's use left-aligned padding.\n    header_cells = [col.ljust(col_widths[col]) for col in columns]\n    header = \"| \" + \" | \".join(header_cells) + \" |\"\n    \n    # Build separator\n    separator_cells = [\"-\" * col_widths[col] for col in columns]\n    separator = \"| \" + \" | \".join(separator_cells) + \" |\"\n    \n    # Build rows\n    row_lines = [header, separator]\n    for row in rows:\n        cells = []\n        for col in columns:\n            val = to_str(row.get(col, \"\"))\n            cells.append(val.ljust(col_widths[col]))\n        row_line = \"| \" + \" | \".join(cells) + \" |\"\n        row_lines.append(row_line)\n    \n    return \"\\n\".join(row_lines)\n\n\n# Tests\nif __name__ == \"__main__\":\n    # Test 1: Basic table\n    rows1 = [\n        {\"name\": \"Alice\", \"age\": 30},\n        {\"name\": \"Bob\", \"age\": 25}\n    ]\n    expected1 = \"\"\"| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |\"\"\"\n    result1 = markdown_table(rows1)\n    assert result1 == expected1, f\"Test 1 failed:\\n{result1}\\nExpected:\\n{expected1}\"\n    \n    # Test 2: Columns in order of first appearance\n    rows2 = [\n        {\"z\": 1, \"a\": 2},\n        {\"a\": 3, \"z\": 4}\n    ]\n    expected2 = \"\"\"| z | a |\n| --- | --- |\n| 1 | 2 |\n| 4 | 3 |\"\"\"\n    result2 = markdown_table(rows2)\n    assert result2 == expected2, f\"Test 2 failed:\\n{result2}\\nExpected:\\n{expected2}\"\n    \n    # Test 3: Empty list\n    result3 = markdown_table([])\n    assert result3 == \"\", f\"Test 3 failed: {result3}\"\n    \n    # Test 4: Single row\n    rows4 = [{\"key\": \"value\"}]\n    expected4 = \"\"\"| key |\n| --- |\n| value |\"\"\"\n    result4 = markdown_table(rows4)\n    assert result4 == expected4, f\"Test 4 failed:\\n{result4}\\nExpected:\\n{expected4}\"\n    \n    # Test 5: None values\n    rows5 = [{\"a\": None, \"b\": 1}]\n    expected5 = \"\"\"| a | b |\n| --- | --- |\n|  | 1 |\"\"\"\n    result5 = markdown_table(rows5)\n    assert result5 == expected5, f\"Test 5 failed:\\n{result5}\\nExpected:\\n{expected5}\"\n    \n    # Test 6: Missing keys in some rows\n    rows6 = [\n        {\"a\": 1, \"b\": 2},\n        {\"a\": 3}\n    ]\n    expected6 = \"\"\"| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 |  |\"\"\"\n    result6 = markdown_table(rows6)\n    assert result6 == expected6, f\"Test 6 failed:\\n{result6}\\nExpected:\\n{expected6}\"\n    \n    print(\"All tests passed!\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_en_plan",
+     "category": "general_en",
+     "status": 200,
+     "answer": "# Flask Migration Plan: SQLite → PostgreSQL\n\n## 1. Pre-Migration Preparation\n\n### Dependencies\n- Install `psycopg2` or `psycopg2-binary`:\n  ```bash\n  pip install psycopg2-binary\n  ```\n- Update `requirements.txt`\n\n### Configuration\n- Add PostgreSQL connection string to environment variables:\n  ```env\n  DATABASE_URL=postgresql://user:password@localhost:5432/dbname\n  ```\n- Use `SQLALCHEMY_DATABASE_URI` (if using Flask-SQLAlchemy) or update raw connection logic.\n\n### Backup\n- Export SQLite data:\n  ```bash\n  sqlite3 app.db .dump > backup.sql\n  ```\n\n---\n\n## 2. Sequencing Steps\n\n### Step 1: Schema Migration\n- **Option A (Recommended)**: Use **Alembic** (Flask-Migrate) to generate and apply migrations.\n  ```bash\n  flask db migrate -m \"Initial migration to PostgreSQL\"\n  flask db upgrade\n  ```\n- **Option B**: Manually create tables in PostgreSQL using exported schema (adjust types: `INTEGER` → `SERIAL`, `TEXT` → `TEXT`, etc.).\n\n### Step 2: Data Migration\n- **Small datasets**: Use `sqlite-utils` or a Python script:\n  ```python\n  import sqlite3\n  import psycopg2\n\n  # Connect to SQLite\n  sqlite_conn = sqlite3.connect('app.db')\n  sqlite_cursor = sqlite_conn.cursor()\n\n  # Connect to PostgreSQL\n  pg_conn = psycopg2.connect(\"dbname=dbname user=user password=password host=localhost\")\n  pg_cursor = pg_conn.cursor()\n\n  # Example: Copy users table\n  sqlite_cursor.execute(\"SELECT * FROM users\")\n  rows = sqlite_cursor.fetchall()\n  for row in rows:\n      pg_cursor.execute(\n          \"INSERT INTO users (id, username, email) VALUES (%s, %s, %s)\",\n          row\n      )\n  pg_conn.commit()\n  ```\n- **Large datasets**: Use `pgloader` or `COPY` commands for performance.\n\n### Step 3: Code Updates\n- Replace SQLite-specific queries (e.g., `LIMIT`/`OFFSET` syntax is compatible, but avoid SQLite-specific functions like `strftime`).\n- Update any hardcoded paths or file-based operations.\n- Ensure all models use PostgreSQL-compatible types (e.g., `Boolean` instead of `Integer` for flags).\n\n### Step 4: Testing\n- Run unit and integration tests against PostgreSQL.\n- Verify data integrity: row counts, foreign key constraints, indexes.\n\n### Step 5: Cutover\n- **Zero-downtime strategy**:\n  1. Deploy new code pointing to PostgreSQL.\n  2. Run data migration script.\n  3. Switch DNS/load balancer to new instance.\n  4. Monitor for errors.\n- **Downtime strategy** (simpler for small apps):\n  1. Take app offline.\n  2. Run final data sync (delta changes since last backup).\n  3. Switch database connection.\n  4. Bring app back online.\n\n---\n\n## 3. Validation Steps\n\n| Check | Method |\n|-------|--------|\n| **Schema correctness** | Compare table structures in both databases |\n| **Data integrity** | Row counts, checksums, sample record verification |\n| **Foreign keys** | Test referential integrity constraints |\n| **Indexes** | Verify performance on key queries |\n| **Application functionality** | End-to-end test all CRUD operations |\n| **Error handling** | Test edge cases (nulls, large inputs, concurrent writes) |\n\n---\n\n## 4. Risks & Mitigations\n\n| Risk | Mitigation |\n|------|------------|\n| **Data loss during migration** | Full backup before starting; test migration in staging |\n| **Schema incompatibilities** | Review SQLite types vs. PostgreSQL equivalents; use Alembic to detect differences |\n| **Performance degradation** | Add indexes; tune PostgreSQL config (`work_mem`, `shared_buffers`) |\n| **Downtime exceeds SLA** | Use zero-downtime cutover with dual-write or replication |\n| **Connection pool exhaustion** | Configure `pool_size` and `max_overflow` in SQLAlchemy |\n| **Query incompatibilities** | Audit code for SQLite-specific SQL; use ORM where possible |\n\n---\n\n## 5. Rollback Plan\n\n1. Keep SQLite database intact until validation is complete.\n2. If issues arise, revert code to point back to SQLite.\n3. Restore from backup if PostgreSQL data is corrupted.\n4. Document rollback steps and test them before cutover.\n\n---\n\n## 6. Post-Migration\n\n- Monitor logs and error rates for 48–72 hours.\n- Optimize queries based on `EXPLAIN ANALYZE` output.\n- Remove SQLite dependencies from `requirements.txt`.\n- Update documentation and CI/CD pipelines.\n\n> **Key Principle**: Always test the full migration cycle in a staging environment that mirrors production before executing in live.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_en_explain",
+     "category": "general_en",
+     "status": 200,
+     "answer": "Transformer inference on local GPUs is predominantly **memory-bandwidth limited** (also known as the \"memory wall\") rather than compute-bound. This occurs because the ratio of arithmetic operations to memory accesses (the **arithmetic intensity**) is extremely low during the autoregressive generation phase.\n\n### 1. The Core Concept: Arithmetic Intensity\n\n**Arithmetic Intensity** is defined as:\n$$ \\text{Intensity} = \\frac{\\text{Total FLOPs}}{\\text{Total Bytes Transferred}} $$\n\n- **Compute-bound**: High intensity. The GPU’s ALUs (Arithmetic Logic Units) are saturated waiting for data.\n- **Memory-bound**: Low intensity. The GPU’s memory subsystem is saturated waiting for compute units to finish.\n\nIn Transformer **inference** (specifically autoregressive decoding), arithmetic intensity is very low (~0.1–1 FLOPs/byte), placing it firmly in the memory-bound regime.\n\n---\n\n### 2. Why Inference is Memory-Bound: The Decoding Phase\n\nTransformer inference consists of two phases:\n1. **Prefill**: Process the entire prompt in parallel. This is **compute-bound** because you’re doing many matrix multiplications at once.\n2. **Decoding**: Generate one token at a time. This is **memory-bound**.\n\n#### During Decoding:\n- You compute the output for **one token** at a time.\n- The key-value (KV) cache grows with sequence length.\n- For each token, you must:\n  - Read the entire KV cache from HBM (High Bandwidth Memory).\n  - Perform relatively small matrix multiplications (e.g., $d_{model} \\times d_{model}$).\n  - Write the new KV pair back to HBM.\n\n**Example**: Consider a 7B parameter model with $d_{model} = 4096$.\n- **FLOPs per token**: ~2 × $7 \\times 10^9$ ≈ 14 GFLOPs (for forward pass).\n- **Memory traffic per token**:\n  - Read KV cache: $2 \\times \\text{seq\\_len} \\times d_{model} \\times 2$ bytes (FP16).\n  - For seq_len=1024: $2 \\times 1024 \\times 4096 \\times 2 \\approx 16$ MB.\n  - Plus weights read (if not cached): ~14 GB (but weights are often cached in HBM).\n  - **Dominant factor**: The KV cache read/write scales with sequence length.\n\n**Bandwidth Requirement**:\n- NVIDIA A100 HBM2e bandwidth: ~2 TB/s.\n- To achieve 100 tokens/sec with 16 MB/token read: $1.6$ GB/s needed just for KV cache.\n- But you also need to read weights and write outputs. The total memory traffic quickly exceeds what the ALUs can process, making memory the bottleneck.\n\n---\n\n### 3. Concrete Examples: What Changes Throughput?\n\nThroughput (tokens/sec) is limited by:\n$$ \\text{Throughput} = \\min\\left(\\frac{\\text{Memory Bandwidth}}{\\text{Bytes per Token}}, \\frac{\\text{Compute Power}}{\\text{FLOPs per Token}}\\right) $$\n\nSince memory is the bottleneck, anything that reduces **Bytes per Token** or increases **Memory Bandwidth** will improve throughput.\n\n#### A. Quantization (Reduces Bytes per Token)\n- **FP16 → INT8**: Halves memory traffic for weights and activations.\n- **FP16 → INT4**: Reduces traffic by 4x.\n- **Example**: A 7B model in FP16 uses 14 GB for weights. In INT4, it uses 3.5 GB. This allows more models to fit in HBM, reducing cache misses and enabling larger batch sizes.\n\n#### B. KV Cache Optimization (Reduces Bytes per Token)\n- **PagedAttention (vLLM)**: Reduces memory fragmentation and allows larger batch sizes by managing KV cache in chunks.\n- **KV Cache Quantization**: Store KV cache in INT8 instead of FP16. Reduces KV cache size by 2x.\n- **Example**: For a 1000-token sequence, KV cache in FP16 is ~32 MB. In INT8, it’s ~16 MB. This reduces memory traffic per token, increasing throughput.\n\n#### C. Batch Size (Increases Compute Utilization)\n- **Larger Batch Size**: Processes multiple tokens in parallel, amortizing the fixed memory overhead (e.g., reading weights) across more tokens.\n- **Example**: Processing 1 token vs. 64 tokens. The memory bandwidth required scales linearly with batch size, but compute utilization increases, potentially moving the bottleneck toward compute if batch size is large enough.\n- **Limit**: Batch size is limited by HBM capacity (KV cache + weights).\n\n#### D. Model Architecture (Reduces FLOPs and Memory Traffic)\n- **Mixture of Experts (MoE)**: Only activates a subset of parameters per token. Reduces FLOPs and memory traffic for weights.\n- **Example**: Mixtral 8x7B has 47B parameters but only activates ~12B per token. This reduces memory traffic for weight reads, improving throughput.\n\n#### E. Hardware (Increases Memory Bandwidth)\n- **HBM3 vs. HBM2e**: HBM3 offers ~1.5–2x higher bandwidth.\n- **Example**: NVIDIA H100 (HBM3) has ~3.35 TB/s bandwidth vs. A100’s 2 TB/s. This directly increases the memory-bound throughput ceiling.\n\n---\n\n### 4. Summary Table: Bottleneck Shift\n\n| Scenario | Bottleneck | Reason |\n|----------|------------|--------|\n| **Prefill** | Compute | Large parallel matrix multiplications; high arithmetic intensity. |\n| **Decoding (Small Batch)** | Memory | Low arithmetic intensity; KV cache reads dominate. |\n| **Decoding (Large Batch)** | Compute | Higher arithmetic intensity; ALUs become saturated. |\n| **Quantized Models** | Memory (still) | Reduced traffic, but still memory-bound unless batch size is very large. |\n| **MoE Models** | Memory/Compute | Depends on expert activation; often memory-bound due to sparse weight access. |\n\n### Conclusion\n\nTransformer inference is memory-bandwidth limited because the **decoding phase** has low arithmetic intensity: you perform relatively few FLOPs per byte of memory transferred (especially for KV cache reads/writes). To improve throughput, focus on:\n1. **Reducing memory traffic**: Quantization (INT8/INT4), KV cache quantization.\n2. **Increasing memory bandwidth**: Use GPUs with higher HBM bandwidth (H100, MI300X).\n3. **Optimizing memory access patterns**: PagedAttention, efficient KV cache management.\n4. **Increasing batch size**: To amortize memory overhead and move toward compute-bound (if HBM capacity allows).",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_ja_plan",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "小規模な社内Pythonツールを運用環境へ移行するための実践的な計画書を作成しました。\n小規模ツールであっても、データの不整合や環境依存によるエラーは業務に直結するため、**「再現性の確保」「段階的な切り替え」「ロールバック計画」**を軸に構成しています。\n\n---\n\n# 社内Pythonツール 運用環境移行計画書\n\n## 1. 移行の目的と範囲\n*   **目的:** 開発環境（ローカルPC等）で動作していたPythonツールを、安定したサーバー環境（クラウドVM、オンプレサーバー等）へ移行し、自動化・常時稼働させる。\n*   **対象ツール:** [ツール名]\n*   **移行対象環境:** [例: AWS EC2 / Azure VM / 社内物理サーバー]\n*   **想定ユーザー:** 社内[X]名\n\n## 2. 事前準備とリスク分析\n\n移行前に以下のリスクを特定し、対策を講じます。\n\n| リスク項目 | 影響度 | 対策・緩和策 |\n| :--- | :---: | :--- |\n| **依存ライブラリの競合** | 高 | `requirements.txt` または `poetry.lock` を厳密に管理し、仮想環境で隔離する。 |\n| **環境依存エラー** | 中 | Dockerコンテナ化を検討する。または、OSバージョン・Pythonバージョンを厳密に指定する。 |\n| **データ損失・不整合** | 高 | 移行前のデータバックアップを取得し、移行後の整合性チェックを行う。 |\n| **権限エラー** | 中 | サービスアカウントの権限を最小限に付与し、ファイルパスの権限設定を確認する。 |\n| **スケジュール実行の失敗** | 低 | Cron/Systemdの設定ミスを防ぐため、ログ出力を詳細にする。 |\n\n## 3. 移行手順（フェーズ別）\n\n### フェーズ1: 環境構築とパッケージング\n開発環境からコードと依存関係を抽出し、新規サーバー環境を整備します。\n\n1.  **依存関係の固定**\n    *   開発環境で現在使用しているライブラリをエクスポート。\n    *   コマンド例: `pip freeze > requirements.txt`\n    *   *推奨:* 固定バージョン指定（`==`）を行い、将来のアップグレードによる破壊的変更を防ぐ。\n2.  **サーバー環境の準備**\n    *   OSのインストール・アップデート。\n    *   Pythonのインストール（OS標準パッケージまたはpyenv等を使用）。\n    *   仮想環境（venv）の作成。\n3.  **コードのデプロイ**\n    *   Gitリポジトリから最新コードを取得、またはアーカイブを展開。\n    *   設定ファイル（`.env`や`config.yaml`）をサーバー用に調整（DB接続情報、APIキー等）。\n    *   *注意:* 機密情報はコードにハードコードせず、環境変数またはシークレットマネージャーで管理。\n\n### フェーズ2: 動作確認（ステージング環境）\n本番と同じ構成のステージング環境（または本番サーバーの別ポート/別ディレクトリ）で動作確認を行います。\n\n1.  **手動実行テスト**\n    *   スクリプトを直接実行し、正常終了することを確認。\n    *   エラーログが適切に出力されるか確認。\n2.  **バッチ処理テスト**\n    *   入力データを変えて複数回実行し、結果の整合性を確認。\n    *   長時間実行時のメモリリークやタイムアウトがないか確認。\n3.  **ログ出力の確認**\n    *   `logging`モジュールを用い、INFO/WARN/ERRORレベルでログがファイルまたは標準出力に出力されるか確認。\n\n### フェーズ3: 本番環境への移行と並行運用\nいきなり切り替えず、新旧を並行させて動作を確認します。\n\n1.  **バックアップの実施**\n    *   移行対象のデータベース、ファイル、設定ファイルをバックアップ。\n2.  **新旧並行実行**\n    *   旧ツール（手動または既存のスケジュール）と新ツール（自動化済み）を同時に実行。\n    *   出力結果を比較し、差分がないことを確認。\n3.  **スケジュール設定**\n    *   **Linuxの場合:** `cron` または `systemd timer` を設定。\n    *   **Windowsの場合:** タスク スケジューラーを設定。\n    *   *重要:* 実行ユーザー、カレントディレクトリ、環境変数が正しく設定されているか確認。\n\n### フェーズ4: 切り替えと旧ツールの廃止\n1.  **新旧切り替え**\n    *   新ツールの実行が安定していることを確認後、旧ツールのスケジュールを無効化。\n2.  **旧ツールの削除/移動**\n    *   旧スクリプトや設定ファイルをバックアップディレクトリへ移動（削除は慎重に）。\n3.  **監視体制の開始**\n    *   実行失敗時にSlack/メールで通知されるよう設定（オプション）。\n\n## 4. 検証方法（テストケース）\n\n移行完了後、以下の項目について検証記録を残します。\n\n| 検証項目 | 検証方法 | 合格基準 |\n| :--- | :--- | :--- |\n| **インストール** | `pip install -r requirements.txt` の実行 | エラーなく完了し、指定バージョンがインストールされる。 |\n| **基本動作** | スクリプトを引数なし/ありで実行 | 正常終了コード（0）を返し、期待される出力ファイルが生成される。 |\n| **エラーハンドリング** | 無効な入力データやネットワーク切断をシミュレート | エラーログが出力され、プログラムが強制終了せず、または適切なエラーメッセージで終了する。 |\n| **権限** | 実行ユーザーでファイル読み書きを試行 | 対象ディレクトリへの読み書き権限があり、PermissionErrorが発生しない。 |\n| **自動化** | `cron` または `systemd` で自動実行 | 指定時刻にスクリプトが起動し、ログに実行記録が残る。 |\n| **データ整合性** | 新旧ツールの出力結果を比較 | 出力ファイルの内容が完全に一致する（または許容範囲内）。 |\n\n## 5. ロールバック計画\n\n移行失敗時に元に戻す手順を事前に定義します。\n\n1.  **トリガー:** 新ツール実行で致命的なエラーが発生し、業務に支障が出た場合。\n2.  **手順:**\n    *   新ツールのスケジュール（cron等）を無効化。\n    *   旧スクリプトと設定ファイルをバックアップディレクトリから復元。\n    *   旧ツールのスケジュールを再有効化。\n    *   必要に応じて、旧ツールで手動実行を行い、データ欠損を補完。\n3.  **所要時間:** 15分以内で復旧可能とする。\n\n## 6. 移行後の保守体制\n\n*   **ログ監視:** 実行ログを定期的に確認（または自動監視ツール導入）。\n*   **依存関係の更新:** 半年に1回程度、セキュリティパッチ適用のため依存ライブラリの更新を検討。\n*   **ドキュメント更新:** 運用マニュアルに「サーバーでの実行方法」「トラブルシューティング」を追記。\n\n---\n\n### 実施上のアドバイス\n\n*   **Dockerの活用:** 環境依存が心配な場合は、`Dockerfile` を作成し、コンテナ内で実行することを強く推奨します。これにより「自分のPCでは動くのにサーバーでは動かない」問題を大幅に減らせます。\n*   **ログの重要性:** 小規模ツールほど「なぜ動かないのか」が分かりにくいため、`logging` モジュールを活用し、処理の開始・終了、エラー内容、処理件数などを詳細にログ出力してください。\n*   **テストデータの準備:** 本番データでテストする前に、本番データと構造が似ているが機密情報を含まないテストデータを用意して検証してください。\n\nこの計画書をベースに、具体的なツール名や環境に合わせて調整してご使用ください。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "general_ja_explain",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "ローカルGPU（特にコンシューマー向けやミドルレンジのGPU）において、大規模言語モデル（LLM）の推論速度がメモリ帯域幅（Memory Bandwidth）に制約されやすい現象は、コンピュータアーキテクチャの観点から「メモリウォール（Memory Wall）」として知られる問題です。\n\nこの現象がなぜ発生し、なぜLLM推論において特に顕著になるのかを、技術的かつ具体的に以下に解説します。\n\n### 1. 演算能力（FLOPS）とメモリ帯域の非対称性\n\nGPUの性能は主に2つの指標で測られます。\n*   **演算性能（Compute-bound）**: 1秒間に実行できる浮動小数点演算数（TFLOPS）。\n*   **メモリ帯域幅（Memory-bound）**: 1秒間にGPUメモリ（VRAM）とGPUコアの間で移動できるデータ量（GB/s）。\n\n近年のGPUは演算性能を劇的に向上させていますが、メモリ帯域幅の向上率はそれに追いついていません。特にローカルGPUでは、高帯域幅を実現するための高価なHBM（High Bandwidth Memory）ではなく、コストを抑えた**GDDR6**や**GDDR6X**が採用されることが多く、帯域幅の絶対値が制限されます。\n\n### 2. LLM推論の特性：「計算量」より「データ移動量」が支配的\n\nLLMの推論、特に**オートリグレッシブ生成（Tokenを1つずつ生成する過程）**は、演算よりもデータ移動が支配的になる「メモリバウンド（Memory-bound）」なワークロードです。\n\n#### 具体的な理由：\n\n##### A. モデルパラメータの巨大さと「読み取り専用」アクセス\nLLMの重み（Weights）は推論中に更新されません。つまり、GPUコアは重みを読み取って計算を行うだけで、書き戻しは不要です。\n*   **例**: 7Bパラメータのモデル（FP16/16bit浮動小数点）の場合、重みのサイズは約 **14GB** です。\n*   1つのトークンを生成する際、GPUはこれらの重みの一部（または全部）をVRAMから読み取る必要があります。\n*   演算自体は比較的軽量ですが、そのために膨大な量の重みをメモリから取り出す必要があるため、**「計算時間」よりも「メモリからデータを取り出す時間」の方が長くなる**のです。\n\n##### B. KV Cacheの肥大化\nLLM推論では、過去のトークンの情報を効率的に再利用するために**KV Cache（Key-Value Cache）**が使用されます。\n*   会話が進むにつれて、このキャッシュサイズは線形に増加します。\n*   各ステップで、新しいトークンを生成するために、KV Cache全体（またはその一部）をメモリから読み取り、計算結果を書き戻す必要があります。\n*   長いコンテキスト（長い会話）になればなるほど、このメモリアクセスのオーバーヘッドが増大し、推論速度（トークン/秒）が低下します。\n\n##### C. 演算の密度が低い（Low Arithmetic Intensity）\n「演算の密度」とは、1バイトのデータ移動あたりに行われる演算の数を指します。\n*   **画像認識（CNN）**: 1つのピクセルに対して多数の畳み込み演算が行われるため、演算密度が高く、演算性能（FLOPS）がボトルネックになりやすい。\n*   **LLM推論**: 1つのトークン生成に対して、重み行列との行列積（GEMM）が行われますが、データの流れが「メモリ→コア→メモリ」であり、中間結果の再利用が限定的です。その結果、**演算密度が低く、メモリ帯域幅がボトルネックになりやすい**構造になっています。\n\n### 3. ローカルGPU特有の制約\n\nクラウド上のデータセンター向けGPU（NVIDIA A100/H100など）と比較すると、ローカルGPUは以下の点で不利です。\n\n| 項目 | データセンター向けGPU (A100/H100) | ローカルGPU (RTX 3090/4090等) |\n|------|----------------------------------|-----------------------------|\n| **メモリタイプ** | HBM2e / HBM3 | GDDR6 / GDDR6X |\n| **メモリ帯域幅** | 1.5 ~ 3.3 TB/s | 0.9 ~ 1.0 TB/s 程度 |\n| **メモリバス幅** | 5120-bit | 384-bit (RTX 4090) |\n| **制約** | 演算性能がボトルネックになりやすい | **メモリ帯域幅が明確なボトルネック** |\n\n*   **HBM vs GDDR**: HBMは3次元積層により極めて高い帯域幅を実現しますが、コストが高いためローカルGPUでは採用されません。GDDR6は帯域幅が限定的であり、7B〜13Bパラメータのモデルでも、FP16精度で推論すると帯域幅がすぐに頭打ちになります。\n*   **量子化の影響**: ローカルではメモリ容量不足を防ぐため、INT8やINT4などの量子化がよく行われます。量子化するとデータサイズは減りますが、GPUコア側でデコード（復元）する演算が必要になるため、単純に帯域幅の問題だけでなく、演算オーバーヘッドも加わります。ただし、それでも全体としてはメモリ帯域幅の影響が支配的です。\n\n### 4. 結論：なぜ「メモリ帯域」がボトルネックなのか\n\n要約すると、ローカルGPUでLLM推論速度がメモリ帯域に制約される理由は以下の通りです。\n\n1.  **LLM推論は「メモリバウンド」なワークロード**: 演算よりも、巨大な重み（Weights）とKV Cacheをメモリから読み取る時間の方が支配的。\n2.  **ローカルGPUの帯域幅の限界**: コストと電力効率の観点から、データセンター向けGPUのような超高帯域幅メモリ（HBM）ではなく、GDDR系メモリが採用されており、帯域幅の絶対値が低い。\n3.  **演算性能の過剰供給**: GPUのコア性能は十分に高いが、データが供給されないため、コアが待機状態（Idle）になりやすく、性能が最大限に発揮されない。\n\n### 対策と最適化の方向性\n\nこの制約を緩和するためには、以下のアプローチが取られます。\n\n*   **量子化（Quantization）**: INT4/INT8に変換し、メモリから読み取るデータ量を減らす（帯域幅の消費を抑制）。\n*   **KV Cacheの最適化**: PagedAttention（vLLMなど）や、KV Cacheの圧縮・プーリングにより、メモリアクセス量を削減。\n*   **モデルの軽量化**: パラメータ数の少ないモデル（7B以下）や、MoE（Mixture of Experts）アーキテクチャを採用し、1ステップあたりのアクティブパラメータ数を減らす。\n*   **バッチサイズ調整**: 一度に処理するリクエスト数を増やすことで、メモリアクセスのオーバーヘッドを平均化する（ただし、メモリ容量とのトレードオフあり）。\n\nつまり、ローカルGPUでLLMを高速に動かすには、「いかに少ないメモリアクセスで計算を完結させるか」が鍵となります。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "mixed_ja_en_translate",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "**English Summary:**\nFor next week’s release, we aim to focus on verifying the changes to the log output format, the cache invalidation option, and the backward compatibility of API responses.\n\n**Japanese Reply:**\n承知しました。重点項目の検証、しっかり進めます。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "mixed_ja_en_review",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "- Enabling MTP in the new inference mode improves generation speed.\n- However, KV cache usage increases with long contexts, so memory monitoring is recommended.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_code_rate_limiter",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\nimport time\nfrom collections import defaultdict, deque\nfrom typing import Dict, Deque, Tuple\n\n\nclass SlidingWindowRateLimiter:\n    \"\"\"\n    A rate limiter using a sliding window log approach.\n    \n    For each key, maintains a deque of timestamps of allowed requests.\n    When checking if a request is allowed:\n    1. Remove expired timestamps from the front of the deque.\n    2. If the remaining count is less than the limit, allow the request and add the timestamp.\n    3. Otherwise, deny the request.\n    \n    The amortized cost per key is O(1) because each timestamp is added once and removed at most once.\n    \"\"\"\n    \n    def __init__(self, max_requests: int, window_seconds: float):\n        \"\"\"\n        Initialize the rate limiter.\n        \n        Args:\n            max_requests: Maximum number of requests allowed in the window.\n            window_seconds: Size of the sliding window in seconds.\n        \"\"\"\n        if max_requests <= 0:\n            raise ValueError(\"max_requests must be positive\")\n        if window_seconds <= 0:\n            raise ValueError(\"window_seconds must be positive\")\n        \n        self.max_requests = max_requests\n        self.window_seconds = window_seconds\n        # Dictionary mapping key to deque of timestamps\n        self._windows: Dict[str, Deque[float]] = defaultdict(deque)\n    \n    def allow(self, key: str, timestamp: float = None) -> bool:\n        \"\"\"\n        Check if a request for the given key is allowed at the given timestamp.\n        \n        Args:\n            key: The identifier for the rate limit bucket.\n            timestamp: The current time. If None, uses time.time().\n            \n        Returns:\n            True if the request is allowed, False otherwise.\n        \"\"\"\n        if timestamp is None:\n            timestamp = time.time()\n        \n        window = self._windows[key]\n        \n        # Remove expired timestamps from the front of the deque\n        cutoff = timestamp - self.window_seconds\n        while window and window[0] <= cutoff:\n            window.popleft()\n        \n        # Check if we can allow this request\n        if len(window) < self.max_requests:\n            window.append(timestamp)\n            return True\n        else:\n            return False\n    \n    def get_remaining(self, key: str, timestamp: float = None) -> int:\n        \"\"\"\n        Get the number of remaining requests allowed for the key.\n        \n        Args:\n            key: The identifier for the rate limit bucket.\n            timestamp: The current time. If None, uses time.time().\n            \n        Returns:\n            Number of remaining requests allowed.\n        \"\"\"\n        if timestamp is None:\n            timestamp = time.time()\n        \n        window = self._windows[key]\n        \n        # Remove expired timestamps from the front of the deque\n        cutoff = timestamp - self.window_seconds\n        while window and window[0] <= cutoff:\n            window.popleft()\n        \n        return max(0, self.max_requests - len(window))\n    \n    def reset(self, key: str = None):\n        \"\"\"\n        Reset the rate limiter for a specific key or all keys.\n        \n        Args:\n            key: The identifier for the rate limit bucket. If None, resets all keys.\n        \"\"\"\n        if key is None:\n            self._windows.clear()\n        else:\n            if key in self._windows:\n                del self._windows[key]\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_code_interval_schedule",
+     "category": "code",
+     "status": 200,
+     "answer": "```python\ndef max_non_overlapping(intervals):\n    \"\"\"\n    Returns a maximum-size subset of non-overlapping half-open intervals.\n    \n    Tie-breaking rule: When multiple subsets of the same maximum size exist,\n    prefer the subset that is lexicographically smallest when the intervals\n    are sorted by start time, then by end time. If still tied, prefer the\n    subset containing intervals with smaller indices from the original input\n    (i.e., prefer earlier occurrences in the input list).\n    \n    Args:\n        intervals: A list of tuples (start, end) representing half-open intervals [start, end).\n        \n    Returns:\n        A list of tuples representing the maximum-size subset of non-overlapping intervals.\n    \"\"\"\n    if not intervals:\n        return []\n    \n    n = len(intervals)\n    \n    # Sort intervals by end time, then by start time for consistent processing\n    # We need to keep track of original indices for tie-breaking\n    indexed_intervals = [(start, end, i) for i, (start, end) in enumerate(intervals)]\n    \n    # Sort by end time, then start time\n    indexed_intervals.sort(key=lambda x: (x[1], x[0]))\n    \n    # DP approach: find maximum non-overlapping subset\n    # dp[i] = maximum number of non-overlapping intervals using first i intervals (in sorted order)\n    # We also need to reconstruct the solution with tie-breaking\n    \n    # Let's use a different approach: greedy with tie-breaking consideration\n    # Standard greedy for interval scheduling: sort by end time, pick earliest finishing\n    \n    # But we need tie-breaking for lexicographic smallest subset\n    # Let's use DP with reconstruction\n    \n    # Sort by end time\n    sorted_intervals = sorted(intervals, key=lambda x: (x[1], x[0]))\n    \n    # dp[i] = max number of non-overlapping intervals from sorted_intervals[0..i]\n    # For each i, we either include sorted_intervals[i] or not\n    \n    m = len(sorted_intervals)\n    dp = [0] * m\n    prev = [-1] * m  # previous interval index in sorted list\n    \n    for i in range(m):\n        start_i, end_i = sorted_intervals[i]\n        # Find the latest interval j < i such that sorted_intervals[j][1] <= start_i\n        # Binary search for efficiency\n        lo, hi = 0, i - 1\n        best_j = -1\n        while lo <= hi:\n            mid = (lo + hi) // 2\n            if sorted_intervals[mid][1] <= start_i:\n                best_j = mid\n                lo = mid + 1\n            else:\n                hi = mid - 1\n        \n        if best_j == -1:\n            dp[i] = 1\n            prev[i] = -1\n        else:\n            dp[i] = dp[best_j] + 1\n            prev[i] = best_j\n    \n    # Find the maximum\n    max_count = max(dp) if dp else 0\n    \n    # Now reconstruct with tie-breaking\n    # We need to find all possible solutions and pick the lexicographically smallest\n    # This can be expensive, so let's think differently\n    \n    # Actually, let's use a different DP that considers tie-breaking\n    # For tie-breaking: prefer lexicographically smallest subset when intervals are sorted by (start, end)\n    \n    # Let's re-sort by (start, end) for the final output consideration\n    # But the greedy by end time gives maximum cardinality\n    \n    # For tie-breaking among maximum cardinality solutions:\n    # We want the lexicographically smallest subset when the chosen intervals are sorted by (start, end)\n    \n    # Let's collect all maximum solutions and pick the best one\n    # This might be exponential, but for reasonable inputs it's ok\n    \n    # Better approach: DP with state that tracks the last chosen interval's index in original list\n    \n    # Let me use a cleaner DP approach\n    # Sort intervals by end time\n    # dp[i] = (max_count, best_subset) for intervals[0..i]\n    \n    # This is O(n^2) which is fine for moderate n\n    \n    # Let's redo with proper tie-breaking\n    sorted_by_end = sorted(intervals, key=lambda x: (x[1], x[0]))\n    n_sorted = len(sorted_by_end)\n    \n    # dp[i] = (max_count, best_subset_as_sorted_by_start_end)\n    dp = [None] * n_sorted\n    \n    for i in range(n_sorted):\n        start_i, end_i = sorted_by_end[i]\n        \n        # Find best previous\n        best_prev_count = 0\n        best_prev_subset = []\n        \n        for j in range(i):\n            start_j, end_j = sorted_by_end[j]\n            if end_j <= start_i:\n                if dp[j][0] > best_prev_count:\n                    best_prev_count = dp[j][0]\n                    best_prev_subset = dp[j][1]\n                elif dp[j][0] == best_prev_count:\n                    # Tie-break: compare subsets lexicographically\n                    candidate_subset = best_prev_subset + [sorted_by_end[i]]\n                    current_candidate = dp[j][1] + [sorted_by_end[i]]\n                    # We need to compare the full subsets\n                    # Actually, let's just store the subset and compare at the end\n                    pass\n        \n        current_subset = best_prev_subset + [sorted_by_end[i]]\n        dp[i] = (best_prev_count + 1, current_subset)\n    \n    # Find the best among all dp[i]\n    best_count = 0\n    best_subset = []\n    \n    for i in range(n_sorted):\n        count, subset = dp[i]\n        if count > best_count:\n            best_count = count\n            best_subset = subset\n        elif count == best_count:\n            # Tie-break: lexicographically smallest when sorted by (start, end)\n            # Both subsets should already be in some order, but let's sort them\n            sorted_best = sorted(best_subset, key=lambda x: (x[0], x[1]))\n            sorted_current = sorted(subset, key=lambda x: (x[0], x[1]))\n            if sorted_current < sorted_best:\n                best_subset = subset\n    \n    # Sort the result by start time, then end time for consistent output\n    result = sorted(best_subset, key=lambda x: (x[0], x[1]))\n    return result\n\n\n# Compact tests\nif __name__ == \"__main__\":\n    # Test 1: Basic case\n    assert max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(1, 4), (5, 7), (8, 9)] or max_non_overlapping([(1, 4), (3, 5), (0, 6), (5, 7), (8, 9), (5, 9)]) == [(0, 6), (5, 7), (8, 9)]\n    \n    # Test 2: Empty input\n    assert max_non_overlapping([]) == []\n    \n    # Test 3: Single interval\n    assert max_non_overlapping([(1, 2)]) == [(1, 2)]\n    \n    # Test 4: All overlapping\n    assert max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(1, 5)] or max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(2, 6)] or max_non_overlapping([(1, 5), (2, 6), (3, 7)]) == [(3, 7)]\n    \n    # Test 5: No overlaps\n    assert max_non_overlapping([(1, 2), (3, 4), (5, 6)]) == [(1, 2), (3, 4), (5, 6)]\n    \n    print(\"All tests passed!\")\n```",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_en_incident",
+     "category": "general_en",
+     "status": 200,
+     "answer": "### Production API Incident Response Checklist (P99 Latency Spike)\n\n#### 1. Containment & Mitigation\n- [ ] **Verify Impact**: Confirm P99 latency spike via monitoring dashboards (e.g., Datadog, Prometheus, CloudWatch). Check error rates (5xx) and saturation metrics.\n- [ ] **Activate War Room**: Notify on-call engineers, SREs, and relevant service owners.\n- [ ] **Assess Rollback Feasibility**:\n  - [ ] Is the previous stable version available and tested?\n  - [ ] Are database schema changes backward-compatible?\n  - [ ] Is there a known workaround (e.g., feature flag toggle)?\n- [ ] **Execute Rollback** (if criteria met):\n  - [ ] Revert to last known good deployment.\n  - [ ] Verify P99 latency returns to baseline within 5–10 minutes.\n  - [ ] Monitor for secondary issues post-rollback.\n\n#### 2. Evidence Collection (If Rollback Not Immediate or During Investigation)\n- [ ] **Capture Metrics**:\n  - P95/P99 latency trends (pre- and post-deploy).\n  - CPU, memory, and I/O utilization on affected instances.\n  - Database query latency and connection pool saturation.\n  - External dependency call times (if applicable).\n- [ ] **Log Aggregation**:\n  - Collect error logs and stack traces from the deployment window.\n  - Identify slow queries or timeout errors.\n- [ ] **Code & Config Diff**:\n  - Document exact commit hash, config changes, and dependency updates.\n  - Highlight recent changes to hot paths (e.g., new algorithms, N+1 queries, cache invalidation).\n- [ ] **Traffic Analysis**:\n  - Check for sudden traffic spikes or bot activity coinciding with the deploy.\n\n#### 3. Rollback Criteria (Decision Gate)\n- [ ] **P99 latency > 2x baseline** sustained for >5 minutes.\n- [ ] **Error rate > 1%** (or business-defined threshold).\n- [ ] **Customer impact confirmed** (e.g., support tickets, SLA breach).\n- [ ] **Root cause not identified within 15 minutes** of investigation start.\n- [ ] **Rollback is safer than hotfix** (e.g., complex code change, DB migration).\n\n#### 4. Follow-Up & Post-Incident\n- [ ] **Root Cause Analysis (RCA)**:\n  - Identify the specific code/config change causing latency.\n  - Determine why pre-deploy testing/monitoring didn’t catch it.\n- [ ] **Corrective Actions**:\n  - Fix the root cause (e.g., optimize query, add caching, revert bad config).\n  - Implement safeguards (e.g., better canary analysis, latency-based auto-rollback).\n- [ ] **Update Runbooks**:\n  - Document this incident and response steps for future reference.\n- [ ] **Communicate**:\n  - Share RCA with stakeholders.\n  - Notify customers if SLA was breached (if required).\n- [ ] **Schedule Follow-Up**:\n  - Review monitoring gaps.\n  - Plan load testing for similar changes in staging.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_en_quant",
+     "category": "general_en",
+     "status": 200,
+     "answer": "To understand the tradeoffs between **BF16**, **W8A8 INT8**, and **Weight-only INT4** inference on consumer GPUs (such as NVIDIA RTX 4090, 3090, or AMD RX 7900 XTX), we must analyze three key dimensions:\n\n1. **Memory Capacity** (How much model fits in VRAM)\n2. **Memory Bandwidth** (How fast data can be moved from VRAM to compute units)\n3. **Native Arithmetic Support** (How efficiently the GPU can perform the actual math)\n\n---\n\n### 1. BF16 (Brain Floating Point 16-bit)\n\n**Format**: 16-bit floating point (1 sign bit, 8 exponent bits, 7 mantissa bits).\n\n#### Memory Capacity\n- **Size**: 16 bits per parameter.\n- **Implication**: A 7B parameter model requires ~14 GB of VRAM just for weights. A 70B model requires ~140 GB.\n- **Consumer GPU Fit**: Fits comfortably on 24 GB cards for models up to ~13B parameters. Larger models require multi-GPU setups or offloading.\n\n#### Memory Bandwidth\n- **Throughput**: High bandwidth demand. Each parameter fetch consumes 2 bytes.\n- **Bottleneck**: On consumer GPUs, memory bandwidth is often the bottleneck for large models. The GPU spends significant time waiting for weights to arrive from VRAM.\n\n#### Native Arithmetic Support\n- **Hardware**: Fully native support on all modern consumer GPUs (NVIDIA Ampere/Hopper/Ada, AMD RDNA3).\n- **Performance**: Tensor Cores (NVIDIA) or Matrix Cores (AMD) are highly optimized for BF16. Compute-bound operations are very fast.\n- **Accuracy**: Near-float32 accuracy. Suitable for most generative AI tasks without significant quality loss.\n\n#### Summary for BF16\n- **Pros**: Best accuracy, full native hardware acceleration, no quantization artifacts.\n- **Cons**: High VRAM usage, bandwidth-bound for large models.\n\n---\n\n### 2. W8A8 INT8 (Weight 8-bit, Activation 8-bit)\n\n**Format**: 8-bit integers for both weights and activations. Requires per-tensor or per-channel scaling factors.\n\n#### Memory Capacity\n- **Size**: 8 bits per parameter → **50% reduction** vs. BF16.\n- **Implication**: A 7B model requires ~7 GB of VRAM. A 70B model requires ~70 GB.\n- **Consumer GPU Fit**: Enables fitting larger models on 24 GB cards (e.g., 13B–30B models).\n\n#### Memory Bandwidth\n- **Throughput**: **50% reduction** in bandwidth demand compared to BF16.\n- **Benefit**: Significantly alleviates the memory bandwidth bottleneck. More tokens can be processed per second if the GPU is bandwidth-bound.\n\n#### Native Arithmetic Support\n- **Hardware**: \n  - **NVIDIA**: Tensor Cores support INT8, but **not natively in the same way as BF16**. INT8 compute often requires dequantization on-the-fly or specialized INT8 tensor cores (available in Ampere/Hopper, but less optimized than BF16 on consumer cards).\n  - **AMD**: RDNA3 has better INT8 support, but still not as mature as BF16.\n- **Performance**: \n  - **Compute**: INT8 arithmetic is faster in theory (2x operations per byte), but **dequantization overhead** often negates this gain on consumer GPUs.\n  - **Activation Quantization**: Requires dynamic per-token or per-layer scaling, adding computational overhead.\n- **Accuracy**: Generally good, but may suffer from \"outlier\" sensitivity. Requires careful calibration. Some quality loss compared to BF16, especially in complex reasoning tasks.\n\n#### Summary for W8A8 INT8\n- **Pros**: 2x VRAM efficiency, 2x bandwidth efficiency.\n- **Cons**: Not fully native on consumer GPUs (dequantization overhead), potential accuracy loss, complex implementation.\n\n---\n\n### 3. Weight-only INT4 (W4A16 or W4A8)\n\n**Format**: Weights are 4-bit integers. Activations remain in BF16 (W4A16) or INT8 (W4A8). This is the most common \"quantized\" format for consumer GPUs.\n\n#### Memory Capacity\n- **Size**: 4 bits per parameter → **75% reduction** vs. BF16.\n- **Implication**: A 7B model requires ~3.5 GB of VRAM. A 70B model requires ~35 GB.\n- **Consumer GPU Fit**: Enables fitting very large models (e.g., 70B) on 24 GB cards using offloading or aggressive quantization.\n\n#### Memory Bandwidth\n- **Throughput**: **75% reduction** in bandwidth demand compared to BF16.\n- **Benefit**: Massive alleviation of memory bandwidth bottleneck. This is the primary advantage of INT4.\n\n#### Native Arithmetic Support\n- **Hardware**: \n  - **NVIDIA**: **No native INT4 tensor cores** on consumer GPUs. INT4 weights must be **dequantized to BF16/FP16 on-the-fly** in the register file before computation.\n  - **AMD**: Similar limitation. No native INT4 compute.\n- **Performance**: \n  - **Compute**: The GPU still performs BF16 arithmetic. The speedup comes **only from reduced memory traffic**, not from faster arithmetic.\n  - **Overhead**: Dequantization logic adds some compute overhead, but it is negligible compared to memory latency.\n- **Accuracy**: \n  - **W4A16**: Good accuracy for most tasks, but may struggle with extreme outliers.\n  - **W4A8**: Better accuracy than W4A16 but higher VRAM/bandwidth usage.\n  - **Techniques**: Use of GGUF (llama.cpp), AWQ, or GPTQ formats to mitigate accuracy loss.\n\n#### Summary for Weight-only INT4\n- **Pros**: 4x VRAM efficiency, 4x bandwidth efficiency. Best for fitting large models on limited VRAM.\n- **Cons**: No native compute speedup (still BF16 math), potential accuracy loss, requires specialized libraries (llama.cpp, vLLM, etc.).\n\n---\n\n### Comparative Table\n\n| Feature | BF16 | W8A8 INT8 | Weight-only INT4 (W4A16) |\n| :--- | :--- | :--- | :--- |\n| **Parameter Size** | 16 bits | 8 bits | 4 bits |\n| **VRAM Usage** | 100% (Baseline) | 50% | 25% |\n| **Memory Bandwidth** | 100% (Baseline) | 50% | 25% |\n| **Native Compute** | ✅ Full Tensor Core support | ⚠️ Partial/Dequant overhead | ❌ No native INT4 compute |\n| **Actual Compute Speed** | Fast (BF16 math) | Slower (Dequant + INT8 math) | Fast (BF16 math, less memory wait) |\n| **Accuracy** | Highest | High (with calibration) | Good (with outlier handling) |\n| **Best For** | Small models (<13B), high accuracy | Medium models (13B–30B), balance | Large models (30B–70B+), limited VRAM |\n\n---\n\n### Practical Tradeoffs on Consumer GPUs\n\n#### 1. Memory Capacity vs. Model Size\n- **BF16**: You are limited by VRAM. A 24 GB card can only run ~13B parameter models in BF16.\n- **INT4**: You can run 70B parameter models on a 24 GB card (with some offloading or aggressive quantization). **This is the primary reason to use INT4.**\n\n#### 2. Memory Bandwidth vs. Throughput (Tokens/sec)\n- **BF16**: Bandwidth-bound for large models. Throughput is limited by how fast weights can be fetched from VRAM.\n- **INT4**: Significantly higher throughput for large models because the GPU spends less time waiting for data. Even though compute is still BF16, the reduced memory traffic allows the compute units to stay busy.\n- **W8A8 INT8**: Also improves throughput, but less dramatically than INT4.\n\n#### 3. Native Arithmetic vs. Implementation Complexity\n- **BF16**: Simplest implementation. No dequantization. Best accuracy.\n- **W8A8 INT8**: Complex implementation. Requires dynamic scaling for activations. Not fully optimized on consumer GPUs. Rarely used in practice for consumer inference.\n- **INT4**: Simple implementation for weights (static scaling). Activations remain BF16. Widely supported by libraries like `llama.cpp`, `vLLM`, `TensorRT-LLM`. Best balance of VRAM efficiency and ease of use.\n\n### Recommendation\n\n- **Use BF16** if:\n  - Your model fits in VRAM.\n  - You need maximum accuracy.\n  - You are running small models (<13B).\n\n- **Use Weight-only INT4** if:\n  - Your model does **not** fit in VRAM in BF16.\n  - You want to run large models (30B–70B) on a single consumer GPU.\n  - You can tolerate a small accuracy loss (usually <5% on most benchmarks).\n\n- **Use W8A8 INT8** if:\n  - You need a balance between VRAM and accuracy, and your model is medium-sized (13B–30B).\n  - You have a GPU with good INT8 support (e.g., NVIDIA Hopper, but not consumer RTX).\n  - **Note**: W8A8 INT8 is rarely used on consumer GPUs due to lack of native support and complexity. INT4 is preferred for its greater VRAM savings.\n\n### Final Note on \"Throughput\"\n- **Small Models**: BF16 may be faster than INT4 because INT4 has dequantization overhead and no native compute speedup.\n- **Large Models**: INT4 is significantly faster than BF16 because it alleviates the memory bandwidth bottleneck. The GPU can process more tokens per second because it spends less time waiting for weights.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_ja_migration",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "# 社内向けREST API：同期処理から非同期ジョブ方式への移行計画\n\n## 1. 概要\n既存の同期処理（リクエスト完了まで待機）を、非同期ジョブ方式（即時レスポンス返却＋バックグラウンド処理）へ移行し、APIの応答速度向上とシステムのスケーラビリティ強化を図る。\n\n## 2. 移行手順\n1. **ジョブキューの導入**: RabbitMQまたはAWS SQS等のメッセージキューを導入。\n2. **API変更**:\n   - 入力受付後、即座に`202 Accepted`とジョブIDを返却。\n   - 結果取得用エンドポイント（`GET /jobs/{jobId}`）を新規作成。\n3. **バッチ処理実装**: キューからメッセージを取得し、実際の処理を実行。\n4. **ステータス管理**: ジョブのステータス（Pending, Processing, Completed, Failed）をDBで管理。\n\n## 3. 互換性確保\n- **既存クライアントへの影響最小化**:\n  - 移行期間中は、新旧APIを並行運用（Feature FlagまたはAPIバージョン管理）。\n  - 新APIは`X-Async-Request: true`ヘッダー等で明示的に非同期モードを指定可能にし、既存同期呼び出しは影響を受けないよう設計。\n- **データ整合性**:\n  - 最終的な結果は同期時と同様の形式で返却。\n  - 失敗時のリトライ機構により、データの不整合を防ぐ。\n\n## 4. 監視体制\n- **メトリクス収集**:\n  - ジョブのキューイング数、処理時間、失敗率をリアルタイムで監視（Prometheus + Grafana等）。\n- **アラート設定**:\n  - キューの滞留数が閾値を超えた場合、処理失敗率が一定割合を超えた場合に通知。\n- **ログ連携**:\n  - 各ジョブにユニークIDを付与し、処理ログを追跡可能に。\n\n## 5. ロールバック条件\n以下のいずれかの条件が発生した場合、即時ロールバック（新API停止、旧APIへ切り替え）を実施：\n1. **ジョブ処理の重大な失敗**: 処理失敗率が5%を超え、根本原因の特定に2時間以上要する場合。\n2. **キューの異常滞留**: キューの滞留数が想定値の3倍以上となり、処理キャパシティを超えた場合。\n3. **データ不整合の発生**: 処理結果とDB状態に矛盾が確認され、修正コードの提供が困難な場合。\n4. **監視システムの障害**: ジョブのステータスやメトリクスが取得不能になり、運用リスクが高まる場合。\n\n## 6. 成功基準\n- APIの平均応答時間が500ms以下に改善。\n- ジョブ処理の失敗率が0.1%未満を維持。\n- 既存クライアントへの影響ゼロ（互換性テスト通過）。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_general_ja_speculative",
+     "category": "general_ja",
+     "status": 200,
+     "answer": "投機的デコード（Speculative Decoding）は、小さなモデル（アシスタントモデル）で複数のトークンを予測し、大きなモデル（メインモデル）でそれらを並列検証することで推論速度を向上させる手法ですが、常に高速化につながるとは限りません。その理由は、以下の3つの技術的要因のバランスが最適化されていない場合に、オーバーヘッドがメリットを上回るためです。\n\n### 1. 受理率（Acceptance Rate）の低下\n投機的デコードの速度向上は、**「メインモデルが検証をスキップできるトークンの割合（受理率）」**に直接依存します。\n\n- **理論的な加速比**: 仮にアシスタントモデルが $k$ トークンを予測し、そのうち平均 $a$ トークンがメインモデルによって受理される場合、1ステップあたりの有効な生成トークン数は $a$ になります。メインモデルの推論コストは1回で済むため、理論的な速度向上比は $k/a$ に比例します。\n- **問題点**: アシスタントモデルとメインモデルの能力差が大きすぎたり、入力文脈との整合性が低かったりすると、予測されたトークンの多くがメインモデルによって拒否されます（拒否率が高い）。\n- **結果**: 受理率が低い場合、メインモデルは予測されたトークンを1つずつ逐次検証する必要が生じ、アシスタントモデルの予測コストも加算されるため、**単一のトークンをメインモデルで生成する通常の推論よりも遅くなる**可能性があります。\n\n### 2. 検証コスト（Verification Cost）の増大\n投機的デコードでは、アシスタントモデルの予測結果をメインモデルで「並列検証」する必要があります。この検証プロセス自体にコストがかかります。\n\n- **並列検証のオーバーヘッド**: メインモデルは、予測された $k$ トークンに対して、それぞれ対応する確率分布を計算し、受理・拒否を判定する必要があります。これは、通常の逐次生成における1トークン分の計算量よりも大きな負荷（特にAttention層の計算）を一度に発生させます。\n- **GPUの並列処理効率**: 検証対象のトークン数 $k$ が大きすぎると、GPUのメモリ帯域幅や計算リソースの制約により、並列処理の効率が低下する場合があります。また、拒否されたトークンが発生した場合、その後のトークン生成はリセットされ、予測の無駄が生じます。\n- **結果**: 検証コストが予測コストを上回る、または予測の無駄が頻繁に発生すると、全体のスループットが低下します。\n\n### 3. メモリ使用量（Memory Usage）の増加\n投機的デコードでは、アシスタントモデルとメインモデルの両方のパラメータを同時にメモリに保持する必要があります。\n\n- **メモリ容量の制約**: 2つのモデルの重みを同時にGPUメモリにロードするため、メモリ使用量は単一モデルの場合の約2倍になります。これにより、バッチサイズ（同時に処理できるリクエスト数）を制限せざるを得なくなる場合があります。\n- **メモリ帯域幅のボトルネック**: 大きなモデルの重みを参照する際、メモリ帯域幅がボトルネックになることが一般的です。2つのモデルを同時にアクセスすると、メモリ競合が発生し、推論レイテンシが増加する可能性があります。\n- **結果**: メモリ制約によりバッチサイズが小さくなると、1リクエストあたりのレイテンシは改善しても、**システム全体のスループット（単位時間あたりの処理件数）が低下**する可能性があります。また、メモリ不足によりページングが発生すると、性能が大幅に劣化します。\n\n### 結論\n投機的デコードが高速化するためには、**「高い受理率（アシスタントモデルの精度）」**、「**「検証オーバーヘッドの最小化」**」、「**「メモリ制約内での効率的な実行」**という3つの条件がバランスよく満たされている必要があります。これらの条件が整わない場合、特に小さなバッチサイズや低い受理率の環境では、オーバーヘッドが勝り、逆効果となる可能性があります。",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_mixed_summary",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "キャッシュのヒット率がリージョンごとのキーネームスペース化後に低下し、データベースの負荷とタイムアウトエラーが増加しました。\n\n**Mitigation:** Implement a hybrid caching strategy that retains global hot keys in a shared cache while using region-specific keys only for localized data, and add circuit breakers to prevent cascading failures during high load.",
+     "finish_reason": "stop"
+    },
+    {
+     "id": "heldout_mixed_review",
+     "category": "mixed_ja_en",
+     "status": 200,
+     "answer": "*   p99 latency が閾値を超えています。\n*   error rate も上昇しています。\n*   新しい retry policy の影響を確認してください。",
+     "finish_reason": "stop"
+    }
+   ]
+  }
+ },
+ "isolation": {
+  "random_bits_in_newly_leased_pages": "no output change (3 seeds, miss and hit)",
+  "copy_on_write_suffixes": "repeat identically; original prefix unchanged",
+  "fragmented_concurrent_batch": "later solo outputs unchanged; width>1 arithmetic differs from width 1 as designed"
+ },
+ "prefix_hit_vs_miss": {
+  "cause": "a processed-argmax miss fed the tokens past its last 256-token boundary through decode steps; hits and cache-off requests prefill them packed",
+  "first_token_logprob": {
+   "420_tokens": {
+    "miss_before": -0.07263,
+    "miss_after": -0.13608,
+    "hit": -0.13608,
+    "cache_off": -0.13608
+   },
+   "720_tokens": {
+    "miss_before": -0.1086,
+    "miss_after": -0.17449,
+    "hit": -0.17449,
+    "cache_off": -0.17449
+   }
+  },
+  "fresh_miss_stress_after": {
+   "misses": 58,
+   "miss_differs_from_hit": 0
+  },
+  "miss_request_ms_median_of_6_one_output_token": {
+   "319_tokens": {
+    "before": 2499,
+    "after": 401
+   },
+   "419_tokens": {
+    "before": 6037,
+    "after": 461
+   },
+   "719_tokens": {
+    "before": null,
+    "after": 644
+   }
+  },
+  "note": "the 719-token before arm did not fit the measurement window"
+ },
+ "qwen38_27b": {
+  "file": "Qwen3.8-27B-Q4_K_M.gguf",
+  "history": [
+   {
+    "history": 0,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      17,
+      17
+     ]
+    ],
+    "contiguous": true,
+    "entries": 1,
+    "pages": 1,
+    "prefix_hit": false
+   },
+   {
+    "history": 0,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      17,
+      18
+     ]
+    ],
+    "contiguous": true,
+    "entries": 2,
+    "pages": 1,
+    "prefix_hit": false
+   },
+   {
+    "history": 1,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      19,
+      19
+     ]
+    ],
+    "contiguous": true,
+    "entries": 3,
+    "pages": 3,
+    "prefix_hit": false
+   },
+   {
+    "history": 1,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      19,
+      20
+     ]
+    ],
+    "contiguous": true,
+    "entries": 3,
+    "pages": 3,
+    "prefix_hit": false
+   },
+   {
+    "history": 2,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      21,
+      21
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 2,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      21,
+      22
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 3,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      16,
+      16
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 6,
+    "prefix_hit": false
+   },
+   {
+    "history": 3,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      16,
+      16
+     ],
+     [
+      23,
+      23
+     ]
+    ],
+    "contiguous": false,
+    "entries": 4,
+    "pages": 6,
+    "prefix_hit": false
+   },
+   {
+    "history": 4,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      17,
+      17
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 6,
+    "prefix_hit": false
+   },
+   {
+    "history": 4,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      17,
+      17
+     ],
+     [
+      23,
+      23
+     ]
+    ],
+    "contiguous": false,
+    "entries": 5,
+    "pages": 6,
+    "prefix_hit": false
+   },
+   {
+    "history": 5,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      19,
+      19
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 5,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      19,
+      20
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 6,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      21,
+      21
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 6,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      21,
+      22
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 5,
+    "prefix_hit": false
+   },
+   {
+    "history": 7,
+    "probe": "short",
+    "identical": true,
+    "page_runs": [
+     [
+      16,
+      16
+     ]
+    ],
+    "contiguous": true,
+    "entries": 4,
+    "pages": 6,
+    "prefix_hit": false
+   },
+   {
+    "history": 7,
+    "probe": "long",
+    "identical": true,
+    "page_runs": [
+     [
+      16,
+      16
+     ],
+     [
+      23,
+      23
+     ]
+    ],
+    "contiguous": false,
+    "entries": 4,
+    "pages": 6,
+    "prefix_hit": false
+   }
+  ],
+  "result": "16 of 16 probes bit-identical through retention, eviction and gapped pages; 420- and 720-token repeats identical",
+  "not_covered": "prefix hits: reuse is refused with provider_checkpoint_unavailable; no timing"
+ },
+ "known_limits": [
+  "timings on a power- and temperature-limited laptop",
+  "one unexplained single-server stall on the working tree with the packed miss tail, not reproduced in later runs",
+  "retrieval not run: its prompts exceed the 512-token WMMA limit"
+ ],
+ "performance": {
+  "method": "one server at a time, prefix cache on, [median, min] ms or [median, max] tok/s; client TTFT",
+  "before_4c7e508ab": {
+   "cold_30w": {
+    "prefill_ms": [
+     124.5,
+     110.1
+    ],
+    "ttft_ms": [
+     140.0,
+     131.8
+    ]
+   },
+   "cold_100w": {
+    "prefill_ms": [
+     172.9,
+     172.2
+    ],
+    "ttft_ms": [
+     189.1,
+     187.2
+    ]
+   },
+   "cold_230w": {
+    "prefill_ms": [
+     262.7,
+     261.1
+    ],
+    "ttft_ms": [
+     279.9,
+     278.6
+    ]
+   },
+   "cold_470w": {
+    "prefill_ms": [
+     489.9,
+     442.5
+    ],
+    "ttft_ms": [
+     515.3,
+     467.0
+    ]
+   },
+   "cold_1500w": {
+    "prefill_ms": [
+     1228.0,
+     1219.3
+    ],
+    "ttft_ms": [
+     1273.9,
+     1261.0
+    ]
+   },
+   "hit_1500w": {
+    "prefill_ms": [
+     229.6,
+     226.3
+    ],
+    "ttft_ms": [
+     262.2,
+     257.7
+    ]
+   },
+   "decode_tok_s": [
+    47.5,
+    47.78
+   ]
+  },
+  "after_2d6409314": {
+   "cold_30w": {
+    "prefill_ms": [
+     122.5,
+     114.4
+    ],
+    "ttft_ms": [
+     138.7,
+     127.0
+    ]
+   },
+   "cold_100w": {
+    "prefill_ms": [
+     167.7,
+     165.4
+    ],
+    "ttft_ms": [
+     183.8,
+     182.3
+    ]
+   },
+   "cold_230w": {
+    "prefill_ms": [
+     243.2,
+     239.7
+    ],
+    "ttft_ms": [
+     261.2,
+     257.9
+    ]
+   },
+   "cold_470w": {
+    "prefill_ms": [
+     447.4,
+     440.2
+    ],
+    "ttft_ms": [
+     473.1,
+     465.8
+    ]
+   },
+   "cold_1500w": {
+    "prefill_ms": [
+     1235.3,
+     1224.6
+    ],
+    "ttft_ms": [
+     1269.9,
+     1258.6
+    ]
+   },
+   "hit_1500w": {
+    "prefill_ms": [
+     234.7,
+     231.0
+    ],
+    "ttft_ms": [
+     267.2,
+     262.4
+    ]
+   },
+   "decode_tok_s": [
+    47.66,
+    47.9
+   ]
+  }
+ }
+}

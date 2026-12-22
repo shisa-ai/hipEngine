@@ -205,6 +205,18 @@ ownership. The decode-batch workspace callback reads the caller's current buffer
 and capacity on each call. KV-write-only returns before attention, output projection
 and feed-forward execution. Single-session layer composition remains in the runner.
 
+Physical page placement never selects the prefill attention kernel. Prompts at or
+above the 512-token AOTriton threshold use the slot-local executor. So does a single
+shorter `production` request when the geometry, head-major buffers and registered
+WMMA flash kernel allow it. Everything else uses the packed native kernel. A
+gapped allocation follows the same choice and only changes how its pages are
+gathered. Prefill kernels read the query and gate while they write the gated output,
+so the scratch liveness plan must keep all three live together.
+
+A prefix-cache miss prefills the prompt tokens past its last 256-token boundary with
+the same packed call that a later hit uses for that suffix, so cache history does not
+change the logits. A one-token suffix is a decode step on both paths.
+
 `qwen35_gguf_verify_layer_stack.py` owns the packed target layer walk. The session
 builds one frozen binding per ordinary linear, MoE-C2 linear or full-attention
 operation, with explicit scratch/state/workspace arguments and stream. The plan
