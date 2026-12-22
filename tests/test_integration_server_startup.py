@@ -827,6 +827,94 @@ def test_ready_is_cheap_while_deferred_smoke_runs_and_ready_file_tracks_lifecycl
     assert not ready_path.exists()
 
 
+@pytest.mark.parametrize("kind", ["submit", "stream"])
+def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
+    """The first client request must not share decode batches with the smoke."""
+
+    from hipengine.server.api import _GenerationBatcher
+
+    async def scenario() -> None:
+        batcher = _GenerationBatcher(engine_factory=FakeLLM, batch_window_seconds=0.0)
+        release = asyncio.Event()
+        sampling = SamplingParams(max_tokens=1, temperature=0.0)
+
+        async def smoke() -> None:
+            await release.wait()
+            # The smoke's own request must not wait for itself.
+            assert await batcher.submit(("smoke",), sampling)
+
+        async def client() -> None:
+            if kind == "submit":
+                await batcher.submit(("client",), sampling)
+            else:
+                async for _chunk in batcher.stream(("client",), sampling):
+                    pass
+
+        batcher.startup_smoke = asyncio.create_task(smoke())
+        request = asyncio.create_task(client())
+        for _ in range(20):
+            await asyncio.sleep(0.005)
+        assert not request.done()
+        assert batcher.queue_depth() == 0
+        release.set()
+        await asyncio.wait_for(asyncio.gather(request, return_exceptions=True), timeout=5.0)
+        assert batcher.startup_smoke.done()
+        await batcher.startup_smoke
+
+    asyncio.run(scenario())
+
+
+def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> None:
+    """Logprob requests call the engine without the batcher and wait as well."""
+
+    from hipengine.server import api
+
+    entered, release, called = threading.Event(), threading.Event(), threading.Event()
+    smoke_finished_first: list[bool] = []
+    finished = threading.Event()
+
+    class BlockingMTPFakeLLM(SpeculativeMTPFakeLLM):
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            entered.set()
+            assert release.wait(timeout=5.0)
+            finished.set()
+            return super().generate_speculative_mtp_detailed(prompts, sampling_params)
+
+    original = api._generate_detailed
+
+    async def recorded(engine, prompts, sampling):
+        if sampling.logprobs:
+            smoke_finished_first.append(finished.is_set())
+            called.set()
+        return await original(engine, prompts, sampling)
+
+    monkeypatch.setattr(api, "_generate_detailed", recorded)
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            speculative_mtp_serving="opt_in",
+            max_active_requests=4,
+        ),
+        llm=BlockingMTPFakeLLM(),
+    )
+    with TestClient(app) as client:
+        assert entered.wait(timeout=5.0)
+        worker = threading.Thread(target=lambda: client.post(
+            "/v1/completions",
+            json={"model": "fake-model", "prompt": "one", "max_tokens": 1,
+                  "temperature": 0.0, "speculative_mtp": False, "logprobs": 1},
+        ))
+        worker.start()
+        try:
+            assert not called.wait(timeout=0.3)
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+        assert smoke_finished_first == [True]
+        _wait_for_startup_checks(client)
+
+
 def test_startup_chat_smoke_failure_after_readiness_marks_error(tmp_path: Path) -> None:
     class FailingChatFakeLLM(FakeLLM):
         def generate_detailed(self, prompts, sampling_params):

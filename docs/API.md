@@ -2234,6 +2234,9 @@ message counts, configured chat-session cap, pending session creations, and
 continuation-handle counts. It intentionally omits prompts, generated text,
 tool results, and raw
 request/response payloads.
+Generation requests that arrive while the deferred smoke runs wait for it to
+finish. They would otherwise share decode batches with its prompts, and the first
+greedy answer after a cold start would differ from later ones.
 
 Readiness does not run a full-context capacity test:
 `context.capacity_verified_by_readiness` is false. Configured/effective context,

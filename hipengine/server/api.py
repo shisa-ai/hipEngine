@@ -3656,6 +3656,8 @@ class _GenerationBatcher:
             raise ValueError("stream_queue_max_chunks must be at least 2")
         self._queue: deque[_QueuedGeneration] = deque()
         self._worker: asyncio.Task[None] | None = None
+        # The deferred startup smoke task, while it runs. See after_startup_smoke.
+        self.startup_smoke: asyncio.Task[None] | None = None
         self._stream_tasks: set[asyncio.Task[None]] = set()
         self._independent_tasks: set[asyncio.Task[None]] = set()
         self._stream_items: dict[int, _QueuedGeneration] = {}
@@ -3811,6 +3813,18 @@ class _GenerationBatcher:
             headers={"Retry-After": str(self._retry_after_seconds)},
         )
 
+    async def after_startup_smoke(self) -> None:
+        """Hold client work until the deferred startup smoke requests finish.
+
+        Readiness is published before they run. A client request admitted beside
+        them would share decode batches with an internal prompt, so its greedy
+        output would differ from the same request sent a few seconds later.
+        """
+
+        smoke = self.startup_smoke
+        if smoke is not None and not smoke.done() and smoke is not asyncio.current_task():
+            await asyncio.wait((smoke,))
+
     async def submit(
         self,
         prompts: Sequence[PromptInput],
@@ -3825,6 +3839,7 @@ class _GenerationBatcher:
     ) -> list[Any] | _QueuedBatchResult:
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
+        await self.after_startup_smoke()
         future: asyncio.Future[Any] = loop.create_future()
         self._raise_if_full(error_extra=error_extra)
         self._queue.append(
@@ -3866,6 +3881,7 @@ class _GenerationBatcher:
 
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
+        await self.after_startup_smoke()
         queue: asyncio.Queue[object] = asyncio.Queue(maxsize=self._stream_queue_max_chunks)
         self._raise_if_full(error_extra=error_extra)
         item = _QueuedGeneration(
@@ -6213,6 +6229,7 @@ def create_app(
         if config.startup_chat_smoke:
             smoke_task = asyncio.create_task(run_deferred_startup_smoke())
             app.state.hipengine_startup_tasks.add(smoke_task)
+            generation_batcher.startup_smoke = smoke_task
             smoke_task.add_done_callback(app.state.hipengine_startup_tasks.discard)
             # Let the deferred task enqueue its first smoke item before the
             # lifespan returns, so it is ordered before a client request that
@@ -6692,6 +6709,7 @@ def create_app(
                 _SPECULATIVE_MTP_AUTO_ROUTE,
             }
             if logprobs_requested and not speculative_logprobs:
+                await generation_batcher.after_startup_smoke()
                 raw_outputs = await _generate_detailed(engine, tuple(prompts), sampling)
                 scheduler_token_chunks = _backend_scheduler_token_chunks(engine)
                 direct_backend_groups = (
