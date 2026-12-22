@@ -17303,6 +17303,12 @@ def _sampling_key(
         None if sampling.eos_token_id is None else int(sampling.eos_token_id),
         tuple(int(token) for token in sampling.stop_token_ids),
         tuple(tuple(int(token) for token in row) for row in sampling.stop_token_sequences),
+        # A coalesced dispatch uses the first row's budget. JSON forcing
+        # requires the reasoning phase tracker even under the hint policy.
+        sampling.thinking_close_token_ids,
+        sampling.thinking_hard_token_cap,
+        sampling.thinking_soft_close_window,
+        sampling.json_object_close_forcing,
         bool(sampling.ignore_eos),
         str(sampling.kv_storage),
         str(sampling.kv_scale_dtype),

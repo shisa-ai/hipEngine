@@ -91,6 +91,40 @@ def test_mixed_policy_requests_do_not_coalesce_into_one_dispatch(first: str) -> 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('change', [
+    dict(thinking_hard_token_cap=None, thinking_close_token_ids=()),
+    dict(thinking_hard_token_cap=2),
+    dict(thinking_close_token_ids=(8,)),
+    dict(thinking_soft_close_window=1),
+    dict(json_object_close_forcing=True),
+], ids=['absent', 'cap', 'close', 'window', 'json'])
+def test_same_policy_keeps_distinct_enforcement_per_prompt(change, reverse):
+    async def run():
+        fake = SpeculativeMTPFakeLLM()
+        batcher = _batcher(fake)
+        rows = [('base', _budgeted()), ('other', _budgeted(**change))]
+        if reverse:
+            rows.reverse()
+        results = await asyncio.gather(*(
+            batcher.submit((prompt,), params, route='speculative_mtp',
+                           thinking_policy='hard', include_batch_metadata=True)
+            for prompt, params in rows
+        ))
+        actual = {p: params for prompts, params in fake.mtp_calls for p in prompts}
+        for (prompt, expected), result in zip(rows, results, strict=True):
+            sent = actual[prompt]
+            assert sent.thinking_hard_token_cap == expected.thinking_hard_token_cap
+            assert sent.thinking_close_token_ids == expected.thinking_close_token_ids
+            assert sent.thinking_soft_close_window == expected.thinking_soft_close_window
+            assert sent.json_object_close_forcing == expected.json_object_close_forcing
+            assert result.mtp_dispatch.controls == (
+                'not_applicable' if expected.thinking_hard_token_cap is None else 'hard_controls_preserved'
+            )
+
+    asyncio.run(run())
+
+
 def test_same_policy_requests_still_coalesce() -> None:
     """The key change must not split a genuinely compatible group."""
 
