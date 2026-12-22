@@ -843,25 +843,106 @@ def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
             # The smoke's own request must not wait for itself.
             assert await batcher.submit(("smoke",), sampling)
 
-        async def client() -> None:
+        async def client() -> list[Any]:
             if kind == "submit":
-                await batcher.submit(("client",), sampling)
-            else:
-                async for _chunk in batcher.stream(("client",), sampling):
-                    pass
+                return await batcher.submit(("client",), sampling)
+            return [chunk async for chunk in batcher.stream(("client",), sampling)]
 
         batcher.startup_smoke = asyncio.create_task(smoke())
         request = asyncio.create_task(client())
         for _ in range(20):
             await asyncio.sleep(0.005)
         assert not request.done()
-        assert batcher.queue_depth() == 0
+        assert batcher.queue_depth() == 1 and not batcher.active()
         release.set()
-        await asyncio.wait_for(asyncio.gather(request, return_exceptions=True), timeout=5.0)
-        assert batcher.startup_smoke.done()
+        assert await asyncio.wait_for(request, timeout=5.0)
+        assert batcher.startup_smoke.done() and batcher.queue_depth() == 0
         await batcher.startup_smoke
 
     asyncio.run(scenario())
+
+
+def test_held_requests_count_toward_the_queue_bound() -> None:
+    from hipengine.server.api import OpenAIHTTPError, _GenerationBatcher
+
+    async def scenario() -> None:
+        batcher = _GenerationBatcher(
+            engine_factory=FakeLLM, batch_window_seconds=0.0, max_queue_size=2
+        )
+        release = asyncio.Event()
+        sampling = SamplingParams(max_tokens=1, temperature=0.0)
+
+        async def smoke() -> None:
+            await release.wait()
+            # Held clients fill the bound; the smoke must still be admitted.
+            assert await batcher.submit(("smoke",), sampling)
+
+        batcher.startup_smoke = asyncio.create_task(smoke())
+        held = [asyncio.create_task(batcher.submit((f"held {i}",), sampling)) for i in range(2)]
+        await asyncio.sleep(0.02)
+        assert batcher.queue_depth() == 2
+        with pytest.raises(OpenAIHTTPError) as refused:
+            await batcher.submit(("extra",), sampling)
+        assert refused.value.status_code == 429
+        cancelled = held.pop()
+        cancelled.cancel()
+        await asyncio.gather(cancelled, return_exceptions=True)
+        assert batcher.queue_depth() == 1 and not batcher.startup_smoke.done()
+        release.set()
+        assert await asyncio.wait_for(held[0], timeout=5.0)
+        await batcher.startup_smoke
+        assert batcher.queue_depth() == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("extra", [{}, {"stream": True}, {"logprobs": 1}])
+def test_held_request_is_refused_when_the_deferred_smoke_fails(extra: dict[str, Any]) -> None:
+    entered, release = threading.Event(), threading.Event()
+    client_prompts: list[str] = []
+
+    class FailingChatFakeLLM(FakeLLM):
+        def _guard(self, prompts) -> None:
+            if prompts and str(prompts[0]).startswith("<|im_start|>"):
+                entered.set()
+                assert release.wait(timeout=5.0)
+                raise RuntimeError("chat smoke failed")
+            if prompts and "client" in str(prompts[0]):
+                client_prompts.append(str(prompts[0]))
+
+        def generate(self, prompts, sampling_params):
+            self._guard(prompts)
+            return super().generate(prompts, sampling_params)
+
+        def generate_detailed(self, prompts, sampling_params):
+            self._guard(prompts)
+            return super().generate_detailed(prompts, sampling_params)
+
+    app = create_app(
+        ServerConfig(model="fake-path", served_model_name="fake-model"),
+        llm=FailingChatFakeLLM(outputs=["warm"]),
+    )
+    body = {"model": "fake-model", "prompt": "client", "max_tokens": 1, "temperature": 0.0, **extra}
+    responses: list[Any] = []
+    with TestClient(app) as client:
+        assert entered.wait(timeout=5.0)
+        assert client.get("/ready").status_code == 200
+        worker = threading.Thread(
+            target=lambda: responses.append(client.post("/v1/completions", json=body))
+        )
+        worker.start()
+        time.sleep(0.2)
+        assert responses == []
+        release.set()
+        worker.join(timeout=5.0)
+        assert client.get("/ready").status_code == 503
+        late = client.post("/v1/completions", json=body)
+    for response in (*responses, late):
+        assert "startup_failed" in response.text
+        # A stream has already sent its headers, so it carries the error event.
+        assert response.status_code == (200 if extra.get("stream") else 503)
+    assert len(responses) == 1
+    assert client_prompts == []
 
 
 def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> None:

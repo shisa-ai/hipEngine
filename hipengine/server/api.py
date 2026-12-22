@@ -3658,6 +3658,9 @@ class _GenerationBatcher:
         self._worker: asyncio.Task[None] | None = None
         # The deferred startup smoke task, while it runs. See after_startup_smoke.
         self.startup_smoke: asyncio.Task[None] | None = None
+        # The stage that failed after readiness, once a deferred check fails.
+        self.startup_failed_stage: str | None = None
+        self._startup_waiters = 0
         self._stream_tasks: set[asyncio.Task[None]] = set()
         self._independent_tasks: set[asyncio.Task[None]] = set()
         self._stream_items: dict[int, _QueuedGeneration] = {}
@@ -3666,7 +3669,9 @@ class _GenerationBatcher:
         self._accepting = True
 
     def queue_depth(self) -> int:
-        return len(self._queue)
+        """Requests waiting to run, including those held behind startup smoke."""
+
+        return len(self._queue) + self._startup_waiters
 
     def max_queue_size(self) -> int | None:
         return self._max_queue_size
@@ -3800,9 +3805,11 @@ class _GenerationBatcher:
                 extra=error_extra,
                 headers={"Retry-After": str(self._retry_after_seconds)},
             )
-        if self._max_queue_size is None:
+        if self._max_queue_size is None or self._is_startup_smoke():
+            # Held clients count against the bound; they must not make the
+            # smoke they wait for fail as queue-full.
             return
-        if len(self._queue) < self._max_queue_size:
+        if self.queue_depth() < self._max_queue_size:
             return
         raise OpenAIHTTPError(
             429,
@@ -3813,17 +3820,40 @@ class _GenerationBatcher:
             headers={"Retry-After": str(self._retry_after_seconds)},
         )
 
-    async def after_startup_smoke(self) -> None:
+    def _is_startup_smoke(self) -> bool:
+        return self.startup_smoke is not None and asyncio.current_task() is self.startup_smoke
+
+    async def after_startup_smoke(
+        self, *, error_extra: Mapping[str, Any] | None = None
+    ) -> None:
         """Hold client work until the deferred startup smoke requests finish.
 
         Readiness is published before they run. A client request admitted beside
         them would share decode batches with an internal prompt, so its greedy
         output would differ from the same request sent a few seconds later.
+
+        Held requests count toward the queue depth and its bound. If a deferred
+        check failed, the server is no longer ready and the request is refused.
         """
 
+        if self._is_startup_smoke():
+            return
         smoke = self.startup_smoke
-        if smoke is not None and not smoke.done() and smoke is not asyncio.current_task():
-            await asyncio.wait((smoke,))
+        if smoke is not None and not smoke.done():
+            self._raise_if_full(error_extra=error_extra)
+            self._startup_waiters += 1
+            try:
+                await asyncio.wait((smoke,))
+            finally:
+                self._startup_waiters -= 1
+        if self.startup_failed_stage is not None:
+            raise OpenAIHTTPError(
+                503,
+                f"startup {self.startup_failed_stage} failed after readiness; see /ready",
+                error_type="server_error",
+                code="startup_failed",
+                extra=error_extra,
+            )
 
     async def submit(
         self,
@@ -3839,7 +3869,7 @@ class _GenerationBatcher:
     ) -> list[Any] | _QueuedBatchResult:
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
-        await self.after_startup_smoke()
+        await self.after_startup_smoke(error_extra=error_extra)
         future: asyncio.Future[Any] = loop.create_future()
         self._raise_if_full(error_extra=error_extra)
         self._queue.append(
@@ -3881,7 +3911,7 @@ class _GenerationBatcher:
 
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
-        await self.after_startup_smoke()
+        await self.after_startup_smoke(error_extra=error_extra)
         queue: asyncio.Queue[object] = asyncio.Queue(maxsize=self._stream_queue_max_chunks)
         self._raise_if_full(error_extra=error_extra)
         item = _QueuedGeneration(
@@ -5955,6 +5985,7 @@ def create_app(
                 readiness.last_startup_memory = dict(startup_memory)
 
             def fail_deferred(stage: str, exc: BaseException, *, guidance: str) -> None:
+                generation_batcher.startup_failed_stage = stage
                 _LOGGER.error("STARTUP_SMOKE: %s failed after readiness: %s", stage, exc)
                 for name in ("mtp_smoke", "chat_smoke"):
                     check = startup_checks.get(name)
