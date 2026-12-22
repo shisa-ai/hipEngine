@@ -2,8 +2,9 @@
 """Measure single-request prefill tok/s across prompt lengths.
 
 Uses the same four canonical categories and per-model prefill timing boundaries
-as the 2026-12-22 gfx1151 release script, but requests a single output token so
-4096-token prompts do not pay 129 decode steps. Run from a clean checkout.
+as the 2026-12-22 gfx1151 release script. Defaults to a single output token so
+4096-token prompts do not pay 129 decode steps; pass --output-tokens 129 to
+capture a release-workload decode median too. Run from a clean checkout.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ FAMILIES = (
     "muse",
     "nemo",
     "ornith",
+    "packed",
 )
 
 
@@ -120,6 +122,17 @@ def main() -> int:
         from hipengine.generation.nemochonk import NemochonkResidentModelRunner
 
         stamp_first(NemochonkResidentModelRunner, "prefill_batch", split)
+    elif family == "packed":
+        from hipengine.generation.inkling2_gguf_resident import Inkling2ResidentRunner
+
+        original_prefill_batch = Inkling2ResidentRunner.prefill_batch
+
+        def timed_prefill_batch(self, work, *args, **kwargs):
+            result = original_prefill_batch(self, work, *args, **kwargs)
+            split[:] = [time.perf_counter()]
+            return result
+
+        Inkling2ResidentRunner.prefill_batch = timed_prefill_batch
     elif family == "gemma":
         from hipengine.runtime.gemma4 import Gemma4Runner
 
@@ -263,12 +276,25 @@ def main() -> int:
             "prefill_tok_s": stats(rates),
             "wall_s": stats(walls),
         }
+        if args.output_tokens > 1:
+            decode_rates = [
+                (args.output_tokens - 1) / row["decode_s"]
+                for row in report["rows"]
+                if row["length"] == length and row["visit"] >= 0
+            ]
+            summary[str(length)]["decode_tok_s"] = stats(decode_rates)
         print(
             f"{length}: prefill {summary[str(length)]['prefill_tok_s']['median']:.1f} tok/s "
             f"(min {summary[str(length)]['prefill_tok_s']['min']:.1f}, "
             f"max {summary[str(length)]['prefill_tok_s']['max']:.1f}, "
             f"rel stdev {summary[str(length)]['prefill_tok_s']['relative_stdev']:.3f})"
         )
+        if args.output_tokens > 1:
+            print(
+                f"{length}: decode {summary[str(length)]['decode_tok_s']['median']:.1f} tok/s "
+                f"(min {summary[str(length)]['decode_tok_s']['min']:.1f}, "
+                f"max {summary[str(length)]['decode_tok_s']['max']:.1f})"
+            )
     report["summary"] = summary
     assert "torch" not in sys.modules
     args.output.parent.mkdir(parents=True, exist_ok=True)
