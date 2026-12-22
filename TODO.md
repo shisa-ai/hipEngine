@@ -4,13 +4,8 @@ Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `doc
 
 ## Top priority
 
-1. [ ] **Benchmark data + freshness system** — keep README / `benchmarks/README.md` benchmark tables current, representative, and regenerated from structured data. Initial registry, freshness CLI and generated tables landed; remaining work is refresh planning, execution provenance, and migrating legacy tables.
-   - Store published numbers as structured data (JSON per sweep/table: model, quant, workload, context, concurrency, KV policy, profile, host, date, commit, artifact) and generate the README tables dynamically from it instead of hand-edited rows.
-   - Add a caption/bullet under each table with the model/testing details (what ran, workload shape, date, commit) so rows are interpretable without the full report.
-   - Track last sweep per benchmark (including concurrency, prefix caching, coding-agent replay) and detect code edits that affect published numbers; flag refresh only when affected. Build on `scripts/sync_benchmark_readme.py` and `scripts/run_*_readme_refresh.sh`.
-   - Rework the other benchmarks (concurrency, prefix caching, etc.) so they are representative rather than merely old; they don't need to be re-run on every change.
-2. [ ] **inference-optimization pass on gfx1100** — work through https://github.com/lhl/inference-optimization against hipEngine on gfx1100; evaluate/land applicable techniques.
-3. [ ] **SoloSpec implementation** — Glimmer 1.5 (Muse Glimmer) speculative decoding with a small (~250 MB) FP16 LoRA adapter instead of a full draft model. Reference: llama.cpp PR [#35316](https://github.com/ggml-org/llama.cpp/pull/35316) (draft), LoRA [JohnUser/glimmer-solo-lora-gguf](https://huggingface.co/JohnUser/glimmer-solo-lora-gguf), paper https://nvlabs.github.io/SoloSpec/. PR reports ~+60% decode (53.5 → 85.8 tok/s aggregate, best depth 4-5) at 224 MiB vs 2,822 MiB for DFlash2 Q8.
+1. [ ] **inference-optimization pass on gfx1100** — work through https://github.com/lhl/inference-optimization against hipEngine on gfx1100; evaluate/land applicable techniques.
+2. [ ] **SoloSpec implementation** — Glimmer 1.5 (Muse Glimmer) speculative decoding with a small (~250 MB) FP16 LoRA adapter instead of a full draft model. Reference: llama.cpp PR [#35316](https://github.com/ggml-org/llama.cpp/pull/35316) (draft), LoRA [JohnUser/glimmer-solo-lora-gguf](https://huggingface.co/JohnUser/glimmer-solo-lora-gguf), paper https://nvlabs.github.io/SoloSpec/. PR reports ~+60% decode (53.5 → 85.8 tok/s aggregate, best depth 4-5) at 224 MiB vs 2,822 MiB for DFlash2 Q8.
 
 ## Models
 
