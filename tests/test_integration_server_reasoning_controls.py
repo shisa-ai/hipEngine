@@ -1035,3 +1035,96 @@ def test_gemma4_json_is_admitted_the_same_with_reasoning_on_or_off(body):
     engine, response = _post(_gemma4_target(), {"response_format": _JSON_FORMAT, **body})
     assert response.status_code == 200, response.text
     assert _sampling(engine).json_object_close_forcing is False
+
+
+def test_capability_report_follows_thinking_budget_support():
+    from hipengine.server.api import _reasoning_controls_capability
+
+    gemma = _reasoning_controls_capability(
+        tokenizer_backed=True, engine=RecordingEngine(_gemma4_target())
+    )
+    assert gemma["model"]["supports_thinking_budget"] is False
+    assert gemma["token_budget"] is False
+    assert gemma["token_budget_enforced"] is False
+    assert gemma["budget_policy"] == "prompt_hint_only"
+    assert gemma["effort_defaults"] == {}
+    assert not any(gemma[name] for name in ("hard_close_token_forcing", "soft_close_bias", "eos_suppression"))
+
+    budgeted = _reasoning_controls_capability(tokenizer_backed=True, engine=None)
+    assert budgeted["token_budget"] is True
+    assert budgeted["effort_defaults"]["high"]["hard_think_cap"] == 16384
+    assert _reasoning_controls_capability(tokenizer_backed=False, engine=None)["token_budget"] is False
+
+
+_GEMMA_TOOLS = [{"type": "function", "function": {
+    "name": "get_weather", "description": "weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+_GEMMA_CALL = '<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>}<tool_call|>'
+
+
+@pytest.mark.parametrize("tool_choice", [
+    "auto", "required", {"type": "function", "function": {"name": "get_weather"}},
+])
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "high"}, {"enable_thinking": False}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_gemma4_native_tool_calls(tool_choice, controls, stream):
+    engine = RecordingEngine(_gemma4_target(), reply=_GEMMA_CALL)
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": tool_choice, **controls},
+                        stream=stream, engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    sampling = engine.calls[-1][1]
+    # Nothing the Gemma runner refuses: no decode-time constraint or forcing.
+    assert sampling.tool_call_constraint is None
+    assert not sampling.forced_tokens_pending and not sampling.post_thinking_forced_tokens_pending
+    assert not sampling.force_sequence_completion_token_sequences
+    if stream:
+        import json
+        choices = [json.loads(line[6:])["choices"][0] for line in response.text.splitlines()
+                   if line.startswith("data: {") and json.loads(line[6:]).get("choices")]
+        calls = [c["function"] for ch in choices for c in ch["delta"].get("tool_calls") or []]
+        finish = choices[-1]["finish_reason"]
+        content = "".join(ch["delta"].get("content") or "" for ch in choices)
+    else:
+        message = response.json()["choices"][0]["message"]
+        calls = [c["function"] for c in message["tool_calls"]]
+        finish = response.json()["choices"][0]["finish_reason"]
+        content = message.get("content") or ""
+    assert calls[0]["name"] == "get_weather"
+    import json as _json
+    assert _json.loads("".join(c.get("arguments", "") for c in calls)) == {"city": "Osaka"}
+    assert finish == "tool_calls" and content == ""
+
+
+def test_gemma4_required_tool_without_a_call_is_reported():
+    engine = RecordingEngine(_gemma4_target(), reply="It is sunny.")
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": "required"},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_details"]["reason"] == "tool_required_not_satisfied"
+
+
+def test_gemma4_tool_choice_none_suppresses_only_its_own_call_marker():
+    engine = RecordingEngine(_gemma4_target(), reply="plain")
+    engine.tokenize = lambda text: [48] if text == "<|tool_call>" else [1, 2, 3]
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": "none"},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    assert engine.calls[-1][1].suppress_token_ids == (48,)
+
+
+@pytest.mark.parametrize(("tool_choice", "directive"), [
+    ("required", "You must call at least one function."),
+    ({"type": "function", "function": {"name": "get_weather"}}, "You must call the function named 'get_weather'."),
+    ("auto", None),
+])
+def test_gemma4_states_an_unenforced_tool_choice_in_the_prompt(tool_choice, directive):
+    engine = RecordingEngine(_gemma4_target(), reply=_GEMMA_CALL)
+    _, response = _post(None, {"tools": _GEMMA_TOOLS, "tool_choice": tool_choice},
+                        engine_type=lambda _target: engine)
+    assert response.status_code == 200, response.text
+    prompt = str(engine.calls[-1][0][0])
+    if directive is None:
+        assert "You must call" not in prompt
+    else:
+        assert directive in prompt

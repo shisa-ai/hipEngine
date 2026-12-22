@@ -1380,25 +1380,30 @@ def _reasoning_controls_capability(
 ) -> dict[str, Any]:
     target = _model_chat_protocol_target(engine)
     spec = _reasoning_control_spec_for_target(target)
+    # A model without thinking-budget support refuses budget fields (400) and
+    # gets no effort defaults, so nothing below is enforced for it.
+    budget = tokenizer_backed and bool(getattr(target, "supports_thinking_budget", True))
     payload: dict[str, Any] = {
         "enabled": True,
         "fields": _reasoning_control_fields(),
-        "budget_policy": "prompt_hint_plus_tokenized_soft_and_hard_close",
-        "token_budget": tokenizer_backed,
-        "token_budget_enforced": tokenizer_backed,
-        "effort_defaults": _thinking_effort_defaults_capability(),
+        "budget_policy": (
+            "prompt_hint_plus_tokenized_soft_and_hard_close" if budget else "prompt_hint_only"
+        ),
+        "token_budget": budget,
+        "token_budget_enforced": budget,
+        "effort_defaults": _thinking_effort_defaults_capability() if budget else {},
         "effort_default_clamp": "request_max_tokens_chat_default_or_remaining_context",
         "hard_close_validation": True,
-        "hard_close_token_forcing": tokenizer_backed,
-        "soft_close_bias": tokenizer_backed,
-        "eos_suppression": tokenizer_backed,
+        "hard_close_token_forcing": budget,
+        "soft_close_bias": budget,
+        "eos_suppression": budget,
     }
     if include_diagnostics:
         payload.update(
             {
                 "hard_close_marker": _THINKING_CLOSE_MARKER,
-                "diagnostic_close_token_lowering": tokenizer_backed,
-                "diagnostic_initial_state": tokenizer_backed,
+                "diagnostic_close_token_lowering": budget,
+                "diagnostic_initial_state": budget,
             }
         )
     if spec is not None:
@@ -11239,6 +11244,15 @@ def _render_chat_prompt_with_model_protocol(
         _render_guided_choice_prompt(request.guided_choice),
         _render_guided_patch_prompt(request.guided_patch,request.guided_diff),
     ) if value]
+    if (
+        tools
+        and _tool_choice_name(request.tool_choice) not in (None, "auto", "none")
+        and getattr(target, "model_owned_tool_grammar", False)
+        and not getattr(target, "supports_grammar", False)
+    ):
+        # No decode-time tool grammar or forced prefix enforces this choice, so
+        # the prompt states it; the parsed result is still validated.
+        controls.append(_tool_choice_directive(request.tool_choice))
     if controls:
         # Every model gets the structured-output instructions as prompt text;
         # grammar support only adds constrained decoding on top.
@@ -14355,11 +14369,17 @@ def _no_tool_sampling_suppress_token_ids(
     mode, _name = tool_choice_mode(request.tool_choice)
     if mode != "none":
         return ()
+    marker = str(
+        getattr(_model_chat_protocol_target(engine), "tool_call_start_marker", None)
+        or _TOOL_CALL_START_MARKER
+    )
     try:
-        token_ids = _tokenize_text(engine, _TOOL_CALL_START_MARKER)
+        token_ids = _tokenize_text(engine, marker)
     except OpenAIHTTPError:
         return ()
-    if not token_ids:
+    # Only a marker that is one token can be suppressed without side effects:
+    # the first piece of a multi-token marker is ordinary text (such as "<").
+    if len(token_ids) != 1:
         return ()
     return (int(token_ids[0]),)
 

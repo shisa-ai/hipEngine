@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+from hipengine.chat.gemma4 import GEMMA4_TOOL_CALL_OPEN, Gemma4ToolParser
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.gemma4_sampling import Gemma4Sampler
@@ -212,6 +213,12 @@ class Gemma4GGUFGenerator:
     # No text-level JSON-object closer: JSON answers are validated after
     # generation, the same with reasoning on or off.
     supports_json_object_close_forcing = False
+    # Tool calls use Gemma's native <|tool_call>call:NAME{...}<tool_call|>
+    # form. There is no decode-time tool grammar for it, so the server builds
+    # no constraint or forced prefix and validates the parsed call afterwards.
+    model_owned_tool_grammar = True
+    chat_tool_parser = Gemma4ToolParser()
+    tool_call_start_marker = GEMMA4_TOOL_CALL_OPEN
     # Both routes publish one buffered chunk that carries the whole published
     # run, logprobs included: this generator's stream is the engine loop's
     # ``generate_detailed`` fallback chunk, and the MTP provider's
@@ -380,8 +387,6 @@ class Gemma4GGUFGenerator:
 
         from hipengine.chat.gemma4 import render_gemma4_chat
 
-        if tools:
-            raise NotImplementedError("Gemma 4 server tool-call parsing is not implemented")
         return render_gemma4_chat(
             self.tokenizer.chat_template,
             messages,

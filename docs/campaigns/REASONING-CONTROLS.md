@@ -18,7 +18,7 @@ Status by area (2026-12-22):
 | Muse 1.0 | Live mapping established as an engine-supported scale |
 | NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
 | Qwen3.8-27B | Live probe ✅ after the MTP JSON-forcing fix |
-| Gemma 4 | Live probe ✅ after the JSON consistency fix; tool calls not implemented (400) |
+| Gemma 4 | Live probe 7/7 at every control after the JSON fix and native tool-call parsing; `required` and named tool choice are unenforced (reported when violated) |
 | Qwen3.8-Flash-Next | Live probe ✅ (7/7 at every control, no fix needed) |
 | MTP thinking budget | `auto` policy: the budget is kept on MTP where the provider verifies it (Qwen4, Flash-Next), relaxed elsewhere; see [MTP thinking policy](#mtp-thinking-policy) |
 | Hy4 | Live coverage outstanding (weights being fetched) |
@@ -26,7 +26,9 @@ Status by area (2026-12-22):
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
 concurrent resident-row grammar isolation on Inkling; explicit multi-tool and
-`parallel_tool_calls=false` live cases; malformed tool calls through HTTP.
+`parallel_tool_calls=false` live cases; malformed tool calls through HTTP;
+forced-token support in the Gemma 4 runner, so `required` and named tool
+choice can be enforced (Muse has the same gap).
 
 This is a campaign record, not a binding contract. The durable contract lives
 in a reference document and the model cards once each model is done; see
@@ -568,15 +570,28 @@ from source or template, not measured.
 - **Live, 2026-12-22** (gfx1151, `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf`
   @`c099eb48`, `max_tokens` 2048): binary, default off, off by template,
   `supports_thinking_budget: false`. Default and both off controls give 0
-  reasoning; `low` and `high` turn it on identically. Tool calls are a 400
-  (tool-call parsing not implemented).
+  reasoning; `low` and `high` turn it on identically.
 - **Fixed**: JSON was refused with reasoning off (the runner rejects the
   JSON-object closer) but admitted with reasoning on (forcing is skipped
   inside reasoning), and the admitted answer was a Markdown-fenced block that
   failed validation. Gemma now declares no JSON closer, so JSON is admitted
   and validated after generation either way, and the `json_schema`
   instruction asks for no Markdown. Probe 5/6 → 6/6 at every control.
-- **Status**: Tier C ✅ (text, JSON, choice); tools outstanding.
+- **Tool calls** (added): the native `<|tool_call>call:NAME{...}<tool_call|>`
+  form is parsed after generation; the `<|tool_response>` hand-off marker is
+  dropped; history accepts OpenAI JSON-string arguments. Probe 7/7 at every
+  control. Live: `auto`, reasoning on, parallel calls, streaming, `none`
+  (HTML answer intact) and a tool-result follow-up are correct. `required`
+  and a named function have no decode-time enforcement (the runner has no
+  forced-token queue); the server states them in the system prompt and
+  reports violations (`tool_required_not_satisfied`, `invalid_tool_call`).
+  A general `required` prompt was still answered in prose, and a named
+  `get_time` came with an extra `get_weather` call.
+- **Capabilities**: the reasoning-controls block now reports
+  `token_budget: false` and `budget_policy: prompt_hint_only`, matching
+  `supports_thinking_budget: false`.
+- **Status**: Tier C ✅ (text, JSON, choice, tools); forced tool choice
+  outstanding (needs forced-token support in the Gemma runner).
 
 ### Laguna S 2.1
 
