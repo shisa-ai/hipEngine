@@ -355,6 +355,64 @@ def _hip_available() -> bool:
 _PRODUCTION_MODEL = Path("/models/gguf/Qwen3.8-27B-Q4_K_S.gguf")
 
 
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_reused_kv_pages_isolate_identical_prefills_from_prior_contents() -> None:
+    """Change the stale KV tail, not the page addresses or probe schedule."""
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    from hipengine.core.memory import copy_device_to_host
+
+    rng = np.random.RandomState(20261222)
+    probe = rng.randint(16, 248000, size=64).tolist()
+    with Qwen35GGUFResidentSession(
+        _PRODUCTION_MODEL,
+        max_sequence_length=512,
+        defer_kv_allocation=True,
+        use_wmma_prefill=True,
+        use_gemv_decode=True,
+    ) as session:
+        pool = session.create_device_kv_pool(
+            initial_pages=2, low_water_pages=2, high_water_pages=2,
+            chunk_pages=2, idle_grace_seconds=0.0,
+        )
+        placements = []
+        tails = []
+        scores = []
+        try:
+            for request_id in range(1, 5):
+                is_probe = request_id % 2 == 0
+                prompt = probe if is_probe else rng.randint(16, 248000, size=400).tolist()
+                allocation = pool.allocate(request_id, 2, now_seconds=float(request_id))
+                try:
+                    session.bind_device_kv_allocation(pool, allocation)
+                    session.reset()
+                    placements.append((allocation.block_ids, allocation.pointers))
+                    assert placements[-1] == placements[0]
+                    if is_probe:
+                        # The first key plane's second page was written by the
+                        # prior prompt but is outside the probe's live range.
+                        keys = next(k for k in allocation.backing.full_key_caches if k is not None)
+                        host = np.empty(keys.nbytes, dtype=np.uint8)
+                        copy_device_to_host(host.ctypes.data, keys, runtime=session.runtime)
+                        tails.append(host[host.size // 2:].copy())
+                    result, = session.prefill_batch_native(
+                        [prompt], sessions=[session], full_prompt_lengths=[len(prompt)],
+                        return_logits=is_probe,
+                    )
+                    assert session.position == len(prompt)
+                    if is_probe:
+                        assert result.logits.size and np.isfinite(result.logits).all()
+                        scores.append(result.logits.copy())
+                finally:
+                    if session.device_kv_allocation is allocation:
+                        session.unbind_device_kv_allocation()
+                    pool.release(request_id, now_seconds=request_id + 0.5)
+        finally:
+            pool.close()
+    assert not np.array_equal(*tails), "the two probes saw the same stale KV contents"
+    np.testing.assert_array_equal(*scores)
+
+
 @pytest.mark.skipif(
     not _PRODUCTION_MODEL.exists(),
     reason=f"local GGUF fixture not found: {_PRODUCTION_MODEL}",
