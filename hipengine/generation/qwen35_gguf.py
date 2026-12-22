@@ -9885,6 +9885,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         available = tuple(int(block_id) for block_id in block_ids)
         if len(available) < block_count:
             return None
+        cache = getattr(self, "_prefix_cache", None)
+        if cache is not None:
+            # An earlier request may already hold these tokens under its own
+            # pages. The cache keeps that entry, and a later lookup matches its
+            # pages, so a checkpoint keyed by this row's pages is never found.
+            # Provider state depends on the tokens only, not on the pages.
+            try:
+                return cache.entry_state(row.prompt_ids[: int(prefix_len)]).block_ids
+            except KeyError:
+                pass
         return available[:block_count]
 
     def register_speculative_request(
@@ -12191,17 +12201,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             chunk_start = session_abs_start - int(row.prefix_reused_tokens)
             snapshot_target = None
             snapshot_boundary = 0
+            # Always cut at the boundary, even when the kernel could capture it
+            # inside one wide chunk: a later hit prefills only the tail, and the
+            # same tail call here keeps a miss and a hit on the same logits.
+            segments = _gguf_prefix_suffix_segments(
+                session_abs_start, len(row.prompt_ids), chunk
+            )
             if callable(prefill_batch):
                 snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
-                    row, chunk_abs_start=session_abs_start, chunk=chunk
+                    row, chunk_abs_start=session_abs_start, chunk=segments[0]
                 )
-            segments = (
-                (chunk,)
-                if snapshot_target is not None
-                else _gguf_prefix_suffix_segments(
-                    session_abs_start, len(row.prompt_ids), chunk
-                )
-            )
             try:
                 if not callable(prefill_batch):
                     raise RuntimeError("MTP processed prefill requires packed hidden sinks")
@@ -12218,18 +12227,19 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         finish_target_hidden_sinks=False,
                     )
                     chunk_start += len(segment)
-                    if not (snapshot_target is not None and index == len(segments) - 1):
+                    if snapshot_target is not None:
+                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
+                        snapshot_target = None
+                        self._register_in_kernel_prefix_snapshot(
+                            row, boundary=snapshot_boundary, snapshot=snapshot
+                        )
+                    else:
                         self._refresh_prefix_cache(row)
                     if want_output:
                         result_list = [] if results is None else list(results)
                         if len(result_list) != 1 or getattr(result_list[0], "logits", None) is None:
                             raise RuntimeError("MTP processed prefill returned no logits")
                         result = result_list[0]
-                if snapshot_target is not None:
-                    snapshot = session.finish_prefix_state_snapshot_in_kernel()
-                    self._register_in_kernel_prefix_snapshot(
-                        row, boundary=snapshot_boundary, snapshot=snapshot
-                    )
                 if final_chunk:
                     self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
             except BaseException:

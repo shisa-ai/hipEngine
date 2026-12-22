@@ -9,10 +9,11 @@ from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.generation.sampling import SamplingMode
 
 
-def _run(monkeypatch, prompt, reused):
+def _run(monkeypatch, prompt, reused, sink=None):
     """Return the prefill/step calls that cover ``prompt`` past ``reused``."""
 
     calls, finishes = [], []
+    boundary = len(prompt) // 256 * 256
 
     class Session:
         position = reused
@@ -27,6 +28,10 @@ def _run(monkeypatch, prompt, reused):
             self.position += 1
             return SimpleNamespace(logits=[1.0, 2.0])
 
+        def finish_prefix_state_snapshot_in_kernel(self):
+            assert self.position == boundary
+            return object()
+
     session = Session()
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._route_counts = Counter()
@@ -35,17 +40,22 @@ def _run(monkeypatch, prompt, reused):
         slot=None, lease=SimpleNamespace(session=session),
         sampler_plan=SimpleNamespace(mode=SamplingMode.PROCESSED_ARGMAX),
         prompt_ids=prompt, prefix_reused_tokens=reused, request_id=7,
-        mtp2_candidate_budget=0, prefill_ms=0, prefill_chunk_count=0)
+        mtp2_candidate_budget=3 if sink else 0, prefill_ms=0, prefill_chunk_count=0)
     monkeypatch.setattr(
         "hipengine.generation.qwen35_gguf._gguf_single_row_block_table_prefill_required",
         lambda session: True)
     for name, value in {
         "_prepare_sampled_prefill": lambda row: (None, None),
-        "_begin_mtp2_prompt_streaming": lambda rows: (None,),
+        "_begin_mtp2_prompt_streaming": lambda rows: (sink,),
         "_packed_execution_owner": lambda session: session,
-        "_begin_in_kernel_prefix_snapshot": lambda *a, **kw: (None, 0),
+        # The kernel can capture any boundary the offered chunk reaches.
+        "_begin_in_kernel_prefix_snapshot": lambda row, *, chunk_abs_start, chunk: (
+            (object(), boundary)
+            if chunk_abs_start < boundary <= chunk_abs_start + len(chunk) else (None, 0)),
+        "_register_in_kernel_prefix_snapshot": lambda *a, **kw: None,
         "_refresh_prefix_cache_at_prompt_boundary": lambda *a: None,
         "_refresh_prefix_cache": lambda row: None,
+        "_finish_mtp2_prompt_streaming": lambda *a, **kw: None,
         "_prefix_phase_add": lambda *a: None,
         "_finish_sampled_prefill": lambda *a, **kw: finishes.append(kw),
     }.items():
@@ -64,6 +74,17 @@ def test_miss_tail_uses_the_same_call_as_a_hit(monkeypatch, length) -> None:
     assert hit == [("packed", prompt[boundary:], True)]
     assert miss == [("packed", prompt[:boundary], False), *hit]
     assert miss_finish == hit_finish == [{"native_compact_prefill": True}]
+
+
+@pytest.mark.parametrize("length", [258, 420, 1006])
+def test_draft_sink_miss_tail_uses_the_same_call_as_a_hit(monkeypatch, length) -> None:
+    prompt = tuple(range(length))
+    boundary = length // 256 * 256
+    sink = object()
+    miss, _ = _run(monkeypatch, prompt, 0, sink)
+    hit, _ = _run(monkeypatch, prompt, boundary, sink)
+    assert hit == [("packed", prompt[boundary:], True)]
+    assert miss == [("packed", prompt[:boundary], False), *hit]
 
 
 def test_one_token_tail_steps_on_both_paths(monkeypatch) -> None:

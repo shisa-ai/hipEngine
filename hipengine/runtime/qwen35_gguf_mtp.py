@@ -235,9 +235,15 @@ class _StreamingNextNPromptSink:
         # Absolute prefix length to capture at, in the same coordinates as
         # ``start_position``; 0 means no capture for this sink.
         self.capture_boundary = int(capture_boundary)
-        self.capture_boundaries: tuple[int, ...] = ()
+        # Naming the boundary here cuts a chunk that spans it, so the cursor
+        # stops there however wide the target's prefill chunk was.
+        self.capture_boundaries: tuple[int, ...] = (
+            (self.capture_boundary,)
+            if prefix_capture is not None
+            and self.capture_boundary > int(start_position)
+            else ()
+        )
         self._capture_failed = False
-        self._capture_missed = False
         self._captured = False
         self._stream: int | None = None
         self._failed = False
@@ -408,25 +414,6 @@ class _StreamingNextNPromptSink:
                     self._capture_failed = True
                 else:
                     self._captured = True
-            elif reached > self.capture_boundary and not self._captured:
-                # A chunk spans the boundary, so the cursor is never at it: the
-                # enqueues inside one chunk are batched, and the chunk's rows are
-                # only fully consumed at its end. Reachable boundaries are
-                # multiples of the chunk width, which the shipped configuration
-                # satisfies because chunk rows and the cache block size are the
-                # same constant. Record the miss instead of leaving a boundary
-                # that silently never captures.
-                self._capture_missed = True
-                try:
-                    if os.environ.get("HIPENGINE_MTP2_TRACE_DECLINE", "").strip() not in {"", "0"}:
-                        print(
-                            "[mtp2-prefix-checkpoint] boundary unreachable: "
-                            f"boundary={self.capture_boundary} chunk reached {reached}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                except Exception:
-                    pass
 
     def finish(self, *, request_id: int, total_rows: int, stream: int) -> None:
         """Validate complete request ownership at the target activation seam."""

@@ -6751,6 +6751,30 @@ def test_runner_publishes_the_prefix_capture_key_for_the_boundary_prefix(
     assert runner._prefix_checkpoint_block_ids(8, 512) is None
 
 
+def test_provider_checkpoint_is_keyed_by_the_pages_the_cache_holds() -> None:
+    """Otherwise one entry without a checkpoint refuses that prefix forever."""
+
+    from hipengine.kvcache.radix import RadixCache
+
+    prompt = tuple(range(600))
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._prefix_cache = cache = RadixCache(block_size=256)
+    row = SimpleNamespace(
+        prompt_ids=prompt, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43]))
+    runner._row = lambda request_id: row
+    assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
+
+    cache.insert(1, prompt[:512], (11, 12))
+    cache.retain_entry(prompt[:512], (11, 12))
+    cache.cancel(1)
+    key = runner._prefix_checkpoint_block_ids(7, 512)
+    assert key == cache.match(prompt).block_ids == (11, 12)
+
+    # A cached prefix of different tokens says nothing about this one.
+    row.prompt_ids = tuple(token + 1 for token in prompt)
+    assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
+
+
 def test_runner_captures_provider_prefix_when_radix_is_enabled(monkeypatch) -> None:
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._prefix_cache_mode = "radix"

@@ -1629,7 +1629,6 @@ def test_sink_captures_once_at_the_boundary_it_was_configured_for(monkeypatch) -
     # Boundary 8 lands on the second chunk's end, and the captured row is that
     # chunk's last row rather than the carried row or the first row.
     assert captures == [(8, source_base + 7 * hidden_nbytes)]
-    assert sink._capture_missed is False
 
 
 def test_sink_capture_is_optional_and_contained(monkeypatch) -> None:
@@ -1672,49 +1671,44 @@ def test_sink_capture_is_optional_and_contained(monkeypatch) -> None:
     assert sink._capture_failed is True
 
 
-def test_sink_records_a_boundary_that_no_chunk_ends_on(monkeypatch) -> None:
-    """An unreachable boundary is recorded, not silently skipped.
+@pytest.mark.parametrize("start,boundary", [(0, 6), (0, 1), (0, 7), (4, 10)])
+def test_sink_captures_a_boundary_inside_one_chunk(monkeypatch, start, boundary) -> None:
+    """A target chunk may span the boundary; the draft walk stops on it.
 
-    One chunk's enqueues are batched, so the provider cursor only sits at a
-    chunk end. A boundary inside a chunk can never be captured by this route,
-    and a future change to the chunk width would otherwise disable capture with
-    nothing to see.
+    Requests that need host logits prefill their whole prompt in one chunk. The
+    checkpoint must still hold exactly the rows before the boundary.
     """
 
-    hidden_size = 4
-    hidden_nbytes = hidden_size * DType.BF16.itemsize
+    hidden_nbytes = 4 * DType.BF16.itemsize
     pending = DeviceBuffer(0x1000, hidden_nbytes)
     monkeypatch.setattr(mtp_module, "malloc", lambda _nbytes, *, runtime: pending)
     monkeypatch.setattr(mtp_module, "free", lambda buffer, *, runtime: None)
-
-    class Runtime:
-        def memset(self, ptr, value, nbytes) -> None:
-            return None
-
-        def memcpy_async(self, dst, src, nbytes, kind, stream) -> None:
-            return None
-
-    class Executor:
-        def enqueue_prompt_rows(self, *args, **kwargs) -> None:
-            return None
-
-    captures: list[tuple[int, int]] = []
+    runtime = SimpleNamespace(
+        memset=lambda *a: None, memcpy=lambda *a: None, memcpy_async=lambda *a: None)
+    fed: list[int] = []
+    captures: list[tuple[int, int, list[int]]] = []
+    prompt = tuple(range(101, 109))
     sink = mtp_module._StreamingNextNPromptSink(
         request_id=7,
-        prompt_tokens=tuple(range(101, 109)),
-        hidden_size=hidden_size,
-        executor=Executor(),
-        runtime=Runtime(),
+        prompt_tokens=prompt,
+        hidden_size=4,
+        executor=SimpleNamespace(
+            enqueue_prompt_rows=lambda rid, tokens, **kw: fed.extend(tokens)),
+        runtime=runtime,
         checkpoint=None,
-        prefix_capture=lambda boundary, ptr: captures.append((int(boundary), int(ptr))),
-        capture_boundary=6,
+        start_position=start,
+        initial_hidden=(Tensor.from_handle(0x2000, (1, 4), DType.BF16, Device("hip", 0))
+                        if start else None),
+        prefix_capture=lambda at, ptr: captures.append((int(at), int(ptr), list(fed))),
+        capture_boundary=boundary,
     )
-    sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x4000, rows=4, stream=3)
-    assert sink._capture_missed is False
-    sink.consume(request_id=7, chunk_start=4, hidden_ptr=0x4010, rows=4, stream=3)
+    sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x4000, rows=8, stream=3)
+    sink.finish(request_id=7, total_rows=8, stream=3)
 
-    assert captures == []
-    assert sink._capture_missed is True
+    rows = boundary - start
+    assert captures == [
+        (boundary, 0x4000 + (rows - 1) * hidden_nbytes, list(prompt[:rows]))]
+    assert tuple(fed) == prompt
 
 
 class _PrimingOracle:

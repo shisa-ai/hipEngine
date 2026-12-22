@@ -52,6 +52,7 @@ def test_processed_prefill_streams_every_new_hidden_row(monkeypatch, prompt_leng
     monkeypatch.setattr(runner,'_refresh_prefix_cache',lambda row:snapshots.append(session.position))
     monkeypatch.setattr(runner,'_finish_sampled_prefill',lambda *a,**kw:finishes.append(kw))
     monkeypatch.setattr(runner,'_prefix_phase_add',lambda *a:None)
+    monkeypatch.setattr(runner,'_begin_in_kernel_prefix_snapshot',lambda *a,**kw:(None,0))
     runner._route_counts=Counter()
     runner._prefill_processed_argmax_chunk(row,prompt[reused:],final_chunk=True)
     assert tuple(t for tokens,_ in calls for t in tokens)==prompt[reused:]

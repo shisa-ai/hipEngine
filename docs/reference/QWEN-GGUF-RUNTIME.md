@@ -217,6 +217,11 @@ A prefix-cache miss prefills the prompt tokens past its last 256-token boundary 
 the same packed call that a later hit uses for that suffix, so cache history does not
 change the logits. A one-token suffix is a decode step on both paths.
 
+With MTP, a prefix is reusable only if the draft provider also has a checkpoint at that
+boundary. The prompt sink cuts its own walk at the boundary, so every prefill chunk width
+saves one. The checkpoint is keyed by the pages the prefix cache holds for those tokens,
+which can belong to an earlier request.
+
 `qwen35_gguf_verify_layer_stack.py` owns the packed target layer walk. The session
 builds one frozen binding per ordinary linear, MoE-C2 linear or full-attention
 operation, with explicit scratch/state/workspace arguments and stream. The plan
