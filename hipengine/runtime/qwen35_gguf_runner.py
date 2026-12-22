@@ -13385,7 +13385,7 @@ def _gguf_gapped_slot_block_table(
     The (rows, blocks) INT32 buffer is cached on the session keyed by the
     bound allocation and row count, so a multi-chunk prefill uploads it once
     per chunk geometry instead of once per layer. It is released with the
-    session's other preflight buffers (see ``_release_int8_prefill_oracle_buffers``).
+    session's other gather buffers (see ``_release_gapped_prefill_buffers``).
     """
 
     allocation = getattr(session, "_device_kv_allocation", None)
@@ -13400,19 +13400,20 @@ def _gguf_gapped_slot_block_table(
     if cached is not None and cached[0] == signature:
         buffer = cached[1]
     else:
-        if cached is not None:
-            free(cached[1], runtime=runtime)
         table_host = np.ascontiguousarray(
             _gguf_gapped_slot_block_table_rows(session, rows=rows)
         )
         buffer = malloc(table_host.nbytes, runtime=runtime)
-        copy_host_array_to_device(
-            buffer,
-            table_host,
-            table_host.nbytes,
-            runtime=runtime,
-        )
+        try:
+            copy_host_array_to_device(buffer, table_host, table_host.nbytes, runtime=runtime)
+        except BaseException:
+            free(buffer, runtime=runtime)
+            raise
+        # Publish only after the synchronous copy succeeds. Until then the
+        # previous geometry must remain usable for a retry or teardown.
         session._gapped_slot_block_table_cache = (signature, buffer)  # type: ignore[attr-defined]
+        if cached is not None:
+            free(cached[1], runtime=runtime)
     return Tensor.from_handle(
         buffer.ptr,
         (int(rows), int(signature[0].__len__())),
