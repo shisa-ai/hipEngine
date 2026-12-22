@@ -13,7 +13,9 @@ import os
 import re
 import subprocess
 from functools import lru_cache
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from tempfile import NamedTemporaryFile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -60,6 +62,9 @@ class Measurement:
     command: list[str] = field(default_factory=list)
     notes: str = ""
     historical: bool = False
+    runtime: str = ''
+    machine: str = ''
+    mode: str = ''
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], source: Path | None = None) -> "Measurement":
@@ -104,6 +109,9 @@ class Measurement:
             command=[str(part) for part in raw.get("command") or ()],
             notes=str(raw.get("notes") or ""),
             historical=bool(raw.get("historical", False)),
+            runtime=str(raw.get('runtime', '')),
+            machine=str(raw.get('machine', '')),
+            mode=str(raw.get('mode', '')),
         )
 
 
@@ -135,6 +143,11 @@ class StatusRow:
     def as_dict(self) -> dict[str, Any]:
         return {
             "id": self.measurement.id,
+            "runtime": self.measurement.runtime,
+            "machine": self.measurement.machine,
+            "mode": self.measurement.mode,
+            "workload": self.measurement.workload,
+            "artifact_key": self.measurement.artifact_key,
             "model": self.measurement.model,
             "quant": self.measurement.quant,
             "host": self.measurement.host,
@@ -166,13 +179,37 @@ def load_measurements(root: Path) -> list[Measurement]:
         return []
     records: list[Measurement] = []
     seen: set[str] = set()
+    sources = {}
+    catalog = load_catalog(root)
     for path in sorted(directory.glob("*.json")):
         raw = json.loads(path.read_text(encoding="utf-8"))
         record = Measurement.from_dict(raw, path)
         if record.id in seen:
             raise ValueError(f"duplicate measurement id: {record.id}")
         seen.add(record.id)
-        records.append(record)
+        if record.artifact not in sources:
+            sources[record.artifact] = json.loads((root / record.artifact).read_text(encoding='utf-8'))
+        data = sources[record.artifact]
+        entry = data.get('models', {}).get(record.artifact_key) if record.artifact_key else data
+        if not entry or (entry.get('commit') or data.get('commit')) != record.commit:
+            raise ValueError(f'{path}: source commit or artifact key mismatch')
+        summary = entry.get('summary', entry)
+        for metric in ('prefill_tok_s', 'decode_tok_s'):
+            expected = summary.get(metric, {}).get('median')
+            if record.results.get(metric, {}).get('median') != expected or (metric == 'decode_tok_s' and expected is None):
+                raise ValueError(f'{path}: {metric} does not match evidence')
+        host = data.get('host', {})
+        workload = dict(record.workload)
+        if entry.get('execution_profile'):
+            workload['execution_profile'] = entry['execution_profile']
+        mode = record.mode or ('AR' if record.benchmark == 'release-rates' else 'MTP')
+        if (record.artifact_key or '').endswith('-dspark'):
+            mode = 'DSpark'
+        records.append(replace(
+            record, runtime=record.runtime or host.get('rocm_platform', ''),
+            machine=record.machine or host.get('hostname', ''), mode=mode, workload=workload,
+            historical=record.historical or record.id in catalog.get('superseded', {}),
+        ))
     return records
 
 
@@ -244,21 +281,20 @@ def _load_cache() -> dict[str, Any]:
     path = _cache_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get('version') == 2 and isinstance(data.get('diffs'), dict):
+            return {'diffs': data['diffs']}
     except (OSError, ValueError):
-        return {"version": 1, "commits": {}, "diffs": {}}
-    if data.get("version") != 1:
-        return {"version": 1, "commits": {}, "diffs": {}}
-    data.setdefault("commits", {})
-    data.setdefault("diffs", {})
-    return data
+        pass
+    return {'diffs': {}}
 
 
 def _save_cache(cache: dict[str, Any]) -> None:
     path = _cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(cache, sort_keys=True), encoding="utf-8")
+        with NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as out:
+            temporary = Path(out.name)
+            json.dump({'version': 2, 'diffs': dict(list(cache['diffs'].items())[-16:])}, out)
         temporary.replace(path)
     except OSError:
         pass
@@ -283,15 +319,7 @@ def resolve_commit(root: Path, ref: str) -> str:
 
 
 def commit_exists(root: Path, commit: str, cache: dict[str, Any] | None = None) -> bool:
-    if cache is not None:
-        entry = cache["commits"].get(commit)
-        if isinstance(entry, dict) and "exists" in entry:
-            return bool(entry["exists"])
-    result = _git(root, "cat-file", "-e", f"{commit}^{{commit}}")
-    exists = result.returncode == 0
-    if cache is not None:
-        cache["commits"].setdefault(commit, {})["exists"] = exists
-    return exists
+    return _git(root, 'cat-file', '-e', f'{commit}^{{commit}}').returncode == 0
 
 
 def changed_paths(
@@ -301,16 +329,18 @@ def changed_paths(
     cache: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
     key = f"{base}..{target}"
-    if cache is not None and key in cache["diffs"]:
-        return tuple(cache["diffs"][key])
+    cached = cache['diffs'].get(key) if cache is not None else None
+    if isinstance(cached, list) and all(isinstance(p, str) for p in cached):
+        return tuple(cached)
     if not commit_exists(root, base, cache):
         raise ValueError(f"measured commit is not present in this checkout: {base}")
     result = _git(root, "diff", "--name-only", "--no-renames", base, target, "--")
     if result.returncode != 0:
         raise ValueError(f"could not diff {base}..{target}")
     paths = tuple(sorted(line for line in result.stdout.splitlines() if line))
-    if cache is not None:
-        cache["diffs"][key] = list(paths)
+    if cache is not None and re.fullmatch(r'[a-f0-9]{40}\.\.[a-f0-9]{40}', key):
+        cache['diffs'][key] = list(paths)
+        cache['modified'] = True
     return paths
 
 
@@ -362,6 +392,10 @@ def classify(
         return StatusResult("UNKNOWN", f"measured commit {record.commit} is absent from this checkout")
     changed_set = set(changed)
     dirty_set = set(dirty)
+    # Qwen4's named implementation is not generic GDN.
+    if record.family in {'qwen35', 'qwen35_paro', 'ornith'}:
+        for paths in (changed_set, dirty_set):
+            paths.difference_update([p for p in paths if '/linear_attn/qwen4_' in p])
     if catalog is not None:
         changed_set = {path for path in changed_set if not is_inert(path, catalog)}
         dirty_set = {path for path in dirty_set if not is_inert(path, catalog)}
@@ -383,6 +417,16 @@ def classify(
             if path not in dirty_refresh and path_matches(path, record.review_paths)
         )
     )
+    # Cross-backend reuse is possible; a family name alone is not proof.
+    def indirect(path: str) -> bool:
+        return (path.startswith('hipengine/kernels/hip_gfx') and not path.startswith(f'hipengine/kernels/hip_{record.host}/')) or (
+            record.family == 'qwen35' and 'qwen35_paro' in path
+        )
+
+    review = tuple(sorted((*review, *(p for p in refresh if indirect(p)))))
+    dirty_review = tuple(sorted((*dirty_review, *(p for p in dirty_refresh if indirect(p)))))
+    refresh = tuple(p for p in refresh if not indirect(p))
+    dirty_refresh = tuple(p for p in dirty_refresh if not indirect(p))
     if target_commit.startswith(record.commit) or record.commit.startswith(target_commit):
         if dirty_refresh:
             return StatusResult(
@@ -439,18 +483,30 @@ def evaluate(
     root: Path,
     target_ref: str = "HEAD",
     catalog: dict[str, Any] | None = None,
+    include_dirty: bool = True,
 ) -> tuple[str, list[StatusRow]]:
     catalog = catalog or load_catalog(root)
     cache = _load_cache()
     try:
         target = resolve_commit(root, target_ref)
-        is_head = target == resolve_commit(root, "HEAD")
+        is_head = include_dirty and target == resolve_commit(root, 'HEAD')
+        resolved = {}
+        results = {}
         dirty = tuple(path for path in (dirty_paths(root) if is_head else ()) if not is_inert(path, catalog))
         filtered_changes: dict[str, tuple[str, ...]] = {}
         rows: list[StatusRow] = []
         for record in records:
-            known = commit_exists(root, record.commit, cache)
-            if not known:
+            if record.commit not in resolved:
+                try:
+                    resolved[record.commit] = resolve_commit(root, record.commit)
+                except ValueError:
+                    resolved[record.commit] = None
+            base = resolved[record.commit]
+            scope = (record.commit, record.host, record.family, record.historical, record.refresh_paths, record.review_paths)
+            if scope in results:
+                rows.append(StatusRow(record, results[scope]))
+                continue
+            if not base:
                 result = classify(
                     record,
                     target_commit=target,
@@ -459,14 +515,14 @@ def evaluate(
                     measured_commit_known=False,
                 )
             else:
-                same_commit = target.startswith(record.commit) or record.commit.startswith(target)
+                same_commit = target == base
                 if same_commit:
                     changed = ()
                 else:
                     if record.commit not in filtered_changes:
                         filtered_changes[record.commit] = tuple(
                             path
-                            for path in changed_paths(root, record.commit, target, cache)
+                            for path in changed_paths(root, base, target, cache)
                             if not is_inert(path, catalog)
                         )
                     changed = filtered_changes[record.commit]
@@ -476,10 +532,12 @@ def evaluate(
                     changed=changed,
                     dirty=dirty,
                 )
+            results[scope] = result
             rows.append(StatusRow(record, result))
         return target, rows
     finally:
-        _save_cache(cache)
+        if cache.get('modified'):
+            _save_cache(cache)
 
 
 def _short(commit: str) -> str:
@@ -492,19 +550,19 @@ def _md_escape(text: str) -> str:
 
 def latest_rows(rows: Iterable[StatusRow]) -> list[StatusRow]:
     """Keep the most recent measurement per model, quant, host and benchmark."""
-    selected: dict[tuple[str, str, str, str], StatusRow] = {}
+    selected: dict[tuple, list[StatusRow]] = {}
     for row in rows:
         record = row.measurement
-        key = (record.model, record.quant, record.host, record.benchmark)
-        current = selected.get(key)
-        if current is None:
-            selected[key] = row
+        if record.historical:
             continue
-        candidate_order = (record.measured_at, record.artifact, record.commit)
-        current_order = (current.measurement.measured_at, current.measurement.artifact, current.measurement.commit)
-        if candidate_order > current_order:
-            selected[key] = row
-    return list(selected.values())
+        key = (record.model, record.quant, record.host, record.machine, record.runtime,
+               record.benchmark, record.mode, json.dumps(record.workload, sort_keys=True))
+        group = selected.setdefault(key, [])
+        if group and record.measured_at > group[0].measurement.measured_at:
+            group.clear()
+        if not group or record.measured_at == group[0].measurement.measured_at:
+            group.append(row)
+    return [row for group in selected.values() for row in group]
 
 
 def render_freshness_table(rows: Iterable[StatusRow], *, target: str) -> str:
@@ -552,20 +610,17 @@ def render_summary_table(rows: Iterable[StatusRow]) -> str:
     for row in latest_rows(rows):
         grouped.setdefault(row.measurement.host, []).append(row)
     lines = [
-        "| Host | Models | Measurements | Latest tested | Releases | Statuses | Full table |",
-        "| --- | ---: | ---: | --- | --- | --- | --- |",
+        '| Host | Models | Last tested | Measured / unchanged | Review | Refresh | Unknown |',
+        '| --- | ---: | --- | ---: | ---: | ---: | ---: |',
     ]
     for host in sorted(grouped):
         host_rows = grouped[host]
         models = len({row.measurement.model for row in host_rows})
         latest = max(row.measurement.measured_at for row in host_rows)
-        releases = ", ".join(sorted({row.measurement.release for row in host_rows}))
-        counts: dict[str, int] = {}
-        for row in host_rows:
-            counts[row.result.status] = counts.get(row.result.status, 0) + 1
-        statuses = ", ".join(f"{name} {counts[name]}" for name in STATUSES if name in counts)
+        counts = Counter(row.result.status for row in host_rows)
         lines.append(
-            f"| {host} | {models} | {len(host_rows)} | {latest} | {releases} | {statuses} | [status](STATUS.md) |"
+            f"| {host} | {models} | {latest} | {counts['MEASURED'] + counts['UNCHANGED']} | "
+            f"{counts['REVIEW']} | {counts['REFRESH']} | {counts['UNKNOWN']} |"
         )
     if len(lines) == 2:
         lines.append("| — | — | — | — | — | — | — |")
@@ -573,9 +628,12 @@ def render_summary_table(rows: Iterable[StatusRow]) -> str:
 
 
 def freshness_summary_block(rows: Iterable[StatusRow], *, target: str) -> str:
+    rows = list(rows)
+    releases = sorted({r.measurement.release for r in rows} - {'unknown'})
     return (
         f"{FRESHNESS_BEGIN}\n"
-        f"<!-- generated by scripts/bench_tables.py; target={_short(target)}; do not edit -->\n"
+        f"<!-- generated by scripts/bench_tables.py; target={target}; do not edit -->\n"
+        f"Release measurements: {', '.join(releases)} · Snapshot `{_short(target)}` · [Rates and freshness by configuration](STATUS.md)\n\n"
         f"{render_summary_table(rows)}\n"
         f"{FRESHNESS_END}"
     )
@@ -583,16 +641,36 @@ def freshness_summary_block(rows: Iterable[StatusRow], *, target: str) -> str:
 
 def status_document(rows: Iterable[StatusRow], *, target: str) -> str:
     latest = latest_rows(rows)
-    return (
-        "# Benchmark status\n\n"
-        f"_Generated by `scripts/bench_tables.py` at `{_short(target)}`. "
-        "Run `python3 scripts/bench_status.py --explain` for live status and changed paths._\n\n"
-        "## Freshness\n\n"
-        + render_freshness_table(latest, target=target)
-        + "\n\n## Release rates\n\n"
-        + render_release_rates_table(latest)
-        + "\n"
-    )
+    lines = [
+        '# Benchmark status', '',
+        f'Snapshot `{_short(target)}` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`', '',
+        'Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. '
+        'Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.', '',
+        'Rates are median tokens/s. A dash means unmeasured. Speculative runs use provider-specific timing and are not paired speedups. '
+        'Release is the first recorded tag containing the measured commit.', '',
+    ]
+    groups = {}
+    for row in latest:
+        m = row.measurement
+        shape = (m.workload.get('prompt_tokens', '?'), m.workload.get('output_tokens', '?'))
+        groups.setdefault((m.host, m.machine, m.runtime, shape), []).append(row)
+    for (host, machine, runtime, shape), group in sorted(groups.items(), key=lambda item: str(item[0])):
+        lines.extend([
+            f'## {host} · {machine} · ROCm {runtime} · {shape[0]} input / {shape[1]} output', '',
+            '| Model | Quant | Mode | Prefill | Decode | Tested | Release | Commit | Status | Evidence |',
+            '| --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |',
+        ])
+        for row in sorted(group, key=lambda r: (r.measurement.model, r.measurement.quant, r.measurement.mode)):
+            m = row.measurement
+            link = m.artifact.removeprefix('benchmarks/')
+            lines.append(
+                f'| {_md_escape(m.model)} | {_md_escape(m.quant)} | {m.mode} | '
+                f"{_metric(m.results, 'prefill_tok_s')} | {_metric(m.results, 'decode_tok_s')} | "
+                f' {m.measured_at} | {m.release} | `{_short(m.commit)}` | {row.result.status} | '
+                f'[{m.artifact_key or "JSON"}]({link}) |'
+            )
+        lines.append('')
+    return '\n'.join(lines)
 
 
 def _metric(result: dict[str, Any], name: str) -> str:
@@ -755,10 +833,12 @@ def import_rates_records(
             continue
         family = _infer_family(model, quant)
         kind = benchmark
-        if key.endswith("-mtp") or key.endswith("-dspark") or "mtp" in quant.lower():
+        if key.endswith(('-mtp', '-dspark')) or 'mtp' in quant.lower() or 'decode_steps' in data:
             kind = "mtp-rates"
         refresh, review = dependency_paths(catalog, kind, family, host)
-        summary = entry.get("summary") or {}
+        summary = entry.get('summary') or {'decode_tok_s': entry.get('decode_tok_s')}
+        if 'decode_steps' in data:
+            workload.update(output_tokens=data['outputs'], decode_transitions=data['decode_steps'])
         results = {
             name: {k: v for k, v in values.items() if k in ("min", "median", "max", "relative_stdev")}
             for name, values in summary.items()
@@ -784,7 +864,9 @@ def import_rates_records(
             "command": list(entry.get("command") or ()),
             "notes": "",
         }
-        if entry.get("dirty"):
+        if 'decode_steps' in data:
+            record['mode'] = {'packed': 'DSpark', 'muse': 'DFlash2', 'gemma': 'Assistant'}.get(key, 'MTP')
+        if entry.get('dirty') or data.get('dirty'):
             record["notes"] = "artifact recorded a dirty worktree"
         records.append(record)
     return records

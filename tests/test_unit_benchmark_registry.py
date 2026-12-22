@@ -193,6 +193,45 @@ def test_changed_paths_uses_persistent_lookup_cache(tmp_path):
     assert registry.changed_paths(tmp_path, "a", "b", cache) == ("hipengine/example.py",)
 
 
+def test_scope_preserves_workload_and_runtime_and_excludes_history():
+    records = [_record(), _record(id='long', workload={'prompt_tokens': 4096}),
+               _record(id='other', runtime='other'), _record(id='past', historical=True)]
+    rows = [StatusRow(r, classify(r, target_commit=r.commit, changed=())) for r in records]
+    assert {r.measurement.id for r in latest_rows(rows)} == {'example', 'long', 'other'}
+
+
+def test_no_persistent_commit_availability(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+    registry._save_cache({'version': 1, 'commits': {'abc': {'exists': False}}, 'diffs': {}})
+    assert not registry._load_cache().get('commits')
+
+
+def test_family_paths_do_not_force_unrelated_reruns():
+    records = registry.load_measurements(REPO_ROOT)
+    row = next(r for r in records if r.family == 'qwen35' and r.host == 'gfx1151')
+    path = 'hipengine/kernels/hip_gfx1100/linear_attn/qwen4_exp_gdn.hip'
+    assert classify(row, target_commit='b'*40, changed=[path]).status == 'UNCHANGED'
+    assert classify(row, target_commit='b'*40, changed=['hipengine/kernels/hip_gfx1100/qwen35.hip']).status == 'REVIEW'
+
+
+def test_cli_defaults_to_summary_and_has_quant_detail():
+    def run(*args):
+        return subprocess.check_output([sys.executable, 'scripts/bench_status.py', *args], cwd=REPO_ROOT, text=True)
+    assert len(run().splitlines()) < 10
+    assert 'Q4_K_M' in run('--model', '0.8B')
+
+
+def test_snapshot_ignores_worktree_and_tied_records_survive(monkeypatch):
+    records = [_record(id=name, commit='1f38818ce') for name in ('a', 'b')]
+    monkeypatch.setattr(registry, 'dirty_paths', lambda root: ('hipengine/core/test.py',))
+    head = registry.resolve_commit(REPO_ROOT, 'HEAD')
+    records = [registry.replace(r, commit=head) for r in records]
+    _, snapshot = registry.evaluate(records, root=REPO_ROOT, include_dirty=False)
+    _, live = registry.evaluate(records, root=REPO_ROOT)
+    assert [r.result.status for r in latest_rows(snapshot)] == ['MEASURED', 'MEASURED']
+    assert all(r.result.status == 'REVIEW' for r in live)
+
+
 def test_bench_tables_check_committed_readme():
     result = subprocess.run(
         [sys.executable, "scripts/bench_tables.py", "--check"],

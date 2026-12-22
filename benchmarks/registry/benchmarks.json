@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "superseded": {"2026-12-20-gfx1151-release-nemo": "2026-12-21-nemochonk-gfx1151-release"},
   "description": "Dependency selectors for benchmark freshness classification. Paths are repo-relative globs. Refresh means a relevant execution path changed; review means a shared or ambiguous path changed.",
   "benchmarks": {
     "release-rates": {

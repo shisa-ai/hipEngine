@@ -1,0 +1,71 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1151-mtp/rates.json",
+  "artifact_key": "muse",
+  "benchmark": "mtp-rates",
+  "command": [
+    "/home/lhl/miniforge3/envs/therock102/bin/python3",
+    "-u",
+    "/tmp/onlymtp/muse.py",
+    "muse",
+    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "/tmp/onlymtp/muse.json",
+    "/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+  ],
+  "commit": "ef94355dddd3b95492d5ff04baf2c1afbfb76d56",
+  "family": "muse",
+  "host": "gfx1151",
+  "id": "2026-12-20-gfx1151-mtp-muse",
+  "measured_at": "2026-12-20",
+  "mode": "DFlash2",
+  "model": "Muse Glimmer 1.5 30B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/muse*",
+    "hipengine/chat/muse*",
+    "hipengine/runtime/muse*",
+    "hipengine/loading/muse*",
+    "hipengine/kernels/**/*muse*",
+    "hipengine/quant/muse*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 47.20293159817679,
+      "median": 36.72292282632009,
+      "min": 28.678533271743838,
+      "relative_stdev": 0.22813894812492158
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

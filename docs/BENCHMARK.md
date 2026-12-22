@@ -82,9 +82,13 @@ When a published number changes:
 4. Add one dated line to `benchmarks/CHANGELOG.md`: model, quant, workload,
    old → new, delta, artifact.
 
-Live freshness against any target commit is
-`python3 scripts/bench_status.py --explain`; the registry and freshness rules
-are described in
+Run `python3 scripts/bench_status.py` for a live summary including local changes.
+Use `--since REF` to isolate impact since a release, `--details` for configurations,
+`--model NAME --explain` for examples, or `--paths` for every match. `--all`
+includes history. JSON includes the measurement identity and matching paths.
+`bench_tables.py --write` snapshots committed code, not dirty paths. `--check`
+replays that snapshot with the current evidence and needs its Git history.
+Refresh flags are not performance regressions. See
 [`campaigns/BENCHMARK-FRESHNESS.md`](campaigns/BENCHMARK-FRESHNESS.md).
 
 Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and

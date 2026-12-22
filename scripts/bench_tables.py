@@ -45,15 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     readme = args.readme.resolve()
     status_path = args.status.resolve()
-    catalog = load_catalog(REPO_ROOT)
-    records = load_measurements(REPO_ROOT)
-    text = readme.read_text(encoding="utf-8")
-
     try:
+        catalog = load_catalog(REPO_ROOT)
+        records = load_measurements(REPO_ROOT)
+        text = readme.read_text(encoding='utf-8')
+        ref = generated_target(text, readme) if args.check else args.target
+        target, rows = evaluate(records, root=REPO_ROOT, target_ref=ref, catalog=catalog, include_dirty=False)
+        latest = latest_rows(rows)
         if args.check:
-            target = generated_target(text, readme)
-            _, rows = evaluate(records, root=REPO_ROOT, target_ref=target, catalog=catalog)
-            latest = latest_rows(rows)
             check_generated_blocks(
                 text,
                 {"FRESHNESS": freshness_summary_block(latest, target=target)},
@@ -66,8 +65,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(f"benchmark tables are current for {target[:9]}")
             return 0
-        target, rows = evaluate(records, root=REPO_ROOT, target_ref=args.target, catalog=catalog)
-        latest = latest_rows(rows)
         blocks = {"FRESHNESS": freshness_summary_block(latest, target=target)}
         updated = replace_generated_blocks(text, blocks, path=readme)
         status_text = status_document(latest, target=target)

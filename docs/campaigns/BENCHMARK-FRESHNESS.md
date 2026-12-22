@@ -118,6 +118,17 @@ Age is reported separately and affects scheduling priority, not validity.
 - [ ] Add a short-confirmation workflow distinct from a full published
       measurement.
 
+### Tracking fixes and output scope
+
+- [x] Separate deterministic snapshot checks from advisory live impact at publish.
+- [x] Check source commits and medians. Keep machines, ROCm stacks, modes and
+      workloads separate. Preserve ties; use explicit supersession for NemoChonk.
+- [x] Include the gfx1151 speculative rates without claiming paired speedups.
+- [x] Keep Git availability local to each run; persist only bounded full-SHA diffs.
+- [x] Default to host summaries. Show configurations and reasons on request;
+      `--since REF` isolates impact, not freshness since measurement.
+- [x] Narrow Qwen4 GDN matches and treat cross-backend family matches as review.
+
 ### Phase 4 — representative workloads and migration
 
 - [ ] Migrate remaining hand-edited benchmark tables to generated blocks.
@@ -130,9 +141,9 @@ Age is reported separately and affects scheduling priority, not validity.
 
 Given the committed release-rate records and a target commit:
 
-1. `bench_status.py` lists every imported measurement with its last tested
+1. `bench_status.py --all` lists every imported measurement with its last tested
    date, release, measured commit, host, benchmark and computed status.
-2. `--explain` identifies the exact changed paths and whether each is refresh
+2. `--paths` identifies the exact changed paths and whether each is refresh
    or review relevant.
 3. A docs-only commit leaves relevant measurements `UNCHANGED`; a change to a
    model's generation path yields `REFRESH`; a shared ambiguous path yields

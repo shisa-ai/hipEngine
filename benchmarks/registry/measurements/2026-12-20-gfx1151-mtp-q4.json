@@ -1,0 +1,70 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1151-mtp/rates.json",
+  "artifact_key": "q4",
+  "benchmark": "mtp-rates",
+  "command": [
+    "/home/lhl/miniforge3/envs/therock102/bin/python3",
+    "-u",
+    "/tmp/onlymtp/extra.py",
+    "q4-mtp",
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+    "/tmp/onlymtp/q4.json",
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+  ],
+  "commit": "ef94355dddd3b95492d5ff04baf2c1afbfb76d56",
+  "family": "qwen4",
+  "host": "gfx1151",
+  "id": "2026-12-20-gfx1151-mtp-q4",
+  "measured_at": "2026-12-20",
+  "mode": "MTP",
+  "model": "Qwen4-35B-A3B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/qwen4*",
+    "hipengine/chat/qwen4*",
+    "hipengine/runtime/qwen4*",
+    "hipengine/loading/qwen4*",
+    "hipengine/kernels/**/*qwen4*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 63.75387770880543,
+      "median": 57.420275022140636,
+      "min": 54.74100535683853,
+      "relative_stdev": 0.06356690561958099
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

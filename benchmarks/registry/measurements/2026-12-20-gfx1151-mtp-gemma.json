@@ -1,0 +1,70 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1151-mtp/rates.json",
+  "artifact_key": "gemma",
+  "benchmark": "mtp-rates",
+  "command": [
+    "/home/lhl/miniforge3/envs/therock102/bin/python3",
+    "-u",
+    "/tmp/onlymtp/gemma.py",
+    "gemma",
+    "/models/gguf/cross-182329/gemma/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+    "/tmp/onlymtp/gemma.json",
+    "/tmp/onlymtp/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+  ],
+  "commit": "ef94355dddd3b95492d5ff04baf2c1afbfb76d56",
+  "family": "gemma4",
+  "host": "gfx1151",
+  "id": "2026-12-20-gfx1151-mtp-gemma",
+  "measured_at": "2026-12-20",
+  "mode": "Assistant",
+  "model": "Gemma 4 26B-A4B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/gemma4*",
+    "hipengine/chat/gemma4*",
+    "hipengine/runtime/gemma4*",
+    "hipengine/loading/gemma4*",
+    "hipengine/kernels/**/*gemma4*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 76.46690934822922,
+      "median": 68.66809255572728,
+      "min": 51.45756226547047,
+      "relative_stdev": 0.13932603148349756
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

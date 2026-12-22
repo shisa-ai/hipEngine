@@ -26,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
           lfs: true
+          fetch-depth: 0
           ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Install uv
@@ -80,9 +81,9 @@ jobs:
 
       - name: Verify generated benchmark tables
         run: |
-          python3 scripts/bench_tables.py --write
-          python3 scripts/sync_benchmark_readme.py --write
-          git diff --exit-code HEAD -- benchmarks/README.md benchmarks/STATUS.md README.md
+          python3 scripts/bench_tables.py --check
+          python3 scripts/sync_benchmark_readme.py --check
+          python3 scripts/bench_status.py
 
       - name: Run release validation
         env:

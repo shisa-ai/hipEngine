@@ -31,13 +31,12 @@ Use semver-style bumps while the public API is still alpha:
       install, backend selection, server flags, package names, or publish steps changed.
 - [ ] Re-read `docs/BENCHMARK.md` and `benchmarks/README.md` if the release notes
       mention performance; every performance claim needs the project evidence policy.
-- [ ] Inspect benchmark freshness against the release commit:
-      `python3 scripts/bench_status.py --refresh --explain`.
-- [ ] Regenerate benchmark tables and the root performance summary:
-      `python3 scripts/bench_tables.py --write` and
-      `python3 scripts/sync_benchmark_readme.py --write`, then verify both with
-      `--check`. The publish workflow repeats the write-and-diff check and fails
-      if the tagged tree has stale generated tables.
+- [ ] Run `python3 scripts/bench_status.py`. Inspect changed claims with
+      `--model NAME --explain`. Only regenerate after evidence or snapshot changes
+      ([rollup](../BENCHMARK.md#4-rollup)). Publish verifies the recorded snapshot
+      (`python3 scripts/bench_tables.py --check`) and root summary
+      (`python3 scripts/sync_benchmark_readme.py --check`), then reports live impact. It
+      never rewrites the tag or requires reruns just because HEAD moved.
 - [ ] Verify retained-artifact provenance before publishing: `python3
       scripts/check_artifact_provenance.py --show-warnings`. It checks that hostname / gpu_id /
       model / quant strings quoted by README rows exist in the artifact each row cites, warns when a
