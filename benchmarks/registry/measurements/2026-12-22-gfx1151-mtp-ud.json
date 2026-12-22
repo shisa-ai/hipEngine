@@ -1,0 +1,69 @@
+{
+  "artifact": "benchmarks/results/2026-12-22-gfx1151-mtp/rates.json",
+  "artifact_key": "ud",
+  "benchmark": "mtp-rates",
+  "command": [
+    "benchmarks/results/2026-12-22-gfx1151-mtp/w7900.py",
+    "ud",
+    "/models/gguf/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "/tmp/rel011/mtp/ud.json",
+    "--mtp"
+  ],
+  "commit": "584b2081b06b384eedbd7d96b56b3330d568665c",
+  "family": "qwen35",
+  "host": "gfx1151",
+  "id": "2026-12-22-gfx1151-mtp-ud",
+  "measured_at": "2026-12-22",
+  "mode": "MTP",
+  "model": "Qwen3.6-35B-A3B",
+  "notes": "",
+  "quant": "UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 74.12824685159067,
+      "median": 67.23453110976553,
+      "min": 54.336200396304754,
+      "relative_stdev": 0.11497729067315231
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

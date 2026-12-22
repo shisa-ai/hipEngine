@@ -256,7 +256,7 @@ def _expected_public_row(artifact: dict) -> str:
 
 def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     root = Path(__file__).resolve().parents[1]
-    results = root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json'
+    results = root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json'
     report = json.loads(results.read_text(encoding='utf-8'))
     assert report['dirty'] is False and report['gpu_id'] == 'gfx1151'
     assert report['execution_profile'] == 'default'
@@ -278,15 +278,6 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             if category == 'code':
                 assert rows[0]['prompt'] == model['logits']['prompt']
         expected = _expected_public_row(model)
-        if key == 'nemo':
-            refreshed = json.loads((
-                root / 'benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json'
-            ).read_text(encoding='utf-8'))
-            assert refreshed['dirty'] is False
-            assert len(refreshed['rows']) == 16
-            assert refreshed['model'] == model['model']
-            assert refreshed['quant'] == model['quant']
-            expected = _expected_public_row(refreshed)
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
             assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 
@@ -326,10 +317,10 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     for key in ("numerical_passed", "state_passed", "lifecycle_passed"):
         assert gate["decision"][key] is True
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
-    release = json.loads((repo_root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json').read_text())
+    release = json.loads((repo_root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
     speculative = json.loads(
-        (results.parent / '2026-12-20-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+        (results.parent / '2026-12-22-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
     flash = speculative['models']['flash']
     measured = [row for row in flash['rows'] if row['visit'] >= 0]
