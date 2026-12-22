@@ -1838,10 +1838,8 @@ def _speculative_mtp_capability(config: ServerConfig, *, engine: Any | None = No
         "incompatible_fields": list(SPECULATIVE_MTP_INCOMPATIBLE_FIELDS),
         "incompatible_conditions": dict(SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS),
         "thinking_policy": str(config.speculative_mtp_thinking),
-        "thinking_policy_resolved": (
-            ("hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint")
-            if str(config.speculative_mtp_thinking) == "auto"
-            else str(config.speculative_mtp_thinking)
+        "thinking_policy_resolved": _resolve_mtp_thinking_policy(
+            str(config.speculative_mtp_thinking), engine
         ),
         "processed_target_verification": False,
         "candidate_budget": _candidate_budget_resolution(config, engine=engine),
@@ -2996,9 +2994,12 @@ def _mtp_dispatch_sampling(
 ) -> SamplingParams:
     """Return the params the MTP batch route dispatches with.
 
-    The hint policy asks for the raw-argmax-exact form of the request: its
-    thinking hints stay in the rendered prompt while the sampler-level budget
-    fields are cleared, which is what lets the exact raw-argmax route serve it.
+    Admission and planning preview this transformation. Queue the original
+    sampling for fallback and reporting; resolve policy again at submission
+    because planning can publish verifier capabilities.
+
+    Hint keeps the rendered hints but relaxes the sampler budget unless JSON
+    forcing needs the hard close. The dispatch receipt records the outcome.
 
     The hard policy asks for the budget itself, and the sampled route applies a
     request's own per-row law, so a hard request keeps whatever the request path
@@ -15248,6 +15249,13 @@ def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
     return False
 
 
+def _resolve_mtp_thinking_policy(mode: str, engine: Any | None) -> str:
+    """Resolve against current capabilities, which planning can change."""
+    if mode == "auto":
+        return "hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint"
+    return mode
+
+
 def _request_speculative_mtp_thinking(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
@@ -15287,9 +15295,7 @@ def _request_speculative_mtp_thinking(
                     code="unsupported_parameter",
                     param="speculative_mtp",
                 )
-    if mode == "auto":
-        return "hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint"
-    return mode
+    return _resolve_mtp_thinking_policy(mode, engine)
 
 
 def _speculative_mtp_route_for_request(
@@ -15333,14 +15339,10 @@ def _speculative_mtp_route_for_request(
         # Missing typed automatic evidence stays K0 so enabled/capabilities/
         # response reporting agree.
         return _SPECULATIVE_MTP_K0_ROUTE
-    thinking_policy = _request_speculative_mtp_thinking(config, request, engine=engine)
-    if thinking_policy == "hint":
-        # The host-sampler thinking budget is relaxed to prompt-hint-only for
-        # the raw-argmax MTP route: the rendered prompt keeps its thinking
-        # hints, but sampler-level enforcement is cleared for hint policy.
-        # Hard policy retains those fields and requires a provider that declares
-        # processed thinking-budget support; other providers fall back to AR.
-        sampling = relax_thinking_budget_for_mtp(sampling)
+    sampling = _mtp_dispatch_sampling(
+        sampling,
+        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
+    )
     # An explicit request is admitted only for the controls the loaded provider
     # declares; an implicit one keeps the route's own blockers. Either way an
     # unservable sampling shape falls back to K0 rather than failing the
@@ -15606,9 +15608,10 @@ def _engine_speculative_mtp_serving_plan(
     resolver = getattr(engine, "resolve_speculative_mtp_serving_plan", None)
     if not callable(resolver) or not prompts:
         return None
-    effective_sampling = sampling
-    if _request_speculative_mtp_thinking(config, request, engine=engine) == "hint":
-        effective_sampling = relax_thinking_budget_for_mtp(sampling)
+    effective_sampling = _mtp_dispatch_sampling(
+        sampling,
+        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
+    )
     sampling_mode = speculative_serving_sampling_mode(effective_sampling)
     if (
         sampling_mode == "sampled"

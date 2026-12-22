@@ -964,7 +964,8 @@ def test_coalesced_streams_report_individual_fallback_or_realized_plan(monkeypat
 
 
 @pytest.mark.parametrize('rollback', [False, True])
-def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None:
+@pytest.mark.parametrize('policy', ['hard', 'hint'])
+def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool, policy: str) -> None:
     async def run() -> None:
         fake = SpeculativeMTPFakeLLM()
         breaker = _MTPCircuitBreaker(threshold=2)
@@ -972,11 +973,12 @@ def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None
             engine_factory=lambda: fake, batch_window_seconds=0.001,
             mtp_circuit_breaker=breaker,
         )
-        sampling = SamplingParams(max_tokens=2, temperature=0.0)
+        budget = dict(thinking_hard_token_cap=2, thinking_close_token_ids=(42, 43)) if policy == 'hint' else {}
+        sampling = SamplingParams(max_tokens=8, temperature=0.0, **budget)
         receipt = _MTPDispatch()
         route = _SPECULATIVE_MTP_BATCH_ROUTE
         decision = {'request_mode': 'automatic'}
-        kwargs = dict(route=route, route_decision=decision, thinking_policy='hard')
+        kwargs = dict(route=route, route_decision=decision, thinking_policy=policy)
         if rollback:
             breaker.disable_new_mtp(reason='mtp_operator_rollback')
 
@@ -990,6 +992,10 @@ def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None
         )
         calls = fake.calls if rollback else fake.mtp_calls
         assert len(calls) == 1 and set(calls[0][0]) == {'stream', 'batch'}
+        if policy == 'hint':
+            dispatched = calls[0][1]
+            assert dispatched.thinking_hard_token_cap == (2 if rollback else None)
+            assert dispatched.thinking_close_token_ids == ((42, 43) if rollback else ())
         assert len(chunks) == len(batch) == 1
         meta = _stream_speculative_mtp_metadata(
             route, _coerce_generation_output(chunks[0]),
@@ -1002,8 +1008,10 @@ def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None
             assert not summary['used']
         else:
             assert summary['used']
-            assert summary['thinking_policy'] == 'hard'
-            assert summary['thinking_controls'] == 'not_applicable'
+            assert summary['thinking_policy'] == policy
+            assert summary['thinking_controls'] == (
+                'prompt_hint_only' if policy == 'hint' else 'not_applicable'
+            )
             assert chunks[0].telemetry is not None
 
     asyncio.run(run())
