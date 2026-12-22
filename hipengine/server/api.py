@@ -3870,10 +3870,12 @@ class _GenerationBatcher:
         decision = item.route_decision or {}
         # Availability and success/failure accounting use one scope per
         # dispatch. A longer peer must not replace a shorter request's bucket.
+        # K0 without static intent never reaches the breaker, so splitting it
+        # by prompt length would only cost batching.
         breaker = self._mtp_circuit_breaker
         bucket = None
         if breaker is not None and (
-            route in {_SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_MTP_AUTO_ROUTE, _SPECULATIVE_MTP_K0_ROUTE}
+            route in {_SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_MTP_AUTO_ROUTE}
             or decision.get("static_intent_allowed")
         ):
             bucket = breaker.context_bucket(item.prompts)
@@ -4151,6 +4153,9 @@ class _GenerationBatcher:
         """
 
         engine = self._engine_factory()
+        if first.stream_queue is None and _engine_supports_independent_generation(engine):
+            for item in (first, *self._queue):
+                self._settle_autoregressive_route(item, engine)
         if first.stream_queue is not None:
             if _engine_supports_controlled_streaming(engine):
                 active_limit = self._route_request_cap(first.route)
@@ -4179,6 +4184,7 @@ class _GenerationBatcher:
                 _SPECULATIVE_MTP_DEFAULT_ROUTE,
                 _SPECULATIVE_MTP_BATCH_ROUTE,
                 _SPECULATIVE_MTP_AUTO_ROUTE,
+                _SPECULATIVE_MTP_K0_ROUTE,
             }
             and _engine_supports_independent_generation(engine)
         ):
@@ -4275,6 +4281,28 @@ class _GenerationBatcher:
         await self._run_group(group)
         if self._queue and self._batch_window_seconds > 0.0:
             await asyncio.sleep(self._batch_window_seconds)
+
+    @staticmethod
+    def _settle_autoregressive_route(item: _QueuedGeneration, engine: Any) -> None:
+        """Put a K0 request without static intent on the ordinary AR route.
+
+        No later stage can admit it to MTP, so it belongs in the resident
+        engine's concurrent AR cohort. K0 with static intent still enters the
+        provider and keeps its route. Streams settle during preparation.
+        """
+
+        if (
+            item.stream_queue is None
+            and item.route == _SPECULATIVE_MTP_K0_ROUTE
+            and _static_eligibility_from_route_decision(item.route_decision) is None
+        ):
+            item.route, item.route_decision = _resolve_realized_generation_route(
+                item.route,
+                group_rows=len(item.prompts),
+                sampling=item.sampling,
+                precomputed_decision=item.route_decision,
+                engine=engine,
+            )
 
     def _launch_controlled_stream(self, item: _QueuedGeneration, engine: Any) -> None:
         self._active_requests += 1

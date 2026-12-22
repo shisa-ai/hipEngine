@@ -5,7 +5,8 @@ import threading
 import pytest
 
 from hipengine.llm import SamplingParams
-from hipengine.server.api import _GenerationBatcher
+from hipengine.generation import GenerationOutput
+from hipengine.server.api import _GenerationBatcher, _MTPCircuitBreaker
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
 
 
@@ -84,3 +85,58 @@ def test_mtp_clients_keep_own_dispatch_when_fast_finishes_first(slow_policy, fas
         else:
             assert sent.thinking_hard_token_cap is None and sent.thinking_close_token_ids == ()
             assert result.mtp_dispatch.controls == "prompt_hint_only"
+
+
+class _Handle:
+    def __init__(self, prompt):
+        self.prompt = prompt
+
+    def result(self):
+        return GenerationOutput(text=f"ar:{self.prompt}", generated_token_ids=(1,))
+
+
+@pytest.mark.parametrize("independent", [True, False])
+def test_requests_that_cannot_speculate_batch_across_prompt_lengths(independent):
+    """K0 without static intent is ordinary AR: no breaker split, no serial queue."""
+
+    class Engine(SpeculativeMTPFakeLLM):
+        supports_independent_generation = independent
+
+        def __init__(self):
+            super().__init__()
+            self.cohorts = []
+
+        def submit_independent_batches_detailed(self, batches):
+            self.cohorts.append([prompts for prompts, _ in batches])
+            return [[_Handle(len(p)) for p in prompts] for prompts, _ in batches]
+
+    async def run():
+        engine = Engine()
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: engine, batch_window_seconds=0.01, max_active_requests=4,
+            mtp_circuit_breaker=_MTPCircuitBreaker(),
+        )
+        prompts = [(7,) * n for n in (10, 300, 600)]
+        decision = {"plan_fingerprint": "p", "admitted": True, "automatic_eligible": False,
+                    "request_mode": "automatic", "static_intent_allowed": False,
+                    "key": {"realized_group_rows": 1}, "selected_candidate_count": 3}
+        results = await asyncio.wait_for(asyncio.gather(*(
+            batcher.submit((p,), SamplingParams(max_tokens=2), route="speculative_mtp_k0",
+                           route_decision=decision, detailed=True, include_batch_metadata=True)
+            for p in prompts
+        )), 5)
+        await batcher.shutdown(grace_seconds=1)
+        return engine, results
+
+    engine, results = asyncio.run(run())
+    assert not engine.mtp_calls
+    if independent:
+        assert [len(cohort) for cohort in engine.cohorts] == [3]
+    else:
+        assert [len(call[0]) for call in engine.calls] == [3]
+    for result in results:
+        shape = result.generation_shape
+        assert shape["route"] == "default" and shape["queue_group"]["request_count"] == 3
+        reported = shape["route_decision"]
+        assert reported["requested_route"] == "speculative_mtp"
+        assert reported["k0_class"] == "pure_k0" and reported["request_mode"] == "automatic"
