@@ -505,6 +505,49 @@ def _text_observer(params, texts, *, remaining_decode=8, drafted=False):
     )
 
 
+@pytest.mark.parametrize("tool", [False, True])
+@pytest.mark.parametrize("budget,draft,expected", [
+    (2, 2, (2, 7)),  # Exact fit: the suffix must beat higher-scoring whitespace.
+    (3, 2, (2, 3)),  # One spare token: publication queues the close after the space.
+    (8, 4, (2,)),    # Logprob scoring must ignore the invalid, rejected draft.
+])
+def test_single_constraint_verify_score_and_publish(tool, budget, draft, expected):
+    from hipengine.generation.constraints import ToolCallConstraintSpec
+    from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
+
+    spec = ToolCallConstraintSpec(tool_names=("read",), mode="required") if tool else None
+    prefix = spec.start_marker + '{"name":"read","arguments":{"x":7' if tool else '{"x":7'
+    suffix = '}}' + spec.end_marker if tool else '}'
+    texts = ("invalid", "invalid", prefix, " ", "invalid", "invalid", "invalid", suffix)
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.generator = SimpleNamespace(tokenizer=SimpleNamespace(
+        decode=lambda ids: texts[ids[0]], encode=lambda text: [texts.index(text)],
+    ))
+    constraints = dict(json_object_close_forcing=not tool, tool_call_constraint=spec)
+    state = RowSamplingState(seed=7, **constraints)
+    params = _params(temperature=0., logprobs=True, **constraints)
+    row = SimpleNamespace(sampling_state=state, sampling_request=params)
+    batch = _chain_batch((draft,))
+    prepared = SimpleNamespace(batch=batch, target_logits=np.stack([
+        _logits_row({2: 9}), _logits_row({3: 10, 7: 7}),
+    ]))
+    summary, _, forced = adapter._sampled_accept_summary(
+        row, prepared, batch, transaction_id=1, remaining_decode=budget,
+    )
+    published = (*summary.accepted_tokens[0], summary.next_tokens[0])
+    assert published == expected
+    metadata = adapter._cycle_token_logprobs(row, prepared, summary, remaining_decode=budget)
+    assert len(metadata) == len(expected)
+    assert not state.generated_tokens
+    observe_published_tokens(
+        state, published,
+        forced_positions=published_forced_positions(batch, summary.accepted_counts, published, forced),
+        observe_text=_text_observer(params, texts, remaining_decode=budget),
+    )
+    assert tuple(state.generated_tokens) == expected
+    assert state.forced_tokens == ((7,) if budget == 3 else ())
+
+
 def test_a_row_text_is_observed_so_the_next_row_is_masked_by_it():
     """A cycle's later rows must see the DFA state the earlier tokens produced.
 

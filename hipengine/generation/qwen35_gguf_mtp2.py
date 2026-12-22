@@ -847,9 +847,9 @@ def _constraint_text_observer(
     once, so each row has to see the text of the tokens before it, exactly as one
     autoregressive step per token would.
 
-    ``depth`` is the number of tokens published before the row's own token, so
-    ``remaining_decode - depth - 1`` is the same budget the autoregressive route
-    compares the closing suffix against. Returns ``None`` when no tokenizer is
+    Draft walks report the child's one-based depth, while publication reports
+    the token's zero-based index. Both need the budget after this token.
+    Returns ``None`` when no tokenizer is
     available, which leaves the walk a pure token walk.
     """
 
@@ -861,9 +861,10 @@ def _constraint_text_observer(
             # The autoregressive route observes no text for an EOS token under a
             # constraint. The rule is shared so the two routes cannot drift.
             return
+        consumed = int(depth) if drafted else int(depth) + 1
         state.observe_selected_token_text(
             token_text_for_id(int(token_id)),
-            remaining_tokens=max(0, int(remaining_decode) - int(depth) - 1),
+            remaining_tokens=max(0, int(remaining_decode) - consumed),
             encode_text=encode_text,
             drafted=bool(drafted),
         )
@@ -882,9 +883,7 @@ def _packed_constraint_callbacks(row, tokenizer, *, drafted: bool):
 
     return decode, _constraint_text_observer(
         params, token_text_for_id=decode, encode_text=tokenizer.encode,
-        # The prefix walk reports the child's one-based depth; commit
-        # reports the published token's zero-based index.
-        remaining_decode=int(params.max_tokens) - len(row.slot.generated_ids) + int(drafted),
+        remaining_decode=int(params.max_tokens) - len(row.slot.generated_ids),
         drafted=drafted,
     )
 
@@ -4509,6 +4508,8 @@ class Qwen35GGUFMTP2Adapter:
                         int(t) for t in tokenizer.encode(str(text))
                     ),
                     remaining_decode=int(remaining_decode),
+                    # Scoring reconstructs draft prefixes, including rejected rows.
+                    drafted=True,
                 )
             ),
         )
