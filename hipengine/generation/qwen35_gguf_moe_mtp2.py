@@ -1163,6 +1163,11 @@ class Qwen35GGUFMoEMTP2Adapter:
             )
             row.full_vocab_logits_d2h = False
             row.logits_d2h_bytes = 0
+        # From here the row is ahead of the scheduler. A later failure must
+        # retire it: AR fallback would drop these tokens from the stream.
+        note_commit = getattr(self.owner, "note_execution_commit", None)
+        if callable(note_commit):
+            note_commit(rid)
         slot.generated_ids.extend(output_ids)
         slot.prev_token = int(output_ids[-1])
         slot.seq_position = int(target.position)
@@ -1274,6 +1279,12 @@ class Qwen35GGUFMoEMTP2Adapter:
             return False
         reason = f"{type(error).__name__}:{error}"
         rows = tuple(self.owner._row(int(value)) for value in plan.speculative_request_ids)
+        if self._committed_request_ids(plan):
+            for row in rows:
+                row.mtp2_failure_reasons.extend(
+                    ("postcommit_eager_commit_ar_fallback_refused", reason)
+                )
+            return False
         if any(
             row.slot is None
             or row.lease is None
@@ -1287,6 +1298,15 @@ class Qwen35GGUFMoEMTP2Adapter:
             self._disabled_requests.add(int(row.request_id))
         return True
 
+    def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
+        """Rows whose tokens this cycle published before the scheduler saw them."""
+
+        committed = getattr(self.owner, "execution_committed_request_ids", None)
+        recorded = committed() if callable(committed) else ()
+        return tuple(
+            int(value) for value in plan.speculative_request_ids if int(value) in recorded
+        )
+
     def containment_evidence(
         self,
         plan: SpecRequestPlan,
@@ -1294,14 +1314,16 @@ class Qwen35GGUFMoEMTP2Adapter:
     ) -> tuple[str, tuple[int, ...]] | None:
         """Retirable rows for a failed MoE cycle the adapter can scope.
 
-        Only the sampled-route capability refusal is scoped here: it is raised
-        before the cycle touches device state, so the plan's rows are
-        canonical and may be retired. Every other MoE failure keeps its existing
-        path (adapter recovery, or fatal when that cannot prove the window).
+        A row whose tokens were already published is ``committed``. The
+        sampled-route capability refusal is raised before the cycle touches
+        device state, so the plan's rows are canonical and may be retired. Every
+        other MoE failure keeps its existing path (adapter recovery, or fatal
+        when that cannot prove the window).
         """
 
         if not isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
-            return None
+            committed = self._committed_request_ids(plan)
+            return ("committed", committed) if committed else None
         return (
             "none",
             tuple(int(value) for value in plan.speculative_request_ids),

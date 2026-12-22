@@ -501,6 +501,34 @@ def test_moe_greedy_graph_failure_keeps_its_recovery_path() -> None:
     )
 
 
+def test_moe_failure_after_publishing_tokens_retires_the_row(monkeypatch) -> None:
+    """The scheduler never saw these tokens, so AR fallback would drop them."""
+
+    import hipengine.generation.qwen35_gguf_moe_mtp2 as moe_module
+
+    adapter = _adapter(declaration=_declaration(), sampling_mode="greedy")
+    row = _row(params=_params(temperature=0.0), sampling_state=None)
+    row.native_greedy = True
+    target = _target(position=3)
+    _wire_execute(adapter, row=row, target=target)
+    committed: set[int] = set()
+    adapter.owner.note_execution_commit = committed.add
+    adapter.owner.execution_committed_request_ids = lambda: frozenset(committed)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("accounting failed")
+
+    monkeypatch.setattr(moe_module, "record_speculative_outputs", fail)
+    with pytest.raises(RuntimeError, match="accounting failed") as caught:
+        adapter.execute_cycle(_plan(), commit=True)
+
+    # The cursors agree, so only the recorded commit can refuse the fallback.
+    assert target.position == row.slot.seq_position
+    assert row.slot.generated_ids == [10, 11, 12]
+    assert adapter.recover_cycle_failure(_plan(), caught.value) is False
+    assert adapter.containment_evidence(_plan(), caught.value) == ("committed", (7,))
+
+
 def test_moe_staged_c2_refuses_a_sampled_row_by_name() -> None:
     """A width-2 MoE target refuses sampled rows instead of argmax-deciding them."""
 

@@ -4152,6 +4152,11 @@ class Qwen35GGUFMTP2Adapter:
                 if bool(getattr(row, "native_sampler", False)):
                     row.full_vocab_logits_d2h = sampled_logit_readback_bytes > 0
                     row.logits_d2h_bytes = sampled_logit_readback_bytes
+            # From here the row is ahead of the scheduler. A later failure must
+            # retire it: AR fallback would drop these tokens from the stream.
+            note_commit = getattr(self.owner, "note_execution_commit", None)
+            if callable(note_commit):
+                note_commit(rid)
             slot.generated_ids.extend(output_ids)
             slot.prev_token = int(output_ids[-1])
             slot.seq_position = int(target.position)
@@ -5832,6 +5837,11 @@ class Qwen35GGUFMTP2Adapter:
                     f"next={next_token} remaining={remaining[index]} "
                     f"summary={gpu_summary!r}"
                 )
+            if callable(note_commit):
+                # Mark before publishing: this row's target is committed, and a
+                # failure after its tokens land cannot fall back to
+                # autoregressive decoding without losing them.
+                note_commit(int(request_id))
             eos_finished = _commit_eager_cycle_row(
                 row,
                 visible=visible,
@@ -5847,11 +5857,6 @@ class Qwen35GGUFMTP2Adapter:
             if self._sampled_route_request(request_id) and not row.native_sampler:
                 for _ in visible:
                     row.sampling_state.random_unit()
-            if callable(note_commit):
-                # This row's visible tokens and cursor are committed, so a
-                # later failure in this cycle cannot fall back to
-                # autoregressive decoding without losing them.
-                note_commit(int(request_id))
             finish_reasons.append("eos" if eos_finished else None)
             row.mtp2_proposal_ms += float(states[index].last_proposal_seconds) * 1000.0
             row.mtp2_target_ms += float(target_seconds) * 1000.0

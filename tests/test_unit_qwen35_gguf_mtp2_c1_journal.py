@@ -678,6 +678,36 @@ def test_post_commit_failure_cannot_roll_back_published_state(monkeypatch) -> No
     assert harness.state.proposal_checkpoint is None
 
 
+def test_failure_after_publishing_tokens_retires_the_row(monkeypatch) -> None:
+    """The scheduler never saw these tokens, so AR fallback would drop them."""
+    harness = _Harness(monkeypatch)
+    committed: set[int] = set()
+    harness.adapter.owner.note_execution_commit = committed.add
+    harness.adapter.owner.execution_committed_request_ids = lambda: frozenset(committed)
+    harness.row.mtp2_recoverable_failures = 0
+    harness.row.mtp2_failure_reasons = []
+    harness.propose()
+    harness.adapter._repair_provider_state = (
+        lambda state, accepted_count, candidate_count: None
+    )
+    harness.state.proposal_device = None
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("accounting failed")
+
+    monkeypatch.setattr(mtp2_module, "record_speculative_outputs", fail)
+    with pytest.raises(RuntimeError, match="accounting failed") as caught:
+        harness.execute()
+
+    # The cursors agree, so only the recorded commit can refuse the fallback.
+    assert harness.target.position == harness.row.slot.seq_position
+    assert harness.row.slot.generated_ids == [_ROOT_TOKEN, 101, 102, 104]
+    assert harness.adapter.recover_cycle_failure(harness.plan, caught.value) is False
+    assert harness.adapter.containment_evidence(harness.plan, caught.value) == (
+        "committed", (_RID,),
+    )
+
+
 def test_release_failure_after_commit_keeps_the_backup_reachable(monkeypatch) -> None:
     harness = _Harness(monkeypatch)
     harness.propose()
