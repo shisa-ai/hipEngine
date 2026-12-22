@@ -410,6 +410,8 @@ def test_bulk_prefill_writes_only_leased_pages() -> None:
 @pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
 def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch) -> None:
     """Move only the private page while extending the same long prompt."""
+    from hipengine.core.memory import copy_device_to_host
+
     if not _hip_available():
         pytest.skip("HIP runtime is not available")
     prompt = np.random.RandomState(20261222).randint(16, 248000, size=576).tolist()
@@ -444,9 +446,21 @@ def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch)
 
             monkeypatch.setattr(type(source.runner), "_run_full_attention_prefill_layer_aotriton", observe)
             observations = []
+            def prefix_bytes():
+                planes = []
+                for buffers in (prefix.backing.full_key_caches, prefix.backing.full_value_caches):
+                    plane = next(buf for buf in buffers if buf is not None)
+                    host = np.empty(plane.nbytes, dtype=np.uint8)
+                    copy_device_to_host(host.ctypes.data, plane, runtime=source.runtime)
+                    planes.append(host.reshape(prefix.backing.pages, -1)[1:3].tobytes())
+                return planes
+
+            original = prefix_bytes()
             for request_id in (3, 4):
-                # Hold the first private page until both passes finish.
-                allocation = pool.admit_with_shared_prefix(request_id, prefix.block_ids, suffix_pages=1)
+                # Hold both forks for a mixed batch after the single-slot controls.
+                allocation = pool.fork_copy_on_write(
+                    request_id, prefix.block_ids, suffix_pages=1, first_divergent_token=512,
+                )
                 leases.append(allocation)
                 assert allocation.block_ids == (1, 2, request_id)
                 peer.bind_device_kv_allocation(pool, allocation)
@@ -469,6 +483,40 @@ def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch)
                     peer.unbind_device_kv_allocation()
             assert observations[0][:2] == observations[1][:2]
             np.testing.assert_array_equal(observations[0][2], observations[1][2])
+            assert prefix_bytes() == original
+
+            # Keep token order fixed while swapping the contiguous and gapped leases.
+            suffixes = [prompt[512:], prompt[512:][::-1]]
+            with Qwen35GGUFResidentSession(
+                _PRODUCTION_MODEL, shared_runner=source.runner, **options,
+            ) as other:
+                sessions = (peer, other)
+                mixed = []
+                for gap in (1, 0):
+                    forks = leases[-2:] if gap else leases[-2:][::-1]
+                    try:
+                        for slot, fork in zip(sessions, forks, strict=True):
+                            slot.bind_device_kv_allocation(pool, fork)
+                            slot.reset()
+                            assert slot.clone_prefix_state_from(source, position=512) > 0
+                        routes.clear()
+                        results = peer.prefill_batch_native(
+                            suffixes, sessions=sessions, full_prompt_lengths=[576, 576],
+                            return_logits=True,
+                        )
+                        assert peer.last_packed_prefill_plan["gapped_gather_slots"] == [gap]
+                        assert tuple(routes) == observations[0][0] * 2
+                        assert prefix_bytes() == original
+                        assert all(slot.position == 576 for slot in sessions)
+                        logits = np.stack([result.logits for result in results])
+                        assert logits.shape[0] == 2 and np.isfinite(logits).all()
+                        assert not np.array_equal(logits[0], logits[1])
+                        mixed.append(logits)
+                    finally:
+                        for slot in sessions:
+                            if slot.device_kv_allocation is not None:
+                                slot.unbind_device_kv_allocation()
+                np.testing.assert_array_equal(*mixed)
         finally:
             if source.device_kv_allocation is not None:
                 source.unbind_device_kv_allocation()
