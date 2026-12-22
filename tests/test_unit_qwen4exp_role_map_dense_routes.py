@@ -69,6 +69,10 @@ STEM_EXAMPLES = {
     "q8_0_dense_wide_bf16_kernel": "q8_0_dense_wide_bf16_kernel<128, 256, 64, 64>",
     "q8_0_dense_wide_residual_kernel":
         "q8_0_dense_wide_residual_kernel<64, 128, 32, 32, true, 3>",
+    "q8_0_dense_wide_streamk_partial_kernel":
+        "q8_0_dense_wide_streamk_partial_kernel<half, 128, 128, 32, 32, true>",
+    "q8_0_dense_wide_streamk_reduce_kernel":
+        "q8_0_dense_wide_streamk_reduce_kernel<half, 128, 128, 32, 32, true>",
     "q8_0_dense_split64x128_kernel": "q8_0_dense_split64x128_kernel<true>",
     "gguf_q8_0_prefill_wmma": "gguf_q8_0_prefill_wmma_kernel",
     "gguf_q8_0_prefill_dual_wmma": "gguf_q8_0_prefill_dual_wmma_kernel",
