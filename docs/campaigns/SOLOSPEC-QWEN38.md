@@ -175,15 +175,22 @@ cache:
 
 ## Punchlist
 
-- [~] **S0.1 Baseline.** Record clean-tree AR and MTP decode + prefill numbers
+- [x] **S0.1 Baseline.** Record clean-tree AR and MTP decode + prefill numbers
   for Qwen3.8-27B `Q4_K_M` on `gfx1151` with exact commands and artifact
   paths; confirm the 12.1 / 27.5 tok/s rows and the MTP candidate budget.
-  **Evidence (2026-12-23, `ad2fa1ed9`, TheRock 10.2, clean tree):** AR via
+  **Evidence (2026-12-23, TheRock 10.2, clean tree):**
+  AR at `ad2fa1ed9` via
   `scripts/run_gfx1151_bench.sh benchmarks/results/2026-12-22-gfx1151-release/halo.py dense /models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf /tmp/solospec-baseline/ar.json`:
   prefill median **602.77 tok/s** (min 592.18, max 604.83), decode median
-  **12.132 tok/s** (min 12.121, max 12.146), production profile, artifact
-  `/tmp/solospec-baseline/ar.json`. MTP run pending (the first attempt hit
-  the clean-worktree guard after S0.2/S1.1 files were created).
+  **12.132 tok/s** (min 12.121, max 12.146), production profile. MTP at
+  `dc6b05d9a` via
+  `scripts/run_gfx1151_bench.sh benchmarks/results/2026-12-22-gfx1151-mtp/w7900.py dense /models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf /tmp/solospec-baseline/mtp.json --mtp`:
+  decode median **27.474 tok/s** (min 23.177, max 31.122), prefill median
+  **536.54 tok/s**, acceptance **65.69%** (1,011 accepted / 1,539 generated
+  over 516 cycles; 1.959 accepted and 2.983 generated draft tokens per cycle,
+  confirming the 3-token MTP budget), production profile, artifact
+  `/tmp/solospec-baseline/mtp.json`. Published rows (12.1 / 27.5 tok/s) are
+  reproduced.
 - [x] **S0.2 Adapter loader and mapping test.** Load
   `/models/solospec/Qwen3.8-27B-SoloSpec` without torch, verify hashes,
   validate the 128 tensors map to the 64 `ssm_out` / `attn_output` weights
