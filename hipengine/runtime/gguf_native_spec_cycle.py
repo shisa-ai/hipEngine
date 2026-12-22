@@ -14,6 +14,7 @@ fall back silently because the graph may already have mutated state/KV.
 from __future__ import annotations
 
 from dataclasses import dataclass, field as dataclass_field, replace
+from functools import wraps
 import os
 import time
 from typing import Any, Sequence
@@ -60,6 +61,7 @@ from hipengine.speculative.native_cycle import (
     NativeSpecCycleResult,
     NativeSpecCycleStage,
     NativeSpecCycleStatus,
+    NativeSpecTargetCommitUncertainError,
 )
 # Importing the provider registers the four-axis launcher factory.  Runtime
 # dispatch below still resolves by key rather than branching on backend.
@@ -75,6 +77,28 @@ class NativeSpecTargetGraphUnsupportedError(RuntimeError):
 
 class NativeSpecTargetContextResourceError(RuntimeError):
     """A capable native target route exposes no allocated context capacity."""
+
+
+def _report_uncertain_commit(launch):
+    """Name every launch failure that may have left the target committed.
+
+    Failures before submission leave the target alone and keep their own type.
+    """
+
+    @wraps(launch)
+    def wrapper(self, *args, **kwargs):
+        self.launch_phase = "staging"
+        try:
+            return launch(self, *args, **kwargs)
+        except Exception as exc:
+            if not self.device_accept_commit or self.launch_phase == "staging":
+                raise
+            raise NativeSpecTargetCommitUncertainError(
+                f"native target graph may have committed: {type(exc).__name__}: {exc}",
+                graph_completed=self.launch_phase == "completed",
+            ) from exc
+
+    return wrapper
 
 
 NATIVE_SPEC_TARGET_GRAPH_CONTEXT_BUCKET_MISS = "target_graph_context_bucket_miss"
@@ -1265,6 +1289,8 @@ class Qwen35GGUFNativeB2TargetGraph:
     capture_reported: bool = False
     closed: bool = False
     native_result: NativeSpecCycleResult | None = None
+    # "staging", "submitted" or "completed": how far the latest launch got.
+    launch_phase: str = "staging"
 
     def compatible_with(
         self,
@@ -1407,6 +1433,7 @@ class Qwen35GGUFNativeB2TargetGraph:
             verify_f32_post_norm=verify_f32_post_norm,
         ) is None
 
+    @_report_uncertain_commit
     def launch(
         self,
         input_token_ids: Sequence[int] | None = None,
@@ -1532,6 +1559,7 @@ class Qwen35GGUFNativeB2TargetGraph:
         )
 
         submit_start = time.perf_counter()
+        self.launch_phase = "submitted"
         result = self.launcher.launch(control)
         self.session.last_native_spec_target_submit_ms = (
             time.perf_counter() - submit_start
@@ -1541,6 +1569,7 @@ class Qwen35GGUFNativeB2TargetGraph:
         if result.status is not NativeSpecCycleStatus.COMPLETE:
             self.native_result = result
             raise native_spec_cycle_error(result, "native target graph")
+        self.launch_phase = "completed"
 
         readback_start = time.perf_counter()
         hidden_size = int(self.session.runner.hidden_size)

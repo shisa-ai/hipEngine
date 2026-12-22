@@ -19,6 +19,8 @@ from hipengine.core.memory import (
 from hipengine.generation.mtp_sampled_accept import observe_published_tokens
 from hipengine.generation.qwen35_gguf_mtp2 import (
     _DeviceSampledAcceptPlan,
+    _has_device_fault,
+    _uncertain_target_commit,
     sampled_route_qualified_for,
 )
 from hipengine.generation.sampling import (
@@ -1285,18 +1287,28 @@ class Qwen35GGUFMoEMTP2Adapter:
                     ("postcommit_eager_commit_ar_fallback_refused", reason)
                 )
             return False
-        if any(
-            row.slot is None
-            or row.lease is None
-            or int(row.lease.session.position) != int(row.slot.seq_position)
-            for row in rows
-        ):
+        if _uncertain_target_commit(error) or not all(map(self._cursor_canonical, rows)):
+            for row in rows:
+                row.mtp2_failure_reasons.extend(
+                    ("uncertain_target_commit_ar_fallback_refused", reason)
+                )
             return False
         for row in rows:
             row.mtp2_recoverable_failures += 1
             row.mtp2_failure_reasons.extend(("precommit_failure_ar_fallback", reason))
             self._disabled_requests.add(int(row.request_id))
         return True
+
+    @staticmethod
+    def _cursor_canonical(row: Any) -> bool:
+        """Whether the target cursor still matches the row's published tokens."""
+
+        return (
+            row is not None
+            and row.slot is not None
+            and row.lease is not None
+            and int(row.lease.session.position) == int(row.slot.seq_position)
+        )
 
     def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
         """Rows whose tokens this cycle published before the scheduler saw them."""
@@ -1316,14 +1328,25 @@ class Qwen35GGUFMoEMTP2Adapter:
 
         A row whose tokens were already published is ``committed``. The
         sampled-route capability refusal is raised before the cycle touches
-        device state, so the plan's rows are canonical and may be retired. Every
-        other MoE failure keeps its existing path (adapter recovery, or fatal
-        when that cannot prove the window).
+        device state, so the plan's rows are canonical and may be retired. A
+        target that advanced, or may have, without its tokens being published
+        is ``partial``: the cycle covers exactly the plan's row, so only that
+        row is lost. A device fault, or a failure the adapter cannot place,
+        stays fatal.
         """
 
         if not isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
             committed = self._committed_request_ids(plan)
-            return ("committed", committed) if committed else None
+            if committed:
+                return "committed", committed
+            if _has_device_fault(error):
+                return None
+            planned = tuple(int(value) for value in plan.speculative_request_ids)
+            if _uncertain_target_commit(error) or not all(
+                self._cursor_canonical(self.owner._row(rid)) for rid in planned
+            ):
+                return "partial", planned
+            return None
         return (
             "none",
             tuple(int(value) for value in plan.speculative_request_ids),
