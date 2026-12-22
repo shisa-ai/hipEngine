@@ -242,15 +242,40 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     assert "docs/HOWTO-README.md" in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
 
-def _expected_public_row(artifact: dict) -> str:
+def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> str:
     expected = f"| {artifact['model']} | {artifact['quant']} |"
-    for phase, tokens in [('prefill', 512), ('decode', 128)]:
-        rates = [tokens / r[phase + '_s'] for r in artifact['rows'] if r['visit'] >= 0]
-        summary = artifact['summary'][phase + '_tok_s']
-        assert (summary['min'], summary['median'], summary['max']) == (
-            min(rates), statistics.median(rates), max(rates)
-        )
-        expected += f" **{summary['median']:.1f}** |"
+    prefill = prefill_artifact['models'][key]
+    prefill_rates = [
+        4096 / row['prefill_s']
+        for row in prefill['rows']
+        if row['length'] == 4096 and row['visit'] >= 0
+    ]
+    prefill_summary = prefill['summary']['4096']['prefill_tok_s']
+    assert (prefill_summary['min'], prefill_summary['median'], prefill_summary['max']) == (
+        min(prefill_rates), statistics.median(prefill_rates), max(prefill_rates)
+    )
+    expected += f" **{prefill_summary['median']:.1f}** |"
+
+    release_prefill_rates = [
+        512 / row['prefill_s'] for row in artifact['rows'] if row['visit'] >= 0
+    ]
+    release_prefill_summary = artifact['summary']['prefill_tok_s']
+    assert (
+        release_prefill_summary['min'],
+        release_prefill_summary['median'],
+        release_prefill_summary['max'],
+    ) == (
+        min(release_prefill_rates),
+        statistics.median(release_prefill_rates),
+        max(release_prefill_rates),
+    )
+
+    decode_rates = [128 / row['decode_s'] for row in artifact['rows'] if row['visit'] >= 0]
+    decode_summary = artifact['summary']['decode_tok_s']
+    assert (decode_summary['min'], decode_summary['median'], decode_summary['max']) == (
+        min(decode_rates), statistics.median(decode_rates), max(decode_rates)
+    )
+    expected += f" **{decode_summary['median']:.1f}** |"
     return expected
 
 
@@ -264,6 +289,9 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     assert report['prompt_tokens'] == 512 and report['capacity'] == 1
     assert report['prefix_cache'] == report['speculative_mtp_serving'] == 'off'
     assert set(report['models']) == {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'nemo', 'ornith'}
+    prefill_results = root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json'
+    prefill_report = json.loads(prefill_results.read_text(encoding='utf-8'))
+    assert set(prefill_report['models']) == set(report['models'])
     for key, model in report['models'].items():
         if key in ('nemo', 'paro'):
             assert model['execution_profile'] is None and model['manifest'] is None
@@ -277,7 +305,7 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
             if category == 'code':
                 assert rows[0]['prompt'] == model['logits']['prompt']
-        expected = _expected_public_row(model)
+        expected = _expected_public_row(model, key, prefill_report)
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
             assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 
@@ -319,6 +347,10 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
     release = json.loads((repo_root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
+    prefill = json.loads(
+        (repo_root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
+    )
+    prefill_4096 = prefill['models']['flash']['summary']['4096']['prefill_tok_s']
     speculative = json.loads(
         (results.parent / '2026-12-22-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
@@ -330,7 +362,7 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     assert decode == flash['decode_tok_s']['median']
     expected = (
         "| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | "
-        f"**{rates['prefill_tok_s']['median']:.1f}** | "
+        f"**{prefill_4096['median']:.1f}** | "
         f"**{rates['decode_tok_s']['median']:.1f}** | "
         f"**{decode:.1f}** |"
     )
