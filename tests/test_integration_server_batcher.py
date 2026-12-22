@@ -411,6 +411,157 @@ def test_open_mtp_breaker_rejects_explicit_streaming_requests(endpoint: str) -> 
     assert fake.calls == []
 
 
+def _open_mtp_breaker_before_batcher_stream_submission(
+    app: Any,
+    fake: Any,
+) -> list[dict[str, Any]]:
+    """Open the MTP breaker after HTTP preparation, before queued dispatch.
+
+    The endpoint resolves its generation route during preparation and then
+    submits to ``generation_batcher.stream``. Opening the breaker inside that
+    submission, before the original batcher queues the request, reproduces a
+    breaker transition in the window between preparation and queued dispatch.
+    """
+
+    breaker = app.state.hipengine_mtp_circuit_breaker
+    batcher = app.state.hipengine_generation_batcher
+    original_stream = batcher.stream
+    prepared: list[dict[str, Any]] = []
+
+    async def open_breaker_then_stream(prompts, sampling, **kwargs):
+        scope = breaker.scope(fake, prompts)
+        prepared.append(
+            {
+                "scope": scope,
+                "route": kwargs.get("route"),
+                "route_decision": kwargs.get("route_decision"),
+            }
+        )
+        for index in range(breaker.threshold):
+            breaker.record_failure(
+                scope,
+                RuntimeError(f"late MTP failure {index}"),
+            )
+        assert breaker.is_open(scope) is True
+        async for chunk in original_stream(prompts, sampling, **kwargs):
+            yield chunk
+
+    batcher.stream = open_breaker_then_stream
+    return prepared
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize('controlled', [False, True])
+def test_streaming_automatic_mtp_late_breaker_reports_actual_fallback(
+    endpoint: str, controlled: bool,
+) -> None:
+    fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+    fake.supports_controlled_streaming = controlled
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            eager_load=False,
+            speculative_mtp_serving="enabled",
+            generation_batch_window_ms=0.0,
+        ),
+        llm=fake,
+    )
+    prepared = _open_mtp_breaker_before_batcher_stream_submission(app, fake)
+    payload = {
+        "model": "fake-model",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True, "include_hipengine": True},
+    }
+    if endpoint.endswith("chat/completions"):
+        payload["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        payload["prompt"] = "hello"
+
+    response = TestClient(app).post(endpoint, json=payload)
+
+    assert response.status_code == 200
+    payloads = _sse_payloads(response.text)
+    assert not any(item.get("error") for item in payloads)
+    assert len(prepared) == 1
+    assert prepared[0]["route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert prepared[0]["route_decision"]["request_mode"] == "automatic"
+    assert prepared[0]["route_decision"]["selected_route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    done = next(
+        item["choices"][0]
+        for item in payloads
+        if item.get("choices") and item["choices"][0].get("finish_reason")
+    )
+    hipengine = done["hipengine"]
+    assert hipengine["generation_shape"]["route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    decision = hipengine["generation_shape"]["route_decision"]
+    assert decision["selected_route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    assert decision["reason"] == "mtp_circuit_breaker_open"
+    assert decision["evidence"] == "circuit_breaker_scope_open"
+    assert hipengine["speculative_mtp"]["effective_route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    assert hipengine["speculative_mtp"]["used"] is False
+    assert hipengine["speculative_mtp"]["decision_reason"] == "mtp_circuit_breaker_open"
+    assert fake.mtp_calls == []
+    assert len(fake.stream_calls) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize('controlled', [False, True])
+def test_streaming_explicit_mtp_late_breaker_refuses(endpoint: str, controlled: bool) -> None:
+    fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+    fake.supports_controlled_streaming = controlled
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            eager_load=False,
+            speculative_mtp_serving="enabled",
+            generation_batch_window_ms=0.0,
+        ),
+        llm=fake,
+    )
+    prepared = _open_mtp_breaker_before_batcher_stream_submission(app, fake)
+    payload = {
+        "model": "fake-model",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True, "include_hipengine": True},
+        "speculative_mtp": True,
+    }
+    if endpoint.endswith("chat/completions"):
+        payload["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        payload["prompt"] = "hello"
+
+    response = TestClient(app).post(endpoint, json=payload)
+
+    assert response.status_code == 200
+    payloads = _sse_payloads(response.text)
+    errors = [item["error"] for item in payloads if item.get("error")]
+    assert len(errors) == 1
+    error = errors[0]
+    assert error["code"] == "engine_unavailable"
+    assert error["param"] == "speculative_mtp"
+    assert error["hipengine"]["speculative_mtp"]["reason"] == "mtp_circuit_breaker_open"
+    assert "mtp_circuit_breaker_open" in error["message"]
+    assert not any(
+        choice.get("text") or choice.get("delta", {}).get("content")
+        for item in payloads
+        if item.get("choices")
+        for choice in item["choices"]
+    )
+    assert len(prepared) == 1
+    assert prepared[0]["route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert prepared[0]["route_decision"]["request_mode"] == "explicit"
+    assert prepared[0]["route_decision"]["selected_route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert fake.mtp_calls == []
+    assert fake.calls == []
+    assert fake.stream_calls == []
+
+
 def test_operator_mtp_rollback_rejects_new_explicit_requests_until_restart() -> None:
     fake = SpeculativeMTPFakeLLM()
     config = ServerConfig(

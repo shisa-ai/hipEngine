@@ -2550,6 +2550,8 @@ class _MTPDispatch:
 
     policy: str | None = None
     controls: str | None = None
+    stream_route: str | None = None
+    stream_decision: Mapping[str, Any] | None = None
 
     def record(self, policy: str | None, original: SamplingParams, sent: SamplingParams) -> None:
         self.policy = policy
@@ -4351,8 +4353,25 @@ class _GenerationBatcher:
             )
         )
 
+    def _resolve_stream_dispatch(self, item: _QueuedGeneration, engine: Any) -> None:
+        # Availability can change while the prepared request waits in the queue.
+        item.route, item.route_decision = _mtp_unavailable_route_fallback(
+            item.route,
+            requested_route=item.route,
+            route_decision=item.route_decision,
+            breaker=self._mtp_circuit_breaker,
+            engine=engine,
+            prompts=item.prompts,
+            group_rows=len(item.prompts),
+            output_horizon_tokens=int(item.sampling.max_tokens),
+        )
+        if item.mtp_dispatch is not None:
+            item.mtp_dispatch.stream_route = item.route
+            item.mtp_dispatch.stream_decision = item.route_decision
+
     async def _run_controlled_stream(self, item: _QueuedGeneration, engine: Any) -> None:
         try:
+            self._resolve_stream_dispatch(item, engine)
             if len(item.prompts) == 1:
                 await self._stream_single(item, engine=engine)
             elif _engine_supports_stream_many(engine):
@@ -4391,18 +4410,7 @@ class _GenerationBatcher:
             if len(group) == 1 and group[0].stream_queue is not None:
                 stream_item = group[0]
                 engine = self._engine_factory()
-                stream_route, stream_decision = _mtp_unavailable_route_fallback(
-                    stream_item.route,
-                    requested_route=stream_item.route,
-                    route_decision=stream_item.route_decision,
-                    breaker=self._mtp_circuit_breaker,
-                    engine=engine,
-                    prompts=stream_item.prompts,
-                    group_rows=len(stream_item.prompts),
-                    output_horizon_tokens=int(stream_item.sampling.max_tokens),
-                )
-                stream_item.route = stream_route
-                stream_item.route_decision = stream_decision
+                self._resolve_stream_dispatch(stream_item, engine)
                 if len(stream_item.prompts) == 1:
                     await self._stream_single(stream_item, engine=engine)
                     return
@@ -18258,6 +18266,9 @@ def _stream_speculative_mtp_metadata(
     route_decision: Mapping[str, Any] | None,
     mtp_dispatch: _MTPDispatch | None,
 ) -> dict[str, Any]:
+    if mtp_dispatch is not None and mtp_dispatch.stream_route is not None:
+        route = mtp_dispatch.stream_route
+        route_decision = mtp_dispatch.stream_decision
     if str(route) == _SPECULATIVE_MTP_DEFAULT_ROUTE and route_decision is None:
         return {}
     generation_shape: dict[str, Any] = {"route": str(route)}
