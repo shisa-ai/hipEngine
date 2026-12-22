@@ -1,0 +1,242 @@
+---
+status: current
+owns: SoloSpec two-pass self-speculative decoding campaign for Qwen3.8-27B on gfx1151: adapter/geometry mapping, draft/verify design, work items, correctness and performance gates, and closure criteria.
+---
+# SoloSpec on Qwen3.8-27B (gfx1151)
+
+Snapshot: **2026-12-23**. Branch `solospec` from `main` (`ed7763710` plus the
+`4f35216d0` TODO edit). Target:
+`/models/gguf/Qwen3.8-27B-Q4_K_M.gguf` (16 GB, GGUF `Q4_K_M`, `gfx1151`).
+Adapter: `nvidia/Qwen3.8-27B-SoloSpec` (checkpoint revision
+`2e1c77c5e46b2553cb15bafde6ea8a33852eb879`, local copy
+`/models/solospec/Qwen3.8-27B-SoloSpec`, hashes verified against
+`SHA256SUMS`). Reference: NVlabs SoloSpec paper (2026-12-14), NVlabs/SoloSpec
+code, and llama.cpp PR #35316.
+
+## Objective
+
+Make SoloSpec a working, exact, production-quality speculative route for
+Qwen3.8-27B on `gfx1151`, then beat the current routes on the same host.
+
+Current local routes for Qwen3.8-27B `Q4_K_M` on `gfx1151`
+(`benchmarks/README.md`, 2026-12-22 refresh):
+
+| Route | Decode tok/s | Notes |
+| --- | ---: | --- |
+| Autoregressive (AR) | 12.1 | 512-input/128-output release row; 82.6 ms/token |
+| MTP | 27.5 | 2.27x AR; current speculative route |
+| DFlash2 (earlier B3 run) | 10.45 weighted vs 11.47 AR | 0.91x AR, rejected (worklog `20261221T035340`) |
+| DSpine (earlier) | 3.51 vs 11.42 AR | 0.31x AR, rejected |
+
+Prefill is 570.7 tok/s at 4,096 input tokens (same 2026-12-22 row).
+
+Paper reference (Qwen3.8-27B NVFP4, RTX PRO 6000, SGLang, batch 1, temperature
+1, main sets): SoloSpec two-pass 3.07x AR, one-pass 3.15x, accepted length
+6-7.5 tokens per block; DFlash2 2.67x, MTP 2.05x, DSpark 1.94x. Block cost is
+2.0-2.8 AR steps on non-MoE targets (DFlash2/DFlash: 1.3-1.5). The paper's
+speed advantage is from accepted length, not cheaper per-pass cost.
+
+**Target on `gfx1151`:** exact greedy parity with AR, decode above MTP's
+27.5 tok/s, aiming for 35-40 tok/s (about 3x AR) at block cost near 2x AR and
+accepted length at least 6. This is a projection, not a claim; the first
+same-host measurement decides the real ceiling.
+
+## Checkpoint and geometry (verified 2026-12-23)
+
+GGUF metadata for `/models/gguf/Qwen3.8-27B-Q4_K_M.gguf`:
+
+| Field | Value |
+| --- | --- |
+| Architecture | `qwen35` (`Qwen3_5ForConditionalGeneration` text path) |
+| Blocks | `block_count = 65`: 64 main layers + 1 trailing NextN/MTP block |
+| Layer pattern | 48 `linear_attention` (GDN) + 16 `full_attention`; full attention at layers 3, 7, ..., 63 (`full_attention_interval = 4`) |
+| Hidden / FFN | 5,120 / 17,408 |
+| Full attention | 24 Q heads, 4 KV heads, head_dim 256, output gate on (`q_width = 6,144`), partial RoPE 64 dims, theta 1e7 |
+| GDN | 16 groups, `inner_size = 6,144`, `state_size = 128`, `time_step_rank = 48`, `conv_kernel = 4`; value head dim 128 |
+| Vocabulary / head | 248,320; untied `output.weight` Q6_K; `token_embd.weight` Q4_K |
+| Mask token | `<|fim_pad|>` = 248063 |
+| EOS / stop | `eos_token_id = 248046` (generation config also lists 248044) |
+| MTP | `nextn_predict_layers = 1`; MTP route already supported |
+
+Adapter (`nvidia/Qwen3.8-27B-SoloSpec`, PEFT LoRA, two-pass):
+
+- `adapter_config.json`: `r = 128`, `lora_alpha = 256` (scale `2.0`),
+  `target_modules = ["o_proj", "out_proj"]`, F32 weights, 92,274,688
+  parameters, 128 tensors.
+- Per layer, one LoRA pair (A `[128, 6144]`, B `[5120, 128]`):
+  - GDN layer `i` (`linear_attn.out_proj`) maps to GGUF
+    `blk.i.ssm_out.weight` `[5120, 6144]`. LoRA input is the GDN output-norm
+    handoff (`scratch.recurrent_bf16` in the runner), output is the
+    `ssm_out` projection.
+  - Full-attention layer `i` (`self_attn.o_proj`) maps to GGUF
+    `blk.i.attn_output.weight` `[5120, 6144]`. LoRA input is the gated
+    attention output (`gated_ptr`), output is the `attn_output` projection.
+  - Exact layer sets: GDN `0,1,2,4,5,6,...,60,61,62`; attention
+    `3,7,11,...,59,63`.
+- LiteTree head (`litetree/head.safetensors`, 8,279,929 parameters, 17
+  tensors): `K = 20` candidates, `depth = 31`, `r = 512`, `d = 5120`,
+  `d_h = 5120`, `hid = 512`, `m_h = 32`; trained against the frozen BF16
+  Qwen3.8-27B token embedding (manifest hash
+  `a158f24c...`). Inputs: 31 draft hidden rows, per-position top-20
+  ids/log-probs, and the root token.
+
+## Mechanism in hipEngine
+
+SoloSpec is two-pass self-speculation with no second model and no extra KV
+cache:
+
+1. **Draft pass** (LoRA on): process a block of `B` rows starting at the
+   current position: row 0 is the pending token, rows 1..B-1 are mask tokens
+   (later optionally carried soft embeddings). Full-attention layers attend
+   bidirectionally inside the block (all rows see the committed prefix plus
+   all `B` block rows). GDN layers run their recurrence over the block from
+   the committed state into scratch state. Apply the LoRA delta to
+   `attn_output` / `ssm_out` on every layer. Capture the post-output-norm
+   hidden rows and run the LM head to get draft tokens for positions 1..B-1.
+   Draft writes must not commit: snapshot and restore the 48 GDN layers'
+   conv + recurrent state (about 3 MiB recurrent + 160 KiB conv per layer,
+   about 152 MiB total) and let the verifier overwrite the draft KV rows.
+2. **Verify pass** (LoRA off): run the existing causal target verifier over
+   `[root] + drafts` (the existing `verify_target_block` bulk path, with
+   `capture_linear_state_rows=True`, `defer_linear_state_commit=True`).
+   Compare target row `j` with `drafts[j]` (verifier row `j` predicts the
+   token after row `j`), accept the matching prefix, take the next target
+   token as the bonus, and commit the accepted row with
+   `_commit_verify_linear_state_row(k, position=start+k+1)` as DSpine/EAGLE-4
+   do. Full-attention KV beyond the committed cursor is ignored and
+   overwritten later.
+3. **Carry** (optional after chain works): initialize the next draft's
+   masked rows from the verifier's top-k distributions on the rejected
+   suffix (`top-k` weighted embedding sum), as in the reference rollout.
+4. **LiteTree** (optional after chain works): score top-20 candidates with
+   the released head, build a best-first 32-node tree, verify with an
+   ancestor mask (existing tree-aware paged prefill kernel pattern), and walk
+   the accepted path. Per-branch GDN state needs explicit handling.
+
+### Integration points
+
+- `hipengine/runtime/qwen35_gguf_runner.py` (`Qwen35GGUFResidentSession`):
+  `prefill`, `verify_target_block`, `_run_bulk_prefill_and_sample`,
+  `_run_full_attention_prefill_layer_aotriton`,
+  `_run_linear_attention_prefill_layer_rows`, `_run_post_attention_ffn_rows`,
+  `_linear_state_snapshot` / `_restore_linear_state_snapshot`,
+  `_commit_verify_linear_state_row`, `_bulk_prefill_scratch` spans.
+- Full-attention draft: reuse the registered BF16 paged prefill kernel
+  (`qwen35_paged_full_attn_prefill_gqa_gate_bf16_spans`, and the
+  `global_scores` variant for long context) by supplying draft attention
+  spans where every row has `context_count = start + B` and
+  `row_position = start + B - 1`; the kernel's visible length is
+  `min(context_count, row_position + 1)`, so every row sees the prefix and
+  all block rows. KV append spans stay per-row (`start + i`). The existing
+  tree kernel is FP16-gate/FP16-output and shared-score-bounded; the GGUF
+  path is BF16.
+- GDN draft: reuse `_run_linear_attention_prefill_layer_rows` over `B` rows
+  from the committed state, with state snapshot/restore around the draft
+  pass and no state commit.
+- LoRA: load the adapter without torch (safetensors + NumPy or the existing
+  loader helpers) and add a small HIP kernel or dense GEMM for
+  `y += 2.0 * B @ (A @ x)` (BF16 activation/output, FP32 accumulation) on
+  the two projection sites. Apply only in draft mode.
+- Draft LM head: reuse the batched row LM head path over the `B-1` hidden
+  rows; chain needs argmax only, LiteTree needs top-20 logprobs and hidden
+  rows.
+- Provider: an independent `FeatureDraftTextProvider` like
+  `hipengine/generation/qwen35_gguf_dspine.py` /
+  `qwen35_gguf_eagle4.py`, registered for
+  `SpeculativeProviderKey(provider="solospec", target_model="qwen3_5_gguf",
+  backend="hip_gfx1151", quant="gguf_q4_k_m")`. Explicit attach first
+  (`speculative_provider="solospec"`, `draft_model=<adapter dir>`);
+  greedy-only bring-up. Sampled verification is a later scope.
+
+## Risks and unknowns
+
+- **Draft pass cost.** A 32-row full-model pass reads the 16 GB Q4_K_M weights
+  once, but GDN prefill over 32 rows across 48 layers and the 16 attention
+  layers may not stay near bandwidth-bound on `gfx1151`. Measure draft and
+  verify separately before tuning block width.
+- **Quant mismatch.** The adapter was trained against the NVFP4 base; the
+  local target is GGUF Q4_K_M. Verification is exact regardless, but
+  acceptance length may drop. Measure real-prompt acceptance before
+  optimizing kernels.
+- **LiteTree embedding hash.** The head checks the frozen BF16 token
+  embedding hash; GGUF `token_embd` is Q4_K. Chain bring-up needs no
+  embedding. The tree path can use a dequantized embedding or a separate
+  BF16 copy; treat the mismatch as a capability/quality caveat, not an
+  admission gate (proposals are still exactly verified).
+- **Long context.** The BF16 prefill kernel keeps scores in shared memory
+  unless the global-score variant is selected; confirm the route at 4K-32K
+  for a 32-row draft block.
+- **State isolation.** Rejection and partial acceptance must leave committed
+  GDN state, KV, and positions identical to a fresh causal run. Draft state
+  and KV beyond the committed cursor must never leak into later steps.
+- **Sampled serving.** Exact temperature-1 sampling needs sample-and-match
+  or rejection sampling with Gumbel noise (LiteTree hedge); this bring-up is
+  greedy-only, matching the DSpine/EAGLE-4 providers.
+
+## Punchlist
+
+- [ ] **S0.1 Baseline.** Record clean-tree AR and MTP decode + prefill numbers
+  for Qwen3.8-27B `Q4_K_M` on `gfx1151` with exact commands and artifact
+  paths; confirm the 12.1 / 27.5 tok/s rows and the MTP candidate budget.
+- [ ] **S0.2 Adapter loader and mapping test.** Load
+  `/models/solospec/Qwen3.8-27B-SoloSpec` without torch, verify hashes,
+  validate the 128 tensors map to the 64 `ssm_out` / `attn_output` weights
+  with expected shapes and scale `2.0`.
+- [ ] **S1.1 LoRA delta kernel and operator test.** `base + scale * B @ (A @
+  x)` for BF16 rows, FP32 accumulation; test against a NumPy reference and
+  microbench rows 1/16/32.
+- [ ] **S1.2 Causal draft wiring check.** Draft-mode layer path with LoRA
+  disabled and causal spans matches the existing causal prefill /
+  `verify_target_block` hidden and logits on a fixed prompt.
+- [ ] **S2.1 Bidirectional draft pass with LoRA.** Add the draft block path
+  (bidirectional full-attention spans, GDN scratch state, LoRA delta), verify
+  committed state is unchanged after restore, and measure draft wall time.
+- [ ] **S2.2 Draft LM head and proposals.** Run the batched LM head over the
+  `B-1` draft hidden rows; record proposal acceptance on fixed prompts.
+- [ ] **S3.1 Chain verify/commit cycle.** Implement `iter_solospec_cycle`
+  (greedy): verify `[root] + drafts`, accept prefix, commit linear state row,
+  handle EOS/stop/length and partial acceptance. Exact greedy token-ID parity
+  with AR on fixed prompts, including full acceptance, forced rejection at
+  first/middle, and EOS inside a block.
+- [ ] **S3.2 State isolation.** After accept/reject cycles, committed
+  logits/state match a fresh AR prefill (no draft state or KV leakage).
+- [ ] **S3.3 Provider integration.** Register the `solospec` provider; verify
+  `LLM.generate_detailed()` and `hipengine serve` route selection,
+  capabilities, and AR fallback.
+- [ ] **S4.1 Same-host benchmark.** Paired A/B vs AR and MTP on the fixed
+  workload: accepted length, block cost in AR steps, draft/verify split,
+  decode tok/s; record the artifact and experiment row.
+- [ ] **S4.2 Tuning.** Sweep block width (8/16/32), verify width, LM-head
+  batching and LoRA kernel; add prediction carry if accepted length lags;
+  keep only measured wins.
+- [ ] **S5.1 LiteTree scorer.** Implement the released head (17 tensors) and
+  best-first 32-node tree builder; validate scores against reference outputs
+  on fixed inputs (host/GPU parity).
+- [ ] **S5.2 Tree verification.** Ancestor-mask attention for full-attention
+  layers and per-branch GDN state handling; exact greedy parity; A/B against
+  chain; keep only if faster.
+- [ ] **S6.1 Production gates.** Model-quality gate, targeted tests, model
+  card/API docs, benchmark row and README sync, server route check; decide
+  default-on vs explicit with the lead.
+
+## Measurement contract
+
+- Same host, same model/quant, paired alternating runs with warmup and at
+  least 3 repeats; exact greedy token-ID parity with AR; report median and
+  range. Published rows use `scripts/run_gfx1151_bench.sh` and a
+  `benchmarks/EXPERIMENTS.md` row.
+- Accepted length = accepted draft tokens + bonus per verify call. Block cost
+  = (draft + verify wall) / AR step time. Decode tok/s excludes prefill.
+  Record EOS/length handling and the actual provider route.
+- Quality: `scripts/quality_gate.py` on the production profile. Do not change
+  the default route until the quality gate and same-host A/B pass; keep AR
+  and MTP routes unchanged.
+
+## Rollback and closure
+
+The provider is opt-in and independent; the existing AR/MTP paths stay
+untouched until gates pass. Revert the provider registration and draft/LoRA
+code to restore current behavior. Close the campaign when SoloSpec beats MTP
+on the fixed `gfx1151` benchmark with exact greedy parity and a passing
+quality gate, or record a negative result with evidence in
+`benchmarks/EXPERIMENTS.md`.
