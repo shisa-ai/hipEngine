@@ -328,7 +328,7 @@ _AGENTIC_REPLAY_FAILURE_REASONS = frozenset(
 )
 _GENERATION_SCHEDULER_FAIRNESS_POLICY = "fifo_compatible_sampling_key"
 _SPECULATIVE_MTP_SERVING_MODES = ("off", "opt_in", "auto", "enabled")
-_SPECULATIVE_MTP_THINKING_MODES = ("hint", "hard")
+_SPECULATIVE_MTP_THINKING_MODES = ("auto", "hint", "hard")
 _SPECULATIVE_MTP_DEFAULT_ROUTE = "default"
 _SPECULATIVE_MTP_BATCH_ROUTE = "speculative_mtp"
 _SPECULATIVE_MTP_AUTO_ROUTE = "speculative_mtp_auto"
@@ -449,7 +449,7 @@ class ServerConfig:
     max_chat_sessions: int | None = None
     queue_retry_after_seconds: int = 1
     speculative_mtp_serving: str = "auto"
-    speculative_mtp_thinking: str = "hint"
+    speculative_mtp_thinking: str = "auto"
     speculative_provider: str | None = None
     draft_model: str | None = None
     speculative_candidate_budget: int | None = None
@@ -1821,6 +1821,11 @@ def _speculative_mtp_capability(config: ServerConfig, *, engine: Any | None = No
         "incompatible_fields": list(SPECULATIVE_MTP_INCOMPATIBLE_FIELDS),
         "incompatible_conditions": dict(SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS),
         "thinking_policy": str(config.speculative_mtp_thinking),
+        "thinking_policy_resolved": (
+            ("hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint")
+            if str(config.speculative_mtp_thinking) == "auto"
+            else str(config.speculative_mtp_thinking)
+        ),
         "processed_target_verification": False,
         "candidate_budget": _candidate_budget_resolution(config, engine=engine),
         "context_window": _mtp2_context_window_resolution(),    }
@@ -6496,7 +6501,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -6787,7 +6792,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -7144,7 +7149,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 generation_route,
                 backend_detail,
                 route_decision=generation_route_decision,
-                thinking_policy=_request_speculative_mtp_thinking(config, request),
+                thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
             ),
             stream_started_at=stream_started_at,
             routing=routing_metadata,
@@ -8130,7 +8135,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 else batch.generation_shape.get("route_decision")
             ),
             thinking_policy=(
-                _request_speculative_mtp_thinking(config, request)
+                _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
                 if batch.generation_shape is not None
                 and batch.generation_shape.get("route")
                 == _SPECULATIVE_MTP_BATCH_ROUTE
@@ -8161,7 +8166,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     choices,
                     details=batch.details,
                     generation_shape=batch.generation_shape,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     usage=batch.usage if _stream_include_usage(request) else None,
                     token_accounting=token_accounting,
                     include_hipengine=include_hipengine,
@@ -8724,7 +8729,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     else batch.generation_shape.get("route_decision")
                 ),
                 thinking_policy=(
-                    _request_speculative_mtp_thinking(config, request)
+                    _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
                     if batch.generation_shape is not None
                     and batch.generation_shape.get("route")
                     == _SPECULATIVE_MTP_BATCH_ROUTE
@@ -9196,7 +9201,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                     (batch.generation_shape or {}).get("route", _SPECULATIVE_MTP_DEFAULT_ROUTE),
                     detail,
                     route_decision=(batch.generation_shape or {}).get("route_decision"),
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                 )
                 for payload in (withheld_scheduler_tool_chunks, withheld_scheduler_logprob_chunks):
                     if payload is not None:
@@ -9658,7 +9663,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request),
+                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -10238,7 +10243,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                         generation_route,
                         backend_detail,
                         route_decision=generation_route_decision,
-                        thinking_policy=_request_speculative_mtp_thinking(config, request),
+                        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     ),
                     reasoning_metadata,
                 ),
@@ -10271,6 +10276,7 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                         thinking_policy=_request_speculative_mtp_thinking(
                             config,
                             request,
+                            engine=_loaded_engine(app),
                         ),
                     ),
                     reasoning_metadata,
@@ -14720,11 +14726,35 @@ def _request_speculative_mtp_enabled(request: CompletionRequest | ChatCompletion
     )
 
 
+def _loaded_engine(app: FastAPI) -> Any | None:
+    return getattr(app.state, "hipengine_llm", None)
+
+
+def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
+    """Whether the loaded MTP provider verifies a thinking budget itself.
+
+    Such a provider (processed target verification declaring
+    ``thinking_budget``) serves the budget on its own speculative route, so
+    relaxing the budget buys no route and only drops enforcement.
+    """
+
+    for name in ("speculative_mtp_verifier_capabilities", "speculative_capabilities"):
+        raw = getattr(engine, name, None) if engine is not None else None
+        capabilities = raw() if callable(raw) else raw
+        if isinstance(capabilities, Mapping) and "thinking_budget" in (
+            _provider_supported_sampling_fields(capabilities)
+        ):
+            return True
+    return False
+
+
 def _request_speculative_mtp_thinking(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
+    *,
+    engine: Any | None = None,
 ) -> str:
-    """Return the per-request MTP thinking policy ("hint" or "hard").
+    """Return the per-request MTP thinking policy, resolved to "hint" or "hard".
 
     ``hint`` keeps the thinking hints in the rendered prompt but relaxes the
     host-sampler thinking-budget enforcement (soft-close bias, EOS
@@ -14732,8 +14762,19 @@ def _request_speculative_mtp_thinking(
     raw-argmax MTP route.  ``hard`` keeps full host-sampler enforcement; a
     budget-carrying request is served by the sampled route, which applies the
     request's own per-row law, and the raw-argmax route keeps refusing it.
+
+    ``auto`` (the default) resolves to ``hard`` when the loaded provider
+    verifies the budget itself, and to ``hint`` otherwise: relaxation exists to
+    reach the MTP route, and such a provider serves the budgeted request on it.
+    Measured on Qwen3.8-Flash-Next (gfx1151): the two policies give identical
+    tokens below the cap at the same speed, while ``hint`` let an ``xhigh``
+    request reason through all of ``max_tokens`` without answering. On
+    Qwen3.8-27B, whose route serves a budget through host processing, ``hard``
+    cost 16-36% wall time, so ``auto`` keeps ``hint`` there. An explicit
+    ``hint`` or ``hard`` (server flag or request) is honored as given.
     """
 
+    mode = str(config.speculative_mtp_thinking)
     raw = getattr(request, "speculative_mtp", None)
     if isinstance(raw, Mapping):
         thinking = raw.get("thinking")
@@ -14742,12 +14783,13 @@ def _request_speculative_mtp_thinking(
             if mode not in _SPECULATIVE_MTP_THINKING_MODES:
                 raise OpenAIHTTPError(
                     400,
-                    "speculative_mtp.thinking must be 'hint' or 'hard'",
+                    "speculative_mtp.thinking must be 'auto', 'hint' or 'hard'",
                     code="unsupported_parameter",
                     param="speculative_mtp",
                 )
-            return mode
-    return str(config.speculative_mtp_thinking)
+    if mode == "auto":
+        return "hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint"
+    return mode
 
 
 def _speculative_mtp_route_for_request(
@@ -14791,7 +14833,7 @@ def _speculative_mtp_route_for_request(
         # Missing typed automatic evidence stays K0 so enabled/capabilities/
         # response reporting agree.
         return _SPECULATIVE_MTP_K0_ROUTE
-    thinking_policy = _request_speculative_mtp_thinking(config, request)
+    thinking_policy = _request_speculative_mtp_thinking(config, request, engine=engine)
     if thinking_policy == "hint":
         # The host-sampler thinking budget is relaxed to prompt-hint-only for
         # the raw-argmax MTP route: the rendered prompt keeps its thinking
@@ -15065,9 +15107,20 @@ def _engine_speculative_mtp_serving_plan(
     if not callable(resolver) or not prompts:
         return None
     effective_sampling = sampling
-    if _request_speculative_mtp_thinking(config, request) == "hint":
+    if _request_speculative_mtp_thinking(config, request, engine=engine) == "hint":
         effective_sampling = relax_thinking_budget_for_mtp(sampling)
     sampling_mode = speculative_serving_sampling_mode(effective_sampling)
+    if (
+        sampling_mode == "sampled"
+        and float(effective_sampling.temperature) <= 0.0
+        and set(speculative_mtp_sampling_blockers(effective_sampling))
+        <= {"thinking_budget", "ignore_eos"}
+        and _mtp_provider_verifies_thinking_budget(engine)
+    ):
+        # Argmax with a budget samples nothing; a provider that verifies the
+        # budget serves it as processed argmax, which its plan may admit
+        # automatically where plain sampling is explicit-only.
+        sampling_mode = "processed_argmax"
     decision = resolver(
         realized_group_rows=len(prompts),
         sampling_mode=sampling_mode,

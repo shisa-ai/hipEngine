@@ -94,3 +94,133 @@ def test_hint_still_relaxes_without_an_answer_phase_constraint() -> None:
     # constraint is still relaxed for the raw-argmax route.
     params = _budget(json_object_close_forcing=False)
     assert relax_thinking_budget_for_mtp(params).thinking_hard_token_cap is None
+
+
+class _Provider:
+    def __init__(self, capabilities):
+        self.speculative_capabilities = capabilities
+
+
+@pytest.mark.parametrize(("configured", "requested", "capabilities", "expected"), [
+    # auto: a provider that verifies the budget serves it on MTP, so keep it.
+    ("auto", None, {"processed_target_verification": True,
+                    "supported_sampling_fields": ["temperature", "thinking_budget"]}, "hard"),
+    ("hint", "auto", {"processed_target_verification": True,
+                      "supported_sampling_fields": ["thinking_budget"]}, "hard"),
+    # Declaring processed verification without the budget field: relax.
+    ("auto", None, {"processed_target_verification": True,
+                    "supported_sampling_fields": ["temperature"]}, "hint"),
+    # A field list without processed verification declares nothing.
+    ("auto", None, {"processed_target_verification": False,
+                    "supported_sampling_fields": ["thinking_budget"]}, "hint"),
+    ("auto", None, {}, "hint"),
+    # An explicit policy is honored as given, whatever the provider declares.
+    ("hint", None, {"processed_target_verification": True,
+                    "supported_sampling_fields": ["thinking_budget"]}, "hint"),
+    ("auto", "hint", {"processed_target_verification": True,
+                      "supported_sampling_fields": ["thinking_budget"]}, "hint"),
+    ("hard", None, {}, "hard"),
+    ("auto", "hard", {}, "hard"),
+])
+def test_thinking_policy_resolves_auto_by_provider_capability(configured, requested, capabilities, expected):
+    from types import SimpleNamespace
+
+    from hipengine.server.api import _request_speculative_mtp_thinking
+
+    config = SimpleNamespace(speculative_mtp_thinking=configured)
+    request = SimpleNamespace(
+        speculative_mtp=None if requested is None else {"enabled": True, "thinking": requested}
+    )
+    assert _request_speculative_mtp_thinking(
+        config, request, engine=_Provider(capabilities)
+    ) == expected
+    # Without a loaded engine auto has nothing to verify with: relax.
+    named = requested or configured
+    assert _request_speculative_mtp_thinking(config, request) == ("hint" if named == "auto" else named)
+
+
+class _AttachedHeadEngine:
+    """An LLM whose generator attached its MTP head itself: no named provider."""
+
+    speculative_capabilities: dict = {}
+
+    def __init__(self, verifier):
+        self.speculative_mtp_verifier_capabilities = verifier
+
+
+def test_hint_reads_a_self_attached_head_verifier():
+    from types import SimpleNamespace
+
+    from hipengine.server.api import _request_speculative_mtp_thinking
+
+    config = SimpleNamespace(speculative_mtp_thinking="auto")
+    request = SimpleNamespace(speculative_mtp=None)
+    verifier = {"processed_target_verification": True, "supported_sampling_fields": ["thinking_budget"]}
+    assert _request_speculative_mtp_thinking(
+        config, request, engine=_AttachedHeadEngine(verifier)
+    ) == "hard"
+    assert _request_speculative_mtp_thinking(
+        config, request, engine=_AttachedHeadEngine({})
+    ) == "hint"
+
+
+def test_llm_verifier_capabilities_never_load_and_cover_attached_heads():
+    from hipengine.llm import LLM
+
+    llm = object.__new__(LLM)
+    llm._text_generator = None
+    assert llm.speculative_mtp_verifier_capabilities == {}
+
+    class _Generator:
+        def speculative_capabilities(self):
+            return {"processed_target_verification": True, "supported_sampling_fields": ["thinking_budget"]}
+
+    llm._text_generator = _Generator()
+    assert llm.speculative_mtp_verifier_capabilities["supported_sampling_fields"] == ["thinking_budget"]
+
+
+class _PlanEngine:
+    def __init__(self, verifier):
+        self.speculative_mtp_verifier_capabilities = verifier
+        self.modes = []
+
+    def resolve_speculative_mtp_serving_plan(self, **kwargs):
+        self.modes.append(kwargs["sampling_mode"])
+        return {"admitted": True}
+
+
+_VERIFIER = {"processed_target_verification": True, "supported_sampling_fields": ["thinking_budget"]}
+
+
+@pytest.mark.parametrize(("verifier", "temperature", "extra", "expected"), [
+    # Greedy with only a budget is processed argmax for a verifying provider.
+    (_VERIFIER, 0.0, {}, "processed_argmax"),
+    # Without that provider hint relaxes the budget: plain greedy.
+    ({}, 0.0, {}, "greedy_fast"),
+    # A request that samples stays sampled.
+    (_VERIFIER, 0.7, {}, "sampled"),
+    # Another processor keeps the vocabulary's own answer.
+    (_VERIFIER, 0.0, {"repetition_penalty": 1.1}, "sampled"),
+])
+def test_automatic_plan_names_budgeted_argmax_processed(verifier, temperature, extra, expected):
+    from types import SimpleNamespace
+
+    from hipengine import SamplingParams
+    from hipengine.server.api import _engine_speculative_mtp_serving_plan
+
+    sampling = SamplingParams(
+        temperature=temperature,
+        thinking_close_token_ids=(7,),
+        thinking_hard_token_cap=16,
+        thinking_soft_close_window=4,
+        **extra,
+    )
+    engine = _PlanEngine(verifier)
+    _engine_speculative_mtp_serving_plan(
+        SimpleNamespace(speculative_mtp_thinking="auto"),
+        SimpleNamespace(speculative_mtp=None),
+        engine=engine,
+        sampling=sampling,
+        prompts=("prompt",),
+    )
+    assert engine.modes == [expected]

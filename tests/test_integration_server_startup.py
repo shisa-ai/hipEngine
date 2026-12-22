@@ -319,11 +319,11 @@ def test_lazy_startup_logs_pending_then_effective_mtp_state(caplog, monkeypatch)
     assert response.status_code == 200
     assert (
         "EFFECTIVE_MTP: serving=pending engine_supported=unknown "
-        "default_enabled=unknown policy=enabled thinking=hint"
+        "default_enabled=unknown policy=enabled thinking=auto"
     ) in caplog.text
     assert (
         "EFFECTIVE_MTP: serving=enabled engine_supported=True "
-        "default_enabled=False policy=enabled thinking=hint"
+        "default_enabled=False policy=enabled thinking=auto"
     ) in caplog.text
 
 

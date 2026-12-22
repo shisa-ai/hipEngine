@@ -329,30 +329,43 @@ use the loaded metadata rather than the sidecar's name to identify it.
 
 **MTP + thinking (reasoning effort).** The Qwen raw-argmax MTP proposer/verifier is
 exact only for the greedy fast path, so host-sampler thinking-budget enforcement
-(soft-close bias, EOS suppression, hard-close forcing) would make MTP inexact.
-When MTP is explicitly selected, the default **hint** policy
-(`--speculative-mtp-thinking hint`, env
-`HIPENGINE_SPECULATIVE_MTP_THINKING=hint`) keeps reasoning hints in the rendered
-prompt but relaxes host-sampler enforcement, so the request can remain
-raw-greedy-compatible. A request with JSON-object close forcing keeps its budget
-under either policy: the budget's phase tracker is what keeps the forced JSON
-out of an open reasoning block. The complete typed plan and target capacity still apply;
+(soft-close bias, EOS suppression, hard-close forcing) would make it inexact.
+`--speculative-mtp-thinking` (env `HIPENGINE_SPECULATIVE_MTP_THINKING`) chooses
+what an MTP request does with its budget:
+
+- **auto** (default): **hard** where the loaded MTP provider verifies a thinking
+  budget itself (it declares processed target verification with
+  `thinking_budget`: the Qwen4 / Qwen3.8 Flash-Next head), **hint** elsewhere.
+  Such a provider serves the budgeted request on MTP: measured on Flash-Next
+  and Qwen4 (gfx1151), outputs below the cap are token-identical to the relaxed
+  form with no consistent throughput change, and a request that reaches its cap
+  closes reasoning and answers instead of reasoning through `max_tokens`. On
+  Qwen3.8-27B the budget is served by host processing at a 16-36% wall-time
+  cost, so auto keeps hint there.
+- **hint**: keep the reasoning hints in the rendered prompt and relax
+  host-sampler enforcement so the request stays raw-greedy-compatible.
+  Reasoning can then run until `max_tokens`. Responses report
+  `thinking_controls="prompt_hint_only"`.
+- **hard**: keep full host-sampler enforcement. A provider that verifies the
+  budget serves it on MTP; elsewhere automatic selection uses AR and explicit
+  MTP returns a named capability error. Responses report
+  `thinking_controls="hard_controls_preserved"`.
+
+A request with JSON-object close forcing keeps its budget under every policy:
+the budget's phase tracker is what keeps the forced JSON out of an open
+reasoning block. The complete typed plan and target capacity still apply;
 prompt length alone is not an MTP qualification gate.
-Responses that realize MTP report `thinking_policy` and
-`thinking_controls="prompt_hint_only"`. Set `--speculative-mtp-thinking hard`
-(or
-`HIPENGINE_SPECULATIVE_MTP_THINKING=hard`) to keep full host-sampler
-enforcement. The budget then stays a hard blocker for the raw-argmax MTP route,
-which cannot enforce it: automatic selection can use AR, while explicit MTP
-returns a named capability error. A request that actually samples is served by
-the sampled MTP route, which applies
-the budget per verified row: the phase machine, EOS suppression, and soft-close
-bias run on each row's own state, and a reached hard cap queues its close
-sequence from inside the cycle that reaches it. A request can override the server
-policy with
-`"speculative_mtp": {"enabled": true, "thinking": "hint" | "hard"}`; the
-capabilities manifest reports the active policy as
-`sampling.speculative_mtp.thinking_policy`.
+A request that actually samples is served by the sampled MTP route, which
+applies the budget per verified row: the phase machine, EOS suppression, and
+soft-close bias run on each row's own state, and a reached hard cap queues its
+close sequence from inside the cycle that reaches it. A request can override
+the server policy with
+`"speculative_mtp": {"enabled": true, "thinking": "auto" | "hint" | "hard"}`;
+an explicit `hint` or `hard` is honored as given. The capabilities manifest
+reports the configured policy as `sampling.speculative_mtp.thinking_policy` and
+what it resolves to for the loaded model as
+`sampling.speculative_mtp.thinking_policy_resolved`; each MTP response reports
+the resolved `thinking_policy`.
 
 Gemma 4 MTP applies the autoregressive controls to each verified target row,
 including thinking budgets, forced closing sequences, `min_tokens`, logprobs,

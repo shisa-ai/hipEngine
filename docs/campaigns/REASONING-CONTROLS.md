@@ -13,13 +13,15 @@ Status by area (2026-12-22):
 | Model-native reasoning controls | Implemented. Fixes from live probes and review: Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object forcing inside open reasoning (`c44046545`), omission equal to the default level (`73ea92b15`), binary on budget (`8cf5c7eb5`) and its effort aliases (`b48d0b16b`), `allow_unbounded` as a cap modifier only (`8932bb020`), off-mechanism capability report (`2e24e9eef`) |
 | Qwen4 live controls and route comparison | Probe and task battery done; ordinary prompts keep `greedy_speculative_mtp`, JSON keeps `grammar_greedy`. Published benchmark rows not rerun |
 | Qwen3.6 budget consistency | Done: omission, `enable_thinking: true`, `on`/`enable`/`enabled`/`true` and explicit `high` install the same budget |
-| Qwen3.6 deterministic generation | Open: output depends on radix prefix-cache history; see [Qwen3.6 history-dependent output](#qwen36-history-dependent-output) |
+| Qwen3.6 deterministic generation | Open, separate P1 (handed off): output depends on radix prefix-cache history; trigger identified, mechanism unconfirmed; see [Qwen3.6 history-dependent output](#qwen36-history-dependent-output) |
 | Inkling 2 Mini | Channel parsing (`c71c6f82f`), off by template plus token suppression (`5aa3699fa`), native message grammar for JSON, choice, regex and tools (`98d0ac6fa`, `acfde764f`). Speculative (DSpark) grammar is refused explicitly |
 | Muse 1.0 | Live mapping established as an engine-supported scale |
 | NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
 | Qwen3.8-27B | Live probe ✅ after the MTP JSON-forcing fix |
 | Gemma 4 | Live probe ✅ after the JSON consistency fix; tool calls not implemented (400) |
-| Flash-Next, Hy4 | Live coverage outstanding (weights being fetched) |
+| Qwen3.8-Flash-Next | Live probe ✅ (7/7 at every control, no fix needed) |
+| MTP thinking budget | `auto` policy: the budget is kept on MTP where the provider verifies it (Qwen4, Flash-Next), relaxed elsewhere; see [MTP thinking policy](#mtp-thinking-policy) |
+| Hy4 | Live coverage outstanding (weights being fetched) |
 | Laguna | Excluded by the lead; the local artifact is Q8_0 |
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
@@ -464,11 +466,13 @@ from source or template, not measured.
 - **Mapping (shipped)**: native names pass; `minimal`→`low`, `max`→`xhigh`;
   numeric strength strings map to their name; off aliases,
   `enable_thinking=false` and `thinking.type=disabled` return 400; unknown
-  values return 400. Resolved-level reporting is not yet implemented.
+  values return 400. The response's `hipengine.reasoning_controls` reports the
+  requested effort and resolved level.
 - **Live evidence** (gfx1151, greedy): see [Muse 1.5 probes](#muse-15-probes).
-- **Status**: Tier A ✅ (12 cases vs HF); Tier B ⚠️ (Muse tests cover levels,
-  off, unknown, commentary, images; conflicts, nested numerics, budgets and
-  streaming commentary pending); Tier C ✅ (default, all four levels, off,
+- **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅ (levels, off, unknown,
+  commentary, images, nested and numeric strengths, nested conflicts and
+  equivalent spellings, every budget field, streaming commentary with
+  reasoning and a tool call); Tier C ✅ (default, all four levels, off,
   tools); Tier D ❌; model card ❌.
 
 ### Muse Glimmer 1.0 (30B)
@@ -493,6 +497,11 @@ from source or template, not measured.
 - **Live evidence**: [Qwen4 probes](#qwen4-35b-probes). The default JSON-schema
   request failed until `c44046545` (JSON-object forcing ran inside the open
   reasoning block).
+- **MTP and the host budget**: until the `auto` MTP thinking policy, the
+  automatic MTP route relaxed the host budget, so on single requests the
+  `high` cap was never enforced (the route comparison's "`high` + unbounded
+  matches `high`" is that). Now the budget is kept on MTP
+  (`processed_speculative_mtp`); see [MTP thinking policy](#mtp-thinking-policy).
 - **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅; Tier C ✅; Tier E:
   task battery ✅, route comparison ✅; published rows not rerun.
 
@@ -501,11 +510,24 @@ from source or template, not measured.
 - **Template**: `tests/fixtures/qwen4exp_chat_template.jinja`; `xhigh`,
   `medium`, `low`; `high`→`xhigh`; default `xhigh`; off via
   `enable_thinking=false`.
-- **Current behavior**: no-control requests render off.
-- **Mapping (decided)**: `minimal`/`low`→`low`; `medium`; `high`/`xhigh`/`max`
+- **Mapping (shipped)**: `minimal`/`low`→`low`; `medium`; `high`/`xhigh`/`max`
   →`xhigh` (matches Gufo); off→`enable_thinking=false`, no effort; default
-  `xhigh` after the gate.
-- **Status**: Tier A ❌; Tier B ❌; Tier C ❌.
+  `xhigh`. The capability report carries these levels and `off_mechanism:
+  template`.
+- **Artifact**: `unsloth/Qwen3.8-Flash-Next-GGUF` `UD-Q4_K_XL`, four shards
+  byte-identical (LFS SHA-256) to the historical revision `8bdc666`; MTP head
+  SHA-256 `9db03a68…`, as recorded. The embedded template is byte-identical to
+  `tests/fixtures/qwen4exp_chat_template.jinja`, so the parity and HTTP tests
+  on that fixture cover this artifact.
+- **Live, 2026-12-22** (gfx1151, `max_tokens` 2048): 7/7 at default, every
+  level and both off controls, including JSON and tool calls; default, `high`
+  and `xhigh` give identical outputs; reasoning orders `low` < `medium` <
+  `xhigh` (median 143/154/180 chars). Held-out rate limiter at `max_tokens`
+  8192: `low` 1760 and `medium` 1568 completion tokens (one sample each, not
+  ordered); `xhigh` and default reasoned through all 8192 tokens without an
+  answer, which exposed the MTP budget relaxation fixed by the
+  [MTP thinking policy](#mtp-thinking-policy).
+- **Status**: Tier A ✅ (fixture parity); Tier B ✅; Tier C ✅.
 
 ### Qwen3.8-27B
 
@@ -806,19 +828,76 @@ UD-Q4_K_M, greedy, `max_tokens` 8192; artifact
   resident entries and 34 pinned pages after the switch.
 - With `--prefix-cache off` the switch does not happen: after the same five
   requests the code prompt reproduces its first output exactly.
-- It is a schedule change, not corrupted state. Reasoning-off first-token
-  logprobs at `max_tokens` 24 stay bit-identical after the switch. At
-  `max_tokens` 8192 they move by 0.004–0.025 nats at token 0 and up to 0.16
-  within 24 tokens, while on a fresh server 24 and 8192 are bit-identical. A
-  request with a large reservation lays out or routes its KV differently once
-  cache pages are pinned, and that changes the arithmetic.
+- Reasoning-off first-token logprobs at `max_tokens` 24 stay bit-identical
+  after the switch. At `max_tokens` 8192 they move by 0.004–0.025 nats at
+  token 0 and up to 0.16 within 24 tokens, while on a fresh server 24 and 8192
+  are bit-identical.
 
-This breaks same-schedule determinism: one request's greedy output depends on
-what the server served before. It is open. Next: find which KV path or page
-layout the large-reservation request takes after the switch, and make the
-arithmetic independent of physical placement. Until then, identity
-comparisons on a radix-cache server must run each arm on a fresh server or
-compare within one cache state.
+Trigger identified, mechanism unconfirmed. The leading hypothesis is that a
+request with a large reservation lays out or schedules its KV differently once
+cache pages are pinned, which changes the arithmetic. The exact KV placement
+or kernel schedule has not been observed, and state corruption has not been
+excluded. This breaks same-schedule determinism: one request's greedy output
+depends on what the server served before. It is open as a separate P1
+investigation, handed to another machine on 2026-12-22. Until it is fixed,
+identity comparisons on a radix-cache server must run each arm on a fresh
+server or compare within one cache state.
+
+Qwen3.8-27B (same generator family) shows the same dependence on its JSON
+path: fresh-server probes on two code versions agree on all 49 rows, while
+the JSON rows of an earlier run on a server with prior requests differ
+(still valid, different numbers and lengths).
+
+### MTP thinking policy
+
+The MTP `hint` policy (default since `a2feff565`, 2026-08-21) relaxed the host
+budget for every request on the raw-argmax MTP route, which is the automatic
+route for single Qwen4 and Flash-Next requests. Its premise was that keeping the
+budget meant leaving MTP. The Qwen4Exp MTP provider now verifies processed
+targets with `thinking_budget` itself, so that premise no longer holds there.
+Artifact: `benchmarks/results/2026-12-22-gfx1151-mtp-thinking-policy.json`
+(gfx1151, `hipengine serve`, greedy).
+
+| Model | Case | `hint` | `hard` |
+| --- | --- | --- | --- |
+| Flash-Next | 3 held-out prompts, default level, below the cap | `greedy_speculative_mtp`; 37.8 / 36.2 / 8.6 s | `processed_speculative_mtp`; same reasoning and content hashes, same accepted drafts; 36.3 / 35.7 / 8.5 s |
+| Flash-Next | rate limiter, `xhigh`, `max_tokens` 8192 | 8192 reasoning tokens, no answer, 311 s | closes at 4096, 623-token answer, 160 s |
+| Flash-Next | rate limiter, `xhigh`, `max_tokens` 30000 | 28,441 reasoning tokens, answers; 25.5 tok/s | reasoning is an exact prefix of `hint`'s; closes at the 25,904 cap and answers; 25.3 tok/s |
+| Qwen3.8-27B | 2 held-out prompts below the cap | `greedy_fast` sampler on MTP; 7.3 / 61.9 s | identical output, host `processed_argmax` on MTP; 9.8 / 84.3 s |
+
+The 27B serves a budget through host processing, which costs 16–36% wall
+time, so one global default would trade speed for enforcement there. The new
+default, `auto`, is `hard` where the loaded provider declares processed
+verification of `thinking_budget` and `hint` elsewhere; an explicit `hint` or
+`hard` is honored. A greedy request whose only processor is the budget is
+planned as `processed_argmax` for such a provider, which its automatic plan
+admits. Before/after with the final code:
+
+- Flash-Next default requests stay on MTP with the budget kept; the three
+  below-cap prompts are token-identical to before (38.6 / 36.0 / 8.9 s), and
+  the rate limiter at 8192 now answers (623 tokens, 172 s, was 316 s with no
+  answer). All 49 probe rows unchanged.
+- Qwen4 (fresh servers, HEAD vs final, four route-comparison prompts):
+  identical completion tokens, accepted drafts and answer heads;
+  throughput 80.7/77.1, 44.0/44.8, 47.8/47.3, 61.7/59.6 tok/s (HEAD/final,
+  cross-process); within the final server explicit `hint` ran 67.2, 43.4,
+  47.2, 58.7. No consistent cost in either direction.
+- Qwen3.8-27B: fresh-server probes on HEAD and final are identical on all 49
+  rows; it still resolves to `hint` and `greedy_fast`.
+- Flash-Next policy matrix (final code, fresh server; generated-token
+  hashes):
+
+  | Case | `auto` | explicit `hint` | explicit `hard` |
+  | --- | --- | --- | --- |
+  | Cold first request, then 2 warm repeats | identical token hashes, accepted drafts and route (`processed_speculative_mtp`), 27.5 / 28.5 / 29.1 tok/s | — | — |
+  | Below cap: summary, incident checklist | same token hashes and accepted drafts in all three; 26.9 / 27.5 tok/s | `greedy_speculative_mtp`; 26.7 / 28.2 | 25.6 / 28.5 |
+  | Cap-binding: rate limiter, `max_tokens` 6144 | closes at 3072, answer runs to `length`; 28.0 tok/s | 6144 reasoning tokens, empty content; 26.4 | identical to `auto`; 28.7 |
+  | `json_object` | grammar route (no MTP), budget kept, valid JSON | 400 naming the blocking controls | 400 |
+  | Tool call (`auto`) | grammar route (no MTP), correct call | 400 | 400 |
+
+  JSON and tool requests on Flash-Next run on the llguidance grammar route,
+  which MTP does not serve, so the policy does not apply to them; an explicit
+  MTP request for them fails with the named controls.
 
 Reading: on this battery the reasoning defaults cost 1.8–3× wall time and
 tokens with no measured quality gain. The defaults follow the lead's decision
