@@ -18418,6 +18418,17 @@ class Qwen35GGUFResidentSession:
         if self.scratch is None or self._target_scratch_owner is None:
             raise RuntimeError("GGUF resident session is closed")
         runtime = self.runtime or get_hip_runtime()
+        # Slot-local reset must not discard owner-wide deferred packed decode
+        # state that other in-flight rows still need: scatter it back to the
+        # recorded sessions before mutating this slot or clearing bookkeeping.
+        # A scatter also writes the recorded cursor back into its sessions, so
+        # flushing after the reset could restore stale state into this slot.
+        if bool(self._packed_decode_state_dirty):
+            if not self.flush_packed_decode_state():
+                raise RuntimeError(
+                    "GGUF slot reset could not flush deferred packed decode"
+                    " state owned by other resident rows"
+                )
         if self._reset_current_slot_only:
             self.scratch.zero_states(runtime, stream=stream, set_position=False)
             self._set_full_attention_position_device(0, stream=stream)
@@ -18425,15 +18436,6 @@ class Qwen35GGUFResidentSession:
             self._target_scratch_owner.zero_states(runtime, stream=stream)
         self._position = 0
         self._last_target_hidden_ptr = 0
-        # Slot-local reset must not discard owner-wide deferred packed decode
-        # state that other in-flight rows still need: scatter it back to the
-        # recorded sessions first, then clear the shared bookkeeping.
-        if bool(self._packed_decode_state_dirty):
-            if not self.flush_packed_decode_state():
-                raise RuntimeError(
-                    "GGUF slot reset could not flush deferred packed decode"
-                    " state owned by other resident rows"
-                )
         self._hidden_seed_fp32_populated = False
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}

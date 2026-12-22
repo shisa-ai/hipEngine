@@ -220,6 +220,73 @@ def test_gguf_resident_reset_invalidates_packed_state_metadata(monkeypatch) -> N
     assert session._packed_decode_positions == ()
 
 
+def test_gguf_resident_reset_flushes_packed_state_before_clearing_slot(monkeypatch) -> None:
+    events: list[str] = []
+
+    class FakeScratch:
+        def zero_states(self, runtime, *, stream: int = 0, set_position: bool = False):
+            events.append("zero_states")
+
+    monkeypatch.setattr(
+        gguf_runner.Qwen35GGUFResidentSession,
+        "_set_full_attention_position_device",
+        lambda self, position, *, stream=0: events.append("set_position"),
+    )
+    session = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
+    session.scratch = FakeScratch()
+    session._target_scratch_owner = object()
+    session._reset_current_slot_only = True
+    session.runtime = SimpleNamespace(name="runtime")
+    session._position = 17
+    session._packed_decode_state_dirty = True
+
+    def fake_flush(self, *, stream: int = 0):
+        events.append("flush")
+        # Scatter writes the recorded cursor and state back into this session.
+        self._position = 99
+        return True
+
+    session.flush_packed_decode_state = MethodType(fake_flush, session)
+
+    session.reset(stream=7)
+
+    assert events[0] == "flush"
+    assert session.position == 0
+    assert events[1:] == ["zero_states", "set_position"]
+
+
+def test_gguf_resident_reset_leaves_slot_intact_when_packed_flush_fails(monkeypatch) -> None:
+    calls: list[str] = []
+
+    class FakeScratch:
+        def zero_states(self, runtime, *, stream: int = 0, set_position: bool = False):
+            calls.append("zero_states")
+
+    monkeypatch.setattr(
+        gguf_runner.Qwen35GGUFResidentSession,
+        "_set_full_attention_position_device",
+        lambda self, position, *, stream=0: calls.append("set_position"),
+    )
+    session = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
+    session.scratch = FakeScratch()
+    session._target_scratch_owner = object()
+    session._reset_current_slot_only = True
+    session.runtime = SimpleNamespace(name="runtime")
+    session._position = 17
+    session._packed_decode_state_dirty = True
+
+    def fake_flush(self, *, stream: int = 0):
+        raise RuntimeError("flush failed")
+
+    session.flush_packed_decode_state = MethodType(fake_flush, session)
+
+    with pytest.raises(RuntimeError, match="flush failed"):
+        session.reset(stream=7)
+
+    assert session.position == 17
+    assert calls == []
+
+
 def test_gguf_direct_resident_verify_route_covers_width_one(monkeypatch) -> None:
     """The direct resident verify route covers width-1 and multi-lane batches.
 
