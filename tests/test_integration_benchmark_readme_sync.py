@@ -318,6 +318,50 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
 
 
+def test_gfx1151_inkling2_public_rows_match_artifacts() -> None:
+    root = Path(__file__).resolve().parents[1]
+    prefill = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-inkling2-prefill-lengths.json').read_text(encoding='utf-8')
+    )
+    release = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-inkling2-release.json').read_text(encoding='utf-8')
+    )
+    assert prefill['family'] == release['family'] == 'packed'
+    assert prefill['dirty'] is release['dirty'] is False
+    assert prefill['execution_profile'] == release['execution_profile'] == 'production'
+    assert prefill['workload']['prompt_lengths'] == [512, 1024, 4096]
+    assert release['workload']['prompt_lengths'] == [512]
+    assert release['workload']['output_tokens'] == 129
+    for length in (512, 1024, 4096):
+        rates = [
+            length / row['prefill_s']
+            for row in prefill['rows']
+            if row['length'] == length and row['visit'] >= 0
+        ]
+        summary = prefill['summary'][str(length)]['prefill_tok_s']
+        assert (summary['min'], summary['median'], summary['max']) == (
+            min(rates), statistics.median(rates), max(rates)
+        )
+    decode_rates = [128 / row['decode_s'] for row in release['rows'] if row['visit'] >= 0]
+    decode = release['summary']['512']['decode_tok_s']
+    assert (decode['min'], decode['median'], decode['max']) == (
+        min(decode_rates), statistics.median(decode_rates), max(decode_rates)
+    )
+    expected = (
+        "| Inkling 2 Mini | GGUF `UD-Q4_K_M` | "
+        f"**{prefill['summary']['4096']['prefill_tok_s']['median']:.1f}** | "
+        f"**{decode['median']:.1f}** | 34.8 (DSpark) |"
+    )
+    for path in (root / 'README.md', root / 'benchmarks/README.md'):
+        assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
+    values = ' | '.join(
+        f"{prefill['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
+        for length in (512, 1024, 4096)
+    )
+    table = (root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.md').read_text(encoding='utf-8')
+    assert f"| Inkling 2 Mini | GGUF `UD-Q4_K_M` | {values} |" in table
+
+
 def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     results = repo_root / "benchmarks/results/2026-10-19-gfx1151-flashnext-topline"
