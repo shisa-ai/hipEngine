@@ -278,6 +278,7 @@ from hipengine.kvcache import (
     KVStorageFault,
 )
 from hipengine.kvcache.dms_capture import DMS_CAPTURE_INPUT_STAGE, DMSCaptureSink
+from hipengine.kvcache.pool import backing_pages, contiguous_backing_page
 from hipengine.runtime.native_sampler import NativeSamplerWorkspace
 from hipengine.runtime.qwen35_paro import AotritonPrefillStreamBridge
 from hipengine.kernels.hip_gfx1100.speculative import (
@@ -13055,15 +13056,11 @@ def _gguf_device_kv_contiguous_base_row(
     allocation = getattr(session, "_device_kv_allocation", None)
     if allocation is None:
         return 0
-    block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
-    if not block_ids:
-        raise ValueError("GGUF device KV allocation must contain pages")
-    if block_ids != tuple(block_ids[0] + index for index in range(len(block_ids))):
-        return None
-    local_page = block_ids[0] - int(allocation.chunk_start_block_id)
-    if local_page < 0:
-        raise ValueError("GGUF device KV block precedes its backing chunk")
-    return local_page * page_tokens
+    try:
+        local_page = contiguous_backing_page(allocation)
+    except ValueError as exc:
+        raise ValueError(f"GGUF {exc}") from exc
+    return None if local_page is None else local_page * page_tokens
 
 
 def _gguf_device_kv_contiguous_cache_view(
@@ -13107,10 +13104,7 @@ def _gguf_retained_prefill_block_table_host(
     table_width = int(blocks_per_row)
     if row_count <= 0 or table_width <= 0:
         raise ValueError("GGUF retained prefill table shape must be positive")
-    local_blocks = [
-        int(block_id) - int(allocation.chunk_start_block_id)
-        for block_id in allocation.block_ids
-    ]
+    local_blocks = backing_pages(allocation)
     if len(local_blocks) > table_width:
         raise ValueError("GGUF retained prefill allocation exceeds block-table width")
     table_row = np.zeros((table_width,), dtype=np.int32)
@@ -13516,15 +13510,14 @@ def _gguf_device_kv_copy_segments(
         )
         physical_start = start + slot_index * slot_stride
         return ((start, physical_start, remaining),)
-    block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
-    chunk_start = int(allocation.chunk_start_block_id)
+    local_pages = backing_pages(allocation)
     segments: list[tuple[int, int, int]] = []
     logical = start
     while remaining:
         logical_page, in_page = divmod(logical, page_tokens)
-        if logical_page >= len(block_ids):
+        if logical_page >= len(local_pages):
             raise ValueError("GGUF device KV allocation does not cover the copy range")
-        local_page = block_ids[logical_page] - chunk_start
+        local_page = local_pages[logical_page]
         if local_page < 0:
             raise ValueError("GGUF device KV block precedes its backing chunk")
         take = min(remaining, page_tokens - in_page)
@@ -16153,11 +16146,7 @@ class Qwen35GGUFResidentSession:
             )
         local_block_table = np.zeros(self.scratch.block_table_tensor.shape, dtype=np.int32)
         local_block_table[: len(allocation.block_ids)] = np.asarray(
-            [
-                int(block_id) - int(backing.start_block_id)
-                for block_id in allocation.block_ids
-            ],
-            dtype=np.int32,
+            backing_pages(allocation), dtype=np.int32,
         )
         copy_host_array_to_device(
             self.scratch.block_table,

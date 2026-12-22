@@ -33,6 +33,26 @@ from hipengine.runtime.qwen35_gguf_runner import (
 )
 
 
+def test_device_kv_copy_crosses_from_shared_prefix_to_private_suffix() -> None:
+    allocation = SimpleNamespace(block_ids=(8, 9, 11), chunk_start_block_id=8)
+    session = SimpleNamespace(_device_kv_allocation=allocation)
+    assert _gguf_device_kv_copy_segments(session, start_position=511, rows=3) == (
+        (511, 511, 1), (512, 768, 2),
+    )
+
+
+def test_device_kv_contiguity_preserves_validation_order() -> None:
+    allocation = SimpleNamespace(block_ids=(), chunk_start_block_id=8)
+    session = SimpleNamespace(_device_kv_allocation=allocation)
+    with pytest.raises(ValueError, match="^GGUF device KV allocation must contain pages$"):
+        gguf_runner._gguf_device_kv_contiguous_base_row(session)
+    allocation.block_ids = (7, 9)
+    assert gguf_runner._gguf_device_kv_contiguous_base_row(session) is None
+    allocation.block_ids = (7, 8)
+    with pytest.raises(ValueError, match="^GGUF device KV block precedes its backing chunk$"):
+        gguf_runner._gguf_device_kv_contiguous_base_row(session)
+
+
 def test_private_resident_slot_kv_copy_segments_include_slot_base() -> None:
     owner = SimpleNamespace(
         _target_scratch_owner=SimpleNamespace(max_positions=1024)
