@@ -4635,9 +4635,11 @@ class _GenerationBatcher:
                 item.mtp_dispatch.record(item.thinking_policy, original, sampling)
         elif str(route) == _SPECULATIVE_PROVIDER_ROUTE and item.mtp_dispatch is not None:
             item.mtp_dispatch.record(item.thinking_policy, sampling, sampling)
+        if engine is None:
+            engine = self._engine_factory()
         try:
             async for chunk in _stream_engine_text(
-                self._engine_factory() if engine is None else engine,
+                engine,
                 item.prompts[0],
                 sampling,
                 route=route,
@@ -4648,6 +4650,10 @@ class _GenerationBatcher:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            breaker = self._mtp_circuit_breaker
+            if route == _SPECULATIVE_MTP_BATCH_ROUTE and breaker is not None:
+                breaker.record_failure(breaker.scope(engine, item.prompts), exc)
+                breaker.attach(engine)
             await _finish_stream_queued_generation(item, exception=exc)
             return
         await _finish_stream_queued_generation(item)

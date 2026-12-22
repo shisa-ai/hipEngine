@@ -306,6 +306,53 @@ def test_mtp_circuit_breaker_opens_by_scope_and_restart_resets() -> None:
     assert restarted.is_open(scope) is False
 
 
+@pytest.mark.parametrize("controlled", [False, True])
+def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: bool) -> None:
+    async def run() -> None:
+        fake = FailingSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = controlled
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ("prompt",)
+        sampling = SamplingParams(max_tokens=2)
+        with pytest.raises(RuntimeError, match="injected MTP"):
+            await batcher.submit(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+        assert not breaker.is_open(breaker.scope(fake, prompts))
+        with pytest.raises(RuntimeError, match="injected MTP"):
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE))
+        assert breaker.is_open(breaker.scope(fake, prompts))
+        assert fake.mtp_circuit_breaker_state["state"] == "open"
+        with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE))
+        assert len(fake.mtp_calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [GenerationCancelled, GenerationDeadlineExceeded, ValueError])
+def test_mtp_stream_request_errors_do_not_open_breaker(error) -> None:
+    class Interrupted(SpeculativeMTPFakeLLM):
+        def stream_speculative_mtp_detailed(self, prompt, sampling):
+            yield GenerationStreamChunk(text="partial")
+            raise error()
+
+    async def run() -> None:
+        fake = Interrupted()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        stream = batcher.stream(("prompt",), SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE)
+        assert (await anext(stream)).text == "partial"
+        with pytest.raises(error):
+            await anext(stream)
+        assert breaker.snapshot()["failures"] == []
+
+    asyncio.run(run())
+
+
 def test_generation_batcher_open_mtp_breaker_rejects_explicit_third_launch() -> None:
     async def run() -> None:
         fake = FailingSpeculativeMTPFakeLLM()
