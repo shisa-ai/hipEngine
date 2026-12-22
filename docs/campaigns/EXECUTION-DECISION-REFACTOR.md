@@ -37,7 +37,7 @@ functions in one file and to two subsystems in different directories.
 | A native template ended inside `<think>` | Qwen3.x returned reasoning as answer text until `48890ecbc` | Rendering establishes the parser's initial phase, including on omission. |
 | Relaxing a thinking budget for multi-token prediction (MTP) | JSON forcing began inside reasoning. In the [Qwen3.8-27B Q4_K_M server probes](../../benchmarks/results/2026-12-22-gfx1151-reasoning-controls-probes.json) on gfx1151, all five misses were JSON: 44/49 correct before `2f6d61039`, 49/49 after. | The cap can be optional while the phase tracker is required. |
 | Keeping that tracker during dispatch | Response metadata still said `prompt_hint_only` when a hard close fired. See the [server pilot](#1a-server-policy-and-effective-enforcement). | Report what dispatch retained, separately from the policy name. |
-| Adding a shared no-Markdown instruction for Gemma | On [one Qwen4 JSON request](REASONING-CONTROLS.md#qwen4-35b-a3b) on gfx1151, `grammar_greedy` gave the same answer but 82 → 210 completion tokens (`5275361a1`). | A shared prompt is behavioral policy. Check callers with and without grammar enforcement. One prompt is not a general speed result. |
+| Adding a shared no-Markdown instruction for Gemma | On [one Qwen4 JSON request](REASONING-CONTROLS.md#qwen4-35b-a3b) on gfx1151, `grammar_greedy` gave the same answer but 82 → 210 completion tokens after `8be87cd67`. | A shared prompt is behavioral policy. Check callers with and without grammar enforcement. One prompt is not a general speed result. |
 | Tying JSON admission to reasoning state | [Inkling 2 Mini](REASONING-CONTROLS.md#inkling-2-mini-probes) accepted JSON with thinking on but rejected it with thinking off before its native grammar landed. | Declare what the generator can enforce separately from which channel is open. |
 | Retaining earlier radix-cache entries | On gfx1151, [Qwen3.6 UD-Q4_K_M server replay](../../benchmarks/results/2026-12-22-gfx1151-qwen36-history-determinism.json) showed a change even on a cache miss. Initial default differed from `high` on all five token hashes; repeated default matched `high` on all five. | Separate placement facts from the attention schedule. The P1 investigation owns the cause and fix. |
 
@@ -106,8 +106,9 @@ new flags or extra work per token, layer or launch for this campaign.
 **0 · Map one boundary at a time.** Trace a successful request and a refusal or
 fallback through release. Identify the decision owner, consumers, later writers,
 unchecked assumptions and affected tests. Start at the server; no full-engine
-inventory first. Trial `Crosses:` there and review the convention before adding
-it to [Where to put a change](../ARCHITECTURE.md#where-to-put-a-change).
+inventory first. Trial `Crosses:` on one deliberate fast path, such as a fused
+kernel or a captured decode graph; the server has few of those. Review the
+convention before adding it to [Where to put a change](../ARCHITECTURE.md#where-to-put-a-change).
 
 ### 1A. Server policy and effective enforcement
 
@@ -132,6 +133,15 @@ stand-in, not GPU inference:
 | Omitted | None | No | `prompt_hint_only` |
 | `json_object` | 2 | Yes | `prompt_hint_only` |
 | `json_schema` with root `type: object` | 2 | Yes | `prompt_hint_only` |
+
+Report three outcomes: **relaxed, preserved or not applicable**. In the same
+fixture at `61c97a663`, explicit `hard` with no budget in the request reports
+`hard_controls_preserved`, though there was nothing to preserve. `auto` resolves
+to `hard` for a provider that verifies budgets, so ordinary non-thinking MTP
+requests there probably report it too; that case was not run. `thinking_controls`
+is a public field with two documented values. The fix must also update
+[API.md](../API.md), `scripts/gguf_mtp_api_gate.py`,
+`scripts/qwen4exp_thinking_http_gate.py` and the tests that assert it.
 
 `relax_thinking_budget_for_mtp` in `hipengine/generation/sampling.py` preserves
 an active budget for JSON-object forcing. The summary infers enforcement from
@@ -185,11 +195,13 @@ turn a suspected P1 mechanism into an expected test result.
 
 ## Regression readiness before migration
 
-**Each substantive move requires its own lead go/no-go before production code
-moves.** This includes changing owners, merging lifecycles or migrating callers
-through a series of small extractions. Inventory and test improvements can start
-first. Urgent fixes and unrelated performance work proceed separately. This is
-work sequencing, never a runtime admission rule.
+**Each work-order step requires one lead go/no-go before its production code
+moves.** One decision covers all the extractions in 1A, 1B, 2, 3 or 4; step 5
+needs one per subsystem or model family. Reopen it only if the step's scope,
+behavior or routes change. A series of small extractions still counts as the
+step, not as pure moves. Inventory and test improvements can start first. Urgent
+fixes and unrelated performance work proceed separately. This is work
+sequencing, never a runtime admission rule.
 
 1. Pin the revision, callers, supported routes and invariants, including
    failure, cancellation, fallback and cleanup. Record exclusions and why.
