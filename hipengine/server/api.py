@@ -7158,6 +7158,69 @@ def create_app(
             ),
         )
 
+    async def report_single_stream_failure(
+        exc: Exception,
+        *,
+        endpoint: str,
+        raw_request: Request,
+    ) -> tuple[OpenAIHTTPError, bool]:
+        """Report the failure and return its error and partial usage eligibility.
+
+        Only single streams own this count; buffered generation records its
+        own failures. Replay precedes any partial usage and terminal events.
+        """
+        metrics = app.state.hipengine_server_metrics
+        partial_usage = False
+        if isinstance(exc, GenerationDeadlineExceeded):
+            error = _deadline_exceeded_error(exc.finish_details)
+            _record_openai_error(metrics, error)
+        elif isinstance(exc, GenerationCancelled):
+            error = _request_cancelled_error(exc.finish_details)
+            partial_usage = True
+            _record_openai_error(metrics, error)
+        elif isinstance(exc, ResidentPreparationError):
+            error = _resident_prepare_http_error(exc)
+            _record_openai_error(metrics, error)
+        elif isinstance(exc, OpenAIHTTPError):
+            error = exc
+            _record_openai_error(metrics, error)
+        else:
+            # Backend exception formatting can itself fail. Count first.
+            metrics.record_failure()
+            if isinstance(exc, NotImplementedError):
+                error = OpenAIHTTPError(400, str(exc), code="unsupported_parameter")
+            elif isinstance(exc, ValueError):
+                error = OpenAIHTTPError(400, str(exc), code="invalid_request")
+            elif isinstance(exc, (EngineServiceClosed, EngineCommandTimeout)):
+                error = _engine_unavailable_error(exc)
+            else:
+                error = OpenAIHTTPError(
+                    500,
+                    f"generation failed: {exc}",
+                    error_type="server_error",
+                    code="generation_failed",
+                )
+        _log_stream_failure(
+            endpoint,
+            status_code=error.status_code,
+            code=error.code,
+            param=error.param,
+            message=error.message,
+        )
+        await _maybe_write_stream_error_replay_artifact(
+            config,
+            raw_request,
+            message=error.message,
+            status_code=error.status_code,
+            code=error.code,
+            param=error.param,
+            error_type=error.error_type,
+            finish_details=error.finish_details,
+            extra=error.extra,
+            engine=getattr(app.state, "hipengine_llm", None),
+        )
+        return error, partial_usage
+
     async def stream_completion_one(
         prompt: PromptInput,
         request: CompletionRequest,
@@ -7181,29 +7244,6 @@ def create_app(
             if include_hipengine
             else None
         )
-        async def write_error_artifact(
-            message: str,
-            *,
-            status_code: int,
-            code: str | None,
-            param: str | None = None,
-            error_type: str = "server_error",
-            finish_details: Mapping[str, Any] | None = None,
-            extra: Mapping[str, Any] | None = None,
-        ) -> None:
-            await _maybe_write_stream_error_replay_artifact(
-                config,
-                raw_request,
-                message=message,
-                status_code=status_code,
-                code=code,
-                param=param,
-                error_type=error_type,
-                finish_details=finish_details,
-                extra=extra,
-                engine=getattr(app.state, "hipengine_llm", None),
-            )
-
         full_text: list[str] = []
         last_stream_chunk: GenerationStreamChunk | None = None
         try:
@@ -7285,59 +7325,13 @@ def create_app(
                     stream_started_at=stream_started_at,
                     routing=routing_metadata,
                 )
-        except GenerationDeadlineExceeded as exc:
-            openai_exc = _deadline_exceeded_error(exc.finish_details)
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                message=openai_exc.message,
+        except Exception as exc:
+            error, partial_usage = await report_single_stream_failure(
+                exc,
+                endpoint="POST /v1/completions stream",
+                raw_request=raw_request,
             )
-            await write_error_artifact(
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except GenerationCancelled as exc:
-            openai_exc = _request_cancelled_error(exc.finish_details)
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                message=openai_exc.message,
-            )
-            await write_error_artifact(
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-            )
-            if _stream_include_usage(request):
+            if partial_usage and _stream_include_usage(request):
                 # A cancelled stream still reports what it delivered, so a client
                 # can detect the truncation and account for the tokens it saw.
                 yield completion_usage(
@@ -7357,166 +7351,13 @@ def create_app(
                 response_id,
                 created,
                 config.model_id,
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except (OpenAIHTTPError, ResidentPreparationError) as error:
-            exc = _resident_prepare_http_error(error) if isinstance(error, ResidentPreparationError) else error
-            _record_openai_error(app.state.hipengine_server_metrics, exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                message=exc.message,
-            )
-            await write_error_artifact(
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except NotImplementedError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=400,
-                code="unsupported_parameter",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=400,
-                code="unsupported_parameter",
-                error_type="invalid_request_error",
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=400,
-                code="unsupported_parameter",
-                error_type="invalid_request_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except ValueError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=400,
-                code="invalid_request",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=400,
-                code="invalid_request",
-                error_type="invalid_request_error",
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=400,
-                code="invalid_request",
-                error_type="invalid_request_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except (EngineServiceClosed, EngineCommandTimeout) as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=503,
-                code="engine_unavailable",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=503,
-                code="engine_unavailable",
-                error_type="server_error",
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=503,
-                code="engine_unavailable",
-                error_type="server_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except Exception as exc:  # pragma: no cover - real runtime failures
-            app.state.hipengine_server_metrics.record_failure()
-            message = f"generation failed: {exc}"
-            _log_stream_failure(
-                "POST /v1/completions stream",
-                status_code=500,
-                code="generation_failed",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=500,
-                code="generation_failed",
-            )
-            yield _completion_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=500,
-                code="generation_failed",
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                param=error.param,
+                error_type=error.error_type,
+                finish_details=error.finish_details,
+                extra=error.extra,
                 include_hipengine=include_hipengine,
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
@@ -9891,29 +9732,6 @@ def create_app(
             if include_hipengine
             else None
         )
-        async def write_error_artifact(
-            message: str,
-            *,
-            status_code: int,
-            code: str | None,
-            param: str | None = None,
-            error_type: str = "server_error",
-            finish_details: Mapping[str, Any] | None = None,
-            extra: Mapping[str, Any] | None = None,
-        ) -> None:
-            await _maybe_write_stream_error_replay_artifact(
-                config,
-                raw_request,
-                message=message,
-                status_code=status_code,
-                code=code,
-                param=param,
-                error_type=error_type,
-                finish_details=finish_details,
-                extra=extra,
-                engine=getattr(app.state, "hipengine_llm", None),
-            )
-
         try:
             _validate_generation_request(
                 config,
@@ -9922,34 +9740,22 @@ def create_app(
                 route_unsupported_grammar=True,
             )
         except OpenAIHTTPError as exc:
-            _record_openai_error(app.state.hipengine_server_metrics, exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                message=exc.message,
-            )
-            await write_error_artifact(
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
+            error, _ = await report_single_stream_failure(
+                exc,
+                endpoint="POST /v1/chat/completions stream",
+                raw_request=raw_request,
             )
             yield _chat_stream_error(
                 response_id,
                 created,
                 config.model_id,
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                param=error.param,
+                error_type=error.error_type,
+                finish_details=error.finish_details,
+                extra=error.extra,
                 include_hipengine=include_hipengine,
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
@@ -10198,59 +10004,13 @@ def create_app(
                         routing=routing_metadata,
                         phase=phase,
                     )
-        except GenerationDeadlineExceeded as exc:
-            openai_exc = _deadline_exceeded_error(exc.finish_details)
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                message=openai_exc.message,
+        except Exception as exc:
+            error, partial_usage = await report_single_stream_failure(
+                exc,
+                endpoint="POST /v1/chat/completions stream",
+                raw_request=raw_request,
             )
-            await write_error_artifact(
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except GenerationCancelled as exc:
-            openai_exc = _request_cancelled_error(exc.finish_details)
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                message=openai_exc.message,
-            )
-            await write_error_artifact(
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-            )
-            if _stream_include_usage(request):
+            if partial_usage and _stream_include_usage(request):
                 # A cancelled stream still reports what it delivered, so a client
                 # can detect the truncation and account for the tokens it saw.
                 yield chat_usage(
@@ -10270,166 +10030,13 @@ def create_app(
                 response_id,
                 created,
                 config.model_id,
-                openai_exc.message,
-                status_code=openai_exc.status_code,
-                code=openai_exc.code,
-                param=openai_exc.param,
-                error_type=openai_exc.error_type,
-                finish_details=openai_exc.finish_details,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except (OpenAIHTTPError, ResidentPreparationError) as error:
-            exc = _resident_prepare_http_error(error) if isinstance(error, ResidentPreparationError) else error
-            _record_openai_error(app.state.hipengine_server_metrics, exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                message=exc.message,
-            )
-            await write_error_artifact(
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except NotImplementedError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=400,
-                code="unsupported_parameter",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=400,
-                code="unsupported_parameter",
-                error_type="invalid_request_error",
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=400,
-                code="unsupported_parameter",
-                error_type="invalid_request_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except ValueError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=400,
-                code="invalid_request",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=400,
-                code="invalid_request",
-                error_type="invalid_request_error",
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=400,
-                code="invalid_request",
-                error_type="invalid_request_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except (EngineServiceClosed, EngineCommandTimeout) as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=503,
-                code="engine_unavailable",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=503,
-                code="engine_unavailable",
-                error_type="server_error",
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=503,
-                code="engine_unavailable",
-                error_type="server_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-            yield "data: [DONE]\n\n"
-            return
-        except Exception as exc:  # pragma: no cover - real runtime failures
-            app.state.hipengine_server_metrics.record_failure()
-            message = f"generation failed: {exc}"
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=500,
-                code="generation_failed",
-                param=None,
-                message=message,
-            )
-            await write_error_artifact(
-                message,
-                status_code=500,
-                code="generation_failed",
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=500,
-                code="generation_failed",
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                param=error.param,
+                error_type=error.error_type,
+                finish_details=error.finish_details,
+                extra=error.extra,
                 include_hipengine=include_hipengine,
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,

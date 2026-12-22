@@ -195,6 +195,30 @@ def test_replay_artifacts_are_default_off_for_agentic_result_failures(
     assert not replay_dir.exists()
 
 
+def test_stream_replay_omits_prompt_in_backend_exception(tmp_path) -> None:
+    secret = "private prompt echoed by backend"
+
+    class FailingLLM(FakeLLM):
+        def stream_detailed(self, prompt, sampling_params):
+            raise RuntimeError(f"backend failed on {secret}")
+
+    app = create_app(
+        ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+            replay_dir=str(tmp_path), replay_redaction="hash",
+        ),
+        llm=FailingLLM(),
+    )
+    response = TestClient(app).post(
+        "/v1/completions", json={"model": "fake-model", "prompt": secret, "stream": True},
+    )
+    error = _sse_payloads(response.text)[-1]["error"]
+    assert error["code"] == "generation_failed"
+    artifact, serialized = _load_single_replay_artifact(tmp_path)
+    assert artifact["error"]["code"] == "generation_failed"
+    assert secret not in serialized
+
+
 def test_replay_artifact_captures_streaming_completion_deadline_error(tmp_path) -> None:
     replay_dir = tmp_path / "replay"
     app = create_app(

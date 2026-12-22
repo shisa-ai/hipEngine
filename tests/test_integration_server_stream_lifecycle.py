@@ -187,6 +187,25 @@ class _FailingAfterChunksLLM(FakeLLM):
             self.closed.set()
 
 
+@pytest.mark.parametrize("chat", [False, True])
+def test_failure_count_precedes_backend_exception_formatting(chat):
+    counts = []
+
+    class BackendFault(RuntimeError):
+        def __str__(self):
+            counts.append(app.state.hipengine_server_metrics.request_failed_total)
+            return "backend failure"
+
+    app = create_app(
+        ServerConfig(model="fake", served_model_name="fake-model", eager_load=False),
+        llm=_FailingAfterChunksLLM(("alpha",), BackendFault()),
+    )
+    response = TestClient(app).post(_endpoint(chat), json=_body(chat, stream=True))
+    assert _sse_payloads(response.text)[-1]["error"]["code"] == "generation_failed"
+    assert counts and all(count == 1 for count in counts)
+    assert app.state.hipengine_server_metrics.request_failed_total == 1
+
+
 class _CancelledAfterChunksLLM(FakeLLM):
     supports_controlled_streaming = True
 
@@ -280,6 +299,11 @@ class _LogprobThenErrorLLM(FakeLLM):
 
 
 def _error_for_kind(kind: str) -> BaseException:
+    if kind == "deadline_cancelled":
+        class ExpiredCancellation(GenerationDeadlineExceeded, GenerationCancelled):
+            pass
+
+        return ExpiredCancellation()
     if kind == "deadline":
         return GenerationDeadlineExceeded(deadline_at=time.perf_counter() + 10.0)
     if kind == "execution":
@@ -377,7 +401,7 @@ def test_single_stream_matches_buffered_output_across_chunk_boundaries(
 
 
 @pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
-@pytest.mark.parametrize("error_kind", ["deadline", "execution"])
+@pytest.mark.parametrize("error_kind", ["deadline", "deadline_cancelled", "execution"])
 @pytest.mark.parametrize(
     "chunks",
     [(), ("alpha",), ("alpha", " beta")],
@@ -412,6 +436,7 @@ def test_partial_stream_then_error_keeps_prefix_and_terminal_order(
     errors = [payload for payload in payloads if isinstance(payload.get("error"), dict)]
     assert len(errors) == 1
     assert errors[0] is payloads[-1]
+    assert all(payload["hipengine"]["event"] != "usage" for payload in payloads)
     error_payload = errors[0]
     assert error_payload["choices"][0]["finish_reason"] == "error"
     assert not any(
@@ -443,7 +468,7 @@ def test_partial_stream_then_error_keeps_prefix_and_terminal_order(
         assert all(texts)
 
     error = error_payload["error"]
-    if error_kind == "deadline":
+    if error_kind in ("deadline", "deadline_cancelled"):
         assert error["code"] == "deadline_exceeded"
         assert error["type"] == "timeout_error"
         assert error["param"] == "timeout_ms"
