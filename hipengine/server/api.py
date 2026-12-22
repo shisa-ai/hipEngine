@@ -7018,6 +7018,142 @@ def create_app(
                 _record_openai_error(app.state.hipengine_server_metrics, exc)
             raise
 
+    async def prepare_single_stream(
+        request: CompletionRequest | ChatCompletionRequest,
+        prompt: PromptInput,
+        control: _RequestControl,
+        mtp_dispatch: _MTPDispatch,
+        *,
+        prepared_thinking: _ThinkingControl | None = None,
+        resident_session_key: str | None = None,
+    ) -> tuple[
+        Any,
+        SamplingParams,
+        str,
+        dict[str, Any] | None,
+        PromptInput,
+    ]:
+        async def prepare_stream() -> tuple[
+            Any,
+            SamplingParams,
+            str,
+            dict[str, Any] | None,
+            PromptInput,
+        ]:
+            async with session_lock:
+                engine = get_llm()
+                generation_prompt = prompt
+                # Chat has already rendered and prepared its prompt before SSE.
+                if isinstance(request, CompletionRequest):
+                    generation_prompt = await _prepare_prompt_input_async(engine, prompt)
+                admission_started = time.perf_counter()
+                sampling = sampling_params(
+                    request,
+                    (generation_prompt,),
+                    engine,
+                    deadline_at=control.deadline_at,
+                    cancellation_token=control.cancellation_token,
+                    prepared_thinking=prepared_thinking,
+                    resident_session_key=resident_session_key,
+                )
+                generation_route, generation_route_decision = (
+                    _generation_route_for_request(
+                        config,
+                        request,
+                        engine=engine,
+                        sampling=sampling,
+                        prompts=(generation_prompt,),
+                    )
+                )
+                mtp_dispatch.stream_plan = generation_route_decision
+                requested_generation_route = generation_route
+                generation_route, generation_route_decision = (
+                    _resolve_realized_generation_route(
+                        generation_route,
+                        group_rows=1,
+                        sampling=sampling,
+                        precomputed_decision=generation_route_decision,
+                        engine=engine,
+                    )
+                )
+                # Streaming reports the route in the done chunk instead of
+                # through the batcher's batch shape, so an unavailable MTP
+                # route has to be resolved here to be reported truthfully.
+                generation_route, generation_route_decision = (
+                    _mtp_unavailable_route_fallback(
+                        generation_route,
+                        requested_route=requested_generation_route,
+                        route_decision=generation_route_decision,
+                        breaker=app.state.hipengine_mtp_circuit_breaker,
+                        engine=engine,
+                        prompts=(generation_prompt,),
+                        group_rows=1,
+                        output_horizon_tokens=int(sampling.max_tokens),
+                    )
+                )
+                await ensure_resident_context(
+                    engine,
+                    preparation_sampling(request),
+                    phase="preparation",
+                )
+                _validate_context_budget(
+                    effective_max_context_tokens(engine),
+                    engine,
+                    (generation_prompt,),
+                    sampling,
+                    error_extra={
+                        "hipengine": {
+                            "routing": _routing_rejection_metadata(
+                                config,
+                                requested_model=request.model,
+                                reason="context_overflow",
+                                engine=engine,
+                            )
+                        }
+                    },
+                )
+                generation_prompt = _with_admission_prepare_ms(
+                    (generation_prompt,),
+                    (time.perf_counter() - admission_started) * 1_000.0,
+                )[0]
+                return (
+                    engine,
+                    sampling,
+                    generation_route,
+                    generation_route_decision,
+                    generation_prompt,
+                )
+
+        # Waiting for the session lock is part of the request deadline.
+        return await _await_with_request_control(prepare_stream(), control)
+
+    def submit_single_stream(
+        generation_prompt: PromptInput,
+        sampling: SamplingParams,
+        mtp_dispatch: _MTPDispatch,
+        request: CompletionRequest | ChatCompletionRequest,
+        generation_route: str,
+        generation_route_decision: dict[str, Any] | None,
+        engine: Any,
+    ) -> AsyncIterator[GenerationStreamChunk]:
+        return generation_batcher.stream(
+            (generation_prompt,),
+            sampling,
+            mtp_dispatch=mtp_dispatch,
+            thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+            route=generation_route,
+            route_decision=generation_route_decision,
+            error_extra=route_rejection_extra(
+                requested_model=request.model,
+                reason="engine_busy",
+                engine=engine,
+                details={
+                    "overload_source": "generation_queue_cap",
+                    "max_queued_requests": config.max_queued_requests,
+                },
+            ),
+        )
+
     async def stream_completion_one(
         prompt: PromptInput,
         request: CompletionRequest,
@@ -7074,102 +7210,17 @@ def create_app(
                 route_unsupported_grammar=True,
             )
             mtp_dispatch = _MTPDispatch()
-
-            async def prepare_stream() -> tuple[
-                Any,
-                SamplingParams,
-                str,
-                dict[str, Any] | None,
-                PromptInput,
-            ]:
-                async with session_lock:
-                    engine = get_llm()
-                    generation_prompt = await _prepare_prompt_input_async(engine, prompt)
-                    admission_started = time.perf_counter()
-                    sampling = sampling_params(
-                        request,
-                        (generation_prompt,),
-                        engine,
-                        deadline_at=control.deadline_at,
-                        cancellation_token=control.cancellation_token,
-                    )
-                    generation_route, generation_route_decision = (
-                        _generation_route_for_request(
-                            config,
-                            request,
-                            engine=engine,
-                            sampling=sampling,
-                            prompts=(generation_prompt,),
-                        )
-                    )
-                    mtp_dispatch.stream_plan = generation_route_decision
-                    requested_generation_route = generation_route
-                    generation_route, generation_route_decision = (
-                        _resolve_realized_generation_route(
-                            generation_route,
-                            group_rows=1,
-                            sampling=sampling,
-                            precomputed_decision=generation_route_decision,
-                            engine=engine,
-                        )
-                    )
-                    # Streaming reports the route in the done chunk instead of
-                    # through the batcher's batch shape, so an unavailable MTP
-                    # route has to be resolved here to be reported truthfully.
-                    generation_route, generation_route_decision = (
-                        _mtp_unavailable_route_fallback(
-                            generation_route,
-                            requested_route=requested_generation_route,
-                            route_decision=generation_route_decision,
-                            breaker=app.state.hipengine_mtp_circuit_breaker,
-                            engine=engine,
-                            prompts=(generation_prompt,),
-                            group_rows=1,
-                            output_horizon_tokens=int(sampling.max_tokens),
-                        )
-                    )
-                    await ensure_resident_context(
-                        engine,
-                        preparation_sampling(request),
-                        phase="preparation",
-                    )
-                    _validate_context_budget(
-                        effective_max_context_tokens(engine),
-                        engine,
-                        (generation_prompt,),
-                        sampling,
-                        error_extra={
-                            "hipengine": {
-                                "routing": _routing_rejection_metadata(
-                                    config,
-                                    requested_model=request.model,
-                                    reason="context_overflow",
-                                    engine=engine,
-                                )
-                            }
-                        },
-                    )
-                    generation_prompt = _with_admission_prepare_ms(
-                        (generation_prompt,),
-                        (time.perf_counter() - admission_started) * 1_000.0,
-                    )[0]
-                    return (
-                        engine,
-                        sampling,
-                        generation_route,
-                        generation_route_decision,
-                        generation_prompt,
-                    )
-
             (
                 engine,
                 sampling,
                 generation_route,
                 generation_route_decision,
                 generation_prompt,
-            ) = await _await_with_request_control(
-                prepare_stream(),
+            ) = await prepare_single_stream(
+                request,
+                prompt,
                 control,
+                mtp_dispatch,
             )
             if include_hipengine:
                 routing_metadata = _routing_response_metadata(
@@ -7181,22 +7232,14 @@ def create_app(
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
-                generation_batcher.stream(
-                    (generation_prompt,),
+                submit_single_stream(
+                    generation_prompt,
                     sampling,
-                    mtp_dispatch=mtp_dispatch,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
-                    route=generation_route,
-                    route_decision=generation_route_decision,
-                    error_extra=route_rejection_extra(
-                        requested_model=request.model,
-                        reason="engine_busy",
-                        engine=engine,
-                        details={
-                            "overload_source": "generation_queue_cap",
-                            "max_queued_requests": config.max_queued_requests,
-                        },
-                    ),
+                    mtp_dispatch,
+                    request,
+                    generation_route,
+                    generation_route_decision,
+                    engine,
                 ),
                 control,
                 literal_stops,
@@ -9962,103 +10005,19 @@ def create_app(
 
         try:
             mtp_dispatch = _MTPDispatch()
-
-            async def prepare_stream() -> tuple[
-                Any,
-                SamplingParams,
-                str,
-                dict[str, Any] | None,
-                PromptInput,
-            ]:
-                async with session_lock:
-                    engine = get_llm()
-                    admission_started = time.perf_counter()
-                    sampling = sampling_params(
-                        request,
-                        (generation_prompt,),
-                        engine,
-                        deadline_at=control.deadline_at,
-                        cancellation_token=control.cancellation_token,
-                        prepared_thinking=prepared_thinking,
-                        resident_session_key=resident_session_key,
-                    )
-                    generation_route, generation_route_decision = (
-                        _generation_route_for_request(
-                            config,
-                            request,
-                            engine=engine,
-                            sampling=sampling,
-                            prompts=(generation_prompt,),
-                        )
-                    )
-                    mtp_dispatch.stream_plan = generation_route_decision
-                    requested_generation_route = generation_route
-                    generation_route, generation_route_decision = (
-                        _resolve_realized_generation_route(
-                            generation_route,
-                            group_rows=1,
-                            sampling=sampling,
-                            precomputed_decision=generation_route_decision,
-                            engine=engine,
-                        )
-                    )
-                    # Streaming reports the route in the done chunk instead of
-                    # through the batcher's batch shape, so an unavailable MTP
-                    # route has to be resolved here to be reported truthfully.
-                    generation_route, generation_route_decision = (
-                        _mtp_unavailable_route_fallback(
-                            generation_route,
-                            requested_route=requested_generation_route,
-                            route_decision=generation_route_decision,
-                            breaker=app.state.hipengine_mtp_circuit_breaker,
-                            engine=engine,
-                            prompts=(generation_prompt,),
-                            group_rows=1,
-                            output_horizon_tokens=int(sampling.max_tokens),
-                        )
-                    )
-                    await ensure_resident_context(
-                        engine,
-                        preparation_sampling(request),
-                        phase="preparation",
-                    )
-                    _validate_context_budget(
-                        effective_max_context_tokens(engine),
-                        engine,
-                        (generation_prompt,),
-                        sampling,
-                        error_extra={
-                            "hipengine": {
-                                "routing": _routing_rejection_metadata(
-                                    config,
-                                    requested_model=request.model,
-                                    reason="context_overflow",
-                                    engine=engine,
-                                )
-                            }
-                        },
-                    )
-                    admitted_prompt = _with_admission_prepare_ms(
-                        (generation_prompt,),
-                        (time.perf_counter() - admission_started) * 1_000.0,
-                    )[0]
-                    return (
-                        engine,
-                        sampling,
-                        generation_route,
-                        generation_route_decision,
-                        admitted_prompt,
-                    )
-
             (
                 engine,
                 sampling,
                 generation_route,
                 generation_route_decision,
                 generation_prompt,
-            ) = await _await_with_request_control(
-                prepare_stream(),
+            ) = await prepare_single_stream(
+                request,
+                generation_prompt,
                 control,
+                mtp_dispatch,
+                prepared_thinking=prepared_thinking,
+                resident_session_key=resident_session_key,
             )
             if include_hipengine:
                 routing_metadata = _routing_response_metadata(
@@ -10088,22 +10047,14 @@ def create_app(
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
-                generation_batcher.stream(
-                    (generation_prompt,),
+                submit_single_stream(
+                    generation_prompt,
                     sampling,
-                    mtp_dispatch=mtp_dispatch,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
-                    route=generation_route,
-                    route_decision=generation_route_decision,
-                    error_extra=route_rejection_extra(
-                        requested_model=request.model,
-                        reason="engine_busy",
-                        engine=engine,
-                        details={
-                            "overload_source": "generation_queue_cap",
-                            "max_queued_requests": config.max_queued_requests,
-                        },
-                    ),
+                    mtp_dispatch,
+                    request,
+                    generation_route,
+                    generation_route_decision,
+                    engine,
                 ),
                 control,
                 literal_stops,
