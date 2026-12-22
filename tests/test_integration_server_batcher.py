@@ -357,6 +357,46 @@ def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: boo
     asyncio.run(run())
 
 
+def test_group_failure_counts_once_per_scope_for_every_stream_it_retires() -> None:
+    def failure():
+        return GenerationExecutionFailed(
+            phase="speculative_cycle", request_ids=(1, 2, 3), work_kind="decode",
+            mutation="partial", reason="RuntimeError: injected",
+        )
+
+    async def run() -> None:
+        class GroupFailure(SpeculativeMTPFakeLLM):
+            supports_controlled_streaming = True
+
+            def stream_speculative_mtp_detailed(self, prompt, sampling):
+                self.in_flight.wait(timeout=10)
+                raise self.failure
+                yield  # pragma: no cover - makes this a generator
+
+        fake = GroupFailure()
+        fake.in_flight = threading.Barrier(3)
+        breaker = _MTPCircuitBreaker(threshold=3)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+
+        async def stream() -> None:
+            with pytest.raises(OpenAIHTTPError) as error:
+                await anext(batcher.stream(
+                    ("prompt",), SamplingParams(max_tokens=2), route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                ))
+            assert error.value.code == "execution_failed"
+
+        # The engine gives every retired row the same failure object.
+        for expected in (1, 2, 3):
+            fake.failure = failure()
+            await asyncio.gather(*(stream() for _ in range(3)))
+            assert [row["count"] for row in breaker.snapshot()["failures"]] == [expected]
+            assert breaker.is_open(breaker.scope(fake, ("prompt",))) is (expected == 3)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("error", [GenerationCancelled, GenerationDeadlineExceeded, ValueError])
 def test_mtp_stream_request_errors_do_not_open_breaker(error) -> None:
     class Interrupted(SpeculativeMTPFakeLLM):

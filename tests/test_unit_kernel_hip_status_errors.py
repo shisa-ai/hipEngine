@@ -301,3 +301,29 @@ def test_non_hip_runtime_errors_are_not_converted():
     with pytest.raises(RuntimeError) as caught:
         surya_ops._fn(object(), "missing_symbol", [])
     assert type(caught.value) is RuntimeError
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "device_fault"),
+    [("KERNEL_LAUNCH", 719, True), ("INVALID_CONTROL", 0, False), ("INTERNAL", 3, False)],
+)
+def test_native_spec_cycle_error_types_only_hip_launch_statuses(error, code, device_fault):
+    from hipengine.speculative.native_cycle import (
+        NativeSpecCycleError,
+        NativeSpecCycleResult,
+        NativeSpecCycleStage,
+        NativeSpecCycleStatus,
+    )
+    from hipengine.speculative.native_cycle_graph import native_spec_cycle_error
+
+    failure = native_spec_cycle_error(
+        NativeSpecCycleResult(
+            cycle_id=1, transaction_id=1, status=NativeSpecCycleStatus.FAILED,
+            error=NativeSpecCycleError[error], completed_stages=NativeSpecCycleStage(0),
+            backend_error_code=code,
+        ),
+        "native target graph",
+    )
+    assert isinstance(failure, HipError) is device_fault
+    assert not device_fault or failure.code == code
+    assert f"native target graph failed: status=FAILED error={error} backend_error={code}" in str(failure)

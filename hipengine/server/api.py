@@ -3600,6 +3600,13 @@ class _MTPCircuitBreaker:
             GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError,
         )):
             return
+        if isinstance(exc, GenerationExecutionFailed):
+            # Every row retired by one failed step reports the same object.
+            # Count the step once per scope, not once per client.
+            counted = exc.__dict__.setdefault("_mtp_breaker_scopes", set())
+            if scope in counted:
+                return
+            counted.add(scope)
         failures = self._failures.get(scope, 0) + 1
         self._failures[scope] = failures
         if failures >= self.threshold and scope not in self._opened:

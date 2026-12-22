@@ -63,7 +63,10 @@ from hipengine.speculative.native_cycle import (
 )
 # Importing the provider registers the four-axis launcher factory.  Runtime
 # dispatch below still resolves by key rather than branching on backend.
-from hipengine.speculative.native_cycle_graph import NativeSpecTargetGraphLauncher  # noqa: F401
+from hipengine.speculative.native_cycle_graph import (
+    NativeSpecTargetGraphLauncher,  # noqa: F401
+    native_spec_cycle_error,
+)
 
 
 class NativeSpecTargetGraphUnsupportedError(RuntimeError):
@@ -1537,11 +1540,7 @@ class Qwen35GGUFNativeB2TargetGraph:
         self.control = control
         if result.status is not NativeSpecCycleStatus.COMPLETE:
             self.native_result = result
-            raise RuntimeError(
-                "native target graph failed: "
-                f"status={result.status.name} error={result.error.name} "
-                f"backend_error={result.backend_error_code}"
-            )
+            raise native_spec_cycle_error(result, "native target graph")
 
         readback_start = time.perf_counter()
         hidden_size = int(self.session.runner.hidden_size)
