@@ -504,6 +504,13 @@ from source or template, not measured.
   `high` cap was never enforced (the route comparison's "`high` + unbounded
   matches `high`" is that). Now the budget is kept on MTP
   (`processed_speculative_mtp`); see [MTP thinking policy](#mtp-thinking-policy).
+- **JSON instruction wording**: the "Do not wrap it in Markdown or prose."
+  sentence added for Gemma in `8be87cd67` lengthens Qwen4's reasoning on the
+  route comparison's `json_schema` request from 62 to 190 tokens (82 → 210
+  completion), with the same answer. Measured on one request on the
+  `grammar_greedy` route: `2f6d61039` gives 82, while `8be87cd67` and later
+  give 210. The grammar already forbids Markdown on this route. Not changed:
+  one prompt is not enough to judge the instruction.
 - **Status**: Tier A ✅ (12 cases vs HF); Tier B ✅; Tier C ✅; Tier E:
   task battery ✅, route comparison ✅; published rows not rerun.
 
