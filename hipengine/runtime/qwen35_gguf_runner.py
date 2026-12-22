@@ -23890,7 +23890,12 @@ class Qwen35GGUFResidentSession:
                 target_hidden_chunk_starts=starts,
                 finish_target_hidden_sinks=bool(finish_target_hidden_sinks),
                 stream=stream,
-                _slot_local_full_attention=bool(aotriton_eligible_slots),
+                _slot_local_full_attention=bool(
+                    aotriton_eligible_slots
+                    or self._short_prefill_uses_wmma_flash(
+                        session_tuple, logical_prompt_lengths
+                    )
+                ),
                 _force_aotriton_slot_indices=aotriton_eligible_slots,
                 _request_lengths=logical_prompt_lengths,
             )
@@ -24776,6 +24781,48 @@ class Qwen35GGUFResidentSession:
         ):
             return scratch
         return replace(scratch, gdn_effective_mode="chain_rowsplit")
+
+    def _short_prefill_uses_wmma_flash(
+        self,
+        sessions: Sequence["Qwen35GGUFResidentSession"],
+        prompt_lengths: Sequence[int],
+    ) -> bool:
+        """Whether a one-request short prompt takes the WMMA flash executor.
+
+        The packed native kernel serves several short prompts in one launch;
+        for a single request the slot-local WMMA flash kernel is faster.
+        Production only: ``strict`` keeps the native reference below the
+        AOTriton threshold. Page placement is deliberately not an input. The
+        head-major buffers checked here belong to the bulk workspace, which
+        contiguous and gapped requests share.
+        """
+
+        if len(sessions) != 1 or not getattr(
+            self.launch_decision_owner, "production", False
+        ):
+            return False
+        session = sessions[0]
+        if getattr(session, "kv_storage_dtype", DType.BF16) != DType.BF16:
+            return False
+        cfg = self.runner.weights.config
+        if (cfg.head_count, cfg.head_count_kv, cfg.key_length) != (16, 2, 256):
+            return False
+        if session._bulk_prefill_scratch is None:
+            session._ensure_bulk_prefill_workspace()
+        scratch = session._bulk_prefill_scratch
+        return bool(
+            scratch.head_major_key_cache is not None
+            and scratch.head_major_value_cache is not None
+            and int(scratch.head_major_kv_capacity) >= int(prompt_lengths[0])
+            and resolve(
+                backend=self.runner.backend,
+                layer="full_attn_prefill",
+                quant="gguf_qwen35",
+                variant="flash_prefill_wmma_bf16_head_major",
+                missing="none",
+            )
+            is not None
+        )
 
     def _prefill_batch_native_single_slab(
         self,
