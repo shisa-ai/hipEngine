@@ -1,185 +1,248 @@
 ---
 status: current
-owns: Direction, work order and proof for making hipEngine changes local to one subsystem without losing production speed.
+owns: Locality, runtime diagnostics, work order and regression readiness for refactoring execution decisions without losing production speed or quality.
 ---
 # Refactor campaign: keep changes local, keep the speed
 
-**2026-12-22.** The lead agreed the priorities, the server-first order and the
-lighter check for pure moves. No production code has moved yet. Counts below
-are from `5275361a1` and will age; re-measure before relying on one.
+**2026-12-22 · Plan for review.** Server first. No area has migration approval.
+Source examples use `6008e787d` unless noted. Refresh each baseline when work
+starts, especially where the server and prefix-cache investigations overlap.
+
+**Minimize what someone must know to make a correct change.** A developer
+changing an eviction policy should not have to discover which attention kernel
+assumes a particular page order. A developer changing budget enforcement should
+not have to find a response formatter that independently predicts the outcome.
 
 ## Priorities, in order
 
-1. **Production speed and output quality.** Nothing here justifies a slower or
-   worse default route.
-2. **Locality.** Among options that perform the same, prefer the one where a
-   correct change inside a subsystem needs no edits or review outside it.
-3. **Discoverability.** Keep related code together. When something has to cross
-   subsystems, make the crossing easy to find.
+1. **Production speed and output quality.** Keep a measured win even when it
+   needs a deliberate crossing. Make the dependency visible. Locality is a
+   preference, never a reason to withhold a working optimization.
+2. **Change locality.** Among equally good implementations, prefer the one
+   whose internals can change without edits elsewhere. Give each decision one
+   owner, so consumers don't have to reconstruct it from distant state.
+3. **Discoverability.** Keep related decisions, assumptions and tests easy to
+   find. Moving code helps only if it reduces what a reader has to chase.
 
-Locality is a strong preference, not a gate. If a measured speed win needs a
-boundary crossed, cross it and mark it as described below. Do not decline or
-delay the win.
+A decision can have several stages. The request owns intent, dispatch knows the
+realized group, and execution knows what ran. Resolve each fact **once when its
+inputs are valid**, not all at request entry. If a later stage can override a
+choice, name that stage, its inputs and the reason. The same rule applies to two
+functions in one file and to two subsystems in different directories.
 
-The test of success is practical. Someone replacing the prefix cache's eviction
-order, a sampler or a kernel's scratch layout should be able to run that
-subsystem's tests, make one speed check, and be done. They should not have to
-read a 36,000-line runner to find out who depended on the old behavior.
+## What surprised us
 
-## What local looks like
+| Change | Distant effect | What the boundary needs to say |
+| --- | --- | --- |
+| A native template ended inside `<think>` | Qwen3.x returned reasoning as answer text until `48890ecbc` | Rendering establishes the parser's initial phase, including on omission. |
+| Relaxing a thinking budget for multi-token prediction (MTP) | JSON forcing began inside reasoning. In the [Qwen3.8-27B Q4_K_M server probes](../../benchmarks/results/2026-12-22-gfx1151-reasoning-controls-probes.json) on gfx1151, all five misses were JSON: 44/49 correct before `2f6d61039`, 49/49 after. | The cap can be optional while the phase tracker is required. |
+| Keeping that tracker during dispatch | Response metadata still said `prompt_hint_only` when a hard close fired. See the [server pilot](#1a-server-policy-and-effective-enforcement). | Report what dispatch retained, separately from the policy name. |
+| Adding a shared no-Markdown instruction for Gemma | On [one Qwen4 JSON request](REASONING-CONTROLS.md#qwen4-35b-a3b) on gfx1151, `grammar_greedy` gave the same answer but 82 → 210 completion tokens (`5275361a1`). | A shared prompt is behavioral policy. Check callers with and without grammar enforcement. One prompt is not a general speed result. |
+| Tying JSON admission to reasoning state | [Inkling 2 Mini](REASONING-CONTROLS.md#inkling-2-mini-probes) accepted JSON with thinking on but rejected it with thinking off before its native grammar landed. | Declare what the generator can enforce separately from which channel is open. |
+| Retaining earlier radix-cache entries | On gfx1151, [Qwen3.6 UD-Q4_K_M server replay](../../benchmarks/results/2026-12-22-gfx1151-qwen36-history-determinism.json) showed a change even on a cache miss. Initial default differed from `high` on all five token hashes; repeated default matched `high` on all five. | Separate placement facts from the attention schedule. The P1 investigation owns the cause and fix. |
 
-- **One owner decides, once.** It returns a small, immutable result. Consumers
-  use the result and do not work the decision out again from raw state.
-- **The contract says what consumers may rely on,** including facts that fast
-  code needs, such as contiguous placement or alignment. Anything unlisted is
-  free to change.
-- **The owner is tested alone, and consumers are tested against any valid
-  result,** including awkward ones such as fragmented pages.
-- **Variants are chosen by the owner or the kernel registry,** not by `elif`
-  branches in later code.
-- **Boundaries sit at request, batch or chunk setup.** Add no work per token,
-  per layer or per kernel launch.
-- **A contract change breaks its consumers loudly,** through a type, a missing
-  name or a failing test. Nobody should have to search for what it affected.
+A private-name scan would miss the shared prompt and the misleading metadata.
+The one-off scan recorded in `840f178e3` estimated about 724 private
+attribute uses in 56 files at `5275361a1`. Its name matcher is not in the
+repo. Use those estimates only to find callers. Rank work by observed failure,
+cost of change and number of independent consumers, not line counts or access
+counts.
 
-`KVLiveSpans` and the four-axis kernel registry already work this way. Copy
-them before inventing a new pattern.
+## Which dependencies to mark
 
-Contracts cost effort. Write one where code changes often or where a leak has
-caused a bug. Leave stable code alone. A contract is usually a typed result, its
-docstring and its tests. It needs a document only when several subsystems share
-it, and then it belongs in the existing [reference docs](../reference/README.md).
+| Kind | Treatment |
+| --- | --- |
+| Normal contract | Use it directly. Attention reading declared `KVLiveSpans` fields needs no comment. |
+| Deliberate exception | Give the fast path a named owner. Mark the extra assumption where the consumer relies on it; preserve supported fallbacks. |
+| Hidden dependency | First write a test that exposes it. Move the fact into the owner's result or remove the assumption. A comment alone does not fix duplicated policy. |
 
-### Code that crosses subsystems on purpose
+For exceptional crossings, name **consumer, owner, assumption and consequence**.
+For example, at a direct-view fast path:
 
-Fused kernels, captured decode graphs and packed execution are fast because
-they combine steps that would otherwise be separate. Keep them, and:
+```python
+# Crosses: attention -> KV placement. Direct view requires contiguous BF16
+# rows. For gaps, gather before using this kernel or select a legal fallback.
+```
 
-- Give the combined path one named owner.
-- Keep the unfused path registered as its fallback and reference.
-- Put one comment where the crossing happens, naming both sides and the fact it
-  relies on. For example:
-  `# Crosses: KV placement -> attention. Needs contiguous pages.`
+Search with `git grep -n 'Crosses:' -- hipengine`. This finds annotated
+exceptions only. Check actual readers and writers when changing a contract.
+Keep the comment beside the dependency, link a non-obvious test if useful, and
+remove it when the exception disappears. Do not maintain a second registry.
 
-`git grep "Crosses:"` then lists every deliberate crossing. The comments are the
-only list, so there is no second copy to go stale. Step 1 adds this to
-[Where to put a change](../ARCHITECTURE.md#where-to-put-a-change).
+Prefer a small typed result, a docstring and tests. State what consumers rely
+on: values and geometry, ownership and lifetime, ordering and side effects,
+failure and rollback, resource limits, numerical schedule, shared policy or
+reported outcome, as applicable. A broken assumption should fail a type check,
+a boundary check or a focused test. Keep the [existing owners](../ARCHITECTURE.md#subsystem-map),
+four-axis registry, `KVLiveSpans` and unfused fallbacks. No universal planner.
 
-## Where changes leak today
+## Explain what ran
 
-These come from a one-off source scan that matched names, so treat them as
-approximate. They show where to look. They are not targets: renaming a private
-attribute to a public one would lower the count and fix nothing.
+For decisions that affect output, route or cost, a reviewer comparing two
+requests should be able to locate the first differing decision **without a
+custom launcher**. Start from `route_decision`, sampler and finish telemetry,
+`last_packed_prefill_plan` and the existing capture tools. Check what they
+actually measure before adding anything.
 
-- Code in 56 files uses another module's private attributes about 724 times.
-  `runtime/` and `generation/` account for 93% of those uses.
-- About 132 of them go through `getattr` or `setattr` with a string, which a
-  rename or type check will miss.
-- 282 private names are imported across modules. The Qwen GGUF runner and its
-  generation adapter are the most common sources.
-- The Qwen session class has 211 instance attributes. Of the 50 written by
-  verification and speculation methods, 36 are also written by other methods.
-- In `server/api.py`, `stream_completion_one` shares 489 of its 535 non-blank
-  lines with `stream_chat_completion`.
+| Question | Server example | Prefill example |
+| --- | --- | --- |
+| What was requested? | `auto`, `hint` or `hard`; explicit cap or default | Logical positions, split, executor preference, forced slots |
+| What did the owner decide? | Loaded provider capability and resolved policy | Placement, eligible executors and selected slab mode |
+| What ran? | Dispatched cap and tracker, verified route, actual close if any | Actual attention kernel and addressing per affected slot/layer |
+| Why the difference? | JSON needs the tracker, provider refusal or group fallback | Gapped pages, unsupported gather or resource limit |
 
-Two recent bugs show the cost. They are examples, not the scope:
+For example, the record should explain why a `hint` request retained a
+budget and forced a close: JSON-object forcing needed the tracker. A reader
+should not need to consult the formatter to guess what the sampler did.
 
-- **Prefix-cache history changed the output.** Requests that missed the cache
-  still produced different tokens once it held enough earlier prompts. Early
-  evidence points to page placement selecting different arithmetic, which is not
-  yet confirmed. Other agents own the cause and the fix.
-- **A thinking budget also carried the answer boundary.** Relaxing the budget
-  for speculative decoding removed the tracker that kept forced JSON out of the
-  reasoning block. Nothing in the budget's interface said it did both jobs.
+Use the correct request, batch, slot and step. A shared runner's last record
+is not proof for a concurrent request. Mark an unobserved fact unknown rather
+than infer it from intent. Prefer a comparison of existing artifacts over a
+permanent trace stream. No prompt or output logging by default, raw pointers,
+new flags or extra work per token, layer or launch for this campaign.
 
 ## Work order
 
-The [subsystem map](../ARCHITECTURE.md#subsystem-map) names the owners. Every
-subsystem is in scope, and the order follows cost and benefit. After each step,
-decide whether the next one is still worth doing.
+**0 · Map one boundary at a time.** Trace a successful request and a refusal or
+fallback through release. Identify the decision owner, consumers, later writers,
+unchecked assumptions and affected tests. Start at the server; no full-engine
+inventory first. Trial `Crosses:` there and review the convention before adding
+it to [Where to put a change](../ARCHITECTURE.md#where-to-put-a-change).
 
-1. **Agree the boundaries.** For each subsystem in the map, record what it hands
-   out, what consumers read behind its back, and which crossings are deliberate.
-   Add the crossing convention to `ARCHITECTURE.md`.
-2. **Server, as a cheap trial of the method.** Merge the two near-identical
-   streaming handlers into one core, with each endpoint supplying its own event
-   format. Resolve the speculative thinking policy once per request; 12 call
-   sites resolve it now. The thinking-budget code is being edited by someone
-   else, so coordinate first.
-3. **KV and prefix reuse to model execution.** The KV owner returns an explicit
-   placement result, and the runner stops inspecting page layout itself. Write
-   the contract and its tests now. Change the code after the prefix-cache bug
-   above is fixed.
-4. **Qwen session state.** Give each group of attributes one writer, starting
-   with verification.
-5. **Speculation adapters.** `hipengine/generation/qwen35_gguf_mtp2.py` has the
-   most private-attribute uses of any file, about 84.
-6. **Remaining subsystems and model families,** worst leaks first.
+### 1A. Server policy and effective enforcement
 
-Move code between files only when that gives it a clearer owner or puts related
-things together. A smaller file is not a result by itself.
+Coordinate with the active serving work first. In `hipengine/server/api.py`,
+`_request_speculative_mtp_thinking` has 12 direct call sites at the baseline
+(counted with Python's `ast` module, not calls per request). Instead of caching
+a string early, trace the policy through `_group_key`, `_mtp_dispatch_sampling` and
+`_mtp_response_summary`. Resolve `auto` against the loaded provider, preserve
+explicit intent, keep incompatible requests out of the same group and report
+the effective enforcement from dispatch. A retained cap need not have fired.
 
-## Proof for each step
+**Regression to land separately before moving code.** In the CPU HTTP fixture
+`tests/test_integration_server_controlled_speculation.py`, use `setup` with
+`ab</think>{"x":7}`, greedy, `max_tokens=80`, `enable_thinking=true`,
+`hard_think_cap=2`, `min_answer_tokens=7` and explicit MTP `thinking=hint`.
+Check `prove_mtp`, the dispatched parameters, finish details and metadata in
+both buffered and streamed chat. Observed at `6008e787d` with the resident
+stand-in, not GPU inference:
 
-**Every step**
+| `response_format` | Dispatched cap | Forced close | Reported `thinking_controls` |
+| --- | --- | --- | --- |
+| Omitted | None | No | `prompt_hint_only` |
+| `json_object` | 2 | Yes | `prompt_hint_only` |
+| `json_schema` with root `type: object` | 2 | Yes | `prompt_hint_only` |
 
-- **Swap test.** Put a different valid implementation behind the boundary, such
-  as another eviction order or deliberately fragmented pages. Consumers must
-  pass without edits.
-- **Speed.** Compare before and after on a real model through `hipengine serve`,
-  alternating runs on one host as in [BENCHMARK.md](../BENCHMARK.md). Measure the
-  affected phase and end to end. Fix or revert a slowdown larger than the
-  variation between repeat runs.
-- **Clean finish.** The old branches and the reads behind the boundary are
-  deleted in the same step. No second path or new flag stays behind.
-- **Reversible.** Each step can be reverted by itself. Arithmetic changes go in
-  separate commits, under the [quality gate](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+`relax_thinking_budget_for_mtp` in `hipengine/generation/sampling.py` preserves
+an active budget for JSON-object forcing. The summary infers enforcement from
+`hint` alone. The fixture's `const`-only schema did **not** trigger forcing;
+assert the precondition. Pair this with a test that fails if the JSON
+exception is removed and forcing starts inside reasoning. Check the
+[API contract](../API.md), cold and warm providers, ordinary and
+speculative routes, binding and nonbinding caps, and actual fallback before
+approving a migration. Fix the metadata separately and rebaseline before
+moving responsibility for the decision.
 
-**Pure moves** keep behavior, state ownership and call order unchanged. They need
-the targeted tests, the default unit tier and one real request confirming the
-intended route. Leave no private alias at the old location, so a test that
-patches the old name fails instead of silently patching nothing. The speed
-comparison is needed only when the move touches code that runs per token or per
-launch.
+### 1B. Server streaming lifecycle
 
-**Everything else** also needs a readiness review before production code changes:
+Treat this as a separate migration. Compare `stream_completion_one` and
+`stream_chat_completion` for common locking, submission, cancellation, error
+handling, accounting and cleanup. Extract only shared behavior. Chat owns role
+events, reasoning splitting, tool parsing and structured validation. Preserve
+each endpoint's logprobs, first event, partial usage and terminal ordering.
+Vary chunk boundaries and disconnect points. Compare live and buffered output,
+including failures after partial delivery. If sharing needs a callback or mode
+switch for every difference, keep the handlers separate.
 
-1. List the behavior that could regress, including failure, cancellation and
-   fallback paths.
-2. Name the test and independent oracle that would catch each one. A test that
-   only checks metadata, or skips without a GPU, does not count for the real path.
-3. Show that the important tests can fail. Use a known-bad revision or a small
-   injected fault in a separate checkout. Never commit the fault.
-4. Land missing tests first, in their own commits, and record a baseline from a
-   real request.
-5. Have someone other than the implementer look for a regression that would still
-   pass. The lead then decides go or no-go, recorded in the step's worklog entry.
+### 2. KV placement and prefix reuse
 
-This review orders the work. It is never a runtime check, and it does not hold up
-urgent fixes or performance work outside the step.
+Map and test now; wait for the [P1 disposition](REASONING-CONTROLS.md#qwen36-history-dependent-output)
+before moving affected code. At the baseline, trace `_prefill_batch_native_impl`
+into `_prefill_batch_native_single_slab` in `hipengine/runtime/qwen35_gguf_runner.py`.
+At lines 24307–24383, a caller's slot-local preference can
+be overridden by retained prefixes, scatter/gather support or direct INT8.
+That choice affects workspace planes, KV copies and the attention executor.
 
-## Limits
+The KV owner should expose valid placement and lifetime facts. Execution owns
+the compatible schedule, not a second interpretation of allocator internals.
+Preserve long-prompt forced slots across short chunks. Vary placement at fixed
+logical positions, then prior contents at fixed placement. The first challenges
+selection and addressing; the second challenges isolation. Include mixed slots,
+retained prefixes and copy-on-write suffixes. Check actual launches. Do not
+turn a suspected P1 mechanism into an expected test result.
 
-- **A contract covers correctness, not speed.** A correct cache change can still
-  alter batch shapes or memory use, so performance work still needs one
-  end-to-end run.
-- **Placement and output.** By default, where pages land should not change the
-  output for the same request and schedule. Any exception is written into the KV
-  contract. Until the prefix-cache bug is fixed, this is the goal, not the
-  current behavior.
+### 3–5. Expand only where justified
 
-## Not in scope
+3. **Qwen session state.** Start with verification. Trace every writer through
+   prepare, commit, rollback and teardown. Give each transition one owner;
+   don't relocate borrowed views or resource lifetimes merely to reduce size.
+4. **Speculation adapters.** Inspect `hipengine/generation/qwen35_gguf_mtp2.py`
+   and its [transaction boundaries](../reference/SPECDEC2.md). Test rejection
+   and cancellation against committed target, provider and sampling state.
+5. **Remaining subsystems and model families.** All are in scope. Reassess
+   after each pilot. Stop if tests and diagnostics already make the change
+   local. Share only when real consumers have compatible contracts.
 
-A universal runner or planner, kernel or arithmetic changes, new flags, line-count
-or leak-count targets, and automated gates on either.
+## Regression readiness before migration
 
-## Open questions
+**Each substantive move requires its own lead go/no-go before production code
+moves.** This includes changing owners, merging lifecycles or migrating callers
+through a series of small extractions. Inventory and test improvements can start
+first. Urgent fixes and unrelated performance work proceed separately. This is
+work sequencing, never a runtime admission rule.
 
-- Which subsystems change often enough to deserve a contract first, beyond KV
-  and speculation?
-- Which existing crossings are deliberate and fast, and which are accidents?
-- Is the `Crosses:` comment enough to find crossings in practice? Check after
-  step 3.
+1. Pin the revision, callers, supported routes and invariants, including
+   failure, cancellation, fallback and cleanup. Record exclusions and why.
+2. Test the owner alone and the contract at its consumers. Map each risk to a
+   test or replay, an independent oracle and the actual assertion. Identify
+   mocks, GPU skips and paths exercised only by fallback.
+3. Show the important tests fail for the right reason on a known-bad revision
+   or a reversible fault in an isolated checkout. Never commit the fault.
+   Confirm green on the good baseline. Land missing tests separately first.
+4. Record a live baseline via `hipengine serve` or `hipengine.LLM.generate()`
+   for affected routes. Record commands, revision, host, model/quant, profile,
+   schedule, actual route and relevant cost. Don't freeze a known bug as a golden.
+5. Have an independent reviewer identify a regression that might still pass.
+   Close critical gaps or narrow the scope. Record the review, evidence links,
+   residual risks and lead decision in the step's worklog. Reopen affected
+   checks if behavior, scope or routes change. A green test count is not proof.
 
-The previous version, at `2d8866f6b`, has the detailed source trace for both
-example bugs and candidate tests for them.
+**Pure moves get the lighter check.** Only location changes. Ownership, call
+order, evaluation time, imports and registration effects, resource lifetimes,
+errors, public compatibility and policy stay the same. Run targeted tests, the
+[default unit tier](../TESTING.md#6-validation-tiers) and one live route check.
+Update patches at their use sites; leave no private forwarding alias. Compare
+speed if the move touches per-token or launch code. If uncertain, use the full
+review. Neither 1A nor 1B is a pure move.
+
+## Acceptance and rollback
+
+- **Substitute a legal input or implementation.** Vary page placement, stream
+  chunking, provider acceptance or workspace alignment. Consumers must still
+  meet the declared contract without edits. A controlled fixture is enough for
+  this check; a second production implementation is unnecessary. It does not
+  replace live validation.
+- **Compare like with like.** Rerun the same detectors on both sides. Keep
+  ownership exact and same-schedule determinism. Different valid schedules need
+  not be bit-identical. Separate arithmetic and default-route changes and apply
+  [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate).
+- **Measure the affected phase and end to end.** For substantive moves alternate
+  baseline and candidate on one host per [BENCHMARK.md](../BENCHMARK.md).
+  Compare equivalent verified outcomes. Predeclare acceptable variation from
+  repeats; check latency, throughput, memory and cache reuse as applicable.
+- **Stop on unexplained divergence or slowdown beyond that variation.** Revert
+  the isolated move, keep useful tests. Remove superseded reads and branches
+  when moving the owner, not legitimate fallbacks. Don't leave a second path.
+- **Review locality.** Can another reader explain a normal run and an exception
+  from the owner, contract and diagnostics? Name the distant assumption that
+  disappeared and any remaining deliberate crossing. Decide whether to continue.
+
+## Questions for reviewers
+
+- Which assumption would still force someone to read a distant implementation?
+  Cite the writer, consumer and a valid change that would surprise it.
+- Which failure would pass today's tests, and which observation would expose it?
+- Does the server pilot make the actual decision easier to find under concurrency?
+  Are the crossing comments useful, or could the contract remove the exception?
+- After the server, would a different boundary prevent more regressions than KV,
+  session state and speculation in that order? Give an incident or consumer.
