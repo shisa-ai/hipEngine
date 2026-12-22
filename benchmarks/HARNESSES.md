@@ -6,6 +6,12 @@ and shape. The table below maps each harness to the axes it owns so results are
 only compared like for like. A check mark means the harness measures that axis;
 a blank does not mean zero. Run hipEngine rows through the hermetic thecrock
 wrapper for the target architecture; see [`docs/BENCHMARK.md`](../docs/BENCHMARK.md).
+For gfx1151 release-rate refreshes, [`scripts/run_gfx1151_bench.sh`](../scripts/run_gfx1151_bench.sh)
+wraps a command with the TheRock 10.2 environment, power/idle checks, a GPU
+lock, [`scripts/bench_host_env.py`](../scripts/bench_host_env.py) host/version
+capture, and [`scripts/bench_gpu_monitor.py`](../scripts/bench_gpu_monitor.py)
+peak/busy/power monitoring; follow
+[`docs/reference/BENCHMARK-REFRESH-CHECKLIST.md`](../docs/reference/BENCHMARK-REFRESH-CHECKLIST.md).
 
 ## Capacity testing: ALWAYS probe first (two-tier protocol)
 
