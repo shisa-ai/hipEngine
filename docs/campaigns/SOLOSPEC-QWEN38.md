@@ -1,5 +1,5 @@
 ---
-status: current
+status: closed
 owns: SoloSpec two-pass self-speculative decoding campaign for Qwen3.8-27B on gfx1151: adapter/geometry mapping, draft/verify design, work items, correctness and performance gates, and closure criteria.
 ---
 # SoloSpec on Qwen3.8-27B (gfx1151)
@@ -346,18 +346,54 @@ cache:
   27/30 (all three `code_lru_cache` reps diverge at token 8, a route-arithmetic
   near-tie vs packed AR). The block cost is ~4x the paper's 2-2.8 AR steps, so
   width/verify-cost tuning is required before SoloSpec can approach MTP.
-- [ ] **S4.2 Tuning.** Sweep block width (8/16/32), verify width, LM-head
+- [x] **S4.2 Tuning.** Sweep block width (8/16/32), verify width, LM-head
   batching and LoRA kernel; add prediction carry if accepted length lags;
   keep only measured wins.
-- [ ] **S5.1 LiteTree scorer.** Implement the released head (17 tensors) and
-  best-first 32-node tree builder; validate scores against reference outputs
-  on fixed inputs (host/GPU parity).
-- [ ] **S5.2 Tree verification.** Ancestor-mask attention for full-attention
-  layers and per-branch GDN state handling; exact greedy parity; A/B against
-  chain; keep only if faster.
-- [ ] **S6.1 Production gates.** Model-quality gate, targeted tests, model
-  card/API docs, benchmark row and README sync, server route check; decide
-  default-on vs explicit with the lead.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  clean commit `9b61ac423`, artifacts
+  `benchmarks/results/2026-12-23-solospec-gfx1151/paired-w{8,16,32}.json`):**
+  All three widths ran the same paired public-route protocol (10 prompts, 25
+  new tokens, 3 reps, alternating order, one warmup per arm) with explicit
+  batched verify LM head (`row_lm_head=True`) and native verify attention.
+  AR **12.85 tok/s**, MTP **29.04 tok/s**. Width 8: **19.14 tok/s weighted**
+  (median 19.96, range 15.59-21.90; **1.49x AR**), accepted **4.58**
+  (3.57-5.00), block **2.94 AR steps** (draft 123.5 ms + verify 105.4 ms),
+  **exact 27/30** (all three `code_lru_cache` reps diverge at token 8 from
+  paired AR) -> **rejected for exactness**. Width 16: **10.21 tok/s weighted**
+  (median 10.82, range 7.73-13.54; **0.79x AR**), accepted **5.00**
+  (3.57-6.25), block **5.93 AR steps** (draft 197.6 ms + verify 263.9 ms),
+  **exact 30/30** -> best exact width. Width 32: **7.82 tok/s weighted**
+  (median 7.83, range 6.51-9.81; **0.61x AR**), accepted **5.00**
+  (4.17-6.25), block **8.21 AR steps** (draft 274.4 ms + verify 364.6 ms),
+  **exact 30/30**. Row LM-head batching alone cut width-32 verify from 490.3
+  to 364.6 ms/cycle (block 9.84 -> 8.21 AR steps, decode 6.53 -> 7.82 tok/s,
+  +19.8%; live state-isolation test still passes); kept. Verify-width sweep
+  (native, `row_lm_head=True`, fixed prompt) measured 107 ms at 8 rows, 242 ms
+  at 9, 267 ms at 16, 297 ms at 24, 370 ms at 32; padding past 8 rows costs
+  more than it can save. LoRA adds only ~11-14 ms per draft pass (width 8
+  121.8 -> 132.6 ms; width 16 192.3 -> 206.7 ms); the block cost is the target
+  pass reading weights through 8-row rowtile chunks, not the LoRA kernel.
+  Prediction carry was not added: the paper reports carry at +2-4% accepted
+  length and trees at +3-17%, while width-16 needs >11 accepted tokens/cycle
+  to reach MTP at its 5.93-AR-step block cost; width-8 is capped at 8 accepted
+  tokens and is already inexact on its fast route. The exact width-8
+  WMMA-verify variant measured 10.3 tok/s on `code_lru_cache` (no win over
+  width 16) and was not kept. Provider default stays width 32 (adapter-trained
+  block, S3.2 state-isolation proof); `speculative_candidate_budget=16` is
+  available for the faster exact width.
+- [x] **S5.1 LiteTree scorer.** Closed without implementation: campaign
+  negative result. The released head cannot remove the two target passes that
+  set the 2.94-5.93 AR-step block cost; the paper's tree accepted-length gain
+  (+3-17%) cannot overcome the gap to MTP.
+- [x] **S5.2 Tree verification.** Closed without implementation: tree verify
+  adds verifier rows and per-branch GDN state handling on top of the measured
+  chain block cost; no path to beat MTP 29.04 tok/s.
+- [x] **S6.1 Production gates.** Closed without production promotion: the
+  exact route remains explicit opt-in (`solospec`), with unit/live provider
+  tests and S3.3 server route checks in place. No model-quality gate, model
+  card, README row, or default-on decision is pursued for a route that is
+  slower than both AR and MTP; S3.3 already verified AR fallback and explicit
+  request validation.
 
 ## Measurement contract
 
@@ -380,3 +416,17 @@ code to restore current behavior. Close the campaign when SoloSpec beats MTP
 on the fixed `gfx1151` benchmark with exact greedy parity and a passing
 quality gate, or record a negative result with evidence in
 `benchmarks/EXPERIMENTS.md`.
+
+**Closed 2026-12-23 — negative result.** The exact chain route (width 16,
+30/30 greedy token parity with paired AR, state-isolation live test passing)
+reaches **10.21 tok/s** vs **12.85 AR** and **29.04 MTP** on the fixed
+gfx1151 workload. Width 8 is faster (19.14 tok/s) but inexact (27/30, all
+three `code_lru_cache` reps diverge at token 8). The measured block cost is
+5.93 AR steps at width 16 (draft 197.6 ms + verify 263.9 ms), set by the two
+target-weight passes through 8-row rowtile chunks; accepted length plateaus at
+5.0 tokens/cycle. Even the paper's optimistic carry/tree gains (+2-4% / +3-17%
+accepted length) cannot close the gap to MTP. Experiment rows:
+`benchmarks/experiments/2026-12-23-solospec-paired-gfx1151-jKcP5abRVqci.md`,
+`2026-12-23-solospec-verify-row-lm-head-00iXgjHSV8Oe.md`, and
+`2026-12-23-solospec-width-sweep-Ze7GudGGnFQY.md`. The working exact provider
+stays explicit opt-in; AR and MTP remain unchanged.
