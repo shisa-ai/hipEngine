@@ -6702,15 +6702,11 @@ class Qwen35GGUFMTP2Adapter:
         return True
 
     def _pending_provider_restore(self, plan: SpecRequestPlan) -> bool:
-        """Whether any cycle request still needs a provider restore or is disabled."""
+        """Whether any cycle request still has a pending provider restore."""
 
-        disabled = getattr(self, "_disabled_requests", ())
         states = getattr(self, "_states", {})
         for request_id in plan.speculative_request_ids:
-            rid = int(request_id)
-            if rid in disabled:
-                return True
-            state = states.get(rid)
+            state = states.get(int(request_id))
             if state is not None and (
                 state.state_journal is not None
                 or (

@@ -2136,6 +2136,83 @@ def test_packed_provider_restore_failure_disables_fallback_and_drop_retries(
     assert 10 not in adapter._states
 
 
+def test_packed_rollback_success_still_allows_precommit_ar_fallback(
+    monkeypatch,
+) -> None:
+    """Successful provider restore and drop must not look like a pending restore."""
+
+    target = SimpleNamespace(
+        position=5,
+        _last_target_hidden_normalized=True,
+        _last_target_hidden_ptr=0,
+        last_target_hidden=Tensor.from_handle(
+            0x1100, (1, 8), DType.BF16, Device("hip", 0)
+        ),
+        runtime=SimpleNamespace(memcpy=lambda *args: None),
+    )
+    row = SimpleNamespace(
+        request_id=10,
+        lease=SimpleNamespace(session=target),
+        slot=SimpleNamespace(generated_ids=[100], seq_position=5),
+        mtp2_failure_reasons=[],
+        mtp2_recoverable_failures=0,
+    )
+    restores: list[str] = []
+    releases: list[str] = []
+    released_requests: list[int] = []
+    executor = SimpleNamespace(
+        hidden_size=8,
+        restore_request_checkpoint=lambda checkpoint: restores.append(checkpoint),
+        release_request_checkpoint=lambda checkpoint: releases.append(checkpoint),
+    )
+    provider = SimpleNamespace(
+        executor=executor,
+        release_request=lambda request_id: released_requests.append(request_id),
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = SimpleNamespace(
+        capacity=1,
+        _row=lambda request_id: row,
+        _flush_row_owner=lambda row: None,
+    )
+    state = _MTP2RequestState(
+        request_id=10,
+        provider=provider,
+        provider_pool_key=None,
+        provider_group_key=(10,),
+        verifier=None,
+        root_hidden_buffer=SimpleNamespace(ptr=1),
+    )
+    state.proposal_checkpoint = "checkpoint-10"
+    state.proposal_checkpoint_restorable = True
+    adapter._states = {10: state}
+    adapter._disabled_requests = set()
+    adapter._provider_groups = {}
+    adapter._streaming_refused_requests = set()
+    adapter._sampling_mode_by_request = {}
+    monkeypatch.setattr(mtp2_module, "free", lambda buffer, runtime=None: None)
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:rollback-success",
+        speculative_request_ids=(10,),
+        request_ids=(10,),
+        candidate_counts=(1,),
+        provider_key="nextn",
+        cycle_id=3,
+        resident_slots=(0,),
+    )
+
+    adapter.rollback_cycle(plan, None, RuntimeError("cycle failed"))
+
+    assert restores == ["checkpoint-10"]
+    assert releases == ["checkpoint-10"]
+    assert released_requests == [10]
+    assert 10 in adapter._disabled_requests
+    assert 10 not in adapter._states
+    assert adapter.recover_cycle_failure(plan, RuntimeError("cycle failed")) is True
+    assert "precommit_failure_ar_fallback" in row.mtp2_failure_reasons
+    assert row.mtp2_recoverable_failures == 1
+
+
 @pytest.mark.parametrize("target_ready", [False, True])
 def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, monkeypatch) -> None:
     monkeypatch.setattr(Qwen35GGUFMTP2Adapter, "_target_graph_supported", lambda *args: target_ready)
