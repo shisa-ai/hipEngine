@@ -197,8 +197,14 @@ def summarize_measurements(rows: list[dict]) -> dict:
                     accepted_lengths.append(accepted / cycles + 1.0)
                     accepted_per_draft.append(accepted / cycles)
                 timing = row["timing"]
-                draft_ms = timing.get("draft_propose_ms")
-                verify_ms = timing.get("target_verify_ms")
+                draft_ms = timing.get(
+                    "draft_propose_ms",
+                    timing.get("specdec2_mtp2_proposal_ms"),
+                )
+                verify_ms = timing.get(
+                    "target_verify_ms",
+                    timing.get("specdec2_mtp2_target_ms"),
+                )
                 ar = ar_by_case.get((row["prompt_id"], row["rep"]))
                 if (
                     draft_ms is not None
