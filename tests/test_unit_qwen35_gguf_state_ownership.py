@@ -776,6 +776,18 @@ def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
     assert len(backups) == 2
     allocator.assert_live(tuple(backups), context="slot view rollback buffers")
 
+    # A slot is borrowed: neither explicit close nor context exit tears down
+    # its resources or the workspace shared with another live slot.
+    slot_scratch, sibling_scratch = view.scratch, other.scratch
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_free_packed_verify_workspace", lambda **kw: pytest.fail("root freed"))
+        view.close()
+        with owner.resident_slot_view(1) as borrowed:
+            assert borrowed is view and borrowed.scratch is slot_scratch
+    assert owner.resident_slot_view(1).scratch is slot_scratch
+    assert owner.resident_slot_view(2).scratch is sibling_scratch
+    allocator.assert_live(tuple(backups), context="borrowed close")
+
     second._verify_linear_initial_snapshot_users = 1
     with pytest.raises(RuntimeError, match="active initial-state"):
         owner.close()
@@ -786,5 +798,10 @@ def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
 
     second._release_verify_initial_state_capture()
     owner.close()
+    for borrowed in (view, other):
+        assert borrowed.scratch is None and borrowed.runner is None
+        borrowed.close()
+        with pytest.raises(RuntimeError, match="live target scratch owner"):
+            borrowed.resident_slot_view(1)
     assert allocator.live == {}
     assert all(allocator.release_count(buffer) == 1 for buffer in backups)

@@ -15820,7 +15820,8 @@ class Qwen35GGUFResidentSession:
     def resident_slot_view(self, slot: int) -> "Qwen35GGUFResidentSession":
         """Create one lightweight logical session over a preallocated state slot.
 
-        The returned view owns no device allocation. Model weights, temporary
+        The view is borrowed: close() and context exit leave it live until the
+        batch owner closes and releases its slot-local buffers. Model weights, temporary
         execution buffers, bulk-prefill scratch, and packed workspaces remain
         owned by this batch session; only recurrent state, metadata, cursor,
         graph bookkeeping, and the eventual KV lease are slot-local. Execution
@@ -31373,6 +31374,11 @@ class Qwen35GGUFResidentSession:
         return tuple(errors)
 
     def close(self) -> None:
+        root = getattr(self, "_resident_batch_owner", None)
+        if root is not None and root is not self:
+            # All borrowers share this registered view. Only the root can
+            # retire it, after checking every slot's capture leases.
+            return
         self._drain_deferred_prefill_cleanup()
         runtime = self.runtime or get_hip_runtime()
         # Refuse an invalid close order before mutating any live resource. The
@@ -31385,7 +31391,6 @@ class Qwen35GGUFResidentSession:
         self._close_prefix_snapshot_pool()
         for view in reversed(views):
             view._close_resident_slot_view_buffers(runtime=runtime)
-        self.__dict__.pop("_resident_slot_views", None)
         recorder = self._prefill_flight_recorder
         if recorder is not None:
             # Never unmap the GPU-visible cursor until all queued markers retire.
@@ -31467,6 +31472,11 @@ class Qwen35GGUFResidentSession:
         state = self._state_storage()
         memory = StateMemory(runtime, malloc, free)
         state.rollback.close(memory)
+        for view in views:
+            view._state_storage().canonical.close_scratch(memory)
+            view.runner = None
+            view._bulk_prefill_scratch = None
+        self.__dict__.pop("_resident_slot_views", None)
         state.canonical.close_scratch(memory)
         if self.runner is not None:
             self.runner.__dict__.get("_unquiesced_prefill_sessions", {}).pop(id(self), None)
