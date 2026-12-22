@@ -38,8 +38,8 @@ them only when you are working on that specific campaign or model, or when you
 need the reason behind a specific past decision. Nothing in them binds you,
 including gates, thresholds and "keep strict" conclusions. Where they conflict
 with the documents above, the documents above win. Before trying an
-optimization, grep [`benchmarks/EXPERIMENTS.md`](benchmarks/EXPERIMENTS.md),
-not the worklog.
+optimization, search `benchmarks/experiments/` and the frozen ledger
+`benchmarks/EXPERIMENTS.md`, not the worklog.
 
 ## Decision authority
 
@@ -144,8 +144,8 @@ lead, not a refactor.
   be asked.
 - **Worklog entries** (`python3 scripts/worklog.py new`, committed with the
   unit) are for decisions, blockers, handoffs, and substantial landed units the
-  next session needs. They are not for rejected experiments: those get one row
-  in `benchmarks/EXPERIMENTS.md`. Committed entries are immutable.
+  next session needs. They are not for rejected experiments: those get one new
+  [experiment file](benchmarks/experiments/README.md). Committed entries are immutable.
 - Docs under `docs/` carry front-matter (`status:` and `owns:`). After adding
   or moving one, run `python3 scripts/docs/check_docs.py --write`, then
   `python3 scripts/docs/check_all.py`. No hard-coded home directories in docs:

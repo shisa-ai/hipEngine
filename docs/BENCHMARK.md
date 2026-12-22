@@ -11,8 +11,7 @@ The quality gate is in [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md).
 
 This file binds **published numbers**: rows in `benchmarks/README.md`, the root
 README, model cards, and claims made to the lead. Loop iterations and rejected
-experiments do not need any of it beyond one row in
-[`../benchmarks/EXPERIMENTS.md`](../benchmarks/EXPERIMENTS.md).
+experiments need only one new [experiment file](../benchmarks/experiments/README.md).
 
 ## 1. What a published number carries
 

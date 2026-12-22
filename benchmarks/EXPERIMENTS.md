@@ -40,10 +40,7 @@
 | 2026-12-21 | Qwen3.8-Flash-Next UD-Q4_K_XL / 8060S gfx1151 | MTP target verify GR | Small-M WMMA down/inject and up/mix owners for verify rows 2..8 | 4 category prompts x 32 greedy tokens, 2 alternating reps: median request wall 1.4940 -> 1.3961 s; median target verify 786.6 -> 775.9 ms; all 8 paired runs identical IDs. Teacher-forced rows 2..5: baseline->candidate mean KL 2.490e-4, max 1.879e-3, top-1 1.0 | pass (F16 operator class, teacher-forced verifier envelope, identical MTP IDs) | kept (production verify; strict/fast fallback) | `8f964fd52`; [worklog](../worklog/entries/20261220T211830.022263Z-lhl-low-rank-hyper-connection-tensor-core-kernels-ef498d.md) |
 # Experiments
 
-One row per optimization candidate, kept or not, newest first. This is the
-only record a rejected or neutral experiment needs: no JSON artifact, no
-worklog entry, no README or CHANGELOG edit. Grep here before trying a
-mechanism. See [`../docs/OPTIMIZATION.md`](../docs/OPTIMIZATION.md) §6.
+Frozen ledger. [Search both locations and record new experiments in separate files](experiments/README.md).
 
 Columns: **Gate** is the operator-gate result (`pass`, `fail`, or `n/a`).
 **Decision** is `kept` (with the profile it landed in), `rejected (speed)`,

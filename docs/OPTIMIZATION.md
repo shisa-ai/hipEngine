@@ -56,8 +56,8 @@ in every mode. A timing pass is not a quality certificate.
    - **Win**: make it the default in the `fast` plan now. Delete the losing
      route unless rollback or bisection needs it. Promote to `production` at the
      next model-quality gate run (§4.2 of `EXECUTION-PROFILES.md`).
-   - **Loss or no change**: delete the code. Add one row to
-     [`../benchmarks/EXPERIMENTS.md`](../benchmarks/EXPERIMENTS.md). Done.
+   - **Loss or no change**: delete the code. Create one
+     [experiment file](../benchmarks/experiments/README.md). Done.
 8. **Confirm the user path selects it.** Check the reported variant and
    fallback reason through `LLM.generate()` or `hipengine serve`. A win the
    default path never selects is not a win.
@@ -164,12 +164,13 @@ baseline from the same protocol. Details:
 
 | Outcome | Record |
 | --- | --- |
-| Rejected or neutral candidate | One row in [`../benchmarks/EXPERIMENTS.md`](../benchmarks/EXPERIMENTS.md). No JSON artifact, no worklog entry, no README or CHANGELOG edit. Code deleted. |
-| Kept win, ordinary | Commit message with stage, before → after ms, and command. One `EXPERIMENTS.md` row. |
+| Rejected or neutral candidate | One new [experiment file](../benchmarks/experiments/README.md). No JSON artifact, no worklog entry, no README or CHANGELOG edit. Code deleted. |
+| Kept win, ordinary | Commit message with stage, before → after ms, and command. One new experiment file. |
 | Kept win that changes a published number | The above plus the benchmark rollup in [`BENCHMARK.md`](BENCHMARK.md) §4. |
 | Decision, blocker or handoff the next session needs | One worklog entry (`python3 scripts/worklog.py new`). |
 
-Before trying a mechanism, grep `benchmarks/EXPERIMENTS.md` for it. A prior
+Before trying a mechanism, search `benchmarks/experiments/` and the frozen
+ledger `benchmarks/EXPERIMENTS.md` for it. A prior
 rejection under a since-replaced gate is worth re-running; one rejected for
 speed usually is not.
 
