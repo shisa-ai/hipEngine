@@ -4,7 +4,7 @@ Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `doc
 
 ## Top priority
 
-1. [ ] **Benchmark data + freshness system** — keep README / `benchmarks/README.md` benchmark tables current, representative, and regenerated from structured data.
+1. [ ] **Benchmark data + freshness system** — keep README / `benchmarks/README.md` benchmark tables current, representative, and regenerated from structured data. Initial registry, freshness CLI and generated tables landed; remaining work is refresh planning, execution provenance, and migrating legacy tables.
    - Store published numbers as structured data (JSON per sweep/table: model, quant, workload, context, concurrency, KV policy, profile, host, date, commit, artifact) and generate the README tables dynamically from it instead of hand-edited rows.
    - Add a caption/bullet under each table with the model/testing details (what ran, workload shape, date, commit) so rows are interpretable without the full report.
    - Track last sweep per benchmark (including concurrency, prefix caching, coding-agent replay) and detect code edits that affect published numbers; flag refresh only when affected. Build on `scripts/sync_benchmark_readme.py` and `scripts/run_*_readme_refresh.sh`.

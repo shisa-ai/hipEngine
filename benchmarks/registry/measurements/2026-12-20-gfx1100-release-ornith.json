@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-release/rates.json",
+  "artifact_key": "ornith",
+  "benchmark": "release-rates",
+  "command": [
+    "/tmp/gfx1100-ornith/final/w7900.py",
+    "ornith",
+    "/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf",
+    "/tmp/gfx1100-ornith/final/release/ornith.json"
+  ],
+  "commit": "4f09d3ca45ce119680f2040f8607fc7aaafb9b39",
+  "family": "ornith",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-release-ornith",
+  "measured_at": "2026-12-20",
+  "model": "Ornith 1.5 35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/ornith*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/kernels/**/*ornith*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 89.05844895723888,
+      "median": 88.7955238480916,
+      "min": 88.46437680078036,
+      "relative_stdev": 0.0017996428591977953
+    },
+    "prefill_tok_s": {
+      "max": 1110.532773798129,
+      "median": 1091.6252179601843,
+      "min": 1077.573508076176,
+      "relative_stdev": 0.00955024944628978
+    },
+    "wall_s": {
+      "max": 1.9220516961067915,
+      "median": 1.911201270064339,
+      "min": 1.9014893737621605,
+      "relative_stdev": 0.0034169570806724795
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

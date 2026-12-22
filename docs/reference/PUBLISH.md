@@ -31,8 +31,13 @@ Use semver-style bumps while the public API is still alpha:
       install, backend selection, server flags, package names, or publish steps changed.
 - [ ] Re-read `docs/BENCHMARK.md` and `benchmarks/README.md` if the release notes
       mention performance; every performance claim needs the project evidence policy.
-- [ ] Verify that the root performance summary still matches the retained benchmark
-      rollup: `python3 scripts/sync_benchmark_readme.py --check`.
+- [ ] Inspect benchmark freshness against the release commit:
+      `python3 scripts/bench_status.py --refresh --explain`.
+- [ ] Regenerate benchmark tables and the root performance summary:
+      `python3 scripts/bench_tables.py --write` and
+      `python3 scripts/sync_benchmark_readme.py --write`, then verify both with
+      `--check`. The publish workflow repeats the write-and-diff check and fails
+      if the tagged tree has stale generated tables.
 - [ ] Verify retained-artifact provenance before publishing: `python3
       scripts/check_artifact_provenance.py --show-warnings`. It checks that hostname / gpu_id /
       model / quant strings quoted by README rows exist in the artifact each row cites, warns when a
@@ -124,6 +129,9 @@ Use semver-style bumps while the public API is still alpha:
 - Release validation is a correctness and packaging gate, not an automatic
   benchmark refresh. Existing retained performance evidence remains valid when
   later release-only changes are limited to documentation and package metadata.
+  Benchmark records live in `benchmarks/registry/measurements/`; freshness is
+  computed by `scripts/bench_status.py` and generated tables are checked by
+  `scripts/bench_tables.py --check`.
 - The CI runner installs Noto CJK/DejaVu fonts for OCR fixture regeneration
   and registers the historical benchmark checkout path as a same-commit Git
   worktree for absolute-command provenance checks.

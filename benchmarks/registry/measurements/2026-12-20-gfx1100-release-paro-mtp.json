@@ -1,0 +1,83 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-release/rates.json",
+  "artifact_key": "paro-mtp",
+  "benchmark": "mtp-rates",
+  "command": [
+    "/tmp/gfx1100-ornith/final/w7900.py",
+    "paro",
+    "/tmp/gfx1100-ornith/paro-mtp",
+    "/tmp/gfx1100-ornith/final/release/paro-mtp.json",
+    "--mtp"
+  ],
+  "commit": "4f09d3ca45ce119680f2040f8607fc7aaafb9b39",
+  "family": "qwen35_paro",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-release-paro-mtp",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.6-35B-A3B",
+  "notes": "",
+  "quant": "ParoQuant W4",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*paro*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 132.21901174185675,
+      "median": 117.43069151086513,
+      "min": 111.92879117522227,
+      "relative_stdev": 0.06480790935385909
+    },
+    "prefill_tok_s": {
+      "max": 1793.618757221574,
+      "median": 1737.3210737193044,
+      "min": 1695.5446496775403,
+      "relative_stdev": 0.01766719865627934
+    },
+    "wall_s": {
+      "max": 1.4391999868676066,
+      "median": 1.3841925647575408,
+      "min": 1.2556853569112718,
+      "relative_stdev": 0.047098758536601434
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "moe",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "moe",
+    "/models/gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf",
+    "moe.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "qwen35",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-moe",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.6-35B-A3B",
+  "notes": "",
+  "quant": "GGUF Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 88.95023312086205,
+      "median": 88.69343259224183,
+      "min": 88.11145865382619,
+      "relative_stdev": 0.002840335944651496
+    },
+    "prefill_tok_s": {
+      "max": 1161.3923765945872,
+      "median": 1140.334636650991,
+      "min": 1127.0716192982215,
+      "relative_stdev": 0.010452571427328543
+    },
+    "wall_s": {
+      "max": 1.9055540543049574,
+      "median": 1.8914183510933071,
+      "min": 1.8798570558428764,
+      "relative_stdev": 0.004391807980856412
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

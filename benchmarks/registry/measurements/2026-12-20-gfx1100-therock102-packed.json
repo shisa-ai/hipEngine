@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "packed",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "packed",
+    "/models/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "packed.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "inkling",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-packed",
+  "measured_at": "2026-12-20",
+  "model": "Inkling 2 Mini",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/inkling*",
+    "hipengine/chat/inkling*",
+    "hipengine/runtime/inkling*",
+    "hipengine/loading/inkling*",
+    "hipengine/kernels/**/*inkling*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 53.52894431461382,
+      "median": 53.17665168710087,
+      "min": 52.80912280362467,
+      "relative_stdev": 0.0037375814377197136
+    },
+    "prefill_tok_s": {
+      "max": 1524.925492056041,
+      "median": 1500.5490389901006,
+      "min": 1475.380412015516,
+      "relative_stdev": 0.009766635129986625
+    },
+    "wall_s": {
+      "max": 2.7619615481235087,
+      "median": 2.747681407490745,
+      "min": 2.726983781903982,
+      "relative_stdev": 0.003791997617631241
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

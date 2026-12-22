@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1151-release/rates.json",
+  "artifact_key": "nemo",
+  "benchmark": "release-rates",
+  "command": [
+    "/tmp/rel010/halo.py",
+    "nemo",
+    "/home/lhl/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "/tmp/rel010/nemo.json"
+  ],
+  "commit": "02c87b724adbfb676b136b81d7351588bc475e94",
+  "family": "nemochonk",
+  "host": "gfx1151",
+  "id": "2026-12-20-gfx1151-release-nemo",
+  "measured_at": "2026-12-20",
+  "model": "NemoChonk Nano 95B-A7B",
+  "notes": "",
+  "quant": "W8 + MXFP4",
+  "refresh_paths": [
+    "hipengine/generation/nemochonk*",
+    "hipengine/chat/nemochonk*",
+    "hipengine/runtime/nemochonk*",
+    "hipengine/loading/nemochonk*",
+    "hipengine/kernels/**/*nemochonk*",
+    "hipengine/quant/nemochonk*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 27.798204795085375,
+      "median": 27.77809827829396,
+      "min": 27.759909498755327,
+      "relative_stdev": 0.00044313364581035725
+    },
+    "prefill_tok_s": {
+      "max": 941.1821765064323,
+      "median": 897.2212368009259,
+      "min": 875.3273824821363,
+      "relative_stdev": 0.027463435419126103
+    },
+    "wall_s": {
+      "max": 5.192677926002943,
+      "median": 5.178953877497406,
+      "min": 5.152136466000229,
+      "relative_stdev": 0.002760297793786809
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto (BF16; NemoChonk uses internal FP8)",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "ud",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "ud",
+    "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "ud.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "qwen35",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-ud",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.6-35B-A3B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_M",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 91.15187301931687,
+      "median": 90.54048499156346,
+      "min": 90.17434419201713,
+      "relative_stdev": 0.003402381637845265
+    },
+    "prefill_tok_s": {
+      "max": 2022.5575597992756,
+      "median": 1990.2164524878822,
+      "min": 1967.3289745621328,
+      "relative_stdev": 0.008141550587156729
+    },
+    "wall_s": {
+      "max": 1.6787573648616672,
+      "median": 1.670673530548811,
+      "min": 1.6603485541418195,
+      "relative_stdev": 0.0036690226794351324
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

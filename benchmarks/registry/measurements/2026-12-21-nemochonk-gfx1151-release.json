@@ -1,0 +1,79 @@
+{
+  "artifact": "benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json",
+  "artifact_key": null,
+  "benchmark": "release-rates",
+  "command": [
+    "benchmarks/results/2026-12-20-gfx1151-release/halo.py",
+    "nemo",
+    "/home/lhl/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "/tmp/nemo_release_v0101_final.json"
+  ],
+  "commit": "42ea8031c30a0e072acc54c8a116a08193e4bf30",
+  "family": "nemochonk",
+  "host": "gfx1151",
+  "id": "2026-12-21-nemochonk-gfx1151-release",
+  "measured_at": "2026-12-21",
+  "model": "NemoChonk Nano 95B-A7B",
+  "notes": "NemoChonk v0.10.1 refresh; first tag containing commit is reported.",
+  "quant": "W8 + MXFP4",
+  "refresh_paths": [
+    "hipengine/generation/nemochonk*",
+    "hipengine/chat/nemochonk*",
+    "hipengine/runtime/nemochonk*",
+    "hipengine/loading/nemochonk*",
+    "hipengine/kernels/**/*nemochonk*",
+    "hipengine/quant/nemochonk*"
+  ],
+  "release": "v0.10.1",
+  "results": {
+    "decode_tok_s": {
+      "max": 44.63100881822523,
+      "median": 44.616961098043404,
+      "min": 44.57438145929803,
+      "relative_stdev": 0.00032471281778861206
+    },
+    "prefill_tok_s": {
+      "max": 1442.9512795431845,
+      "median": 1378.255818975203,
+      "min": 1338.8606521289694,
+      "relative_stdev": 0.025605953142844237
+    },
+    "wall_s": {
+      "max": 3.2519053319992963,
+      "median": 3.240688447986031,
+      "min": 3.2230526149796788,
+      "relative_stdev": 0.0030079548920246145
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "categories": [
+      "code",
+      "general_en",
+      "general_ja",
+      "mixed_ja_en"
+    ],
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -71,11 +71,21 @@ re-tokenized text. The rules are in the harness notes.
 
 When a published number changes:
 
-1. Add or replace the row in `benchmarks/README.md`. Keep the current row
-   only; no diary.
-2. Run `python3 scripts/sync_benchmark_readme.py --write`, then `--check`.
-3. Add one dated line to `benchmarks/CHANGELOG.md`: model, quant, workload,
+1. Add or update the structured measurement record under
+   `benchmarks/registry/measurements/` with its artifact, workload, commit,
+   date, release and dependency selectors.
+2. Run `python3 scripts/bench_tables.py --write`, then `--check`, to regenerate
+   the compact freshness table in `benchmarks/README.md` and the detailed
+   freshness/release-rate tables in `benchmarks/STATUS.md`. Do not hand-edit
+   generated blocks.
+3. Run `python3 scripts/sync_benchmark_readme.py --write`, then `--check`.
+4. Add one dated line to `benchmarks/CHANGELOG.md`: model, quant, workload,
    old → new, delta, artifact.
+
+Live freshness against any target commit is
+`python3 scripts/bench_status.py --explain`; the registry and freshness rules
+are described in
+[`campaigns/BENCHMARK-FRESHNESS.md`](campaigns/BENCHMARK-FRESHNESS.md).
 
 Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and
 only when the lead asks.

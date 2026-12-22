@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "maple",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "maple",
+    "/models/hf/maple-preview-2bit-mlx",
+    "maple.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "maple",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-maple",
+  "measured_at": "2026-12-20",
+  "model": "Maple-Preview",
+  "notes": "",
+  "quant": "2-bit MLX",
+  "refresh_paths": [
+    "hipengine/generation/maple*",
+    "hipengine/chat/maple*",
+    "hipengine/runtime/maple*",
+    "hipengine/models/maple*",
+    "hipengine/loading/maple*",
+    "hipengine/quant/maple*",
+    "hipengine/kernels/**/*maple*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 56.25147373854392,
+      "median": 56.18420842892709,
+      "min": 56.056128435244254,
+      "relative_stdev": 0.0008027251978852457
+    },
+    "prefill_tok_s": {
+      "max": 1312.2622594427025,
+      "median": 1307.7347188072858,
+      "min": 1300.2723404636163,
+      "relative_stdev": 0.002745559775916256
+    },
+    "wall_s": {
+      "max": 2.6760253803804517,
+      "median": 2.669618476415053,
+      "min": 2.666079144924879,
+      "relative_stdev": 0.0009832764597063586
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

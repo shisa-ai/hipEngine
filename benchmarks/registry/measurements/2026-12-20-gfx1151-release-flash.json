@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1151-release/rates.json",
+  "artifact_key": "flash",
+  "benchmark": "release-rates",
+  "command": [
+    "/tmp/rel010/halo.py",
+    "flash",
+    "/models/gguf/cross-182329/flash/UD-Q4_K_XL",
+    "/tmp/rel010/flash.json"
+  ],
+  "commit": "1293eb9f99b0e3623551cb29b2529a3d9a4300a3",
+  "family": "qwen38_flash_next",
+  "host": "gfx1151",
+  "id": "2026-12-20-gfx1151-release-flash",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.8 Flash-Next",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/generation/qwen38*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/kernels/**/*qwen35*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 18.890311357214646,
+      "median": 18.886160968283395,
+      "min": 18.875008947398197,
+      "relative_stdev": 0.00019964819250529688
+    },
+    "prefill_tok_s": {
+      "max": 1051.1847238873015,
+      "median": 1016.3835235863347,
+      "min": 1004.0266784093923,
+      "relative_stdev": 0.018083095790867653
+    },
+    "wall_s": {
+      "max": 7.295386572997813,
+      "median": 7.285437516500679,
+      "min": 7.267375401999743,
+      "relative_stdev": 0.0013226747892665096
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto (BF16; NemoChonk uses internal FP8)",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

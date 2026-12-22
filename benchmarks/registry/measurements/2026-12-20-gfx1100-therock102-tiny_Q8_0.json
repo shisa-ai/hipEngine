@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "tiny_Q8_0",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "dense",
+    "/models/gguf/Qwen3.5-0.8B-Q8_0.gguf",
+    "tiny_Q8_0.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "qwen35",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-tiny_Q8_0",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.5-0.8B",
+  "notes": "",
+  "quant": "GGUF Q8_0",
+  "refresh_paths": [
+    "hipengine/generation/qwen35*",
+    "hipengine/chat/qwen35*",
+    "hipengine/runtime/qwen35*",
+    "hipengine/loading/qwen35*",
+    "hipengine/kernels/**/*qwen35*",
+    "hipengine/kernels/**/*gdn*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 204.07062840231882,
+      "median": 203.4200896430444,
+      "min": 202.42858440101213,
+      "relative_stdev": 0.002499177749175972
+    },
+    "prefill_tok_s": {
+      "max": 8717.449631322776,
+      "median": 8607.521288857726,
+      "min": 8142.807799256575,
+      "relative_stdev": 0.017764677979370678
+    },
+    "wall_s": {
+      "max": 0.6927259941585362,
+      "median": 0.6891491306014359,
+      "min": 0.6859665950760245,
+      "relative_stdev": 0.0030480169824584026
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

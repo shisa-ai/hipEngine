@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "denseud_Q4_K_S",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "dense",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_S.gguf",
+    "denseud_Q4_K_S.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "qwen38",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-denseud_Q4_K_S",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.8-27B Dense",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_S",
+  "refresh_paths": [
+    "hipengine/generation/llama_dense*",
+    "hipengine/generation/qwen38*",
+    "hipengine/chat/qwen38*",
+    "hipengine/runtime/llama_dense*",
+    "hipengine/kernels/**/*dense*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 25.805790865855148,
+      "median": 25.709239333118106,
+      "min": 25.650591229652377,
+      "relative_stdev": 0.0019284468329213943
+    },
+    "prefill_tok_s": {
+      "max": 699.9041705901891,
+      "median": 692.702666183102,
+      "min": 688.5314371071242,
+      "relative_stdev": 0.004883920195258932
+    },
+    "wall_s": {
+      "max": 5.730444444343448,
+      "median": 5.717987047275528,
+      "min": 5.691655715927482,
+      "relative_stdev": 0.00224849521716504
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

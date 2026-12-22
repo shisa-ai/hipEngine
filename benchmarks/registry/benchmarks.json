@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "description": "Dependency selectors for benchmark freshness classification. Paths are repo-relative globs. Refresh means a relevant execution path changed; review means a shared or ambiguous path changed.",
+  "benchmarks": {
+    "release-rates": {
+      "description": "Single-request ordinary prefill and decode rates from release_bench.py.",
+      "refresh": [],
+      "review": [
+        "hipengine/benchmark/**",
+        "scripts/release_bench.py",
+        "scripts/release_bench_report.py",
+        "hipengine/llm.py",
+        "hipengine/execution_profiles.py",
+        "hipengine/core/**",
+        "hipengine/dispatch/**",
+        "hipengine/generation/registry.py",
+        "hipengine/generation/construction.py"
+      ]
+    },
+    "mtp-rates": {
+      "description": "Speculative MTP or DSpark rates measured with a matched ordinary baseline.",
+      "refresh": [
+        "hipengine/speculative/**",
+        "hipengine/generation/**/*mtp*",
+        "hipengine/generation/**/*dspark*",
+        "hipengine/generation/**/*dspine*",
+        "hipengine/kernels/**/*mtp*",
+        "hipengine/kernels/**/*dflash*"
+      ],
+      "review": [
+        "hipengine/benchmark/**",
+        "scripts/release_bench.py",
+        "scripts/release_bench_report.py",
+        "hipengine/llm.py",
+        "hipengine/execution_profiles.py",
+        "hipengine/core/**",
+        "hipengine/dispatch/**",
+        "hipengine/generation/registry.py",
+        "hipengine/generation/construction.py"
+      ]
+    }
+  },
+  "families": {
+    "qwen4": [
+      "hipengine/generation/qwen4*",
+      "hipengine/chat/qwen4*",
+      "hipengine/runtime/qwen4*",
+      "hipengine/loading/qwen4*",
+      "hipengine/kernels/**/*qwen4*"
+    ],
+    "qwen35": [
+      "hipengine/generation/qwen35*",
+      "hipengine/chat/qwen35*",
+      "hipengine/runtime/qwen35*",
+      "hipengine/loading/qwen35*",
+      "hipengine/kernels/**/*qwen35*",
+      "hipengine/kernels/**/*gdn*"
+    ],
+    "qwen35_paro": [
+      "hipengine/generation/qwen35*",
+      "hipengine/chat/qwen35*",
+      "hipengine/runtime/qwen35*",
+      "hipengine/loading/qwen35*",
+      "hipengine/kernels/**/*qwen35*",
+      "hipengine/kernels/**/*paro*",
+      "hipengine/kernels/**/*gdn*"
+    ],
+    "qwen38": [
+      "hipengine/generation/llama_dense*",
+      "hipengine/generation/qwen38*",
+      "hipengine/chat/qwen38*",
+      "hipengine/runtime/llama_dense*",
+      "hipengine/kernels/**/*dense*"
+    ],
+    "qwen38_flash_next": [
+      "hipengine/generation/qwen35*",
+      "hipengine/generation/qwen38*",
+      "hipengine/chat/qwen35*",
+      "hipengine/runtime/qwen35*",
+      "hipengine/kernels/**/*qwen35*"
+    ],
+    "gemma4": [
+      "hipengine/generation/gemma4*",
+      "hipengine/chat/gemma4*",
+      "hipengine/runtime/gemma4*",
+      "hipengine/loading/gemma4*",
+      "hipengine/kernels/**/*gemma4*"
+    ],
+    "muse": [
+      "hipengine/generation/muse*",
+      "hipengine/chat/muse*",
+      "hipengine/runtime/muse*",
+      "hipengine/loading/muse*",
+      "hipengine/kernels/**/*muse*",
+      "hipengine/quant/muse*"
+    ],
+    "inkling": [
+      "hipengine/generation/inkling*",
+      "hipengine/chat/inkling*",
+      "hipengine/runtime/inkling*",
+      "hipengine/loading/inkling*",
+      "hipengine/kernels/**/*inkling*"
+    ],
+    "nemochonk": [
+      "hipengine/generation/nemochonk*",
+      "hipengine/chat/nemochonk*",
+      "hipengine/runtime/nemochonk*",
+      "hipengine/loading/nemochonk*",
+      "hipengine/kernels/**/*nemochonk*",
+      "hipengine/quant/nemochonk*"
+    ],
+    "ornith": [
+      "hipengine/generation/ornith*",
+      "hipengine/generation/qwen35*",
+      "hipengine/chat/qwen35*",
+      "hipengine/runtime/qwen35*",
+      "hipengine/kernels/**/*ornith*",
+      "hipengine/kernels/**/*gdn*"
+    ],
+    "maple": [
+      "hipengine/generation/maple*",
+      "hipengine/chat/maple*",
+      "hipengine/runtime/maple*",
+      "hipengine/models/maple*",
+      "hipengine/loading/maple*",
+      "hipengine/quant/maple*",
+      "hipengine/kernels/**/*maple*"
+    ],
+    "laguna": [
+      "hipengine/generation/laguna*",
+      "hipengine/chat/laguna*",
+      "hipengine/runtime/laguna*",
+      "hipengine/loading/laguna*",
+      "hipengine/kernels/**/*laguna*"
+    ],
+    "hy4": [
+      "hipengine/generation/hy4*",
+      "hipengine/chat/hy4*",
+      "hipengine/runtime/hy4*",
+      "hipengine/kernels/hip_gfx1151/hy4*"
+    ],
+    "other": []
+  },
+  "hosts": {
+    "gfx1151": [
+      "hipengine/kernels/hip_gfx1151/**"
+    ],
+    "gfx1100": [
+      "hipengine/kernels/hip_gfx1100/**"
+    ],
+    "sm_120a": [
+      "hipengine/kernels/cuda_sm120a/**"
+    ]
+  },
+  "inert_prefixes": [
+    "docs/",
+    "worklog/",
+    "benchmarks/results/",
+    "benchmarks/fixtures/README",
+    "benchmarks/registry/",
+    ".claude/",
+    ".github/",
+    ".pi/"
+  ],
+  "inert_suffixes": [
+    ".md"
+  ],
+  "inert_paths": [
+    "hipengine/benchmark/registry.py",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "WORKLOG.md",
+    "WORKLOG-LEGACY.md"
+  ]
+}

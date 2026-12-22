@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-release/rates.json",
+  "artifact_key": "int4",
+  "benchmark": "release-rates",
+  "command": [
+    "/tmp/gfx1100-ornith/extra.py",
+    "int4",
+    "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4/snapshots/a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "/tmp/gfx1100-ornith/release/int4.json"
+  ],
+  "commit": "34c3a1bfa4a087dee27a685090ac1af98af668f3",
+  "family": "muse",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-release-int4",
+  "measured_at": "2026-12-20",
+  "model": "Muse Glimmer 1.5 30B",
+  "notes": "",
+  "quant": "Native INT4",
+  "refresh_paths": [
+    "hipengine/generation/muse*",
+    "hipengine/chat/muse*",
+    "hipengine/runtime/muse*",
+    "hipengine/loading/muse*",
+    "hipengine/kernels/**/*muse*",
+    "hipengine/quant/muse*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 31.94568565811495,
+      "median": 31.768889526887314,
+      "min": 31.66131687475677,
+      "relative_stdev": 0.002443629970638579
+    },
+    "prefill_tok_s": {
+      "max": 1012.6475409455512,
+      "median": 996.5046242843201,
+      "min": 988.4111113012101,
+      "relative_stdev": 0.007891128661721591
+    },
+    "wall_s": {
+      "max": 4.5556072713807225,
+      "median": 4.545607435517013,
+      "min": 4.513861812185496,
+      "relative_stdev": 0.0027299624490190987
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

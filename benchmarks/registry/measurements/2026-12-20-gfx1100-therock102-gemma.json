@@ -1,0 +1,73 @@
+{
+  "artifact": "benchmarks/results/2026-12-20-gfx1100-therock102/rates.json",
+  "artifact_key": "gemma",
+  "benchmark": "release-rates",
+  "command": [
+    "w7900.py",
+    "gemma",
+    "/models/gguf/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+    "gemma.json"
+  ],
+  "commit": "29aa4364a1f8d4bcd5aad0444fd17eb4e619d205",
+  "family": "gemma4",
+  "host": "gfx1100",
+  "id": "2026-12-20-gfx1100-therock102-gemma",
+  "measured_at": "2026-12-20",
+  "model": "Gemma 4 26B-A4B",
+  "notes": "",
+  "quant": "GGUF UD-Q4_K_XL",
+  "refresh_paths": [
+    "hipengine/generation/gemma4*",
+    "hipengine/chat/gemma4*",
+    "hipengine/runtime/gemma4*",
+    "hipengine/loading/gemma4*",
+    "hipengine/kernels/**/*gemma4*"
+  ],
+  "release": "v0.10.0",
+  "results": {
+    "decode_tok_s": {
+      "max": 55.66230164297037,
+      "median": 55.35328904473805,
+      "min": 50.68589226407269,
+      "relative_stdev": 0.032943262622079514
+    },
+    "prefill_tok_s": {
+      "max": 4143.900200169557,
+      "median": 4027.4151687874073,
+      "min": 3929.1028380958664,
+      "relative_stdev": 0.015497625408390203
+    },
+    "wall_s": {
+      "max": 2.653385709039867,
+      "median": 2.4390288379509,
+      "min": 2.429891162086278,
+      "relative_stdev": 0.03347351055427805
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1100/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "kv_storage": "auto",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}
