@@ -123,18 +123,28 @@ def summarize_measurements(rows: list[dict]) -> dict:
         for row in rows
         if row["arm"] == "ar"
     }
-    summary = {"arms": {}, "exact_all": True, "row_count": len(rows)}
+    summary = {
+        "arms": {},
+        "exact_all": True,
+        "required_exact_all": True,
+        "row_count": len(rows),
+    }
     for arm in ARMS:
         arm_rows = [row for row in rows if row["arm"] == arm]
         if not arm_rows:
             continue
         exact = all(bool(row.get("exact_vs_ar")) for row in arm_rows)
         summary["exact_all"] = summary["exact_all"] and exact
+        if arm in ("ar", "solospec"):
+            summary["required_exact_all"] = summary["required_exact_all"] and exact
         decode_s = sum(row["decode_ms"] / 1000.0 for row in arm_rows)
         tokens = sum(row["generated_tokens"] for row in arm_rows)
         entry = {
             "runs": len(arm_rows),
             "exact_all": exact,
+            "exact_mismatches": sum(
+                1 for row in arm_rows if not row.get("exact_vs_ar")
+            ),
             "weighted_decode_tok_s": (
                 tokens / decode_s if decode_s > 0 else None
             ),
@@ -382,12 +392,14 @@ def main() -> int:
         mtp_llm.close()
 
     summary = summarize_measurements(measurements)
-    status = "accepted" if summary["exact_all"] else "rejected_correctness"
+    status = (
+        "accepted" if summary["required_exact_all"] else "rejected_correctness"
+    )
     artifact = {
         "schema": 1,
         "kind": "qwen38_27b_solospec_paired_benchmark",
         "status": status,
-        "performance_claim": summary["exact_all"],
+        "performance_claim": summary["required_exact_all"],
         "provenance": collect_artifact_provenance(
             repo_root=REPO_ROOT,
             configured_backend=args.backend,
@@ -437,7 +449,7 @@ def main() -> int:
         f"({mtp.get('ratio_vs_ar', 0):.2f}x) | exact={summary['exact_all']}",
         flush=True,
     )
-    return 0 if summary["exact_all"] else 1
+    return 0 if summary["required_exact_all"] else 1
 
 
 if __name__ == "__main__":

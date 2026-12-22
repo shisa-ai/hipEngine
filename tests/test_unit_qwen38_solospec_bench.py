@@ -72,11 +72,25 @@ def test_summary_medians_ranges_and_exactness():
     ]
     summary = summarize_measurements(rows)
     assert summary["exact_all"] is False
+    assert summary["required_exact_all"] is False
     solospec = summary["arms"]["solospec"]
     assert solospec["exact_all"] is False
+    assert solospec["exact_mismatches"] == 1
     assert solospec["decode_tok_s"]["count"] == 2
     assert solospec["decode_tok_s"]["min"] == 5.0
     assert solospec["decode_tok_s"]["max"] == 6.25
     assert solospec["decode_tok_s"]["median"] == 5.625
     assert solospec["weighted_decode_tok_s"] == 50 / 9.0
     assert "mtp" not in summary["arms"]
+
+
+def test_required_exactness_tracks_solospec_not_mtp_comparator():
+    rows = [
+        _row("ar", rep=0),
+        _row("solospec", rep=0),
+        _row("mtp", rep=0, exact_vs_ar=False),
+    ]
+    summary = summarize_measurements(rows)
+    assert summary["required_exact_all"] is True
+    assert summary["exact_all"] is False
+    assert summary["arms"]["mtp"]["exact_mismatches"] == 1
