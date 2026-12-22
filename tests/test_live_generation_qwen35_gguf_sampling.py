@@ -3167,6 +3167,9 @@ def test_gguf_submit_poll_runner_owns_and_reuses_resident_sessions(monkeypatch) 
         # batch entry point, so three rows prefill serially and no group is formed.
         "native_full_prefill_groups": 0,
         "native_full_prefill_rows": 3,
+        "flat_token_steps": 0,
+        "flat_token_prefill_rows": 0,
+        "flat_token_decode_rows": 0,
         "native_incremental_prefill_chunks": 0,
         "native_incremental_prefill_unsampled_chunks": 0,
         "native_packed_decode_steps": 2,

@@ -35,7 +35,9 @@ class Runner:
         self.history = ()
 
     def prefill_append(self, tokens, **kwargs):
-        assert kwargs == {"capture_logits": False, "capture_target_hidden": False}
+        prompt = next(p for p in PROMPTS.values() if p[0] == tokens[0])
+        assert kwargs == {"capture_logits": False, "capture_target_hidden": False,
+                          "final_chunk": self.position + len(tokens) == len(prompt)}
         self.history += tuple(tokens)
         self.position += len(tokens)
         self.next_token = sum(self.history) % 50

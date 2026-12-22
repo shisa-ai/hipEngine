@@ -87,7 +87,8 @@ def test_routed_gate_up_receives_token_rows_and_lane_map():
     assert RETIRED not in source
     calls = [node for node in ast.walk(_tree()) if isinstance(node, ast.Call)
              and any(keyword.arg == "row_lanes_ptr" for keyword in node.keywords)]
-    assert len(calls) == 1
-    assert ast.unparse(calls[0].args[0]) == "scratch.hidden_bf16.ptr"
-    lanes = next(keyword.value for keyword in calls[0].keywords if keyword.arg == "row_lanes_ptr")
-    assert ast.unparse(lanes) == "scratch.group_sorted_lanes.ptr"
+    assert len(calls) == 2  # Single tile size and per-cohort dispatch.
+    for call in calls:
+        assert ast.unparse(call.args[0]) == "scratch.hidden_bf16.ptr"
+        lanes = next(keyword.value for keyword in call.keywords if keyword.arg == "row_lanes_ptr")
+        assert ast.unparse(lanes) == "scratch.group_sorted_lanes.ptr"

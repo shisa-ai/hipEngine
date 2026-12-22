@@ -1992,6 +1992,7 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
         return memory.DeviceBuffer(ptr, nbytes)
 
     runner = object.__new__(mod.Qwen4ExpVisionRunner)
+    runner.resident = SimpleNamespace()
     runner.closed = False
     runner.runtime = runtime
     runner.config = SimpleNamespace(norm_epsilon=1e-6)

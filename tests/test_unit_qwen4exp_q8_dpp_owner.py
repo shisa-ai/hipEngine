@@ -70,7 +70,8 @@ def test_public_prefill_chunk_scopes_the_bound_choice(monkeypatch, enabled):
     def chunk(tokens, **kwargs):
         seen.append(linear._q8_dpp_reduction_raw())
         raise RuntimeError('observed')
-    owner = SimpleNamespace(q8_dpp_reduction_enabled=enabled, raw_prefill_policy=None,
+    owner = SimpleNamespace(config=SimpleNamespace(layer_types=()),
+                            q8_dpp_reduction_enabled=enabled, raw_prefill_policy=None,
         q8_wave_scale_prefill=True, max_sequence_length=4096, prefill_chunk_size=1024,
         position=0, reset=lambda: None, _prefill_chunk=chunk,
         _q8_mmq_prefill_context=nullcontext, _wide_f16_activation_context=nullcontext)
