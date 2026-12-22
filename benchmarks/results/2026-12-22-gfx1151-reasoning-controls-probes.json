@@ -8383,6 +8383,1059 @@
      "correct": true
     }
    ]
+  },
+  "hy4_flash_q4km_after_tool_calls": {
+   "engine": "hipengine-hy4-flash-q4km-tools",
+   "model": "hy4",
+   "base_url": "http://127.0.0.1:8711",
+   "max_tokens": 2048,
+   "rows": [
+    {
+     "control": "default",
+     "prompt": "fact",
+     "status": 200,
+     "seconds": 3.49,
+     "finish": "stop",
+     "completion_tokens": 55,
+     "reasoning_tokens": 47,
+     "reasoning_chars": 226,
+     "content": "The capital of Australia is Canberra.",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "arith",
+     "status": 200,
+     "seconds": 3.83,
+     "finish": "stop",
+     "completion_tokens": 56,
+     "reasoning_tokens": 53,
+     "reasoning_chars": 170,
+     "content": "$36",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "code",
+     "status": 200,
+     "seconds": 33.58,
+     "finish": "stop",
+     "completion_tokens": 574,
+     "reasoning_tokens": 536,
+     "reasoning_chars": 2198,
+     "content": "```python\ndef is_palindrome(s):\n    cleaned = [char.lower() for char in s if char.isalnum()]\n    return cleaned == cleaned[::-1]\n```",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "tool",
+     "status": 200,
+     "seconds": 2.39,
+     "finish": "tool_calls",
+     "completion_tokens": 27,
+     "reasoning_tokens": 1,
+     "reasoning_chars": 0,
+     "content": "I'll check the current weather in Osaka for you.",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "json",
+     "status": 200,
+     "seconds": 15.75,
+     "finish": "stop",
+     "completion_tokens": 268,
+     "reasoning_tokens": 253,
+     "reasoning_chars": 1184,
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":123.3}",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "choice",
+     "status": 200,
+     "seconds": 3.07,
+     "finish": "stop",
+     "completion_tokens": 43,
+     "reasoning_tokens": 42,
+     "reasoning_chars": 152,
+     "content": "no",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "default",
+     "prompt": "multiturn",
+     "status": 200,
+     "seconds": 4.46,
+     "finish": "stop",
+     "completion_tokens": 64,
+     "reasoning_tokens": 62,
+     "reasoning_chars": 210,
+     "content": "27",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "fact",
+     "status": 200,
+     "seconds": 3.34,
+     "finish": "stop",
+     "completion_tokens": 55,
+     "reasoning_tokens": 47,
+     "reasoning_chars": 226,
+     "content": "The capital of Australia is Canberra.",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "arith",
+     "status": 200,
+     "seconds": 3.45,
+     "finish": "stop",
+     "completion_tokens": 56,
+     "reasoning_tokens": 53,
+     "reasoning_chars": 170,
+     "content": "$36",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "code",
+     "status": 200,
+     "seconds": 32.34,
+     "finish": "stop",
+     "completion_tokens": 574,
+     "reasoning_tokens": 536,
+     "reasoning_chars": 2198,
+     "content": "```python\ndef is_palindrome(s):\n    cleaned = [char.lower() for char in s if char.isalnum()]\n    return cleaned == cleaned[::-1]\n```",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "tool",
+     "status": 200,
+     "seconds": 2.4,
+     "finish": "tool_calls",
+     "completion_tokens": 27,
+     "reasoning_tokens": 1,
+     "reasoning_chars": 0,
+     "content": "I'll check the current weather in Osaka for you.",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "json",
+     "status": 200,
+     "seconds": 15.5,
+     "finish": "stop",
+     "completion_tokens": 268,
+     "reasoning_tokens": 253,
+     "reasoning_chars": 1184,
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":123.3}",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "choice",
+     "status": 200,
+     "seconds": 2.76,
+     "finish": "stop",
+     "completion_tokens": 43,
+     "reasoning_tokens": 42,
+     "reasoning_chars": 152,
+     "content": "no",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:high",
+     "prompt": "multiturn",
+     "status": 200,
+     "seconds": 3.9,
+     "finish": "stop",
+     "completion_tokens": 64,
+     "reasoning_tokens": 62,
+     "reasoning_chars": 210,
+     "content": "27",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "fact",
+     "status": 200,
+     "seconds": 3.29,
+     "finish": "stop",
+     "completion_tokens": 55,
+     "reasoning_tokens": 47,
+     "reasoning_chars": 218,
+     "content": "The capital of Australia is Canberra.",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "arith",
+     "status": 200,
+     "seconds": 3.42,
+     "finish": "stop",
+     "completion_tokens": 56,
+     "reasoning_tokens": 53,
+     "reasoning_chars": 170,
+     "content": "$36",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "code",
+     "status": 200,
+     "seconds": 38.85,
+     "finish": "stop",
+     "completion_tokens": 655,
+     "reasoning_tokens": 619,
+     "reasoning_chars": 2574,
+     "content": "def is_palindrome(s):\n    cleaned = ''.join(ch.lower() for ch in s if ch.isalnum())\n    return cleaned == cleaned[::-1]",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "tool",
+     "status": 200,
+     "seconds": 3.93,
+     "finish": "tool_calls",
+     "completion_tokens": 52,
+     "reasoning_tokens": 38,
+     "reasoning_chars": 147,
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "json",
+     "status": 200,
+     "seconds": 51.29,
+     "finish": "stop",
+     "completion_tokens": 862,
+     "reasoning_tokens": 847,
+     "reasoning_chars": 3607,
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":123.3}",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "choice",
+     "status": 200,
+     "seconds": 3.26,
+     "finish": "stop",
+     "completion_tokens": 43,
+     "reasoning_tokens": 42,
+     "reasoning_chars": 152,
+     "content": "no",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "effort:max",
+     "prompt": "multiturn",
+     "status": 200,
+     "seconds": 4.99,
+     "finish": "stop",
+     "completion_tokens": 65,
+     "reasoning_tokens": 63,
+     "reasoning_chars": 217,
+     "content": "27",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "fact",
+     "status": 200,
+     "seconds": 1.0,
+     "finish": "stop",
+     "completion_tokens": 8,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "The capital of Australia is Canberra.",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "arith",
+     "status": 200,
+     "seconds": 0.81,
+     "finish": "stop",
+     "completion_tokens": 2,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "36",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "code",
+     "status": 200,
+     "seconds": 2.75,
+     "finish": "stop",
+     "completion_tokens": 36,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "def is_palindrome(s):\n    cleaned = ''.join(c.lower() for c in s if c.isalnum())\n    return cleaned == cleaned[::-1]",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "tool",
+     "status": 200,
+     "seconds": 2.28,
+     "finish": "tool_calls",
+     "completion_tokens": 14,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "json",
+     "status": 200,
+     "seconds": 1.65,
+     "finish": "stop",
+     "completion_tokens": 15,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":14.0}",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "choice",
+     "status": 200,
+     "seconds": 0.46,
+     "finish": "stop",
+     "completion_tokens": 1,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "no",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:enable_thinking",
+     "prompt": "multiturn",
+     "status": 200,
+     "seconds": 0.51,
+     "finish": "stop",
+     "completion_tokens": 2,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "27",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "fact",
+     "status": 200,
+     "seconds": 0.73,
+     "finish": "stop",
+     "completion_tokens": 8,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "The capital of Australia is Canberra.",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "arith",
+     "status": 200,
+     "seconds": 0.46,
+     "finish": "stop",
+     "completion_tokens": 2,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "36",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "code",
+     "status": 200,
+     "seconds": 2.29,
+     "finish": "stop",
+     "completion_tokens": 36,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "def is_palindrome(s):\n    cleaned = ''.join(c.lower() for c in s if c.isalnum())\n    return cleaned == cleaned[::-1]",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "tool",
+     "status": 200,
+     "seconds": 1.64,
+     "finish": "tool_calls",
+     "completion_tokens": 14,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "json",
+     "status": 200,
+     "seconds": 1.34,
+     "finish": "stop",
+     "completion_tokens": 15,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":14.0}",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "choice",
+     "status": 200,
+     "seconds": 0.43,
+     "finish": "stop",
+     "completion_tokens": 1,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "no",
+     "tool_calls": [],
+     "correct": true
+    },
+    {
+     "control": "off:effort_none",
+     "prompt": "multiturn",
+     "status": 200,
+     "seconds": 0.5,
+     "finish": "stop",
+     "completion_tokens": 2,
+     "reasoning_tokens": null,
+     "reasoning_chars": 0,
+     "content": "27",
+     "tool_calls": [],
+     "correct": true
+    }
+   ],
+   "note": "same artifact; native tool-call parser and output grammar for tools, JSON and choice"
+  },
+  "hy4_flash_q4km_tool_scenarios": {
+   "note": "greedy unless named sampled, max_tokens 1024 (truncated: 6); named, named_off and the agent loops ran after a named choice was limited to one call, all other rows before; that change only affects named choices",
+   "rows": {
+    "auto": {
+     "status": 200,
+     "seconds": 3.73,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 27,
+     "reasoning_tokens": 1,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "I'll check the current weather in Osaka for you.",
+     "reasoning": ""
+    },
+    "auto_off": {
+     "status": 200,
+     "seconds": 1.84,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 14,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "auto_max": {
+     "status": 200,
+     "seconds": 2.52,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 27,
+     "reasoning_tokens": 1,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "I'll check the current weather in Osaka for you.",
+     "reasoning": ""
+    },
+    "required_general": {
+     "status": 200,
+     "seconds": 9.0,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 142,
+     "reasoning_tokens": 117,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": "The user asks: \"Tell me about Osaka.\" This is a general knowledge question. I need to provide information about Osaka, Japan. I should cover aspects like locati"
+    },
+    "required_general_off": {
+     "status": 200,
+     "seconds": 2.38,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 25,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "none": {
+     "status": 200,
+     "seconds": 12.55,
+     "finish": "stop",
+     "reason": "eos",
+     "mode": "processed_argmax",
+     "tokens": 214,
+     "reasoning_tokens": 180,
+     "tool_calls": [],
+     "content": "<p>I'm sorry, but I don't have access to real-time weather data. Please check a weather website or app for current conditions in Osaka.</p>",
+     "reasoning": "Okay, the user is asking for the current weather in Osaka and wants the answer briefly in HTML using a <p> tag. Let me check my capabilities. I'm a model withou"
+    },
+    "parallel": {
+     "status": 200,
+     "seconds": 3.5,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 41,
+     "reasoning_tokens": 1,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "I'll check both the weather and local time in Osaka for you.",
+     "reasoning": ""
+    },
+    "parallel_disabled": {
+     "status": 200,
+     "seconds": 2.68,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 30,
+     "reasoning_tokens": 1,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "I'll check both the weather and local time in Osaka for you.",
+     "reasoning": ""
+    },
+    "no_tool_needed": {
+     "status": 200,
+     "seconds": 7.54,
+     "finish": "stop",
+     "reason": "eos",
+     "mode": "grammar_greedy",
+     "tokens": 112,
+     "reasoning_tokens": 103,
+     "tool_calls": [],
+     "content": "2 + 2 = 4.",
+     "reasoning": "We need to answer the user's question: \"What is 2+2?\" This is a simple arithmetic question. The answer is 4. However, we need to consider the context: The syste"
+    },
+    "typed_arguments": {
+     "status": 200,
+     "seconds": 11.08,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 137,
+     "reasoning_tokens": 67,
+     "tool_calls": [
+      {
+       "name": "create_event",
+       "arguments": "{\"title\": \"Q1 <planning> & review\", \"date\": \"2027-01-12\", \"duration_minutes\": 45, \"attendees\": [\"ana@x.io\", \"bo@x.io\"], \"all_day\": false, \"priority\": \"high\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": "We need call create_event. Need parse title literally includes angle brackets? User says titled 'Q1 <planning> & review'. Need preserve exact title likely \"Q1 <"
+    },
+    "typed_arguments_off": {
+     "status": 200,
+     "seconds": 5.59,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 76,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "create_event",
+       "arguments": "{\"title\": \"Q1 <planning> & review\", \"date\": \"2027-01-12\", \"duration_minutes\": 45, \"attendees\": [\"ana@x.io\", \"bo@x.io\"], \"all_day\": false, \"priority\": \"high\", \"notes\": null}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "code_argument": {
+     "status": 200,
+     "seconds": 11.83,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 188,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "write_file",
+       "arguments": "{\"path\": \"fizz.py\", \"content\": \"\\\"\\\"\\\"FizzBuzz utilities.\\\"\\\"\\\"\\n\\n\\ndef fizzbuzz():\\n    \\\"\\\"\\\"Print FizzBuzz values for the numbers 1 through 15.\\n\\n    Multiples of 3 print \\\"Fizz\\\", multiples of 5 print \\\"Buzz\\\", and\\n    multiples of both print \\\"FizzBuzz\\\". All other numbers print as-is.\\n    \\\"\\\"\\\"\\n    for n in range(1, 16):\\n        if n % 3 == 0 and n % 5 == 0:\\n            print(\\\"FizzBuzz\\\")\\n        elif n % 3 == 0:\\n            print(\\\"Fizz\\\")\\n        elif n % 5 == 0:\\n            print(\\\"Buzz\\\")\\n        else:\\n            print(n)\\n\\n\\nif __name__ == \\\"__main__\\\":\\n    fizzbuzz()\\n\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "followup": {
+     "status": 200,
+     "seconds": 5.0,
+     "finish": "stop",
+     "reason": "eos",
+     "mode": "grammar_greedy",
+     "tokens": 61,
+     "reasoning_tokens": 46,
+     "tool_calls": [],
+     "content": "It's currently 18°C with light rain in Osaka.",
+     "reasoning": "The user asked about the weather in Osaka. I called get_weather and got {\"temp_c\": 18, \"sky\": \"light rain\"}. I should answer based on this. No need for extra to"
+    },
+    "followup_off": {
+     "status": 200,
+     "seconds": 3.92,
+     "finish": "stop",
+     "reason": "eos",
+     "mode": "grammar_greedy",
+     "tokens": 48,
+     "reasoning_tokens": null,
+     "tool_calls": [],
+     "content": "It's currently 18°C (64°F) with light rain in Osaka. If you're heading out, you might want to grab an umbrella! ☔\n\nWould you like to know the time there as well?",
+     "reasoning": ""
+    },
+    "sampled": {
+     "status": 200,
+     "seconds": 1.88,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_host_logits_sample",
+     "tokens": 15,
+     "reasoning_tokens": 1,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "json_schema": {
+     "status": 200,
+     "seconds": 31.13,
+     "finish": "stop",
+     "reason": "stop",
+     "mode": "grammar_greedy",
+     "tokens": 525,
+     "reasoning_tokens": 512,
+     "tool_calls": [],
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":124}",
+     "reasoning": "We need answer user asks capital of Japan and its population in millions as JSON. Need determine \"its population\" ambiguous: capital's population or Japan's pop"
+    },
+    "json_schema_off": {
+     "status": 200,
+     "seconds": 1.37,
+     "finish": "stop",
+     "reason": "stop",
+     "mode": "grammar_greedy",
+     "tokens": 15,
+     "reasoning_tokens": null,
+     "tool_calls": [],
+     "content": "{\"capital\":\"Tokyo\",\"population_millions\":14.0}",
+     "reasoning": ""
+    },
+    "choice": {
+     "status": 200,
+     "seconds": 3.27,
+     "finish": "stop",
+     "reason": "stop",
+     "mode": "grammar_greedy",
+     "tokens": 46,
+     "reasoning_tokens": 45,
+     "tool_calls": [],
+     "content": "yes",
+     "reasoning": "We need answer exactly one of choices yes/no and no other text. Need determine: botanically tomato is fruit. User asks \"Is a tomato a fruit?\" likely yes. Need f"
+    },
+    "truncated": {
+     "status": 200,
+     "seconds": 1.38,
+     "finish": "length",
+     "reason": "invalid_tool_call",
+     "mode": "grammar_greedy",
+     "tokens": 6,
+     "reasoning_tokens": null,
+     "tool_calls": [],
+     "content": "",
+     "reasoning": ""
+    },
+    "auto_stream": {
+     "status": 200,
+     "seconds": 2.51,
+     "finish": "tool_calls",
+     "content": "I'll check the current weather in Osaka for you.",
+     "reasoning_chars": 0,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ]
+    },
+    "parallel_stream": {
+     "status": 200,
+     "seconds": 3.28,
+     "finish": "tool_calls",
+     "content": "I'll check both the weather and local time in Osaka for you.",
+     "reasoning_chars": 0,
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Osaka\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Osaka\"}"
+      }
+     ]
+    },
+    "typed_arguments_off_stream": {
+     "status": 200,
+     "seconds": 5.56,
+     "finish": "tool_calls",
+     "content": "",
+     "reasoning_chars": 0,
+     "tool_calls": [
+      {
+       "name": "create_event",
+       "arguments": "{\"title\": \"Q1 <planning> & review\", \"date\": \"2027-01-12\", \"duration_minutes\": 45, \"attendees\": [\"ana@x.io\", \"bo@x.io\"], \"all_day\": false, \"priority\": \"high\", \"notes\": null}"
+      }
+     ]
+    },
+    "named_before_one_call_limit": {
+     "status": 200,
+     "seconds": 22.54,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 376,
+     "reasoning_tokens": 352,
+     "tool_calls": [
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Kyoto\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Kyoto\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": "We need to interpret the user's question: \"What's going on in Kyoto?\" This is ambiguous. Could be asking about current events, weather, time, or general happeni"
+    },
+    "named_off_before_one_call_limit": {
+     "status": 200,
+     "seconds": 7.23,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 111,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Kyoto\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Tokyo\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"New York\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"London\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Paris\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Sydney\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Dubai\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Singapore\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Hong Kong\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Los Angeles\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "named_off": {
+     "status": 200,
+     "seconds": 2.3,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 13,
+     "reasoning_tokens": null,
+     "tool_calls": [
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Kyoto\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": ""
+    },
+    "named": {
+     "status": 200,
+     "seconds": 20.97,
+     "finish": "tool_calls",
+     "reason": "tool_calls",
+     "mode": "grammar_greedy",
+     "tokens": 365,
+     "reasoning_tokens": 352,
+     "tool_calls": [
+      {
+       "name": "get_time",
+       "arguments": "{\"city\": \"Kyoto\"}"
+      }
+     ],
+     "content": "",
+     "reasoning": "We need to interpret the user's question: \"What's going on in Kyoto?\" This is ambiguous. Could be asking about current events, weather, time, or general happeni"
+    },
+    "agent_off": [
+     {
+      "status": 200,
+      "seconds": 4.32,
+      "finish": "tool_calls",
+      "reason": "tool_calls",
+      "mode": "grammar_greedy",
+      "tokens": 42,
+      "reasoning_tokens": null,
+      "tool_calls": [
+       {
+        "name": "find_user",
+        "arguments": "{\"name\": \"Mika Sato\"}"
+       }
+      ],
+      "content": "I'll help you find that information. Let me first look up Mika Sato's user ID, then check their recent orders.",
+      "reasoning": ""
+     },
+     {
+      "status": 200,
+      "seconds": 2.64,
+      "finish": "tool_calls",
+      "reason": "tool_calls",
+      "mode": "grammar_greedy",
+      "tokens": 21,
+      "reasoning_tokens": null,
+      "tool_calls": [
+       {
+        "name": "get_orders",
+        "arguments": "{\"user_id\": 90417, \"limit\": 10}"
+       }
+      ],
+      "content": "",
+      "reasoning": ""
+     },
+     {
+      "status": 200,
+      "seconds": 3.63,
+      "finish": "stop",
+      "reason": "eos",
+      "mode": "grammar_greedy",
+      "tokens": 30,
+      "reasoning_tokens": null,
+      "tool_calls": [],
+      "content": "Mika Sato's most recent order is a **kettle** (order ID A-7), and its status is **shipped**.",
+      "reasoning": ""
+     }
+    ],
+    "agent_high": [
+     {
+      "status": 200,
+      "seconds": 3.05,
+      "finish": "tool_calls",
+      "reason": "tool_calls",
+      "mode": "grammar_greedy",
+      "tokens": 35,
+      "reasoning_tokens": 1,
+      "tool_calls": [
+       {
+        "name": "find_user",
+        "arguments": "{\"name\": \"Mika Sato\"}"
+       }
+      ],
+      "content": "I'll look up Mika Sato's user ID first, then check their recent orders.",
+      "reasoning": ""
+     },
+     {
+      "status": 200,
+      "seconds": 2.45,
+      "finish": "tool_calls",
+      "reason": "tool_calls",
+      "mode": "grammar_greedy",
+      "tokens": 22,
+      "reasoning_tokens": 1,
+      "tool_calls": [
+       {
+        "name": "get_orders",
+        "arguments": "{\"user_id\": 90417, \"limit\": 10}"
+       }
+      ],
+      "content": "",
+      "reasoning": ""
+     },
+     {
+      "status": 200,
+      "seconds": 15.77,
+      "finish": "tool_calls",
+      "reason": "tool_calls",
+      "mode": "grammar_greedy",
+      "tokens": 250,
+      "reasoning_tokens": 229,
+      "tool_calls": [
+       {
+        "name": "get_orders",
+        "arguments": "{\"user_id\": 90417, \"limit\": 50}"
+       }
+      ],
+      "content": "",
+      "reasoning": "The tool returned only one order: A-7, kettle, shipped. But wait — I should consider whether there's a hidden issue here. The user asks \"most recently\" — the ge"
+     },
+     {
+      "status": 200,
+      "seconds": 3.49,
+      "finish": "stop",
+      "reason": "eos",
+      "mode": "grammar_greedy",
+      "tokens": 30,
+      "reasoning_tokens": 1,
+      "tool_calls": [],
+      "content": "Mika Sato's most recent order is a **kettle** (order A-7), and its status is **shipped**.",
+      "reasoning": ""
+     }
+    ]
+   }
   }
  }
 }

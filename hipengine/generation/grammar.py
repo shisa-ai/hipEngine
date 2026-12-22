@@ -287,7 +287,125 @@ def _inkling2_grammar(spec):
     return json.dumps({"grammars": [root, *grammars]})
 
 
+# Object keywords the per-argument grammar cannot express. The call's name and
+# framing are still enforced; the server validates the arguments afterwards.
+_HY4_FREE_FORM_KEYS = frozenset((
+    "anyOf", "oneOf", "allOf", "not", "if", "$ref", "patternProperties", "propertyNames",
+    "dependentRequired", "dependentSchemas", "minProperties", "maxProperties"))
+_HY4_TEXT = "/(.|\\n)*/"
+
+
+def _hy4_checked(rule):
+    """``rule`` if llguidance can compile it, else unconstrained text."""
+
+    error, warnings = LLMatcher.validate_grammar_with_warnings(
+        json.dumps({"grammars": [{"name": "value", "lark_grammar": "start: " + rule}]}))
+    return _HY4_TEXT if error or warnings else rule
+
+
+def _hy4_value_rule(schema, root):
+    from hipengine.chat.hy4 import argument_types, resolve_schema
+
+    types = argument_types(schema, root)
+    schema = resolve_schema(schema, root)
+    if types is None:
+        return _HY4_TEXT
+    if types == {"string"}:
+        try:
+            return _hy4_checked(_string_rule(schema))
+        except ValueError:
+            return _HY4_TEXT
+    if "string" in types:
+        # Strings are written bare, so only a closed value list narrows this.
+        values = schema.get("enum")
+        if not values:
+            return _HY4_TEXT
+        return "(" + " | ".join(
+            _literal(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+            for value in values) + ")"
+    definition = dict(schema)
+    for key in ("$defs", "definitions"):
+        if key in root:
+            definition[key] = root[key]
+    return _hy4_checked("%json " + json.dumps(definition, ensure_ascii=False))
+
+
+def _hy4_grammar(spec):
+    """Hy4 tool calls, optionally after free text or instead of an answer.
+
+    Every marker is a single special token, which a text or string rule cannot
+    match, so values need no escaping and cannot run past their close marker.
+    """
+
+    from hipengine.chat.hy4 import HY4_GRAMMAR_MARKERS, resolve_schema
+
+    ids = spec.get("special_token_ids") or {}
+    missing = [role for role in HY4_GRAMMAR_MARKERS if ids.get(role) is None]
+    if missing:
+        raise ValueError("Hy4 grammar needs special token ids: " + ", ".join(missing))
+    mark = {role: _special_token_lark(ids[role]) for role in HY4_GRAMMAR_MARKERS}
+
+    def argument(key, value):
+        return (f"{mark['arg_key_open']} {key} {mark['arg_key_close']} "
+                f"{mark['arg_value_open']} {value} {mark['arg_value_close']}")
+
+    selected_name = spec.get("name")
+    rules, calls = [], []
+    for tool in spec.get("tools") or ():
+        function = tool.get("function", tool)
+        name = function["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[^<>\s]+", name):
+            raise ValueError("tool name cannot be represented by the Hy4 protocol")
+        if selected_name is not None and name != selected_name:
+            continue
+        root = function.get("parameters") or {"type": "object", "properties": {}}
+        parameters = resolve_schema(root, root)
+        if not isinstance(parameters, dict) or parameters.get("type", "object") != "object":
+            raise ValueError("Hy4 tools require an object parameter schema")
+        properties = parameters.get("properties")
+        extra = parameters.get("additionalProperties")
+        required = set(parameters.get("required") or ())
+        free_form = bool(_HY4_FREE_FORM_KEYS & set(parameters)) or not required <= set(properties or ())
+        sequence = []
+        if not free_form:
+            for number, (key, schema) in enumerate((properties or {}).items()):
+                rule = f"arg_{len(calls)}_{number}"
+                rules.append(f"{rule}: " + argument(_literal(key), _hy4_value_rule(schema, root)))
+                sequence.append(rule if key in required else rule + "?")
+        if free_form or extra or (properties is None and extra is not False):
+            sequence.append("free_arg*")
+        call = f"call_{len(calls)}"
+        rules.append(" ".join([f"{call}: {mark['tool_call_open']} {_literal(name)}", *sequence,
+                               mark["tool_call_close"]]))
+        calls.append(call)
+    if not calls:
+        raise ValueError("no available tool for requested tool choice")
+    if any("free_arg*" in rule for rule in rules):
+        rules.append("free_arg: " + argument("/(.|\\n)+/", _HY4_TEXT))
+    # Naming a function asks for one call to it. Left open, Hy4 kept calling
+    # the forced function with invented arguments.
+    repeat = "+" if spec.get("parallel", True) and selected_name is None else ""
+    rules.append(f"calls: {mark['tool_calls_open']} ({' | '.join(calls)}){repeat} {mark['tool_calls_close']}")
+
+    grammars = []
+    answer = spec.get("answer")
+    if spec.get("mode", "auto") != "auto":
+        start = "start: calls"
+    elif answer is not None:
+        body = _compile_body(answer)
+        grammars = json.loads(body)["grammars"] if body.lstrip().startswith("{") else [{"lark_grammar": body}]
+        grammars[0]["name"] = "hy4_answer"
+        start = "start: @hy4_answer | calls"
+    else:
+        start = "start: text calls?"
+        rules.append("text: " + _HY4_TEXT)
+    root = {"name": "hy4_root", "lark_grammar": start + "\n" + "\n".join(rules)}
+    return json.dumps({"grammars": [root, *grammars]})
+
+
 def _compile_body(spec):
+    if spec["format"] == "hy4_tools":
+        return _hy4_grammar(spec)
     if spec["format"] == "inkling2_messages":
         return _inkling2_grammar(spec)
     if spec["format"] in {"mistral_tools", "mistral_v15_tools"}:
@@ -339,8 +457,11 @@ def compile_spec(spec):
         {"name":"answer","lark_grammar":body}]
     first_name = grammars[0].get("name") or "answer"
     grammars[0]["name"] = first_name
+    # A model that closes reasoning on its own token names it by id.
+    close_id = (spec.get("special_token_ids") or {}).get("think_close")
+    close = "</think>" if close_id is None else _special_token_lark(close_id)
     root = {"name":"reasoning_root","lark_grammar":
-            'start: /(.|\\n)*/ </think> @'+first_name}
+            'start: /(.|\\n)*/ '+close+' @'+first_name}
     return json.dumps({"grammars":[root,*grammars]})
 
 

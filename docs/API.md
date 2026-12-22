@@ -588,7 +588,11 @@ for prompt attention, with FP16 inputs and FP32 accumulation. `strict` uses
 FP32 products. Both store the latent cache in FP32. Engram offload does not
 offload the expert weights. Greedy output is not necessarily identical to
 llama.cpp: the two runtimes use different projection arithmetic. The
-implementation does not include speculative drafting, vision, or tool-call serving.
+implementation does not include speculative drafting or vision.
+
+`hipengine serve` supports [tool calling](#tool-calling), JSON schema, regex
+and choice output on Hy4, with reasoning on or off. All of them are enforced
+while decoding by an output grammar.
 
 ## Endpoints
 
@@ -1617,7 +1621,8 @@ full, and deleting a session frees capacity.
 `POST /v1/chat/completions` accepts OpenAI-style `tools`, `tool_choice`, and
 `parallel_tool_calls` for local-agent clients such as pi. The format on the
 model side depends on the checkpoint. [NemoChonk](#nemochonk-on-strix-halo)
-uses Mistral v15, not XML. For Qwen, hipEngine injects a Qwen-style tool
+uses Mistral v15, not XML. [Hy4 Flash](#hy4-flash-text-inference) uses its own
+markers, described [below](#hy4-tool-calls). For Qwen, hipEngine injects a Qwen-style tool
 block into the rendered chat prompt and expects the model to emit tool calls as:
 
 ```text
@@ -1786,6 +1791,30 @@ accepted but ignored by validation. Apart from canonical envelope/name/root-
 object syntax and the selected strict-schema first-string-key anchor described
 above, schema semantics are result validation only; full decode-time JSON Schema
 grammars remain unsupported.
+
+#### Hy4 tool calls
+
+Hy4 writes calls between its own single-token markers
+(`<tool_calls:opensource>`, `<tool_call:opensource>`, `<arg_key:opensource>`,
+`<arg_value:opensource>`). The embedded chat template renders the tools and the
+tool history. The XML rules above (host constraint, forced prefix, repairs) do
+not apply; an output grammar enforces the call instead:
+
+- **`tool_choice`:** `auto` admits text, a call, or text followed by calls.
+  `required` admits only calls, after reasoning if it is on. A named function
+  admits exactly one call to it. `none` suppresses the call marker.
+- **Parallel calls:** allowed unless `parallel_tool_calls` is `false`.
+- **Arguments:** declared names, required parameters, integers, booleans,
+  arrays, objects and string enums are enforced. Strings are written without
+  quotes or escapes and returned verbatim.
+- **Not enforced while decoding:** string `format`, string-or-other unions, and
+  schemas with top-level combinators or undeclared required keys. The function
+  name and call framing still are, and strict requests validate the arguments
+  afterwards.
+- **Union arguments:** for a string-or-null parameter, the bare text `null` is
+  read as JSON null.
+- **Streaming:** a request with tools is buffered and its calls are sent once
+  the turn is complete.
 
 ### Structured outputs
 

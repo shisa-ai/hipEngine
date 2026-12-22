@@ -125,9 +125,14 @@ def _laguna_target():
 
 
 def _hy4_target():
+    from hipengine.chat.hy4 import HY4_GRAMMAR_MARKERS
+
     target = object.__new__(Hy4GGUFGenerator)
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    target._template = env.from_string(_HY4_TEMPLATE)
+    target.tokenizer = SimpleNamespace(
+        chat_template=_HY4_TEMPLATE,
+        token_to_id={marker: 120030 + i for i, marker in enumerate(HY4_GRAMMAR_MARKERS.values())},
+    )
+    target._grammar_tokenizer = object()  # validation is stubbed by captured_grammar
     return target
 
 
@@ -1206,3 +1211,73 @@ def test_hy4_serves_the_template_max_level(effort, rendered, rounded):
     metadata = response.json()["hipengine"]["reasoning_controls"]
     assert metadata["resolved_level"] == rendered.split(":")[1]
     assert bool(metadata.get("rounded")) is rounded
+
+
+_HY4_CALL = (
+    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource>"
+    "<arg_value:opensource>5 <b></arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "off"}])
+@pytest.mark.parametrize(("tool_choice", "mode", "name"), [
+    (None, "auto", None), ("required", "required", None),
+    ({"type": "function", "function": {"name": "get_weather"}}, "required", "get_weather"),
+])
+def test_hy4_native_tool_calls(tool_choice, mode, name, controls, stream, captured_grammar):
+    reasoning = "" if controls else "look it up</think:opensource>"
+    body = {"tools": _GEMMA_TOOLS, "max_tokens": 64, **controls}
+    if tool_choice is not None:
+        body["tool_choice"] = tool_choice
+    engine, response = _post(
+        _hy4_target(), body, stream=stream,
+        engine_type=lambda target: _Hy4Engine(target, reply=reasoning + _HY4_CALL),
+    )
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert sampling.tool_call_constraint is None and not sampling.forced_tokens_pending
+    # Decoding enforces the choice, so the prompt does not have to plead for it.
+    assert "You must call" not in _prompt_text(engine)
+    spec = captured_grammar[-1]
+    assert (spec["format"], spec["mode"], spec["name"]) == ("hy4_tools", mode, name)
+    assert spec["reasoning_open"] is (not controls)
+    if stream:
+        choices = [e["choices"][0] for e in _stream_events(response) if e.get("choices")]
+        deltas = [c["delta"] for c in choices]
+        fragments = [call for d in deltas for call in d.get("tool_calls") or ()]
+        called = fragments[0]["function"]["name"]
+        arguments = "".join(f["function"].get("arguments") or "" for f in fragments)
+        thought = "".join(d.get("reasoning_content") or "" for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+        finish = choices[-1]["finish_reason"]
+    else:
+        choice = response.json()["choices"][0]
+        called = choice["message"]["tool_calls"][0]["function"]["name"]
+        arguments = choice["message"]["tool_calls"][0]["function"]["arguments"]
+        thought = choice["message"].get("reasoning_content") or ""
+        content, finish = choice["message"]["content"], choice["finish_reason"]
+    assert (called, json.loads(arguments), finish) == ("get_weather", {"city": "5 <b>"}, "tool_calls")
+    assert (thought, content or "") == ("" if controls else "look it up", "")
+
+
+def test_hy4_tool_choice_none_suppresses_its_call_marker(captured_grammar):
+    class Engine(_Hy4Engine):
+        def tokenize(self, text: str) -> list[int]:
+            return [120035] if text == "<tool_calls:opensource>" else super().tokenize(text)
+
+    engine, response = _post(_hy4_target(), {"tools": _GEMMA_TOOLS, "tool_choice": "none", "max_tokens": 64},
+                             engine_type=lambda target: Engine(target, reply="ok</think:opensource>No."))
+    assert response.status_code == 200, response.text
+    assert 120035 in _sampling(engine).suppress_token_ids
+    assert not captured_grammar
+
+
+@pytest.mark.parametrize("controls", [{}, {"reasoning_effort": "off"}])
+def test_hy4_json_runs_through_the_grammar_not_the_text_closer(controls, captured_grammar):
+    engine, response = _post(_hy4_target(), {"response_format": _JSON_FORMAT, "max_tokens": 64, **controls},
+                             engine_type=lambda target: _Hy4Engine(target))
+    assert response.status_code == 200, response.text
+    assert _sampling(engine).json_object_close_forcing is False
+    assert captured_grammar[-1]["format"] == "json_schema"
+    assert captured_grammar[-1]["reasoning_open"] is (not controls)

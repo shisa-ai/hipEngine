@@ -21,7 +21,7 @@ Status by area (2026-12-22):
 | Gemma 4 | Live probe 7/7 at every control after the JSON fix and native tool-call parsing; `required` and named tool choice are unenforced (reported when violated) |
 | Qwen3.8-Flash-Next | Live probe ✅ (7/7 at every control, no fix needed) |
 | MTP thinking budget | `auto` policy: the budget is kept on MTP where the provider verifies it (Qwen4, Flash-Next), relaxed elsewhere; see [MTP thinking policy](#mtp-thinking-policy) |
-| Hy4 | Live probe 6/6 at every control after three fixes (server start, own reasoning markers, `max` level); tool calls not implemented (400) |
+| Hy4 | Live probe 7/7 at every control after three fixes (server start, own reasoning markers, `max` level) and native tool calls with an enforcing grammar |
 | Laguna | Excluded by the lead; the local artifact is Q8_0 |
 
 Follow-ups outside this campaign's gate: DSpark grammar; live streaming and
@@ -643,12 +643,17 @@ from source or template, not measured.
   `max`, and both off controls; off gives 0 reasoning. Fact question: 47
   reasoning tokens, natural close, clean answer (was 1024 tokens to the cap).
   `max` reasons longer than `high` where the task needs it (code 536→619,
-  JSON 253→847 reasoning tokens) and the same on short prompts. Tool calls
-  are a 400 (Hy4 tool-call parsing not implemented); JSON has no grammar and
-  is validated after generation.
+  JSON 253→847 reasoning tokens) and the same on short prompts.
+- **Tool calls (2026-12-22)**: native parser and `hy4_tools` output grammar;
+  JSON schema, regex and choice use the same grammar route. Live probe 7/7 at
+  every control (tools were a 400 before). 24 tool, JSON and choice scenarios
+  and two agent loops behaved as requested, the two named-function ones after
+  a fix: Hy4 repeated the forced call (10 calls for 10 cities with reasoning
+  off), so a named choice now admits one call. Per-token mask cost with 20 tools:
+  0.04 ms median on the host CPU.
 - **Status**: Tier A ✅ (the renderer is the embedded template); Tier B ✅
-  (markers, `max`, off, budgets, short `max_tokens`); Tier C ✅ (text, JSON,
-  choice); tools outstanding.
+  (markers, `max`, off, budgets, short `max_tokens`, tools, grammar); Tier C ✅
+  (text, JSON, choice, tools).
 
 ### Inkling 2 Mini
 
