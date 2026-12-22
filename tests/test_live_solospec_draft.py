@@ -11,6 +11,7 @@ import os
 import statistics
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -405,6 +406,180 @@ def test_draft_proposals_and_chain_acceptance(session) -> None:
             # LoRA A collapsed these prompts below 0.7 accepted drafts/cycle.
             assert accepted_per_cycle >= 1.0
             assert tokens_per_cycle >= 1.5
+    finally:
+        if lora is not None:
+            lora.close()
+
+
+def _greedy_ar_tokens(
+    session,
+    prompt_ids,
+    max_new_tokens: int,
+    *,
+    stop_ids=STOP_IDS,
+    eos_token_id: int | None = 248046,
+) -> list[int]:
+    session.reset()
+    prefill = session.prefill(
+        prompt_ids, return_logits=False, capture_hidden_seed_fp32=True
+    )
+    pending = int(prefill.token_id)
+    output: list[int] = []
+    for _ in range(max_new_tokens):
+        output.append(pending)
+        if pending in stop_ids or (
+            eos_token_id is not None and pending == int(eos_token_id)
+        ):
+            break
+        pending = int(session.step(pending, return_logits=False).token_id)
+    return output
+
+
+def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> None:
+    from hipengine.speculative.solospec_cycle import (
+        iter_solospec_cycle,
+        run_solospec_cycle,
+    )
+
+    prompts = _fixed_chat_prompts()
+    lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+    try:
+        # Real proposals on the capital and code prompts reach EOS inside the
+        # first 32-row draft block; output must match greedy AR including the
+        # stop token and finish reason.
+        for prompt_index in (0, 2):
+            prompt_ids = prompts[prompt_index]
+            ar_tokens = _greedy_ar_tokens(session, prompt_ids, 48)
+            session.reset()
+            steps = iter_solospec_cycle(
+                session,
+                lora,
+                prompt_ids=prompt_ids,
+                max_new_tokens=48,
+                width=32,
+                mask_token_id=MASK_TOKEN_ID,
+                stop_ids=STOP_IDS,
+                eos_token_id=248046,
+                ignore_eos=False,
+            )
+            assert next(steps) is None
+            updates = list(steps)
+            result = updates[-1]
+            print(
+                f"solospec cycle prompt={prompt_index} "
+                f"tokens={result['output_ids']} cycles={result['draft_forwards']} "
+                f"accepted={result['accepted_draft_tokens']}/"
+                f"{result['proposed_draft_tokens']} finish={result['finish_reason']} "
+                f"eos={result['eos_token_id']}"
+            )
+            assert result["finished"] is True
+            assert result["finish_reason"] == "stop"
+            assert result["eos_token_id"] in STOP_IDS
+            assert result["output_ids"] == ar_tokens
+            assert len(result["output_ids"]) < 32
+
+        # Forced full acceptance, first-position rejection, and middle rejection
+        # use synthetic proposals so each branch is deterministic while the
+        # target verify/commit path remains real.
+        ar = _greedy_ar_tokens(session, prompts[1], 8)
+        assert len(ar) == 8 and ar[-1] not in STOP_IDS
+        start_pos = len(prompts[1])
+        commits: list[tuple[int, int]] = []
+        original_commit = session._commit_verify_linear_state_row
+
+        def recording_commit(row_index, *, position, stream=0):
+            commits.append((int(row_index), int(position)))
+            return original_commit(row_index, position=position, stream=stream)
+
+        monkeypatch.setattr(
+            session, "_commit_verify_linear_state_row", recording_commit
+        )
+
+        # Full acceptance: all B-1 drafts match and the block fills the length.
+        width = 6
+        full_drafts = ar[1:6]
+
+        def full_proposal(pending, *, width, mask_token_id, lora_state):
+            assert int(pending) == ar[0]
+            return SimpleNamespace(proposal_token_ids=list(full_drafts))
+
+        monkeypatch.setattr(session, "propose_draft_block", full_proposal)
+        commits.clear()
+        full = run_solospec_cycle(
+            session,
+            lora,
+            prompt_ids=prompts[1],
+            max_new_tokens=6,
+            width=width,
+            mask_token_id=MASK_TOKEN_ID,
+        )
+        assert full["output_ids"] == ar[:6]
+        assert full["accepted_draft_tokens"] == width - 1
+        assert full["draft_forwards"] == 1
+        assert full["finish_reason"] == "length"
+        assert commits == [(width - 1, start_pos + width)]
+
+        # First-position rejection: every cycle emits only its pending token.
+        width = 5
+        first_index = 0
+
+        def first_reject_proposal(pending, *, width, mask_token_id, lora_state):
+            nonlocal first_index
+            assert int(pending) == ar[first_index]
+            wrong = 0 if ar[first_index + 1] != 0 else 1
+            first_index += 1
+            return SimpleNamespace(
+                proposal_token_ids=[wrong] + [0] * (width - 2)
+            )
+
+        monkeypatch.setattr(session, "propose_draft_block", first_reject_proposal)
+        commits.clear()
+        first = run_solospec_cycle(
+            session,
+            lora,
+            prompt_ids=prompts[1],
+            max_new_tokens=4,
+            width=width,
+            mask_token_id=MASK_TOKEN_ID,
+        )
+        assert first["output_ids"] == ar[:4]
+        assert first["accepted_draft_tokens"] == 0
+        assert first["draft_forwards"] == 4
+        assert first["finish_reason"] == "length"
+        assert commits == [(0, start_pos + i + 1) for i in range(4)]
+
+        # Middle rejection: accept two drafts, reject the third, then emit the
+        # corrected bonus token in the next cycle.
+        width = 6
+        middle_calls = 0
+
+        def middle_reject_proposal(pending, *, width, mask_token_id, lora_state):
+            nonlocal middle_calls
+            if middle_calls == 0:
+                assert int(pending) == ar[0]
+                wrong = 0 if ar[3] != 0 else 1
+                drafts = [ar[1], ar[2], wrong] + [0] * (width - 4)
+            else:
+                assert int(pending) == ar[3]
+                drafts = [0] * (width - 1)
+            middle_calls += 1
+            return SimpleNamespace(proposal_token_ids=drafts)
+
+        monkeypatch.setattr(session, "propose_draft_block", middle_reject_proposal)
+        commits.clear()
+        middle = run_solospec_cycle(
+            session,
+            lora,
+            prompt_ids=prompts[1],
+            max_new_tokens=4,
+            width=width,
+            mask_token_id=MASK_TOKEN_ID,
+        )
+        assert middle["output_ids"] == ar[:4]
+        assert middle["accepted_draft_tokens"] == 2
+        assert middle["draft_forwards"] == 2
+        assert middle["finish_reason"] == "length"
+        assert commits == [(2, start_pos + 3), (0, start_pos + 4)]
     finally:
         if lora is not None:
             lora.close()

@@ -6,6 +6,7 @@ import hashlib
 import json
 import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -301,3 +302,187 @@ def test_real_solospec_adapter_maps_to_qwen38_gguf():
         expected_in = 6144
         assert layer.in_features == expected_in
         assert layer.out_features == 5120
+
+
+class _FakeSoloSpecSession:
+    """Small CPU stand-in for the cycle's draft/verify/commit contract."""
+
+    def __init__(self, *, prompt_len: int, pending: int, proposals, target_rows_fn):
+        self._prompt_len = prompt_len
+        self._pending = int(pending)
+        self._proposals = list(proposals)
+        self._target_rows_fn = target_rows_fn
+        self.position = 0
+        self.last_native_spec_target_submitted = False
+        self.reset_calls = 0
+        self.proposal_calls = []
+        self.verify_calls = []
+        self.commits = []
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.position = 0
+
+    def prefill(self, prompt_ids, **kwargs):
+        self.position = len(prompt_ids)
+        return SimpleNamespace(token_id=self._pending)
+
+    def propose_draft_block(self, pending, *, width, mask_token_id, lora_state):
+        self.proposal_calls.append(
+            (int(pending), int(width), int(mask_token_id), lora_state)
+        )
+        tokens = self._proposals.pop(0)
+        return SimpleNamespace(proposal_token_ids=list(tokens))
+
+    def verify_target_block(self, tokens, **kwargs):
+        self.verify_calls.append((list(tokens), dict(kwargs)))
+        return SimpleNamespace(token_ids=list(self._target_rows_fn(list(tokens))))
+
+    def _commit_verify_linear_state_row(self, row, *, position):
+        self.commits.append((int(row), int(position)))
+        self.position = int(position)
+
+
+def test_solospec_cycle_full_acceptance_commits_final_row():
+    from hipengine.speculative.solospec_cycle import iter_solospec_cycle
+
+    session = _FakeSoloSpecSession(
+        prompt_len=3,
+        pending=10,
+        proposals=[[11, 12, 13, 14]],
+        target_rows_fn=lambda tokens: [11, 12, 13, 14, 15],
+    )
+    lora = object()
+    steps = iter_solospec_cycle(
+        session, lora, prompt_ids=[1, 2, 3], max_new_tokens=5, width=5, mask_token_id=0
+    )
+    assert next(steps) is None
+    updates = list(steps)
+    assert len(updates) == 1
+    result = updates[0]
+    assert result["finished"] is True
+    assert result["output_ids"] == [10, 11, 12, 13, 14]
+    assert result["accepted_draft_tokens"] == 4
+    assert result["proposed_draft_tokens"] == 4
+    assert result["accepted_per_draft"] == 4.0
+    assert result["mean_acceptance"] == 1.0
+    assert result["finish_reason"] == "length"
+    assert result["eos_token_id"] is None
+    assert session.reset_calls == 1
+    assert session.proposal_calls == [(10, 5, 0, lora)]
+    assert session.verify_calls == [
+        (
+            [10, 11, 12, 13, 14],
+            {"capture_linear_state_rows": True, "defer_linear_state_commit": True},
+        )
+    ]
+    assert session.commits == [(4, 8)]
+    assert session.position == 8
+
+
+def test_solospec_cycle_forced_rejection_at_first_and_middle():
+    from hipengine.speculative.solospec_cycle import iter_solospec_cycle
+
+    # First-position rejection: every cycle accepts zero drafts and emits only
+    # the pending token, so the stream is one token per cycle.
+    first = _FakeSoloSpecSession(
+        prompt_len=2,
+        pending=10,
+        proposals=[[99, 0, 0, 0], [99, 0, 0, 0], [99, 0, 0, 0]],
+        target_rows_fn=lambda tokens: [
+            {10: 11, 11: 12, 12: 13}[tokens[0]],
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    first_steps = iter_solospec_cycle(
+        first, object(), prompt_ids=[1, 2], max_new_tokens=3, width=5, mask_token_id=0
+    )
+    assert next(first_steps) is None
+    first_updates = list(first_steps)
+    assert first_updates[-1]["output_ids"] == [10, 11, 12]
+    assert first_updates[-1]["accepted_draft_tokens"] == 0
+    assert first_updates[-1]["draft_forwards"] == 3
+    assert first.commits == [(0, 3), (0, 4), (0, 5)]
+    assert [update["finished"] for update in first_updates] == [False, False, True]
+
+    # Middle rejection: accept two drafts, reject the third, then emit the
+    # corrected bonus token as the next cycle's pending token.
+    middle = _FakeSoloSpecSession(
+        prompt_len=2,
+        pending=10,
+        proposals=[[11, 12, 99, 0, 0], [99, 0, 0, 0, 0]],
+        target_rows_fn=lambda tokens: (
+            [11, 12, 13, 0, 0, 0] if tokens[0] == 10 else [14, 0, 0, 0, 0, 0]
+        ),
+    )
+    middle_steps = iter_solospec_cycle(
+        middle, object(), prompt_ids=[1, 2], max_new_tokens=4, width=6, mask_token_id=0
+    )
+    assert next(middle_steps) is None
+    middle_updates = list(middle_steps)
+    assert middle_updates[-1]["output_ids"] == [10, 11, 12, 13]
+    assert middle_updates[-1]["accepted_draft_tokens"] == 2
+    assert middle_updates[-1]["draft_forwards"] == 2
+    assert middle.commits == [(2, 5), (0, 6)]
+    assert [update["finished"] for update in middle_updates] == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("stop_ids", "eos_token_id", "expected_output", "expected_commit"),
+    [
+        ((), 12, [10, 11, 12], (2, 5)),
+        ((10,), None, [10], (0, 3)),
+    ],
+)
+def test_solospec_cycle_stop_inside_accepted_prefix_commits_stop_row(
+    stop_ids, eos_token_id, expected_output, expected_commit
+):
+    from hipengine.speculative.solospec_cycle import iter_solospec_cycle
+
+    session = _FakeSoloSpecSession(
+        prompt_len=2,
+        pending=10,
+        proposals=[[11, 12, 13, 14]],
+        target_rows_fn=lambda tokens: [11, 12, 13, 14, 15],
+    )
+    steps = iter_solospec_cycle(
+        session,
+        object(),
+        prompt_ids=[1, 2],
+        max_new_tokens=10,
+        width=5,
+        mask_token_id=0,
+        stop_ids=stop_ids,
+        eos_token_id=eos_token_id,
+        ignore_eos=False,
+    )
+    assert next(steps) is None
+    result = list(steps)[-1]
+    assert result["finished"] is True
+    assert result["finish_reason"] == "stop"
+    assert result["output_ids"] == expected_output
+    assert result["eos_token_id"] == expected_output[-1]
+    assert session.commits == [expected_commit]
+    assert session.position == expected_commit[1]
+
+
+def test_run_solospec_cycle_matches_incremental_updates():
+    from hipengine.speculative.solospec_cycle import run_solospec_cycle
+
+    session = _FakeSoloSpecSession(
+        prompt_len=2,
+        pending=10,
+        proposals=[[11, 99, 0, 0], [99, 0, 0, 0]],
+        target_rows_fn=lambda tokens: (
+            [11, 12, 0, 0, 0] if tokens[0] == 10 else [12, 0, 0, 0, 0]
+        ),
+    )
+    result = run_solospec_cycle(
+        session, object(), prompt_ids=[1, 2], max_new_tokens=2, width=5, mask_token_id=0
+    )
+    assert result["finished"] is True
+    assert result["output_ids"] == [10, 11]
+    assert result["finish_reason"] == "length"

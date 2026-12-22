@@ -263,11 +263,29 @@ cache:
   the reference rollout; visible generation stops at EOS. The GGUF GDN
   V-head remap is required: without it acceptance collapsed below 0.7 accepted
   drafts/cycle.
-- [ ] **S3.1 Chain verify/commit cycle.** Implement `iter_solospec_cycle`
+- [x] **S3.1 Chain verify/commit cycle.** Implement `iter_solospec_cycle`
   (greedy): verify `[root] + drafts`, accept prefix, commit linear state row,
   handle EOS/stop/length and partial acceptance. Exact greedy token-ID parity
   with AR on fixed prompts, including full acceptance, forced rejection at
   first/middle, and EOS inside a block.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  production-flag session):**
+  `hipengine/speculative/solospec_cycle.py` adds `iter_solospec_cycle` /
+  `run_solospec_cycle`: it drafts via `propose_draft_block`, verifies
+  `[pending] + drafts` with `capture_linear_state_rows=True`,
+  `defer_linear_state_commit=True`, commits the emitted row via
+  `_commit_verify_linear_state_row`, and commits the stop row when EOS/stop
+  lands inside the accepted prefix. `tests/test_live_solospec_draft.py::
+  test_solospec_cycle_exact_greedy_parity_and_stop` matches greedy AR token IDs
+  exactly on fixed prompts: capital 9 tokens in 1 cycle (22/31 accepted, EOS
+  248046 inside the block), code 18 tokens in 1 cycle (25/31 accepted, EOS
+  inside the block). Forced real-verify scenarios also match AR exactly: full
+  acceptance width 6 accepts 5/5 and commits row 5 at `start+6`; first-position
+  rejection width 5 emits one token per cycle with 0 accepted and commits row 0
+  at `start+1..+4`; middle rejection width 6 accepts 2, rejects the third, and
+  commits rows `(2, start+3)` then `(0, start+4)`. Unit tests cover stop at
+  pending and stop inside the accepted prefix (`tests/test_unit_solospec.py`,
+  12 passed).
 - [ ] **S3.2 State isolation.** After accept/reject cycles, committed
   logits/state match a fresh AR prefill (no draft state or KV leakage).
 - [ ] **S3.3 Provider integration.** Register the `solospec` provider; verify
