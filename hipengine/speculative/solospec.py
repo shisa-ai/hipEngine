@@ -16,6 +16,7 @@ from hipengine.kernels.registry import resolve
 from hipengine.loading.solospec import (
     SoloSpecAdapter,
     SoloSpecLayerLayout,
+    remap_solospec_lora_a_for_gguf_gdn,
     validate_solospec_layout,
 )
 
@@ -62,15 +63,24 @@ class SoloSpecLoRAState:
         self._layers: dict[int, SoloSpecDeviceLayer] = {}
         self._closed = False
         self._kernel = None
+        num_k_heads = int(getattr(target_config, "ssm_group_count", 0))
+        num_v_heads = int(getattr(target_config, "ssm_time_step_rank", 0))
         try:
             for layer in adapter.layers:
-                lora_a = malloc(layer.lora_a.nbytes, runtime=self.runtime)
+                lora_a_host = layer.lora_a
+                if layer.projection == "ssm_out":
+                    lora_a_host = remap_solospec_lora_a_for_gguf_gdn(
+                        layer.lora_a,
+                        num_k_heads=num_k_heads,
+                        num_v_heads=num_v_heads,
+                    )
+                lora_a = malloc(lora_a_host.nbytes, runtime=self.runtime)
                 try:
                     lora_b = malloc(layer.lora_b.nbytes, runtime=self.runtime)
                 except Exception:
                     free(lora_a, runtime=self.runtime)
                     raise
-                copy_host_array_to_device(lora_a, layer.lora_a, runtime=self.runtime)
+                copy_host_array_to_device(lora_a, lora_a_host, runtime=self.runtime)
                 copy_host_array_to_device(lora_b, layer.lora_b, runtime=self.runtime)
                 self._layers[int(layer.layer_id)] = SoloSpecDeviceLayer(
                     layout=layer.layout,

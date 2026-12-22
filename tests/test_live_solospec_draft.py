@@ -257,6 +257,7 @@ def _fixed_chat_prompts() -> tuple[list[int], ...]:
     texts = (
         "<|im_start|>user\nThe capital of France is<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         "<|im_start|>user\nWrite a short poem about the sea.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "<|im_start|>user\nWrite a Python function named add that returns a + b:\n\ndef add(a, b):\n    return<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     )
     return tuple(tokenizer.encode(text, allow_special=True) for text in texts)
 
@@ -400,6 +401,10 @@ def test_draft_proposals_and_chain_acceptance(session) -> None:
             assert stats["cycles"] > 0
             assert stats["generated"] > 0
             assert 0.0 <= rate <= 1.0
+            # Regression guard for the GGUF GDN V-head remap: unpermuted GDN
+            # LoRA A collapsed these prompts below 0.7 accepted drafts/cycle.
+            assert accepted_per_cycle >= 1.0
+            assert tokens_per_cycle >= 1.5
     finally:
         if lora is not None:
             lora.close()

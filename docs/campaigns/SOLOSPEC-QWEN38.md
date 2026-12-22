@@ -71,6 +71,12 @@ Adapter (`nvidia/Qwen3.8-27B-SoloSpec`, PEFT LoRA, two-pass):
   - Full-attention layer `i` (`self_attn.o_proj`) maps to GGUF
     `blk.i.attn_output.weight` `[5120, 6144]`. LoRA input is the gated
     attention output (`gated_ptr`), output is the `attn_output` projection.
+  - GGUF layout: llama.cpp's Qwen3.5 conversion reorders GDN value heads from
+    HF grouped order to tiled order (`(j % k_heads) * (v_heads // k_heads) +
+    j // k_heads`). The engine's `recurrent_bf16` handoff is tiled while the
+    adapter's GDN `lora_A` is HF grouped, so `SoloSpecLoRAState` remaps GDN A
+    input columns at load (`remap_solospec_lora_a_for_gguf_gdn`). Attention
+    projections need no remap.
   - Exact layer sets: GDN `0,1,2,4,5,6,...,60,61,62`; attention
     `3,7,11,...,59,63`.
 - LiteTree head (`litetree/head.safetensors`, 8,279,929 parameters, 17
@@ -243,8 +249,20 @@ cache:
   `gguf_linear._DISPATCH_RESOLVE_CACHE` now keys on the verifier rowtile
   context flags so a prior non-rowtile pass cannot pin a later draft to the
   WMMA fallback.
-- [ ] **S2.2 Draft LM head and proposals.** Run the batched LM head over the
+- [x] **S2.2 Draft LM head and proposals.** Run the batched LM head over the
   `B-1` draft hidden rows; record proposal acceptance on fixed prompts.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  production-flag session):**
+  `tests/test_live_solospec_draft.py::test_draft_proposals_and_chain_acceptance`
+  shows `propose_draft_block` over `B-1=31` rows matches the `draft_block`
+  slice exactly (`slice_parity=exact`). Fixed thinking-off prompts, width 32:
+  capital generated 8 tokens in 1 cycle (22/31 proposals matched, rate 0.7097);
+  poem generated 50 tokens in 14 cycles (36/434, rate 0.0829, 2.571 accepted
+  drafts/cycle, 3.571 tokens/cycle); code completion generated 17 tokens in 1
+  cycle (25/31, rate 0.8065). Proposal acceptance counts the full block as in
+  the reference rollout; visible generation stops at EOS. The GGUF GDN
+  V-head remap is required: without it acceptance collapsed below 0.7 accepted
+  drafts/cycle.
 - [ ] **S3.1 Chain verify/commit cycle.** Implement `iter_solospec_cycle`
   (greedy): verify `[root] + drafts`, accept prefix, commit linear state row,
   handle EOS/stop/length and partial acceptance. Exact greedy token-ID parity

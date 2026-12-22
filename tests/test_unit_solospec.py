@@ -180,6 +180,39 @@ def test_load_and_map_synthetic_adapter(tmp_path: Path):
     assert set(adapter.by_target_tensor()) == set(mapping)
 
 
+def test_gdn_lora_a_remap_matches_gguf_tiled_head_order():
+    from hipengine.loading.solospec import remap_solospec_lora_a_for_gguf_gdn
+
+    rank, k_heads, v_heads, head_dim = 2, 2, 6, 3
+    in_features = v_heads * head_dim
+    lora_a = np.arange(rank * in_features, dtype=np.float32).reshape(rank, in_features)
+    got = remap_solospec_lora_a_for_gguf_gdn(
+        lora_a, num_k_heads=k_heads, num_v_heads=v_heads
+    )
+    perm = [
+        (slot % k_heads) * (v_heads // k_heads) + (slot // k_heads)
+        for slot in range(v_heads)
+    ]
+    expected = lora_a.reshape(rank, v_heads, head_dim)[:, perm, :].reshape(
+        rank, in_features
+    )
+    np.testing.assert_array_equal(got, expected)
+    assert np.array_equal(
+        remap_solospec_lora_a_for_gguf_gdn(
+            lora_a, num_k_heads=v_heads, num_v_heads=v_heads
+        ),
+        lora_a,
+    )
+    with pytest.raises(SoloSpecAdapterError, match="invalid GDN head geometry"):
+        remap_solospec_lora_a_for_gguf_gdn(
+            lora_a, num_k_heads=4, num_v_heads=v_heads
+        )
+    with pytest.raises(SoloSpecAdapterError, match="not divisible"):
+        remap_solospec_lora_a_for_gguf_gdn(
+            lora_a, num_k_heads=k_heads, num_v_heads=4
+        )
+
+
 def test_mapping_rejects_wrong_layer_type_shape_and_count(tmp_path: Path):
     _make_adapter(tmp_path)
     layout = inspect_solospec_adapter(tmp_path)

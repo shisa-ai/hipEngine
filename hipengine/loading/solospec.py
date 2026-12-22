@@ -408,6 +408,57 @@ def load_solospec_adapter(
     return SoloSpecAdapter(layout=layout, layers=tuple(layers))
 
 
+def remap_solospec_lora_a_for_gguf_gdn(
+    lora_a: np.ndarray,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+) -> np.ndarray:
+    """Permute a GDN LoRA A input from HF grouped order to GGUF tiled order.
+
+    llama.cpp's Qwen3.5 GGUF conversion reorders the GDN value heads from HF's
+    grouped order (contiguous V heads per K head) to tiled order (K heads
+    fastest) in every GDN tensor.  The engine's ``recurrent_bf16`` handoff to
+    ``ssm_out`` is therefore tiled, while a SoloSpec adapter's ``lora_A`` was
+    trained against HF's grouped ``core_attn_out``.  Permuting the A input
+    columns keeps ``A_perm @ x_gguf == A @ x_hf`` without a runtime shuffle.
+    """
+
+    a = np.asarray(lora_a, dtype=np.float32)
+    if a.ndim != 2:
+        raise SoloSpecAdapterError(
+            f"GDN LoRA A must be rank-2, got shape {a.shape}"
+        )
+    k_heads = int(num_k_heads)
+    v_heads = int(num_v_heads)
+    if k_heads <= 0 or v_heads <= 0 or v_heads % k_heads != 0:
+        raise SoloSpecAdapterError(
+            "invalid GDN head geometry for LoRA remap: "
+            f"num_k_heads={k_heads}, num_v_heads={v_heads}"
+        )
+    rank, in_features = a.shape
+    if in_features % v_heads != 0:
+        raise SoloSpecAdapterError(
+            f"GDN LoRA input width {in_features} is not divisible by "
+            f"num_v_heads={v_heads}"
+        )
+    if k_heads == v_heads:
+        return np.ascontiguousarray(a)
+    head_dim = in_features // v_heads
+    # GGUF tiled slot j holds HF grouped head (j % k) * (v // k) + j // k.
+    perm = np.asarray(
+        [
+            (slot % k_heads) * (v_heads // k_heads) + (slot // k_heads)
+            for slot in range(v_heads)
+        ],
+        dtype=np.intp,
+    )
+    grouped = a.reshape(rank, v_heads, head_dim)
+    return np.ascontiguousarray(
+        grouped[:, perm, :].reshape(rank, in_features)
+    )
+
+
 def validate_solospec_layout(
     layout: SoloSpecAdapterLayout,
     target_config: Qwen35GGUFConfig,
@@ -545,6 +596,7 @@ __all__ = [
     "SoloSpecLayerAdapter",
     "SoloSpecLayerLayout",
     "inspect_solospec_adapter",
+    "remap_solospec_lora_a_for_gguf_gdn",
     "load_solospec_adapter",
     "validate_solospec_layout",
     "verify_solospec_hashes",
