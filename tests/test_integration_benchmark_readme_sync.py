@@ -665,3 +665,60 @@ def test_gfx1151_legacy_paro_diagnostic_is_not_published() -> None:
     assert artifact["native_batch_width_profile"]["oracle_status"] == (
         "invalid_batch_shaped_c1_reference"
     )
+
+
+def test_gfx1151_qwen4_prefix_cache_public_rows_match_artifacts() -> None:
+    root = Path(__file__).resolve().parents[1]
+    multiturn = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
+    )
+    session = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
+    )
+    assert multiturn['provenance']['dirty'] is False
+    assert session['provenance']['dirty'] is False
+    assert multiturn['model']['quant'] == session['model']['quant'] == 'gguf_qwen4_35b_a3b_ud_q4_k_xl'
+    off = multiturn['modes']['off']['repetitions'][0]['summary']
+    radix = multiturn['modes']['radix']['repetitions'][0]['summary']
+    for label, kind in (
+        ('Coding, transcript resent', 'code_cumulative'),
+        ('Coding, transcript rebuilt', 'code_fixture'),
+        ('Chat (ShareGPT)', 'sharegpt'),
+    ):
+        off_kind = off['by_kind'][kind]
+        radix_kind = radix['by_kind'][kind]
+        wall_delta = 100.0 * (radix_kind['wall_ms'] - off_kind['wall_ms']) / off_kind['wall_ms']
+        if kind == 'sharegpt':
+            row = (
+                f"| {label} | {off_kind['output_tokens_per_second']:.2f} tok/s | "
+                f"{radix_kind['output_tokens_per_second']:.2f} tok/s | {wall_delta:.1f}% |"
+            )
+        else:
+            row = (
+                f"| {label} | {off_kind['output_tokens_per_second']:.2f} tok/s | "
+                f"**{radix_kind['output_tokens_per_second']:.2f}** tok/s | **{wall_delta:.1f}%** |"
+            )
+        for path in (root / 'README.md', root / 'benchmarks/README.md'):
+            assert row in path.read_text(encoding='utf-8')
+    all_wall_delta = 100.0 * (radix['wall_ms'] - off['wall_ms']) / off['wall_ms']
+    all_row = (
+        f"| All lanes | {off['output_tokens_per_second']:.2f} tok/s | "
+        f"**{radix['output_tokens_per_second']:.2f}** tok/s | **{all_wall_delta:.1f}%** |"
+    )
+    for path in (root / 'README.md', root / 'benchmarks/README.md'):
+        assert all_row in path.read_text(encoding='utf-8')
+
+    session_off = session['modes']['off']['repetitions'][0]['summary']
+    session_radix = session['modes']['radix']['repetitions'][0]['summary']
+    readme = (root / 'README.md').read_text(encoding='utf-8')
+    assert (
+        f"| Off | {session_off['output_tokens_per_second']:.2f} tok/s | "
+        f"{session_off['wall_ms'] / 1000.0 / session_off['turns']:.1f} s | 0/32 |"
+    ) in readme
+    assert (
+        f"| Radix | **{session_radix['output_tokens_per_second']:.2f} tok/s** | "
+        f"**{session_radix['wall_ms'] / 1000.0 / session_radix['turns']:.1f} s** | "
+        f"**{session_radix['hits']}/{session_radix['lookups']}** |"
+    ) in readme
+    speedup = session_radix['output_tokens_per_second'] / session_off['output_tokens_per_second']
+    assert f"**{speedup:.2f}x end-to-end throughput**" in readme

@@ -172,14 +172,14 @@ context from available GPU memory.
 Multi-turn conversations resend the whole transcript, so hipEngine reuses the
 KV pages and hybrid state of any 256-token-aligned prefix a later request
 repeats. Radix is the default for both the direct engine and HTTP serving
-(`--prefix-cache off` to disable). Qwen3.6-35B-A3B `UD-Q4_K_M` on Strix Halo:
+(`--prefix-cache off` to disable). Qwen4-35B-A3B `UD-Q4_K_XL` on Strix Halo:
 
 | Lane | Cache off | Cache on | Wall time |
 | --- | ---: | ---: | ---: |
-| Coding, transcript resent | 10.09 tok/s | **16.49** tok/s | **-38.8%** |
-| Coding, transcript rebuilt | 10.13 tok/s | **12.67** tok/s | **-20.0%** |
-| Chat (ShareGPT) | 29.50 tok/s | 29.15 tok/s | +1.2% |
-| All lanes | 16.93 tok/s | **20.81** tok/s | **-18.6%** |
+| Coding, transcript resent | 31.75 tok/s | **40.78** tok/s | **-22.1%** |
+| Coding, transcript rebuilt | 31.35 tok/s | **39.16** tok/s | **-20.0%** |
+| Chat (ShareGPT) | 49.75 tok/s | 50.09 tok/s | -0.7% |
+| All lanes | 40.67 tok/s | **45.61** tok/s | **-10.8%** |
 
 ### Serving several requests at once
 
@@ -199,17 +199,15 @@ correctness checks.
 ### Coding-Agent Session Replay
 
 Replaying a recorded coding session shows the benefit of avoiding repeated
-prompt processing. Qwen3.6-35B-A3B `UD_Q4_K_M` on Strix Halo (`gfx1151`):
+prompt processing. Qwen4-35B-A3B `UD-Q4_K_XL` on Strix Halo (`gfx1151`):
 
 | Prefix cache | End-to-end output | Average turn | Cache hits |
 | --- | ---: | ---: | ---: |
-| Off | 7.05 tok/s | 18.2 s | 0/32 |
-| Radix, default retention | 12.61 tok/s | 10.2 s | 19/32 |
-| Radix, 16 retained snapshots | **19.69 tok/s** | **6.5 s** | **30/32** |
+| Off | 24.94 tok/s | 5.1 s | 0/32 |
+| Radix | **38.26 tok/s** | **3.3 s** | **29/32** |
 
-**2.79x end-to-end throughput**, with 91% of prompt tokens reused rather than
-recomputed. The 16-snapshot setting uses more memory and is opt-in.
-[Results and retention guidance](benchmarks/README.md#current-default-notes).
+**1.53x end-to-end throughput**, with 69% of prompt tokens reused rather than
+recomputed. [Results and retention guidance](benchmarks/README.md#current-default-notes).
 
 ## Limits
 

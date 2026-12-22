@@ -791,14 +791,14 @@ context from available GPU memory.
 Multi-turn conversations resend the whole transcript, so hipEngine reuses the
 KV pages and hybrid state of any 256-token-aligned prefix a later request
 repeats. Radix is the default for both the direct engine and HTTP serving
-(`--prefix-cache off` to disable). Qwen3.6-35B-A3B `UD-Q4_K_M` on Strix Halo:
+(`--prefix-cache off` to disable). Qwen4-35B-A3B `UD-Q4_K_XL` on Strix Halo:
 
 | Lane | Cache off | Cache on | Wall time |
 | --- | ---: | ---: | ---: |
-| Coding, transcript resent | 10.09 tok/s | **16.49** tok/s | **-38.8%** |
-| Coding, transcript rebuilt | 10.13 tok/s | **12.67** tok/s | **-20.0%** |
-| Chat (ShareGPT) | 29.50 tok/s | 29.15 tok/s | +1.2% |
-| All lanes | 16.93 tok/s | **20.81** tok/s | **-18.6%** |
+| Coding, transcript resent | 31.75 tok/s | **40.78** tok/s | **-22.1%** |
+| Coding, transcript rebuilt | 31.35 tok/s | **39.16** tok/s | **-20.0%** |
+| Chat (ShareGPT) | 49.75 tok/s | 50.09 tok/s | -0.7% |
+| All lanes | 40.67 tok/s | **45.61** tok/s | **-10.8%** |
 
 ### Serving several requests at once
 
@@ -1123,19 +1123,15 @@ to restore the 128-wide default. [Evidence](results/2026-09-30-qwen4exp-de3-thre
 **Prefix caching is on by default.** Both `hipengine serve` and the in-process
 resident engine loop default to `radix`; `--prefix-cache off` (or
 `HIPENGINE_PREFIX_CACHE=off`) rolls it back. Radix reuses completed prompt
-prefixes at 256-token granularity. Measured on `zbook`/gfx1151 with
-Qwen3.6-35B-A3B `UD-Q4_K_M`, 14
-multi-turn lanes and three turns each through the in-process resident loop:
-radix resolves 16 of 27 lookups and reuses 42,496 of 87,582 prompt tokens, and
-now runs **18.6% faster in wall time (351.5 s to 286.0 s, output rate 16.93 to
-20.81 tok/s, +22.9%)**. The coding lanes carry the win — cumulative coding
-**-38.8% wall** (10.09 to 16.49 tok/s) and fixture coding **-20.0% wall** (10.13
-to 12.67 tok/s) — while the ShareGPT lanes are flat (+1.2%) because their
-prompts are 30-685 tokens and most turns return `prompt_too_short` before any
-lookup. The same command and lanes previously measured **+6.4% wall**, so the
-sign of the result changed rather than its magnitude drifting: a reused request
-used to prefill its unmatched suffix one token at a time at **34.0 ms/token**,
-and now prefills it batched with the rest of the prompt.
+prefixes at 256-token granularity. Measured on gfx1151 with Qwen4-35B-A3B
+`UD-Q4_K_XL`, 14 multi-turn lanes and three turns each through the in-process
+resident loop: radix resolves 15 of 29 lookups and reuses 48,203 of 87,670
+prompt tokens, cutting wall time **10.8% (146.4 s to 130.5 s, output rate
+40.67 to 45.61 tok/s, +12.2%)**. Cumulative coding falls **22.1%** (31.75 to
+40.78 tok/s), fixture coding **20.0%** (31.35 to 39.16 tok/s), and ShareGPT is
+near-flat at **-0.7%** (49.75 to 50.09 tok/s; most short prompts return
+`prompt_too_short` before a lookup).
+[Multi-turn artifact](results/2026-12-23-gfx1151-qwen4-prefix-cache-multiturn.json).
 
 W7900 BF16 cache-hit fidelity is tested independently: all 16 category/lifecycle
 scopes pass the calibrated envelope with exact logits and state against private
@@ -1169,67 +1165,34 @@ measures 8.3 s against 8.2 s contiguous; the packed paged route measured
 defaults to 512 but binds only where the gather route is unavailable - the
 `HIPENGINE_GGUF_GAPPED_GATHER` kill-switch, a backend without head-major KV
 (gfx1100 today), or a context beyond the validated 64K head-major allocation
-class. The wide retained working set
-(`HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`) is therefore the strongest
-configuration measured rather than a guarded opt-in. On the merged main
-(including the post-merge private packed-workspace KV budgeting fix) the
-same protocol re-measures it at **-18.4% wall against -17.8% for the default
-retention** (20.82 vs 20.68 tok/s against a 17.00 tok/s no-cache baseline;
-18/27 vs 16/27 lookups hit, 46,592 vs 42,496 reused tokens, zero declines,
-worst single-turn prefill 15.8 s), with the pre-merge best at -20.1%/-18.4%
-the day before — the same deterministic hit pattern, within same-host
-day-to-day variance.
-Current merged-main measurements:
-[retained-16](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-retained16.json);
-[default retention](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-default.json);
-[off baseline](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-baseline-off.json).
-Pre-merge gather-route evidence:
-[retained-16](results/2026-09-19-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-gather-retained16.json);
-[default retention](results/2026-09-19-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-gather-default.json);
-[off baseline](results/2026-09-19-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-gather-baseline-off.json).
+class. Qwen4's `Qwen4ExpPrefixCache` uses its own 64-entry default and host
+parking; the Qwen3.6-specific `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16`
+tuning candidate and its measurements remain in the
+[2026-09-20 artifacts](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-multiturn-ab-merged-retained16.json).
 
 A replay adapted from one recorded coding-agent session measures 32
 consecutive requests over one tool-using conversation, each re-sending the
-cumulative history, with prompts growing 740 to 13,762 tokens. On zbook /
-Radeon 8060S, Qwen3.6-35B-A3B `UD_Q4_K_M` runs through the in-process
-resident loop with the server chat renderer (one process per arm).
-Radix with 16 retained snapshots
-reuses **222,720 of 231,530 theoretically shareable tokens (96.2%)**, hits 30
-of 32 lookups, and completes the lane in **208.0 s against 581.3 s uncached
-(-64.2% wall, 2.79x; 19.69 vs 7.05 tok/s)**, cutting prefill work by 86%
-(428.4 s to 60.4 s). Default retention measures **-44.1% wall (19/32
-hits)**: it keeps only two resident cache entries, so each new completion
-evicts the previous request's snapshot and misses the reuse a cumulative
-client depends on. A coding agent's resend pattern — every tool round-trip
-re-sending the entire transcript — is the prefix cache's best case, and the
-default-vs-retained-16 gap is 20 wall points here. This is one sequential
-repetition, not a general performance or correctness qualification.
-The replay substitutes system policy and tool schemas, omits thinking,
-caps tool results, and uses recorded rather than newly generated continuations.
-Outputs were not compared across arms. The artifacts record the uncommitted
-benchmark changes used for the measurement.
+cumulative history, with prompts growing 740 to 13,762 tokens. On gfx1151,
+Qwen4-35B-A3B `UD-Q4_K_XL` runs through the in-process resident loop with the
+server chat renderer (one process per arm), at 16,384 context capacity. Radix
+reuses **166,429 of 241,627 prompt tokens (68.9%)**, hits **29 of 32** lookups,
+and completes the lane in **107.1 s against 164.2 s uncached (-34.8% wall,
+1.53x; 38.26 vs 24.94 tok/s)**, with an average turn of 3.35 s against 5.13 s.
+The retained-16 environment arm matched the default (38.24 tok/s, 29/32 hits)
+because Qwen4 uses its own cache rather than the Qwen3.6 count knob. This is
+one sequential repetition, not a general performance or correctness
+qualification. The replay substitutes system policy and tool schemas, omits
+thinking, caps tool results, and uses recorded rather than newly generated
+continuations. Outputs were not compared across arms.
 Session-replay artifacts:
-[retained-16](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-session-replay-retained16.json);
-[default retention](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-session-replay-default.json);
-[off baseline](results/2026-09-20-gfx1151-qwen36-gguf-prefix-cache-session-replay-baseline-off.json);
+[off/radix](results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json);
+[retained-16 check](results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay-retained16.json);
 fixture: [agentic-session-replay-v1](prompts/agentic-session-replay-v1.json).
 
-**Tuning candidate for coding-agent traffic:** on hosts with more than 24 GB
-of graphics memory and sufficient free memory, evaluate
-`HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16` against the default on your workload.
-The default retention count is `max(1, resident capacity)` — two resident
-entries at capacity one — which evicts a long transcript's previous-turn
-boundary while the conversation is still growing; the session-replay lane
-missed 13 of 32 resends that way. Each retained entry pins one ~64 MiB
-Conv/GDN state clone plus its conversation's KV pages (~5 MiB per 256-token
-block, shared along a chain), so the measured 32-turn / 13,762-token session
-pins **1.4 GB at 16 entries against 0.4 GB at the default** — and at the
-default 1 GiB `HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` ceiling the clone
-budget is exactly full at 16 entries for a 35B checkpoint, so the count knob
-and the byte ceiling meet there. Memory-tight hosts keep the default; both
-knobs bound the pinned set. The wide default has not been measured under
-concurrent multi-conversation serving, where 16 slots spread across
-conversations instead of down one chain.
+For Qwen3.6, `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=16` remains the
+measured wide-retention setting (1.4 GB pinned at 16 entries versus 0.4 GB
+at the default); memory-tight hosts keep the default, and both count and
+`HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES` bound the pinned set.
 
 W7900 Qwen3.6 enables automatic MTP only for its qualified single-request and
 capacity-2/two-request keys. **On W7900, Qwen3.8-27B `Q4_K_M` uses ordinary AR by default
