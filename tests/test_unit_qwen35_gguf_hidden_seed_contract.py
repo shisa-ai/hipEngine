@@ -464,12 +464,19 @@ def test_bulk_prefill_capture_populates_all_prompt_hidden_rows(monkeypatch: pyte
     output_norm = SimpleNamespace(allocation=lambda: SimpleNamespace(tensor=SimpleNamespace(ptr=0x6000)))
     token_embedding = SimpleNamespace(name="token_embedding", allocations={"raw": object()})
     weights = SimpleNamespace(
-        config=SimpleNamespace(layer_types=(), rms_norm_eps=1.0e-6, ssm_conv_kernel=2),
+        config=SimpleNamespace(
+            layer_types=(gguf_runner.LINEAR_ATTENTION,) * 2,
+            rms_norm_eps=1.0e-6, ssm_conv_kernel=2, is_moe=False,
+        ),
         root=lambda name: output_norm if name == "output_norm" else token_embedding,
     )
     session = object.__new__(Qwen35GGUFResidentSession)
     session.use_iq_dense_mmq = False
-    session.runner = SimpleNamespace(weights=weights, hidden_size=8, vocab_size=100)
+    session.runner = SimpleNamespace(
+        weights=weights, hidden_size=8, vocab_size=100,
+        _run_linear_attention_prefill_layer_rows=lambda layer, src, dst, scratch, **kw:
+            calls.append(("layer", layer, src, dst, kw["rows"])),
+    )
     session.runtime = runtime
     session.scratch = SimpleNamespace(
         max_positions=16,
@@ -524,6 +531,8 @@ def test_bulk_prefill_capture_populates_all_prompt_hidden_rows(monkeypatch: pyte
     assert result.hidden_ptr == last_bf16_hidden_ptr
     assert result.return_logits is False
     assert ("ensure_verify", 3, runtime) in calls
+    assert ("layer", 0, 0x1000, 0x2000, 3) in calls
+    assert ("layer", 1, 0x2000, 0x1000, 3) in calls
     assert ("bf16", 0x1000, 0x6000, 0x7000, 3, 8) in calls
     assert ("f32", 0x1000, 0x6000, 0x8000, 3, 8) in calls
     assert (

@@ -250,6 +250,7 @@ def test_a_plain_ar_row_is_batched_and_an_oversized_one_keeps_its_c1_runner():
     def row(mtp_budget=0):
         return SimpleNamespace(
             prompt_ids=[0] * 4171,
+            grammar=None,
             request=SimpleNamespace(max_tokens=8,
                                     speculative_mtp_automatic=False),
             mtp_budget=mtp_budget)
