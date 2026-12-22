@@ -33,6 +33,61 @@ def _budgeted(**overrides) -> SamplingParams:
     return SamplingParams(**values)
 
 
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('mode', ['auto', 'hint'])
+def test_dispatch_uses_verifier_published_during_planning(stream, mode):
+    from fastapi.testclient import TestClient
+
+    from hipengine.server import ServerConfig, create_app
+    from hipengine.server.api import _THINKING_CLOSE_MARKER
+    from tests.support.server_api_support import _sse_payloads
+
+    class ColdProvider(SpeculativeMTPFakeLLM):
+        speculative_mtp_verifier_capabilities = {}
+
+        def resolve_speculative_mtp_serving_plan(self, **kwargs):
+            self.speculative_mtp_verifier_capabilities = {
+                'processed_target_verification': True,
+                'supported_sampling_fields': ['thinking_budget'],
+            }
+            self.speculative_capabilities = self.speculative_mtp_verifier_capabilities
+            return None
+
+    fake = ColdProvider(token_map={_THINKING_CLOSE_MARKER: [42, 43]})
+    config = ServerConfig(
+        model='fake-path', served_model_name='fake-model',
+        speculative_mtp_serving='opt_in', eager_load=False,
+        startup_chat_smoke=False, startup_scratch_probe=False,
+    )
+    body = dict(
+        model='fake-model', messages=[dict(role='user', content='hello')],
+        enable_thinking=True, hard_think_cap=2, min_answer_tokens=4,
+        max_tokens=80, temperature=0, stream=stream,
+        speculative_mtp=dict(enabled=True, thinking=mode),
+    )
+    if stream:
+        body['stream_options'] = dict(include_hipengine=True, include_usage=True)
+    with TestClient(create_app(config, llm=fake)) as client:
+        for count in (1, 2):  # Cold and warm must agree.
+            response = client.post('/v1/chat/completions', json=body)
+            assert response.status_code == 200, response.text
+            assert len(fake.mtp_calls) == count
+            sampling = fake.mtp_calls[-1][1]
+            assert sampling.thinking_hard_token_cap == (2 if mode == 'auto' else None)
+            assert sampling.thinking_close_token_ids == ((42, 43) if mode == 'auto' else ())
+            if stream:
+                terminal, = [c for p in _sse_payloads(response.text)
+                             for c in p.get('choices', []) if c.get('finish_reason')]
+                extra = terminal['hipengine']
+            else:
+                extra = response.json()['hipengine']
+            summary = extra['speculative_mtp']
+            assert summary['thinking_policy'] == ('hard' if mode == 'auto' else 'hint')
+            assert summary['thinking_controls'] == (
+                'hard_controls_preserved' if mode == 'auto' else 'prompt_hint_only'
+            )
+
+
 def _batcher(fake) -> _GenerationBatcher:
     return _GenerationBatcher(
         engine_factory=lambda: fake,
