@@ -366,6 +366,10 @@ def test_solospec_cycle_full_acceptance_commits_final_row():
     assert result["proposed_draft_tokens"] == 4
     assert result["accepted_per_draft"] == 4.0
     assert result["mean_acceptance"] == 1.0
+    assert result["draft_s"] >= 0.0
+    assert result["verify_s"] >= 0.0
+    assert result["commit_s"] >= 0.0
+    assert result["draft_s"] + result["verify_s"] + result["commit_s"] <= result["elapsed_s"]
     assert result["finish_reason"] == "length"
     assert result["eos_token_id"] is None
     assert session.reset_calls == 1

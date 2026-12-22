@@ -156,6 +156,11 @@ def test_solospec_provider_borrows_target_session_and_reuses_lora_state(
             finished=True,
             mean_acceptance=0.5,
             graph_verify_cycles=0,
+            accepted_draft_tokens=4,
+            proposed_draft_tokens=7,
+            draft_s=0.2,
+            verify_s=0.7,
+            commit_s=0.05,
             finish_reason="length",
             eos_token_id=None,
         )
@@ -183,6 +188,11 @@ def test_solospec_provider_borrows_target_session_and_reuses_lora_state(
         assert output.telemetry.decode_state.execution_path == QWEN35_SOLOSPEC_EXECUTION_PATH
         assert output.telemetry.diagnostics["target_session_reused"] is reused
         assert output.telemetry.diagnostics["graph_verify_cycles"] == 0
+        assert output.telemetry.diagnostics["accepted_draft_tokens"] == 4
+        assert output.telemetry.diagnostics["proposed_draft_tokens"] == 7
+        assert output.telemetry.diagnostics["draft_s"] == 0.2
+        assert output.telemetry.diagnostics["verify_s"] == 0.7
+        assert output.telemetry.diagnostics["commit_s"] == 0.05
 
     scopes = [call[1] for call in calls if call[0] == "scope"]
     assert all(value["shared_runner"] is runner for value in scopes)

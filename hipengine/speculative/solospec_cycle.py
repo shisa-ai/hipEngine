@@ -58,27 +58,34 @@ def iter_solospec_cycle(
     finish_reason = "length"
     stopped_eos = None
     elapsed = 0.0
+    draft_seconds = 0.0
+    verify_seconds = 0.0
+    commit_seconds = 0.0
     while produced_total < max_new_tokens:
         t0 = time.perf_counter()
         start_pos = int(session.position)
+        draft_start = time.perf_counter()
         proposal = session.propose_draft_block(
             pending,
             width=width,
             mask_token_id=int(mask_token_id),
             lora_state=lora_state,
         )
+        draft_seconds += time.perf_counter() - draft_start
         drafts = [int(token) for token in proposal.proposal_token_ids]
         if len(drafts) != n_draft:
             raise RuntimeError(
                 f"SoloSpec draft proposal returned {len(drafts)} tokens; "
                 f"expected {n_draft}"
             )
+        verify_start = time.perf_counter()
         verified = session.verify_target_block(
             [pending] + drafts,
             bulk_attention_mode="native",
             capture_linear_state_rows=True,
             defer_linear_state_commit=True,
         )
+        verify_seconds += time.perf_counter() - verify_start
         if bool(getattr(session, "last_native_spec_target_submitted", False)):
             graph_verify_cycles += 1
         target_rows = [int(token) for token in verified.token_ids]
@@ -119,10 +126,12 @@ def iter_solospec_cycle(
         # accepted row k; when a stop token lands inside the accepted prefix it
         # is the stop row, so committed state matches the emitted prefix.
         commit_row = emitted_this_cycle - 1
+        commit_start = time.perf_counter()
         session._commit_verify_linear_state_row(
             commit_row,
             position=start_pos + emitted_this_cycle,
         )
+        commit_seconds += time.perf_counter() - commit_start
         pending = int(target_rows[commit_row])
         accepted_sum += k
         draft_count += 1
@@ -152,6 +161,9 @@ def iter_solospec_cycle(
         "proposed_draft_tokens": draft_count * n_draft,
         "draft_forwards": draft_count,
         "graph_verify_cycles": graph_verify_cycles,
+        "draft_s": draft_seconds,
+        "verify_s": verify_seconds,
+        "commit_s": commit_seconds,
         "finish_reason": finish_reason,
         "eos_token_id": stopped_eos,
     }
