@@ -4491,11 +4491,18 @@ class _GenerationBatcher:
                     _finish_queued_generation(item, exception=exc)
                 return
             outputs = batch_result.outputs
+            # Plain AR and a request already rolled back to AR can share
+            # execution, but only the latter owns a substitution reason.
+            shared_ar = (
+                requested_route == _SPECULATIVE_MTP_DEFAULT_ROUTE
+                and _static_eligibility_from_route_decision(precomputed_decision) is None
+            )
             for item_index, (item, start, end) in enumerate(slices):
                 item_outputs: Sequence[Any] = outputs[start:end]
+                item_decision = item.route_decision if shared_ar else route_decision
                 if item.mtp_dispatch is not None:
                     item.mtp_dispatch.stream_route = route
-                    item.mtp_dispatch.stream_decision = route_decision
+                    item.mtp_dispatch.stream_decision = item_decision
                     if batch_result.mtp_dispatch is not None:
                         item.mtp_dispatch.policy = batch_result.mtp_dispatch.policy
                         item.mtp_dispatch.controls = batch_result.mtp_dispatch.controls
@@ -4524,7 +4531,7 @@ class _GenerationBatcher:
                                 item_prompt_offset=start,
                                 item_prompt_rows=end - start,
                                 backend_groups=batch_result.backend_groups,
-                                route_decision=route_decision,
+                                route_decision=item_decision,
                             ),
                         ),
                     )

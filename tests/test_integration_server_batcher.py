@@ -904,6 +904,55 @@ def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, un
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("first_auto", [True, False])
+def test_coalesced_ar_streams_keep_individual_rollback_reasons(monkeypatch, first_auto):
+    async def run():
+        fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        app = create_app(ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+            speculative_mtp_serving="enabled", generation_batch_window_ms=1,
+        ), llm=fake)
+        app.state.hipengine_mtp_circuit_breaker.disable_new_mtp(reason="mtp_operator_rollback")
+        # Hold the worker until both HTTP requests have reached the queue.
+        batcher = app.state.hipengine_generation_batcher
+        dispatch = batcher._run
+        paired = asyncio.Event()
+
+        async def dispatch_pair():
+            await paired.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, "_run", dispatch_pair)
+
+        async def request(automatic):
+            body = dict(model="fake-model", temperature=0, max_tokens=3, stream=True,
+                        messages=[{"role": "user", "content": "hello"}],
+                        stream_options={"include_usage": True, "include_hipengine": True})
+            if not automatic:
+                body["speculative_mtp"] = False
+            frames = []
+            assert await _asgi_chat_post(app, body, on_body=frames.append) == 200
+            rows = _sse_payloads(b"".join(f.get("body", b"") for f in frames).decode())
+            done = next(c for row in rows for c in row.get("choices", []) if c.get("finish_reason"))
+            return done["hipengine"].get("speculative_mtp", {}).get("decision_reason")
+
+        order = (first_auto, not first_auto)
+        tasks = []
+        async with asyncio.timeout(5):
+            for automatic in order:
+                tasks.append(asyncio.create_task(request(automatic)))
+                while batcher.queue_depth() < len(tasks):
+                    await asyncio.sleep(0)
+            paired.set()
+            reasons = await asyncio.gather(*tasks)
+        assert not fake.mtp_calls
+        assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
+        assert reasons == ["mtp_operator_rollback" if a else None for a in order]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('rollback', [False, True])
 def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool) -> None:
     async def run() -> None:
