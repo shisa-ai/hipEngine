@@ -428,10 +428,13 @@ Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
 
 Scope: `q6_f16_*`, `use_t16_f16_rocblas_prefill=False`.
 
-Done when: the gfx1100 public selected-route and numerical checks are complete (recorded below);
-the remaining scope is the applicable named-strict/full-profile/task certification on gfx1151,
-deferred to a gfx1151 machine. The request-row-scoped packed owner and geometry-based admission are
-implemented. On gfx1151, the repaired bounded K16 consumer passes the canonical/category-heldout
+gfx1151 no longer uses this route (2026-12-22): its K16 consumer made 512-row Qwen3.8-27B prefill
+calls three times slower than the T16 owners, with identical tokens and logprobs. The gfx1151
+certification scope is therefore closed, and only gfx1100 still selects source-F16.
+
+Done when: gfx1100 either drops the route the same way after an A/B there, or keeps it on that
+evidence. The gfx1100 public selected-route and numerical checks are complete (recorded below).
+The request-row-scoped packed owner and geometry-based admission are implemented. On gfx1151, the repaired bounded K16 consumer passes the canonical/category-heldout
 incremental parent comparison and public `LLM.generate_detailed()` at non-anchor, 512/1K/4K and
 mixed lengths with selected-route and cleanup evidence; see
 `worklog/entries/20261031T190151.817522Z-lhl-r0219-k16-accumulation-eecd1d.md`.

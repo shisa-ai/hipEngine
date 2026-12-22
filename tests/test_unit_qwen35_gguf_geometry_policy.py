@@ -142,11 +142,12 @@ def test_source_f16_admission_uses_geometry_not_artifact_stamp(
     runner.weights.artifact_preset_key = preset
     runner.weights.file_type_name = file_type
     policy = gguf_runner._gguf_t16_f16_rocblas_prefill_policy(runner)
+    if backend == "hip_gfx1151":
+        # The route is slower than the T16 owners there, whatever the artifact.
+        assert policy is None
+        return
     assert policy is not None
     assert policy["gguf_q5_k_t16_v1"][(6_144, 5_120)]
-    if backend == "hip_gfx1151":
-        assert "gguf_q4_k_t16_v1" not in policy
-        assert "gguf_q6_k_t16_qmicro_planar_v1" not in policy
     runner.weights.config.is_moe = True
     assert gguf_runner._gguf_t16_f16_rocblas_prefill_policy(runner) is None
     runner.weights.config.is_moe = False
@@ -155,11 +156,14 @@ def test_source_f16_admission_uses_geometry_not_artifact_stamp(
 
 
 def test_source_f16_backend_capability_is_geometry_only() -> None:
-    for backend in ("hip_gfx1100", "hip_gfx1151"):
+    for backend, expected in (
+        ("hip_gfx1100", {QWEN35_DENSE_H5120_GEOMETRY: True}),
+        ("hip_gfx1151", {}),
+    ):
         policies = backend_package_capability(
-            backend, "GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES", {}
+            backend, "GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES", None
         )
-        assert policies == {QWEN35_DENSE_H5120_GEOMETRY: True}
+        assert policies == expected
 
 
 def test_gfx1100_qwen38_dense_prefill_scratch_row_cap_bounds_declared_context() -> None:

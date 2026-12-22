@@ -1338,26 +1338,13 @@ GGUF_Q6_PLANAR_SERVING_R3_SHAPES = frozenset(
 GGUF_Q6_PLANAR_SERVING_R4_SHAPES = frozenset(
     {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120)}
 )
-GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES = {
-    QWEN35_DENSE_H5120_GEOMETRY: True,
-}
-# P4 retains changed-arithmetic source-F16 only for the sole-Q5T16 recurrent
-# output. Q6 and Q4 complete pp512 screens lose wall and/or memory, so their
-# exact T16/WMMA owners remain production. The Q5 octet producer consumes one
-# bounded dead-input cast and temporary tile; sole T16 residency is unchanged.
-# The materialized Q5T16 layout and projection shape below determine capability;
-# file stamps and preset names are not operands of this route.
-GGUF_Q5_T16_F16_ROCBLAS_PREFILL_POLICIES = {
-    (6_144, 5_120): {512: 1_280, 1_024: 1_280, 4_096: 1_024},
-}
+# No source-F16 prefill policy here. Its K16 consumer re-reads whole operand rows
+# for every 16x16 output tile: measured 2026-12-22 on the Radeon 8060S, the one
+# admitted shape, Q5T16 (6_144, 5_120), took 3.2 s of a 4.7 s 512-row prefill.
+# The registered T16 owner gives the same tokens and logprobs at its 256-row speed.
+GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES = {}
 GGUF_T16_F16_ROCBLAS_MAX_ROWS_BY_QUANT_SHAPE = {}
-GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES = {
-    "gguf_q5_k_t16_v1": {
-        (6_144, 5_120): {
-            (512, 4_096): "f16_rocblas_t16_octet_bf16_bf16_out",
-        },
-    },
-}
+GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES = {}
 # Physical-C8 Q6T16 lm-head now has a native rows-8 rowtile owner, so c8 runs
 # as one launch instead of the previous 5+3 partition. rows > 8 still chunk.
 GGUF_Q6_LM_HEAD_MAX_CHUNK = 8
@@ -1784,7 +1771,6 @@ __all__ = [
     "GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS",
     "GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS",
     "GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES",
-    "GGUF_Q5_T16_F16_ROCBLAS_PREFILL_POLICIES",
     "GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS",
     "GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES",
     "GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND",

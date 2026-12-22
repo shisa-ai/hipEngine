@@ -1077,21 +1077,15 @@ def test_gfx1100_source_f16_owner_keeps_exact_fallback_beyond_scratch_rows(
 
 
 @pytest.mark.parametrize("file_type", ("MOSTLY_Q4_K_M", "MOSTLY_Q4_K_S"))
-def test_gfx1151_source_f16_policy_omissions_keep_other_quants_exact(file_type) -> None:
+def test_gfx1151_dense_resolves_no_source_f16_policy(file_type) -> None:
     runner = _fake_dense_qwen38_q4ks_runner()
     runner.weights.file_type_name = file_type
-    policy = gguf_runner._gguf_t16_f16_rocblas_prefill_policy(runner)
 
-    assert policy is not None
-    assert "gguf_q4_k_t16_v1" not in policy
-    assert "gguf_q6_k_t16_qmicro_planar_v1" not in policy
-    assert policy["gguf_q5_k_t16_v1"] == {
-        (6_144, 5_120): {512: 1_280, 1_024: 1_280, 4_096: 1_024},
-    }
+    assert gguf_runner._gguf_t16_f16_rocblas_prefill_policy(runner) is None
 
 
 @pytest.mark.parametrize("rows", (257, 513, 1_025, 4_096))
-def test_gfx1151_dense_source_f16_planes_have_dedicated_owners(
+def test_gfx1151_dense_allocates_no_source_f16_planes(
     monkeypatch, rows,
 ) -> None:
     _install_fake_device(monkeypatch)
@@ -1109,8 +1103,7 @@ def test_gfx1151_dense_source_f16_planes_have_dedicated_owners(
     assert scratch.allocation_mode == "dedicated"
     for name in ("q6_f16_x", "q6_f16_weight"):
         plane = getattr(scratch, name)
-        assert plane.ptr and plane.nbytes
-        assert plane in scratch.buffers
+        assert not plane.ptr and not plane.nbytes
     assert not hasattr(scratch, "q6_f16_out")
     assert not scratch.allocation_groups
 

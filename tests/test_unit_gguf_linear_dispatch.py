@@ -253,9 +253,7 @@ def test_gfx1100_t16_f16_rocblas_prefill_policies_are_backend_scoped() -> None:
         "hip_gfx1151",
         "GGUF_Q5_T16_F16_ROCBLAS_PREFILL_POLICIES",
         None,
-    ) == {
-        (6_144, 5_120): {512: 1_280, 1_024: 1_280, 4_096: 1_024},
-    }
+    ) is None
     assert backend_package_capability(
         "hip_gfx1100",
         "GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES",
@@ -286,13 +284,7 @@ def test_gfx1100_t16_f16_rocblas_prefill_policies_are_backend_scoped() -> None:
         "hip_gfx1151",
         "GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES",
         None,
-    ) == {
-        "gguf_q5_k_t16_v1": {
-            (6_144, 5_120): {
-                (512, 4_096): "f16_rocblas_t16_octet_bf16_bf16_out",
-            },
-        },
-    }
+    ) == {}
     assert backend_package_capability(
         "hip_gfx1100",
         "GGUF_T16_F16_ROCBLAS_PAIR_ONLY_POLICIES",
