@@ -85,8 +85,10 @@ The resident KV policy is server-wide: set `--kv-storage` (`auto`, `bf16`, or
 startup. Requests that ask for a different KV policy are rejected instead of
 rebuilding the resident model.
 
-The defaults are `--kv-storage bf16`, `--kv-scale-dtype fp32`, and
-`--kv-scale-granularity per_token_head`. Dense GGUF automatically chooses up
+The defaults are `--kv-storage auto`, `--kv-scale-dtype fp32`, and
+`--kv-scale-granularity per_token_head`. `auto` is BF16 for dense KV; a model
+with its own KV format (Hy4's FP32 latent KV) uses that format, and refuses an
+explicit `bf16` or `int8_per_token_head`. Dense GGUF automatically chooses up
 to four resident request slots, reducing the count when needed to preserve a
 usable context on smaller GPUs. Pass `--max-active-requests` to set the count
 explicitly. Compact DMS uses one resident request; Flash-Next has its own
@@ -109,7 +111,8 @@ without a matching measurement runs as `unmeasured`, not as a qualified quality
 guarantee. Artifact SHA-256 and size remain provenance. The current dense
 declarations use `fp32` scales, so `--kv-scale-dtype fp16` falls back to BF16.
 The reason and requested/effective storage are recorded in `/ready` and the
-KVCache summary. Passing `--kv-storage bf16` explicitly matches the default.
+KVCache summary. On dense KV, passing `--kv-storage bf16` explicitly matches
+the default.
 
 Resident memory is admitted as one budget. A request's target KV and scales, its
 draft KV, the verifier scratch, the decode graph, and the retained prefix

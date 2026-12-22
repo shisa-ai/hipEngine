@@ -245,10 +245,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dms-prefill-mode", choices=("dense_pool", "layer_outer"), default="dense_pool")
     parser.add_argument(
         "--kv-storage",
-        default=os.environ.get("HIPENGINE_KV_STORAGE", "bf16"),
+        default=os.environ.get("HIPENGINE_KV_STORAGE", "auto"),
         help=(
             "Server-wide KV storage: auto, bf16, or int8_per_token_head "
-            "(default: bf16). With --dms-metadata-path, selects the compact DMS "
+            "(default: auto, which is BF16 for dense KV and the model's own "
+            "format where it has one, such as Hy4's FP32 latent KV). With --dms-metadata-path, selects the compact DMS "
             "codec; otherwise selects dense KV storage. BF16 uses higher-precision "
             "payloads. INT8 uses per-token/head scales; requested and effective "
             "storage are reported in diagnostics."

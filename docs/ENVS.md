@@ -181,7 +181,7 @@ qwen35moe fast-path safety gate.
 | Variable | Default | CLI flag | Values / notes |
 | --- | --- | --- | --- |
 | `HIPENGINE_API_KEY` | unset | `--api-key` | Optional bearer token used by `hipengine serve` when `--api-key` is omitted. |
-| `HIPENGINE_KV_STORAGE` | `bf16` | `--kv-storage` | Server-wide KV storage policy: `auto`, `bf16`, or `int8_per_token_head`. BF16 is the higher-precision baseline and the only KV storage the speculative (MTP) route has retained evidence for. |
+| `HIPENGINE_KV_STORAGE` | `auto` | `--kv-storage` | Server-wide KV storage policy: `auto`, `bf16`, or `int8_per_token_head`. `auto` is BF16 for dense KV (the higher-precision baseline and the only KV storage the speculative (MTP) route has retained evidence for) and the model's own format where it has one (Hy4 FP32 latent KV). |
 | `HIPENGINE_KV_SCALE_DTYPE` | `fp32` | `--kv-scale-dtype` | INT8 KV scale dtype: `fp16` or `fp32`. The retained INT8 KV qualification evidence for supported dense GGUF artifacts is keyed on fp32 scales; fp16 scales resolve to no qualified plan. |
 | `HIPENGINE_KV_SCALE_GRANULARITY` | `per_token_head` | `--kv-scale-granularity` | INT8 KV scale granularity. |
 | `HIPENGINE_GENERATION_BATCH_WINDOW_MS` | `0` | `--generation-batch-window-ms` | Opt-in cold-path coalescing delay for compatible HTTP requests. Default `0` adds no intentional delay; same-event-loop-turn requests may still share the batcher worker, while positive values are for explicit coalescer experiments. |
