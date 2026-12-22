@@ -2705,7 +2705,13 @@ def _mtp_unavailable_route_fallback(
     request into an autoregressive request.
     """
 
-    if str(route) not in {
+    # A transitional K0 prediction still enters the MTP provider. The queue
+    # carries the selected route, so recover the original request intent too.
+    if route == _SPECULATIVE_MTP_DEFAULT_ROUTE and (
+        _execution_route_for_static_intent(route, route_decision) == _SPECULATIVE_MTP_BATCH_ROUTE
+    ):
+        requested_route = (route_decision or {}).get("requested_route") or requested_route
+    elif str(route) not in {
         _SPECULATIVE_MTP_BATCH_ROUTE,
         _SPECULATIVE_MTP_AUTO_ROUTE,
         _SPECULATIVE_MTP_K0_ROUTE,

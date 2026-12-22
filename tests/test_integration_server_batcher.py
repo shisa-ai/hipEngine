@@ -110,6 +110,7 @@ from tests.support.server_api_fakes import (
 from tests.support.server_api_support import (
     _asgi_chat_post,
     _sse_payloads,
+    _test_static_eligibility,
 )
 
 
@@ -777,6 +778,55 @@ def test_generation_batcher_default_zero_window_queues_without_lifetime_lock() -
         assert [chunk.text for chunk in streamed] == ["generated:three"]
         assert all(isinstance(chunk, GenerationStreamChunk) for chunk in streamed)
         assert fake.calls == [(("one", "two"), sampling), (("three",), sampling)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("unavailable", [None, "mtp_circuit_breaker_open", "mtp_operator_rollback"])
+def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, unavailable):
+    async def run() -> None:
+        fake = SpeculativeMTPFakeLLM()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ("hello",)
+        if unavailable == "mtp_operator_rollback":
+            breaker.disable_new_mtp(reason=unavailable)
+        elif unavailable:
+            breaker.record_failure(breaker.scope(fake, prompts), RuntimeError("failed"))
+        receipt = _MTPDispatch()
+        eligibility = _test_static_eligibility()
+        route, decision = _serving_plan_route_decision(
+            {"admitted": False, "reason": "physical_group_not_qualified",
+             "static_intent_allowed": True, "static_eligibility": eligibility.as_dict(),
+             "request_mode": "explicit" if explicit else "automatic"},
+            requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
+            group_rows=1, output_horizon_tokens=25,
+        )
+        assert route == "default" and decision["k0_class"] == "transitional_k0"
+        stream = batcher.stream(
+            prompts, SamplingParams(max_tokens=25), route=route,
+            route_decision=decision, mtp_dispatch=receipt,
+        )
+        if explicit and unavailable:
+            with pytest.raises(OpenAIHTTPError, match=unavailable):
+                await anext(stream)
+            assert not fake.mtp_calls and not fake.stream_calls
+            return
+        chunks = [chunk async for chunk in stream]
+        assert chunks
+        if not unavailable:
+            assert fake.mtp_calls[0][1].speculative_mtp_static_eligibility == eligibility
+            return
+        assert not fake.mtp_calls
+        assert fake.stream_calls[0][1].speculative_mtp_static_eligibility is None
+        meta = _stream_speculative_mtp_metadata(
+            route, None, route_decision=decision, mtp_dispatch=receipt,
+        )
+        assert meta["speculative_mtp"]["decision_reason"] == unavailable
+        assert not meta["speculative_mtp"]["used"]
 
     asyncio.run(run())
 
