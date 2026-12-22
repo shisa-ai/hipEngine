@@ -4514,6 +4514,9 @@ __global__ void qwen35_paged_full_attn_prefill_gqa_gate_bf16_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every warp must read the row max before warp 0 reuses warp_buf[0] for its
+  // partial exponential sum.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < visible_len; token += num_warps) {

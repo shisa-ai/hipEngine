@@ -162,11 +162,16 @@ _GGUF_PREFILL_SCRATCH_LIFETIMES: Mapping[str, ScratchLifetimes] = MappingProxyTy
         "full_v": (("full", 0, 4),),
         "full_query_raw": (("full", 1, 3),),
         "full_key_raw": (("full", 1, 3),),
-        "full_query": (("full", 2, 4),),
+        # Native and INT8 attention read the query and gate and write
+        # full_gated in one launch, and the WMMA/AOTriton gate pass reads
+        # full_attn_bf16 and the gate while writing it. All three stay live
+        # through stage 5: kernels visit rows in descending order, so output
+        # placed over the query replaces rows that have not been read yet.
+        "full_query": (("full", 2, 6),),
         "full_key": (("full", 2, 4),),
         "full_query_bf16": (("full", 3, 5),),
-        "full_gate": (("full", 1, 5),),
-        "full_attn_bf16": (("full", 4, 5),),
+        "full_gate": (("full", 1, 6),),
+        "full_attn_bf16": (("full", 4, 6),),
         "full_gated": (("full", 5, 6),),
         "attn_out": _both_prefill_routes(5, 7),
         "post_norm": _both_prefill_routes(7, 15),

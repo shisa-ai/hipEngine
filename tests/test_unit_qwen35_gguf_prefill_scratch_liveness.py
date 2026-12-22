@@ -690,9 +690,10 @@ def test_gfx1100_dense_qwen36_prefill_scratch_uses_model_scoped_liveness_arena(
     # recurrent output and dense FFN down cast their dead BF16 inputs in place,
     # so K6,144 admission does not grow the K5,120 activation workspace. The
     # plan-owned Q8_1 plane stays live for the default C8 target Q5/Q6 owners
-    # (768 rows x 544 blocks x 36 bytes = 14.34 MiB).
-    assert sum(buffer.nbytes for buffer in scratch.buffers) <= 119 * _MIB
-    assert max(buffer.nbytes for buffer in scratch.buffers) <= 112 * _MIB
+    # (768 rows x 544 blocks x 36 bytes = 14.34 MiB). The attention query and
+    # gate stay live while full_gated is written, which costs about 3.5 MiB.
+    assert sum(buffer.nbytes for buffer in scratch.buffers) <= 123 * _MIB
+    assert max(buffer.nbytes for buffer in scratch.buffers) <= 116 * _MIB
     assert scratch.q6_f16_x.ptr != 0
     assert scratch.q6_f16_x.nbytes == 768 * 5_120 * 2
     assert scratch.q6_f16_weight.ptr != 0
@@ -968,10 +969,9 @@ def test_gfx1100_dense_qwen36_split_gdn_keeps_conv_output_disjoint(monkeypatch) 
     # plane adds 76.5 MiB (4096 rows x 544 blocks x 36 bytes).
     assert sum(buffer.nbytes for buffer in scratch.buffers) <= 597 * _MIB
     assert max(buffer.nbytes for buffer in scratch.buffers) == 621_805_568
-    assert scratch.allocation_offsets["attn_out"] == (
-        48 * _MIB + 64 * 1_024,
-        40 * _MIB,
-    )
+    # attn_out no longer reuses the query/gate pages: they stay live until
+    # full_gated is written.
+    assert scratch.allocation_offsets["attn_out"] == (426_704_896, 40 * _MIB)
 
 
 def test_gfx1100_explicit_peer_gdn_keeps_full_qk_scratch_fallback(monkeypatch) -> None:
