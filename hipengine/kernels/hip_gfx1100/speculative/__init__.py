@@ -103,6 +103,15 @@ from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import (
     qwen35_gguf_mtp_shared_head_logits_f32,
     register_mtp_nextn_kernels,
 )
+from hipengine.kernels.hip_gfx1100.speculative.solospec import (
+    build_solospec_lora,
+    plan_solospec_lora_build,
+    register_solospec_lora_kernels,
+    solospec_lora_delta_bf16,
+    solospec_lora_down_bf16_f32,
+    solospec_lora_up_add_bf16,
+    solospec_lora_workspace_nbytes,
+)
 
 __all__ = ["DFLASH2_SELECTOR_MAX_TOP_K",
     "DFLASH2_SELECTOR_MAX_RANK",
@@ -193,4 +202,11 @@ __all__ = ["DFLASH2_SELECTOR_MAX_TOP_K",
     "qwen35_gguf_mtp_q5_k_gemv_f32",
     "qwen35_gguf_mtp_shared_head_logits_f32",
     "register_mtp_nextn_kernels",
+    "build_solospec_lora",
+    "plan_solospec_lora_build",
+    "register_solospec_lora_kernels",
+    "solospec_lora_delta_bf16",
+    "solospec_lora_down_bf16_f32",
+    "solospec_lora_up_add_bf16",
+    "solospec_lora_workspace_nbytes",
 ]

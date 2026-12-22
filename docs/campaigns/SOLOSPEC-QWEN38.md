@@ -175,16 +175,35 @@ cache:
 
 ## Punchlist
 
-- [ ] **S0.1 Baseline.** Record clean-tree AR and MTP decode + prefill numbers
+- [~] **S0.1 Baseline.** Record clean-tree AR and MTP decode + prefill numbers
   for Qwen3.8-27B `Q4_K_M` on `gfx1151` with exact commands and artifact
   paths; confirm the 12.1 / 27.5 tok/s rows and the MTP candidate budget.
-- [ ] **S0.2 Adapter loader and mapping test.** Load
+  **Evidence (2026-12-23, `ad2fa1ed9`, TheRock 10.2, clean tree):** AR via
+  `scripts/run_gfx1151_bench.sh benchmarks/results/2026-12-22-gfx1151-release/halo.py dense /models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf /tmp/solospec-baseline/ar.json`:
+  prefill median **602.77 tok/s** (min 592.18, max 604.83), decode median
+  **12.132 tok/s** (min 12.121, max 12.146), production profile, artifact
+  `/tmp/solospec-baseline/ar.json`. MTP run pending (the first attempt hit
+  the clean-worktree guard after S0.2/S1.1 files were created).
+- [x] **S0.2 Adapter loader and mapping test.** Load
   `/models/solospec/Qwen3.8-27B-SoloSpec` without torch, verify hashes,
   validate the 128 tensors map to the 64 `ssm_out` / `attn_output` weights
-  with expected shapes and scale `2.0`.
-- [ ] **S1.1 LoRA delta kernel and operator test.** `base + scale * B @ (A @
+  with expected shapes and scale `2.0`. **Evidence:**
+  `hipengine/loading/solospec.py`; `tests/test_unit_solospec.py` (6 passed,
+  including the real adapter layout mapped to the real Qwen3.8-27B GGUF:
+  64 layers, 48 `ssm_out` + 16 `attn_output`, rank 128, alpha 256, scale
+  2.0). Full load verified 5 hashes via `SHA256SUMS`/manifest and loaded
+  369,098,752 bytes of F32 weights with `torch` not imported.
+- [x] **S1.1 LoRA delta kernel and operator test.** `base + scale * B @ (A @
   x)` for BF16 rows, FP32 accumulation; test against a NumPy reference and
-  microbench rows 1/16/32.
+  microbench rows 1/16/32. **Evidence:**
+  `hipengine/kernels/hip_gfx1100/speculative/solospec.{hip,py}`, registered
+  as `solospec_lora/bf16_f32w/delta_add` for both HIP backends;
+  `tests/test_gpu_solospec_lora.py` matches the float64 reference at rows
+  1/16/32 (real 6144x5120 rank-128 geometry) and an odd 3x256x128 rank-32
+  geometry. Median one-layer delta (both kernels, 50 reps, TheRock 10.2
+  `gfx1151`): rows=1 0.0719 ms, rows=16 0.1736 ms, rows=32 0.2962 ms.
+  `rocprofv3 --kernel-trace` shows `solospec_lora_down_kernel` and
+  `solospec_lora_up_kernel`.
 - [ ] **S1.2 Causal draft wiring check.** Draft-mode layer path with LoRA
   disabled and causal spans matches the existing causal prefill /
   `verify_target_block` hidden and logits on a fixed prompt.
