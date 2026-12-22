@@ -89,7 +89,9 @@ async def run(args):
         report['rows'].append(row); save()
         assert response.status_code == 200, row
         mtp = row['body']['hipengine']['speculative_mtp']
-        assert mtp['used'] and mtp['draft_tokens'] > 0 and mtp['thinking_controls'] == 'prompt_hint_only', row
+        assert mtp['used'] and mtp['draft_tokens'] > 0, row
+        assert mtp['thinking_policy'] == 'hint' and mtp['thinking_controls'] == 'prompt_hint_only', row
+        assert not row['body']['choices'][0].get('finish_details', {}).get('forced_close'), row
         row['passed'] = True
         ready = await client.get('/ready'); ready.raise_for_status()
         report['ready_after'] = ready.json(); report['passed'] = True; save()

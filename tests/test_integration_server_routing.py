@@ -462,7 +462,6 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
         realized_route,
         None,
         route_decision=decision,
-        thinking_policy="hint",
     )
     assert "qualification" not in summary
     assert "unqualified" not in summary
@@ -724,7 +723,7 @@ def test_completions_endpoint_routes_explicit_speculative_mtp_request() -> None:
     assert summary["output_accounting"]["completion_tokens"] == 2
     assert summary["output_accounting"]["reconciled"] is True
     assert summary["thinking_policy"] == "hint"
-    assert summary["thinking_controls"] == "prompt_hint_only"
+    assert summary["thinking_controls"] == "not_applicable"
 
 
 def test_artifact_scoped_explicit_mtp_uses_one_plan_in_capability_route_and_response() -> None:
@@ -962,7 +961,7 @@ def test_chat_endpoint_routes_explicit_mtp_and_reports_direct_usage() -> None:
     assert summary["output_accounting"]["completion_tokens"] == 1
     assert summary["output_accounting"]["reconciled"] is True
     assert summary["thinking_policy"] == "hint"
-    assert summary["thinking_controls"] == "prompt_hint_only"
+    assert summary["thinking_controls"] == "not_applicable"
 
 
 def test_chat_auto_fallback_reports_stable_route_reason() -> None:

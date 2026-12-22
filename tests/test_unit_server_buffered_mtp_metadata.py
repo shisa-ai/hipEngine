@@ -8,6 +8,7 @@ from hipengine.server.api import (
     _chat_stream_scheduler_text_chunks,
     _chat_stream_scheduler_tool_call_chunks,
     _completion_stream,
+    _MTPDispatch,
 )
 
 
@@ -32,7 +33,7 @@ def test_buffered_completion_summary_counts_each_row_once(include):
         [dict(index=i, finish_reason='length') for i in range(2)], details=details,
         generation_shape=dict(route='speculative', route_decision=dict(
             requested_route='speculative', reason='explicit_speculative_request')),
-        thinking_policy='hard', include_hipengine=include))
+        mtp_dispatch=_MTPDispatch('hint', 'hard_controls_preserved'), include_hipengine=include))
     terminal = [c for c in choices(events) if c.get('finish_reason')]
     assert len(terminal) == 2
     if not include:
@@ -49,7 +50,8 @@ def test_buffered_completion_summary_counts_each_row_once(include):
         assert summary['ar_output_tokens'] == 1
         assert summary['output_accounting']['reconciled'] is True
         assert summary['selection_reason'] == 'explicit_speculative_request'
-        assert summary['thinking_policy'] == 'hard'
+        assert summary['thinking_policy'] == 'hint'
+        assert summary['thinking_controls'] == 'hard_controls_preserved'
         assert extra['generation_shape']['route'] == 'speculative'
 
 

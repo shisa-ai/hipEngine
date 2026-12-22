@@ -77,6 +77,7 @@ from hipengine.generation import (
     speculative_serving_sampling_mode,
     supports_sampled_speculative_mtp,
     supports_speculative_mtp_sampling,
+    thinking_budget_active,
 )
 from hipengine.generation.constraints import ToolCallConstraintSpec
 from hipengine.generation.logprobs import logprob_text, logprob_text_spans
@@ -2543,12 +2544,30 @@ def _choice_telemetry_capability() -> dict[str, Any]:
     }
 
 
+@dataclass
+class _MTPDispatch:
+    """Request-local receipt, filled before the first output is published."""
+
+    policy: str | None = None
+    controls: str | None = None
+
+    def record(self, policy: str | None, original: SamplingParams, sent: SamplingParams) -> None:
+        self.policy = policy
+        if thinking_budget_active(sent):
+            self.controls = "hard_controls_preserved"
+        elif thinking_budget_active(original):
+            self.controls = "prompt_hint_only"
+        else:
+            self.controls = "not_applicable"
+
+
 @dataclass(frozen=True)
 class _GeneratedBatch:
     outputs: list[str]
     usage: dict[str, int]
     details: list[GenerationOutput]
     prepared_prompts: tuple[PromptInput, ...] = ()
+    mtp_dispatch: _MTPDispatch | None = None
     scheduler_token_chunks: list[dict[str, Any]] | None = None
     generation_shape: dict[str, Any] | None = None
 
@@ -2559,6 +2578,7 @@ class _QueuedBatchResult:
     scheduler_token_chunks: list[dict[str, Any]] | None = None
     backend_groups: tuple[dict[str, Any], ...] = ()
     generation_shape: dict[str, Any] | None = None
+    mtp_dispatch: _MTPDispatch | None = None
 
 
 @dataclass(frozen=True)
@@ -3608,6 +3628,7 @@ class _QueuedGeneration:
     route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE
     route_decision: dict[str, Any] | None = None
     thinking_policy: str | None = None
+    mtp_dispatch: _MTPDispatch | None = None
     cancelled: bool = False
     finished: bool = False
     producer_task: asyncio.Task[None] | None = None
@@ -3942,6 +3963,7 @@ class _GenerationBatcher:
         route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE,
         route_decision: Mapping[str, Any] | None = None,
         thinking_policy: str | None = None,
+        mtp_dispatch: _MTPDispatch | None = None,
         error_extra: Mapping[str, Any] | None = None,
     ) -> AsyncIterator[GenerationStreamChunk]:
         """Yield generated stream chunks through a per-request queue owned by the batcher."""
@@ -3955,6 +3977,7 @@ class _GenerationBatcher:
             prompts=prompt_tuple,
             sampling=sampling,
             stream_queue=queue,
+            mtp_dispatch=mtp_dispatch,
             route=str(route),
             route_decision=(
                 None if route_decision is None else deepcopy(dict(route_decision))
@@ -4464,6 +4487,7 @@ class _GenerationBatcher:
                             outputs=list(item_outputs),
                             scheduler_token_chunks=scheduler_token_chunks,
                             backend_groups=batch_result.backend_groups,
+                            mtp_dispatch=batch_result.mtp_dispatch,
                             generation_shape=_queue_generation_shape(
                                 route=route,
                                 route_cap=route_cap,
@@ -4498,6 +4522,7 @@ class _GenerationBatcher:
         thinking_policy: str | None = None,
     ) -> _QueuedBatchResult:
         engine = self._engine_factory()
+        mtp_dispatch = None
         # _run_group resolves availability before dispatch and preserves the
         # request's explicit/automatic intent in the response route decision.
         if str(route) == _SPECULATIVE_MTP_BATCH_ROUTE:
@@ -4527,6 +4552,8 @@ class _GenerationBatcher:
                 sampling,
                 thinking_policy=thinking_policy,
             )
+            mtp_dispatch = _MTPDispatch()
+            mtp_dispatch.record(thinking_policy, sampling, mtp_sampling)
             try:
                 raw_outputs = await _generate_speculative_mtp_detailed(
                     engine,
@@ -4554,6 +4581,7 @@ class _GenerationBatcher:
             )
         return _QueuedBatchResult(
             outputs=outputs,
+            mtp_dispatch=mtp_dispatch,
             scheduler_token_chunks=_backend_scheduler_token_chunks(engine),
             backend_groups=(
                 _backend_generation_group_shape(
@@ -4575,10 +4603,10 @@ class _GenerationBatcher:
             # decides whether this route serves the request's own budget or its
             # raw-argmax-exact form. Without this the two transports disagreed
             # about a hint request's enforcement.
-            sampling = _mtp_dispatch_sampling(
-                sampling,
-                thinking_policy=item.thinking_policy,
-            )
+            original = sampling
+            sampling = _mtp_dispatch_sampling(original, thinking_policy=item.thinking_policy)
+            if item.mtp_dispatch is not None:
+                item.mtp_dispatch.record(item.thinking_policy, original, sampling)
         try:
             async for chunk in _stream_engine_text(
                 self._engine_factory() if engine is None else engine,
@@ -6687,6 +6715,7 @@ def create_app(
     ) -> _GeneratedBatch:
         info_started_at = time.perf_counter()
         generation_shape: dict[str, Any] | None = None
+        mtp_dispatch = None
         try:
             _validate_generation_request(
                 config,
@@ -6822,6 +6851,7 @@ def create_app(
                     raw_outputs = queued_result.outputs
                     scheduler_token_chunks = queued_result.scheduler_token_chunks
                     generation_shape = queued_result.generation_shape
+                    mtp_dispatch = queued_result.mtp_dispatch
                 else:
                     raw_outputs = queued_result
                     scheduler_token_chunks = None
@@ -6890,6 +6920,7 @@ def create_app(
             prepared_prompts=tuple(prompts),
             scheduler_token_chunks=scheduler_token_chunks,
             generation_shape=generation_shape,
+            mtp_dispatch=mtp_dispatch,
         )
         app.state.hipengine_server_metrics.record_success(batch.usage)
         if config.info:
@@ -7090,12 +7121,14 @@ def create_app(
                     engine=engine,
                 )
             token_accounting = _stream_token_accounting(engine) if include_hipengine else None
+            mtp_dispatch = _MTPDispatch()
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
+                    mtp_dispatch=mtp_dispatch,
                     thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
@@ -7453,7 +7486,7 @@ def create_app(
                 generation_route,
                 backend_detail,
                 route_decision=generation_route_decision,
-                thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+                mtp_dispatch=mtp_dispatch,
             ),
             stream_started_at=stream_started_at,
             routing=routing_metadata,
@@ -8481,13 +8514,7 @@ def create_app(
                 if batch.generation_shape is None
                 else batch.generation_shape.get("route_decision")
             ),
-            thinking_policy=(
-                _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
-                if batch.generation_shape is not None
-                and batch.generation_shape.get("route")
-                == _SPECULATIVE_MTP_BATCH_ROUTE
-                else None
-            ),
+            mtp_dispatch=batch.mtp_dispatch,
         )
         await _maybe_write_agentic_result_replay_artifact(
             config,
@@ -8513,7 +8540,7 @@ def create_app(
                     choices,
                     details=batch.details,
                     generation_shape=batch.generation_shape,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+                    mtp_dispatch=batch.mtp_dispatch,
                     usage=batch.usage if _stream_include_usage(request) else None,
                     token_accounting=token_accounting,
                     include_hipengine=include_hipengine,
@@ -9075,13 +9102,7 @@ def create_app(
                     if batch.generation_shape is None
                     else batch.generation_shape.get("route_decision")
                 ),
-                thinking_policy=(
-                    _request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app))
-                    if batch.generation_shape is not None
-                    and batch.generation_shape.get("route")
-                    == _SPECULATIVE_MTP_BATCH_ROUTE
-                    else None
-                ),
+                mtp_dispatch=batch.mtp_dispatch,
             )
             reasoning_metadata = _reasoning_control_metadata(prepared_prompt.thinking)
             if reasoning_metadata is not None:
@@ -9548,7 +9569,7 @@ def create_app(
                     (batch.generation_shape or {}).get("route", _SPECULATIVE_MTP_DEFAULT_ROUTE),
                     detail,
                     route_decision=(batch.generation_shape or {}).get("route_decision"),
-                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+                    mtp_dispatch=batch.mtp_dispatch,
                 )
                 for payload in (withheld_scheduler_tool_chunks, withheld_scheduler_logprob_chunks):
                     if payload is not None:
@@ -10004,12 +10025,14 @@ def create_app(
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
             )
+            mtp_dispatch = _MTPDispatch()
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
                 generation_batcher.stream(
                     (generation_prompt,),
                     sampling,
+                    mtp_dispatch=mtp_dispatch,
                     thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
@@ -10590,7 +10613,7 @@ def create_app(
                         generation_route,
                         backend_detail,
                         route_decision=generation_route_decision,
-                        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+                        mtp_dispatch=mtp_dispatch,
                     ),
                     reasoning_metadata,
                 ),
@@ -10620,11 +10643,7 @@ def create_app(
                         generation_route,
                         backend_detail,
                         route_decision=generation_route_decision,
-                        thinking_policy=_request_speculative_mtp_thinking(
-                            config,
-                            request,
-                            engine=_loaded_engine(app),
-                        ),
+                        mtp_dispatch=mtp_dispatch,
                     ),
                     reasoning_metadata,
                 ),
@@ -17939,7 +17958,7 @@ def _mtp_response_summary(
     details: Sequence[GenerationOutput] | None,
     *,
     route_decision: Mapping[str, Any] | None = None,
-    thinking_policy: str | None = None,
+    mtp_dispatch: _MTPDispatch | None = None,
 ) -> dict[str, Any]:
     """Compact per-request effective MTP state for the hipengine extension.
 
@@ -18215,12 +18234,9 @@ def _mtp_response_summary(
                 if backend_k0_fallback or resident_dynamic_mtp
                 else "decision_reason"
             ] = str(decision_reason)
-    if used and thinking_policy is not None:
-        policy = str(thinking_policy)
-        summary["thinking_policy"] = policy
-        summary["thinking_controls"] = (
-            "prompt_hint_only" if policy == "hint" else "hard_controls_preserved"
-        )
+    if used and mtp_dispatch is not None and mtp_dispatch.policy is not None:
+        summary["thinking_policy"] = mtp_dispatch.policy
+        summary["thinking_controls"] = mtp_dispatch.controls
     return summary
 
 
@@ -18229,7 +18245,7 @@ def _stream_speculative_mtp_metadata(
     detail: GenerationOutput | None,
     *,
     route_decision: Mapping[str, Any] | None,
-    thinking_policy: str,
+    mtp_dispatch: _MTPDispatch | None,
 ) -> dict[str, Any]:
     if str(route) == _SPECULATIVE_MTP_DEFAULT_ROUTE and route_decision is None:
         return {}
@@ -18242,7 +18258,7 @@ def _stream_speculative_mtp_metadata(
             route,
             None if detail is None else (detail,),
             route_decision=route_decision,
-            thinking_policy=thinking_policy,
+            mtp_dispatch=mtp_dispatch,
         ),
     }
 
@@ -18767,7 +18783,7 @@ def _completion_stream(
     *,
     details: Sequence[GenerationOutput] | None = None,
     generation_shape: Mapping[str, Any] | None = None,
-    thinking_policy: str = "hard",
+    mtp_dispatch: _MTPDispatch | None = None,
     usage: Mapping[str, int] | None = None,
     token_accounting: StreamTokenAccounting | None = None,
     include_hipengine: bool = False,
@@ -18873,7 +18889,7 @@ def _completion_stream(
                 (generation_shape or {}).get("route", _SPECULATIVE_MTP_DEFAULT_ROUTE),
                 details_by_index.get(int(choice["index"])),
                 route_decision=(generation_shape or {}).get("route_decision"),
-                thinking_policy=thinking_policy,
+                mtp_dispatch=mtp_dispatch,
             ),
             stream_started_at=stream_started_at,
             routing=routing,

@@ -347,12 +347,21 @@ what an MTP request does with its budget:
   cost, so auto keeps hint there.
 - **hint**: keep the reasoning hints in the rendered prompt and relax
   host-sampler enforcement so the request stays raw-greedy-compatible.
-  Reasoning can then run until `max_tokens`. Responses report
-  `thinking_controls="prompt_hint_only"`.
+  Reasoning can then run until `max_tokens`.
 - **hard**: keep full host-sampler enforcement. A provider that verifies the
   budget serves it on MTP; elsewhere automatic selection uses AR and explicit
-  MTP returns a named capability error. Responses report
-  `thinking_controls="hard_controls_preserved"`.
+  MTP returns a named capability error.
+
+For MTP requests, `thinking_policy` names the resolved policy. In buffered
+responses and terminal stream metadata, `thinking_controls` reports what
+happened to the sampler budget at dispatch:
+
+- `not_applicable`: no active budget entered dispatch.
+- `prompt_hint_only`: dispatch removed the active budget.
+- `hard_controls_preserved`: the budget remained active, even under `hint`.
+  This does not mean the cap fired. Check `finish_details.forced_close` for that.
+
+Clients that previously accepted only two values must also accept `not_applicable`.
 
 A request with JSON-object close forcing keeps its budget under every policy:
 the budget's phase tracker is what keeps the forced JSON out of an open

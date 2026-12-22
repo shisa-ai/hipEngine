@@ -199,7 +199,7 @@ def test_explicit_mtp_streaming_uses_committed_speculative_chunks(endpoint: str)
         },
         "first_fallback_position": None,
         "thinking_policy": "hint",
-        "thinking_controls": "prompt_hint_only",
+        "thinking_controls": "not_applicable",
     }
 
 

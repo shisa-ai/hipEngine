@@ -138,6 +138,9 @@ def _mtp_contract(body: dict[str, Any], *, used: bool) -> bool:
             and "accepted_prediction_tokens" in details
             and "rejected_prediction_tokens" in details
             and extension.get("thinking_policy") in {"hint", "hard"}
+            and extension.get("thinking_controls") in {
+                "not_applicable", "prompt_hint_only", "hard_controls_preserved",
+            }
         ):
             return False
         # ``used`` is not proof of coverage: every emitted token must reconcile
@@ -292,7 +295,8 @@ def _run_server(
                 "ar_ids": _generated_ids(ar_completion),
                 "mtp_ids": _generated_ids(mtp_completion),
                 "ar_contract": _mtp_contract(ar_completion, used=False),
-                "mtp_contract": _mtp_contract(mtp_completion, used=True),
+                "mtp_contract": _mtp_contract(mtp_completion, used=True)
+                and mtp_completion["hipengine"]["speculative_mtp"]["thinking_controls"] == "not_applicable",
                 "auto_reason": ar_completion["hipengine"]["speculative_mtp"].get(
                     "decision_reason"
                 ),

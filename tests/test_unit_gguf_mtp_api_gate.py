@@ -27,6 +27,7 @@ def _mtp_body(
                 "used": True,
                 "effective_route": "speculative_mtp",
                 "thinking_policy": "hint",
+                "thinking_controls": "not_applicable",
                 "mtp_output_tokens": mtp_output_tokens,
                 "ar_output_tokens": ar_output_tokens,
                 "draft_cycles": draft_cycles,
@@ -59,6 +60,16 @@ def test_mtp_contract_distinguishes_direct_usage_fields() -> None:
     assert _mtp_contract(mtp, used=True) is True
     assert _mtp_contract(ar, used=False) is True
     assert _mtp_contract(ar, used=True) is False
+
+
+def test_mtp_contract_requires_effective_controls() -> None:
+    body = _mtp_body()
+    extension = body["hipengine"]["speculative_mtp"]
+    for controls in ("not_applicable", "prompt_hint_only", "hard_controls_preserved"):
+        extension["thinking_controls"] = controls
+        assert _mtp_contract(body, used=True)
+    del extension["thinking_controls"]
+    assert not _mtp_contract(body, used=True)
 
 
 def test_mtp_contract_requires_the_output_split_to_reconcile() -> None:
