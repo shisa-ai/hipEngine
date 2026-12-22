@@ -52,6 +52,44 @@ def test_packed_sampler_uses_each_request_span_seed_and_step():
     assert all(row.full_vocab_logits_d2h is False for row in rows)
 
 
+@pytest.mark.parametrize('budget,forced,expected', [
+    (12, (), [1, 2]),
+    (2, (), [1, 2]),  # Only the closing brace fits.
+    (3, (), [1, 3]),  # Whitespace still fits before the brace.
+    (12, (3, 1), [3, 0]),  # Rejected draft: the second slot is unused.
+])
+def test_packed_host_selection_masks_invalid_json_and_advances_draft_text(monkeypatch, budget, forced, expected):
+    import ctypes
+    import numpy as np
+    from hipengine.generation import qwen35_gguf_mtp2 as module
+
+    texts = ['invalid', '{"x":7', '}', ' ']
+    tokenizer = SimpleNamespace(decode=lambda ids: texts[ids[0]], encode=lambda text: [2])
+    adapter = Qwen35GGUFMTP2Adapter.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.generator = SimpleNamespace(tokenizer=tokenizer)
+    params = SamplingParams(max_tokens=budget, temperature=0, json_object_close_forcing=True)
+    state = RowSamplingState(seed=7, json_object_close_forcing=True, forced_tokens_pending=forced)
+    row = SimpleNamespace(request_id=9, native_sampled=True, native_sampler=False,
+                          sampling_request=params, sampling_state=state, slot=SimpleNamespace(generated_ids=[]))
+    logits = np.array([[9, 8, 0, 1], [9, 8, 7, 10 if budget <= 3 else 1]], dtype=np.float32)
+    tokens = np.array([3, 1], dtype=np.int64)
+    selected = np.full(2, -1, dtype=np.int32)
+    owner = SimpleNamespace(runner=SimpleNamespace(vocab_size=4), runtime=None,
+                            _verify_logits_buf=SimpleNamespace(ptr=logits.ctypes.data, nbytes=logits.nbytes))
+    result = SimpleNamespace(request_id=9, transaction_id=7, row_start=0, start_position=0, rows=2,
+                             input_token_ids=SimpleNamespace(ptr=tokens.ctypes.data),
+                             target_top1=SimpleNamespace(ptr=selected.ctypes.data))
+    monkeypatch.setattr(module, 'copy_device_to_host',
+                        lambda dst, src, runtime: ctypes.memmove(dst, src.ptr, src.nbytes))
+    monkeypatch.setattr(module, 'copy_host_array_to_device',
+                        lambda dst, src, size, runtime: ctypes.memmove(dst.ptr, src.ctypes.data, size))
+    adapter._sample_packed_target_rows(owner, [result], [row], transaction_id=7)
+    assert selected.tolist() == expected
+    assert state.forced_tokens == forced
+    assert state.generated_tokens == []
+    assert state.accepts_token_text('{') and not state.accepts_token_text('}')
+
+
 def test_packed_sampler_validates_all_identities_before_launch():
     adapter = Qwen35GGUFMTP2Adapter.__new__(Qwen35GGUFMTP2Adapter)
     adapter._packed_native_sampler = lambda *args: pytest.fail("launched before validation")
@@ -79,6 +117,28 @@ def test_batched_commit_advances_only_its_sampler_history():
     )
     assert tuple(row.sampling_state.generated_tokens) == (2, 3, 4)
     assert row.sampling_state.step_index == 3
+
+
+def test_packed_commit_consumes_the_close_it_publishes():
+    from hipengine.generation import GenerationRequest
+    from hipengine.generation.qwen35_gguf import _GGUFResidentLoopRow
+    from hipengine.generation.sampling import thinking_budget_state_from_params
+
+    params = GenerationRequest(prompts=('p',), max_tokens=8, temperature=0, top_p=1, ignore_eos=False,
+                               thinking_close_token_ids=(9,), thinking_hard_token_cap=1)
+    row = _GGUFResidentLoopRow(
+        request_id=9, batch_id=1, row_index=0, prompt_ids=(5,), request=params,
+        native_greedy=False, native_sampled=True, native_sampler=False, submitted_at=0,
+    )
+    row.sampling_state = RowSamplingState(seed=17, thinking_budget=thinking_budget_state_from_params(params))
+    row.sampling_state.observe(2)
+    row.sampling_state.prepare_for_selection()
+    assert row.sampling_state.peek_forced_token() == 9
+    row.slot = SimpleNamespace(generated_ids=[2], native_decode_steps=0)
+    _commit_eager_cycle_row(row, visible=(9, 4), accepted=1, candidate_count=3,
+                            plan_reason='speculative_qualified', target_position=4)
+    assert not row.sampling_state.has_forced_tokens
+    assert row.sampling_state.thinking_budget.phase == 'answer'
 
 
 def test_packed_verifier_requires_logits_when_any_job_samples():

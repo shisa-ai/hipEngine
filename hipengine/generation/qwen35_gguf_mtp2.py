@@ -418,6 +418,7 @@ def _commit_eager_cycle_row(
     plan_reason: Any | None,
     target_position: int,
     eos_token_id: int | None = None,
+    tokenizer: Any | None = None,
 ) -> bool:
     """Commit one eager cycle's visible tokens and attribute their execution mode.
 
@@ -433,8 +434,12 @@ def _commit_eager_cycle_row(
     committed_position = len(row.slot.generated_ids)
     sampling_state = getattr(row, "sampling_state", None)
     if sampling_state is not None:
-        for token in tokens:
-            sampling_state.observe(token)
+        observer = None
+        if sampling_state.has_token_text_constraint:
+            _, observer = _packed_constraint_callbacks(row, tokenizer, drafted=False)
+        observe_published_tokens(
+            sampling_state, tokens, forced_positions=None, observe_text=observer,
+        )
     row.slot.generated_ids.extend(tokens)
     row.slot.prev_token = int(tokens[-1])
     row.slot.seq_position = int(target_position)
@@ -796,6 +801,24 @@ def _constraint_text_observer(
         )
 
     return observe_text
+
+
+def _packed_constraint_callbacks(row, tokenizer, *, drafted: bool):
+    """Use the same request-local text and remaining budget for verify and commit."""
+    if tokenizer is None:
+        raise RuntimeError("packed text constraints require a tokenizer")
+    params = row.sampling_request
+
+    def decode(token):
+        return tokenizer.decode([int(token)])
+
+    return decode, _constraint_text_observer(
+        params, token_text_for_id=decode, encode_text=tokenizer.encode,
+        # The prefix walk reports the child's one-based depth; commit
+        # reports the published token's zero-based index.
+        remaining_decode=int(params.max_tokens) - len(row.slot.generated_ids) + int(drafted),
+        drafted=drafted,
+    )
 
 
 class Qwen35GGUFMTP2Adapter:
@@ -5198,9 +5221,9 @@ class Qwen35GGUFMTP2Adapter:
                 candidate_rows=tuple(range(1, result.rows)),
                 draft_depths=tuple(range(result.rows)), active_mask=(True,) * result.rows,
             )
-            prefixes = row_prefix_states(local, {row.request_id: state})
             selected = []
             if row.native_sampler:
+                prefixes = row_prefix_states(local, {row.request_id: state})
                 workspace = owner._native_sampler()
                 for index, prefix in enumerate(prefixes):
                     selected.append(workspace.sample(ptr + index * vocab * 4, params, prefix).token_id)
@@ -5212,10 +5235,21 @@ class Qwen35GGUFMTP2Adapter:
                 host_logits = np.empty((result.rows, vocab), dtype=np.float32)
                 copy_device_to_host(host_array_ptr(host_logits), DeviceBuffer(
                     ptr, host_logits.nbytes), runtime=owner.runtime)
+                decode = observer = None
+                if state.has_token_text_constraint:
+                    decode, observer = _packed_constraint_callbacks(row, self.generator.tokenizer, drafted=True)
+                prefixes = row_prefix_states(local, {row.request_id: state}, observe_text=observer)
                 for index, prefix in enumerate(prefixes):
+                    if index and selected[-1] != tokens[index]:
+                        # The chain ends at the first mismatch. Never sample a
+                        # rejected prefix or validate its pending forced tokens.
+                        selected.extend([0] * (result.rows - index))
+                        break
                     for _ in range(index):
                         prefix.random_unit()
-                    selected.append(select_token(host_logits[index], params, prefix).token_id)
+                    selected.append(select_token(
+                        host_logits[index], params, prefix, token_text_for_id=decode,
+                    ).token_id)
                 row.full_vocab_logits_d2h = True
                 row.logits_d2h_bytes = host_logits.nbytes
             selected = np.asarray(selected, dtype=np.int32)
@@ -5777,6 +5811,7 @@ class Qwen35GGUFMTP2Adapter:
                 plan_reason=plan.reasons[plan.request_ids.index(request_id)],
                 target_position=int(target.position),
                 eos_token_id=_row_eos_token_id(row, getattr(self.generator, "tokenizer", None)),
+                tokenizer=getattr(self.generator, "tokenizer", None),
             )
             if self._sampled_route_request(request_id) and not row.native_sampler:
                 for _ in visible:

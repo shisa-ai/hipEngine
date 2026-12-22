@@ -545,6 +545,22 @@ def test_a_row_text_is_observed_so_the_next_row_is_masked_by_it():
     assert state.generated_tokens == [1]
 
 
+def test_impossible_json_child_is_not_sampled_after_parent_rejection():
+    params = _params(json_object_close_forcing=True, temperature=0.)
+    texts = {0: '7', 1: '{', 2: '}', 3: ' '}
+    state = RowSamplingState(seed=7, json_object_close_forcing=True)
+    state.observe(1)
+    state.observe_selected_token_text('{', remaining_tokens=11, encode_text=lambda text: [2])
+    # The structural tracker accepts '{7' but the strict parser cannot extend it.
+    summary = sampled_accept_summary(
+        _chain_batch((0,)), np.array([[9., 8., 7., 1.]] * 2), {5: state},
+        params_for=lambda rid: params, draws=lambda: .5, token_text_for_id=texts.__getitem__,
+        observe_text=_text_observer(params, texts, drafted=True),
+    )
+    assert summary.accepted_counts == (0,)
+    assert summary.next_tokens == (2,)
+
+
 def test_a_draft_that_violates_the_constraint_is_marked_invalid_not_fatal():
     """The walk advances rows by drafted tokens, and a draft may be invalid.
 
