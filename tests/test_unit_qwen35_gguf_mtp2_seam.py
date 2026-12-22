@@ -3080,12 +3080,14 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
         ("device", False),
         ("wrapped_device", False),
         ("grouped_device", False),
+        ("hipblaslt", False),
         ("sync_failed", False),
     ],
 )
 def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure, retired) -> None:
     """A failed rebuild ends its own rows; shared-state faults stay fatal."""
     from hipengine.core.hip import HipError
+    from hipengine.core.hipblaslt import HipblasLtError
 
     synced = []
 
@@ -3123,6 +3125,8 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
                 raise RuntimeError("prefill failed")
         if failure == "grouped_device":
             raise ExceptionGroup("prefill failed", [HipError(719, "launch failure")])
+        if failure == "hipblaslt":
+            raise HipblasLtError(6, "hipblasLtMatmul")
         if failure == "wrapped_ownership":
             raise RuntimeError("prefill failed") from mtp2_module.TargetReplayOwnershipError("x")
         if failure in {"error", "unattested", "sync_failed"}:

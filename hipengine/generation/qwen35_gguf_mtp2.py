@@ -13,6 +13,7 @@ import numpy as np
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipError, HipMemcpyKind
+from hipengine.core.hipblaslt import HipblasLtError
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -427,9 +428,9 @@ def _error_chain(error: BaseException) -> Iterator[BaseException]:
 
 
 def _has_device_fault(error: BaseException) -> bool:
-    """Whether a failure involves a HIP fault or a non-recoverable interrupt."""
+    """Whether a failure involves a device fault or a non-recoverable interrupt."""
     return any(
-        not isinstance(item, Exception) or isinstance(item, HipError)
+        not isinstance(item, Exception) or isinstance(item, (HipError, HipblasLtError))
         for item in _error_chain(error)
     )
 
