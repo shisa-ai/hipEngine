@@ -3075,8 +3075,12 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
         ("refused", True),
         ("unattested", False),
         ("ownership", False),
+        ("wrapped_ownership", False),
+        ("foreign_lease", False),
         ("device", False),
         ("wrapped_device", False),
+        ("grouped_device", False),
+        ("sync_failed", False),
     ],
 )
 def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure, retired) -> None:
@@ -3084,9 +3088,15 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
     from hipengine.core.hip import HipError
 
     synced = []
+
+    def synchronize():
+        synced.append(True)
+        if failure == "sync_failed":
+            raise HipError(719, "unspecified launch failure")
+
     session = SimpleNamespace(
         position=5, reset=lambda: None,
-        runtime=SimpleNamespace(device_synchronize=lambda: synced.append(True)),
+        runtime=SimpleNamespace(device_synchronize=synchronize),
     )
     row = SimpleNamespace(
         request_id=7,
@@ -3111,7 +3121,11 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
                 raise HipError(719, "unspecified launch failure")
             except HipError:
                 raise RuntimeError("prefill failed")
-        if failure in {"error", "unattested"}:
+        if failure == "grouped_device":
+            raise ExceptionGroup("prefill failed", [HipError(719, "launch failure")])
+        if failure == "wrapped_ownership":
+            raise RuntimeError("prefill failed") from mtp2_module.TargetReplayOwnershipError("x")
+        if failure in {"error", "unattested", "sync_failed"}:
             raise ValueError("prefill failed")
         return (SimpleNamespace(token_id=102),) * (1 + (failure == "row_count"))
 
@@ -3125,6 +3139,10 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
         session.device_kv_allocation = object()
         row.kv_allocation = object()
         runner._kv_pool = object()
+    if failure == "foreign_lease":
+        # The page is live, but the pool leased it to another request.
+        session.device_kv_allocation = row.kv_allocation = SimpleNamespace(block_ids=(0,))
+        runner._kv_pool = SimpleNamespace(allocations={8: object()}, refcount=lambda block: 1)
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
     adapter.owner = runner
     runner._resolved_mtp2_adapter = lambda: adapter
@@ -3146,9 +3164,43 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
         assert contained.request_ids == (7,) and contained.mutation == "partial"
         assert category == "postcommit_rebuild_failed"
         assert synced == [True]
+        assert "target rebuild failed: " in contained.reason
+    elif failure == "sync_failed":
+        assert contained is None and synced == [True]
     else:
         assert contained is None and error.retire_ids == ()
         assert category == "postcommit_failure_fatal"
+
+
+@pytest.mark.parametrize("fault", [None, "context", "rollback"])
+def test_rollback_failure_does_not_hide_an_uncertain_target_commit(fault) -> None:
+    """The host cursor still looks canonical, but the device state moved."""
+    from hipengine.core.hip import HipError
+
+    row = SimpleNamespace(
+        slot=SimpleNamespace(seq_position=9),
+        lease=SimpleNamespace(session=SimpleNamespace(position=9)),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    rebuilds = []
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = SimpleNamespace(
+        _row=lambda request_id: row,
+        restore_speculative_target_rows=lambda plan: rebuilds.append(plan) or True,
+    )
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+    commit = _PhysicalTargetCommitError("commit failed")
+    commit.target_ids = (7,)
+    if fault == "context":
+        commit.__context__ = HipError(719, "launch failure")
+    error = (HipError(719, "free failed") if fault == "rollback"
+             else RuntimeError("provider release failed"))
+    error.__context__ = commit
+
+    assert adapter.recover_cycle_failure(plan, error) is (fault is None)
+    assert rebuilds == ([plan] if fault is None else [])
+    assert adapter.containment_evidence(plan, error) is None
 
 
 _RECOVERY_PAGE_TOKENS = 256

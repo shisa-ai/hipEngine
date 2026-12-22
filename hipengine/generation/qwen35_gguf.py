@@ -10091,6 +10091,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
                 "SPECDEC2 target replay lost its KV lease"
             )
+        # A live refcount only shows that someone holds the page.
+        if self._kv_pool.allocations.get(int(row.request_id)) is not allocation:
+            raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(
+                "SPECDEC2 target replay lease is not the pool's allocation"
+            )
         blocks = allocation.block_ids
         if len(tokens) > len(blocks) * 256:
             raise _qwen35_gguf_mtp2_module.TargetReplayOwnershipError(

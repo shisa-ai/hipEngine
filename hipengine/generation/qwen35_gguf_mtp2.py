@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 import os
 import sys
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -402,24 +402,44 @@ class _PhysicalTargetCommitError(RuntimeError):
 
     target_ids: tuple[int, ...] = ()
     retire_ids: tuple[int, ...] = ()
+    rebuild_failure: str | None = None
 
-    def permits_replay(self) -> bool:
-        return self.__cause__ is None or not _has_device_fault(self.__cause__)
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.rebuild_failure is None:
+            return message
+        return f"{message}; target rebuild failed: {self.rebuild_failure}"
 
 
-def _has_device_fault(error: BaseException) -> bool:
-    """Whether a failure involves a HIP fault or a non-recoverable interrupt."""
+def _error_chain(error: BaseException) -> Iterator[BaseException]:
+    """Walk every cause, context and group member of a failure once."""
     pending: list[BaseException | None] = [error]
     seen: set[int] = set()
     while pending:
         current = pending.pop()
         if current is None or id(current) in seen:
             continue
-        if not isinstance(current, Exception) or isinstance(current, HipError):
-            return True
         seen.add(id(current))
+        yield current
         pending.extend((current.__cause__, current.__context__))
-    return False
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+
+
+def _has_device_fault(error: BaseException) -> bool:
+    """Whether a failure involves a HIP fault or a non-recoverable interrupt."""
+    return any(
+        not isinstance(item, Exception) or isinstance(item, HipError)
+        for item in _error_chain(error)
+    )
+
+
+def _physical_commit_failure(error: BaseException) -> _PhysicalTargetCommitError | None:
+    """Find an uncertain target commit, even behind a later rollback failure."""
+    return next(
+        (item for item in _error_chain(error) if isinstance(item, _PhysicalTargetCommitError)),
+        None,
+    )
 
 
 class SharedPrefixReplayUnavailable(RuntimeError):
@@ -6464,32 +6484,41 @@ class Qwen35GGUFMTP2Adapter:
         )
         if not rows:
             return False
-        if isinstance(error, _PhysicalTargetCommitError):
+        # Rollback runs first and can fail too. Its error must not hide a commit
+        # that already moved the target: the cursors alone still look canonical.
+        physical = _physical_commit_failure(error)
+        if physical is not None:
+            if physical is not error:
+                reason = f"{reason}; commit={type(physical).__name__}:{physical}"
             rebuild = getattr(
                 self.owner,
                 "restore_speculative_target_rows",
                 None,
             )
             category = "postcommit_rebuild_failed"
-            retirable = error.permits_replay()
+            retirable = not _has_device_fault(error)
             restored = False
             if retirable:
                 try:
                     restored = callable(rebuild) and bool(rebuild(plan))
-                except SharedPrefixReplayUnavailable:
-                    category = "shared_prefix_replay_unavailable"
+                    if not restored:
+                        physical.rebuild_failure = "target replay was refused"
                 except Exception as rebuild_error:
-                    reason = f"{reason}; rebuild={type(rebuild_error).__name__}:{rebuild_error}"
+                    if isinstance(rebuild_error, SharedPrefixReplayUnavailable):
+                        category = "shared_prefix_replay_unavailable"
+                    physical.rebuild_failure = f"{type(rebuild_error).__name__}: {rebuild_error}"
                     # Device faults and broken page ownership can affect peers.
-                    retirable = not (
-                        isinstance(rebuild_error, TargetReplayOwnershipError)
-                        or _has_device_fault(rebuild_error)
+                    retirable = not _has_device_fault(rebuild_error) and not any(
+                        isinstance(item, TargetReplayOwnershipError)
+                        for item in _error_chain(rebuild_error)
                     )
             if not restored:
+                if physical.rebuild_failure is not None:
+                    reason = f"{reason}; rebuild={physical.rebuild_failure}"
                 # Only the physical executor can attest to the target group.
                 # The runner must still prove device completion before retirement.
-                if retirable and error.target_ids == tuple(plan.speculative_request_ids):
-                    error.retire_ids = error.target_ids
+                if retirable and physical.target_ids == tuple(plan.speculative_request_ids):
+                    physical.retire_ids = physical.target_ids
                 else:
                     category = "postcommit_failure_fatal"
                 for row in rows:
@@ -6557,9 +6586,10 @@ class Qwen35GGUFMTP2Adapter:
         Canonical rows are recovery's responsibility.
         """
 
-        if isinstance(error, _PhysicalTargetCommitError):
-            if error.retire_ids and error.retire_ids == tuple(plan.speculative_request_ids):
-                return "partial", error.retire_ids
+        physical = _physical_commit_failure(error)
+        if physical is not None:
+            if physical.retire_ids and physical.retire_ids == tuple(plan.speculative_request_ids):
+                return "partial", physical.retire_ids
             return None
         committed = self._committed_request_ids(plan)
         retirable: list[int] = []
