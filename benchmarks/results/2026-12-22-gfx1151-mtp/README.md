@@ -34,7 +34,7 @@ Displayed medians, not paired speedups.
 
 ## Other cells
 
-- [NemoChonk adaptive MTP](../2026-12-21-nemochonk-gfx1151/README.md) uses the existing 24-token median, not a 512-input release request. [PARO](../2026-12-20-gfx1151-paro-mtp/README.md) uses the existing 18-prompt streaming result.
+- [NemoChonk adaptive MTP](../2026-12-22-gfx1151-nemochonk-bench.json) uses the 24-token median (63.25 tok/s), not a 512-input release request. [PARO](../2026-12-20-gfx1151-paro-mtp/README.md) uses the existing 18-prompt streaming result.
 - Qwen3.6-35B-A3B `UD-Q4_K_M` uses the explicit NextN MTP file and the release workload; the plain generation columns use a different file without NextN tensors. The [July UD result](../2026-07-19-gfx1151-llama-compat-native-cycle-transfer.json) used `llama-compat` arithmetic and matches the SHA-256 of [Unsloth’s MTP GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/blob/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf). The ordinary and MTP repositories use the same filename for different weights.
 - Laguna requires the matching safetensors drafter, not the available GGUF. Its [July DFlash timings](../2026-07-23-gfx1151-laguna-dflash-category-economics-post-prefill.json) remain historical. A dash does not necessarily mean that drafting is unsupported.
 

@@ -22,11 +22,12 @@ Prefill includes the first output. Rates are medians over four categories,
 one warmup and three measurements each. See [whole-call times](results/2026-12-22-gfx1151-release/rates.json)
 for latency and [With MTP](results/2026-12-22-gfx1151-mtp/README.md) for draft models and timing windows.
 
-[PARO MTP on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
-used a separate streaming test. With two candidates, pooled decode rose from
-67.71 to 70.68 tok/s and whole-call throughput from 64.88 to 66.27 tok/s.
-Median time to first token rose from 96 to 131 ms. The earlier comparisons below keep their original
-hosts and protocols. They are not controlled comparisons with this release.
+The separate [PARO MTP streaming result on the same 18 prompts as October](results/2026-12-20-gfx1151-paro-mtp/README.md)
+was measured on 2026-12-20 and was not refreshed here. With two candidates,
+pooled decode rose from 67.71 to 70.68 tok/s and whole-call throughput from
+64.88 to 66.27 tok/s. Median time to first token rose from 96 to 131 ms. The
+earlier comparisons below keep their original hosts and protocols. They are not
+controlled comparisons with this release.
 
 The [NemoChonk 24-token prefill/MTP bench](results/2026-12-22-gfx1151-nemochonk-bench.json)
 at `584b2081b` measured 1776.7 / 2553.6 / 2638.2 tok/s prefill at 512 / 4096 /
