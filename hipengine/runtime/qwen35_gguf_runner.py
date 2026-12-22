@@ -14,7 +14,7 @@ import os
 import threading
 from copy import copy
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -5261,6 +5261,9 @@ class Qwen35GGUFFullStackRunner:
         verify_f32_post_norm: bool | None = None,
         route_sink: list[str] | None = None,
         consumed_rows: tuple[int, ...] | None = None,
+        attention_spans: object | None = None,
+        force_native_attention: bool = False,
+        lora_delta=None,
     ) -> bool:
         assert self.weights is not None
         layer = self.weights.layer(layer_id)
@@ -5313,6 +5316,9 @@ class Qwen35GGUFFullStackRunner:
             gpu_stage_recorder=gpu_stage_recorder,
             route_sink=route_sink,
             consumed_rows=consumed_rows,
+            attention_spans=attention_spans,
+            force_native_attention=force_native_attention,
+            lora_delta=lora_delta,
         )
         if consumed_rows is None:
             ffn_runs: tuple[tuple[int, int], ...] = ((0, int(rows)),)
@@ -7879,6 +7885,7 @@ class Qwen35GGUFFullStackRunner:
         prefix_snapshot_target: object | None = None,
         prefix_snapshot_row: int | None = None,
         output_required: bool = True,
+        lora_delta=None,
     ) -> None:
         assert self.weights is not None
         if rows <= 0:
@@ -8589,6 +8596,27 @@ class Qwen35GGUFFullStackRunner:
             )
             if gpu_stage_recorder is not None:
                 gpu_stage_recorder.mark(f"{stage_prefix}_ssm_out")
+            if lora_delta is not None:
+                if ssm_out_activation_dtype == GGUF_ACTIVATION_BF16:
+                    lora_input_ptr = ssm_out_input_ptr
+                else:
+                    f32_to_bf16(
+                        scratch.recurrent_out.ptr,
+                        scratch.recurrent_bf16.ptr,
+                        rows * cfg.ssm_inner_size,
+                        stream=stream,
+                        library=cast_library,
+                        runtime=runtime,
+                    )
+                    lora_input_ptr = scratch.recurrent_bf16.ptr
+                lora_delta(
+                    layer_id,
+                    lora_input_ptr,
+                    scratch.attn_out.ptr,
+                    rows,
+                    stream=stream,
+                    runtime=runtime,
+                )
             self._run_post_attention_ffn_rows(
                 layer_id,
                 hidden_ptr,
@@ -8798,6 +8826,15 @@ class Qwen35GGUFFullStackRunner:
                 stream=stream,
                 runtime=runtime,
                 q8_t16_rowtile_all=self._q8_t16_rowtile_all_owner_for_rows(rows),
+            )
+        if lora_delta is not None:
+            lora_delta(
+                layer_id,
+                scratch.recurrent_bf16.ptr,
+                scratch.attn_out.ptr,
+                rows,
+                stream=stream,
+                runtime=runtime,
             )
         t_stage = _mark_sync_stage(
             runtime,
@@ -21523,6 +21560,389 @@ class Qwen35GGUFResidentSession:
             return None, None
         return views, context_limit
 
+    def solospec_target_tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return resident target tensor shapes for SoloSpec layout validation."""
+
+        if self.runner is None or self.runner.weights is None:
+            raise RuntimeError("GGUF resident session is closed")
+        return {
+            weight.spec.source.name: tuple(int(dim) for dim in weight.spec.source.shape)
+            for weight in self.runner.weights.weights
+        }
+
+    def load_solospec_lora_state(
+        self,
+        adapter_path: str | Path | None = None,
+        *,
+        verify_hashes: bool = False,
+        max_rows: int = 32,
+        adapter=None,
+    ):
+        """Load a SoloSpec adapter and upload its F32 A/B pairs to device."""
+
+        if self.runner is None or self.runner.weights is None:
+            raise RuntimeError("GGUF resident session is closed")
+        from hipengine.loading.solospec import load_solospec_adapter
+        from hipengine.speculative.solospec import SoloSpecLoRAState
+
+        if adapter is None:
+            if adapter_path is None:
+                raise ValueError("adapter_path or adapter is required")
+            adapter = load_solospec_adapter(adapter_path, verify_hashes=verify_hashes)
+        return SoloSpecLoRAState(
+            adapter,
+            backend=self.backend,
+            target_config=self.runner.weights.config,
+            target_tensor_shapes=self.solospec_target_tensor_shapes(),
+            max_rows=max_rows,
+            runtime=self.runtime or get_hip_runtime(),
+        )
+
+    def draft_block(
+        self,
+        input_token_ids: list[int] | tuple[int, ...],
+        *,
+        bidirectional: bool = True,
+        lora_state: object | None = None,
+        capture_pre_output_norm_hidden: bool = False,
+        capture_lm_head_logits: bool = False,
+        record_stage_timings: bool = False,
+        stream: int = 0,
+    ) -> Qwen35GGUFBlockVerifyResult:
+        """Run one SoloSpec draft block against the frozen target weights.
+
+        With ``bidirectional=True`` every full-attention row attends to the
+        whole draft block plus its prefix; with ``False`` the pass is the
+        ordinary causal target block. Target weights are used unchanged and
+        optional ``lora_state`` adds the SoloSpec adapter deltas on the mapped
+        projections. Committed linear-attention state, position, and hidden
+        seed state are restored before returning, so the next verify pass
+        starts from unchanged committed state. Draft KV rows remain in the
+        cache until that verify pass overwrites them.
+        """
+
+        if self.runner is None or self.runner.weights is None or self.scratch is None:
+            raise RuntimeError("GGUF resident session is closed")
+        if self.kv_storage_dtype != DType.BF16:
+            raise NotImplementedError("SoloSpec draft requires BF16 KV storage")
+        if self.use_expert_sidecar:
+            raise NotImplementedError("SoloSpec draft does not support expert sidecars yet")
+        tokens = [int(token) for token in input_token_ids]
+        rows = len(tokens)
+        if rows <= 0:
+            raise ValueError("draft block requires at least one token")
+        vocab_size = int(self.runner.vocab_size)
+        if any(token < 0 or token >= vocab_size for token in tokens):
+            raise ValueError(f"draft token ids must lie in [0, {vocab_size})")
+        start = int(self._position)
+        end = start + rows
+        if end > int(self.scratch.max_positions):
+            raise ValueError(
+                f"draft block [{start}, {end}) exceeds max_positions {int(self.scratch.max_positions)}"
+            )
+        runtime = self.runtime or get_hip_runtime()
+        self._ensure_bulk_prefill_workspace()
+        if self._bulk_prefill_scratch is None:
+            raise RuntimeError("GGUF resident bulk prefill scratch is closed")
+        if rows > int(self._bulk_prefill_scratch.rows):
+            raise ValueError(
+                f"draft block rows={rows} exceeds bulk prefill capacity "
+                f"{int(self._bulk_prefill_scratch.rows)}"
+            )
+        self._ensure_bulk_prefill_hidden_capacity(
+            rows,
+            runtime=runtime,
+            consumer="SoloSpec draft",
+        )
+        if (
+            self._prefill_token_buf is None
+            or self._prefill_hidden_a is None
+            or self._prefill_hidden_b is None
+        ):
+            raise RuntimeError("GGUF resident draft buffers are closed")
+        self._ensure_verify_block_buffers(rows, runtime=runtime)
+        hidden_seed_buf = self._verify_hidden_seed_buf
+        if hidden_seed_buf is None:
+            raise RuntimeError("GGUF verifier hidden-seed buffer is closed")
+
+        bulk_scratch = self._bulk_prefill_scratch.for_chunk(
+            start,
+            rows,
+            total_tokens=end,
+            runtime=runtime,
+            stream=stream,
+        )
+        draft_runtime = runtime
+        apply_lora = None
+        if lora_state is not None:
+            lora_backend = getattr(lora_state, "backend", None)
+            if lora_backend is not None and str(lora_backend) != str(self.backend):
+                raise ValueError(
+                    f"SoloSpec LoRA backend {lora_backend!r} does not match "
+                    f"session backend {self.backend!r}"
+                )
+            lora_max_rows = int(getattr(lora_state, "max_rows", 0))
+            if lora_max_rows < rows:
+                raise ValueError(
+                    f"SoloSpec LoRA state max_rows={lora_max_rows} is smaller "
+                    f"than draft rows={rows}"
+                )
+
+            def apply_lora(layer_id, x_ptr, y_ptr, lora_rows, *, stream=0, runtime=None):
+                lora_state.apply(
+                    layer_id,
+                    x_ptr,
+                    y_ptr,
+                    lora_rows,
+                    stream=stream,
+                    runtime=runtime or draft_runtime,
+                )
+
+        snapshot = self._linear_state_snapshot()
+        hidden_seed_flag = bool(getattr(self, "_hidden_seed_fp32_populated", False))
+        draft_span_buffers: list[DeviceBuffer] = []
+        draft_spans = None
+        if bidirectional:
+            try:
+                context_host = np.full((rows,), end, dtype=np.int64)
+                positions_host = np.full((rows,), end - 1, dtype=np.int64)
+                context_buf = malloc(context_host.nbytes, runtime=runtime)
+                draft_span_buffers.append(context_buf)
+                positions_buf = malloc(positions_host.nbytes, runtime=runtime)
+                draft_span_buffers.append(positions_buf)
+                copy_host_array_to_device(context_buf, context_host, runtime=runtime)
+                copy_host_array_to_device(positions_buf, positions_host, runtime=runtime)
+                device = bulk_scratch.prefill_spans.base_offsets.device
+                draft_spans = KVLiveSpans.paged_uniform(
+                    block_table=bulk_scratch.block_table_tensor,
+                    live_counts=Tensor.from_handle(
+                        context_buf.ptr, (rows,), DType.INT64, device
+                    ),
+                    max_live_count=end,
+                    storage_dtype=DType.BF16,
+                    row_positions=Tensor.from_handle(
+                        positions_buf.ptr, (rows,), DType.INT64, device
+                    ),
+                    span_role="prefill",
+                )
+            except Exception:
+                for buffer in draft_span_buffers:
+                    free(buffer, runtime=runtime)
+                raise
+
+        tokens_arr = np.asarray(tokens, dtype=np.int64)
+        pre_output_norm_hidden_host = None
+        lm_head_logits_host = None
+        token_host = None
+        hidden_host = None
+        stage_timings = {} if record_stage_timings else None
+        if stage_timings is not None:
+            self.last_draft_stage_timings_ms = stage_timings
+        recorder = _HipEventStageRecorder(
+            runtime,
+            enabled=bool(record_stage_timings),
+            stream=stream,
+        )
+        try:
+            recorder.start()
+            self._copy_token_embeddings_to_device(
+                tokens_arr,
+                self._prefill_hidden_a.ptr,
+                rows=rows,
+                token_ids_device_ptr=self._prefill_token_buf.ptr,
+                stream=stream,
+            )
+            src = self._prefill_hidden_a
+            dst = self._prefill_hidden_b
+            layer_types = self.runner.weights.config.layer_types
+            block_wmma_prefill = gguf_wmma_prefill_enabled(self.use_wmma_prefill)
+            verify_like_causal = bool(
+                not bidirectional and lora_state is None and end < 1024
+            )
+            if verify_like_causal:
+                layer_contexts = (
+                    launch_decision_session(
+                        getattr(self, "launch_decision_owner", None)
+                    ),
+                    wmma_prefill_session(block_wmma_prefill),
+                    gemv_decode_session(self.use_gemv_decode),
+                    native_batch_decode_session(False),
+                    single_native_verifier_session(False),
+                    self._iq_dense_mmq_verify_context(rows=rows),
+                )
+            else:
+                layer_contexts = (
+                    launch_decision_session(
+                        getattr(self, "launch_decision_owner", None)
+                    ),
+                    wmma_prefill_session(block_wmma_prefill),
+                    gemv_decode_session(self.use_gemv_decode),
+                    target_verifier_rowtile_session(True),
+                    target_verifier_production_q4_rowtile_session(
+                        self.target_verifier_production_q4_rowtile
+                    ),
+                    self._iq_dense_mmq_verify_context(rows=rows),
+                )
+            with ExitStack() as layer_stack:
+                for layer_context in layer_contexts:
+                    layer_stack.enter_context(layer_context)
+                for layer_id, layer_type in enumerate(layer_types):
+                    if layer_type == LINEAR_ATTENTION:
+                        self.runner._run_linear_attention_prefill_layer_rows(
+                            layer_id,
+                            src.ptr,
+                            dst.ptr,
+                            bulk_scratch,
+                            rows=rows,
+                            stream=stream,
+                            decode_scratch=self.scratch,
+                            expert_sidecar=None,
+                            stage_prefix="solospec_draft_linear_attn",
+                            gpu_stage_recorder=recorder,
+                            output_required=True,
+                            lora_delta=apply_lora,
+                        )
+                    elif layer_type == FULL_ATTENTION:
+                        layer_scratch = self._full_attention_prefill_scratch_for_layer(
+                            bulk_scratch,
+                            layer_id,
+                        )
+                        if verify_like_causal:
+                            self.runner._run_full_attention_decode_batch_layer_rows(
+                                layer_id,
+                                src.ptr,
+                                dst.ptr,
+                                replace(
+                                    layer_scratch,
+                                    cos_table=self.scratch.cos_table,
+                                    sin_table=self.scratch.sin_table,
+                                ),
+                                stream=stream,
+                                expert_sidecar=None,
+                                stage_timings=None,
+                                sync_stage_timings=False,
+                                stage_prefix="solospec_draft_full_attn",
+                                verify_f32_post_norm=None,
+                            )
+                            recorder.mark("solospec_draft_full_attn_decode_batch")
+                        else:
+                            self.runner._run_full_attention_prefill_layer_aotriton(
+                                layer_id,
+                                src.ptr,
+                                dst.ptr,
+                                layer_scratch,
+                                cos_table_ptr=self.scratch.cos_table_buf.ptr,
+                                sin_table_ptr=self.scratch.sin_table_buf.ptr,
+                                max_positions=int(self.scratch.max_positions),
+                                stream=stream,
+                                aotriton_bridge=None,
+                                expert_sidecar=None,
+                                dms_capture=None,
+                                stage_prefix="solospec_draft_full_attn",
+                                gpu_stage_recorder=recorder,
+                                allow_aotriton=False,
+                                aotriton_min_tokens=None,
+                                paged_max_context_len=end,
+                                force_native_attention=True,
+                                attention_spans=draft_spans,
+                                lora_delta=apply_lora,
+                            )
+                    else:
+                        raise ValueError(
+                            f"unsupported layer type {layer_type!r} at layer {layer_id}"
+                        )
+                    src, dst = dst, src
+            recorder.mark("draft_trunk_done")
+            if capture_pre_output_norm_hidden:
+                pre_output_norm_hidden_host = _copy_bf16_rows_to_host_f32(
+                    src.ptr,
+                    rows,
+                    self.runner.hidden_size,
+                    runtime=runtime,
+                )
+            output_norm_weight_ptr = self.runner.weights.root("output_norm").allocation().tensor.ptr
+            gguf_rmsnorm_bf16_f32_weight(
+                src.ptr,
+                output_norm_weight_ptr,
+                bulk_scratch.norm.ptr,
+                rows=rows,
+                hidden_size=self.runner.hidden_size,
+                eps=self.runner.weights.config.rms_norm_eps,
+                stream=stream,
+                runtime=runtime,
+            )
+            gguf_rmsnorm_bf16_f32_weight_out_f32(
+                src.ptr,
+                output_norm_weight_ptr,
+                hidden_seed_buf.ptr,
+                rows=rows,
+                hidden_size=self.runner.hidden_size,
+                eps=self.runner.weights.config.rms_norm_eps,
+                stream=stream,
+                runtime=runtime,
+            )
+            self._enqueue_target_block_rows_from_hidden(
+                bulk_scratch.norm.ptr,
+                rows,
+                activation_dtype=GGUF_ACTIVATION_BF16,
+                stream=stream,
+                require_logits=bool(capture_lm_head_logits),
+            )
+            recorder.mark("draft_lm_head")
+            token_host = self._read_target_block_row_tokens(
+                rows,
+                stream=stream,
+                update_decode_index=False,
+            )
+            if capture_lm_head_logits:
+                if self._verify_logits_buf is None:
+                    raise RuntimeError("GGUF verifier logits buffer is closed")
+                lm_head_logits_host = np.empty(
+                    (rows, int(self.runner.vocab_size)), dtype=np.float32
+                )
+                copy_device_to_host(
+                    host_array_ptr(lm_head_logits_host),
+                    DeviceBuffer(self._verify_logits_buf.ptr, lm_head_logits_host.nbytes),
+                    lm_head_logits_host.nbytes,
+                    runtime=runtime,
+                )
+            hidden_host = np.empty((rows, self.runner.hidden_size), dtype=np.float32)
+            copy_device_to_host(
+                host_array_ptr(hidden_host),
+                hidden_seed_buf,
+                hidden_host.nbytes,
+                runtime=runtime,
+            )
+            recorder.resolve_into(stage_timings)
+        finally:
+            recorder.close()
+            if stream:
+                runtime.stream_synchronize(stream)
+            else:
+                runtime.device_synchronize()
+            try:
+                self._restore_linear_state_snapshot(snapshot, position=start)
+                self._hidden_seed_fp32_populated = hidden_seed_flag
+            finally:
+                for buffer in draft_span_buffers:
+                    free(buffer, runtime=runtime)
+        return Qwen35GGUFBlockVerifyResult(
+            input_token_ids=tokens,
+            token_ids=[int(token) for token in token_host.tolist()],
+            hidden_seeds=np.ascontiguousarray(hidden_host, dtype=np.float32),
+            start_position=start,
+            pre_output_norm_hidden=(
+                None
+                if pre_output_norm_hidden_host is None
+                else np.ascontiguousarray(pre_output_norm_hidden_host, dtype=np.float32)
+            ),
+            lm_head_logits_f32=(
+                None
+                if lm_head_logits_host is None
+                else np.ascontiguousarray(lm_head_logits_host, dtype=np.float32)
+            ),
+        )
+
     def verify_target_block(
         self,
         input_token_ids: list[int] | tuple[int, ...],
@@ -30294,7 +30714,13 @@ class Qwen35GGUFResidentSession:
             runtime=runtime,
         )
 
-    def _read_target_block_row_tokens(self, rows: int, *, stream: int = 0) -> np.ndarray:
+    def _read_target_block_row_tokens(
+        self,
+        rows: int,
+        *,
+        stream: int = 0,
+        update_decode_index: bool = True,
+    ) -> np.ndarray:
         """Synchronize and read one sampled int32 token per packed row."""
 
         runtime = self.runtime or get_hip_runtime()
@@ -30313,7 +30739,7 @@ class Qwen35GGUFResidentSession:
             runtime=runtime,
         )
         token_i64 = token_i32.astype(np.int64, copy=False)
-        if self._lm_out_index is not None and rows > 0:
+        if update_decode_index and self._lm_out_index is not None and rows > 0:
             set_i64_scalar(
                 self._lm_out_index.ptr,
                 int(token_i64[-1]),

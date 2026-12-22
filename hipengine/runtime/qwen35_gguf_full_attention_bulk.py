@@ -43,6 +43,7 @@ from hipengine.kernels.hip_gfx1100.convert import (
     f32_to_bf16,
     fp16_to_bf16,
 )
+from hipengine.kvcache import KVLiveSpans
 from hipengine.kernels.hip_gfx1100.fused import (
     gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight,
     gguf_rmsnorm_bf16_f32_weight,
@@ -179,6 +180,9 @@ def run_full_attention_prefill_attn_rows(
     kv_write_only: bool = False,
     route_sink: list[str] | None = None,
     consumed_rows: tuple[int, ...] | None = None,
+    attention_spans: KVLiveSpans | None = None,
+    force_native_attention: bool = False,
+    lora_delta: Callable[..., None] | None = None,
 ) -> bool:
     """Run the attention half of one bulk prefill layer.
 
@@ -323,6 +327,7 @@ def run_full_attention_prefill_attn_rows(
             "a BF16 oracle cache for INT8 retention"
         )
     append_metadata = views.append_spans.scale_metadata
+    spans = views.prefill_spans if attention_spans is None else attention_spans
     direct_hadamard_int8 = (
         views.append_spans.storage_dtype == DType.INT8_PER_TOKEN_HEAD
         and append_metadata is not None
@@ -450,6 +455,7 @@ def run_full_attention_prefill_attn_rows(
         raise ValueError("aotriton_min_tokens must be non-negative")
     use_aotriton = bool(
         allow_aotriton
+        and not force_native_attention
         and not direct_int8_prefill
         and threshold > 0
         and rows >= threshold
@@ -475,7 +481,8 @@ def run_full_attention_prefill_attn_rows(
     # Native WMMA flash is an independent production owner, not an AOTriton
     # fallback; allow_aotriton gates only the AOTriton route below.
     wmma_candidate = bool(
-        not direct_int8_prefill
+        not force_native_attention
+        and not direct_int8_prefill
         and wmma_fn is not None
         and wmma_geometry
         and views.full_query_bf16 is not None
@@ -800,7 +807,7 @@ def run_full_attention_prefill_attn_rows(
             views.value_cache.ptr,
             views.full_gate.ptr,
             views.full_gated.ptr,
-            views.prefill_spans,
+            spans,
             rows,
             paged_context_len,
             views.block_size,
@@ -873,6 +880,15 @@ def run_full_attention_prefill_attn_rows(
                 stream=stream,
                 runtime=runtime,
                 q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
+            )
+        if lora_delta is not None:
+            lora_delta(
+                layer_id,
+                gated_ptr,
+                attn_out_ptr,
+                output_rows,
+                stream=stream,
+                runtime=runtime,
             )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_output")

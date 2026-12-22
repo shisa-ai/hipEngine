@@ -211,12 +211,38 @@ cache:
   `gfx1151`): rows=1 0.0719 ms, rows=16 0.1736 ms, rows=32 0.2962 ms.
   `rocprofv3 --kernel-trace` shows `solospec_lora_down_kernel` and
   `solospec_lora_up_kernel`.
-- [ ] **S1.2 Causal draft wiring check.** Draft-mode layer path with LoRA
+- [x] **S1.2 Causal draft wiring check.** Draft-mode layer path with LoRA
   disabled and causal spans matches the existing causal prefill /
   `verify_target_block` hidden and logits on a fixed prompt.
-- [ ] **S2.1 Bidirectional draft pass with LoRA.** Add the draft block path
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, clean tree plus this unit):**
+  `tests/test_live_solospec_draft.py::test_draft_block_causal_parity_and_state_isolation`
+  on Qwen3.8-27B `Q4_K_M` with a 16-token fixed prompt and an 8-token fixed
+  block: `draft_block(bidirectional=False)` token IDs match
+  `verify_target_block` exactly (`[271, 198, 279, 11, 198, 198, 13, 198]`),
+  and `hidden_seeds`, `pre_output_norm_hidden`, and `lm_head_logits_f32` are
+  bit-exact (`max_abs_diff=0` for all three). The causal draft path uses the
+  same `_run_full_attention_decode_batch_layer_rows` route and launch
+  contexts as `verify_target_block`; committed position and all linear-state
+  snapshot bytes are unchanged after the draft, and a following verify pass
+  is bit-exact against the pre-draft baseline. Command:
+  `env ... HIPENGINE_HIP_ARCH=gfx1151 python3 -m pytest -q -s tests/test_live_solospec_draft.py -k causal`.
+- [x] **S2.1 Bidirectional draft pass with LoRA.** Add the draft block path
   (bidirectional full-attention spans, GDN scratch state, LoRA delta), verify
   committed state is unchanged after restore, and measure draft wall time.
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  production-flag session `target_verifier_production_q4_rowtile=True`,
+  `target_verifier_prefill_gdn_capture=True`):**
+  `tests/test_live_solospec_draft.py::test_draft_block_bidirectional_lora_and_state_isolation`
+  loads the real `/models/solospec/Qwen3.8-27B-SoloSpec` adapter (64 layers,
+  rank 128) and runs bidirectional draft with LoRA off and on. Bidirectional
+  spans change row-0 logits vs causal; LoRA changes row-0 logits vs LoRA-off;
+  all outputs are finite; position and linear-state snapshot bytes are exact
+  after both passes. Median of 5 runs (one warmup; state snapshot/restore and
+  hidden readback included, `capture_lm_head_logits=False`): rows=8 **110.119
+  ms off / 121.116 ms on**, rows=16 **180.314 ms off / 195.132 ms on**.
+  `gguf_linear._DISPATCH_RESOLVE_CACHE` now keys on the verifier rowtile
+  context flags so a prior non-rowtile pass cannot pin a later draft to the
+  WMMA fallback.
 - [ ] **S2.2 Draft LM head and proposals.** Run the batched LM head over the
   `B-1` draft hidden rows; record proposal acceptance on fixed prompts.
 - [ ] **S3.1 Chain verify/commit cycle.** Implement `iter_solospec_cycle`
