@@ -13369,20 +13369,14 @@ def _engine_speculative_mtp_serving_capability(
     return deepcopy(dict(payload))
 
 
-def _engine_supports_sampled_mtp(engine: Any | None) -> bool:
-    """Whether immutable model-plugin evidence admits the sampled accept route.
-
-    The sampled route is qualified per artifact by an evidence row, so a request
-    that only the sampled rule can serve keeps typed speculative intent exactly
-    when such a row admits it; otherwise it falls to K0 before provider mutation,
-    which is the shipped behavior for every temperature request today.
-    """
+def _engine_supports_mtp_mode(engine: Any | None, mode: str) -> bool:
+    """Check the modes advertised by the model plugin for this engine."""
 
     modes = getattr(engine, "speculative_mtp_sampling_modes", None)
     if modes is None:
         return False
     try:
-        return "sampled" in {str(mode) for mode in tuple(modes)}
+        return not isinstance(modes, str) and mode in tuple(modes)
     except TypeError:
         return False
 
@@ -15304,6 +15298,8 @@ def _speculative_mtp_route_for_request(
     *,
     engine: Any | None,
     sampling: SamplingParams,
+    defer_budget_check: bool = False,
+    budget_plan: Mapping[str, Any] | None = None,
 ) -> str:
     explicit = _request_speculative_mtp_enabled(request)
     configured_mode = str(config.speculative_mtp_serving)
@@ -15352,9 +15348,28 @@ def _speculative_mtp_route_for_request(
         if explicit_requested
         else speculative_mtp_sampling_blockers(sampling)
     )
-    if sampling_blockers and not (
+    # A verifier can process a greedy budget without implementing random
+    # sampling. Only defer this one check until the resolver publishes its
+    # capabilities; other controls still have to pass their usual guards.
+    budget_argmax = (
+        sampling_blockers == ("thinking_budget",)
+        and float(sampling.temperature) <= 0.0
+        and sampling.top_p == 1.0
+        and sampling.top_k == 0
+        and sampling.min_p == 0.0
+        and not sampling.resident_session_key
+        and (
+            defer_budget_check
+            or (
+                budget_plan is not None
+                and _engine_supports_mtp_mode(engine, "processed_argmax")
+                and _mtp_provider_verifies_thinking_budget(engine)
+            )
+        )
+    )
+    if sampling_blockers and not budget_argmax and not (
         supports_sampled_speculative_mtp(sampling)
-        and _engine_supports_sampled_mtp(engine)
+        and _engine_supports_mtp_mode(engine, "sampled")
     ):
         if explicit_requested and not _provider_supported_sampling_fields(
             _engine_speculative_capabilities(engine)
@@ -15677,11 +15692,15 @@ def _generation_route_for_request(
     )
     if provider_route is not None:
         return provider_route, None
+    check_after_plan = thinking_budget_active(sampling) and callable(
+        getattr(engine, "resolve_speculative_mtp_serving_plan", None)
+    )
     route = _speculative_mtp_route_for_request(
         config,
         request,
         engine=engine,
         sampling=sampling,
+        defer_budget_check=check_after_plan,
     )
     if route not in {
         _SPECULATIVE_MTP_BATCH_ROUTE,
@@ -15696,6 +15715,10 @@ def _generation_route_for_request(
         sampling=sampling,
         prompts=prompts,
     )
+    if check_after_plan:
+        route = _speculative_mtp_route_for_request(
+            config, request, engine=engine, sampling=sampling, budget_plan=plan,
+        )
     if plan is None:
         if route == _SPECULATIVE_MTP_BATCH_ROUTE and _request_speculative_mtp_enabled(request) is not True:
             return route, {"request_mode": "automatic"}

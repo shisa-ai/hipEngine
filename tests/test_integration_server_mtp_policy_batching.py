@@ -101,6 +101,74 @@ def test_dispatch_uses_verifier_published_during_planning(stream, mode, greedy_o
             )
 
 
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('case', ['both', 'verifier', 'no_mode', 'no_plan', 'top_p', 'top_k', 'min_p'])
+def test_budgeted_argmax_requires_matching_capabilities(stream, explicit, case):
+    from fastapi.testclient import TestClient
+
+    from hipengine.server import ServerConfig, create_app
+    from hipengine.server.api import _THINKING_CLOSE_MARKER
+
+    class BudgetVerifier(SpeculativeMTPFakeLLM):
+        speculative_mtp_sampling_modes = ('greedy_fast', 'processed_argmax')
+        speculative_mtp_verifier_capabilities = {}
+
+        def resolve_speculative_mtp_serving_plan(self, **kwargs):
+            self.speculative_mtp_verifier_capabilities = {
+                'processed_target_verification': True,
+                'supported_sampling_fields': ['thinking_budget'],
+            }
+            if case == 'both':
+                self.speculative_capabilities = self.speculative_mtp_verifier_capabilities
+            if case == 'no_plan':
+                return None
+            admitted = kwargs['sampling_mode'] == 'processed_argmax'
+            return dict(
+                plan_fingerprint='sha256:' + ('a' if admitted else 'b') * 64,
+                key=kwargs, admitted=admitted, automatic_eligible=admitted,
+                selected_candidate_count=2 if admitted else 0,
+                reason='qualified' if admitted else 'mtp_sampling_unsupported',
+            )
+
+    fake = BudgetVerifier(token_map={_THINKING_CLOSE_MARKER: [42, 43]})
+    if case == 'no_mode':
+        fake.speculative_mtp_sampling_modes = ('greedy_fast',)
+    config = ServerConfig(
+        model='fake-path', served_model_name='fake-model',
+        speculative_mtp_serving='auto', eager_load=False,
+        startup_chat_smoke=False, startup_scratch_probe=False,
+    )
+    body = dict(
+        model='fake-model', messages=[dict(role='user', content='hello')],
+        enable_thinking=True, hard_think_cap=2, min_answer_tokens=4,
+        max_tokens=80, temperature=0, stream=stream,
+    )
+    controls = {'top_p': 0.8, 'top_k': 5, 'min_p': 0.2}
+    if case in controls:
+        body[case] = controls[case]
+    if explicit:
+        body['speculative_mtp'] = dict(enabled=True, thinking='hard')
+    with TestClient(create_app(config, llm=fake)) as client:
+        for count in (1, 2):
+            response = client.post('/v1/chat/completions', json=body)
+            supported = case in ('both', 'verifier')
+            if not supported and explicit:
+                assert not fake.mtp_calls and not fake.calls
+                assert response.status_code == (200 if stream else 400)
+                assert 'unsupported_parameter' in response.text
+                continue
+            assert response.status_code == 200, response.text
+            if supported:
+                assert not fake.calls and len(fake.mtp_calls) == count, response.text
+                dispatched = fake.mtp_calls[-1][1]
+            else:
+                assert not fake.mtp_calls, response.text
+                dispatched = (fake.stream_calls if stream else fake.calls)[-1][1]
+            assert dispatched.thinking_hard_token_cap == 2
+            assert dispatched.thinking_close_token_ids == (42, 43)
+
+
 def _batcher(fake) -> _GenerationBatcher:
     return _GenerationBatcher(
         engine_factory=lambda: fake,
