@@ -904,8 +904,8 @@ def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, un
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("first_auto", [True, False])
-def test_coalesced_ar_streams_keep_individual_rollback_reasons(monkeypatch, first_auto):
+@pytest.mark.parametrize("order", [(True, False), (False, True), (True, True)])
+def test_coalesced_streams_report_individual_fallback_or_realized_plan(monkeypatch, order):
     async def run():
         fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
         fake.supports_controlled_streaming = False
@@ -913,7 +913,8 @@ def test_coalesced_ar_streams_keep_individual_rollback_reasons(monkeypatch, firs
             model="fake-path", served_model_name="fake-model", eager_load=False,
             speculative_mtp_serving="enabled", generation_batch_window_ms=1,
         ), llm=fake)
-        app.state.hipengine_mtp_circuit_breaker.disable_new_mtp(reason="mtp_operator_rollback")
+        if not all(order):
+            app.state.hipengine_mtp_circuit_breaker.disable_new_mtp(reason="mtp_operator_rollback")
         # Hold the worker until both HTTP requests have reached the queue.
         batcher = app.state.hipengine_generation_batcher
         dispatch = batcher._run
@@ -935,9 +936,8 @@ def test_coalesced_ar_streams_keep_individual_rollback_reasons(monkeypatch, firs
             assert await _asgi_chat_post(app, body, on_body=frames.append) == 200
             rows = _sse_payloads(b"".join(f.get("body", b"") for f in frames).decode())
             done = next(c for row in rows for c in row.get("choices", []) if c.get("finish_reason"))
-            return done["hipengine"].get("speculative_mtp", {}).get("decision_reason")
+            return done["hipengine"]
 
-        order = (first_auto, not first_auto)
         tasks = []
         async with asyncio.timeout(5):
             for automatic in order:
@@ -945,10 +945,20 @@ def test_coalesced_ar_streams_keep_individual_rollback_reasons(monkeypatch, firs
                 while batcher.queue_depth() < len(tasks):
                     await asyncio.sleep(0)
             paired.set()
-            reasons = await asyncio.gather(*tasks)
-        assert not fake.mtp_calls
-        assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
-        assert reasons == ["mtp_operator_rollback" if a else None for a in order]
+            results = await asyncio.gather(*tasks)
+        if all(order):
+            assert len(fake.mtp_calls) == 1 and len(fake.mtp_calls[0][0]) == 2
+            assert fake.plan_calls[-1]["realized_group_rows"] == 2
+            for result in results:
+                decision = result["generation_shape"]["route_decision"]
+                assert decision["realized_group_rows"] == 2
+                assert decision["reason"] == "qualified_automatic_c2_b3"
+                assert decision["request_mode"] == "automatic"
+        else:
+            assert not fake.mtp_calls
+            assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
+            reasons = [r.get("speculative_mtp", {}).get("decision_reason") for r in results]
+            assert reasons == ["mtp_operator_rollback" if a else None for a in order]
 
     asyncio.run(run())
 

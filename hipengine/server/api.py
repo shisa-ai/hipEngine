@@ -2552,6 +2552,8 @@ class _MTPDispatch:
     controls: str | None = None
     stream_route: str | None = None
     stream_decision: Mapping[str, Any] | None = None
+    # Keep the plugin's key for re-admission if singleton streams coalesce.
+    stream_plan: Mapping[str, Any] | None = None
 
     def record(self, policy: str | None, original: SamplingParams, sent: SamplingParams) -> None:
         self.policy = policy
@@ -2965,6 +2967,8 @@ def _realized_model_serving_plan(
     if not isinstance(payload, Mapping):
         raise TypeError("realized speculative MTP serving plan must be a mapping")
     realized = deepcopy(dict(payload))
+    if precomputed_decision.get("request_mode") is not None:
+        realized["request_mode"] = precomputed_decision["request_mode"]
     return realized
 
 
@@ -3823,7 +3827,8 @@ class _GenerationBatcher:
         return (
             route,
             (
-                decision.get("plan_fingerprint"),
+                decision.get("plan_fingerprint") or decision.get("policy_fingerprint"),
+                decision.get("static_intent_allowed"),
                 # MTP intent is attached once per group from the group's route
                 # decision, so a group must not mix intents: coalescing an
                 # explicit request with an automatic one would apply one row's
@@ -4444,11 +4449,10 @@ class _GenerationBatcher:
                 _SPECULATIVE_MTP_AUTO_ROUTE,
                 _SPECULATIVE_MTP_K0_ROUTE,
             }:
+                receipt = group[0].mtp_dispatch
+                plan = (receipt.stream_plan if receipt is not None else None) or precomputed_decision
                 realized = _realized_model_serving_plan(
-                    self._engine_factory(),
-                    tuple(prompts),
-                    group_sampling,
-                    precomputed_decision,
+                    self._engine_factory(), tuple(prompts), group_sampling, plan,
                 )
                 if realized is not None:
                     precomputed_decision = realized
@@ -7062,6 +7066,7 @@ def create_app(
                 engine=getattr(app.state, "hipengine_llm", None),
                 route_unsupported_grammar=True,
             )
+            mtp_dispatch = _MTPDispatch()
 
             async def prepare_stream() -> tuple[
                 Any,
@@ -7090,6 +7095,7 @@ def create_app(
                             prompts=(generation_prompt,),
                         )
                     )
+                    mtp_dispatch.stream_plan = generation_route_decision
                     requested_generation_route = generation_route
                     generation_route, generation_route_decision = (
                         _resolve_realized_generation_route(
@@ -7165,7 +7171,6 @@ def create_app(
                     engine=engine,
                 )
             token_accounting = _stream_token_accounting(engine) if include_hipengine else None
-            mtp_dispatch = _MTPDispatch()
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
@@ -9948,6 +9953,8 @@ def create_app(
                     )
 
         try:
+            mtp_dispatch = _MTPDispatch()
+
             async def prepare_stream() -> tuple[
                 Any,
                 SamplingParams,
@@ -9976,6 +9983,7 @@ def create_app(
                             prompts=(generation_prompt,),
                         )
                     )
+                    mtp_dispatch.stream_plan = generation_route_decision
                     requested_generation_route = generation_route
                     generation_route, generation_route_decision = (
                         _resolve_realized_generation_route(
@@ -10069,7 +10077,6 @@ def create_app(
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
             )
-            mtp_dispatch = _MTPDispatch()
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
