@@ -356,6 +356,58 @@ _PRODUCTION_MODEL = Path("/models/gguf/Qwen3.8-27B-Q4_K_S.gguf")
 
 
 @pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_bulk_prefill_writes_only_leased_pages() -> None:
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    from hipengine.core.memory import copy_device_to_host
+
+    prompt = np.random.RandomState(20261222).randint(16, 248000, size=512).tolist()
+    with Qwen35GGUFResidentSession(
+        _PRODUCTION_MODEL, max_sequence_length=768, defer_kv_allocation=True,
+        use_wmma_prefill=True, use_gemv_decode=True,
+    ) as session:
+        pool = session.create_global_device_kv_pool(page_capacity=5, generation=1)
+
+        def run(expected_pages):
+            allocation = pool.allocate(9, 2)
+            try:
+                assert allocation.block_ids == expected_pages
+                session.bind_device_kv_allocation(pool, allocation)
+                backing = allocation.backing
+                planes = [
+                    next(buf for buf in buffers if buf is not None)
+                    for buffers in (backing.full_key_caches, backing.full_value_caches)
+                ]
+                for plane in planes:
+                    session.runtime.memset(plane.ptr, 0, plane.nbytes)
+                result = session.prefill(prompt, use_bulk=True, return_logits=True)
+                for plane in planes:
+                    host = np.empty(plane.nbytes, dtype=np.uint8)
+                    copy_device_to_host(host.ctypes.data, plane, runtime=session.runtime)
+                    written = host.reshape(backing.pages, -1).any(axis=1)
+                    assert tuple(np.flatnonzero(written)) == expected_pages
+                assert result.logits.size and np.isfinite(result.logits).all()
+                return result.logits.copy()
+            finally:
+                if session.device_kv_allocation is allocation:
+                    session.unbind_device_kv_allocation()
+                pool.release(9)
+
+        try:
+            baseline = run((0, 1))
+            pool.allocate(1, 1)  # A different live request owns page zero.
+            np.testing.assert_array_equal(baseline, run((1, 2)))
+            pool.allocate(2, 1)
+            pool.allocate(3, 1)
+            pool.release(2)  # Leave a hole between two live allocations.
+            np.testing.assert_array_equal(baseline, run((1, 3)))
+        finally:
+            for request_id in pool.allocations:
+                pool.release(request_id)
+            pool.close()
+
+
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
 def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch) -> None:
     """Move only the private page while extending the same long prompt."""
     if not _hip_available():

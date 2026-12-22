@@ -18875,6 +18875,44 @@ class Qwen35GGUFResidentSession:
             scale_metadata=metadata,
         )
 
+    def _ordinary_prefill_layer_scratch(self, bulk_scratch, layer_id: int, *, runtime: HipRuntime):
+        """Bind ordinary bulk attention to the lease, not the start of the pool.
+
+        Packed prefill applies its own placement after choosing the executor.
+        Only pool-backed BF16 planes need binding here: direct INT8 spans
+        already carry physical pages and transient oracles are session-local.
+        """
+        layer = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+        if self._device_kv_allocation is None or self.dms_prefill_mode == "layer_outer":
+            return layer
+        if layer.prefill_spans.storage_dtype != DType.BF16:
+            return layer
+        if layer.retained_key_cache is not None and self.scratch.full_bf16_mirror_cache(layer_id) is None:
+            return layer
+        base = _gguf_device_kv_contiguous_base_row(self)
+        if base == 0:
+            return layer
+        if base is not None:
+            return _gguf_slot_local_prefill_cache_views(
+                self, layer, row_nbytes=self._packed_full_kv_row_nbytes(), direct_int8=False,
+            )
+        layer = _gguf_gapped_slot_local_prefill_scratch(
+            layer,
+            block_table=_gguf_gapped_slot_block_table(
+                self, rows=layer.rows, device=layer.positions_tensor.device, runtime=runtime,
+            ),
+        )
+        # Without a gather, strided AOTriton would read the raw pool base.
+        # Preserve the paged native fallback even with preallocated buffers.
+        context = layer.start + layer.rows
+        if not _gguf_gapped_slot_local_fast_route_available(
+            backend=self.runner.backend, context_tokens=context, kv_width=self.runner.kv_width,
+        ):
+            return replace(layer, head_major_kv_admitted=False)
+        return _gguf_gapped_slot_head_major_scratch(
+            self, layer, context_tokens=context, kv_width=self.runner.kv_width, runtime=runtime,
+        )
+
     def _full_attention_prefill_scratch_for_layer(
         self, bulk_scratch, layer_id: int, *, use_retained_prefix: bool = False,
     ):
@@ -19860,6 +19898,10 @@ class Qwen35GGUFResidentSession:
         if getattr(self, "prefill_queue_drain", "none") == boundary:
             runtime.stream_synchronize(stream)
 
+    def _check_prefill_capacity(self, rows: int) -> None:
+        if self._device_kv_allocation is not None and rows > self.device_kv_capacity_tokens:
+            raise ValueError("GGUF prefill exceeds the bound device KV allocation")
+
     def prefill(
         self,
         token_ids: list[int] | tuple[int, ...],
@@ -19915,6 +19957,7 @@ class Qwen35GGUFResidentSession:
             sink_rows = len(token_ids) - (0 if reuse is None else len(reuse.tokens))
             if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, len(token_ids)}:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
+        self._check_prefill_capacity(len(token_ids))
         min_bulk_tokens = int(self.runner.weights.config.ssm_conv_kernel)
         selected_bulk_attention_mode = (
             getattr(self, "default_bulk_attention_mode", "bulk")
@@ -20162,6 +20205,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("token_ids must be non-empty")
         if rows > self.scratch.max_positions:
             raise ValueError(f"GGUF bulk prefill rows {rows} exceed cache capacity {self.scratch.max_positions}")
+        self._check_prefill_capacity(rows)
         if dms_capture is not None:
             cfg = self.runner.weights.config
             full_attention_layer_ids = tuple(
@@ -20432,7 +20476,7 @@ class Qwen35GGUFResidentSession:
                                 output_required=not (last_tail_skip and not final_chunk),
                             )
                         elif layer_type == FULL_ATTENTION:
-                            layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+                            layer_scratch = self._ordinary_prefill_layer_scratch(bulk_scratch, layer_id, runtime=runtime)
                             if last_tail_skip and not final_chunk:
                                 self.runner.append_full_attention_kv_rows(
                                     layer_id,
@@ -20457,6 +20501,10 @@ class Qwen35GGUFResidentSession:
                                     sin_table_ptr=self.scratch.sin_table_buf.ptr,
                                     max_positions=int(self.scratch.max_positions),
                                     stream=stream,
+                                    allow_aotriton=(
+                                        layer_scratch.head_major_kv_dense_prefix
+                                        or layer_scratch.head_major_kv_admitted
+                                    ),
                                     aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
                                     expert_sidecar=None,
                                     dms_capture=dms_capture,
@@ -20660,7 +20708,7 @@ class Qwen35GGUFResidentSession:
                                     output_required=not (last_tail_skip and not final_chunk),
                                 )
                             elif layer_type == FULL_ATTENTION:
-                                layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+                                layer_scratch = self._ordinary_prefill_layer_scratch(bulk_scratch, layer_id, runtime=runtime)
                                 if last_tail_skip and not final_chunk:
                                     self.runner.append_full_attention_kv_rows(
                                         layer_id,
@@ -20685,6 +20733,10 @@ class Qwen35GGUFResidentSession:
                                         sin_table_ptr=self.scratch.sin_table_buf.ptr,
                                         max_positions=int(self.scratch.max_positions),
                                         stream=stream,
+                                        allow_aotriton=(
+                                            layer_scratch.head_major_kv_dense_prefix
+                                            or layer_scratch.head_major_kv_admitted
+                                        ),
                                         aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
                                         expert_sidecar=expert_sidecar,
                                         dms_capture=dms_capture,

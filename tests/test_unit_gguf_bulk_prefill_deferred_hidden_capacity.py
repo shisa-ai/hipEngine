@@ -592,6 +592,16 @@ def _probe_growth(session, calls: list[tuple[int, str]]):
     return calls
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+def test_prefill_checks_lease_capacity_before_reset(monkeypatch, bulk):
+    session, _, _ = _fake_session(monkeypatch)
+    session._allocate_bulk_prefill_workspace(SimpleNamespace())
+    session._device_kv_allocation = SimpleNamespace(block_ids=(4,))
+    session.reset = lambda **kwargs: pytest.fail("reset before lease validation")
+    with pytest.raises(ValueError, match="exceeds the bound"):
+        session.prefill([1] * 257, use_bulk=bulk)
+
+
 def test_scalar_bulk_prefill_grows_before_reading_the_route(monkeypatch) -> None:
     session, _freed, _allocations = _fake_session(monkeypatch)
     session._allocate_bulk_prefill_workspace(SimpleNamespace())
