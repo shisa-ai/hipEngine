@@ -191,7 +191,7 @@ as `thinking.effort`, `reasoning.enabled`, and
 | NemoChonk | `low`, `high`, `max` | No (400) | `high` | No | `minimal`/`low`→`low`; `medium`/`high`→`high`; `xhigh`/`max`→`max` |
 | Gemma 4 | Binary `enable_thinking` | Yes | Off | No | Any level enables thinking; direct renderer follows template default |
 | Laguna S 2.1 | Binary `enable_thinking` | Yes | On | No | Any level enables thinking |
-| Hy4 Flash | `high` (`no_think` off) | Yes (`no_think`) | `high` | Yes | Any level→`high`; unknown values rejected |
+| Hy4 Flash | `high`, `max` | Yes (`no_think`) | `high` | Yes | `minimal`/`low`/`medium`→`high`; `xhigh`→`max`; unknown values rejected |
 | Inkling 2 Mini | `minimal`, `low`, `medium`, `high`, `max` (numeric map 0.1/0.2/0.7/0.9/0.99) | Yes (`none`, 0.0, plus `<\|content_thinking\|>` suppressed) | `high` | No | Model-owned embedded-template renderer and message-channel parser; the template maps `xhigh` and `max` to the same 0.99, so `xhigh` is reported as rounded to `max` |
 | Generic Qwen-style path / Maple / dense Llama | Standard levels as prompt hints | Yes | Artifact/generic prompt | Depends on generator | Unknown names rejected; budget fields rejected where the generator declares no budget support |
 
