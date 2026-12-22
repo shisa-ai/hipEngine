@@ -8,6 +8,18 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## v0.11.0 - 2026-12-22
 
+### Highlights
+
+- **Inference optimization.** The kernel audit led to changes across attention,
+  matrix multiplication, expert routing and token sampling. These include
+  short-prompt flash attention for Qwen, sparse attention for NemoChonk and
+  GPU enforcement of output grammars during sampling.
+- **Prompt and reasoning correctness.** The audit found cases where the server
+  missed a reasoning block opened by the chat template or started forcing JSON
+  before reasoning ended. The server now tracks each model's reasoning markers
+  and applies the same effort settings when formatting prompts and generating
+  answers.
+
 ### Reasoning and tool calls
 
 - The server maps `reasoning_effort` to the loaded model's supported levels.
