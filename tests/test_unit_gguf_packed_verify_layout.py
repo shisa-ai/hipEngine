@@ -2385,6 +2385,36 @@ def test_gguf_deferred_packed_state_scatter_follows_noncontiguous_device_pages(
     ]
     assert session._position == 257
 
+    # A flush must include earlier deferred rows, but never write back the
+    # imported prefix, even for the original publisher of a retained page.
+    owner.runtime = runtime
+    runtime.device_synchronize = lambda: None
+    owner._packed_verify_state = packed_state
+    owner._packed_decode_sessions = (session,)
+    owner._packed_decode_last_layout = _build_gguf_packed_verify_layout(
+        (_GGUFPackedVerifySlotBlock(input_token_ids=(13,), start_position=258),),
+        block_size=256,
+    )
+    session.position = 259
+    for reused, refs in (((8,), 1), ((), 2)):
+        runtime.copies.clear()
+        session._device_kv_allocation.reused_block_ids = reused
+        session._device_kv_pool = SimpleNamespace(refcount={8: refs, 10: 1}.__getitem__)
+        owner._packed_decode_state_dirty = True
+        assert owner.flush_packed_decode_state()
+        assert runtime.copies == [
+            (key.ptr + 512 * row_nbytes, packed_key.ptr + 256 * row_nbytes, 3 * row_nbytes),
+            (value.ptr + 512 * row_nbytes, packed_value.ptr + 256 * row_nbytes, 3 * row_nbytes),
+        ]
+        assert session._position == 259
+
+    runtime.copies.clear()
+    owner._packed_decode_state_dirty = True
+    session._device_kv_pool = SimpleNamespace(refcount={8: 2, 10: 2}.__getitem__)
+    with pytest.raises(RuntimeError, match="overlaps a shared page"):
+        owner.flush_packed_decode_state()
+    assert not runtime.copies and owner._packed_decode_state_dirty
+
 
 def test_hip_event_stage_recorder_accumulates_aliases_and_closes() -> None:
     class FakeRuntime:

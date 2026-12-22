@@ -13476,6 +13476,27 @@ def _gguf_gapped_slot_local_prefill_scratch(layer_scratch, *, block_table: Tenso
     )
 
 
+def _gguf_deferred_kv_start(session: object, last_step: int) -> int:
+    """Skip both borrowed pages and the publisher's cache-retained prefix."""
+    allocation = getattr(session, "_device_kv_allocation", None)
+    if allocation is None:
+        return 0
+    reused = allocation.reused_block_ids
+    if allocation.block_ids[:len(reused)] != reused:
+        raise RuntimeError("deferred KV scatter requires a contiguous logical prefix")
+    boundary = 0
+    pool = session._device_kv_pool
+    for index, block in enumerate(allocation.block_ids[:last_step // 256 + 1]):
+        refs = pool.refcount(block)
+        if refs < 1:
+            raise RuntimeError("deferred KV scatter found an unowned page")
+        if index < len(reused) or refs > 1:
+            if index * 256 != boundary or (index + 1) * 256 > last_step:
+                raise RuntimeError("deferred KV scatter overlaps a shared page")
+            boundary += 256
+    return boundary
+
+
 def _gguf_device_kv_copy_segments(
     session: object,
     *,
@@ -28521,6 +28542,10 @@ class Qwen35GGUFResidentSession:
             slot_rows = row_end - row_start
             start_position = int(layout.row_positions[row_start])
             end_position = start_position + slot_rows
+            copy_start = (
+                _gguf_deferred_kv_start(session, start_position)
+                if copy_kv and copy_full_kv else start_position
+            )
             for layer_id, layer_type in enumerate(cfg.layer_types):
                 if layer_type == LINEAR_ATTENTION:
                     if not copy_linear_state:
@@ -28541,8 +28566,7 @@ class Qwen35GGUFResidentSession:
                         )
                     )
                 elif layer_type == FULL_ATTENTION and copy_kv:
-                    copy_start = 0 if copy_full_kv else start_position
-                    copy_rows = end_position if copy_full_kv else slot_rows
+                    copy_rows = end_position - copy_start
                     self._copy_session_packed_kv_segments(
                         session,
                         packed_state,
