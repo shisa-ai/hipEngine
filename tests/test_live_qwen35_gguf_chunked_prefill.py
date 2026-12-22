@@ -356,6 +356,76 @@ _PRODUCTION_MODEL = Path("/models/gguf/Qwen3.8-27B-Q4_K_S.gguf")
 
 
 @pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch) -> None:
+    """Move only the private page while extending the same long prompt."""
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    prompt = np.random.RandomState(20261222).randint(16, 248000, size=576).tolist()
+    monkeypatch.setenv("HIPENGINE_GGUF_GAPPED_GATHER", "1")
+    options = dict(
+        max_sequence_length=768, defer_kv_allocation=True,
+        use_wmma_prefill=True, use_gemv_decode=True,
+    )
+    with (
+        Qwen35GGUFResidentSession(_PRODUCTION_MODEL, **options) as source,
+        Qwen35GGUFResidentSession(_PRODUCTION_MODEL, shared_runner=source.runner, **options) as peer,
+    ):
+        pool = source.create_device_kv_pool(
+            initial_pages=5, low_water_pages=5, high_water_pages=5,
+            chunk_pages=5, idle_grace_seconds=0.0,
+        )
+        leases = []
+        try:
+            leases.append(pool.allocate(1, 1))  # Shift the shared prefix off page zero.
+            prefix = pool.allocate(2, 2)
+            leases.append(prefix)
+            source.bind_device_kv_allocation(pool, prefix)
+            source.prefill_batch_native([prompt[:512]], sessions=[source], full_prompt_lengths=[512])
+            assert source.position == 512
+            assert source.last_packed_prefill_plan["device_kv_contiguous_base_rows"] == [256]
+            launch = type(source.runner)._run_full_attention_prefill_layer_aotriton
+            routes = []
+
+            def observe(runner, *args, **kwargs):
+                assert kwargs["aotriton_min_tokens"] == 1
+                return launch(runner, *args, **kwargs, route_sink=routes)
+
+            monkeypatch.setattr(type(source.runner), "_run_full_attention_prefill_layer_aotriton", observe)
+            observations = []
+            for request_id in (3, 4):
+                # Hold the first private page until both passes finish.
+                allocation = pool.admit_with_shared_prefix(request_id, prefix.block_ids, suffix_pages=1)
+                leases.append(allocation)
+                assert allocation.block_ids == (1, 2, request_id)
+                peer.bind_device_kv_allocation(pool, allocation)
+                try:
+                    peer.reset()
+                    assert peer.clone_prefix_state_from(source, position=512) > 0
+                    routes.clear()
+                    result, = peer.prefill_batch_native(
+                        [prompt[512:]], sessions=[peer], full_prompt_lengths=[len(prompt)],
+                        return_logits=True,
+                    )
+                    assert peer.position == len(prompt)
+                    plan = peer.last_packed_prefill_plan
+                    assert plan["device_kv_contiguous_base_rows"] == ([256] if request_id == 3 else [None])
+                    assert plan["gapped_gather_slots"] == ([] if request_id == 3 else [0])
+                    assert plan["chunk_rows"] == [64]
+                    assert routes and result.logits.size and np.isfinite(result.logits).all()
+                    observations.append((tuple(routes), result.token_id, result.logits.copy()))
+                finally:
+                    peer.unbind_device_kv_allocation()
+            assert observations[0][:2] == observations[1][:2]
+            np.testing.assert_array_equal(observations[0][2], observations[1][2])
+        finally:
+            if source.device_kv_allocation is not None:
+                source.unbind_device_kv_allocation()
+            for lease in reversed(leases):
+                pool.release(lease.request_id)
+            pool.close()
+
+
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
 def test_reused_kv_pages_isolate_identical_prefills_from_prior_contents() -> None:
     """Change the stale KV tail, not the page addresses or probe schedule."""
     if not _hip_available():
