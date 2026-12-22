@@ -1911,6 +1911,119 @@ def test_physical_adapter_returns_device_candidate_graph_before_target(
     )
 
 
+def test_packed_proposal_failure_restores_every_checkpoint_and_keeps_failed_backup(
+    monkeypatch,
+) -> None:
+    """A multi-request proposal failure must not strand later provider backups."""
+
+    runtime_ptrs = iter((0x9000, 0xA000))
+    runtime = SimpleNamespace(
+        memcpy=lambda *args: None,
+        malloc=lambda nbytes: next(runtime_ptrs),
+        free=lambda ptr: None,
+    )
+    targets = tuple(
+        SimpleNamespace(
+            position=position,
+            _last_target_hidden_normalized=True,
+            last_target_hidden=Tensor.from_handle(
+                ptr, (1, 8), DType.BF16, Device("hip", 0)
+            ),
+            runtime=runtime,
+        )
+        for position, ptr in ((5, 0x1100), (8, 0x1200))
+    )
+    rows = tuple(
+        SimpleNamespace(
+            lease=SimpleNamespace(session=target),
+            slot=SimpleNamespace(
+                generated_ids=[token], seq_position=int(target.position)
+            ),
+            mtp2_proposal_batch_calls=0,
+            mtp2_proposal_physical_rows=[],
+            mtp2_candidate_device_handoffs=0,
+        )
+        for target, token in zip(targets, (100, 200), strict=True)
+    )
+    restores: list[str] = []
+    releases: list[str] = []
+    restore_error: list[RuntimeError | None] = [RuntimeError("restore failed")]
+
+    def restore(checkpoint: str) -> None:
+        restores.append(checkpoint)
+        if checkpoint == "checkpoint-10" and restore_error[0] is not None:
+            raise restore_error[0]
+
+    def fail_proposal(context, candidate_counts) -> None:
+        raise RuntimeError("proposal failed")
+
+    executor = SimpleNamespace(
+        hidden_size=8,
+        capture_request_checkpoint=lambda request_id: f"checkpoint-{request_id}",
+        restore_request_checkpoint=restore,
+        release_request_checkpoint=lambda checkpoint: releases.append(checkpoint),
+    )
+    provider = SimpleNamespace(
+        executor=executor,
+        propose_batch_device=fail_proposal,
+    )
+    owner = SimpleNamespace(
+        capacity=2,
+        _row=lambda request_id: rows[(10, 20).index(request_id)],
+        _flush_row_owner=lambda row: None,
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = owner
+    adapter._states = {
+        request_id: _MTP2RequestState(
+            request_id=request_id,
+            provider=provider,
+            provider_pool_key=None,
+            provider_group_key=(10, 20),
+            verifier=None,
+            root_hidden_buffer=SimpleNamespace(ptr=1),
+        )
+        for request_id in (10, 20)
+    }
+    monkeypatch.setattr(
+        mtp2_module,
+        "malloc",
+        lambda nbytes, runtime: SimpleNamespace(ptr=0x9000, nbytes=nbytes),
+    )
+    monkeypatch.setattr(mtp2_module, "free", lambda buffer, runtime: None)
+    plan = SimpleNamespace(
+        speculative_request_ids=(10, 20),
+        request_ids=(10, 20),
+        candidate_counts=(1, 2),
+        provider_key="nextn",
+        cycle_id=3,
+        resident_slots=(0, 1),
+    )
+    semantics = (
+        SpeculativeRequestSemantics(10, "greedy", "verify_chain", 6, 8),
+        SpeculativeRequestSemantics(20, "greedy", "verify_chain", 9, 8),
+    )
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        adapter.propose_batch(plan, semantics)
+
+    assert restores == ["checkpoint-10", "checkpoint-20"]
+    assert releases == ["checkpoint-20"]
+    failed = adapter._states[10]
+    peer = adapter._states[20]
+    assert failed.proposal_checkpoint == "checkpoint-10"
+    assert failed.proposal_checkpoint_restorable is True
+    assert peer.proposal_checkpoint is None
+    assert peer.proposal_checkpoint_restorable is False
+
+    restore_error[0] = None
+    adapter._restore_provider_checkpoint(failed)
+    assert restores == ["checkpoint-10", "checkpoint-20", "checkpoint-10"]
+    assert releases == ["checkpoint-20", "checkpoint-10"]
+    assert failed.proposal_checkpoint is None
+    assert failed.proposal_checkpoint_restorable is False
+
+
 @pytest.mark.parametrize("target_ready", [False, True])
 def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, monkeypatch) -> None:
     monkeypatch.setattr(Qwen35GGUFMTP2Adapter, "_target_graph_supported", lambda *args: target_ready)

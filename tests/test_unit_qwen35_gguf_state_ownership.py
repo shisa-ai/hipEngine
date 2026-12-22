@@ -759,6 +759,15 @@ def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
     assert owner._resident_slot_views == [view], (
         "only one view may be registered per physical slot"
     )
+    nested = view.resident_slot_view(1)
+    assert nested is view, (
+        "a nested call must resolve to the physical root's registered view"
+    )
+    other = view.resident_slot_view(2)
+    assert other is owner.resident_slot_view(2), (
+        "a nested call for another slot must register on the physical root"
+    )
+    assert owner._resident_slot_views == [view, other]
 
     view.scratch.layer_conv_states = (DeviceBuffer(0x1000, 16),)
     view.scratch.layer_recurrent_states = (DeviceBuffer(0x2000, 32),)
@@ -773,7 +782,7 @@ def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
     allocator.assert_live(
         tuple(backups), context="root close refused while view capture active"
     )
-    assert owner._resident_slot_views == [view]
+    assert owner._resident_slot_views == [view, other]
 
     second._release_verify_initial_state_capture()
     owner.close()

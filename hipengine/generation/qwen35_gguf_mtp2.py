@@ -103,6 +103,7 @@ from hipengine.speculative.interfaces import (
     TargetVerifyBuffers,
 )
 from hipengine.speculative.mtp import MtpProposalContext
+from hipengine.speculative.native_cycle import NativeSpecTargetCommitUncertainError
 from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
 from hipengine.speculative.provider import (
     SpeculativeRequestSemantics,
@@ -436,6 +437,18 @@ def _has_device_fault(error: BaseException) -> bool:
     """Whether a failure involves a device fault or a non-recoverable interrupt."""
     return any(
         not isinstance(item, Exception) or isinstance(item, (HipError, HipblasLtError))
+        for item in _error_chain(error)
+    )
+
+
+def _uncertain_target_commit(error: BaseException) -> bool:
+    """Whether a target graph may have advanced a row nobody restored.
+
+    The host cursor cannot show this: it moves only after the graph's result is
+    read back.
+    """
+    return any(
+        isinstance(item, NativeSpecTargetCommitUncertainError) and not item.target_restored
         for item in _error_chain(error)
     )
 
@@ -3527,6 +3540,7 @@ class Qwen35GGUFMTP2Adapter:
             hidden_size=hidden_size,
         )
         journal: SpeculativeStateJournal | None = None
+        captured_states: list[_MTP2RequestState] = []
         try:
             seeds: list[Tensor] = []
             for index, target in enumerate(targets):
@@ -3567,6 +3581,12 @@ class Qwen35GGUFMTP2Adapter:
                     checkpoints[request_id] = executor.capture_request_checkpoint(
                         request_id
                     )
+                    # Publish the backup on the state before the proposal mutates
+                    # anything. A failed proposal must keep every captured backup
+                    # reachable for rollback and retry.
+                    state.proposal_checkpoint = checkpoints[request_id]
+                    state.proposal_checkpoint_restorable = True
+                    captured_states.append(state)
                     continue
                 checkpoints[request_id] = journal.capture(
                     "provider",
@@ -3580,6 +3600,7 @@ class Qwen35GGUFMTP2Adapter:
                 # failure must not leave the device backup unreachable.
                 state.proposal_checkpoint = checkpoints[request_id]
                 state.proposal_checkpoint_restorable = True
+                captured_states.append(state)
             proposal_started = time.perf_counter()
             device_draft = None
             device_proposal = None
@@ -3668,10 +3689,11 @@ class Qwen35GGUFMTP2Adapter:
                 # request keeps no half-published proposal staging.
                 self._rollback_state_journal(states[0])
                 raise
-            for request_id, checkpoint in locals().get("checkpoints", {}).items():
-                state = self._states[request_id]
-                state.provider.executor.restore_request_checkpoint(checkpoint)
-                state.provider.executor.release_request_checkpoint(checkpoint)
+            # The packed route has no adapter-level journal, so restore every
+            # captured provider backup explicitly. A failed restore keeps that
+            # state's backup published and restorable for a later retry while
+            # the remaining requests are still restored.
+            self._restore_provider_checkpoints(captured_states)
             raise
         if device_draft is None and device_proposal is None:
             assert draft is not None
@@ -6636,6 +6658,12 @@ class Qwen35GGUFMTP2Adapter:
                     ("postcommit_eager_commit_ar_fallback_refused", reason)
                 )
             return False
+        if _uncertain_target_commit(error):
+            for row in rows:
+                row.mtp2_failure_reasons.extend(
+                    ("uncertain_target_commit_ar_fallback_refused", reason)
+                )
+            return False
         for row in rows:
             if row.slot is None or row.lease is None:
                 return False
@@ -6686,13 +6714,16 @@ class Qwen35GGUFMTP2Adapter:
                 return "partial", physical.retire_ids
             return None
         committed = self._committed_request_ids(plan)
+        uncertain = _uncertain_target_commit(error)
+        if uncertain and _has_device_fault(error):
+            return None
         retirable: list[int] = []
         for request_id in plan.speculative_request_ids:
             rid = int(request_id)
             if rid in committed:
                 continue
             row = self.owner._row(rid)
-            if row is None or row.slot is None or row.lease is None:
+            if uncertain or row is None or row.slot is None or row.lease is None:
                 retirable.append(rid)
                 continue
             if int(row.lease.session.position) != int(row.slot.seq_position):

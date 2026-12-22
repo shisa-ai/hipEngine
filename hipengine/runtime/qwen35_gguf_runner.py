@@ -15827,9 +15827,17 @@ class Qwen35GGUFResidentSession:
         is scheduler-serialized, so sharing temporary buffers is intentional.
         Repeated calls for the same physical slot return the already-registered
         view so each slot has a single logical owner for capture checks and
-        teardown.
+        teardown. A call on a slot view resolves through its physical batch
+        root, so nested views cannot bypass root registration.
         """
 
+        root = getattr(self, "_resident_batch_owner", None)
+        if (
+            root is not None
+            and root is not self
+            and callable(getattr(root, "resident_slot_view", None))
+        ):
+            return root.resident_slot_view(slot)
         owner = self._target_scratch_owner
         if owner is None or self.scratch is None or self._target_layout is None:
             raise RuntimeError("resident slot views require a live target scratch owner")
