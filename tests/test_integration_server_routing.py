@@ -619,27 +619,45 @@ def test_explicit_depth_above_the_declaration_is_a_capability_refusal() -> None:
         )
 
 
-def test_automatic_route_rejects_any_explicit_only_realized_plan() -> None:
+@pytest.mark.parametrize(
+    "requested_route",
+    [_SPECULATIVE_MTP_AUTO_ROUTE, _SPECULATIVE_MTP_BATCH_ROUTE],
+)
+def test_automatic_route_rejects_any_explicit_only_realized_plan(
+    requested_route: str,
+) -> None:
+    plan = {
+        "schema_version": 1,
+        "plan_fingerprint": "sha256:" + "a" * 64,
+        "key": {"realized_group_rows": 2},
+        "admitted": True,
+        "selected_candidate_count": 2,
+        "reason": "qualified_explicit_dense_c2_k2_d24",
+        "evidence_key": "fake-explicit-c2",
+        "evidence_artifacts": ["benchmarks/results/fake-explicit-c2.json"],
+        "automatic_eligible": False,
+    }
     selected, decision = _serving_plan_route_decision(
-        {
-            "schema_version": 1,
-            "plan_fingerprint": "sha256:" + "a" * 64,
-            "key": {"realized_group_rows": 2},
-            "admitted": True,
-            "selected_candidate_count": 2,
-            "reason": "qualified_explicit_dense_c2_k2_d24",
-            "evidence_key": "fake-explicit-c2",
-            "evidence_artifacts": ["benchmarks/results/fake-explicit-c2.json"],
-            "automatic_eligible": False,
-        },
-        requested_route=_SPECULATIVE_MTP_AUTO_ROUTE,
+        {**plan, "request_mode": "automatic"},
+        requested_route=requested_route,
         group_rows=2,
         output_horizon_tokens=24,
     )
 
     assert selected == _SPECULATIVE_MTP_DEFAULT_ROUTE
     assert decision["reason"] == "automatic_mtp_scope_not_promoted"
+    assert decision["static_intent_allowed"] is False
     assert decision["selected_candidate_count"] == 0
+
+    explicit_selected, explicit = _serving_plan_route_decision(
+        {**plan, "request_mode": "explicit"},
+        requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
+        group_rows=2,
+        output_horizon_tokens=24,
+    )
+    assert explicit_selected == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert explicit["static_intent_allowed"] is True
+    assert explicit["selected_candidate_count"] == 2
 
 
 def test_completions_endpoint_routes_explicit_speculative_mtp_request() -> None:
