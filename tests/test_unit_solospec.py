@@ -373,7 +373,11 @@ def test_solospec_cycle_full_acceptance_commits_final_row():
     assert session.verify_calls == [
         (
             [10, 11, 12, 13, 14],
-            {"capture_linear_state_rows": True, "defer_linear_state_commit": True},
+            {
+                "bulk_attention_mode": "native",
+                "capture_linear_state_rows": True,
+                "defer_linear_state_commit": True,
+            },
         )
     ]
     assert session.commits == [(4, 8)]

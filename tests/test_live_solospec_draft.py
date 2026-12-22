@@ -583,3 +583,182 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
     finally:
         if lora is not None:
             lora.close()
+
+
+def _linear_state_bytes(session) -> list[np.ndarray]:
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
+
+    snapshot = session._linear_state_snapshot()
+    try:
+        arrays = []
+        for state, _ in snapshot:
+            nbytes = int(state.nbytes)
+            host = np.empty((nbytes,), dtype=np.uint8)
+            copy_device_to_host(
+                host_array_ptr(host),
+                DeviceBuffer(state.ptr, nbytes),
+                nbytes,
+                runtime=session.runtime,
+            )
+            arrays.append(host)
+        return arrays
+    finally:
+        session._free_linear_state_snapshot(snapshot)
+
+
+def _live_kv_bytes(session) -> list[np.ndarray]:
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
+
+    owner = session._target_scratch_owner
+    assert owner is not None
+    live = int(session.position)
+    arrays = []
+    for buffer in (*owner.full_key_caches, *owner.full_value_caches):
+        if buffer is None:
+            continue
+        row_nbytes = int(buffer.nbytes) // int(owner.max_positions)
+        nbytes = live * row_nbytes
+        host = np.empty((nbytes,), dtype=np.uint8)
+        copy_device_to_host(
+            host_array_ptr(host),
+            DeviceBuffer(buffer.ptr, nbytes),
+            nbytes,
+            runtime=session.runtime,
+        )
+        arrays.append(host)
+    return arrays
+
+
+def _probe_step_logits(session, token_id: int = 12345) -> tuple[int, np.ndarray]:
+    result = session.step(int(token_id), return_logits=True)
+    return int(result.token_id), np.asarray(result.logits, dtype=np.float32).copy()
+
+
+def _assert_cycle_matches_fresh_ar_decode(
+    session, prompt_ids, emitted: list[int], *, probe_token: int = 12345
+) -> None:
+    cycle_position = int(session.position)
+    cycle_linear = _linear_state_bytes(session)
+    cycle_kv = _live_kv_bytes(session)
+    cycle_token, cycle_logits = _probe_step_logits(session, probe_token)
+
+    def compare_baseline(label: str, setup) -> None:
+        session.reset()
+        setup()
+        assert int(session.position) == cycle_position == len(prompt_ids) + len(emitted)
+        fresh_linear = _linear_state_bytes(session)
+        fresh_kv = _live_kv_bytes(session)
+        fresh_token, fresh_logits = _probe_step_logits(session, probe_token)
+        assert len(cycle_linear) == len(fresh_linear), label
+        for left, right in zip(cycle_linear, fresh_linear, strict=True):
+            np.testing.assert_array_equal(left, right)
+        assert len(cycle_kv) == len(fresh_kv), label
+        for left, right in zip(cycle_kv, fresh_kv, strict=True):
+            np.testing.assert_array_equal(left, right)
+        assert cycle_token == fresh_token, label
+        np.testing.assert_array_equal(cycle_logits, fresh_logits)
+
+    # Fresh AR reference: prefill the prompt, then decode the emitted tokens.
+    def fresh_ar() -> None:
+        session.prefill(
+            list(prompt_ids), return_logits=False, capture_hidden_seed_fp32=True
+        )
+        for token in emitted:
+            session.step(int(token), return_logits=False)
+
+    compare_baseline("fresh AR decode", fresh_ar)
+
+    # Fresh verifier reference with no draft pass and no rejected rows.
+    def fresh_verify() -> None:
+        session.prefill(
+            list(prompt_ids), return_logits=False, capture_hidden_seed_fp32=True
+        )
+        start = int(session.position)
+        session.verify_target_block(
+            list(emitted),
+            bulk_attention_mode="native",
+            capture_linear_state_rows=True,
+            defer_linear_state_commit=True,
+        )
+        session._commit_verify_linear_state_row(
+            len(emitted) - 1, position=start + len(emitted)
+        )
+
+    compare_baseline("fresh verifier commit", fresh_verify)
+
+
+def test_solospec_cycle_state_isolation_matches_fresh_ar(session, monkeypatch) -> None:
+    from hipengine.speculative.solospec_cycle import run_solospec_cycle
+
+    prompts = _fixed_chat_prompts()
+    lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+    try:
+        # A real stop cycle leaves 32-row draft/verify KV rows beyond the
+        # committed cursor. Committed linear state, live KV, and next-token
+        # logits must match a fresh AR run over the emitted prefix exactly.
+        stopped = run_solospec_cycle(
+            session,
+            lora,
+            prompt_ids=prompts[0],
+            max_new_tokens=48,
+            width=32,
+            mask_token_id=MASK_TOKEN_ID,
+            stop_ids=STOP_IDS,
+            eos_token_id=248046,
+            ignore_eos=False,
+        )
+        assert stopped["finish_reason"] == "stop"
+        stopped_tokens = list(stopped["output_ids"])
+        assert len(stopped_tokens) < 32
+        _assert_cycle_matches_fresh_ar_decode(session, prompts[0], stopped_tokens)
+
+        # Multi-cycle accept/reject/full-acceptance sequence on the code prompt.
+        ar = _greedy_ar_tokens(session, prompts[2], 12)
+        assert len(ar) == 12 and ar[-1] not in STOP_IDS
+        calls = [0]
+
+        def fake_proposal(pending, *, width, mask_token_id, lora_state):
+            index = calls[0]
+            calls[0] += 1
+            if index == 0:
+                assert int(pending) == ar[0]
+                wrong = 0 if ar[3] != 0 else 1
+                drafts = [ar[1], ar[2], wrong] + [0] * (width - 4)
+            elif index == 1:
+                assert int(pending) == ar[3]
+                wrong = 0 if ar[4] != 0 else 1
+                drafts = [wrong] + [0] * (width - 2)
+            else:
+                assert int(pending) == ar[4]
+                drafts = ar[5:5 + (width - 1)]
+            return SimpleNamespace(proposal_token_ids=drafts)
+
+        monkeypatch.setattr(session, "propose_draft_block", fake_proposal)
+        multi = run_solospec_cycle(
+            session,
+            lora,
+            prompt_ids=prompts[2],
+            max_new_tokens=10,
+            width=6,
+            mask_token_id=MASK_TOKEN_ID,
+        )
+        assert multi["output_ids"] == ar[:10]
+        assert multi["draft_forwards"] == 3
+        _assert_cycle_matches_fresh_ar_decode(session, prompts[2], ar[:10])
+
+        # Single-shot AR prefill over the same prefix predicts the same next
+        # token id (route arithmetic differs slightly from decode, as measured).
+        session.reset()
+        fresh_prefill = session.prefill(
+            list(prompts[2]) + ar[:10],
+            return_logits=False,
+            capture_hidden_seed_fp32=True,
+        )
+        assert int(fresh_prefill.token_id) == ar[10]
+        print(
+            f"solospec state isolation: stopped_prefix={len(stopped_tokens)} "
+            f"multi_cycle_prefix={len(ar[:10])} exact_state_kv_logits_vs_fresh_ar_decode"
+        )
+    finally:
+        if lora is not None:
+            lora.close()

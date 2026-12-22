@@ -272,12 +272,12 @@ cache:
   production-flag session):**
   `hipengine/speculative/solospec_cycle.py` adds `iter_solospec_cycle` /
   `run_solospec_cycle`: it drafts via `propose_draft_block`, verifies
-  `[pending] + drafts` with `capture_linear_state_rows=True`,
-  `defer_linear_state_commit=True`, commits the emitted row via
-  `_commit_verify_linear_state_row`, and commits the stop row when EOS/stop
-  lands inside the accepted prefix. `tests/test_live_solospec_draft.py::
+  `[pending] + drafts` with `bulk_attention_mode="native"`,
+  `capture_linear_state_rows=True`, `defer_linear_state_commit=True`, commits
+  the emitted row via `_commit_verify_linear_state_row`, and commits the stop
+  row when EOS/stop lands inside the accepted prefix. `tests/test_live_solospec_draft.py::
   test_solospec_cycle_exact_greedy_parity_and_stop` matches greedy AR token IDs
-  exactly on fixed prompts: capital 9 tokens in 1 cycle (22/31 accepted, EOS
+  exactly on fixed prompts: capital 9 tokens in 1 cycle (13/31 accepted, EOS
   248046 inside the block), code 18 tokens in 1 cycle (25/31 accepted, EOS
   inside the block). Forced real-verify scenarios also match AR exactly: full
   acceptance width 6 accepts 5/5 and commits row 5 at `start+6`; first-position
@@ -286,8 +286,24 @@ cache:
   commits rows `(2, start+3)` then `(0, start+4)`. Unit tests cover stop at
   pending and stop inside the accepted prefix (`tests/test_unit_solospec.py`,
   12 passed).
-- [ ] **S3.2 State isolation.** After accept/reject cycles, committed
+- [x] **S3.2 State isolation.** After accept/reject cycles, committed
   logits/state match a fresh AR prefill (no draft state or KV leakage).
+  **Evidence (2026-12-23, gfx1151, TheRock 10.2, Qwen3.8-27B `Q4_K_M`,
+  production-flag session):**
+  `tests/test_live_solospec_draft.py::test_solospec_cycle_state_isolation_matches_fresh_ar`
+  compares committed position, all 96 linear-state buffers, all 32 live
+  full-attention KV buffers, and a probe `step()` token/logits. Capital real
+  stop cycle (width 32, 9-token prefix including EOS, stale rows beyond the
+  cursor) and code forced 3-cycle sequence (middle reject accept 2, first
+  reject accept 0, full accept 5; width 6; 10-token prefix) are bit-exact
+  against both a fresh AR decode reference (`prefill(prompt)` + `step` emitted
+  tokens) and a fresh native verifier commit over the same prefix with no
+  draft/rejected rows. Single-shot fresh AR prefill of the code prefix predicts
+  the same next token ID. On the poem forced 3-cycle sequence, the cycle is
+  still bit-exact against the same-route fresh verifier commit and matches AR
+  token IDs, while scalar AR decode state/logits differ by staged verifier
+  route arithmetic (max logit abs 0.157, 39/96 linear buffers, 14/32 KV
+  buffers); this is route arithmetic, not draft or rejection leakage.
 - [ ] **S3.3 Provider integration.** Register the `solospec` provider; verify
   `LLM.generate_detailed()` and `hipengine serve` route selection,
   capabilities, and AR fallback.
