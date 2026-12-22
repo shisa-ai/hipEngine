@@ -20,6 +20,15 @@ def test_order_rotates_every_method_through_each_position():
     assert method_order(4) == orders[0]
 
 
+def test_method_subset_rotates_and_validates():
+    methods = ("ar", "mtp", "dflash2")
+    assert {method_order(i, methods)[0] for i in range(3)} == set(methods)
+    rows = [dict(method=m, output_ids=[1, 2]) for m in methods]
+    validate_group(rows, {}, "p", expected_tokens=2, methods=methods)
+    with pytest.raises(ValueError, match="incomplete"):
+        validate_group(rows, {}, "p", expected_tokens=2)
+
+
 @pytest.mark.parametrize("separate_terminal", [False, True])
 def test_stream_timing_preserves_empty_token_chunks_and_final_ids(separate_terminal):
     events = [chunk(), chunk("")]

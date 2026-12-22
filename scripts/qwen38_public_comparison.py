@@ -35,11 +35,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 METHODS = ("ar", "mtp", "eagle4", "dspine")
+# Feature drafters and the candidate budget each one is compared at.
+DRAFTER_BUDGETS = {"eagle4": 3, "dspine": 5, "dflash2": 7}
+ALL_METHODS = ("ar", "mtp", *DRAFTER_BUDGETS)
 
 
-def method_order(index):
-    offset = index % len(METHODS)
-    return METHODS[offset:] + METHODS[:offset]
+def method_order(index, methods=METHODS):
+    offset = index % len(methods)
+    return methods[offset:] + methods[:offset]
 
 
 def consume_stream(stream, *, expected_tokens, clock=time.perf_counter):
@@ -84,10 +87,11 @@ def consume_stream(stream, *, expected_tokens, clock=time.perf_counter):
     )
 
 
-def validate_group(rows, previous, prompt_id, *, expected_tokens, execution_profile="strict"):
+def validate_group(rows, previous, prompt_id, *, expected_tokens, execution_profile="strict",
+                   methods=METHODS):
     if execution_profile not in {"strict", "production"}:
         raise ValueError("unsupported comparison profile")
-    if {r["method"] for r in rows} != set(METHODS) or len(rows) != len(METHODS):
+    if {r["method"] for r in rows} != set(methods) or len(rows) != len(methods):
         raise ValueError("incomplete method group")
     ar = next(r["output_ids"] for r in rows if r["method"] == "ar")
     for row in rows:
@@ -169,7 +173,7 @@ def run_one(llm, method, prompt, tokens):
                    and mtp.get("candidate_budget") == 3
                    and bool(mtp.get("selected_depth_histogram"))
                    and set(mtp["selected_depth_histogram"]) <= {"1", "2", "3"})
-    elif method in ("eagle4", "dspine"):
+    elif method in DRAFTER_BUDGETS:
         engaged = (str(route).startswith(f"qwen35_gguf_{method}_")
                    and diagnostics.get("draft_forwards", 0) > 0
                    and diagnostics.get("graph_verify_cycles") == diagnostics["draft_forwards"])
@@ -213,6 +217,13 @@ def run(args):
 
     if args.repetitions < 1 or args.tokens < 2 or args.limit < 0:
         raise ValueError("require positive repetitions, tokens >= 2 and limit >= 0")
+    methods = tuple(args.methods)
+    if len(set(methods)) != len(methods) or "ar" not in methods:
+        raise ValueError("methods must be unique and include ar")
+    drafters = [m for m in methods if m in DRAFTER_BUDGETS]
+    for method in drafters:
+        if getattr(args, method) is None:
+            raise ValueError(f"--{method} drafter path is required")
     prompts = []
     for path in args.prompts:
         for row in load_prompt_rows(path):
@@ -228,14 +239,14 @@ def run(args):
                                 execution_profile=args.execution_profile,
                                 correctness="same-method repeat exactness; production cross-route IDs diagnostic",
                                 quality_equivalence="not established by this timing harness",
-                                order="rotate AR/MTP/EAGLE/DSpine each prompt/repetition group",
+                                order="rotate " + "/".join(methods) + " each prompt/repetition group",
                                 prompt_format="raw user content; no chat template", prefix_cache="off",
                                 warmup="one 33-token first-use request per method after prepare",
                                 first_use_scope="post-prepare; shared AR/MTP target; OS/JIT caches not cleared",
                                 timing="external request wall and first-to-last token arrival",
-                                resident_owners="three targets; AR/MTP share one; sequential requests",
+                                resident_owners="one target per drafter; AR/MTP share one; sequential requests",
                                 full_suite=not args.limit, concurrency=1, kv_storage="bf16",
-                                candidate_budgets=dict(mtp=3, eagle4=3, dspine=5)),
+                                candidate_budgets=dict(mtp=3, **{m: DRAFTER_BUDGETS[m] for m in drafters})),
                   prompts=prompts, prepare_s={}, owners={})
     report["provenance"] = collect_artifact_provenance(
         repo_root=ROOT, configured_backend=args.backend, model_path=args.model,
@@ -244,7 +255,7 @@ def run(args):
         warmups=1, repetitions=args.repetitions, timing_protocol=report["protocol"]["timing"],
         profiler={"enabled": False},
     )
-    report["drafter_identity"] = {m: collect_model_identity(getattr(args, m)) for m in ("eagle4", "dspine")}
+    report["drafter_identity"] = {m: collect_model_identity(getattr(args, m)) for m in drafters}
     report["source_sha256"] = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in [Path(__file__), *args.prompts]}
 
@@ -260,12 +271,12 @@ def run(args):
         args.output.write_text(json.dumps(report, indent=2, default=str) + "\n")
 
     try:
-        for method in ("ar", "eagle4", "dspine"):
+        for method in ("ar", *drafters):
             started = time.perf_counter()
             kwargs = {} if method == "ar" else dict(speculative_provider=method, draft_model=str(getattr(args, method)))
             llm = LLM(args.model, backend=args.backend, max_active_requests=1,
                       max_sequence_length=args.context, execution_profile=args.execution_profile, prefix_cache="off",
-                      speculative_candidate_budget=5 if method == "dspine" else 3, **kwargs)
+                      speculative_candidate_budget=DRAFTER_BUDGETS.get(method, 3), **kwargs)
             owners[method] = llm
             llm.prepare(max_sequence_length=args.context)
             report["prepare_s"][method] = time.perf_counter() - started
@@ -277,7 +288,7 @@ def run(args):
             if len(prompt["ids"]) + max(args.tokens, 33) + 32 > args.context:
                 raise ValueError("prompt/output/workspace exceeds configured context")
         warm_ids = tuple(tokenizer.tokenize("Explain why the sky is blue in one sentence."))
-        for method in METHODS:
+        for method in methods:
             row = run_one(owners[method], method, warm_ids, 33)
             first_use.append(row)
             report["owners"][method] = owner_details(owners[method])
@@ -285,12 +296,13 @@ def run(args):
             save()
             if not row["intended_route_ran"]:
                 raise ValueError(f"intended {method} route did not run; see first_use telemetry")
-        validate_group(first_use, {}, "first_use", expected_tokens=33, execution_profile=args.execution_profile)
+        validate_group(first_use, {}, "first_use", expected_tokens=33, execution_profile=args.execution_profile,
+                       methods=methods)
         previous = {}
         for rep in range(args.repetitions):
             for index, prompt in enumerate(prompts):
                 group = []
-                for method in method_order(rep * len(prompts) + index):
+                for method in method_order(rep * len(prompts) + index, methods):
                     row = run_one(owners[method], method, tuple(prompt["ids"]), args.tokens)
                     row.update(prompt_id=prompt["id"], category=prompt["category"], repetition=rep,
                                prompt_tokens=len(prompt["ids"]), order_index=len(group))
@@ -301,7 +313,7 @@ def run(args):
                     if not row["intended_route_ran"]:
                         raise ValueError(f"intended {method} route did not run; see last row telemetry")
                 validate_group(group, previous, prompt["id"], expected_tokens=args.tokens,
-                               execution_profile=args.execution_profile)
+                               execution_profile=args.execution_profile, methods=methods)
                 save()
         report["completed"] = True
     except BaseException as exc:
@@ -309,7 +321,7 @@ def run(args):
         raise
     finally:
         try:
-            for method in ("ar", "eagle4", "dspine"):
+            for method in ("ar", *drafters):
                 if method in owners:
                     owners[method].close()
         finally:
@@ -322,8 +334,9 @@ def main():
     parser.add_argument("--model", default="/models/gguf/Qwen3.8-27B-Q4_K_M.gguf")
     parser.add_argument("--backend", default="hip_gfx1151")
     parser.add_argument("--execution-profile", choices=("production", "strict"), default="production")
-    parser.add_argument("--eagle4", type=Path, required=True)
-    parser.add_argument("--dspine", type=Path, required=True)
+    parser.add_argument("--methods", nargs="+", choices=ALL_METHODS, default=list(METHODS))
+    for method in DRAFTER_BUDGETS:
+        parser.add_argument(f"--{method}", type=Path, help=f"{method} drafter directory")
     parser.add_argument("--prompts", type=Path, nargs="+", default=[
         ROOT / "benchmarks/prompts/mtpbench-code-general-ja.jsonl",
         ROOT / "benchmarks/prompts/gdn-prefill-category-heldouts.jsonl"])
