@@ -8,7 +8,7 @@ from pathlib import Path
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.gdn_output_gate import normalize_gdn_output_gate_type
 from hipengine.core.ctypes_cache import signed_kernel_fn
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("evie_ops.hip")
@@ -70,7 +70,7 @@ def build_evie_ops(
 
 def _check_launch(runtime: HipRuntime, err: int) -> None:
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"evie_ops kernel launch failed with {err}")
+        raise HipError(err, "evie_ops kernel launch failed")
 
 
 def _fn(library: ctypes.CDLL, symbol: str, argtypes: list) -> "ctypes._FuncPtr":

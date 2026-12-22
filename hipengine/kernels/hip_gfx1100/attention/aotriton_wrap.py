@@ -13,7 +13,7 @@ from typing import Sequence
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.hip_gfx1100.attention.aotriton import AotritonRuntimeTree, aotriton_runtime_tree
 from hipengine.kernels.registry import KernelKey, register
 
@@ -457,7 +457,7 @@ def _link_flags(runtime: AotritonRuntimeTree) -> tuple[str, ...]:
 
 def _check_hip(runtime: HipRuntime, err: int) -> None:
     if err != 0:
-        raise RuntimeError(f"AOTriton HIP call failed: {runtime.error_string(err)} ({err})")
+        raise HipError(err, f"AOTriton HIP call failed: {runtime.error_string(err)}")
 
 
 register_aotriton_wrap_kernels()

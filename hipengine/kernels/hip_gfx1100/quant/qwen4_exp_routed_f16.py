@@ -17,6 +17,7 @@ from pathlib import Path
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.hip import (
     HIP_SUCCESS,
+    HipError,
     HipRuntime,
     device_compute_units,
     get_hip_runtime,
@@ -108,7 +109,7 @@ def routed_f16_tile_capacity(compact_rows: int, num_experts: int, tile_rows: int
 
 def _check(err: int, runtime: HipRuntime, name: str) -> None:
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"{name} failed: {runtime.error_string(err)}")
+        raise HipError(err, f"{name} failed: {runtime.error_string(err)}")
 
 
 VERIFY_MAP_VARIANT = "routed_f16_verify_map32"

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hipengine.core.build import build_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipError, get_hip_runtime
 
 _V = ctypes.c_void_p
 _I = ctypes.c_int
@@ -67,7 +67,7 @@ def nemochonk_index_pack_query_panels(
         float(weights_scale), float(amax_floor), int(stream),
     )
     if status != 0:
-        raise RuntimeError(f"nemochonk_index_pack_query_panels failed: {status}")
+        raise HipError(status, "nemochonk_index_pack_query_panels failed")
 
 
 def nemochonk_index_pack_key_panels(
@@ -99,7 +99,7 @@ def nemochonk_index_pack_key_panels(
         int(block_shift), int(max_blocks), int(stream),
     )
     if status != 0:
-        raise RuntimeError(f"nemochonk_index_pack_key_panels failed: {status}")
+        raise HipError(status, "nemochonk_index_pack_key_panels failed")
 
 
 def nemochonk_index_panel_scores(
@@ -131,7 +131,7 @@ def nemochonk_index_panel_scores(
         int(key_start), int(key_end), int(stream),
     )
     if status != 0:
-        raise RuntimeError(f"nemochonk_index_panel_scores failed: {status}")
+        raise HipError(status, "nemochonk_index_panel_scores failed")
 
 
 def nemochonk_index_topk(
@@ -158,4 +158,4 @@ def nemochonk_index_topk(
         int(capacity), int(topk), int(stream),
     )
     if status != 0:
-        raise RuntimeError(f"nemochonk_index_topk failed: {status}")
+        raise HipError(status, "nemochonk_index_topk failed")

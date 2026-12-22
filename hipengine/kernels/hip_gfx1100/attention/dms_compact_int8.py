@@ -5,6 +5,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import build_hip
+from hipengine.core.hip import HipError
 from hipengine.kernels.registry import KernelKey, register
 
 
@@ -25,7 +26,7 @@ def _call(symbol, pointers, scalars, *, stream, library):
     fn.restype = ctypes.c_int
     error = fn(*args)
     if error:
-        raise RuntimeError(f"{symbol} failed with HIP error {error}")
+        raise HipError(error, f"{symbol} failed")
 
 
 def dms_streaming_pack_int8(k, v, evict, base, capacity, live, starts, tokens,

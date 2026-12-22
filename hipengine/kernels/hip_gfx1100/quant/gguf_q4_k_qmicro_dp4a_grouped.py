@@ -18,7 +18,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_q4_k_qmicro_dp4a_grouped.hip")
@@ -117,7 +117,7 @@ def _launch(
         ctypes.c_void_p(int(stream)),
     )
     if err != 0:
-        raise RuntimeError(f"q4 qmicro dp4a grouped launch failed: {err}")
+        raise HipError(err, "q4 qmicro dp4a grouped launch failed")
 
 
 def _validate_shape(rows: int, in_features: int, out_features: int) -> None:

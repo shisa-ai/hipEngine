@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Mapping
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.core.specdec2_scope import (
     physical_exact_rowtiles_enabled,
     q6_t16_physical_mixed_rowtiles_enabled,
@@ -1726,7 +1726,7 @@ def gguf_q6_k_t16_qmicro_planar_q8_1_dp4a_gemv_grouped_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if err != 0:
-        raise RuntimeError(f"grouped planar Q8_1 projection launch failed: {err}")
+        raise HipError(err, "grouped planar Q8_1 projection launch failed")
 
 
 def gguf_q6_k_t16_qmicro_planar_q8_1_dp4a_gemv_bf16_residual_bf16_out(

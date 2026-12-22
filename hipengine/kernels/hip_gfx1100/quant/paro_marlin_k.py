@@ -6,7 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("paro_marlin_k.hip")
@@ -122,7 +122,7 @@ def gemv_paro_marlin_k_fma_fp16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"{_SYMBOL_FMA_FP16} failed with HIP error {err}: {runtime.get_error_string(err)}")
+        raise HipError(err, f"{_SYMBOL_FMA_FP16} failed: {runtime.error_string(err)}")
 
 
 def gemv_paro_marlin_k_fma_multi_row_fp16(
@@ -184,8 +184,8 @@ def gemv_paro_marlin_k_fma_multi_row_fp16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_SYMBOL_FMA_MULTI_ROW_FP16} failed with HIP error {err}: {runtime.get_error_string(err)}"
+        raise HipError(
+            err, f"{_SYMBOL_FMA_MULTI_ROW_FP16} failed: {runtime.error_string(err)}"
         )
 
 

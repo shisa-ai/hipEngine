@@ -15,7 +15,7 @@ from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.kvcache import KVLiveSpans
 
@@ -105,7 +105,7 @@ def _call(symbol: str, argtypes, args, library, runtime) -> None:
     fn.restype = ctypes.c_int
     err = fn(*args)
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"{symbol} failed: {active.error_string(err)}")
+        raise HipError(err, f"{symbol} failed: {active.error_string(err)}")
 
 
 def qwen4_exp_qsa_wmma_gather_kv_f16(

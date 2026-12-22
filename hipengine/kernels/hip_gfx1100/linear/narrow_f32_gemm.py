@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, capture_stream
+from hipengine.core.hip import HIP_SUCCESS, HipError, capture_stream
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("narrow_f32_gemm.hip")
@@ -93,7 +93,7 @@ def narrow_f32_gemm(x_ptr: int, weight_ptr: int, out_ptr: int, rows: int, in_fea
     err = _symbol(out_features)(ctypes.c_void_p(x_ptr), ctypes.c_void_p(weight_ptr), ctypes.c_void_p(out_ptr),
                                 rows, in_features, capture_stream() if stream is None else stream)
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"narrow FP32 GEMM failed with HIP error {err}")
+        raise HipError(err, "narrow FP32 GEMM failed")
     return True
 
 
@@ -111,7 +111,7 @@ def small_rows(x, weight, out, rows, k, m, *, stream=None):
         return False
     err = _small_symbol()(x, weight, out, rows, k, m, capture_stream() if stream is None else stream)
     if err != HIP_SUCCESS:
-        raise RuntimeError(f'small rows HIP error {err}')
+        raise HipError(err, "small rows launch failed")
     return True
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.ctypes_cache import signed_kernel_fn
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_q5_1.hip")
@@ -1176,7 +1176,7 @@ def _q5_1_iu8_risk_prefill(
         stream,
     )
     if int(error) != HIP_SUCCESS:
-        raise RuntimeError(f"{symbol} failed with HIP error {int(error)}")
+        raise HipError(int(error), f"{symbol} failed")
 
 
 def qwen4_exp_q5_1_selected_wmma_iu8_risk_prefill_bf16_bf16_out(

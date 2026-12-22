@@ -6,7 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_q8_0_t16_small_batch.hip")
@@ -78,7 +78,7 @@ def _launch(
     fn.restype = ctypes.c_int
     err = fn(x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, stream)
     if err != 0:
-        raise RuntimeError(f"q8_0 T16 small-batch iu8 WMMA launch failed: {err}")
+        raise HipError(err, "q8_0 T16 small-batch iu8 WMMA launch failed")
 
 
 def _validate_launch(
@@ -121,7 +121,7 @@ def gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_bf16_bf16_out(
     err = fn(x_ptr, tiles_a_ptr, tiles_b_ptr, out_a_ptr, out_b_ptr, rows,
              in_features, out_features_a, out_features_b, stream)
     if err != 0:
-        raise RuntimeError(f"q8_0 T16 small-batch dual iu8 WMMA launch failed: {err}")
+        raise HipError(err, "q8_0 T16 small-batch dual iu8 WMMA launch failed")
 
 
 def gguf_q8_0_t16_small_batch_iu8_wmma_w8_triple_bf16_bf16_out(
@@ -141,7 +141,7 @@ def gguf_q8_0_t16_small_batch_iu8_wmma_w8_triple_bf16_bf16_out(
              out_c_ptr, rows, in_features, out_features_a, out_features_b,
              out_features_c, stream)
     if err != 0:
-        raise RuntimeError(f"q8_0 T16 small-batch triple iu8 WMMA launch failed: {err}")
+        raise HipError(err, "q8_0 T16 small-batch triple iu8 WMMA launch failed")
 
 
 def gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out(
@@ -159,7 +159,7 @@ def gguf_q8_0_t16_small_batch_iu8_wmma_w8_dual_concat_bf16_bf16_out(
     err = fn(x_ptr, tiles_a_ptr, tiles_b_ptr, out_ptr, rows, in_features,
              out_features_a, out_features_b, stream)
     if err != 0:
-        raise RuntimeError(f"q8_0 T16 small-batch dual concat iu8 WMMA launch failed: {err}")
+        raise HipError(err, "q8_0 T16 small-batch dual concat iu8 WMMA launch failed")
 
 
 def register_gguf_q8_0_t16_small_batch_kernels(*, replace: bool = True) -> None:
