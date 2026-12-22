@@ -3587,7 +3587,10 @@ class _MTPCircuitBreaker:
         scope: tuple[str, str, str, str],
         exc: BaseException,
     ) -> None:
-        if isinstance(exc, (NotImplementedError, ValueError, GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError)):
+        if isinstance(exc, (
+            NotImplementedError, ValueError, GenerationAdmissionRejected,
+            GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError,
+        )):
             return
         failures = self._failures.get(scope, 0) + 1
         self._failures[scope] = failures

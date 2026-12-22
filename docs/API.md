@@ -241,8 +241,8 @@ target's allocated capacity, with no fixed 1,023-token admission cap.
 Capabilities also expose the
 restart-scoped circuit breaker. Repeated backend/runtime failures open one
 model/backend/profile/context scope, where the context bucket is the realized
-prompt length rounded up to 256 tokens; client validation errors, request
-cancellation, and deadline errors do not count.
+prompt length rounded up to 256 tokens. Retryable admission rejections,
+client validation errors, cancellations and deadline errors do not count.
 `POST /v1/hipengine/speculative_mtp/rollback` disables MTP for all new requests without
 racing in-flight cycles, and restart resets the state. An explicit MTP request
 then fails with `engine_unavailable` and the reason `mtp_circuit_breaker_open`

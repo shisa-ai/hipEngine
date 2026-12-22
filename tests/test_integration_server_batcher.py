@@ -306,6 +306,32 @@ def test_mtp_circuit_breaker_opens_by_scope_and_restart_resets() -> None:
     assert restarted.is_open(scope) is False
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_retryable_mtp_admission_does_not_trip_breaker(stream: bool) -> None:
+    class BusyEngine(SpeculativeMTPFakeLLM):
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            raise GenerationAdmissionRejected("KV pool full", resource="kv_pool")
+
+        stream_speculative_mtp_detailed = generate_speculative_mtp_detailed
+
+    async def run() -> None:
+        fake = BusyEngine()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        kwargs = dict(prompts=("prompt",), sampling=SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE)
+        with pytest.raises(OpenAIHTTPError) as error:
+            if stream:
+                await anext(batcher.stream(**kwargs))
+            else:
+                await batcher.submit(**kwargs)
+        assert error.value.code == "engine_busy"
+        assert breaker.snapshot()["failures"] == []
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("controlled", [False, True])
 def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: bool) -> None:
     async def run() -> None:
