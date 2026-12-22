@@ -500,6 +500,8 @@ __global__ void dms_compact_attn_decode_kernel(
     __syncthreads();
   }
   const float max_score = partial[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int32_t t = tid; t < live; t += kDmsPackThreads) {

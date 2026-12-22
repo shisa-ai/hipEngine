@@ -58,6 +58,8 @@ extern "C" __global__ void hy4_sink_softmax_f32(float* __restrict__ scores,
   }
   __syncthreads();
   const float maximum = partial[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t s = threadIdx.x; s < seq; s += HY4_SOFTMAX_BLOCK) {

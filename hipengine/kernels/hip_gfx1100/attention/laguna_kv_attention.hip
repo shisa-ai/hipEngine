@@ -946,6 +946,8 @@ __global__ void laguna_global_attention_decode_bf16_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {
@@ -1081,6 +1083,8 @@ __global__ void laguna_global_attention_decode_single_page_bf16_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {
@@ -1218,6 +1222,8 @@ __global__ void laguna_global_attention_decode_single_page_softplus_gate_bf16_ke
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {
@@ -1666,6 +1672,8 @@ __global__ __launch_bounds__(256) void laguna_global_attention_split_exact_reduc
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp; token < context_len; token += NUM_WARPS) {
@@ -1757,6 +1765,8 @@ __global__ __launch_bounds__(256) void laguna_global_attention_split_exact_gated
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp; token < context_len; token += NUM_WARPS) {
@@ -1849,6 +1859,8 @@ void laguna_global_attention_split_exact_exp32_normalize_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   constexpr int kSoftmaxBatch = 32;
@@ -1941,6 +1953,8 @@ void laguna_global_attention_split_exact_exp32_denominator_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   constexpr int kSoftmaxBatch = 32;
@@ -2936,6 +2950,8 @@ void laguna_global_attention_split_exact_gated_fixedshape_reduce_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int token = warp; token < context_len; token += kNumWarps) {
@@ -4045,6 +4061,8 @@ __global__ void laguna_global_attention_prefill_bf16_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {
@@ -4203,6 +4221,8 @@ __global__ void laguna_global_attention_prefill_cached_exact_bf16_kernel(
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {
@@ -4356,6 +4376,8 @@ __global__ void laguna_global_attention_prefill_dense_initial_fixed512_cached_ex
   }
   __syncthreads();
   const float max_score = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   float local_sum = 0.0f;
   for (int64_t token = warp_id; token < context_len; token += num_warps) {

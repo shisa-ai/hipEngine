@@ -60,6 +60,8 @@ __global__ void maple_router_topk_kernel(
     __syncthreads();
   }
   const float max_logit = reduction[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
   const float exponential = tid < num_experts ? expf(logits[tid] - max_logit) : 0.0f;
   probabilities[tid] = exponential;
   reduction[tid] = exponential;
@@ -153,6 +155,8 @@ __global__ void maple_router_softmax_topk_kernel(
     __syncthreads();
   }
   const float max_logit = red[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
   const float ex = (t < num_experts) ? expf(logits[t] - max_logit) : 0.0f;
   probs[t] = ex;
   red[t] = ex;
@@ -253,6 +257,8 @@ __global__ void maple_router_topk_single_dispatch_kernel(
     __syncthreads();
   }
   const float max_logit = red[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
   const float ex = (t < num_experts) ? expf(logits[t] - max_logit) : 0.0f;
   probs[t] = ex;
   red[t] = ex;
@@ -346,6 +352,8 @@ __global__ void maple_router_softmax_topk_batched_kernel(
     __syncthreads();
   }
   const float max_logit = red[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
   const float ex = (t < num_experts) ? expf(logits[t] - max_logit) : 0.0f;
   probs[t] = ex;
   red[t] = ex;

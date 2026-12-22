@@ -90,7 +90,7 @@ def test_gated_single_page_source_is_exact_one_page_plus_gate_epilogue() -> None
         "static_cast<int64_t>(base_offsets[0]) * block_size + token"
     ) == 2
     assert "context_len > block_size" in candidate
-    assert candidate.count("__syncthreads()") == one_page.count("__syncthreads()") == 5
+    assert candidate.count("__syncthreads()") == one_page.count("__syncthreads()") == 6
     assert candidate.count("laguna_softplus_f32(gate[q_head])") == 1
     assert source.count(f'extern "C" int {_SYMBOL}(') == 1
 

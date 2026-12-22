@@ -237,6 +237,8 @@ gemma4_attention_decode_int8_per_token_head_kernel(
     return;
   }
   const float row_max = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   // Pass 2: denominator. Masked slots stay zero even when the whole row is
   // masked (row_max is -inf), because a non-finite score is never exponentiated.
@@ -442,6 +444,8 @@ gemma4_attention_prefill_int8_per_token_head_kernel(
     return;
   }
   const float row_max = warp_buf[0];
+  // Every thread must read the row max before its slot is reused below.
+  __syncthreads();
 
   // Pass 2: denominator. Masked slots stay zero even when the whole row is
   // masked (row_max is -inf), because a non-finite score is never exponentiated.

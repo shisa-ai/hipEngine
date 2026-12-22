@@ -681,6 +681,9 @@ __global__ void sampler_temperature_rows_i32_kernel(
     return;
   }
 
+  // Every thread must read row_max before shared_values is reused below.
+  __syncthreads();
+
   float local_sum = 0.0f;
   auto consume_sum = [&](int64_t i, float value) {
     (void)i;
@@ -969,6 +972,9 @@ __global__ void sampler_top_p_temperature_rows_i32_kernel(
     }
     return;
   }
+
+  // Every thread must read row_max before shared_values is reused below.
+  __syncthreads();
 
   const float max_scaled = row_max / temperature;
   float local_sum = 0.0f;
