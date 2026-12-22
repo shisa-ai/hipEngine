@@ -6,6 +6,50 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.11.0 - 2026-12-22
+
+### Reasoning and tool calls
+
+- The server maps `reasoning_effort` to the loaded model's supported levels.
+  Check `GET /v1/hipengine/capabilities` for the available levels, default and
+  whether reasoning can be disabled. Responses report reasoning token usage.
+- `--speculative-mtp-thinking auto` enforces thinking budgets when the draft
+  verifier supports them. Otherwise, greedy speculative decoding treats the
+  budget as a prompt hint. Use `hard` when the limit must be enforced.
+- Hy4 Flash supports grammar-constrained tool calls, JSON schemas, regex and
+  choice output with reasoning on or off. The server also parses Gemma 4 native
+  tool calls and constrains Inkling 2 JSON, choices and tools.
+- Muse Glimmer 1.5 uses its embedded chat template and resizes images to the
+  model's patch grid. It rejects requests to disable reasoning.
+
+### Prefix caching and inference
+
+- Qwen3.8-27B can reuse a prefix even when a logprobs or structured-output
+  request cached it first. Fixed differences in log probabilities between
+  cache hits and misses on Qwen3.8-27B and Qwen3.6-35B. Long first requests
+  with these options can still take longer than plain requests.
+- Under memory pressure, the paged cache can release just the end of a long
+  prefix. Flash-Next can park idle checkpoints in host memory and preferentially
+  retain prefixes shared across requests.
+- Qwen GGUF uses flash attention for eligible short prompts and can batch
+  prompt processing with ongoing generation. NemoChonk adds new sparse
+  attention and expert kernels.
+
+### Serving and evaluation
+
+- `--kv-storage` now defaults to `auto`. Dense models still use BF16 by
+  default. Omit an explicit `bf16` setting for Hy4, which uses FP32 latent KV.
+- `--ready-file PATH` signals server readiness. Generation requests wait for
+  background startup checks to finish so they never share a batch with them.
+- `POST /v1/hipengine/eval` scores supplied tokens with the running model and
+  reports negative log likelihood, perplexity and top-1 agreement.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.11.0
+```
+
 ## v0.10.1 - 2026-12-21
 
 ### Highlights

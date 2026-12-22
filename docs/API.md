@@ -599,6 +599,7 @@ while decoding by an output grammar.
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `GET /health` | Built in | Unauthenticated liveness probe; does not imply model readiness. |
+| `POST /v1/hipengine/eval` | Built in | Scores reference tokens on the live engine. Send a nonempty `items` array with an `id`, `prompt_ids` and `gold_ids` for each item. Both token lists must be nonempty. `top_logprobs` accepts 1–20 (default 1). Evaluation shares capacity with generation requests. |
 | `GET /ready` | Built in | Unauthenticated readiness/capacity probe. Returns HTTP 200 when ready and HTTP 503 while startup is not ready or the engine service cannot accept work; loaded-model metadata includes artifact-scoped approximate-KV capability provenance. |
 | `GET /v1/models` | Built in | Returns the single served model id plus `hipengine` status metadata: backend/quant, loaded state, compact capability summary, context defaults, KV policy/estimate and artifact-scoped capability decision, routing count, and capabilities URL. |
 | `GET /v1/hipengine/capabilities` | Built in | Authenticated hipEngine manifest for served model/config, immutable approximate-KV capability identity/decision, context defaults, tokenizer availability, streaming/logprobs/tool/reasoning support, sampling execution/native/MTP/generic speculative-provider status, request-timeout support, cache/session status, routing count, tensor-parallel topology/status, and unsupported fields. |
