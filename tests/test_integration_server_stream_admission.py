@@ -121,8 +121,9 @@ def _assert_stream_ok(raw: str, chat: bool) -> None:
 
 
 @pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
+@pytest.mark.parametrize("release_during_cleanup", [False, True])
 def test_single_stream_deadline_while_waiting_for_session_lock(
-    chat: bool, monkeypatch,
+    chat: bool, release_during_cleanup: bool, monkeypatch,
 ) -> None:
     fake = _BarrierPrepareFakeLLM()
     app = create_app(
@@ -133,17 +134,29 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
         ),
         llm=fake,
     )
-    monkeypatch.setattr(
-        api,
-        "_await_controlled_task_exit",
-        partial(api._await_controlled_task_exit, timeout_s=0.05),
-    )
-
     first_prompt = "first-held"
     expired_prompt = "expired-waiter"
     followup_prompt = "followup-ok"
     entered = threading.Event()
     release = threading.Event()
+    drain = api._await_controlled_task_exit
+    routed = []
+    route = api._generation_route_for_request
+
+    def record_route(config, request, **kwargs):
+        routed.append(str(request))
+        return route(config, request, **kwargs)
+
+    async def release_holder(task):
+        # The waiter's token has been cancelled, but its task is still alive.
+        release.set()
+        await drain(task)
+
+    monkeypatch.setattr(api, "_generation_route_for_request", record_route)
+    monkeypatch.setattr(
+        api, "_await_controlled_task_exit",
+        release_holder if release_during_cleanup else partial(drain, timeout_s=0.05),
+    )
 
     if chat:
         fake.prepare_entered = entered
@@ -213,6 +226,8 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
                 await asyncio.gather(first_task, return_exceptions=True)
 
         _assert_stream_ok(first_raw, chat)
+        assert any(first_prompt in request for request in routed)
+        assert not any(expired_prompt in request for request in routed)
 
         followup_response = await _start_response(
             app, chat, _body(chat, followup_prompt),

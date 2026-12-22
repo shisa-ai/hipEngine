@@ -7041,6 +7041,10 @@ def create_app(
             PromptInput,
         ]:
             async with session_lock:
+                # The lock can become available while request control drains a
+                # cancelled waiter. Do not start engine work during that drain.
+                await _raise_for_request_control(control)
+                control.cancellation_token.raise_if_cancelled()
                 engine = get_llm()
                 generation_prompt = prompt
                 # Chat has already rendered and prepared its prompt before SSE.
