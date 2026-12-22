@@ -1128,3 +1128,20 @@ def test_gemma4_states_an_unenforced_tool_choice_in_the_prompt(tool_choice, dire
         assert "You must call" not in prompt
     else:
         assert directive in prompt
+
+
+@pytest.mark.parametrize(("max_tokens", "cap"), [(1, None), (3, 0), (4, 1), (64, 29)])
+def test_default_budget_yields_to_a_short_max_tokens(max_tokens, cap):
+    # Hy4 thinks by default and its close sequence is three tokens here; the
+    # server's default budget must not refuse a request (or the startup smoke)
+    # whose max_tokens cannot hold that sequence plus the answer reserve.
+    engine, response = _post(_hy4_target(), {"max_tokens": max_tokens})
+    assert response.status_code == 200, response.text
+    sampling = _sampling(engine)
+    assert getattr(sampling, "thinking_hard_token_cap", None) == cap
+
+
+def test_explicit_reserve_that_cannot_fit_is_still_refused():
+    _engine, response = _post(_hy4_target(), {"max_tokens": 2, "min_answer_tokens": 1})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "max_tokens"

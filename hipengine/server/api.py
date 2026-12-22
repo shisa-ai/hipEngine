@@ -4774,6 +4774,9 @@ class _ThinkingControl:
     # What the rendered prompt does with reasoning, including the template
     # default when the request omitted every control. None: unresolved.
     effective_enabled: bool | None = None
+    # The request named a budget field; otherwise the cap and reserve are
+    # server effort defaults.
+    explicit_budget: bool = False
 
 
 @dataclass
@@ -11095,6 +11098,7 @@ def _thinking_control_from_request(
         resolved_level=resolved_level,
         rounded_effort=rounded_effort,
         effective_enabled=effective_enabled,
+        explicit_budget=bool(budget_params),
     )
     _validate_thinking_control(control)
     return control
@@ -14257,6 +14261,12 @@ def _effective_thinking_token_cap(thinking, close_token_ids, generation_budget):
         return None
     if generation_budget is not None:
         available = int(generation_budget) - reserve - len(close_token_ids)
+        if available < 0 and not thinking.explicit_budget:
+            # Server defaults yield to a short max_tokens: drop the answer
+            # reserve, and with no room for the close sequence enforce nothing.
+            available = int(generation_budget) - len(close_token_ids)
+            if available < 0:
+                return None
         if available < 0:
             raise OpenAIHTTPError(
                 400, "generation budget cannot fit the thinking close sequence and answer reserve",
