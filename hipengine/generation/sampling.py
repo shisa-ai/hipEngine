@@ -1077,6 +1077,10 @@ def relax_thinking_budget_for_mtp(params: Any) -> Any:
         # Clearing the budget would force JSON from the first token, so the
         # request keeps it; the route then serves the budget or falls back to AR.
         return params
+    if _post_thinking_forced_tokens_pending(params):
+        # A required tool call queues its opening tokens for the end of the
+        # reasoning block. Without the tracker that end is never observed.
+        return params
     import dataclasses
 
     return dataclasses.replace(

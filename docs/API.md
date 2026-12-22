@@ -365,9 +365,9 @@ happened to the sampler budget at dispatch:
 
 Clients that previously accepted only two values must also accept `not_applicable`.
 
-A request with JSON-object close forcing keeps its budget under every policy:
-the budget's phase tracker is what keeps the forced JSON out of an open
-reasoning block. The complete typed plan and target capacity still apply;
+A request with JSON-object close forcing or a required tool call keeps its budget
+under every policy: the budget's phase tracker is what keeps the forced output
+out of an open reasoning block. The complete typed plan and target capacity still apply;
 prompt length alone is not an MTP qualification gate.
 A request that actually samples is served by the sampled MTP route, which
 applies the budget per verified row: the phase machine, EOS suppression, and

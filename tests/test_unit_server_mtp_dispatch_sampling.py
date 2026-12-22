@@ -89,6 +89,13 @@ def test_hint_keeps_the_budget_when_json_forcing_needs_its_phase() -> None:
     assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
 
 
+def test_hint_keeps_the_budget_a_required_tool_call_waits_on() -> None:
+    # Tokens queued for after thinking are invalid without its phase tracker,
+    # so relaxing the budget turned `tool_choice: required` into a 400.
+    params = _budget(post_thinking_forced_tokens_pending=(41, 42))
+    assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
+
+
 def test_hint_still_relaxes_without_an_answer_phase_constraint() -> None:
     # Validate the other side: the same budget without a phase-dependent
     # constraint is still relaxed for the raw-argmax route.
