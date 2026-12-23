@@ -4,14 +4,14 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**24 December 2026 · A and B are done, C is one fix, D is not needed.** The estimates and source spans below are from the planning snapshot at `a521ab2a2`.
+**24 December 2026.** The estimates and source spans below are from the planning snapshot at `a521ab2a2`.
 
-| Campaign | Status | Result |
-| --- | --- | --- |
-| A. Server lifecycle | Done (`571325f0e`) | One lifecycle ends every request; one stream object sends usage, errors and `[DONE]`. |
-| B. Resident session | Done (`8221e5ce7`) | One record says what the shared packed slots hold. It fixed text mixing between concurrent requests. |
-| C. Adapters | Closed (`3153e7f36`) | The shared failure rule already existed; PARO now uses it. No extraction needed. |
-| D. Shared engine | Skipped | No open gap after A–C. One admission defect fixed on the way (`d97993d0f`). |
+| Campaign | Status | Done | Not done |
+| --- | --- | --- | --- |
+| A. Server lifecycle | Complete | One lifecycle ends every request; one stream object sends usage, errors and `[DONE]` (`571325f0e`). | |
+| B. Resident session | Ownership defect fixed | One record says what the shared packed slots hold, which stopped text mixing between requests (`8221e5ce7`). | Splitting the session class further: deferred until a change needs it. |
+| C. Adapters | Recovery rule shared | PARO now follows the same failure rule as the GGUF adapters (`3153e7f36`). | Construction, compatibility paths and shared preparation were not restructured: deferred until a defect or repeated change shows the need. |
+| D. Shared engine | Two lifecycle gaps fixed | Whole-model work waits for an idle engine, within the queue bound, and is dropped when its caller leaves (`d97993d0f`, `0f4ed6ba5`). | Restructuring the engine loop: no evidence for it. |
 
 The server and runtime face different versions of the same problem. A generator can finish while the HTTP response still fails. A device kernel can finish while the result still needs to be published or discarded. In each case, find the component that knows the outcome and give it responsibility for the transition.
 
@@ -50,7 +50,7 @@ At the snapshot, `server/api.py` had changed in 31 commits. Its `create_app()` s
 
 Already in place at `c60ef375f`:
 
-- `SpeculationIntent` carries what the client asked for to the engine call, separate from the route decision and the dispatch record. An explicit request runs or gets a named refusal (`41c6bb686`).
+- `SpeculationIntent` carries what the client asked for to the engine call, separate from the route decision and the dispatch record. An explicit request runs or gets a named refusal (`41c6bb686`; `9c029eb0d` closed the case where a provider had some sampling controls but not the requested one).
 - `error_payloads._failure_http_error` maps every typed failure to its answer (`95dbc46fd`), and every emitted code has a retry verdict (`5de9b6a8f`).
 - `_RequestOutcome` counts a request once, when its response ends (`c60ef375f`).
 
@@ -94,6 +94,30 @@ The lesson matches A's: every single-group test passed. Only two groups side by 
 
 **Done when:** each transition has an identifiable owner, a failure path and a test. Check scalar and packed execution across widths, prefix reuse, speculation and replay through the production entry point. Compare allocation behavior, memory use, throughput and latency on the same host. Extra synchronization or copies can erase the value of an otherwise clean extraction.
 
+### What it costs
+
+Measured through `hipengine serve` on one gfx1151 host, comparing `d97993d0f` with `d9154c5bb` in alternating fresh servers. Medians of 2 or 3 servers per side, three timed repeats each:
+
+| Workload | Qwen3.8-27B tok/s | Qwen3.6-35B-A3B tok/s |
+| --- | --- | --- |
+| One plain request | 10.20 → 10.15 | 47.85 → 47.99 |
+| One MTP request | 18.51 → 18.78 | 47.97 → 48.15 |
+| Four plain requests | 24.53 → 24.50 | 80.28 → 80.18 |
+| Four MTP requests | 24.11 → 24.11 | 80.02 → 79.95 |
+
+The 35B model accepts the MTP setting but runs no MTP cycles, so its MTP rows are plain decoding.
+
+The old code gave wrong text for two groups at once, so it is no reference there. Compared with running the same groups one after the other on the fixed code, medians of three:
+
+| Two groups together | 27B | 35B |
+| --- | --- | --- |
+| 2 plain + 1 MTP | 0.91 of the time | 0.79 |
+| 2 plain + 2 MTP | 0.97 | 0.70 |
+
+Taking turns therefore costs no more than waiting in line, but on the 27B it gives up most of the gain from batching: one group of four takes 9.9 s where two groups of two take 14.2 s. Device memory did not change over 20 and 32 mixed requests.
+
+`tests/test_live_gguf_mixed_decode_groups.py` keeps the reproduction: 17 cases of groups joining, leaving, repeating prompts and being cancelled. Before the fix 10 of them fail.
+
 ## C. Simplify model and speculative adapters if duplication remains
 
 The Qwen bring-up generator and resident model runner in `generation/qwen35_gguf.py` spanned 5,631 and 7,041 lines respectively. `generation/qwen35_gguf_mtp2.py` changed in 15 commits. After B, trace one request through direct, scheduled and packed generation before extracting anything shared.
@@ -102,7 +126,7 @@ Separate construction and capacity planning from execution. Share preparation, p
 
 **Done when:** changing a shared acceptance or recovery rule no longer requires parallel policy edits across single, batch, dense and mixture-of-experts paths. Validate the relevant variants independently; shared policy does not imply identical kernels.
 
-**Outcome.** Tracing the three Qwen adapters found no parallel acceptance or recovery policy worth extracting. `speculative_failure.py` already decides fallback and retirement for both GGUF adapters, and `speculative/transaction.py` owns commit and undo. PARO was the exception: it continued autoregressively after any failure, including a device fault, a failed restore and partly recorded tokens. It now applies the same rule (`3153e7f36`).
+**Outcome.** Only the acceptance and recovery question was answered. `speculative_failure.py` already decides fallback and retirement for both GGUF adapters, and `speculative/transaction.py` owns commit and undo. PARO was the exception: it continued autoregressively after any failure, including a device fault, a failed restore and partly recorded tokens. It now applies the same rule (`3153e7f36`). The other items in this section are deferred, not resolved.
 
 ## D. Revisit the shared generation engine only for remaining gaps
 
@@ -110,7 +134,9 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 
 **Done when:** cancellation at each boundary retires a request once, published tokens survive recovery, and request-local failures do not unnecessarily close the service. Use the [failure containment contract](../../reference/EXECUTION-OWNERSHIP.md) to check which failures really do require shutdown. If A–C already establish these properties, skip D.
 
-**Outcome: skipped.** Retiring once is owned by the lifecycle (A), surviving published tokens and request-local failures by the containment contract. The one gap found, work that needs an idle engine starting beside resident requests, is fixed in `d97993d0f`. Two decode groups still take turns on one set of slots and copy state at every switch. That is a dispatch-planning cost, to be opened only if measurements justify it.
+**Outcome.** No restructuring, but real lifecycle gaps. Image generation drove the whole model between the steps of resident text; it now waits for an idle engine (`d97993d0f`). That fix had two defects of its own, found in review and fixed in `0f4ed6ba5`: waiting work escaped `command_queue_size`, and an image ran after its caller had timed out. A command is now claimed once, by the driver that starts it or the caller that leaves.
+
+Two decode groups still take turns on one set of slots and copy state at every switch. The measured cost is below; a planner that merges them is worth opening only if that workload matters.
 
 ## Evidence and stopping rule
 
