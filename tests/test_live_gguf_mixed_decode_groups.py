@@ -10,6 +10,7 @@ import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -52,26 +53,50 @@ def _words(seed: int) -> str:
     return " ".join(random.Random(seed).sample(_WORDS, 24))
 
 
-def _copy(client, seed: int, *, mtp: bool, delay: float = 0.0) -> tuple[int, str, str]:
+@dataclass(frozen=True)
+class _Reply:
+    want: str
+    got: str
+    mtp: bool
+    draft_cycles: int
+    started: float
+    ended: float
+
+
+def _copy(client, seed: int, *, mtp: bool, delay: float = 0.0, automatic: bool = False) -> _Reply:
     time.sleep(delay)
     text = _words(seed)
     body = {
         "model": "m", "max_tokens": 90, "temperature": 0, "reasoning_effort": "none",
         "messages": [{"role": "user", "content": f"Repeat these words exactly, nothing else: {text}"}],
     }
-    if not mtp:
-        body["speculative_mtp"] = False
+    if not automatic:
+        body["speculative_mtp"] = mtp
+    started = time.monotonic()
     response = client.post("/v1/chat/completions", json=body)
-    if response.status_code != 200:
-        return seed, text, response.text
-    return seed, text, response.json()["choices"][0]["message"]["content"].strip()
+    ended = time.monotonic()
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    cycles = int((payload["hipengine"].get("speculative_mtp") or {}).get("draft_cycles") or 0)
+    got = payload["choices"][0]["message"]["content"].strip()
+    return _Reply(text, got, mtp, cycles, started, ended)
 
 
-def _run(client, jobs) -> None:
+def _run(client, jobs, *, automatic: bool = False) -> list[_Reply]:
     with ThreadPoolExecutor(len(jobs)) as pool:
-        futures = [pool.submit(_copy, client, seed, mtp=mtp, delay=delay) for seed, mtp, delay in jobs]
-        results = [future.result(120) for future in futures]
-    assert [got for _, _, got in results] == [want for _, want, _ in results]
+        futures = [
+            pool.submit(_copy, client, seed, mtp=mtp, delay=delay, automatic=automatic and mtp)
+            for seed, mtp, delay in jobs
+        ]
+        replies = [future.result(120) for future in futures]
+    assert [reply.got for reply in replies] == [reply.want for reply in replies]
+    # The text is only evidence if both kinds of group really decoded.
+    assert [reply.draft_cycles > 0 for reply in replies] == [reply.mtp for reply in replies]
+    return replies
+
+
+def _overlap(left: _Reply, right: _Reply) -> bool:
+    return min(left.ended, right.ended) - max(left.started, right.started) > 0.5
 
 
 @pytest.mark.parametrize("delay", [0.0, 0.7, 1.5])
@@ -85,28 +110,45 @@ def _run(client, jobs) -> None:
 def test_a_second_group_does_not_change_the_first(client, first, second, delay) -> None:
     jobs = [(seed, mtp, 0.0) for seed, mtp in enumerate(first)]
     jobs += [(10 + seed, mtp, delay) for seed, mtp in enumerate(second)]
-    _run(client, jobs)
+    replies = _run(client, jobs)
+    assert all(_overlap(a, b) for a in replies[:len(first)] for b in replies[len(first):])
+
+
+def test_automatic_speculation_beside_plain_requests(client) -> None:
+    """The same mix when the server, not the request, chooses to speculate."""
+
+    replies = _run(client, [(0, False, 0.0), (1, False, 0.0), (10, True, 0.7)], automatic=True)
+    assert _overlap(replies[0], replies[2])
 
 
 def test_members_leave_and_others_take_their_slots(client) -> None:
     """Staggered arrivals keep changing both groups; the prompts repeat, so prefixes are reused."""
 
-    _run(client, [(i % 5, bool(i % 3 == 0), 0.6 * i) for i in range(10)])
+    replies = _run(client, [(i % 5, bool(i % 3 == 0), 0.6 * i) for i in range(10)])
+    # Ten requests shared four slots, plain ones beside speculative ones.
+    assert any(_overlap(a, b) for a in replies for b in replies if a.mtp and not b.mtp)
+    assert max(sum(_overlap(a, b) for b in replies) for a in replies) > 4
 
 
 def test_a_cancelled_request_leaves_its_slot_clean(client) -> None:
-    def leave(seed: int, mtp: bool) -> None:
-        body = {
-            "model": "m", "max_tokens": 200, "temperature": 0, "stream": True,
+    def leave(seed: int, mtp: bool) -> tuple[str, float]:
+        response = client.post("/v1/chat/completions", json={
+            "model": "m", "max_tokens": 400, "temperature": 0, "stream": True,
             "messages": [{"role": "user", "content": f"Write a long story using: {_words(seed)}"}],
-            "timeout_ms": 2500,
-        }
-        if not mtp:
-            body["speculative_mtp"] = False
-        client.post("/v1/chat/completions", json=body)
+            "timeout_ms": 3000, "speculative_mtp": mtp,
+        })
+        return response.text, time.monotonic()
 
     with ThreadPoolExecutor(2) as pool:
-        ending = [pool.submit(leave, 30 + i, bool(i)) for i in range(2)]
-        _run(client, [(1, False, 0.3), (2, True, 0.5), (3, False, 3.2), (4, True, 3.2)])
-        for future in ending:
-            future.result(60)
+        leaving = [pool.submit(leave, 30 + i, bool(i)) for i in range(2)]
+        stay_a, stay_b, late_a, late_b = _run(
+            client, [(1, False, 0.3), (2, True, 0.5), (3, False, 3.2), (4, True, 3.2)]
+        )
+        left = [future.result(60) for future in leaving]
+    for text, _ in left:
+        # Tokens arrived, so it held a slot when its deadline ended it.
+        assert '"content":"' in text or '"reasoning_content":"' in text, text[-600:]
+        assert "deadline_exceeded" in text, text[-600:]
+    # Four slots, two still taken: the late pair can only run in the freed ones.
+    assert _overlap(stay_a, stay_b) and _overlap(late_a, late_b)
+    assert min(stay_a.ended, stay_b.ended) > max(ended for _, ended in left)
