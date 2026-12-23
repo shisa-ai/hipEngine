@@ -177,8 +177,11 @@ implementation declaration; retained evidence describes measured cells but is
 not an admission gate.
 
 On a server with no separate speculative provider, `"speculative": true` means
-the same as `"speculative_mtp": true`, including its refusals. Combining it with
-`"speculative_mtp": false`, or naming a `provider`, gets a 400.
+the same as `"speculative_mtp": true`, including its refusals, and `false` turns
+MTP off. Combining `true` with `"speculative_mtp": false`, or naming a `provider`,
+gets a 400. So do an unknown key in either object, a `candidate_budget` that is not
+a whole number, and explicit speculation with a sampling control the model's MTP
+cannot apply.
 
 The implementation declaration is the automatic scope for every artifact the
 kernels implement, whether or not a measurement covers it. Admission is

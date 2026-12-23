@@ -19,8 +19,16 @@ LIMIT = RequestedThinkingLimits(cap=4)
 BUDGET = SamplingParams(max_tokens=9, thinking_close_token_ids=(7,), thinking_hard_token_cap=4)
 
 
-def _post(body, *, stream=False, **config):
-    fake = DefaultMTPDeclaredCellFakeLLM(token_map={_THINKING_CLOSE_MARKER: (42, 43)})
+class _MinTokensMTPFakeLLM(DefaultMTPDeclaredCellFakeLLM):
+    """A provider that processes one sampling control, but not the others."""
+
+    speculative_capabilities = {
+        "processed_target_verification": True, "supported_sampling_fields": ("min_tokens",),
+    }
+
+
+def _post(body, *, stream=False, llm=DefaultMTPDeclaredCellFakeLLM, **config):
+    fake = llm(token_map={_THINKING_CLOSE_MARKER: (42, 43)})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model",
                                   **{"speculative_mtp_serving": "enabled", **config}), llm=fake)
     response = TestClient(app).post("/v1/chat/completions", json={
@@ -53,8 +61,35 @@ def test_both_spellings_of_native_speculation_get_the_same_answer(spelling, body
     assert _error_code(response) == (None if served else "unsupported_parameter")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("spelling", ["speculative", "speculative_mtp"])
+def test_a_provider_with_some_controls_still_refuses_the_ones_it_lacks(spelling, stream):
+    fake, response = _post({spelling: True, "repetition_penalty": 1.3}, stream=stream,
+                           llm=_MinTokensMTPFakeLLM)
+    assert _error_code(response) == "unsupported_parameter"
+    assert "repetition_penalty" in response.text
+    assert not fake.mtp_calls and not fake.calls and not fake.stream_calls
+
+
+def test_a_request_that_did_not_ask_for_speculation_is_still_answered_without_it():
+    fake, response = _post({"repetition_penalty": 1.3}, llm=_MinTokensMTPFakeLLM)
+    assert response.status_code == 200 and not fake.mtp_calls
+
+
+@pytest.mark.parametrize("off", [False, {"enabled": False}], ids=str)
+def test_the_generic_spelling_also_turns_native_speculation_off(off):
+    assert _post({})[0].mtp_calls
+    fake, response = _post({"speculative": off})
+    assert response.status_code == 200 and not fake.mtp_calls
+
+
 @pytest.mark.parametrize("body", [
     {"speculative": True, "speculative_mtp": False},
+    {"speculative_mtp": {"provider": "dflash"}},
+    {"speculative_mtp": {"thinknig": "hard"}},
+    {"speculative_mtp": {"enabled": False, "thinknig": "hard"}},
+    {"speculative": {"candidate_budget": 4.9}},
+    {"speculative": {"candidate_budget": "4"}},
     {"speculative": {"provider": "dflash"}},  # None is configured.
 ], ids=str)
 def test_native_speculation_refuses_what_it_would_otherwise_ignore(body):

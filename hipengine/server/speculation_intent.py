@@ -23,6 +23,7 @@ from hipengine.server.thinking import RequestedThinkingLimits
 _SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS = frozenset(
     {"enabled", "provider", "candidate_budget"}
 )
+_SPECULATIVE_MTP_ALLOWED_REQUEST_KEYS = frozenset({"enabled", "thinking"})
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,9 @@ def _speculation_intent(
                 "speculative", f"speculative provider {provider_name!r} is not configured on this server",
             )
         mtp, provider = True, None
+    elif provider is False and mtp is None and config.speculative_provider is None:
+        # The same spelling turns it off: there is nothing else it could mean.
+        mtp, provider = False, None
     return SpeculationIntent(
         mtp=mtp,
         provider=provider,
@@ -138,6 +142,12 @@ def _bad_field(param: str, message: str) -> SpeculationRefused:
     return SpeculationRefused(SpeculationRefusal.INVALID, message, param=param)
 
 
+def _require_known_keys(field: str, raw: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(str(key) for key in set(raw) - allowed)
+    if unknown:
+        raise _bad_field(field, f"{field} contains unsupported fields: " + ", ".join(unknown))
+
+
 def _request_speculative_provider_config(
     request: Any,
 ) -> tuple[bool | None, str | None, int | None]:
@@ -148,12 +158,7 @@ def _request_speculative_provider_config(
         return raw, None, None
     if not isinstance(raw, Mapping):
         raise _bad_field("speculative", "speculative must be a boolean or object")
-    unknown = set(raw) - _SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS
-    if unknown:
-        raise _bad_field(
-            "speculative",
-            "speculative contains unsupported fields: " + ", ".join(sorted(str(key) for key in unknown)),
-        )
+    _require_known_keys("speculative", raw, _SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS)
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise _bad_field("speculative", "speculative.enabled must be a boolean")
@@ -163,15 +168,8 @@ def _request_speculative_provider_config(
         if not provider:
             raise _bad_field("speculative", "speculative.provider must be non-empty")
     budget = raw.get("candidate_budget")
-    if budget is not None:
-        if isinstance(budget, bool):
-            raise _bad_field("speculative", "speculative.candidate_budget must be a positive integer")
-        try:
-            budget = int(budget)
-        except (TypeError, ValueError) as exc:
-            raise _bad_field("speculative", "speculative.candidate_budget must be a positive integer") from exc
-        if budget <= 0:
-            raise _bad_field("speculative", "speculative.candidate_budget must be a positive integer")
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise _bad_field("speculative", "speculative.candidate_budget must be a positive integer")
     return enabled, provider, budget
 
 
@@ -182,6 +180,7 @@ def _request_speculative_mtp_enabled(request: Any) -> bool | None:
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, Mapping):
+        _require_known_keys("speculative_mtp", raw, _SPECULATIVE_MTP_ALLOWED_REQUEST_KEYS)
         enabled = raw.get("enabled", True)
         if isinstance(enabled, bool):
             return enabled

@@ -906,9 +906,8 @@ def _speculative_mtp_route_for_request(
         thinking_policy=intent.thinking_policy(config.speculative_mtp_thinking, engine),
     )
     # An explicit request is admitted only for the controls the loaded provider
-    # declares; an implicit one keeps the route's own blockers. Either way an
-    # unservable sampling shape falls back to K0 rather than failing the
-    # request, because the AR path can still answer it.
+    # declares and is otherwise refused. An implicit one keeps the route's own
+    # blockers and falls back to K0, because the AR path can still answer it.
     sampling_blockers = (
         _provider_speculative_sampling_blockers(engine, sampling)
         if explicit_requested
@@ -937,17 +936,9 @@ def _speculative_mtp_route_for_request(
         supports_sampled_speculative_mtp(sampling)
         and _engine_supports_mtp_mode(engine, "sampled")
     ):
-        if explicit_requested and (
-            not _provider_supported_sampling_fields(_engine_speculative_capabilities(engine))
-            or (intent.thinking_limits.named and "thinking_budget" in sampling_blockers)
-        ):
-            # A provider that declares no processed controls at all cannot serve
-            # this request, so an explicit ask is refused before any provider
-            # mutation, naming the fields that block it. So is one that names
-            # both MTP and a budget this provider cannot enforce: neither may
-            # be dropped for the other. Otherwise a processed provider
-            # that merely lacks one declared control keeps the request and drops
-            # to K0, because the AR path can still answer it.
+        if explicit_requested:
+            # Refused before any provider mutation, naming what blocks it. The
+            # AR path could answer, but not what the client asked for.
             raise SpeculationRefused(
                 SpeculationRefusal.INVALID,
                 "requested speculative_mtp does not support these sampling controls: "
