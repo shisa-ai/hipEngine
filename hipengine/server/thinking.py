@@ -52,6 +52,9 @@ class _ThinkingControl:
     # The request named a budget field; otherwise the cap and reserve are
     # server effort defaults.
     explicit_budget: bool = False
+    # The request named a numeric limit (a cap or an answer reserve), not only
+    # an effort alias or how to close. A limit is enforced on every route.
+    budget_requested: bool = False
 
 
 def _thinking_control_from_request(
@@ -438,6 +441,8 @@ def _thinking_control_from_request(
     # limit, not just a sentence in the prompt. Explicit hard caps still win.
     if hard_think_cap is None and max_think_tokens is not None:
         hard_think_cap = max_think_tokens
+    # Read before effort defaults fill the same fields.
+    budget_requested = hard_think_cap is not None or bool(min_answer_tokens)
     if effective_enabled is not False:
         if generation_budget is _THINKING_BUDGET_UNSET:
             generation_budget = _thinking_generation_budget(
@@ -494,6 +499,7 @@ def _thinking_control_from_request(
         rounded_effort=rounded_effort,
         effective_enabled=effective_enabled,
         explicit_budget=bool(budget_params),
+        budget_requested=budget_requested,
     )
     _validate_thinking_control(control, close_marker=close_marker)
     return control

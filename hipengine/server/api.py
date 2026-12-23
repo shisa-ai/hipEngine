@@ -1680,7 +1680,8 @@ def create_app(
                             route=mtp_smoke_route,
                             route_decision=mtp_smoke_route_decision,
                             thinking_policy=_request_speculative_mtp_thinking(
-                                config, mtp_smoke_request, engine=engine
+                                config, mtp_smoke_request,
+                                sampling=mtp_smoke_sampling, engine=engine,
                             ),
                         )
                     except Exception as exc:
@@ -2359,7 +2360,9 @@ def create_app(
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+                    thinking_policy=_request_speculative_mtp_thinking(
+                        config, request, sampling=sampling, engine=_loaded_engine(app),
+                    ),
                     route=generation_route,
                     route_decision=generation_route_decision,
                     error_extra=route_rejection_extra(
@@ -2597,7 +2600,9 @@ def create_app(
             (generation_prompt,),
             sampling,
             mtp_dispatch=mtp_dispatch,
-            thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
+            thinking_policy=_request_speculative_mtp_thinking(
+                config, request, sampling=sampling, engine=_loaded_engine(app),
+            ),
             route=generation_route,
             route_decision=generation_route_decision,
             error_extra=route_rejection_extra(

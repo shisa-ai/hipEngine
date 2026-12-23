@@ -139,11 +139,11 @@ def test_thinking_policy_resolves_auto_by_provider_capability(configured, reques
         speculative_mtp=None if requested is None else {"enabled": True, "thinking": requested}
     )
     assert _request_speculative_mtp_thinking(
-        config, request, engine=_Provider(capabilities)
+        config, request, sampling=SamplingParams(), engine=_Provider(capabilities)
     ) == expected
     # Without a loaded engine auto has nothing to verify with: relax.
     named = requested or configured
-    assert _request_speculative_mtp_thinking(config, request) == ("hint" if named == "auto" else named)
+    assert _request_speculative_mtp_thinking(config, request, sampling=SamplingParams()) == ("hint" if named == "auto" else named)
 
 
 class _AttachedHeadEngine:
@@ -164,10 +164,10 @@ def test_hint_reads_a_self_attached_head_verifier():
     request = SimpleNamespace(speculative_mtp=None)
     verifier = {"processed_target_verification": True, "supported_sampling_fields": ["thinking_budget"]}
     assert _request_speculative_mtp_thinking(
-        config, request, engine=_AttachedHeadEngine(verifier)
+        config, request, sampling=SamplingParams(), engine=_AttachedHeadEngine(verifier)
     ) == "hard"
     assert _request_speculative_mtp_thinking(
-        config, request, engine=_AttachedHeadEngine({})
+        config, request, sampling=SamplingParams(), engine=_AttachedHeadEngine({})
     ) == "hint"
 
 

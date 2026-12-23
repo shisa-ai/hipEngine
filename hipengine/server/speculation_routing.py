@@ -977,9 +977,14 @@ def _request_speculative_mtp_thinking(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
     *,
+    sampling: SamplingParams,
     engine: Any | None = None,
 ) -> str:
     """Return the per-request MTP thinking policy, resolved to "hint" or "hard".
+
+    A numeric limit the client named is a contract: it is ``hard`` unless the
+    same request asks for another policy. The server's setting decides only
+    what happens to budgets the client did not ask for.
 
     ``hint`` keeps the thinking hints in the rendered prompt but relaxes the
     host-sampler thinking-budget enforcement (soft-close bias, EOS
@@ -995,16 +1000,18 @@ def _request_speculative_mtp_thinking(
     tokens below the cap at the same speed, while ``hint`` let an ``xhigh``
     request reason through all of ``max_tokens`` without answering. On
     Qwen3.8-27B, whose route serves a budget through host processing, ``hard``
-    cost 16-36% wall time, so ``auto`` keeps ``hint`` there. An explicit
-    ``hint`` or ``hard`` (server flag or request) is honored as given.
+    cost 16-36% wall time, so ``auto`` keeps ``hint`` there. A ``hint`` or
+    ``hard`` named in the request is honored as given.
     """
 
     mode = str(config.speculative_mtp_thinking)
+    named = False
     raw = getattr(request, "speculative_mtp", None)
     if isinstance(raw, Mapping):
         thinking = raw.get("thinking")
         if thinking is not None:
             mode = str(thinking).strip().lower().replace("-", "_")
+            named = mode != "auto"
             if mode not in _SPECULATIVE_MTP_THINKING_MODES:
                 raise OpenAIHTTPError(
                     400,
@@ -1012,6 +1019,8 @@ def _request_speculative_mtp_thinking(
                     code="unsupported_parameter",
                     param="speculative_mtp",
                 )
+    if sampling.thinking_budget_requested and not named:
+        return "hard"
     return _resolve_mtp_thinking_policy(mode, engine)
 
 
@@ -1060,7 +1069,9 @@ def _speculative_mtp_route_for_request(
         return _SPECULATIVE_MTP_K0_ROUTE
     sampling = _mtp_dispatch_sampling(
         sampling,
-        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
+        thinking_policy=_request_speculative_mtp_thinking(
+            config, request, sampling=sampling, engine=engine,
+        ),
     )
     # An explicit request is admitted only for the controls the loaded provider
     # declares; an implicit one keeps the route's own blockers. Either way an
@@ -1094,12 +1105,15 @@ def _speculative_mtp_route_for_request(
         supports_sampled_speculative_mtp(sampling)
         and _engine_supports_mtp_mode(engine, "sampled")
     ):
-        if explicit_requested and not _provider_supported_sampling_fields(
-            _engine_speculative_capabilities(engine)
+        if explicit_requested and (
+            not _provider_supported_sampling_fields(_engine_speculative_capabilities(engine))
+            or (sampling.thinking_budget_requested and "thinking_budget" in sampling_blockers)
         ):
             # A provider that declares no processed controls at all cannot serve
             # this request, so an explicit ask is refused before any provider
-            # mutation, naming the fields that block it. A processed provider
+            # mutation, naming the fields that block it. So is one that names
+            # both MTP and a budget this provider cannot enforce: neither may
+            # be dropped for the other. Otherwise a processed provider
             # that merely lacks one declared control keeps the request and drops
             # to K0, because the AR path can still answer it.
             raise OpenAIHTTPError(
@@ -1342,7 +1356,9 @@ def _mtp_plan_sampling_mode(
 ) -> str:
     effective_sampling = _mtp_dispatch_sampling(
         sampling,
-        thinking_policy=_request_speculative_mtp_thinking(config, request, engine=engine),
+        thinking_policy=_request_speculative_mtp_thinking(
+            config, request, sampling=sampling, engine=engine,
+        ),
     )
     mode = speculative_serving_sampling_mode(effective_sampling)
     if (

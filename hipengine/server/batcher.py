@@ -1319,6 +1319,7 @@ _COHORT_OWN_SAMPLING_FIELDS = _COMPOSED_SAMPLING_FIELDS | {
     "resident_session_key",
     "speculative_mtp",
     "speculative_mtp_automatic",
+    "thinking_budget_requested",
     "tool_call_constraint",
 }
 

@@ -335,8 +335,17 @@ use the loaded metadata rather than the sidecar's name to identify it.
 **MTP + thinking (reasoning effort).** The Qwen raw-argmax MTP proposer/verifier is
 exact only for the greedy fast path, so host-sampler thinking-budget enforcement
 (soft-close bias, EOS suppression, hard-close forcing) would make it inexact.
+A numeric limit named in the request is always enforced: `hard_think_cap`,
+`max_think_tokens`, `thinking_token_budget`, `budget_tokens` or `max_tokens`
+inside `reasoning`/`thinking`, or a positive `min_answer_tokens`. Automatic
+speculation serves it on MTP where the model can and with ordinary decoding
+elsewhere. A request that also asks for `speculative_mtp` gets a 400 naming
+`thinking_budget` when the model cannot do both. Only that request can waive its
+limit, with `"speculative_mtp": {"enabled": true, "thinking": "hint"}`.
+
+Every other budget is a default that follows from the reasoning level, and
 `--speculative-mtp-thinking` (env `HIPENGINE_SPECULATIVE_MTP_THINKING`) chooses
-what an MTP request does with its budget:
+what an MTP request does with it:
 
 - **auto** (default): **hard** where the loaded MTP provider verifies a thinking
   budget itself (it declares processed target verification with
@@ -2014,9 +2023,10 @@ available, and forces the full close sequence at the hard cap on host-sampled
 PARO/GGUF paths. Flash-Next direct and scheduler-owned AR use the same
 request-owned thinking state; closing tokens pass through ordinary model
 updates, and finish metadata reports the state and counts. The reasoning count
-includes generated closing tokens. Hard-policy MTP requests fall back to AR
-with a named thinking-budget blocker; the explicit `hint` policy intentionally
-keeps only prompt hints. Qwen PARO/GGUF host-sampled paths resolve tokenizer EOS into
+includes generated closing tokens, and `usage.reasoning_tokens` reports that
+same count; only a choice whose engine reported none is estimated from its
+parsed reasoning text. **MTP + thinking** describes which budgets a speculative
+request keeps. Qwen PARO/GGUF host-sampled paths resolve tokenizer EOS into
 the sampler when the request does not supply `eos_token_id`. If a soft-biased
 first close token is selected, the remaining close suffix is forced through
 normal token selection so KV state remains consistent. If tokenization is

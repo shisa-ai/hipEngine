@@ -102,6 +102,7 @@ def _thinking_budget_sampling_kwargs(
         "thinking_close_token_ids": close_token_ids,
         "thinking_hard_token_cap": cap,
         "thinking_soft_close_window": min(int(thinking.soft_close_window or 0), cap),
+        "thinking_budget_requested": thinking.budget_requested,
     }
 
 

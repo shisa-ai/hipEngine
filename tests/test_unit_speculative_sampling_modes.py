@@ -55,6 +55,7 @@ def _params(**overrides):
         "force_sequence_completion_token_sequences": (),
         "force_sequence_completion_reason": None,
         "json_object_close_forcing": False,
+        "thinking_budget_requested": False,
         "tool_call_constraint": None,
         "thinking_close_token_ids": (),
         "thinking_hard_token_cap": None,
