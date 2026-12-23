@@ -1692,6 +1692,7 @@ def _realized_group_dispatch(
     *,
     request_plan: Mapping[str, Any] | None,
     coalesced: bool,
+    after_split: bool = False,
     breaker: _MTPCircuitBreaker | None,
     engine: Any,
     prompts: Sequence[PromptInput],
@@ -1701,6 +1702,10 @@ def _realized_group_dispatch(
 
     ``request_plan`` is the plugin plan a coalesced stream was prepared from;
     its ``planned.decision`` is already the singleton result.
+
+    A request still alone may keep its request-time admission when the provider
+    returns no plan. A coalesced group may not, and neither may what is left of
+    a split one: the provider has refused since that admission was made.
     """
 
     decision = planned.decision
@@ -1712,9 +1717,14 @@ def _realized_group_dispatch(
     }:
         plan = request_plan or decision
         realized = _realized_model_serving_plan(engine, prompts, sampling, plan)
-        coalesced_plan = coalesced and (plan or {}).get("plan_fingerprint") is not None
-        if coalesced_plan and (realized or {}).get("plan_fingerprint") is None:
-            # Never reuse a projected singleton receipt for a wider group.
+        planned_by_provider = (plan or {}).get("plan_fingerprint") is not None
+        coalesced_plan = coalesced and planned_by_provider
+        if (
+            planned_by_provider
+            and (coalesced or after_split)
+            and (realized or {}).get("plan_fingerprint") is None
+        ):
+            coalesced_plan = True
             decision = {
                 "admitted": False, "reason": "realized_mtp_plan_unavailable",
                 "request_mode": plan.get("request_mode"),

@@ -6,10 +6,10 @@ import asyncio
 import json
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
@@ -20,6 +20,7 @@ from hipengine.generation import (
     GenerationAdmissionRejected,
     GenerationCancellationToken,
     GenerationCancelled,
+    GenerationDeadlineExceeded,
     GenerationExecutionFailed,
     GenerationOutput,
     GenerationStreamChunk,
@@ -284,14 +285,26 @@ class _GenerationBatcher:
         limit = self._route_request_cap(group[0].route) if group else self._max_active_requests
         return limit is None or len(group) < limit
 
-    def _group_key(self, item: _QueuedGeneration) -> tuple[str, tuple[Any, ...]]:
+    def _group_key(
+        self, item: _QueuedGeneration, *, shared_call: bool = True,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """What two requests must share to be dispatched together.
+
+        A shared call runs every row on the first request's sampling. A ready
+        cohort instead submits each request with its own.
+        """
+
         return (
             str(item.route),
             (
                 *item.dispatch.group_key(item.prompts, self._mtp_circuit_breaker),
                 _sampling_key(
                     item.sampling,
-                    include_cancellation_token=False,
+                    ignore=(
+                        _COMPOSED_SAMPLING_FIELDS
+                        if shared_call
+                        else _COHORT_OWN_SAMPLING_FIELDS
+                    ),
                 ),
                 # The thinking policy decides what the MTP dispatch does with
                 # this request's sampler-level budget, and it is not visible in
@@ -511,7 +524,7 @@ class _GenerationBatcher:
                         await asyncio.sleep(remaining)
             while self._queue:
                 first = self._queue.popleft()
-                if _queued_generation_cancelled(first):
+                if _retire_if_cancelled(first):
                     continue
                 # Items popped but not yet re-queued or finished. If anything
                 # below raises (route-cap resolution, admission planning,
@@ -564,17 +577,7 @@ class _GenerationBatcher:
                 ):
                     self._queue.appendleft(first)
                     in_flight.clear()
-                    active_streams = tuple(
-                        task for task in self._stream_tasks if not task.done()
-                    )
-                    if not active_streams:  # pragma: no cover - defensive invariant
-                        raise RuntimeError(
-                            "controlled stream capacity is full without an active producer"
-                        )
-                    await asyncio.wait(
-                        active_streams,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    await self._wait_for_capacity()
                     return
                 self._launch_controlled_stream(first, engine)
                 return
@@ -600,16 +603,7 @@ class _GenerationBatcher:
             if active_limit is not None and self._active_requests + child_rows > active_limit:
                 self._queue.appendleft(first)
                 in_flight.clear()
-                active_tasks = tuple(
-                    task
-                    for task in (*self._stream_tasks, *self._independent_tasks)
-                    if not task.done()
-                )
-                if not active_tasks:  # pragma: no cover - defensive invariant
-                    raise RuntimeError(
-                        "independent generation capacity is full without an active producer"
-                    )
-                await asyncio.wait(active_tasks, return_when=asyncio.FIRST_COMPLETED)
+                await self._wait_for_capacity()
                 return
             if not first.dispatch.joins_ar_cohort:
                 # Each client keeps its sampling/control state. The resident
@@ -627,7 +621,7 @@ class _GenerationBatcher:
             if not callable(submit_ready):
                 self._launch_independent_generation(first)
                 return
-            key = self._group_key(first)
+            key = self._group_key(first, shared_call=False)
             ready_group = [first]
             ready_rows = child_rows
             capacity = (
@@ -638,12 +632,12 @@ class _GenerationBatcher:
             deferred: deque[_QueuedGeneration] = deque()
             while self._queue:
                 item = self._queue.popleft()
-                if _queued_generation_cancelled(item):
+                if _retire_if_cancelled(item):
                     continue
                 in_flight.append(item)
                 item_rows = len(item.prompts)
                 fits = capacity is None or ready_rows + item_rows <= capacity
-                if self._group_key(item) == key and fits:
+                if self._group_key(item, shared_call=False) == key and fits:
                     ready_group.append(item)
                     ready_rows += item_rows
                 else:
@@ -660,7 +654,7 @@ class _GenerationBatcher:
         deferred: deque[_QueuedGeneration] = deque()
         while self._queue:
             item = self._queue.popleft()
-            if _queued_generation_cancelled(item):
+            if _retire_if_cancelled(item):
                 continue
             in_flight.append(item)
             if self._group_key(item) == key and self._group_has_capacity(group):
@@ -675,6 +669,18 @@ class _GenerationBatcher:
         await self._run_group(group)
         if self._queue and self._batch_window_seconds > 0.0:
             await asyncio.sleep(self._batch_window_seconds)
+
+    async def _wait_for_capacity(self) -> None:
+        """Wait for any producer: streams and buffered calls share one limit.
+
+        A finished task stays in its set until the callback that releases its
+        capacity has run, and waiting on it lets that callback run.
+        """
+
+        producers = (*self._stream_tasks, *self._independent_tasks)
+        if not producers:  # pragma: no cover - defensive invariant
+            raise RuntimeError("generation capacity is full without an active producer")
+        await asyncio.wait(producers, return_when=asyncio.FIRST_COMPLETED)
 
     def _launch_controlled_stream(self, item: _QueuedGeneration, engine: Any) -> None:
         self._active_requests += 1
@@ -826,10 +832,14 @@ class _GenerationBatcher:
 
     def _resolve_stream_dispatch(self, item: _QueuedGeneration, engine: Any) -> None:
         # Availability can change while the prepared request waits in the queue.
-        item.dispatch = _available_dispatch(
+        self._set_stream_dispatch(item, _available_dispatch(
             item.dispatch, requested_route=item.route, breaker=self._mtp_circuit_breaker,
             engine=engine, prompts=item.prompts, sampling=item.sampling,
-        )
+        ))
+
+    @staticmethod
+    def _set_stream_dispatch(item: _QueuedGeneration, dispatch: _DispatchRoute) -> None:
+        item.dispatch = dispatch
         if item.mtp_dispatch is not None:
             item.mtp_dispatch.stream_route = item.route
             item.mtp_dispatch.stream_decision = item.route_decision
@@ -840,7 +850,7 @@ class _GenerationBatcher:
             if len(item.prompts) == 1:
                 await self._stream_single(item, engine=engine)
             elif _engine_supports_stream_many(engine):
-                await self._stream_many(item, engine)
+                await self._stream_many(item, engine=engine)
             else:
                 raise NotImplementedError("controlled multi-row streaming is not supported by this generator")
         except asyncio.CancelledError:
@@ -872,107 +882,9 @@ class _GenerationBatcher:
             for item in group:
                 self._active_items[id(item)] = item
         try:
-            if len(group) == 1 and group[0].stream_queue is not None:
-                stream_item = group[0]
-                engine = self._engine_factory()
-                self._resolve_stream_dispatch(stream_item, engine)
-                if len(stream_item.prompts) == 1:
-                    await self._stream_single(stream_item, engine=engine)
-                    return
-                if _engine_supports_stream_many(engine):
-                    await self._stream_many(stream_item, engine)
-                    return
-            prompts: list[PromptInput] = []
-            slices: list[tuple[_QueuedGeneration, int, int]] = []
-            for item in group:
-                start = len(prompts)
-                prompts.extend(item.prompts)
-                slices.append((item, start, len(prompts)))
-            queue_group_id = f"queue-{uuid.uuid4().hex}"
-            planned = group[0].dispatch
-            receipt = group[0].mtp_dispatch
-            group_sampling = self._sampling_for_group(group)
-            try:
-                dispatch = _realized_group_dispatch(
-                    planned,
-                    request_plan=receipt.stream_plan if receipt is not None else None,
-                    coalesced=len(group) > 1,
-                    breaker=self._mtp_circuit_breaker,
-                    engine=self._engine_factory(),
-                    prompts=tuple(prompts),
-                    sampling=group_sampling,
-                )
-            except OpenAIHTTPError as exc:
-                if exc.status_code != 501 or len(group) == 1:
-                    raise
-                # The batcher chose this width, not the clients. Replan each
-                # half at its own width; a request refused alone still gets
-                # its 501, and explicit speculation never becomes AR.
-                middle = len(group) // 2
-                for half in (group[:middle], group[middle:]):
-                    await self._run_group(
-                        [item for item in half if not _queued_generation_cancelled(item)],
-                        manage_active=False,
-                    )
-                return
-            route, route_decision = dispatch.route, dispatch.decision
-            route_cap = self._route_request_cap(planned.route)
-            try:
-                batch_result = await self._generate_prompts(
-                    tuple(prompts),
-                    group_sampling,
-                    dispatch=dispatch,
-                    thinking_policy=group[0].thinking_policy,
-                )
-            except Exception as exc:
-                for item in group:
-                    _finish_queued_generation(item, exception=exc)
-                return
-            outputs = batch_result.outputs
-            # Plain AR and a request already rolled back to AR can share
-            # execution, but only the latter owns a substitution reason.
-            shared_ar = planned.plain_autoregressive
-            for item_index, (item, start, end) in enumerate(slices):
-                item_outputs: Sequence[Any] = outputs[start:end]
-                item_decision = item.route_decision if shared_ar else route_decision
-                if item.mtp_dispatch is not None:
-                    item.mtp_dispatch.stream_route = route
-                    item.mtp_dispatch.stream_decision = item_decision
-                    if batch_result.mtp_dispatch is not None:
-                        item.mtp_dispatch.policy = batch_result.mtp_dispatch.policy
-                        item.mtp_dispatch.controls = batch_result.mtp_dispatch.controls
-                if not item.detailed:
-                    item_outputs = [_coerce_generation_output(output).text for output in item_outputs]
-                if item.include_batch_metadata:
-                    scheduler_token_chunks = (
-                        _copy_scheduler_token_chunks(batch_result.scheduler_token_chunks)
-                        if len(group) == 1
-                        else None
-                    )
-                    _finish_queued_generation(
-                        item,
-                        result=_QueuedBatchResult(
-                            outputs=list(item_outputs),
-                            scheduler_token_chunks=scheduler_token_chunks,
-                            backend_groups=batch_result.backend_groups,
-                            mtp_dispatch=batch_result.mtp_dispatch,
-                            generation_shape=_queue_generation_shape(
-                                route=route,
-                                route_cap=route_cap,
-                                queue_group_id=queue_group_id,
-                                queue_request_count=len(group),
-                                queue_prompt_rows=len(prompts),
-                                item_index=item_index,
-                                item_prompt_offset=start,
-                                item_prompt_rows=end - start,
-                                backend_groups=batch_result.backend_groups,
-                                route_decision=item_decision,
-                            ),
-                        ),
-                    )
-                else:
-                    _finish_queued_generation(item, outputs=item_outputs)
-        except OpenAIHTTPError as exc:
+            await self._serve_group(group)
+        except Exception as exc:
+            # Every member ends here at the latest, whatever refused or failed.
             for item in group:
                 _finish_queued_generation(item, exception=exc)
         finally:
@@ -980,6 +892,137 @@ class _GenerationBatcher:
                 for item in group:
                     self._active_items.pop(id(item), None)
                 self._active_requests = max(0, self._active_requests - len(group))
+
+    async def _serve_group(
+        self, group: Sequence[_QueuedGeneration], *, after_split: bool = False,
+    ) -> None:
+        """Get the group admitted at its actual width, then stream or generate it."""
+
+        engine = self._engine_factory()
+        first = group[0]
+        stream = None
+        if len(group) == 1 and first.stream_queue is not None:
+            if len(first.prompts) == 1:
+                stream = self._stream_single
+            elif _engine_supports_stream_many(engine):
+                stream = self._stream_many
+            if not after_split:
+                # Prepared alone, and still alone: only availability can change.
+                self._resolve_stream_dispatch(first, engine)
+                if stream is not None:
+                    await stream(first, engine=engine)
+                    return
+        planned = first.dispatch
+        receipt = first.mtp_dispatch
+        prompts = tuple(prompt for item in group for prompt in item.prompts)
+        sampling = self._sampling_for_group(group)
+        try:
+            dispatch = _realized_group_dispatch(
+                planned,
+                request_plan=receipt.stream_plan if receipt is not None else None,
+                coalesced=len(group) > 1,
+                after_split=after_split,
+                breaker=self._mtp_circuit_breaker,
+                engine=engine,
+                prompts=prompts,
+                sampling=sampling,
+            )
+        except OpenAIHTTPError as exc:
+            if exc.status_code != 501 or len(group) == 1:
+                raise
+            await self._serve_halves(group)
+            return
+        if stream is not None:
+            self._set_stream_dispatch(first, dispatch)
+            await stream(first, engine=engine)
+            return
+        await self._generate_group(group, prompts, sampling, planned=planned, dispatch=dispatch)
+
+    async def _serve_halves(self, group: Sequence[_QueuedGeneration]) -> None:
+        """Serve a group refused at its width as two smaller ones.
+
+        The batcher chose this width, not the clients. Each half is admitted
+        again at its own; a request refused alone still gets its 501, and
+        explicit speculation never becomes AR. One half's failure is its own.
+        """
+
+        middle = len(group) // 2
+        for half in (group[:middle], group[middle:]):
+            live = [item for item in half if not _retire_if_cancelled(item)]
+            if not live:
+                continue
+            try:
+                await self._serve_group(live, after_split=True)
+            except Exception as exc:
+                for item in live:
+                    _finish_queued_generation(item, exception=exc)
+
+    async def _generate_group(
+        self,
+        group: Sequence[_QueuedGeneration],
+        prompts: tuple[PromptInput, ...],
+        sampling: SamplingParams,
+        *,
+        planned: _DispatchRoute,
+        dispatch: _DispatchRoute,
+    ) -> None:
+        """Run one admitted group and hand each request its rows."""
+
+        queue_group_id = f"queue-{uuid.uuid4().hex}"
+        route, route_decision = dispatch.route, dispatch.decision
+        route_cap = self._route_request_cap(planned.route)
+        batch_result = await self._generate_prompts(
+            prompts,
+            sampling,
+            dispatch=dispatch,
+            thinking_policy=group[0].thinking_policy,
+        )
+        outputs = batch_result.outputs
+        # Plain AR and a request already rolled back to AR can share
+        # execution, but only the latter owns a substitution reason.
+        shared_ar = planned.plain_autoregressive
+        end = 0
+        for item_index, item in enumerate(group):
+            start, end = end, end + len(item.prompts)
+            item_outputs: Sequence[Any] = outputs[start:end]
+            item_decision = item.route_decision if shared_ar else route_decision
+            if item.mtp_dispatch is not None:
+                item.mtp_dispatch.stream_route = route
+                item.mtp_dispatch.stream_decision = item_decision
+                if batch_result.mtp_dispatch is not None:
+                    item.mtp_dispatch.policy = batch_result.mtp_dispatch.policy
+                    item.mtp_dispatch.controls = batch_result.mtp_dispatch.controls
+            if not item.detailed:
+                item_outputs = [_coerce_generation_output(output).text for output in item_outputs]
+            if item.include_batch_metadata:
+                scheduler_token_chunks = (
+                    _copy_scheduler_token_chunks(batch_result.scheduler_token_chunks)
+                    if len(group) == 1
+                    else None
+                )
+                _finish_queued_generation(
+                    item,
+                    result=_QueuedBatchResult(
+                        outputs=list(item_outputs),
+                        scheduler_token_chunks=scheduler_token_chunks,
+                        backend_groups=batch_result.backend_groups,
+                        mtp_dispatch=batch_result.mtp_dispatch,
+                        generation_shape=_queue_generation_shape(
+                            route=route,
+                            route_cap=route_cap,
+                            queue_group_id=queue_group_id,
+                            queue_request_count=len(group),
+                            queue_prompt_rows=len(prompts),
+                            item_index=item_index,
+                            item_prompt_offset=start,
+                            item_prompt_rows=end - start,
+                            backend_groups=batch_result.backend_groups,
+                            route_decision=item_decision,
+                        ),
+                    ),
+                )
+            else:
+                _finish_queued_generation(item, outputs=item_outputs)
 
     async def _generate_prompts(
         self,
@@ -1057,7 +1100,7 @@ class _GenerationBatcher:
             breaker.call_succeeded(engine, item.prompts, (accounted,))
         await _finish_stream_queued_generation(item)
 
-    async def _stream_many(self, item: _QueuedGeneration, engine: Any) -> None:
+    async def _stream_many(self, item: _QueuedGeneration, *, engine: Any) -> None:
         assert item.stream_queue is not None
         try:
             async for chunk in _stream_engine_many(engine, item.prompts, item.sampling):
@@ -1137,6 +1180,27 @@ def _queued_generation_cancelled(item: _QueuedGeneration) -> bool:
     token = item.sampling.cancellation_token
     token_cancelled = token is not None and bool(getattr(token, "cancelled", False))
     return item.cancelled or token_cancelled or (item.future is not None and item.future.cancelled())
+
+
+def _retire_if_cancelled(item: _QueuedGeneration) -> bool:
+    """Whether a cancelled request must be left out of a dispatch; ends it if so.
+
+    Its token can trip while its caller still waits, so dropping it without an
+    outcome would leave that caller waiting forever.
+    """
+
+    if not _queued_generation_cancelled(item):
+        return False
+    details = _queued_generation_finish_details(item)
+    _finish_queued_generation(
+        item,
+        exception=(
+            GenerationDeadlineExceeded(deadline_at=item.sampling.deadline_at)
+            if details.deadline_exceeded
+            else GenerationCancelled(details)
+        ),
+    )
+    return True
 
 
 async def _finish_stream_queued_generation(
@@ -1240,50 +1304,44 @@ def _queue_generation_shape(
     return payload
 
 
+# The group composes the members' cancellation tokens instead of sharing one.
+_COMPOSED_SAMPLING_FIELDS = frozenset({"cancellation_token"})
+# What a ready cohort may differ in, because each request keeps its own. A field
+# missing here only costs batching.
+_COHORT_OWN_SAMPLING_FIELDS = _COMPOSED_SAMPLING_FIELDS | {
+    "force_sequence_completion_reason",
+    "force_sequence_completion_token_sequences",
+    "forced_token_reason",
+    "forced_tokens_pending",
+    "post_thinking_forced_token_reason",
+    "post_thinking_forced_tokens_pending",
+    "resident_session_cache_action",
+    "resident_session_key",
+    "speculative_mtp",
+    "speculative_mtp_automatic",
+    "tool_call_constraint",
+}
+
+
 def _sampling_key(
     sampling: SamplingParams,
     *,
-    include_cancellation_token: bool = True,
+    ignore: Collection[str] = (),
 ) -> tuple[Any, ...]:
-    return (
-        json.dumps(sampling.grammar,sort_keys=True,ensure_ascii=False) if sampling.grammar else None,
-        int(sampling.max_tokens),
-        float(sampling.temperature),
-        float(sampling.top_p),
-        int(sampling.top_k),
-        float(sampling.min_p),
-        float(sampling.repetition_penalty),
-        float(sampling.presence_penalty),
-        float(sampling.frequency_penalty),
-        tuple((int(token), float(bias)) for token, bias in sampling.logit_bias),
-        tuple(int(token) for token in sampling.suppress_token_ids),
-        int(sampling.min_tokens),
-        None if sampling.eos_token_id is None else int(sampling.eos_token_id),
-        tuple(int(token) for token in sampling.stop_token_ids),
-        tuple(tuple(int(token) for token in row) for row in sampling.stop_token_sequences),
-        # A coalesced dispatch uses the first row's budget. JSON forcing
-        # requires the reasoning phase tracker even under the hint policy.
-        sampling.thinking_close_token_ids,
-        sampling.thinking_hard_token_cap,
-        sampling.thinking_soft_close_window,
-        sampling.json_object_close_forcing,
-        bool(sampling.ignore_eos),
-        str(sampling.kv_storage),
-        str(sampling.kv_scale_dtype),
-        str(sampling.kv_scale_granularity),
-        None if sampling.seed is None else int(sampling.seed),
-        tuple(int(seed) for seed in sampling.row_seeds),
-        None if sampling.deadline_at is None else float(sampling.deadline_at),
-        (
-            None
-            if not include_cancellation_token or sampling.cancellation_token is None
-            else id(sampling.cancellation_token)
-        ),
-        (
-            None
-            if sampling.speculative_mtp_static_eligibility is None
-            else sampling.speculative_mtp_static_eligibility.fingerprint
-        ),
-        bool(sampling.logprobs),
-        int(sampling.top_logprobs),
-    )
+    """Every sampling field by value, so a new field separates requests by default."""
+
+    values = {
+        field.name: getattr(sampling, field.name)
+        for field in fields(sampling)
+        if field.name not in ignore
+    }
+    if values.get("grammar"):
+        values["grammar"] = json.dumps(values["grammar"], sort_keys=True, ensure_ascii=False)
+    else:
+        values["grammar"] = None
+    if values.get("cancellation_token") is not None:
+        values["cancellation_token"] = id(values["cancellation_token"])
+    eligibility = values.get("speculative_mtp_static_eligibility")
+    if eligibility is not None:
+        values["speculative_mtp_static_eligibility"] = eligibility.fingerprint
+    return tuple(values.items())

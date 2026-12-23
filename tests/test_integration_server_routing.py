@@ -556,8 +556,8 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
         "plan_fingerprint"
     ]
     assert _sampling_key(
-        first.sampling, include_cancellation_token=False
-    ) == _sampling_key(second.sampling, include_cancellation_token=False)
+        first.sampling, ignore=("cancellation_token",)
+    ) == _sampling_key(second.sampling, ignore=("cancellation_token",))
     assert first.route_decision["request_mode"] != second.route_decision[
         "request_mode"
     ]
