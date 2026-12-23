@@ -32,6 +32,7 @@ Paths in this document are repository-relative.
 | `hipengine/runtime/qwen35_gguf_planning.py` | Geometry/storage-policy scratch plan, resolved KV layout construction, resident byte breakdown and capacity search | Device allocation, loaded executors, environment selection or kernel dispatch |
 | `hipengine/runtime/qwen35_gguf_prefill_plan.py` | Prefill field sizes, owner order, lifetime placement and alias views from explicit geometry and resolved route policy | Host arrays, device allocation, environment lookup or kernel selection |
 | `hipengine/runtime/qwen35_gguf_state.py` | Canonical root/slot bindings, provisional verifier buffers and reusable rollback storage | Layer execution, graph ordering or speculative cycle decisions |
+| `hipengine/runtime/qwen35_gguf_workspace.py` | Shared packed buffers and their charges, and `PackedSlots`: what each packed slot holds | Choosing groups, copying rows or launching kernels |
 | `hipengine/runtime/qwen35_gguf_prefix_state.py` | Cache-owned prefix snapshots, arena recycling and copy-failure cleanup | Boundary admission, KV leases or request scheduling |
 | `hipengine/runtime/qwen35_gguf_kv.py` | Resolved KV layout validation, backing and plane views, logical/physical byte accounting, allocation and release | Runner/session construction, storage-policy selection, admission budgets, graph scheduling or kernel dispatch |
 | `hipengine/runtime/qwen35_gguf_nextn.py`, `hipengine/runtime/qwen35_gguf_mtp.py` | NextN draft execution and transactional speculative integration | Canonical target session ownership |
@@ -172,6 +173,34 @@ Capture, close and enumeration call the lifetime owner's methods; the session ex
 no mutable compatibility containers. Prefix clone publishes its cursor only after
 required deferred-state flushing succeeds. The numerical copy order and existing
 speculative journal interfaces are unchanged.
+
+## What the packed slots hold
+
+Prefill, decode, verification and decode-graph replay of several requests share one
+set of packed KV slots. `PackedSlots` in `hipengine/runtime/qwen35_gguf_workspace.py`
+is the only record of their contents, shared by the batch owner and its slot views:
+
+| Field | Meaning |
+| --- | --- |
+| `sessions` | The occupant of each slot. |
+| `kv_rows` | Leading KV rows that equal the occupant's committed rows. Rejected speculative rows never count. |
+| `linear_current` | The packed Conv/GDN states equal the occupants' states. False when a pass worked on the sessions' own state. |
+| `deferred_layout` | Set while decode results wait in the slots and the sessions do not have them. |
+
+Every pass follows the same order:
+
+1. If the slots belong to other sessions, close graphs recorded over them and flush
+   waiting results to their sessions. Verification always does both.
+2. Import only the rows and states the record does not cover.
+3. After success, record what the slots now hold. A failed pass leaves no claim about
+   the Conv/GDN states.
+
+Moving a session's cursor backwards releases its slot, because the rows after it will be
+decoded again; with results still waiting it raises instead. Scalar passes first collect
+results waiting for their session, so a caller that forgets to flush cannot decode from
+older state. A graph replay refuses to run once the slots changed hands. The scheduler
+captures a packed graph only while no other request is decoding, since the next group's
+step would close it.
 
 ## Layer execution inputs
 

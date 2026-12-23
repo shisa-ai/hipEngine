@@ -4,7 +4,14 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**24 December 2026 · Planning snapshot at `a521ab2a2`, status at `c60ef375f`.** Finish the server request lifecycle first. Then give the Qwen resident session a separate campaign. Together they could take roughly as much work as the execution-decision campaign to date. Reassess the adapters and scheduler after those changes, when we know which responsibilities still cross boundaries.
+**24 December 2026 · A and B are done, C is one fix, D is not needed.** The estimates and source spans below are from the planning snapshot at `a521ab2a2`.
+
+| Campaign | Status | Result |
+| --- | --- | --- |
+| A. Server lifecycle | Done (`571325f0e`) | One lifecycle ends every request; one stream object sends usage, errors and `[DONE]`. |
+| B. Resident session | Done (`8221e5ce7`) | One record says what the shared packed slots hold. It fixed text mixing between concurrent requests. |
+| C. Adapters | Closed (`3153e7f36`) | The shared failure rule already existed; PARO now uses it. No extraction needed. |
+| D. Shared engine | Skipped | No open gap after A–C. One admission defect fixed on the way (`d97993d0f`). |
 
 The server and runtime face different versions of the same problem. A generator can finish while the HTTP response still fails. A device kernel can finish while the result still needs to be published or discarded. In each case, find the component that knows the outcome and give it responsibility for the transition.
 
@@ -47,12 +54,13 @@ Already in place at `c60ef375f`:
 - `error_payloads._failure_http_error` maps every typed failure to its answer (`95dbc46fd`), and every emitted code has a retry verdict (`5de9b6a8f`).
 - `_RequestOutcome` counts a request once, when its response ends (`c60ef375f`).
 
-Remaining, in order:
+Done in `571325f0e`, `866db0ab2` and `d97993d0f`:
 
-1. Give one request-scoped owner the deadline, cancellation and cleanup as well as the outcome. Keep engine work counters separate from client outcomes.
-2. Share completion and failure handling across native and buffered streams. The four stream paths still repeat the same error event, usage and terminal code. Leave reasoning, tools and endpoint-specific formatting with their respective formatters.
-3. Separate buffered submission and result collection from response construction.
-4. Extract model loading, smoke checks and readiness. This barely depends on 1–3, so it can move at any point. Leave application construction responsible for wiring and registering routes and hooks.
+- `_RequestLifecycle` owns the deadline, cancellation, cleanup and the single count. `GenerationStream` alone sends usage, error events and `[DONE]`. The [architecture owner table](../../ARCHITECTURE.md) lists the modules.
+- Buffered answers, chat streams, media chat, tool and reasoning formatting live outside `create_app()`, which fell from 5,262 to 841 lines.
+- Model loading, smoke checks and readiness moved to `server/startup.py`.
+
+Defects found and fixed on the way: streamed chat turns were missing from stored sessions; a tool call cut off by the token limit ended as a finished call; a cancelled multi-choice stream lost its usage; a stream nobody read never ended its request; and image generation ran beside resident text, which could close the engine.
 
 **Done when:** a change to how a request ends is made in one place for all response modes. A failure after successful generation must still produce one failed request and, on a stream, an error event; `tests/test_integration_server_failure_ownership.py` holds that. Exercise buffered and streaming responses, single and multiple choices, cancellation, deadlines and failures before and after headers. Compare the live HTTP surface with the pinned baseline, including the route actually used.
 
@@ -68,9 +76,21 @@ Remaining, in order:
 | Prefill | Which preparation and completion rules are common to the different schedules? | Compare cold, reused and gapped layouts, including interrupted and resumed work. |
 | Graph replay | What invalidates captured pointers before storage changes? | Grow or replace a workspace, then exercise replay and teardown. |
 
-**Before starting,** bring the branch up to date with `origin/main`. On 24 December it was 91 commits ahead of local `main`; `origin/main` had 12 commits it lacked, with no overlapping files under `hipengine/` and one conflict in `docs/README.md`. Rewriting a 37,000-line file while other work lands in it would end that. Agree with the lead who else may edit the runner during B. Record throughput, latency and memory on the pinned revision first, so that a slowdown can be told from noise.
+### What B found
 
-Inventory these lifetimes in parallel with A. Use one implementation owner for the session, with independent review and GPU validation. Moving methods into mixins that share the same mutable attributes would leave the original problem intact.
+Prefill, decode, verification and graph replay share the same packed slots. Each kept its own notes on their contents, and none updated the others. When two decode groups alternated, one read or replayed the other's rows. On Qwen3.8-27B through `hipengine serve`, two plain and two MTP requests gave text mixed from different prompts or HTTP 500. One MTP request beside two plain ones garbled plain text in 6 of 6 runs. `origin/main` at `4f35216d0` did the same.
+
+`PackedSlots` replaced those notes; the [boundary map](../../reference/QWEN-GGUF-RUNTIME.md#what-the-packed-slots-hold) states its rules. The other rows of the table needed no new owner:
+
+| Transition | Owner | Held by |
+| --- | --- | --- |
+| Root and slot lifetimes | `CanonicalResidentState`; only the root frees | `test_unit_qwen35_gguf_state_storage.py` |
+| Packed decode | `PackedSlots` | `test_unit_gguf_packed_churn_reuse.py`, `test_unit_gguf_packed_verify_layout.py` |
+| Verification | `PackedSlots` for rows, the state journal for undo | `test_unit_gguf_packed_churn_reuse.py`, `test_unit_qwen35_gguf_mtp2_c1_journal.py` |
+| Prefill | `PackedSlots`; suspended state in its own checkpoint | `test_unit_gguf_resumable_layer_outer_prefill.py` |
+| Graph replay | `Qwen35GGUFGraphLifetime`; closed when the slots change hands | `test_unit_gguf_packed_workspace_stability.py`, `test_unit_gguf_packed_decode_graph.py` |
+
+The lesson matches A's: every single-group test passed. Only two groups side by side showed the defect, so test shared state with two users.
 
 **Done when:** each transition has an identifiable owner, a failure path and a test. Check scalar and packed execution across widths, prefix reuse, speculation and replay through the production entry point. Compare allocation behavior, memory use, throughput and latency on the same host. Extra synchronization or copies can erase the value of an otherwise clean extraction.
 
@@ -82,11 +102,15 @@ Separate construction and capacity planning from execution. Share preparation, p
 
 **Done when:** changing a shared acceptance or recovery rule no longer requires parallel policy edits across single, batch, dense and mixture-of-experts paths. Validate the relevant variants independently; shared policy does not imply identical kernels.
 
+**Outcome.** Tracing the three Qwen adapters found no parallel acceptance or recovery policy worth extracting. `speculative_failure.py` already decides fallback and retirement for both GGUF adapters, and `speculative/transaction.py` owns commit and undo. PARO was the exception: it continued autoregressively after any failure, including a device fault, a failed restore and partly recorded tokens. It now applies the same rule (`3153e7f36`).
+
 ## D. Revisit the shared generation engine only for remaining gaps
 
 Trace submission through `generation/engine_service.py`, `generation/engine_loop.py` and `generation/batch_scheduler.py`. Distinguish selection, state mutation, scheduler commit, output publication and client delivery. Preserve the distinction between HTTP backpressure and device admission.
 
 **Done when:** cancellation at each boundary retires a request once, published tokens survive recovery, and request-local failures do not unnecessarily close the service. Use the [failure containment contract](../../reference/EXECUTION-OWNERSHIP.md) to check which failures really do require shutdown. If A–C already establish these properties, skip D.
+
+**Outcome: skipped.** Retiring once is owned by the lifecycle (A), surviving published tokens and request-local failures by the containment contract. The one gap found, work that needs an idle engine starting beside resident requests, is fixed in `d97993d0f`. Two decode groups still take turns on one set of slots and copy state at every switch. That is a dispatch-planning cost, to be opened only if measurements justify it.
 
 ## Evidence and stopping rule
 
