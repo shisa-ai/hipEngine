@@ -10,7 +10,11 @@ from hipengine.server.batcher import _GenerationBatcher
 from hipengine.server.config import _THINKING_CLOSE_MARKER
 from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.speculation_intent import SpeculationIntent
-from hipengine.server.speculation_routing import _DispatchRoute, _MTPCircuitBreaker
+from hipengine.server.speculation_routing import (
+    _DispatchRoute,
+    _MTPCircuitBreaker,
+    _speculative_mtp_route_for_request,
+)
 from hipengine.server.thinking import RequestedThinkingLimits
 from tests.support.server_api_fakes import DefaultMTPDeclaredCellFakeLLM, SpeculativeMTPFakeLLM
 from tests.support.server_api_support import AUTOMATIC, EXPLICIT
@@ -71,6 +75,29 @@ def test_a_provider_with_some_controls_still_refuses_the_ones_it_lacks(spelling,
     assert not fake.mtp_calls and not fake.calls and not fake.stream_calls
 
 
+def test_the_sampled_route_applies_controls_the_provider_does_not_declare():
+    """``supported_sampling_fields`` lists what the provider's own verifier does.
+
+    A provider with the ``sampled`` mode is verified by the shared sampler, which
+    applies penalties itself. A control neither one implements is still refused.
+    """
+
+    class Sampled(_MinTokensMTPFakeLLM):
+        speculative_mtp_sampling_modes = ("greedy_fast", "sampled")
+
+    def route(llm, **sampling):
+        return _speculative_mtp_route_for_request(
+            ServerConfig(model="m", speculative_mtp_serving="enabled"), EXPLICIT,
+            engine=llm(), sampling=SamplingParams(max_tokens=4, **sampling),
+        )
+
+    with pytest.raises(SpeculationRefused, match="repetition_penalty"):
+        route(_MinTokensMTPFakeLLM, repetition_penalty=1.3)
+    assert route(Sampled, repetition_penalty=1.3) == "speculative_mtp"
+    with pytest.raises(SpeculationRefused, match="grammar"):
+        route(Sampled, repetition_penalty=1.3, grammar={"format": "json_object"})
+
+
 def test_a_request_that_did_not_ask_for_speculation_is_still_answered_without_it():
     fake, response = _post({"repetition_penalty": 1.3}, llm=_MinTokensMTPFakeLLM)
     assert response.status_code == 200 and not fake.mtp_calls
@@ -85,6 +112,8 @@ def test_the_generic_spelling_also_turns_native_speculation_off(off):
 
 @pytest.mark.parametrize("body", [
     {"speculative": True, "speculative_mtp": False},
+    {"speculative": False, "speculative_mtp": True},
+    {"speculative": {"enabled": False}, "speculative_mtp": {"enabled": True}},
     {"speculative_mtp": {"provider": "dflash"}},
     {"speculative_mtp": {"thinknig": "hard"}},
     {"speculative_mtp": {"enabled": False, "thinknig": "hard"}},

@@ -125,8 +125,12 @@ def _speculation_intent(
                 "speculative", f"speculative provider {provider_name!r} is not configured on this server",
             )
         mtp, provider = True, None
-    elif provider is False and mtp is None and config.speculative_provider is None:
+    elif provider is False and config.speculative_provider is None:
         # The same spelling turns it off: there is nothing else it could mean.
+        if mtp:
+            raise _bad_field(
+                "speculative", "speculative is disabled, but speculative_mtp asks for it",
+            )
         mtp, provider = False, None
     return SpeculationIntent(
         mtp=mtp,
