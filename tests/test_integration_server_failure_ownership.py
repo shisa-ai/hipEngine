@@ -410,3 +410,12 @@ def test_a_dropped_stream_is_completed_only_once_its_answer_is(name: str, answer
 
     asyncio.run(run())
     assert _counts(app) == ((1, 1, 0, 0) if answered else (1, 0, 1, 1))
+
+
+@pytest.mark.parametrize("fields", [{"speculative_mtp": True}, {"speculative": {"provider": "draft"}}])
+@pytest.mark.parametrize("name", ["chat", "chat_stream", "chat_stream_many", "chat_stream_many_live"])
+def test_explicit_speculation_the_model_lacks_is_refused_everywhere(
+    name: str, fields: dict[str, Any],
+) -> None:
+    error, _, _ = _ask(_answering_app(name), AFTER_GENERATION[name][0], **fields)
+    assert (error["code"], error["param"]) == ("unsupported_feature", next(iter(fields)))

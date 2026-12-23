@@ -4635,11 +4635,16 @@ def create_app(
                         await ensure_resident_context(engine, preparation_sampling(request), phase="preparation")
                         if not _engine_supports_stream_many(engine):
                             return None
+                        intent = speculation_intent(request, engine, prepared_thinking)
+                        if intent.explicit_mtp or intent.provider:
+                            # Live rows run without a route decision. Buffered
+                            # generation plans speculation or refuses it by name.
+                            return None
                         sampling = sampling_params(
                             request,
                             prompts,
                             engine,
-                            intent=speculation_intent(request, engine, prepared_thinking),
+                            intent=intent,
                             deadline_at=control.deadline_at,
                             cancellation_token=control.cancellation_token,
                             prepared_thinking=prepared_thinking,
