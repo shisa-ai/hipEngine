@@ -53,6 +53,7 @@ from hipengine.server.engine_probes import (
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.mtp_accounting import _mtp_counted_int, _mtp_execution_accounting
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
+from hipengine.server.thinking import _request_mtp_thinking_mode
 from hipengine.speculative.policy import (
     DEFAULT_AUTO_DEPTH_POLICY,
     select_offline_speculative_depth,
@@ -1006,19 +1007,17 @@ def _request_speculative_mtp_thinking(
 
     mode = str(config.speculative_mtp_thinking)
     named = False
-    raw = getattr(request, "speculative_mtp", None)
-    if isinstance(raw, Mapping):
-        thinking = raw.get("thinking")
-        if thinking is not None:
-            mode = str(thinking).strip().lower().replace("-", "_")
-            named = mode != "auto"
-            if mode not in _SPECULATIVE_MTP_THINKING_MODES:
-                raise OpenAIHTTPError(
-                    400,
-                    "speculative_mtp.thinking must be 'auto', 'hint' or 'hard'",
-                    code="unsupported_parameter",
-                    param="speculative_mtp",
-                )
+    requested = _request_mtp_thinking_mode(request)
+    if requested is not None:
+        mode = requested
+        named = mode != "auto"
+        if mode not in _SPECULATIVE_MTP_THINKING_MODES:
+            raise OpenAIHTTPError(
+                400,
+                "speculative_mtp.thinking must be 'auto', 'hint' or 'hard'",
+                code="unsupported_parameter",
+                param="speculative_mtp",
+            )
     if sampling.thinking_budget_requested and not named:
         return "hard"
     return _resolve_mtp_thinking_policy(mode, engine)

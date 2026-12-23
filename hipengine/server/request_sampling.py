@@ -40,6 +40,7 @@ from hipengine.server.thinking import (
     _ThinkingControl,
     _effective_thinking_token_cap,
     _request_thinking_control,
+    _request_waives_thinking_limit,
     _thinking_effectively_open,
     _thinking_generation_budget,
 )
@@ -87,11 +88,26 @@ def _thinking_budget_sampling_kwargs(
     close_text = thinking.hard_close_sequence or _thinking_close_marker(
         _model_chat_protocol_target(engine)
     )
+    # A default is best effort. A limit the client named must not vanish here:
+    # without closing tokens no route can enforce it.
+    required = thinking.budget_requested and not _request_waives_thinking_limit(request)
     try:
         close_token_ids = _tokenize_text(engine, close_text)
-    except OpenAIHTTPError:
+    except OpenAIHTTPError as exc:
+        if required:
+            raise OpenAIHTTPError(
+                exc.status_code,
+                f"cannot enforce the requested thinking budget: {exc}",
+                error_type=exc.error_type, code=exc.code, param="thinking_budget",
+            ) from exc
         return {}
     if not close_token_ids:
+        if required:
+            raise OpenAIHTTPError(
+                501,
+                f"cannot enforce the requested thinking budget: {close_text!r} encodes to no tokens",
+                error_type="server_error", code="unsupported_feature", param="thinking_budget",
+            )
         return {}
     cap = _effective_thinking_token_cap(thinking, close_token_ids, generation_budget)
     if cap is None and phase_tracking and generation_budget is not None:

@@ -1140,12 +1140,12 @@ def row_sampling_state(
 
     ``params`` is any request type that carries the sampling controls. A model
     that supports only some of them must refuse the others before it gets here.
-    ``seed`` overrides the row's own seed.
+    ``seed`` overrides the seed derived from the request, row and ``request_id``.
     """
 
     return RowSamplingState(
         prompt_tokens=prompt_tokens,
-        seed=row_seed_for_index(params, row_index) if seed is None else seed,
+        seed=row_seed_for_index(params, row_index, request_id=request_id) if seed is None else seed,
         request_id=request_id,
         row_index=row_index,
         stop_token_sequences=params.stop_token_sequences,

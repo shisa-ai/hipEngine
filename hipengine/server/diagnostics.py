@@ -142,6 +142,8 @@ def _diagnostic_thinking_budget_payload(
     try:
         close_token_ids = _tokenize_text(engine, close_text)
     except OpenAIHTTPError:
+        close_token_ids = ()
+    if not close_token_ids:
         payload["lowering_supported"] = False
         return {key: value for key, value in payload.items() if value is not None}
     cap = _effective_thinking_token_cap(

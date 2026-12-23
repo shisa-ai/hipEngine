@@ -351,7 +351,8 @@ A numeric limit named in the request is always enforced: `hard_think_cap`,
 inside `reasoning`/`thinking`, or a positive `min_answer_tokens`. Automatic
 speculation serves it on MTP where the model can and with ordinary decoding
 elsewhere. A request that also asks for `speculative_mtp` gets a 400 naming
-`thinking_budget` when the model cannot do both. Only that request can waive its
+`thinking_budget` when the model cannot do both. A model that cannot encode the
+closing marker refuses the limit by name as well. Only that request can waive its
 limit, with `"speculative_mtp": {"enabled": true, "thinking": "hint"}`.
 
 Every other budget is a default that follows from the reasoning level, and
@@ -2003,8 +2004,10 @@ error rules, and per-model matrix live in
   `max_think_tokens`, `min_answer_tokens`, `hard_think_cap`,
   `soft_close_window`, `hard_close_message`, and `hard_close_sequence`.
   `max_think_tokens` supplies the hard cap when no separate hard cap is set;
-  with an explicit hard cap it remains a soft prompt target. Numeric hard/min/
-  soft controls are clamped to the effective generation budget. Tokenizer-backed
+  with an explicit hard cap it remains a soft prompt target. The hard cap,
+  the soft window and a default answer reserve are clamped to the effective
+  generation budget; a `min_answer_tokens` named in the request is kept in full
+  or refused. Tokenizer-backed
   lowering also subtracts the complete close sequence and the admitted answer
   reserve before deciding the enforced cap. `min_answer_tokens` reserves room
   rather than requiring the model to emit that many answer tokens before EOS.

@@ -845,8 +845,8 @@ def test_chat_completion_clamps_reasoning_effort_defaults_to_remaining_context()
     assert "1024 tokens for the final answer" not in prompt[0]
 
 
-def test_chat_completion_clamps_explicit_thinking_budget_hints() -> None:
-    fake = FakeLLM(outputs=["bounded answer"])
+def test_chat_completion_fits_a_named_cap_around_a_named_reserve() -> None:
+    fake = FakeLLM(outputs=["bounded answer"], token_map={"</think>": [42], "closing now</think>\n": [42, 43]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
 
@@ -864,13 +864,13 @@ def test_chat_completion_clamps_explicit_thinking_budget_hints() -> None:
 
     assert response.status_code == 200
     prompt = fake.calls[-1][0][0]
-    assert "close </think> before exceeding 50 hidden reasoning tokens" in prompt
-    assert "reserve at least 50 tokens for the final answer or tool call" in prompt
-    assert "begin closing during the final 50 hidden reasoning tokens" in prompt
+    assert "close </think> before exceeding 20 hidden reasoning tokens" in prompt
+    assert "reserve at least 80 tokens for the final answer or tool call" in prompt
+    assert "begin closing during the final 20 hidden reasoning tokens" in prompt
 
 
 def test_chat_completion_accepts_thinking_budget_prompt_hints() -> None:
-    fake = FakeLLM(outputs=["bounded answer"])
+    fake = FakeLLM(outputs=["bounded answer"], token_map={"</think>": [42], "closing now</think>\n": [42, 43]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
 

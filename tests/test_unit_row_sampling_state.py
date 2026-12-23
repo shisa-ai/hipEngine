@@ -9,7 +9,7 @@ import pytest
 from hipengine.generation.batch_scheduler import PerRowSamplingParams
 from hipengine.generation.constraints import ToolCallConstraintSpec
 from hipengine.generation.registry import GenerationRequest
-from hipengine.generation.sampling import RowSamplingState, row_sampling_state
+from hipengine.generation.sampling import RowSamplingState, row_sampling_state, row_seed_for_index
 from hipengine.llm import SamplingParams
 
 # Set by the row's own progress or identity, not by the request.
@@ -26,6 +26,12 @@ CONTROLS = {
 # These are only valid together with a thinking budget.
 THINKING = {"thinking_close_token_ids": (4,), "thinking_hard_token_cap": 2, "thinking_soft_close_window": 1,
             "post_thinking_forced_tokens_pending": (12,), "post_thinking_forced_token_reason": "after"}
+
+
+def test_the_budget_flag_does_not_shift_positional_sampling_arguments() -> None:
+    names = [f.name for f in fields(SamplingParams) if f.init and not f.kw_only]
+    assert "thinking_budget_requested" not in names
+    assert names[names.index("thinking_soft_close_window") + 1] == "ignore_eos"
 
 
 def test_every_request_control_reaches_the_row() -> None:
@@ -46,6 +52,12 @@ def test_each_control_is_carried_from_every_request_type(make) -> None:
     for name, value in CONTROLS.items():
         carried = getattr(state, name)
         assert getattr(carried, "pending_tokens", carried) == value, name
+
+    # A derived seed belongs to the request and the row.
+    rows = ((0, 0), (7, 0), (7, 1))
+    derived = [row_sampling_state(make(seed=1), [], request_id=r, row_index=i).seed for r, i in rows]
+    assert derived == [row_seed_for_index(make(seed=1), i, request_id=r) for r, i in rows]
+    assert len(set(derived)) == 3
 
     limited = row_sampling_state(make(**THINKING), [1])
     budget = limited.thinking_budget
