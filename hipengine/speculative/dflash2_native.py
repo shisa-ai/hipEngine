@@ -47,11 +47,22 @@ from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
     dflash_rmsnorm_bf16,
     dflash_silu_mul_bf16,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
+    gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out,
+    gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out,
+)
 from hipengine.loading.dflash import DFlashDraftConfig
+from hipengine.quant.gguf_q4_k import quantize_gguf_q4_k, repack_gguf_q4_k_tile16
 from hipengine.quant.gguf_t16 import repack_gguf_q8_0_tile16
 
 # Re-exported helpers used by tests / the cycle driver.
 __all__ = ["DFlash2NativeDrafter"]
+
+
+def q4_mlp_supported(rows: int, hidden: int, intermediate: int) -> bool:
+    """Whether the Q4T16 row-tiled FFN kernels take this block geometry."""
+    return 2 <= rows <= 8 and not any(
+        size <= 0 or size % 256 for size in (hidden, intermediate))
 
 
 def _to_bf16_bits(x: np.ndarray) -> np.ndarray:
@@ -94,6 +105,10 @@ def _quantize_q8_0_raw(arr: np.ndarray) -> np.ndarray:
     raw[..., 0:2] = scale.view(np.uint8).reshape(out_f, in_f // 32, 2)
     raw[..., 2:34] = q.view(np.uint8)
     return raw.reshape(out_f, in_f // 32 * 34)
+
+
+def _quantize_q4_k_tiles(arr: np.ndarray) -> np.ndarray:
+    return repack_gguf_q4_k_tile16(quantize_gguf_q4_k(arr)[None]).tiles
 
 
 def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
@@ -214,26 +229,40 @@ class DFlash2NativeDrafter:
         if self._loom_draft:
             self._epoch = _upload('__epoch', np.array([self.block_size, 1, self.block_size], np.int32))
 
-        # Upload weights as BF16 (store raw device pointers).
-        self.wdev: dict[str, int] = {
-            name: _upload(name, _to_bf16_bits(arr)).ptr for name, arr in weights.items()
-        }
-        # Q8_0 drafter-weight quantization (bandwidth-bound forward). Quantize
-        # gate/up/down/o; v + conv projections stay BF16 (Q8 is slower at small
-        # out_features). Rollback: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
+        # The forward is bandwidth-bound, so gate/up/down are Q4_K where the
+        # exact row-tiled kernels take the block, else Q8_0 like o_proj; v + conv
+        # projections stay BF16 (Q8 is slower at small out_features).
+        # Rollback to BF16: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
         self._q8_tiles: dict[str, int] = {}
+        self._q4_mlp: dict[int, tuple[int, int, int]] = {}
+        quantized: set[str] = set()
+        if use_q8 and not self._loom_draft and q4_mlp_supported(
+            self.block_size, self.hidden_size, int(config.intermediate_size)
+        ):
+            for layer in range(self.num_layers):
+                names = [f"layers.{layer}.mlp.{part}_proj.weight" for part in ("gate", "up", "down")]
+                if all(name in weights for name in names):
+                    self._q4_mlp[layer] = tuple(
+                        _upload(name, _quantize_q4_k_tiles(weights[name])).ptr for name in names)
+                    quantized.update(names)
         if use_q8:
             for layer in range(self.num_layers):
                 for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
                                "mlp.down_proj.weight", "self_attn.o_proj.weight"):
                     name = f"layers.{layer}.{suffix}"
-                    if name not in weights:
+                    if name not in weights or name in quantized:
                         continue
                     n, k = weights[name].shape
                     raw = self._loom_draft and loom_draft.supports(self.block_size, k, n)
                     quantize = _quantize_q8_0_raw if raw else _quantize_q8_0_tiles
                     storage = self._raw_q8 if raw else self._q8_tiles
                     storage[name] = _upload(name, quantize(weights[name])).ptr
+                    quantized.add(name)
+        # Everything else runs as BF16.
+        self.wdev: dict[str, int] = {
+            name: _upload(name, _to_bf16_bits(arr)).ptr
+            for name, arr in weights.items() if name not in quantized
+        }
         # Precomputed rotary tables (position * rotary_dim layout).
         self._rope_max = self.max_context_len + self.block_size + 2
         self._rope_bufs = self._upload_rope(self._rope_max)
@@ -782,14 +811,23 @@ class DFlash2NativeDrafter:
         self._dense_bf16(self.block_norm.ptr, mlp_kp, self.conv_proj.ptr, bs, self.conv_proj_features)
         self._conv(self.block_norm.ptr, self.conv_proj.ptr, mlp_base, self.conv_out.ptr, bs, 0)
         # MLP: gate/up -> silu_mul -> down
-        self._dense_proj(self.conv_out.ptr, gate_proj, self.mlp_gate.ptr,
-                         bs, self.hidden_size, self.intermediate_size)
-        self._dense_proj(self.conv_out.ptr, up_proj, self.mlp_up.ptr,
-                         bs, self.hidden_size, self.intermediate_size)
-        dflash_silu_mul_bf16(self.mlp_gate.ptr, self.mlp_up.ptr, self.mlp_gate.ptr,
-                             bs * self.intermediate_size, library=self._lib1, runtime=self.runtime)
-        self._dense_proj(self.mlp_gate.ptr, down_proj, self.conv_out.ptr,
-                         bs, self.intermediate_size, self.hidden_size)
+        q4 = self._q4_mlp.get(layer)
+        if q4:
+            gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out(
+                self.conv_out.ptr, q4[0], q4[1], self.mlp_gate.ptr,
+                bs, self.hidden_size, self.intermediate_size, runtime=self.runtime)
+            gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out(
+                self.mlp_gate.ptr, q4[2], self.conv_out.ptr,
+                bs, self.intermediate_size, self.hidden_size, runtime=self.runtime)
+        else:
+            self._dense_proj(self.conv_out.ptr, gate_proj, self.mlp_gate.ptr,
+                             bs, self.hidden_size, self.intermediate_size)
+            self._dense_proj(self.conv_out.ptr, up_proj, self.mlp_up.ptr,
+                             bs, self.hidden_size, self.intermediate_size)
+            dflash_silu_mul_bf16(self.mlp_gate.ptr, self.mlp_up.ptr, self.mlp_gate.ptr,
+                                 bs * self.intermediate_size, library=self._lib1, runtime=self.runtime)
+            self._dense_proj(self.mlp_gate.ptr, down_proj, self.conv_out.ptr,
+                             bs, self.intermediate_size, self.hidden_size)
         # MLP conv finish (output side) — write to mlp_finish (not in-place).
         self._conv(self.conv_out.ptr, self.conv_proj.ptr, mlp_base + 2 * self.hidden_size * 2, self.mlp_finish.ptr, bs, half_offset)
         # residual: layer_out (B) + mlp_finish -> next input (A)

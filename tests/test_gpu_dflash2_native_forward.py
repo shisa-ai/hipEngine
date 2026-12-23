@@ -127,6 +127,25 @@ def _make_weights(rng: np.random.default_rng) -> dict[str, np.ndarray]:
     return w
 
 
+def _q4_rounded(weights):
+    """The weights a drafter with a packed Q4_K feed-forward computes with."""
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from hipengine.quant.gguf_q4_k import quantize_gguf_q4_k
+
+    return {
+        name: dequantize_gguf_data(quantize_gguf_q4_k(arr), GGMLQuantizationType.Q4_K)
+        if ".mlp." in name and name.endswith("_proj.weight") else arr
+        for name, arr in weights.items()
+    }
+
+
+def _oracle_weights(weights, runtime):
+    """Weights for the oracle: Q4 rounding is a weight choice, not kernel error."""
+    from hipengine.kernels.hip_gfx1100.quant import loom_draft
+
+    return weights if loom_draft.prepare(runtime) else _q4_rounded(weights)
+
+
 def _build_native(weights, rng):
     from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 
@@ -168,7 +187,7 @@ def test_dflash2_native_forward_bf16_tolerance(_runtime):
 
     rng = np.random.default_rng(2024)
     weights = _make_weights(rng)
-    npd = DFlash2NumpyDrafter(_make_config(), weights)
+    npd = DFlash2NumpyDrafter(_make_config(), _oracle_weights(weights, _runtime))
     taps = rng.standard_normal((CTX, 5 * HIDDEN), dtype=np.float32) * 0.02
     noise = rng.standard_normal((BS, HIDDEN), dtype=np.float32) * 0.02
     positions = np.arange(CTX + BS, dtype=np.int64)
@@ -188,6 +207,41 @@ def test_dflash2_native_forward_bf16_tolerance(_runtime):
     ref_max = float(np.abs(ref_bf16).max())
     assert err.mean() <= 0.05 * ref_max, f"mean abs err {err.mean():.3f} vs 0.05*rmax {0.05*ref_max:.3f}"
     assert err.max() <= 0.20 * ref_max, f"max abs err {err.max():.3f} vs 0.20*rmax {0.20*ref_max:.3f}"
+
+
+def test_q4_feed_forward_matches_the_dequantized_weights(_runtime, monkeypatch):
+    """One packed FFN layer computes what BF16 computes on the same rounded weights."""
+    from hipengine.speculative.dflash2_native import _to_bf16_bits, _from_bf16_bits
+
+    rng = np.random.default_rng(77)
+    weights = _make_weights(rng)
+    # Isolate the FFN: o_proj is Q8 on one side only.
+    for name in [n for n in weights if n.endswith("self_attn.o_proj.weight")]:
+        weights[name] = weights[name] * 0
+    context = _to_bf16_bits(rng.standard_normal((CTX, HIDDEN), dtype=np.float32) * 0.02)
+    noise = _to_bf16_bits(rng.standard_normal((BS, HIDDEN), dtype=np.float32) * 0.02)
+
+    def run(drafter_weights):
+        layers = {}
+        with _build_native(drafter_weights, rng) as native:
+            def keep(layer, ptr):
+                native.runtime.device_synchronize()
+                layers[layer] = _from_bf16_bits(native._d2h(ptr, (BS, HIDDEN), np.uint16))
+
+            native.reset_projected_context(context)
+            native.forward(noise, np.arange(CTX + BS, dtype=np.int64), debug_callback=keep)
+            return layers[0], set(native._q4_mlp), set(native.wdev)
+
+    packed, q4_layers, resident = run(weights)
+    if not q4_layers:
+        pytest.skip("this device drafts through the prepared raw-Q8 module")
+    assert q4_layers == set(range(N_LAYERS))
+    assert not any(".mlp." in name for name in resident), "packed weights keep no BF16 copy"
+    monkeypatch.setenv("HIPENGINE_DFLASH2_DRAFTER_Q8", "0")
+    dense, q4_layers, _ = run(_q4_rounded(weights))
+    assert not q4_layers
+    error = np.linalg.norm(packed - dense) / np.linalg.norm(dense)
+    assert error <= 8e-3, error
 
 
 def _make_small_config() -> object:
@@ -300,46 +354,38 @@ def test_dflash2_native_sliding_window_ring_matches_full_context(_runtime, monke
 
 
 def test_dflash2_native_forward_select_matches_numpy(_runtime):
-    """Native forward + select produces the same greedy draft tokens as the
-    numpy propose path (the D2b composite wiring contract)."""
+    """Native select drafts the tokens the numpy selector picks from the same rows.
+
+    Random weights amplify rounding to 12-16% of the hidden norm over five
+    layers, so comparing paths across two forwards depends on the seed. The
+    forward has its own tolerance test.
+    """
     from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
 
     rng = np.random.default_rng(3033)
     weights = _make_weights(rng)
-    npd = DFlash2NumpyDrafter(_make_config(), weights)
-    taps = rng.standard_normal((CTX, 5 * HIDDEN), dtype=np.float32) * 0.02
-    noise = rng.standard_normal((BS, HIDDEN), dtype=np.float32) * 0.02
-    positions = np.arange(CTX + BS, dtype=np.int64)
-    projected = npd.project_target_hidden(taps[None])[0]
-    ref = npd.forward(taps[None], noise[None], positions[None])[0]
-    ref_bf16 = _from_bf16_bits(_to_bf16_bits(ref))[1:]  # (block_size-1, hidden)
-    head = weights["output_head.weight"]
+    context = _to_bf16_bits(rng.standard_normal((CTX, HIDDEN), dtype=np.float32) * 0.02)
+    noise = _to_bf16_bits(rng.standard_normal((BS, HIDDEN), dtype=np.float32) * 0.02)
     anchor = np.asarray([7], dtype=np.int64)
 
-    # numpy reference proposal
-    logits_ref = linear(ref_bf16, head)
-    res = candidate_selector_select(
-        ref_bf16[None], logits_ref[None], anchor,
+    with DFlash2NativeDrafter(_make_config(), weights, max_context_len=64) as native:
+        native.reset_projected_context(context)
+        native.runtime.device_synchronize()
+        ptr = native.forward(noise, np.arange(CTX + BS, dtype=np.int64))
+        native.runtime.device_synchronize()
+        hidden = _from_bf16_bits(native._d2h(ptr, (BS - 1, HIDDEN), np.uint16))
+        path, scores = native.select(ptr, native.wdev["output_head.weight"], None, anchor)
+
+    expected = candidate_selector_select(
+        hidden[None], linear(hidden, weights["output_head.weight"])[None], anchor,
         weights["candidate_selector.predecessor_codebook"],
         weights["candidate_selector.successor_codebook"],
         weights["candidate_selector.hidden_projection.weight"],
         top_k=16,
-    )
-    np_path = res.path[0]
-
-    with DFlash2NativeDrafter(_make_config(), weights, max_context_len=64) as native:
-        native.reset_projected_context(_to_bf16_bits(projected))
-        native.runtime.device_synchronize()
-        ptr = native.forward(_to_bf16_bits(noise), positions)
-        native.runtime.device_synchronize()
-        path, scores = native.select(ptr, native.wdev["output_head.weight"], None, anchor)
-
+    ).path[0]
     assert np.isfinite(scores).all()
-    assert len(path) == BS - 1
     assert np.all((path >= 0) & (path < VOCAB))
-    assert np.array_equal(path, np_path), (
-        f"native select path {path.tolist()} != numpy propose {np_path.tolist()}"
-    )
+    assert path.tolist() == expected.tolist()
 
 
 def test_dflash2_native_skip_to_matches_full_context(_runtime, monkeypatch):

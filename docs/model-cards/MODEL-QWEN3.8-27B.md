@@ -44,5 +44,5 @@ Not implemented: grammars, prompt-prefix reuse (each request prefills its whole
 prompt), and more than one active DFlash2 request; further ones queue. These
 are why ordinary requests do not use it by default.
 
-Measurements are in `benchmarks/experiments/` under `dflash2-qwen38-provider`
-and `dflash2-serving-controls`.
+Measurements are in `benchmarks/experiments/` under `dflash2-qwen38-provider`,
+`dflash2-serving-controls`, `dflash2-verify-width` and `dflash2-q4-ffn`.

@@ -310,8 +310,9 @@ branch.
 Owner: `hipengine/speculative/dflash2_native.py`.
 
 Scope: `HIPENGINE_DFLASH2_DRAFTER_Q8` (default on); the BF16 fallback branch in
-`DFlash2NativeDrafter._dense_proj` and the per-layer Q8_0 tile upload in
-`DFlash2NativeDrafter.__init__`.
+`DFlash2NativeDrafter._dense_proj` and the per-layer Q4_K and Q8_0 tile uploads
+in `DFlash2NativeDrafter.__init__`. Since 2026-12-23 gate/up/down are Q4_K where
+the row-tiled kernels take the block; the same control reverts them.
 
 Companion to R0523 (DSpine). Quantizing gate/up/down/o to Q8_0 T16 tiles and
 running the row-tiled Q8 WMMA prefill lifts the matched full-mtpbench DFlash2 B3
