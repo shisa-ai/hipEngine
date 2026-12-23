@@ -61,7 +61,12 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import (
+    GenerationQueueRefused,
+    OpenAIHTTPError,
+    QueueRefusal,
+    SpeculationRefused,
+)
 from hipengine.server.batcher import (
     _GenerationBatcher,
     _QueuedBatchResult,
@@ -420,7 +425,7 @@ def test_late_breaker_only_affects_its_queued_prompt_bucket(monkeypatch, explici
         assert isinstance(results[peer], list) and results[peer]
         assert receipts[peer].stream_route == _SPECULATIVE_MTP_BATCH_ROUTE
         if explicit:
-            assert isinstance(results[blocked], OpenAIHTTPError)
+            assert isinstance(results[blocked], SpeculationRefused)
             assert 'mtp_circuit_breaker_open' in str(results[blocked])
             assert not fake.stream_calls
         else:
@@ -460,12 +465,11 @@ def test_retryable_mtp_admission_does_not_trip_breaker(stream: bool) -> None:
             engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
         )
         kwargs = dict(prompts=("prompt",), sampling=SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
-        with pytest.raises(OpenAIHTTPError) as error:
+        with pytest.raises(GenerationAdmissionRejected):
             if stream:
                 await anext(batcher.stream(**kwargs))
             else:
                 await batcher.submit(**kwargs)
-        assert error.value.code == "engine_busy"
         assert breaker.snapshot()["failures"] == []
 
     asyncio.run(run())
@@ -489,7 +493,7 @@ def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: boo
             await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
         assert breaker.is_open(breaker.scope(fake, prompts))
         assert fake.mtp_circuit_breaker_state["state"] == "open"
-        with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
+        with pytest.raises(SpeculationRefused, match="mtp_circuit_breaker_open"):
             await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
         assert len(fake.mtp_calls) == 2
 
@@ -520,11 +524,10 @@ def test_group_failure_counts_once_per_scope_for_every_stream_it_retires() -> No
         )
 
         async def stream() -> None:
-            with pytest.raises(OpenAIHTTPError) as error:
+            with pytest.raises(GenerationExecutionFailed):
                 await anext(batcher.stream(
                     ("prompt",), SamplingParams(max_tokens=2), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 ))
-            assert error.value.code == "execution_failed"
 
         # The engine gives every retired row the same failure object.
         for expected in (1, 2, 3):
@@ -574,7 +577,7 @@ def test_generation_batcher_open_mtp_breaker_rejects_explicit_third_launch() -> 
                     SamplingParams(max_tokens=2),
                     route="speculative_mtp", intent=EXPLICIT,
                 )
-        with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
+        with pytest.raises(SpeculationRefused, match="mtp_circuit_breaker_open"):
             await batcher.submit(
                 ("prompt",),
                 SamplingParams(max_tokens=2),
@@ -1064,7 +1067,7 @@ def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, un
             route_decision=decision, intent=intent, mtp_dispatch=receipt,
         )
         if explicit and unavailable:
-            with pytest.raises(OpenAIHTTPError, match=unavailable):
+            with pytest.raises(SpeculationRefused, match=unavailable):
                 await anext(stream)
             assert not fake.mtp_calls and not fake.stream_calls
             return
@@ -1309,7 +1312,7 @@ def test_mtp_rollback_while_stream_waits_for_capacity(explicit: bool) -> None:
             release.set()
         assert await held == ['held']
         if explicit:
-            with pytest.raises(OpenAIHTTPError, match='mtp_operator_rollback'):
+            with pytest.raises(SpeculationRefused, match='mtp_operator_rollback'):
                 await pending
         else:
             assert await pending == ['waiting']
@@ -1448,10 +1451,9 @@ def test_generation_batcher_limits_controlled_stream_active_requests() -> None:
         assert batcher.active_requests() == 1
         assert batcher.queue_depth() == 1
         third = batcher.stream(("third",), sampling)
-        with pytest.raises(OpenAIHTTPError) as exc_info:
+        with pytest.raises(GenerationQueueRefused) as exc_info:
             await anext(third)
-        assert exc_info.value.status_code == 429
-        assert exc_info.value.code == "engine_busy"
+        assert exc_info.value.refusal is QueueRefusal.FULL
         assert fake.started["third"].is_set() is False
 
         fake.release["first"].set()
@@ -1845,37 +1847,13 @@ def test_generation_batcher_rejects_when_queue_cap_is_full() -> None:
             engine_factory=lambda: fake,
             batch_window_seconds=0.01,
             max_queue_size=1,
-            retry_after_seconds=2,
         )
 
         first = asyncio.create_task(batcher.submit(("one",), sampling))
         await asyncio.sleep(0)
-        with pytest.raises(OpenAIHTTPError) as exc_info:
-            await batcher.submit(
-                ("two",),
-                sampling,
-                error_extra={
-                    "hipengine": {
-                        "routing": {
-                            "reason": "engine_busy",
-                            "overload_source": "generation_queue_cap",
-                        }
-                    }
-                },
-            )
-
-        exc = exc_info.value
-        assert exc.status_code == 429
-        assert exc.code == "engine_busy"
-        assert exc.extra == {
-            "hipengine": {
-                "routing": {
-                    "reason": "engine_busy",
-                    "overload_source": "generation_queue_cap",
-                }
-            }
-        }
-        assert exc.headers == {"Retry-After": "2"}
+        with pytest.raises(GenerationQueueRefused) as exc_info:
+            await batcher.submit(("two",), sampling)
+        assert exc_info.value.refusal is QueueRefusal.FULL
         assert await first == ["generated:one"]
         assert fake.calls == [(("one",), sampling)]
 

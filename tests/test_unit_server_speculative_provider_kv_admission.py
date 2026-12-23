@@ -16,7 +16,7 @@ import pytest
 from hipengine import SamplingParams
 from hipengine.server import ServerConfig
 from hipengine.server.__main__ import build_parser
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.speculation_intent import _speculation_intent
 from hipengine.server.speculation_routing import _speculative_provider_route_for_request
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
@@ -113,8 +113,8 @@ def _route(
     )
 
 
-def _blockers(exc: OpenAIHTTPError) -> list[str]:
-    return list(exc.extra["hipengine"]["speculative"]["blockers"])
+def _blockers(exc: SpeculationRefused) -> list[str]:
+    return list(exc.detail["blockers"])
 
 
 def _request(**overrides: Any) -> CompletionRequest:
@@ -176,10 +176,10 @@ def test_int8_resident_kv_keeps_the_fp16_scale_metadata_guard() -> None:
     config = _config_from_cli("--kv-storage", "int8_per_token_head")
     assert config.kv_scale_dtype == "fp32"
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(config, _request(), engine=_AdmissionEngine("int8_per_token_head"))
 
-    assert excinfo.value.status_code == 400
+    assert excinfo.value.refusal is SpeculationRefusal.INVALID
     blockers = _blockers(excinfo.value)
     assert "kv_storage" in blockers
     assert "kv_scale_dtype" in blockers
@@ -195,7 +195,7 @@ def test_int8_resident_kv_keeps_the_scale_granularity_guard() -> None:
         "hadamard_group32",
     )
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(config, _request(), engine=_AdmissionEngine("int8_per_token_head"))
 
     blockers = _blockers(excinfo.value)
@@ -206,7 +206,7 @@ def test_int8_resident_kv_keeps_the_scale_granularity_guard() -> None:
 def test_explicit_int8_storage_control_stays_rejected_under_bf16_kv() -> None:
     config = _config_from_cli("--kv-storage", "bf16")
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(
             config,
             _request(kv_storage="int8_per_token_head"),
@@ -219,7 +219,7 @@ def test_explicit_int8_storage_control_stays_rejected_under_bf16_kv() -> None:
 def test_unqualified_tail4_storage_control_stays_rejected() -> None:
     config = _config_from_cli("--kv-storage", "bf16")
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(
             config,
             _request(kv_storage="tail4_hadamard_group32"),
@@ -245,7 +245,7 @@ def test_bf16_admission_still_rejects_unsupported_controls(
 ) -> None:
     config = _config_from_cli("--kv-storage", "bf16")
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(config, _request(**request_update), engine=_AdmissionEngine("bf16"))
 
     blockers = _blockers(excinfo.value)
@@ -295,7 +295,7 @@ def test_effective_int8_resident_kv_rejects_auto_requested_storage(
     assert sampling.kv_scale_dtype == "fp16"
     assert sampling.kv_scale_granularity == "per_token_head"
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(
             config,
             request,
@@ -303,7 +303,7 @@ def test_effective_int8_resident_kv_rejects_auto_requested_storage(
             sampling=sampling,
         )
 
-    assert excinfo.value.status_code == 400
+    assert excinfo.value.refusal is SpeculationRefusal.INVALID
     blockers = _blockers(excinfo.value)
     assert "kv_storage" in blockers
     assert "kv_scale_dtype" not in blockers

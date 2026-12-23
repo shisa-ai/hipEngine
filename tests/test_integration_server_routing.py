@@ -61,7 +61,7 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
+from hipengine.server.errors import SpeculationRefused
 from hipengine.server.batcher import (
     _GenerationBatcher,
     _QueuedBatchResult,
@@ -411,7 +411,7 @@ def test_explicit_c1_plan_drops_intent_when_rejection_is_not_a_width_miss() -> N
         temperature=0.4,
         speculative_mtp=True,
     )
-    with pytest.raises(OpenAIHTTPError, match="temperature"):
+    with pytest.raises(SpeculationRefused, match="temperature"):
         _generation_route_for_request(
             ServerConfig(
                 model="fake-path",

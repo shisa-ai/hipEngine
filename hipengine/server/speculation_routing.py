@@ -44,6 +44,7 @@ from hipengine.generation import (
     supports_speculative_mtp_sampling,
     thinking_budget_active,
 )
+from hipengine.runtime.memory_admission import MemoryAdmissionRefused
 from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
     _engine_speculative_capabilities,
@@ -56,7 +57,7 @@ from hipengine.server.engine_probes import (
     _mtp_provider_verifies_thinking_budget,
     _provider_supported_sampling_fields,
 )
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.mtp_accounting import _mtp_counted_int, _mtp_execution_accounting
 from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.speculative.policy import (
@@ -753,7 +754,7 @@ class _MTPCircuitBreaker:
     ) -> None:
         if isinstance(exc, (
             NotImplementedError, ValueError, GenerationAdmissionRejected,
-            GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError,
+            GenerationCancelled, GenerationDeadlineExceeded, MemoryAdmissionRefused,
             SpeculationRefused,
         )):
             return
@@ -877,10 +878,9 @@ def _speculative_mtp_route_for_request(
     explicit_requested = intent.explicit_mtp
     if configured_mode == "off":
         if explicit_requested:
-            raise OpenAIHTTPError(
-                400,
+            raise SpeculationRefused(
+                SpeculationRefusal.INVALID,
                 "speculative_mtp is disabled for this server",
-                code="unsupported_parameter",
                 param="speculative_mtp",
             )
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
@@ -948,11 +948,10 @@ def _speculative_mtp_route_for_request(
             # be dropped for the other. Otherwise a processed provider
             # that merely lacks one declared control keeps the request and drops
             # to K0, because the AR path can still answer it.
-            raise OpenAIHTTPError(
-                400,
+            raise SpeculationRefused(
+                SpeculationRefusal.INVALID,
                 "requested speculative_mtp does not support these sampling controls: "
                 + ", ".join(sampling_blockers),
-                code="unsupported_parameter",
                 param="speculative_mtp",
             )
         return _SPECULATIVE_MTP_K0_ROUTE
@@ -1073,10 +1072,9 @@ def _require_configured_candidate_budget(
     effective = _effective_speculative_candidate_budget(config, engine=engine)
     requested = intent.candidate_budget
     if requested is not None and effective is not None and requested != effective:
-        raise OpenAIHTTPError(
-            400,
+        raise SpeculationRefused(
+            SpeculationRefusal.INVALID,
             "requested speculative candidate budget does not match the configured owner",
-            code="unsupported_parameter",
             param="speculative",
         )
     return effective if requested is None else requested
@@ -1103,10 +1101,9 @@ def _speculative_provider_route_for_request(
         )
     selected_provider = intent.provider_name or configured_provider
     if selected_provider != configured_provider:
-        raise OpenAIHTTPError(
-            400,
+        raise SpeculationRefused(
+            SpeculationRefusal.INVALID,
             "requested speculative provider does not match the configured provider",
-            code="unsupported_parameter",
             param="speculative",
         )
     candidate_budget = _require_configured_candidate_budget(config, intent, engine=engine)
@@ -1130,24 +1127,19 @@ def _speculative_provider_route_for_request(
         blockers.append("c")
     blockers = list(dict.fromkeys(blockers))
     if blockers:
-        raise OpenAIHTTPError(
-            400,
+        raise SpeculationRefused(
+            SpeculationRefusal.INVALID,
             (
                 "speculative provider does not support the requested controls for BF16 c=1 generation"
                 if _provider_supported_sampling_fields(capabilities)
                 else "speculative provider requires raw greedy BF16 c=1 generation"
             ),
-            code="unsupported_parameter",
             param="speculative",
-            extra={
-                "hipengine": {
-                    "speculative": {
-                        "provider": selected_provider,
-                        "candidate_budget": candidate_budget,
-                        "blockers": blockers,
-                        "compatibility_guard": guard,
-                    }
-                }
+            detail={
+                "provider": selected_provider,
+                "candidate_budget": candidate_budget,
+                "blockers": blockers,
+                "compatibility_guard": guard,
             },
         )
     if not _engine_supports_speculative(engine):

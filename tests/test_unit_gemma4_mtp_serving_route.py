@@ -31,7 +31,7 @@ from hipengine.generation import GenerationOutput, GenerationStreamChunk
 from hipengine.generation.engine_loop import SubmitPollTextGenerator
 from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 from hipengine.models.gemma4 import Gemma4GGUFModel
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_AUTO_ROUTE,
@@ -137,10 +137,9 @@ def test_explicit_false_reaches_the_autoregressive_default() -> None:
 
 
 def test_explicit_request_is_refused_by_name_when_serving_is_off() -> None:
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(mode="off", explicit=True)
-    assert excinfo.value.status_code == 400
-    assert excinfo.value.code == "unsupported_parameter"
+    assert excinfo.value.refusal is SpeculationRefusal.INVALID
 
 
 def test_explicit_request_is_refused_by_name_when_the_engine_cannot_run_mtp() -> None:

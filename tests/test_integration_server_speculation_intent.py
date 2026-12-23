@@ -8,7 +8,7 @@ from hipengine.llm import SamplingParams
 from hipengine.server import ServerConfig, create_app
 from hipengine.server.batcher import _GenerationBatcher
 from hipengine.server.config import _THINKING_CLOSE_MARKER
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.speculation_routing import _DispatchRoute, _MTPCircuitBreaker
 from hipengine.server.thinking import RequestedThinkingLimits
@@ -103,9 +103,9 @@ def test_a_route_decision_cannot_change_who_asked(intent, decision):
         if intent is AUTOMATIC:
             assert await request == ["generated:p"]
             return
-        with pytest.raises(OpenAIHTTPError) as raised:
+        with pytest.raises(SpeculationRefused) as raised:
             await request
-        assert raised.value.status_code == 503 and not fake.calls
+        assert raised.value.refusal is SpeculationRefusal.UNAVAILABLE and not fake.calls
 
     asyncio.run(run())
 
@@ -124,6 +124,7 @@ def test_a_speculative_route_without_an_intent_is_a_caller_error():
     (SpeculationRefusal.WIDTH_NOT_ADMITTED, True),
     (SpeculationRefusal.UNSUPPORTED, False),
     (SpeculationRefusal.UNAVAILABLE, False),
+    (SpeculationRefusal.INVALID, False),
 ])
 def test_only_a_refused_width_is_retried_with_fewer_rows(monkeypatch, refusal, splits):
     from hipengine.server import batcher as module
@@ -145,5 +146,4 @@ def test_only_a_refused_width_is_retried_with_fewer_rows(monkeypatch, refusal, s
 
     results = asyncio.run(run())
     assert widths == ([2, 1, 1] if splits else [2])
-    status = 503 if refusal is SpeculationRefusal.UNAVAILABLE else 501
-    assert [result.status_code for result in results] == [status, status]
+    assert [result.refusal for result in results] == [refusal, refusal]

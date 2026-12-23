@@ -180,7 +180,7 @@ def test_a_width_refusal_splits_the_group_instead_of_failing_it(requests, widest
     assert not engine.calls  # Explicit speculation never becomes ordinary decoding.
     for i, result in enumerate(results):
         if not widest:
-            assert result.status_code == 501 and "group_too_wide" in str(result)
+            assert result.fewer_rows_may_run and "group_too_wide" in str(result)
             continue
         assert result.outputs[0].text == f"mtp:p{i}"
         shape = result.generation_shape

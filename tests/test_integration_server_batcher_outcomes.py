@@ -9,7 +9,7 @@ from hipengine.generation import FinishDetails, GenerationCancellationToken
 from hipengine.generation.deadline import GenerationCancelled, GenerationDeadlineExceeded
 from hipengine.llm import SamplingParams
 from hipengine.server.batcher import _GenerationBatcher, _sampling_key
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import SpeculationRefused
 from hipengine.server.speculation_routing import _MTPDispatch
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
 from tests.support.server_api_support import EXPLICIT, _test_static_eligibility
@@ -123,7 +123,7 @@ def test_each_half_of_a_split_needs_its_own_admission(streaming, after, calls):
     assert len(engine.mtp_calls) == calls and not engine.calls and not engine.stream_calls
     for result in results:
         assert isinstance(result, list) if calls else (
-            isinstance(result, OpenAIHTTPError) and result.status_code == 501
+            isinstance(result, SpeculationRefused) and result.fewer_rows_may_run
         )
 
 

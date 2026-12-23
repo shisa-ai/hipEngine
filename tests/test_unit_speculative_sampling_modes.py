@@ -438,7 +438,7 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     table lists it for no artifact.
     """
 
-    from hipengine.server.errors import OpenAIHTTPError
+    from hipengine.server.errors import SpeculationRefused
     from hipengine.server.speculation_intent import SpeculationIntent
     from hipengine.server.speculation_routing import (
         _SPECULATIVE_MTP_AUTO_ROUTE,
@@ -474,7 +474,7 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     )
     # A provider without sampled acceptance refuses explicit sampling before
     # mutation; automatic selection may still use AR.
-    with pytest.raises(OpenAIHTTPError, match="temperature"):
+    with pytest.raises(SpeculationRefused, match="temperature"):
         route(_serving_engine("greedy_fast"), sampled)
     assert route(_serving_engine("greedy_fast"), sampled, explicit=None) == _SPECULATIVE_MTP_K0_ROUTE
     # A servable field keeps the route the row lists for it.

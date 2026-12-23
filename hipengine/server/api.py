@@ -30,14 +30,9 @@ from starlette.concurrency import run_in_threadpool
 
 from hipengine import LLM, ResidentPreparationError, SamplingParams
 from hipengine.generation import (
-    EngineCommandTimeout,
-    EngineServiceClosed,
     FinishDetails,
-    GenerationAdmissionRejected,
     GenerationCancellationToken,
     GenerationCancelled,
-    GenerationDeadlineExceeded,
-    GenerationExecutionFailed,
     GenerationStreamChunk,
     NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES,
     PromptInput,
@@ -152,12 +147,11 @@ from hipengine.server.engine_probes import (
 )
 from hipengine.server.error_payloads import (
     _deadline_exceeded_error,
-    _engine_unavailable_error,
     _error_payload,
     _error_taxonomy_manifest,
-    _execution_failed_error,
+    _failure_http_error,
     _format_validation_error,
-    _generation_admission_http_error,
+    _generation_failure_http_error,
     _speculation_refused_http_error,
     _record_openai_error,
     _request_cancelled_error,
@@ -503,6 +497,34 @@ def create_app(
             }
         }
 
+    def failure_answer_kwargs(requested_model: str | None) -> dict[str, Any]:
+        return {
+            "retry_after_seconds": config.queue_retry_after_seconds,
+            "busy_extra": lambda: route_rejection_extra(
+                requested_model=requested_model,
+                reason="engine_busy",
+                details={
+                    "overload_source": "generation_queue_cap",
+                    "max_queued_requests": config.max_queued_requests,
+                },
+            ),
+        }
+
+    def failure_http_error(exc: BaseException) -> OpenAIHTTPError | None:
+        return _failure_http_error(exc, **failure_answer_kwargs(None))
+
+    def generation_failure_http_error(
+        exc: BaseException, *, requested_model: str | None, request_at_fault: bool = True,
+    ) -> OpenAIHTTPError:
+        """The answer for a generation that failed, logging one nobody typed."""
+
+        error = _generation_failure_http_error(
+            exc, request_at_fault=request_at_fault, **failure_answer_kwargs(requested_model)
+        )
+        if error.code == "generation_failed":
+            _LOGGER.error("GENERATION_FAILED: %s", type(exc).__name__, exc_info=exc)
+        return error
+
     def session_state_http_error(exc: SessionStateError) -> OpenAIHTTPError:
         extra = None
         if exc.details is not None:
@@ -839,7 +861,6 @@ def create_app(
                 else {}
             ),
         },
-        retry_after_seconds=config.queue_retry_after_seconds,
         stream_queue_max_chunks=config.stream_queue_max_chunks,
         mtp_circuit_breaker=mtp_circuit_breaker,
     )
@@ -1948,6 +1969,12 @@ def create_app(
     ) -> JSONResponse:
         return await openai_error_handler(request, _resident_prepare_http_error(exc))
 
+    @app.exception_handler(SpeculationRefused)
+    async def speculation_refused_handler(
+        request: Request, exc: SpeculationRefused
+    ) -> JSONResponse:
+        return await openai_error_handler(request, _speculation_refused_http_error(exc))
+
     @app.exception_handler(OpenAIHTTPError)
     async def openai_error_handler(request: Request, exc: OpenAIHTTPError) -> JSONResponse:
         _log_request_failure(
@@ -2040,19 +2067,15 @@ def create_app(
         can tell "too large right now" from "the engine cannot answer".
         """
 
-        engine_unavailable = isinstance(exc, (EngineServiceClosed, EngineCommandTimeout))
-        overload_refused = isinstance(exc, MemoryAdmissionRefused)
-        if engine_unavailable:
-            status_code, code = 503, "engine_unavailable"
-        elif overload_refused:
-            status_code, code = 503, exc.code
-        else:
-            status_code, code = 500, "internal_error"
-        message = (
-            str(exc)
-            if (engine_unavailable or overload_refused)
-            else f"unhandled server error: {type(exc).__name__}: {exc}"
-        )
+        error = failure_http_error(exc)
+        if error is None:
+            error = OpenAIHTTPError(
+                500,
+                f"unhandled server error: {type(exc).__name__}: {exc}",
+                error_type="server_error",
+                code="internal_error",
+            )
+        status_code, code, message = error.status_code, error.code, error.message
         _LOGGER.exception(
             "UNHANDLED_ERROR: %s %s status=%d code=%s exception=%s",
             request.method,
@@ -2070,14 +2093,19 @@ def create_app(
         )
         metrics = getattr(app.state, "hipengine_server_metrics", None)
         if metrics is not None:
-            metrics.record_failure()
+            _record_openai_error(metrics, error)
         error_payload = _error_payload(
             message=message,
-            error_type="server_error",
+            error_type=error.error_type,
             code=code,
-            param=None,
+            param=error.param,
             status_code=status_code,
-            extra={"hipengine": {"exception_type": type(exc).__name__}},
+            finish_details=error.finish_details,
+            extra={
+                "hipengine": {
+                    **error.extra.get("hipengine", {}), "exception_type": type(exc).__name__,
+                }
+            },
         )
         await _maybe_write_replay_artifact(
             config,
@@ -2392,15 +2420,6 @@ def create_app(
                     ),
                     route=generation_route,
                     route_decision=generation_route_decision,
-                    error_extra=route_rejection_extra(
-                        requested_model=request.model,
-                        reason="engine_busy",
-                        engine=engine,
-                        details={
-                            "overload_source": "generation_queue_cap",
-                            "max_queued_requests": config.max_queued_requests,
-                        },
-                    ),
                 )
                 if isinstance(queued_result, _QueuedBatchResult):
                     raw_outputs = queued_result.outputs
@@ -2410,52 +2429,12 @@ def create_app(
                 else:
                     raw_outputs = queued_result
                     scheduler_token_chunks = None
-        except GenerationAdmissionRejected as exc:
-            openai_exc = _generation_admission_http_error(
-                exc,
-                retry_after_seconds=config.queue_retry_after_seconds,
-                error_extra=route_rejection_extra(
-                    requested_model=request.model,
-                    reason="engine_busy",
-                    engine=getattr(app.state, "hipengine_llm", None),
-                    details={"overload_source": "kv_pool_capacity"},
-                ),
-            )
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            raise openai_exc from exc
-        except GenerationDeadlineExceeded as exc:
-            raise _deadline_exceeded_error(exc.finish_details) from exc
-        except GenerationCancelled as exc:
-            raise _request_cancelled_error(exc.finish_details) from exc
-        except GenerationExecutionFailed as exc:
-            raise _execution_failed_error(exc) from exc
-        except (EngineServiceClosed, EngineCommandTimeout) as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            raise _engine_unavailable_error(exc) from exc
-        except SpeculationRefused as exc:
-            openai_exc = _speculation_refused_http_error(exc)
-            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
-            raise openai_exc from exc
-        except OpenAIHTTPError as exc:
-            _record_openai_error(app.state.hipengine_server_metrics, exc)
-            raise
-        except NotImplementedError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            raise OpenAIHTTPError(400, str(exc), code="unsupported_parameter") from exc
-        except ValueError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            raise OpenAIHTTPError(400, str(exc), code="invalid_request") from exc
-        except ResidentPreparationError as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            raise _resident_prepare_http_error(exc) from exc
-        except Exception as exc:  # pragma: no cover - exercised by real runtime failures
-            app.state.hipengine_server_metrics.record_failure()
-            raise OpenAIHTTPError(
-                500,
-                f"generation failed: {exc}",
-                error_type="server_error",
-                code="generation_failed",
-            ) from exc
+        except Exception as exc:
+            # The caller counts it: a deadline it saw first replaces this error.
+            error = generation_failure_http_error(exc, requested_model=request.model)
+            if error is exc:
+                raise
+            raise error from exc
 
         details = [_coerce_generation_output(item) for item in raw_outputs]
         deadline_detail = _deadline_detail_from_outputs(details)
@@ -2463,7 +2442,6 @@ def create_app(
             raise _deadline_exceeded_error(deadline_detail)
         outputs = [item.text for item in details]
         if len(outputs) != len(prompts):
-            app.state.hipengine_server_metrics.record_failure()
             raise OpenAIHTTPError(
                 500,
                 f"generator returned {len(outputs)} outputs for {len(prompts)} prompts",
@@ -2481,7 +2459,6 @@ def create_app(
             generation_shape=generation_shape,
             mtp_dispatch=mtp_dispatch,
         )
-        app.state.hipengine_server_metrics.record_success(batch.usage)
         if config.info:
             _log_request_info(
                 config=config,
@@ -2505,7 +2482,7 @@ def create_app(
     ) -> _GeneratedBatch:
         active_control = control or _request_control(config, request)
         try:
-            return await _await_with_request_control(
+            batch = await _await_with_request_control(
                 generate(
                     prompts,
                     request,
@@ -2518,9 +2495,12 @@ def create_app(
                 active_control,
             )
         except OpenAIHTTPError as exc:
-            if exc.code in {"deadline_exceeded", "cancelled"}:
-                _record_openai_error(app.state.hipengine_server_metrics, exc)
+            _record_openai_error(app.state.hipengine_server_metrics, exc)
             raise
+        # Counted here, not in ``generate``: a deadline can expire first and
+        # discard the partial answer the engine still returns.
+        app.state.hipengine_server_metrics.record_success(batch.usage)
+        return batch
 
     async def prepare_single_stream(
         request: CompletionRequest | ChatCompletionRequest,
@@ -2621,59 +2601,33 @@ def create_app(
             ),
             route=dispatch.route,
             route_decision=dispatch.decision,
-            error_extra=route_rejection_extra(
-                requested_model=request.model,
-                reason="engine_busy",
-                engine=engine,
-                details={
-                    "overload_source": "generation_queue_cap",
-                    "max_queued_requests": config.max_queued_requests,
-                },
-            ),
         )
 
-    async def report_single_stream_failure(
+    async def report_stream_failure(
         exc: Exception,
         *,
         endpoint: str,
+        requested_model: str | None,
         raw_request: Request,
+        request_at_fault: bool = True,
     ) -> tuple[OpenAIHTTPError, bool]:
         """Report the failure and return its error and partial usage eligibility.
 
-        Only single streams own this count; buffered generation records its
-        own failures. Replay precedes any partial usage and terminal events.
+        Buffered generation behind a stream has already counted its own failure.
+        Replay precedes any partial usage and terminal events.
         """
         metrics = app.state.hipengine_server_metrics
-        partial_usage = False
-        if isinstance(exc, GenerationDeadlineExceeded):
-            error = _deadline_exceeded_error(exc.finish_details)
-            _record_openai_error(metrics, error)
-        elif isinstance(exc, GenerationCancelled):
-            error = _request_cancelled_error(exc.finish_details)
-            partial_usage = True
-            _record_openai_error(metrics, error)
-        elif isinstance(exc, ResidentPreparationError):
-            error = _resident_prepare_http_error(exc)
-            _record_openai_error(metrics, error)
-        elif isinstance(exc, (OpenAIHTTPError, SpeculationRefused)):
-            error = exc if isinstance(exc, OpenAIHTTPError) else _speculation_refused_http_error(exc)
-            _record_openai_error(metrics, error)
-        else:
+        untyped = failure_http_error(exc) is None
+        if untyped:
             # Backend exception formatting can itself fail. Count first.
             metrics.record_failure()
-            if isinstance(exc, NotImplementedError):
-                error = OpenAIHTTPError(400, str(exc), code="unsupported_parameter")
-            elif isinstance(exc, ValueError):
-                error = OpenAIHTTPError(400, str(exc), code="invalid_request")
-            elif isinstance(exc, (EngineServiceClosed, EngineCommandTimeout)):
-                error = _engine_unavailable_error(exc)
-            else:
-                error = OpenAIHTTPError(
-                    500,
-                    f"generation failed: {exc}",
-                    error_type="server_error",
-                    code="generation_failed",
-                )
+        error = generation_failure_http_error(
+            exc, requested_model=requested_model, request_at_fault=request_at_fault,
+        )
+        if not untyped:
+            _record_openai_error(metrics, error)
+        # An expired deadline can also be a cancellation. The answer decides.
+        partial_usage = isinstance(exc, GenerationCancelled) and error.code == "cancelled"
         _log_stream_failure(
             endpoint,
             status_code=error.status_code,
@@ -2798,9 +2752,10 @@ def create_app(
                     routing=routing_metadata,
                 )
         except Exception as exc:
-            error, partial_usage = await report_single_stream_failure(
+            error, partial_usage = await report_stream_failure(
                 exc,
                 endpoint="POST /v1/completions stream",
+                requested_model=request.model,
                 raw_request=raw_request,
             )
             if partial_usage and _stream_include_usage(request):
@@ -4151,10 +4106,14 @@ def create_app(
                     ),
                     control,
                 )
-            except (ValueError, NotImplementedError) as exc:
-                raise OpenAIHTTPError(
-                    400, str(exc), code="invalid_request", param="messages"
-                ) from exc
+            except Exception as exc:
+                error = generation_failure_http_error(exc, requested_model=request.model)
+                if isinstance(exc, (ValueError, NotImplementedError)):
+                    error.param = "messages"
+                _record_openai_error(app.state.hipengine_server_metrics, error)
+                if error is exc:
+                    raise
+                raise error from exc
             generated_ids = tuple(detail.generated_token_ids or ())
             # A multimodal answer is a chat answer: it applies request stops,
             # separates reasoning from visible content, and reports the same
@@ -4230,6 +4189,7 @@ def create_app(
                 [str(message.get("reasoning_content") or "")],
                 (detail,),
             )
+            app.state.hipengine_server_metrics.record_success(response["usage"])
             return response
         try:
             admitted_session_id = await session_store.reserve(
@@ -4572,6 +4532,7 @@ def create_app(
             if include_hipengine
             else None
         )
+        generated = False
         try:
             n = _request_n(request)
             prompts = tuple(generation_prompt for _ in range(n))
@@ -4653,22 +4614,13 @@ def create_app(
                         generation_batcher.stream(
                             prompts,
                             sampling,
-                            error_extra=route_rejection_extra(
-                                requested_model=request.model,
-                                reason="engine_busy",
-                                engine=engine,
-                                details={
-                                    "overload_source": "generation_queue_cap",
-                                    "max_queued_requests": config.max_queued_requests,
-                                },
-                            ),
                         ),
                         control,
                     ):
                         stream_chunk = _coerce_generation_stream_chunk(token)
                         row_index = _stream_chunk_row_index(stream_chunk, row_count=n)
                         if row_index is None:
-                            raise ValueError(
+                            raise RuntimeError(
                                 "multi-row stream chunks must carry telemetry.decode_state.row_index"
                             )
                         last_stream_chunks[row_index] = stream_chunk
@@ -4699,6 +4651,7 @@ def create_app(
                                 routing=routing_metadata,
                                 phase=phase,
                             )
+                    generated = True
                     for index, splitter in enumerate(splitters):
                         token_accounting = token_accounting_by_index[index]
                         for part in splitter.finish_parts():
@@ -4814,6 +4767,7 @@ def create_app(
                 prepared_thinking=prepared_thinking,
                 resident_session_key=resident_session_key,
             )
+            generated = True
             scheduler_chunks_by_index = _scheduler_token_chunks_by_request(batch.scheduler_token_chunks)
             if include_hipengine:
                 routing_metadata = _routing_response_metadata(
@@ -5115,68 +5069,25 @@ def create_app(
                         else None
                     ),
                 )
-        except OpenAIHTTPError as exc:
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                message=exc.message,
+        except Exception as exc:
+            error, _ = await report_stream_failure(
+                exc,
+                endpoint="POST /v1/chat/completions stream",
+                requested_model=request.model,
+                raw_request=raw_request,
+                request_at_fault=not generated,
             )
             yield _chat_stream_error(
                 response_id,
                 created,
                 config.model_id,
-                exc.message,
-                status_code=exc.status_code,
-                code=exc.code,
-                param=exc.param,
-                error_type=exc.error_type,
-                finish_details=exc.finish_details,
-                extra=exc.extra,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-        except (EngineServiceClosed, EngineCommandTimeout) as exc:
-            app.state.hipengine_server_metrics.record_failure()
-            message = str(exc)
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=503,
-                code="engine_unavailable",
-                param=None,
-                message=message,
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=503,
-                code="engine_unavailable",
-                error_type="server_error",
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-            )
-        except Exception as exc:  # pragma: no cover - real runtime failures
-            app.state.hipengine_server_metrics.record_failure()
-            message = f"generation failed: {exc}"
-            _log_stream_failure(
-                "POST /v1/chat/completions stream",
-                status_code=500,
-                code="generation_failed",
-                param=None,
-                message=message,
-            )
-            yield _chat_stream_error(
-                response_id,
-                created,
-                config.model_id,
-                message,
-                status_code=500,
-                code="generation_failed",
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                param=error.param,
+                error_type=error.error_type,
+                finish_details=error.finish_details,
+                extra=error.extra,
                 include_hipengine=include_hipengine,
                 stream_started_at=stream_started_at,
                 routing=routing_metadata,
@@ -5218,9 +5129,10 @@ def create_app(
                 route_unsupported_grammar=True,
             )
         except OpenAIHTTPError as exc:
-            error, _ = await report_single_stream_failure(
+            error, _ = await report_stream_failure(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
+                requested_model=request.model,
                 raw_request=raw_request,
             )
             yield _chat_stream_error(
@@ -5481,9 +5393,10 @@ def create_app(
                         phase=phase,
                     )
         except Exception as exc:
-            error, partial_usage = await report_single_stream_failure(
+            error, partial_usage = await report_stream_failure(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
+                requested_model=request.model,
                 raw_request=raw_request,
             )
             if partial_usage and _stream_include_usage(request):

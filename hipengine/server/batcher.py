@@ -21,7 +21,6 @@ from hipengine.generation import (
     GenerationCancellationToken,
     GenerationCancelled,
     GenerationDeadlineExceeded,
-    GenerationExecutionFailed,
     GenerationOutput,
     GenerationStreamChunk,
     PromptInput,
@@ -44,12 +43,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_independent_generation,
     _engine_supports_stream_many,
 )
-from hipengine.server.error_payloads import (
-    _execution_failed_error,
-    _generation_admission_http_error,
-    _speculation_refused_http_error,
-)
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
+from hipengine.server.errors import GenerationQueueRefused, QueueRefusal, SpeculationRefused
 from hipengine.server.mtp_accounting import _mtp_execution_accounting
 from hipengine.server.request_control import _STREAM_DONE
 from hipengine.server.speculation_intent import SpeculationIntent
@@ -178,7 +172,6 @@ class _GenerationBatcher:
         max_queue_size: int | None = None,
         max_active_requests: int | None = None,
         route_max_active_requests: Mapping[str, int] | None = None,
-        retry_after_seconds: int = 1,
         stream_queue_max_chunks: int = 16,
         mtp_circuit_breaker: _MTPCircuitBreaker | None = None,
     ) -> None:
@@ -196,7 +189,6 @@ class _GenerationBatcher:
             if route_limit < 1:
                 raise ValueError("route max_active_requests limits must be positive")
             self._route_max_active_requests[str(route)] = route_limit
-        self._retry_after_seconds = max(1, int(retry_after_seconds))
         self._stream_queue_max_chunks = int(stream_queue_max_chunks)
         self._mtp_circuit_breaker = mtp_circuit_breaker
         if self._stream_queue_max_chunks < 2:
@@ -344,15 +336,10 @@ class _GenerationBatcher:
             cancellation_token=_CompositeGenerationCancellationToken(unique_tokens),
         )
 
-    def _raise_if_full(self, *, error_extra: Mapping[str, Any] | None = None) -> None:
+    def _raise_if_full(self) -> None:
         if not self._accepting:
-            raise OpenAIHTTPError(
-                429,
-                "generation engine is draining",
-                error_type="rate_limit_error",
-                code="engine_busy",
-                extra=error_extra,
-                headers={"Retry-After": str(self._retry_after_seconds)},
+            raise GenerationQueueRefused(
+                QueueRefusal.DRAINING, "generation engine is draining"
             )
         if self._max_queue_size is None or self._is_startup_smoke():
             # Held clients count against the bound; they must not make the
@@ -360,21 +347,12 @@ class _GenerationBatcher:
             return
         if self.queue_depth() < self._max_queue_size:
             return
-        raise OpenAIHTTPError(
-            429,
-            "generation queue is full",
-            error_type="rate_limit_error",
-            code="engine_busy",
-            extra=error_extra,
-            headers={"Retry-After": str(self._retry_after_seconds)},
-        )
+        raise GenerationQueueRefused(QueueRefusal.FULL, "generation queue is full")
 
     def _is_startup_smoke(self) -> bool:
         return self.startup_smoke is not None and asyncio.current_task() is self.startup_smoke
 
-    async def after_startup_smoke(
-        self, *, error_extra: Mapping[str, Any] | None = None
-    ) -> None:
+    async def after_startup_smoke(self) -> None:
         """Hold client work until the deferred startup smoke requests finish.
 
         Readiness is published before they run. A client request admitted beside
@@ -389,19 +367,16 @@ class _GenerationBatcher:
             return
         smoke = self.startup_smoke
         if smoke is not None and not smoke.done():
-            self._raise_if_full(error_extra=error_extra)
+            self._raise_if_full()
             self._startup_waiters += 1
             try:
                 await asyncio.wait((smoke,))
             finally:
                 self._startup_waiters -= 1
         if self.startup_failed_stage is not None:
-            raise OpenAIHTTPError(
-                503,
+            raise GenerationQueueRefused(
+                QueueRefusal.STARTUP_FAILED,
                 f"startup {self.startup_failed_stage} failed after readiness; see /ready",
-                error_type="server_error",
-                code="startup_failed",
-                extra=error_extra,
             )
 
     async def submit(
@@ -415,13 +390,12 @@ class _GenerationBatcher:
         route_decision: Mapping[str, Any] | None = None,
         intent: SpeculationIntent | None = None,
         thinking_policy: str | None = None,
-        error_extra: Mapping[str, Any] | None = None,
     ) -> list[Any] | _QueuedBatchResult:
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
-        await self.after_startup_smoke(error_extra=error_extra)
+        await self.after_startup_smoke()
         future: asyncio.Future[Any] = loop.create_future()
-        self._raise_if_full(error_extra=error_extra)
+        self._raise_if_full()
         self._queue.append(
             _QueuedGeneration(
                 prompts=prompt_tuple,
@@ -439,16 +413,7 @@ class _GenerationBatcher:
         )
         if self._worker is None or self._worker.done():
             self._worker = loop.create_task(self._run())
-        try:
-            return await future
-        except SpeculationRefused as exc:
-            raise _speculation_refused_http_error(exc) from exc
-        except GenerationAdmissionRejected as exc:
-            raise _generation_admission_http_error(
-                exc,
-                retry_after_seconds=self._retry_after_seconds,
-                error_extra=error_extra,
-            ) from exc
+        return await future
 
     async def stream(
         self,
@@ -460,15 +425,14 @@ class _GenerationBatcher:
         intent: SpeculationIntent | None = None,
         thinking_policy: str | None = None,
         mtp_dispatch: _MTPDispatch | None = None,
-        error_extra: Mapping[str, Any] | None = None,
     ) -> AsyncIterator[GenerationStreamChunk]:
         """Yield generated stream chunks through a per-request queue owned by the batcher."""
 
         prompt_tuple = tuple(normalize_prompt_input(prompt) for prompt in prompts)
         loop = asyncio.get_running_loop()
-        await self.after_startup_smoke(error_extra=error_extra)
+        await self.after_startup_smoke()
         queue: asyncio.Queue[object] = asyncio.Queue(maxsize=self._stream_queue_max_chunks)
-        self._raise_if_full(error_extra=error_extra)
+        self._raise_if_full()
         item = _QueuedGeneration(
             prompts=prompt_tuple,
             sampling=sampling,
@@ -492,14 +456,6 @@ class _GenerationBatcher:
                 event = await queue.get()
                 if event is _STREAM_DONE:
                     break
-                if isinstance(event, GenerationAdmissionRejected):
-                    raise _generation_admission_http_error(
-                        event,
-                        retry_after_seconds=self._retry_after_seconds,
-                        error_extra=error_extra,
-                    ) from event
-                if isinstance(event, SpeculationRefused):
-                    raise _speculation_refused_http_error(event) from event
                 if isinstance(event, BaseException):
                     raise event
                 yield event
@@ -1232,10 +1188,6 @@ async def _finish_stream_queued_generation(
     item.finished = True
     if item.cancelled:
         return
-    if isinstance(exception, GenerationExecutionFailed):
-        # Same request-scoped reporting as the blocking path: the engine kept
-        # serving, so a stream consumer gets the stable retryable code.
-        exception = _execution_failed_error(exception)
     if exception is not None:
         await queue.put(exception)
     await queue.put(_STREAM_DONE)
@@ -1251,12 +1203,6 @@ def _finish_queued_generation(
     if item.finished:
         return
     item.finished = True
-    if isinstance(exception, GenerationExecutionFailed):
-        # One request's contained step failure is that request's failure: the
-        # shared engine kept serving, so every consumer (blocking submit and
-        # streaming) reports a retryable, request-scoped error instead of a bare
-        # server fault.
-        exception = _execution_failed_error(exception)
     if item.future is not None and not item.future.done():
         if exception is not None:
             item.future.set_exception(exception)

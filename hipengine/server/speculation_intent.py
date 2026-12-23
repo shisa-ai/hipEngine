@@ -17,7 +17,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative_mtp,
     _mtp_provider_verifies_thinking_budget,
 )
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.thinking import RequestedThinkingLimits
 
 _SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS = frozenset(
@@ -134,8 +134,8 @@ def _speculation_intent(
     )
 
 
-def _bad_field(param: str, message: str) -> OpenAIHTTPError:
-    return OpenAIHTTPError(400, message, code="unsupported_parameter", param=param)
+def _bad_field(param: str, message: str) -> SpeculationRefused:
+    return SpeculationRefused(SpeculationRefusal.INVALID, message, param=param)
 
 
 def _request_speculative_provider_config(

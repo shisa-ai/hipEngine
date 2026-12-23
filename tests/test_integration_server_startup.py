@@ -949,7 +949,7 @@ def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
 
 
 def test_held_requests_count_toward_the_queue_bound() -> None:
-    from hipengine.server.errors import OpenAIHTTPError
+    from hipengine.server.errors import GenerationQueueRefused, QueueRefusal
     from hipengine.server.batcher import _GenerationBatcher
 
     async def scenario() -> None:
@@ -968,9 +968,9 @@ def test_held_requests_count_toward_the_queue_bound() -> None:
         held = [asyncio.create_task(batcher.submit((f"held {i}",), sampling)) for i in range(2)]
         await asyncio.sleep(0.02)
         assert batcher.queue_depth() == 2
-        with pytest.raises(OpenAIHTTPError) as refused:
+        with pytest.raises(GenerationQueueRefused) as refused:
             await batcher.submit(("extra",), sampling)
-        assert refused.value.status_code == 429
+        assert refused.value.refusal is QueueRefusal.FULL
         cancelled = held.pop()
         cancelled.cancel()
         await asyncio.gather(cancelled, return_exceptions=True)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -13,11 +13,21 @@ from hipengine.generation import (
     EngineServiceClosed,
     FinishDetails,
     GenerationAdmissionRejected,
+    GenerationCancelled,
+    GenerationDeadlineExceeded,
     GenerationExecutionFailed,
 )
+from hipengine.llm import ResidentPreparationError
+from hipengine.runtime.memory_admission import MemoryAdmissionRefused
 from hipengine.server.chat_validation import ChatValidationError
 from hipengine.server.config import ServerConfig
-from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
+from hipengine.server.errors import (
+    GenerationQueueRefused,
+    OpenAIHTTPError,
+    QueueRefusal,
+    SpeculationRefusal,
+    SpeculationRefused,
+)
 from hipengine.server.metrics import _ServerMetrics
 
 
@@ -33,17 +43,113 @@ def _resident_prepare_http_error(exc: BaseException) -> "OpenAIHTTPError":
     )
 
 
-def _speculation_refused_http_error(exc: SpeculationRefused) -> OpenAIHTTPError:
-    """The one place a speculation refusal gets a status code."""
+def _failure_http_error(
+    exc: BaseException,
+    *,
+    retry_after_seconds: int = 1,
+    busy_extra: Callable[[], Mapping[str, Any]] | None = None,
+) -> OpenAIHTTPError | None:
+    """The one place a typed failure gets a status code; ``None`` if it has no type.
 
-    unavailable = exc.refusal is SpeculationRefusal.UNAVAILABLE
+    Engine, queue and routing code raise what happened. Every endpoint asks here
+    what to tell the client, so one failure cannot get two answers.
+    ``busy_extra`` builds the routing details of an overload answer.
+    """
+
+    if isinstance(exc, OpenAIHTTPError):
+        return exc
+    if isinstance(exc, GenerationDeadlineExceeded):
+        return _deadline_exceeded_error(exc.finish_details)
+    if isinstance(exc, GenerationCancelled):
+        return _request_cancelled_error(exc.finish_details)
+    if isinstance(exc, GenerationQueueRefused):
+        return _queue_refused_http_error(
+            exc,
+            retry_after_seconds=retry_after_seconds,
+            error_extra=None if busy_extra is None else busy_extra(),
+        )
+    if isinstance(exc, GenerationAdmissionRejected):
+        return _generation_admission_http_error(
+            exc,
+            retry_after_seconds=retry_after_seconds,
+            error_extra=None if busy_extra is None else busy_extra(),
+        )
+    if isinstance(exc, SpeculationRefused):
+        return _speculation_refused_http_error(exc)
+    if isinstance(exc, GenerationExecutionFailed):
+        return _execution_failed_error(exc)
+    if isinstance(exc, (EngineServiceClosed, EngineCommandTimeout)):
+        return _engine_unavailable_error(exc)
+    if isinstance(exc, MemoryAdmissionRefused):
+        # Refused before anything was allocated, so the engine is healthy and
+        # the same request may fit once other consumers shrink.
+        return OpenAIHTTPError(503, str(exc), error_type="server_error", code=exc.code)
+    if isinstance(exc, ResidentPreparationError):
+        return _resident_prepare_http_error(exc)
+    return None
+
+
+def _generation_failure_http_error(
+    exc: BaseException,
+    *,
+    retry_after_seconds: int = 1,
+    busy_extra: Callable[[], Mapping[str, Any]] | None = None,
+    request_at_fault: bool = True,
+) -> OpenAIHTTPError:
+    """Answer for any failure of a generation, typed or not.
+
+    While a request is being prepared and run, a ``ValueError`` or
+    ``NotImplementedError`` means the engine turned its fields down. Pass
+    ``request_at_fault=False`` once generation is over: from there on, one is
+    the server's own fault.
+    """
+
+    error = _failure_http_error(
+        exc, retry_after_seconds=retry_after_seconds, busy_extra=busy_extra
+    )
+    if error is not None:
+        return error
+    if request_at_fault and isinstance(exc, NotImplementedError):
+        return OpenAIHTTPError(400, str(exc), code="unsupported_parameter")
+    if request_at_fault and isinstance(exc, ValueError):
+        return OpenAIHTTPError(400, str(exc), code="invalid_request")
     return OpenAIHTTPError(
-        503 if unavailable else 501,
+        500, f"generation failed: {exc}", error_type="server_error", code="generation_failed",
+    )
+
+
+def _speculation_refused_http_error(exc: SpeculationRefused) -> OpenAIHTTPError:
+    status_code, error_type, code = {
+        SpeculationRefusal.INVALID: (400, "invalid_request_error", "unsupported_parameter"),
+        SpeculationRefusal.UNAVAILABLE: (503, "server_error", "engine_unavailable"),
+    }.get(exc.refusal, (501, "unsupported_feature", "unsupported_feature"))
+    return OpenAIHTTPError(
+        status_code,
         str(exc),
-        error_type="server_error" if unavailable else "unsupported_feature",
-        code="engine_unavailable" if unavailable else "unsupported_feature",
+        error_type=error_type,
+        code=code,
         param=exc.param,
         extra=None if exc.detail is None else {"hipengine": {exc.param: exc.detail}},
+    )
+
+
+def _queue_refused_http_error(
+    exc: GenerationQueueRefused,
+    *,
+    retry_after_seconds: int,
+    error_extra: Mapping[str, Any] | None = None,
+) -> OpenAIHTTPError:
+    if exc.refusal is QueueRefusal.STARTUP_FAILED:
+        return OpenAIHTTPError(
+            503, str(exc), error_type="server_error", code="startup_failed", extra=error_extra,
+        )
+    return OpenAIHTTPError(
+        429,
+        str(exc),
+        error_type="rate_limit_error",
+        code="engine_busy",
+        extra=error_extra,
+        headers={"Retry-After": str(max(1, int(retry_after_seconds)))},
     )
 
 
@@ -151,6 +257,15 @@ _ERROR_TAXONOMY: dict[str, dict[str, Any]] = {
             "service recorded, or - for an engine command that outlived its "
             "liveness budget - the method, the budget, and the activity that "
             "held the driver thread. Restart the server to restore serving."
+        ),
+    },
+    "insufficient_memory": {
+        "status_code": 503,
+        "retryable": True,
+        "emitted": True,
+        "description": (
+            "The request was refused before anything was allocated because it does not fit "
+            "free device memory now. The engine is healthy."
         ),
     },
     "internal_error": {
@@ -365,6 +480,11 @@ def _routing_rejection_metadata(
 
 
 def _record_openai_error(metrics: _ServerMetrics, exc: OpenAIHTTPError) -> None:
+    """Count one failed request; reporting the same error again adds nothing."""
+
+    if exc.counted:
+        return
+    exc.counted = True
     if exc.code == "engine_busy":
         metrics.record_rejected()
     elif exc.code == "cancelled":

@@ -128,8 +128,14 @@ them imports the application at runtime.
 to the engine call. A plan, a route decision and `SamplingParams` are derived and
 get replaced, so do not work out from them what the client asked for. A request
 for speculation by name that cannot run raises `SpeculationRefused`, whose
-`refusal` says whether fewer rows might still be admitted. Only
-`error_payloads.py` gives it a status code.
+`refusal` says whether fewer rows might still be admitted.
+
+The engine, the queue and speculation routing raise typed exceptions that say
+what happened, such as `GenerationQueueRefused` or `MemoryAdmissionRefused`.
+Only `error_payloads._failure_http_error` turns one into a status code, so a
+new failure type is mapped there and every endpoint answers it alike. A request
+is counted once, where it ends: `generate_with_request_control` for buffered
+generation, `report_stream_failure` for streams.
 
 `hipengine/server/api.py` holds `create_app` and nothing else. The other server
 modules are layered below it without import cycles, and each name is imported

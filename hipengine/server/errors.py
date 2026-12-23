@@ -1,4 +1,4 @@
-"""How a request is refused: as an HTTP error, or as a typed refusal of speculation.
+"""How a request is refused: as an HTTP error, or as a typed queue or speculation refusal.
 
 Depends only on the standard library so any server module can refuse a request.
 """
@@ -33,10 +33,29 @@ class OpenAIHTTPError(Exception):
         self.finish_details = None if finish_details is None else dict(finish_details)
         self.extra = {} if extra is None else dict(extra)
         self.headers = {} if headers is None else dict(headers)
+        # Set once the request metrics count this failure.
+        self.counted = False
         super().__init__(message)
 
 
+class QueueRefusal(str, Enum):
+    FULL = "full"
+    DRAINING = "draining"
+    # A check that ran after readiness failed, so the server is not ready.
+    STARTUP_FAILED = "startup_failed"
+
+
+class GenerationQueueRefused(Exception):
+    """The generation queue did not take the request; nothing ran."""
+
+    def __init__(self, refusal: QueueRefusal, message: str) -> None:
+        super().__init__(message)
+        self.refusal = refusal
+
+
 class SpeculationRefusal(str, Enum):
+    # The request's own fields conflict, or do not match how this server runs.
+    INVALID = "invalid"
     # No plan, provider or model here can do it.
     UNSUPPORTED = "unsupported"
     # The planner turned down this many rows. Fewer may still be admitted.
