@@ -148,6 +148,13 @@ from hipengine.speculative.transaction import (
 _PHYSICAL_ACCEPT_MIN_ROWS = 24
 
 
+# A lone greedy request whose planned drafts look right drafts this many more.
+CONFIDENT_EXTRA_DRAFTS = 2
+# Lowest probability of the whole planned chain that earns them. The estimate runs
+# high (see ``read_proposal_confidence``); measured in ``mtp-confident-extension``.
+CONFIDENT_CHAIN_PROBABILITY = 0.6
+
+
 def sampled_route_qualified_for(generator: Any) -> bool:
     """Whether the loaded plugin declares the sampled accept route.
 
@@ -816,6 +823,13 @@ class Qwen35GGUFMTP2Adapter:
         self.enabled = bool(enabled)
         self.target_verify_mode = str(target_verify_mode)
         self.candidate_budget = int(candidate_budget)
+        # An operator's depth is exact; only the default may grow.
+        self.confident_extra_drafts = (
+            CONFIDENT_EXTRA_DRAFTS
+            if getattr(self.generator, "speculative_candidate_budget_is_default", False)
+            and self.candidate_budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH
+            else 0
+        )
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"
@@ -939,6 +953,12 @@ class Qwen35GGUFMTP2Adapter:
         self._cycle_repair_hidden: Tensor | None = None
         self._cycle_workspace_shape: tuple[int, int] | None = None
         validate_staged_target_adapter(self)
+
+    @property
+    def max_singleton_drafts(self) -> int:
+        """Most drafts one cycle of a lone request may verify."""
+
+        return self.candidate_budget + int(getattr(self, "confident_extra_drafts", 0))
 
     def _physical_request_capacity(self) -> int:
         """Return the widest physical group this owner may form."""
@@ -1867,14 +1887,14 @@ class Qwen35GGUFMTP2Adapter:
                 verifier = (
                     Qwen35GGUFTransactionalVerifier(
                         target,
-                        max_candidate_budget=self.candidate_budget,
+                        max_candidate_budget=self.max_singleton_drafts,
                         quant=self.quant,
                         target_verify_mode=_target_verify_mode_for_context(
                             self.target_verify_mode,
                             backend=self.generator.backend,
                             target=target,
                             end_position=(
-                                len(row.prompt_ids) + self.candidate_budget + 1
+                                len(row.prompt_ids) + self.max_singleton_drafts + 1
                             ),
                         ),
                         capture_prefill_gdn=True,
@@ -3356,14 +3376,14 @@ class Qwen35GGUFMTP2Adapter:
         target = row.lease.session
         state.verifier = Qwen35GGUFTransactionalVerifier(
             target,
-            max_candidate_budget=self.candidate_budget,
+            max_candidate_budget=self.max_singleton_drafts,
             quant=self.quant,
             target_verify_mode=_target_verify_mode_for_context(
                 self.target_verify_mode,
                 backend=self.generator.backend,
                 target=target,
                 end_position=(
-                    int(target.position) + self.candidate_budget + 1
+                    int(target.position) + self.max_singleton_drafts + 1
                 ),
             ),
             capture_prefill_gdn=True,
@@ -3543,6 +3563,14 @@ class Qwen35GGUFMTP2Adapter:
                         context,
                         candidate_budget=budgets[0],
                     )
+                    if device_proposal is not None and not sampled_route:
+                        device_proposal = self._extend_confident_proposal(
+                            states[0],
+                            targets[0],
+                            device_proposal,
+                            remaining_decode=remaining_by_id[ids[0]],
+                        )
+                        budgets = (int(device_proposal.budget),)
                 if device_proposal is None:
                     draft = states[0].provider.propose(
                         context,
@@ -3692,6 +3720,44 @@ class Qwen35GGUFMTP2Adapter:
             mode=draft_mode,
             provider_metadata=draft_metadata,
         )
+
+    def _extend_confident_proposal(
+        self,
+        state: _MTP2RequestState,
+        target: Any,
+        proposal: Any,
+        *,
+        remaining_decode: int,
+    ) -> Any:
+        """Draft further when the planned drafts are likely to be accepted.
+
+        A row costs the verifier little next to the pass itself, so a promising
+        chain is worth lengthening. The longer target graph is captured once per
+        session; without it, or without room, the planned proposal stands.
+        """
+
+        extra = int(getattr(self, "confident_extra_drafts", 0))
+        budget = int(proposal.budget) + extra
+        # Near the end of a reply the plan is already short.
+        if not extra or int(proposal.budget) != self.candidate_budget:
+            return proposal
+        verifier = state.verifier
+        if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
+            if verifier.last_device_proposal_fallback_reason != "target_graph_not_cached":
+                return proposal
+            target.prepare_native_spec_target_graph(
+                (int(proposal.root_token), *((0,) * budget)),
+                request_id=state.request_id,
+                capture_prefill_gdn=True,
+            )
+            if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
+                return proposal
+        executor = state.provider.executor
+        last_token, probability = executor.read_proposal_confidence(proposal)
+        if probability < CONFIDENT_CHAIN_PROBABILITY:
+            return proposal
+        return executor.extend_device_proposal(
+            proposal, last_token=last_token, extra=extra) or proposal
 
     def execute_target_frontier(
         self,
@@ -3864,7 +3930,10 @@ class Qwen35GGUFMTP2Adapter:
                 ),
                 allow_graph=(
                     (not sampled_route or sampled_device_plan is not None)
-                    and int(batch.candidate_count) == int(self.candidate_budget)
+                    and (
+                        device_proposal is not None
+                        or int(batch.candidate_count) == int(self.candidate_budget)
+                    )
                 ),
             )
             target_finished_ns = time.perf_counter_ns()
@@ -6835,13 +6904,13 @@ class Qwen35GGUFMTP2Adapter:
             target._last_target_hidden_normalized = True
             verifier = Qwen35GGUFTransactionalVerifier(
                 target,
-                max_candidate_budget=self.candidate_budget,
+                max_candidate_budget=self.max_singleton_drafts,
                 quant=self.quant,
                 target_verify_mode=_target_verify_mode_for_context(
                     self.target_verify_mode,
                     backend=self.generator.backend,
                     target=target,
-                    end_position=len(row.prompt_ids) + self.candidate_budget + 1,
+                    end_position=len(row.prompt_ids) + self.max_singleton_drafts + 1,
                 ),
                 capture_prefill_gdn=True,
             )

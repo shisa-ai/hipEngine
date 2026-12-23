@@ -486,6 +486,29 @@ class SpecRequestPlan:
         object.__setattr__(self, "target_row_decomposition", target_rows)
         object.__setattr__(self, "context_bucket_size", context_bucket_size)
 
+    def with_candidate_counts(self, counts: Sequence[int]) -> "SpecRequestPlan":
+        """Return this plan for the drafts a provider actually produced.
+
+        A provider may lengthen or shorten a chain once it sees its drafts. It
+        may not start or stop speculating for a row: that is the planner's call.
+        """
+
+        drafted = tuple(int(value) for value in counts)
+        if drafted == self.candidate_counts:
+            return self
+        if len(drafted) != len(self.candidate_counts) or any(
+            (count > 0) != (planned > 0)
+            for count, planned in zip(drafted, self.candidate_counts, strict=True)
+        ):
+            raise ValueError("candidate graph must speculate for exactly the planned rows")
+        if len(self.target_row_decomposition) != 1:
+            raise ValueError("only a single target pass can change its candidate counts")
+        return replace(
+            self,
+            candidate_counts=drafted,
+            target_row_decomposition=(len(self.request_ids) + sum(drafted),),
+        )
+
     @property
     def has_speculative_rows(self) -> bool:
         return any(self.candidate_counts)

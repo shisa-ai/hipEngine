@@ -4011,8 +4011,7 @@ class ResidentEngineLoop:
                 raise ValueError("candidate graph request_ids must match plan")
             if candidate_graph.resident_slots != plan.resident_slots:
                 raise ValueError("candidate graph resident_slots must match plan")
-            if candidate_graph.candidate_counts != plan.candidate_counts:
-                raise ValueError("candidate graph counts must match plan")
+            plan = plan.with_candidate_counts(candidate_graph.candidate_counts)
             root_tokens: list[int] = []
             root_positions: list[int] = []
             for request_id in plan.request_ids:

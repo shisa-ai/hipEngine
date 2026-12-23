@@ -147,6 +147,7 @@ def _executor(*, max_requests: int = 2, runtime: _Runtime | None = None) -> obje
     executor._proposal_target_hidden = DeviceBuffer(0x2000, 5120 * 2 * max_requests)
     executor._proposal_results = DeviceBuffer(0x3000, 8 * 8 * max_requests)
     executor._proposal_history_hidden = DeviceBuffer(0x4000, 8 * 5120 * 2 * max_requests)
+    executor._proposal_tile_maxima = DeviceBuffer(0x4800, 8 * 64 * max_requests)
     executor._embedding_buf = DeviceBuffer(0x7000, 5120 * 2 * max_requests)
     executor._fusion_buf = DeviceBuffer(0x7100, 2 * 5120 * 2 * max_requests)
     executor._fused_buf = DeviceBuffer(0x7200, 5120 * 2 * max_requests)

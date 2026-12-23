@@ -52,6 +52,10 @@ Resuming rounds differently from one full prefill, as any other chunk split does
 
 Not implemented: grammars, and more than one active DFlash2 request.
 
+Without a drafter, the built-in MTP head drafts three tokens per cycle. A lone
+greedy request drafts two more when the first three are likely right: 29.2
+against 27.9 tok/s. `--speculative-candidate-budget` fixes the depth instead.
+
 Measurements are in `benchmarks/experiments/` under `dflash2-qwen38-provider`,
-`dflash2-serving-controls`, `dflash2-verify-width`, `dflash2-q4-ffn` and
-`dflash2-prefix-reuse`.
+`dflash2-serving-controls`, `dflash2-verify-width`, `dflash2-q4-ffn`, `dflash2-prefix-reuse`
+and `mtp-confident-extension`.

@@ -1675,6 +1675,8 @@ def create_qwen35_gguf_moe_mtp2_adapter(
     from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 
     adapter = Qwen35GGUFMTP2Adapter(owner, **kwargs)
+    # Confidence-chosen depth measured slower on the MoE target (-1.4%, 2026-12-17).
+    adapter.confident_extra_drafts = 0
     # Dense production rowtile arithmetic is independently qualified and must
     # not transfer to the MoE target. Prompt normalization and the packed C2
     # target numerical boundary are qualified in the MoE campaign instead.
