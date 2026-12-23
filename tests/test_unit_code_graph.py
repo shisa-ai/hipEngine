@@ -49,6 +49,16 @@ def probe(x):
     x.__dict__.setdefault("stored", 1)
     return getattr(x, "never_set", None), getattr(x, "stored", None), getattr(x, "a", None)
 
+def key(shape: Shape):
+    return (shape.a, shape.b, shape.c, shape.d, shape.extra)
+
+def short_key(shape: Shape | None):
+    return (shape.a, (shape.b, shape.c), shape.d)
+
+def renamed():
+    from pkg import cycle as shapes
+    return shapes.go()
+
 def app(items):
     seen = []
     count = 0
@@ -73,6 +83,23 @@ class Box:
     def report(self):
         return self.size, self.push
 
+class Gauge:
+    @property
+    def level(self):
+        return self.tank.level
+    @level.setter
+    def level(self, value):
+        self.tank.level = value
+    @property
+    def full(self):
+        return self.level > 9
+    def fill(self):
+        self.level = 10
+    def drain(self):
+        self.level = 0
+    def report(self):
+        return self.level, self.full
+
 def go():
     return Box().report(), {"seen": 1}.get("seen"), LIMIT
 ''',
@@ -93,6 +120,8 @@ def test_uses_follow_reexports_and_real_scoping(graph) -> None:
     assert ("pkg.shape", "Shape") in uses["copy"]  # Imported through the package.
     assert uses["shadow"] == {("pkg.shape", "helper")}  # The argument is not the constant.
     assert ("pkg.cycle", "go") in uses["late"]
+    # A function's own import does not change the name for the rest of the module.
+    assert uses["renamed"] == {("pkg.cycle", "go")}
     assert graph.users[("pkg.user", "LIMIT")] == {("pkg.cycle", "go")}
 
 
@@ -104,6 +133,20 @@ def test_cycles_separate_load_time_from_deferred_imports(graph) -> None:
 def test_partial_copies_name_the_fields_left_at_defaults(graph) -> None:
     (copy,) = code_graph.partial_copies(graph)
     assert (copy.target, copy.source, copy.copied, copy.omitted) == ("Shape", "src", 4, ("extra",))
+
+
+def test_partial_lists_name_the_fields_a_key_ignores(graph) -> None:
+    found = {graph.modules[c.module].at(c.node).split()[-1]: c.omitted
+             for c in code_graph.partial_lists(graph, minimum=4)}
+    assert found == {"short_key": ("extra",)}
+
+
+def test_a_property_methods_assign_is_state(graph) -> None:
+    gauge = graph.modules["pkg.cycle"].definitions["Gauge"].node
+    state = code_graph.class_state(gauge)
+    assert state["level"] == {"write": {"fill", "drain"}, "read": {"report", "full"}}
+    assert "full" not in state and "fill" not in state
+    assert code_graph.property_storage(gauge) == {"level": "self.tank.level", "full": ""}
 
 
 def test_undefined_probes_skip_names_something_sets(graph) -> None:
@@ -128,6 +171,8 @@ def test_key_access_finds_payload_writers_and_readers(graph) -> None:
     kinds = {m.name: [kind for kind, _ in code_graph.key_access(m, "seen")] for m in graph.modules.values()}
     assert kinds["pkg.user"] == ["write"]
     assert sorted(kinds["pkg.cycle"]) == ["read", "write"]
+    module = graph.modules["pkg.user"]
+    assert [kind for kind, _ in code_graph.key_access(module, "stored")] == ["read", "write"]
 
 
 @pytest.mark.parametrize("argv", [
