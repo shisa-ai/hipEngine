@@ -165,9 +165,10 @@ def test_prefill_reassignment_invalidates_the_live_graph(session) -> None:
 
     after, fresh = _capture_and_replay(session)
     assert after == baseline
-    assert (
-        fresh.bucket_key.state_generations != stale_key.state_generations
-    ), "the re-captured graph still reports the invalidated cycle's generation"
+    # A generation is the position the graph starts from. The replaced occupant's
+    # unflushed steps must not move the new one past its own prompt.
+    assert fresh.bucket_key.state_generations == (len(PROMPT),)
+    assert stale_key.state_generations == (len(PROMPT),)
 
 
 def test_verify_workspace_growth_invalidates_the_live_graph(session) -> None:
