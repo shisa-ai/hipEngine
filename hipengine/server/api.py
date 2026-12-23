@@ -17,9 +17,10 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -256,6 +257,8 @@ from hipengine.server.request_control import (
     _iterate_with_request_control,
     _raise_for_request_control,
     _request_control,
+    _request_outcome,
+    _RequestOutcome,
 )
 from hipengine.server.request_log import (
     _DebugPayloadMiddleware,
@@ -497,6 +500,9 @@ def create_app(
                 )
             }
         }
+
+    def request_outcome(raw_request: Request) -> _RequestOutcome:
+        return _request_outcome(raw_request, app.state.hipengine_server_metrics)
 
     def failure_answer_kwargs(requested_model: str | None) -> dict[str, Any]:
         return {
@@ -1978,6 +1984,10 @@ def create_app(
 
     @app.exception_handler(OpenAIHTTPError)
     async def openai_error_handler(request: Request, exc: OpenAIHTTPError) -> JSONResponse:
+        # A request refused before generation is not a generation request.
+        outcome = request_outcome(request)
+        if outcome.is_answered:
+            outcome.failed(exc)
         _log_request_failure(
             request,
             status_code=exc.status_code,
@@ -2100,9 +2110,8 @@ def create_app(
             param=None,
             message=message,
         )
-        metrics = getattr(app.state, "hipengine_server_metrics", None)
-        if metrics is not None:
-            _record_openai_error(metrics, error)
+        if getattr(app.state, "hipengine_server_metrics", None) is not None:
+            request_outcome(request).failed(error)
         error_payload = _error_payload(
             message=message,
             error_type=error.error_type,
@@ -2489,32 +2498,32 @@ def create_app(
     async def generate_with_request_control(
         prompts: Sequence[PromptInput],
         request: CompletionRequest | ChatCompletionRequest,
-        control: _RequestControl | None = None,
+        control: _RequestControl,
+        raw_request: Request,
         *,
         fit_context_extra: Mapping[str, Any] | None = None,
         prepared_thinking: _ThinkingControl | None = None,
         resident_session_key: str | None = None,
     ) -> _GeneratedBatch:
-        active_control = control or _request_control(config, request)
         try:
             batch = await _await_with_request_control(
                 generate(
                     prompts,
                     request,
-                    deadline_at=active_control.deadline_at,
-                    cancellation_token=active_control.cancellation_token,
+                    deadline_at=control.deadline_at,
+                    cancellation_token=control.cancellation_token,
                     fit_context_extra=fit_context_extra,
                     prepared_thinking=prepared_thinking,
                     resident_session_key=resident_session_key,
                 ),
-                active_control,
+                control,
             )
         except OpenAIHTTPError as exc:
-            _record_openai_error(app.state.hipengine_server_metrics, exc)
+            request_outcome(raw_request).failed(exc)
             raise
-        # Counted here, not in ``generate``: a deadline can expire first and
+        # Noted here, not in ``generate``: a deadline can expire first and
         # discard the partial answer the engine still returns.
-        app.state.hipengine_server_metrics.record_success(batch.usage)
+        request_outcome(raw_request).answered(batch.usage)
         return batch
 
     async def prepare_single_stream(
@@ -2628,19 +2637,16 @@ def create_app(
     ) -> tuple[OpenAIHTTPError, bool]:
         """Report the failure and return its error and partial usage eligibility.
 
-        Buffered generation behind a stream has already counted its own failure.
         Replay precedes any partial usage and terminal events.
         """
-        metrics = app.state.hipengine_server_metrics
-        untyped = failure_http_error(exc) is None
-        if untyped:
+        outcome = request_outcome(raw_request)
+        if failure_http_error(exc) is None:
             # Backend exception formatting can itself fail. Count first.
-            metrics.record_failure()
+            outcome.failed()
         error = generation_failure_http_error(
             exc, requested_model=requested_model, request_at_fault=request_at_fault,
         )
-        if not untyped:
-            _record_openai_error(metrics, error)
+        outcome.failed(error)
         # An expired deadline can also be a cancellation. The answer decides.
         partial_usage = isinstance(exc, GenerationCancelled) and error.code == "cancelled"
         _log_stream_failure(
@@ -2687,6 +2693,7 @@ def create_app(
             if include_hipengine
             else None
         )
+        generated = False
         full_text: list[str] = []
         last_stream_chunk: GenerationStreamChunk | None = None
         try:
@@ -2766,12 +2773,99 @@ def create_app(
                     stream_started_at=stream_started_at,
                     routing=routing_metadata,
                 )
+            generated = True
+            raw_text = literal_stops.raw_text if literal_stops.stops else "".join(full_text)
+            text, finish_reason, matched_stop = _apply_stop(raw_text, request.stop)
+            server_stop = literal_stops.matched
+            done_stream_chunk = _literal_stop_terminal_chunk(last_stream_chunk, server_stop)
+            backend_detail = _output_from_stream_chunk(done_stream_chunk, raw_text)
+            finish_reason = _finish_reason_for_output(backend_detail, finish_reason, server_stop=server_stop)
+            usage = _usage(
+                engine,
+                (generation_prompt,),
+                [text],
+                details=None if backend_detail is None else (backend_detail,),
+                prefer_telemetry_counts=True,
+            )
+            _set_reasoning_usage(
+                usage,
+                getattr(engine, "count_tokens", None),
+                [
+                    _split_reasoning(
+                        text,
+                        initially_open=_reasoning_initially_open_for_prompt(
+                            engine, generation_prompt
+                        ),
+                    ).reasoning_content
+                ],
+                (backend_detail,),
+            )
+            request_outcome(raw_request).answered(usage)
+            if config.info:
+                _log_request_info(
+                    config=config,
+                    request=request,
+                    usage=usage,
+                    timing=_stream_timing_summary(
+                        stream_started_at,
+                        usage=usage,
+                        backend_timing=stream_chunk_backend_timing(last_stream_chunk),
+                    ),
+                    kv_pool=await _kv_pool_stream_payload_async(engine),
+                    kv_request_bytes=_telemetry_kv_request_bytes(
+                        None if last_stream_chunk is None else last_stream_chunk.telemetry
+                    ),
+                )
+            cache_action = _session_cache_action(request)
+            final_tokens = (
+                stream_usage_token_payload(usage, token_accounting)
+                if include_hipengine and token_accounting is not None
+                else None
+            )
+            final_kv_pool = await _kv_pool_stream_payload_async(engine) if include_hipengine else None
+            yield _completion_stream_done(
+                response_id,
+                created,
+                config.model_id,
+                finish_reason,
+                finish_details=_finish_details_payload(
+                    backend_detail,
+                    finish_reason,
+                    cache_action=cache_action,
+                    matched_stop=matched_stop,
+                ),
+                tokens=final_tokens,
+                stream_chunk=done_stream_chunk,
+                include_hipengine=include_hipengine,
+                extra_hipengine=_stream_speculative_mtp_metadata(
+                    dispatch.route,
+                    backend_detail,
+                    route_decision=dispatch.decision,
+                    mtp_dispatch=mtp_dispatch,
+                ),
+                stream_started_at=stream_started_at,
+                routing=routing_metadata,
+                kv_pool=final_kv_pool,
+            )
+            if _stream_include_usage(request):
+                yield completion_usage(
+                    response_id,
+                    created,
+                    config.model_id,
+                    usage,
+                    include_hipengine=include_hipengine,
+                    stream_started_at=stream_started_at,
+                    routing=routing_metadata,
+                    kv_pool=final_kv_pool,
+                )
+            yield "data: [DONE]\n\n"
         except Exception as exc:
             error, partial_usage = await report_stream_failure(
                 exc,
                 endpoint="POST /v1/completions stream",
                 requested_model=request.model,
                 raw_request=raw_request,
+                request_at_fault=not generated,
             )
             if partial_usage and _stream_include_usage(request):
                 # A cancelled stream still reports what it delivered, so a client
@@ -2805,93 +2899,6 @@ def create_app(
                 routing=routing_metadata,
             )
             yield "data: [DONE]\n\n"
-            return
-
-        raw_text = literal_stops.raw_text if literal_stops.stops else "".join(full_text)
-        text, finish_reason, matched_stop = _apply_stop(raw_text, request.stop)
-        server_stop = literal_stops.matched
-        done_stream_chunk = _literal_stop_terminal_chunk(last_stream_chunk, server_stop)
-        backend_detail = _output_from_stream_chunk(done_stream_chunk, raw_text)
-        finish_reason = _finish_reason_for_output(backend_detail, finish_reason, server_stop=server_stop)
-        usage = _usage(
-            engine,
-            (generation_prompt,),
-            [text],
-            details=None if backend_detail is None else (backend_detail,),
-            prefer_telemetry_counts=True,
-        )
-        _set_reasoning_usage(
-            usage,
-            getattr(engine, "count_tokens", None),
-            [
-                _split_reasoning(
-                    text,
-                    initially_open=_reasoning_initially_open_for_prompt(
-                        engine, generation_prompt
-                    ),
-                ).reasoning_content
-            ],
-            (backend_detail,),
-        )
-        app.state.hipengine_server_metrics.record_success(usage)
-        if config.info:
-            _log_request_info(
-                config=config,
-                request=request,
-                usage=usage,
-                timing=_stream_timing_summary(
-                    stream_started_at,
-                    usage=usage,
-                    backend_timing=stream_chunk_backend_timing(last_stream_chunk),
-                ),
-                kv_pool=await _kv_pool_stream_payload_async(engine),
-                kv_request_bytes=_telemetry_kv_request_bytes(
-                    None if last_stream_chunk is None else last_stream_chunk.telemetry
-                ),
-            )
-        cache_action = _session_cache_action(request)
-        final_tokens = (
-            stream_usage_token_payload(usage, token_accounting)
-            if include_hipengine and token_accounting is not None
-            else None
-        )
-        final_kv_pool = await _kv_pool_stream_payload_async(engine) if include_hipengine else None
-        yield _completion_stream_done(
-            response_id,
-            created,
-            config.model_id,
-            finish_reason,
-            finish_details=_finish_details_payload(
-                backend_detail,
-                finish_reason,
-                cache_action=cache_action,
-                matched_stop=matched_stop,
-            ),
-            tokens=final_tokens,
-            stream_chunk=done_stream_chunk,
-            include_hipengine=include_hipengine,
-            extra_hipengine=_stream_speculative_mtp_metadata(
-                dispatch.route,
-                backend_detail,
-                route_decision=dispatch.decision,
-                mtp_dispatch=mtp_dispatch,
-            ),
-            stream_started_at=stream_started_at,
-            routing=routing_metadata,
-            kv_pool=final_kv_pool,
-        )
-        if _stream_include_usage(request):
-            yield completion_usage(
-                response_id,
-                created,
-                config.model_id,
-                usage,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-                kv_pool=final_kv_pool,
-            )
-        yield "data: [DONE]\n\n"
 
     async def readiness_payload() -> dict[str, Any]:
         engine = getattr(app.state, "hipengine_llm", None)
@@ -3603,23 +3610,71 @@ def create_app(
             response["thinking_budget"] = thinking_budget
         return response
 
-    async def account_active_stream_cancellation(
+    async def settle_stream(
         iterator: AsyncIterator[str],
         control: _RequestControl,
+        raw_request: Request,
     ) -> AsyncIterator[str]:
-        """Record ASGI task cancellation after the active stream unwinds."""
+        """Count the request when its stream ends, however it ends.
 
+        A client that hangs up before the answer is complete cancels it. The
+        server sees that as a cancelled task or, while sending, a closed iterator.
+        """
+
+        outcome = request_outcome(raw_request)
         try:
             async for item in iterator:
+                if item == "data: [DONE]\n\n":
+                    # A client may read the metrics as soon as it sees this.
+                    outcome.ended()
                 yield item
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
             finish_details = FinishDetails(reason="cancelled", cancelled=True)
             control.cancellation_token.cancel(finish_details)
-            _record_openai_error(
-                app.state.hipengine_server_metrics,
-                _request_cancelled_error(finish_details),
-            )
+            if outcome.is_answered:
+                outcome.ended()
+            else:
+                outcome.failed(_request_cancelled_error(finish_details))
             raise
+
+    async def replay_completion_stream(
+        events: Callable[[], Iterable[str]],
+        *,
+        response_id: str,
+        created: int,
+        request: CompletionRequest,
+        raw_request: Request,
+        include_hipengine: bool,
+        stream_started_at: float | StreamTimingTracker,
+    ) -> AsyncIterator[str]:
+        """Send a finished completion as a stream."""
+
+        try:
+            for event in events():
+                yield event
+        except Exception as exc:
+            error, _ = await report_stream_failure(
+                exc,
+                endpoint="POST /v1/completions stream",
+                requested_model=request.model,
+                raw_request=raw_request,
+                request_at_fault=False,
+            )
+            yield _completion_stream_error(
+                response_id,
+                created,
+                config.model_id,
+                error.message,
+                status_code=error.status_code,
+                code=error.code,
+                param=error.param,
+                error_type=error.error_type,
+                finish_details=error.finish_details,
+                extra=error.extra,
+                include_hipengine=include_hipengine,
+                stream_started_at=stream_started_at,
+            )
+            yield "data: [DONE]\n\n"
 
     @app.post("/v1/audio/songs", response_model=None)
     async def generate_song(
@@ -3785,13 +3840,14 @@ def create_app(
             # Request.is_disconnected() while that response is active.
             control = replace(control, disconnected=None)
             return StreamingResponse(
-                account_active_stream_cancellation(
+                settle_stream(
                     stream_completion_one(expanded_prompts[0], request, control, raw_request),
                     control,
+                    raw_request,
                 ),
                 media_type="text/event-stream",
             )
-        batch = await generate_with_request_control(expanded_prompts, request, control)
+        batch = await generate_with_request_control(expanded_prompts, request, control, raw_request)
         response_id = f"cmpl-{uuid.uuid4().hex}"
         created = int(time.time())
         choices = []
@@ -3919,37 +3975,52 @@ def create_app(
             )
             engine = getattr(app.state, "hipengine_llm", None)
             token_accounting = _stream_token_accounting(engine) if include_hipengine else None
-            return StreamingResponse(
-                _completion_stream(
-                    response_id,
-                    created,
-                    config.model_id,
-                    final_texts,
-                    choices,
-                    details=batch.details,
-                    generation_shape=batch.generation_shape,
-                    mtp_dispatch=batch.mtp_dispatch,
-                    usage=batch.usage if _stream_include_usage(request) else None,
-                    token_accounting=token_accounting,
-                    include_hipengine=include_hipengine,
-                    stream_started_at=stream_started_at,
-                    routing=_routing_response_metadata(
-                        config,
-                        requested_model=request.model,
-                        engine=engine,
-                    )
+            events = partial(
+                _completion_stream,
+                response_id,
+                created,
+                config.model_id,
+                final_texts,
+                choices,
+                details=batch.details,
+                generation_shape=batch.generation_shape,
+                mtp_dispatch=batch.mtp_dispatch,
+                usage=batch.usage if _stream_include_usage(request) else None,
+                token_accounting=token_accounting,
+                include_hipengine=include_hipengine,
+                stream_started_at=stream_started_at,
+                routing=_routing_response_metadata(
+                    config,
+                    requested_model=request.model,
+                    engine=engine,
+                )
+                if include_hipengine
+                else None,
+                kv_pool=(
+                    await _kv_pool_stream_payload_async(engine)
                     if include_hipengine
-                    else None,
-                    kv_pool=(
-                        await _kv_pool_stream_payload_async(engine)
-                        if include_hipengine
-                        else None
+                    else None
+                ),
+                done_phase="structured" if _structured_result_validation(request) else "done",
+                scheduler_token_chunks=batch.scheduler_token_chunks,
+            )
+            return StreamingResponse(
+                settle_stream(
+                    replay_completion_stream(
+                        events,
+                        response_id=response_id,
+                        created=created,
+                        request=request,
+                        raw_request=raw_request,
+                        include_hipengine=include_hipengine,
+                        stream_started_at=stream_started_at,
                     ),
-                    done_phase="structured" if _structured_result_validation(request) else "done",
-                    scheduler_token_chunks=batch.scheduler_token_chunks,
+                    control,
+                    raw_request,
                 ),
                 media_type="text/event-stream",
             )
+        request_outcome(raw_request).ended()
         return response
 
     @app.post("/v1/chat/completions", response_model=None)
@@ -4125,7 +4196,7 @@ def create_app(
                 error = generation_failure_http_error(exc, requested_model=request.model)
                 if isinstance(exc, (ValueError, NotImplementedError)):
                     error.param = "messages"
-                _record_openai_error(app.state.hipengine_server_metrics, error)
+                request_outcome(raw_request).failed(error)
                 if error is exc:
                     raise
                 raise error from exc
@@ -4204,7 +4275,9 @@ def create_app(
                 [str(message.get("reasoning_content") or "")],
                 (detail,),
             )
-            app.state.hipengine_server_metrics.record_success(response["usage"])
+            outcome = request_outcome(raw_request)
+            outcome.answered(response["usage"])
+            outcome.ended()
             return response
         try:
             admitted_session_id = await session_store.reserve(
@@ -4292,7 +4365,7 @@ def create_app(
                     else stream_chat_completion
                 )
                 return StreamingResponse(
-                    account_active_stream_cancellation(
+                    settle_stream(
                         streamer(
                             prompt,
                             generation_prompt,
@@ -4303,6 +4376,7 @@ def create_app(
                             raw_request,
                         ),
                         control,
+                        raw_request,
                     ),
                     media_type="text/event-stream",
                 )
@@ -4313,6 +4387,7 @@ def create_app(
                     prompts,
                     request,
                     control,
+                    raw_request,
                     fit_context_extra=fit_context_extra,
                     prepared_thinking=prepared_prompt.thinking,
                     resident_session_key=resident_session_key,
@@ -4516,6 +4591,7 @@ def create_app(
                 response,
                 engine=getattr(app.state, "hipengine_llm", None),
             )
+            request_outcome(raw_request).ended()
             return response
         finally:
             await session_store.release(admitted_session_id)
@@ -4710,7 +4786,7 @@ def create_app(
                         ],
                         last_stream_chunks,
                     )
-                    app.state.hipengine_server_metrics.record_success(usage)
+                    request_outcome(raw_request).answered(usage)
                     if config.info:
                         _log_request_info(
                             config=config,
@@ -4779,6 +4855,7 @@ def create_app(
                 prompts,
                 request,
                 control,
+                raw_request,
                 prepared_thinking=prepared_thinking,
                 resident_session_key=resident_session_key,
             )
@@ -5167,6 +5244,7 @@ def create_app(
             )
             yield "data: [DONE]\n\n"
             return
+        generated = False
         full_text: list[str] = []
         last_stream_chunk: GenerationStreamChunk | None = None
         splitter_source_chunks: list[_LiveSourceChunk] = []
@@ -5407,12 +5485,256 @@ def create_app(
                         routing=routing_metadata,
                         phase=phase,
                     )
+            generated = True
+            raw_text = literal_stops.raw_text if literal_stops.stops else "".join(full_text)
+            text, finish_reason, matched_stop = _apply_stop(raw_text, request.stop)
+            server_stop = literal_stops.matched
+            done_stream_chunk = _literal_stop_terminal_chunk(last_stream_chunk, server_stop)
+            backend_detail = _output_from_stream_chunk(done_stream_chunk, raw_text)
+            finish_reason = _finish_reason_for_output(backend_detail, finish_reason, server_stop=server_stop)
+            usage = _usage(
+                engine,
+                (generation_prompt,),
+                [text],
+                details=None if backend_detail is None else (backend_detail,),
+                prefer_telemetry_counts=True,
+            )
+            _set_reasoning_usage(
+                usage,
+                getattr(engine, "count_tokens", None),
+                [
+                    _split_reasoning(
+                        text,
+                        initially_open=_reasoning_initially_open_for_prompt(
+                            engine, generation_prompt
+                        ),
+                    ).reasoning_content
+                ],
+                (backend_detail,),
+            )
+            request_outcome(raw_request).answered(usage)
+            if config.info:
+                _log_request_info(
+                    config=config,
+                    request=request,
+                    usage=usage,
+                    timing=_stream_timing_summary(
+                        stream_started_at,
+                        usage=usage,
+                        backend_timing=stream_chunk_backend_timing(last_stream_chunk),
+                    ),
+                    kv_pool=await _kv_pool_stream_payload_async(engine),
+                    kv_request_bytes=_telemetry_kv_request_bytes(
+                        None if last_stream_chunk is None else last_stream_chunk.telemetry
+                    ),
+                )
+            cache_action = _session_cache_action(request)
+            final_tokens = (
+                stream_usage_token_payload(usage, token_accounting)
+                if include_hipengine and token_accounting is not None
+                else None
+            )
+            final_kv_pool = await _kv_pool_stream_payload_async(engine) if include_hipengine else None
+            if buffer_tool_output:
+                parsed = _parse_chat_tool_calls_for_engine(
+                    engine,
+                    text,
+                    tools=request.tools,
+                    reasoning_initially_open=_reasoning_initially_open_for_prompt(engine,generation_prompt),
+                    allow_bare_json_tools=not _structured_result_validation(request),
+                )
+                tool_validation = _validate_chat_tool_result(request, parsed, text)
+                parsed = replace(
+                    tool_validation.parsed,
+                    reasoning_initially_open=_reasoning_initially_open_for_prompt(
+                        engine,
+                        generation_prompt,
+                    ),
+                )
+                stream_finish_reason = "stop" if tool_validation.failed else "tool_calls" if parsed.tool_calls else finish_reason
+                finish_details = _chat_finish_details_payload(
+                    backend_detail,
+                    stream_finish_reason,
+                    text,
+                    reason_override=tool_validation.failure_reason if tool_validation.failed else None,
+                    cache_action=cache_action,
+                    parsed=parsed,
+                    token_counter=getattr(engine, "count_tokens", None),
+                    matched_stop=matched_stop,
+                )
+                _mark_structured_length_phase(request, finish_details)
+                hard_error = _invalid_tool_call_hard_error(
+                    request,
+                    tool_validation,
+                    finish_details=finish_details,
+                )
+                live_tool_mismatch = False
+                if live_tool_stream is not None and (not live_tool_stream.buffered or live_tool_calls):
+                    try:
+                        final_calls = parsed.tool_calls[:len(live_tool_calls)] if live_tool_stream.buffered else parsed.tool_calls
+                        live_tool_mismatch = (
+                            (not live_tool_stream.buffered and live_tool_stream.state != "text")
+                            or [(call.name, json.loads(call.arguments)) for call in live_tool_calls.values()]
+                            != [(call.name, json.loads(call.arguments)) for call in final_calls]
+                        )
+                    except ValueError:
+                        live_tool_mismatch = True
+                if live_tool_stream is not None and (not live_tool_stream.buffered or live_tool_calls) and (tool_validation.failed or live_tool_mismatch):
+                    # A partially streamed call must never end as a successful empty
+                    # response. Clients may execute it only after tool_calls finish.
+                    _LOGGER.warning("Tool stream validation failed: parser_failed=%s stream_state=%s streamed_calls=%d parsed_calls=%d",
+                                    tool_validation.failed, live_tool_stream.state,
+                                    len(live_tool_calls), len(parsed.tool_calls))
+                    hard_error = OpenAIHTTPError(
+                        400, "generated tool call failed validation",
+                        code=tool_validation.failure_reason or "invalid_tool_call",
+                        param="tool_calls", finish_details=finish_details,
+                    )
+                if hard_error is not None:
+                    request_outcome(raw_request).failed(hard_error)
+                    _log_stream_failure(
+                        "POST /v1/chat/completions stream",
+                        status_code=hard_error.status_code,
+                        code=hard_error.code,
+                        param=hard_error.param,
+                        message=hard_error.message,
+                    )
+                    await _maybe_write_stream_error_replay_artifact(
+                        config,
+                        raw_request,
+                        message=hard_error.message,
+                        status_code=hard_error.status_code,
+                        code=hard_error.code,
+                        param=hard_error.param,
+                        error_type=hard_error.error_type,
+                        finish_details=hard_error.finish_details,
+                        extra=hard_error.extra,
+                        engine=engine,
+                        generated_text_chunks=full_text,
+                    )
+                    yield _chat_stream_error(
+                        response_id,
+                        created,
+                        config.model_id,
+                        hard_error.message,
+                        status_code=hard_error.status_code,
+                        code=hard_error.code,
+                        param=hard_error.param,
+                        error_type=hard_error.error_type,
+                        finish_details=hard_error.finish_details,
+                        extra=hard_error.extra,
+                        include_hipengine=include_hipengine,
+                        stream_started_at=stream_started_at,
+                        routing=routing_metadata,
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                await _maybe_write_agentic_result_replay_artifact(
+                    config,
+                    raw_request,
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": stream_finish_reason,
+                                "finish_details": finish_details,
+                            }
+                        ]
+                    },
+                    engine=engine,
+                )
+                tool_index_offset = 0
+                if live_tool_stream is not None:
+                    if live_tool_stream.buffered:
+                        tool_index_offset = len(live_tool_calls)
+                        split = _split_reasoning(parsed.text, initially_open=parsed.reasoning_initially_open)
+                        remainder = split.content.removeprefix(live_tool_stream.content)
+                        if split.content.strip() == live_tool_stream.content.strip():
+                            remainder = ""
+                        parsed = replace(
+                            parsed, text=remainder,
+                            tool_calls=parsed.tool_calls[tool_index_offset:],
+                            reasoning_initially_open=False,
+                        )
+                    else:
+                        for event in live_tool_deltas(live_tool_stream.finish(), last_stream_chunk):
+                            yield event
+                        # Content and argument fragments already reached the client.
+                        parsed = replace(parsed, text="", tool_calls=(), reasoning_initially_open=False)
+                for event in _chat_stream_parsed(
+                    response_id,
+                    created,
+                    config.model_id,
+                    parsed,
+                    stream_finish_reason,
+                    tool_index_offset=tool_index_offset,
+                    finish_details=finish_details,
+                    done_tokens=final_tokens,
+                    token_accounting=token_accounting,
+                    stream_chunk=done_stream_chunk,
+                    include_hipengine=include_hipengine,
+                    final_hipengine=_merge_hipengine_metadata(
+                        _stream_speculative_mtp_metadata(
+                            dispatch.route,
+                            backend_detail,
+                            route_decision=dispatch.decision,
+                            mtp_dispatch=mtp_dispatch,
+                        ),
+                        reasoning_metadata,
+                    ),
+                    stream_started_at=stream_started_at,
+                    routing=routing_metadata,
+                    kv_pool=final_kv_pool,
+                ):
+                    yield event
+            else:
+                yield _chat_stream_done(
+                    response_id,
+                    created,
+                    config.model_id,
+                    finish_reason,
+                    finish_details=_chat_finish_details_payload(
+                        backend_detail,
+                        finish_reason,
+                        text,
+                        cache_action=cache_action,
+                        matched_stop=matched_stop,
+                    ),
+                    tokens=final_tokens,
+                    stream_chunk=done_stream_chunk,
+                    include_hipengine=include_hipengine,
+                    extra_hipengine=_merge_hipengine_metadata(
+                        _stream_speculative_mtp_metadata(
+                            dispatch.route,
+                            backend_detail,
+                            route_decision=dispatch.decision,
+                            mtp_dispatch=mtp_dispatch,
+                        ),
+                        reasoning_metadata,
+                    ),
+                    stream_started_at=stream_started_at,
+                    routing=routing_metadata,
+                    kv_pool=final_kv_pool,
+                )
+            if _stream_include_usage(request):
+                yield chat_usage(
+                    response_id,
+                    created,
+                    config.model_id,
+                    usage,
+                    include_hipengine=include_hipengine,
+                    stream_started_at=stream_started_at,
+                    routing=routing_metadata,
+                    kv_pool=final_kv_pool,
+                )
+            yield "data: [DONE]\n\n"
         except Exception as exc:
             error, partial_usage = await report_stream_failure(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
                 requested_model=request.model,
                 raw_request=raw_request,
+                request_at_fault=not generated,
             )
             if partial_usage and _stream_include_usage(request):
                 # A cancelled stream still reports what it delivered, so a client
@@ -5446,249 +5768,5 @@ def create_app(
                 routing=routing_metadata,
             )
             yield "data: [DONE]\n\n"
-            return
-
-        raw_text = literal_stops.raw_text if literal_stops.stops else "".join(full_text)
-        text, finish_reason, matched_stop = _apply_stop(raw_text, request.stop)
-        server_stop = literal_stops.matched
-        done_stream_chunk = _literal_stop_terminal_chunk(last_stream_chunk, server_stop)
-        backend_detail = _output_from_stream_chunk(done_stream_chunk, raw_text)
-        finish_reason = _finish_reason_for_output(backend_detail, finish_reason, server_stop=server_stop)
-        usage = _usage(
-            engine,
-            (generation_prompt,),
-            [text],
-            details=None if backend_detail is None else (backend_detail,),
-            prefer_telemetry_counts=True,
-        )
-        _set_reasoning_usage(
-            usage,
-            getattr(engine, "count_tokens", None),
-            [
-                _split_reasoning(
-                    text,
-                    initially_open=_reasoning_initially_open_for_prompt(
-                        engine, generation_prompt
-                    ),
-                ).reasoning_content
-            ],
-            (backend_detail,),
-        )
-        app.state.hipengine_server_metrics.record_success(usage)
-        if config.info:
-            _log_request_info(
-                config=config,
-                request=request,
-                usage=usage,
-                timing=_stream_timing_summary(
-                    stream_started_at,
-                    usage=usage,
-                    backend_timing=stream_chunk_backend_timing(last_stream_chunk),
-                ),
-                kv_pool=await _kv_pool_stream_payload_async(engine),
-                kv_request_bytes=_telemetry_kv_request_bytes(
-                    None if last_stream_chunk is None else last_stream_chunk.telemetry
-                ),
-            )
-        cache_action = _session_cache_action(request)
-        final_tokens = (
-            stream_usage_token_payload(usage, token_accounting)
-            if include_hipengine and token_accounting is not None
-            else None
-        )
-        final_kv_pool = await _kv_pool_stream_payload_async(engine) if include_hipengine else None
-        if buffer_tool_output:
-            parsed = _parse_chat_tool_calls_for_engine(
-                engine,
-                text,
-                tools=request.tools,
-                reasoning_initially_open=_reasoning_initially_open_for_prompt(engine,generation_prompt),
-                allow_bare_json_tools=not _structured_result_validation(request),
-            )
-            tool_validation = _validate_chat_tool_result(request, parsed, text)
-            parsed = replace(
-                tool_validation.parsed,
-                reasoning_initially_open=_reasoning_initially_open_for_prompt(
-                    engine,
-                    generation_prompt,
-                ),
-            )
-            stream_finish_reason = "stop" if tool_validation.failed else "tool_calls" if parsed.tool_calls else finish_reason
-            finish_details = _chat_finish_details_payload(
-                backend_detail,
-                stream_finish_reason,
-                text,
-                reason_override=tool_validation.failure_reason if tool_validation.failed else None,
-                cache_action=cache_action,
-                parsed=parsed,
-                token_counter=getattr(engine, "count_tokens", None),
-                matched_stop=matched_stop,
-            )
-            _mark_structured_length_phase(request, finish_details)
-            hard_error = _invalid_tool_call_hard_error(
-                request,
-                tool_validation,
-                finish_details=finish_details,
-            )
-            live_tool_mismatch = False
-            if live_tool_stream is not None and (not live_tool_stream.buffered or live_tool_calls):
-                try:
-                    final_calls = parsed.tool_calls[:len(live_tool_calls)] if live_tool_stream.buffered else parsed.tool_calls
-                    live_tool_mismatch = (
-                        (not live_tool_stream.buffered and live_tool_stream.state != "text")
-                        or [(call.name, json.loads(call.arguments)) for call in live_tool_calls.values()]
-                        != [(call.name, json.loads(call.arguments)) for call in final_calls]
-                    )
-                except ValueError:
-                    live_tool_mismatch = True
-            if live_tool_stream is not None and (not live_tool_stream.buffered or live_tool_calls) and (tool_validation.failed or live_tool_mismatch):
-                # A partially streamed call must never end as a successful empty
-                # response. Clients may execute it only after tool_calls finish.
-                _LOGGER.warning("Tool stream validation failed: parser_failed=%s stream_state=%s streamed_calls=%d parsed_calls=%d",
-                                tool_validation.failed, live_tool_stream.state,
-                                len(live_tool_calls), len(parsed.tool_calls))
-                hard_error = OpenAIHTTPError(
-                    400, "generated tool call failed validation",
-                    code=tool_validation.failure_reason or "invalid_tool_call",
-                    param="tool_calls", finish_details=finish_details,
-                )
-            if hard_error is not None:
-                _record_openai_error(app.state.hipengine_server_metrics, hard_error)
-                _log_stream_failure(
-                    "POST /v1/chat/completions stream",
-                    status_code=hard_error.status_code,
-                    code=hard_error.code,
-                    param=hard_error.param,
-                    message=hard_error.message,
-                )
-                await _maybe_write_stream_error_replay_artifact(
-                    config,
-                    raw_request,
-                    message=hard_error.message,
-                    status_code=hard_error.status_code,
-                    code=hard_error.code,
-                    param=hard_error.param,
-                    error_type=hard_error.error_type,
-                    finish_details=hard_error.finish_details,
-                    extra=hard_error.extra,
-                    engine=engine,
-                    generated_text_chunks=full_text,
-                )
-                yield _chat_stream_error(
-                    response_id,
-                    created,
-                    config.model_id,
-                    hard_error.message,
-                    status_code=hard_error.status_code,
-                    code=hard_error.code,
-                    param=hard_error.param,
-                    error_type=hard_error.error_type,
-                    finish_details=hard_error.finish_details,
-                    extra=hard_error.extra,
-                    include_hipengine=include_hipengine,
-                    stream_started_at=stream_started_at,
-                    routing=routing_metadata,
-                )
-                yield "data: [DONE]\n\n"
-                return
-            await _maybe_write_agentic_result_replay_artifact(
-                config,
-                raw_request,
-                {
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": stream_finish_reason,
-                            "finish_details": finish_details,
-                        }
-                    ]
-                },
-                engine=engine,
-            )
-            tool_index_offset = 0
-            if live_tool_stream is not None:
-                if live_tool_stream.buffered:
-                    tool_index_offset = len(live_tool_calls)
-                    split = _split_reasoning(parsed.text, initially_open=parsed.reasoning_initially_open)
-                    remainder = split.content.removeprefix(live_tool_stream.content)
-                    if split.content.strip() == live_tool_stream.content.strip():
-                        remainder = ""
-                    parsed = replace(
-                        parsed, text=remainder,
-                        tool_calls=parsed.tool_calls[tool_index_offset:],
-                        reasoning_initially_open=False,
-                    )
-                else:
-                    for event in live_tool_deltas(live_tool_stream.finish(), last_stream_chunk):
-                        yield event
-                    # Content and argument fragments already reached the client.
-                    parsed = replace(parsed, text="", tool_calls=(), reasoning_initially_open=False)
-            for event in _chat_stream_parsed(
-                response_id,
-                created,
-                config.model_id,
-                parsed,
-                stream_finish_reason,
-                tool_index_offset=tool_index_offset,
-                finish_details=finish_details,
-                done_tokens=final_tokens,
-                token_accounting=token_accounting,
-                stream_chunk=done_stream_chunk,
-                include_hipengine=include_hipengine,
-                final_hipengine=_merge_hipengine_metadata(
-                    _stream_speculative_mtp_metadata(
-                        dispatch.route,
-                        backend_detail,
-                        route_decision=dispatch.decision,
-                        mtp_dispatch=mtp_dispatch,
-                    ),
-                    reasoning_metadata,
-                ),
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-                kv_pool=final_kv_pool,
-            ):
-                yield event
-        else:
-            yield _chat_stream_done(
-                response_id,
-                created,
-                config.model_id,
-                finish_reason,
-                finish_details=_chat_finish_details_payload(
-                    backend_detail,
-                    finish_reason,
-                    text,
-                    cache_action=cache_action,
-                    matched_stop=matched_stop,
-                ),
-                tokens=final_tokens,
-                stream_chunk=done_stream_chunk,
-                include_hipengine=include_hipengine,
-                extra_hipengine=_merge_hipengine_metadata(
-                    _stream_speculative_mtp_metadata(
-                        dispatch.route,
-                        backend_detail,
-                        route_decision=dispatch.decision,
-                        mtp_dispatch=mtp_dispatch,
-                    ),
-                    reasoning_metadata,
-                ),
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-                kv_pool=final_kv_pool,
-            )
-        if _stream_include_usage(request):
-            yield chat_usage(
-                response_id,
-                created,
-                config.model_id,
-                usage,
-                include_hipengine=include_hipengine,
-                stream_started_at=stream_started_at,
-                routing=routing_metadata,
-                kv_pool=final_kv_pool,
-            )
-        yield "data: [DONE]\n\n"
 
     return app

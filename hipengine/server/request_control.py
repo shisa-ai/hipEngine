@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,8 +13,13 @@ from fastapi import Request
 
 from hipengine.generation import FinishDetails, GenerationCancellationToken, GenerationOutput
 from hipengine.server.config import ServerConfig
-from hipengine.server.error_payloads import _deadline_exceeded_error, _request_cancelled_error
+from hipengine.server.error_payloads import (
+    _deadline_exceeded_error,
+    _record_openai_error,
+    _request_cancelled_error,
+)
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.metrics import _ServerMetrics
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 from hipengine.server.stream_bridge import StreamBridgePool
 
@@ -27,6 +32,52 @@ class _RequestControl:
     disconnected: Callable[[], Awaitable[bool]] | None = None
     poll_interval_s: float = 0.01
     cancellation_token: GenerationCancellationToken = field(default_factory=GenerationCancellationToken)
+
+
+class _RequestOutcome:
+    """How one generation request ended. It is counted once, by whoever sees the end.
+
+    A complete answer is not yet a completed request: building or sending the
+    response can still fail. ``answered`` notes the answer, ``ended`` counts it
+    once the response is over, and ``failed`` counts a failure in between.
+    """
+
+    def __init__(self, metrics: _ServerMetrics) -> None:
+        self._metrics = metrics
+        self._usage: Mapping[str, Any] | None = None
+        self._counted = False
+
+    @property
+    def is_answered(self) -> bool:
+        return self._usage is not None
+
+    def answered(self, usage: Mapping[str, Any]) -> None:
+        self._usage = usage
+
+    def ended(self) -> None:
+        if self._usage is not None and not self._counted:
+            self._counted = True
+            self._metrics.record_success(self._usage)
+
+    def failed(self, error: OpenAIHTTPError | None = None) -> None:
+        """Count a failure; without ``error``, one that has no answer yet."""
+
+        if self._counted:
+            return
+        self._counted = True
+        if error is None:
+            self._metrics.record_failure()
+        else:
+            _record_openai_error(self._metrics, error)
+
+
+def _request_outcome(request: Request, metrics: _ServerMetrics) -> _RequestOutcome:
+    """The request's one outcome, shared by its endpoint, stream and error handlers."""
+
+    outcome = getattr(request.state, "hipengine_outcome", None)
+    if outcome is None:
+        outcome = request.state.hipengine_outcome = _RequestOutcome(metrics)
+    return outcome
 
 
 _STREAM_DONE = object()

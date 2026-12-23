@@ -133,9 +133,10 @@ for speculation by name that cannot run raises `SpeculationRefused`, whose
 The engine, the queue and speculation routing raise typed exceptions that say
 what happened, such as `GenerationQueueRefused` or `MemoryAdmissionRefused`.
 Only `error_payloads._failure_http_error` turns one into a status code, so a
-new failure type is mapped there and every endpoint answers it alike. A request
-is counted once, where it ends: `generate_with_request_control` for buffered
-generation, `report_stream_failure` for streams.
+new failure type is mapped there and every endpoint answers it alike. A
+request has one `_RequestOutcome` (`request_control.py`). It notes when the
+answer is complete, but counts the request only when the response ends, fails or
+is dropped by the client. Record outcomes through it, not in the metrics.
 
 `hipengine/server/api.py` holds `create_app` and nothing else. The other server
 modules are layered below it without import cycles, and each name is imported

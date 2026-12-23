@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -22,6 +23,9 @@ from hipengine.generation import (
     GenerationCancelled,
     GenerationDeadlineExceeded,
     GenerationExecutionFailed,
+    GenerationOutput,
+    GenerationStreamChunk,
+    GenerationTelemetry,
 )
 from hipengine.llm import ResidentPreparationError
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused, price_memory_admission
@@ -116,11 +120,13 @@ def _body(endpoint: str) -> tuple[str, dict[str, Any]]:
     return "/v1/chat/completions", {**body, "messages": [{"role": "user", "content": content}]}
 
 
-def _ask(app: Any, endpoint: str) -> tuple[dict[str, Any], int | None, Mapping[str, str]]:
+def _ask(app: Any, endpoint: str, **fields: Any) -> tuple[dict[str, Any], int | None, Mapping[str, str]]:
     """The one error a request ends with, its HTTP status if any, and headers."""
 
     path, body = _body(endpoint)
-    response = TestClient(app, raise_server_exceptions=False).post(path, json=body)
+    response = TestClient(app, raise_server_exceptions=False).post(
+        path, json={**body, **fields}
+    )
     if not body["stream"]:
         return response.json()["error"], response.status_code, response.headers
     events = [
@@ -267,3 +273,140 @@ def test_a_timed_out_request_is_not_also_counted_as_completed() -> None:
     counts = app.state.hipengine_server_metrics
     assert (counts.request_total, counts.request_failed_total) == (1, 1)
     assert counts.request_completed_total == 0
+
+
+# Endpoint, request fields, and the formatting step that fails after generation.
+AFTER_GENERATION = {
+    "completion": ("completion", {}, "_apply_stop"),
+    "completion_stream": ("completion_stream", {}, "_apply_stop"),
+    # Echo is generated in full, then replayed as a stream.
+    "completion_buffered_stream": ("completion_stream", {"echo": True}, "_completion_stream"),
+    "chat": ("chat", {}, "_chat_finish_details_payload"),
+    "chat_stream": ("chat_stream", {}, "_chat_finish_details_payload"),
+    "chat_stream_many": ("chat_stream_many", {}, "_chat_finish_details_payload"),
+    "chat_stream_many_live": ("chat_stream_many", {}, "_chat_finish_details_payload"),
+}
+
+
+class AnsweringLLM(FakeLLM):
+    def stream_many_detailed(self, prompts, sampling_params):
+        for index, prompt in enumerate(prompts):
+            yield GenerationStreamChunk(
+                text=str(prompt),
+                telemetry=GenerationTelemetry.from_decode_counts(
+                    prompt_tokens=1, generated_tokens=1, row_index=index, phase="answer",
+                    sampler_mode="greedy_fast", execution_path="test",
+                ),
+            )
+
+
+def _answering_app(name: str) -> Any:
+    engine = AnsweringLLM()
+    engine.supports_stream_many = name.endswith("_live")
+    return create_app(
+        ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False),
+        llm=engine,
+    )
+
+
+def _counts(app: Any) -> tuple[int, int, int, int]:
+    counts = app.state.hipengine_server_metrics
+    return (
+        counts.request_total, counts.request_completed_total,
+        counts.request_failed_total, counts.request_cancelled_total,
+    )
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("name", AFTER_GENERATION)
+def test_a_request_is_counted_once_when_its_response_ends(
+    monkeypatch: pytest.MonkeyPatch, name: str, fails: bool,
+) -> None:
+    from hipengine.server import api
+
+    endpoint, fields, step = AFTER_GENERATION[name]
+    app = _answering_app(name)
+    if fails:
+        def broken(*_: Any, **__: Any) -> Any:
+            raise ValueError("formatting bug")
+
+        monkeypatch.setattr(api, step, broken)
+        error, status, _ = _ask(app, endpoint, **fields)
+        assert status in (None, 500)
+        assert error["hipengine"]["status_code"] == 500
+        assert error["code"] == ("internal_error" if status else "generation_failed")
+    else:
+        path, body = _body(endpoint)
+        response = TestClient(app).post(path, json={**body, **fields})
+        assert response.status_code == 200 and '"error"' not in response.text
+    assert _counts(app) == ((1, 0, 1, 0) if fails else (1, 1, 0, 0))
+
+
+@pytest.mark.parametrize("stream,reply,code", [
+    (False, '<tool_call>{"name":"other","arguments":{}}</tool_call>', "invalid_tool_call"),
+    (True, "no tool", "tool_required_not_satisfied"),
+])
+def test_a_rejected_tool_answer_counts_as_one_failure(stream: bool, reply: str, code: str) -> None:
+    class ReplyLLM(FakeLLM):
+        def generate_detailed(self, prompts, sampling_params):
+            return [GenerationOutput(text=reply) for _ in prompts]
+
+        def stream(self, prompt, sampling_params):
+            yield reply
+
+    app = create_app(
+        ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+        ),
+        llm=ReplyLLM(),
+    )
+    error, status, _ = _ask(
+        app, "chat_stream" if stream else "chat", tool_choice="required",
+        invalid_tool_call_error_mode="hard_error",
+        tools=[{"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}],
+    )
+    assert status in (None, 400) and error["code"] == code
+    assert _counts(app) == (1, 0, 1, 0)
+
+
+@pytest.mark.parametrize("name", [name for name in AFTER_GENERATION if "stream" in name])
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_dropped_stream_is_completed_only_once_its_answer_is(name: str, answered: bool) -> None:
+    """A client may hang up on the finish reason; it still got the whole answer."""
+
+    if name in {"completion_buffered_stream", "chat_stream_many"} and not answered:
+        pytest.skip("nothing is sent before the answer is complete")
+    endpoint, fields, _ = AFTER_GENERATION[name]
+    app = _answering_app(name)
+    path, body = _body(endpoint)
+    payload = json.dumps({**body, **fields}).encode()
+
+    async def run() -> None:
+        dropped = asyncio.Event()
+        sent_body = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await dropped.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            text = message.get("body", b"").decode()
+            finished = '"finish_reason":"' in text.replace(" ", "")
+            if text and (finished if answered else True):
+                dropped.set()
+                await asyncio.sleep(5)
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "path": path, "raw_path": path.encode(), "query_string": b"", "scheme": "http",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("test", 1), "server": ("test", 80),
+        }
+        await asyncio.wait_for(app(scope, receive, send), 4)
+
+    asyncio.run(run())
+    assert _counts(app) == ((1, 1, 0, 0) if answered else (1, 0, 1, 1))
