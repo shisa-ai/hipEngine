@@ -17,6 +17,7 @@ from hipengine.runtime.qwen35_gguf_graph_lifetime import (
     graph_lifetime_of,
 )
 from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 
 def _buffer(ptr: int):
@@ -148,44 +149,6 @@ def test_packed_decode_graph_final_layout_keeps_inactive_lanes_inert() -> None:
     assert layout.active_mask.tolist() == [True, False, True, False, False, True, False, True]
     assert layout.block_table[1].tolist() == [-1, -1, -1, -1]
     assert layout.block_table[6].tolist() == [-1, -1, -1, -1]
-
-
-def test_packed_graph_capture_preserves_pre_capture_state_ownership() -> None:
-    sessions = (object(), None, object())
-    positions = (18, -1, 22)
-    layout = object()
-    owner = SimpleNamespace(
-        _packed_decode_sessions=(),
-        _packed_decode_last_layout=None,
-        _packed_decode_state_dirty=True,
-        _packed_decode_session_ids=(),
-        _packed_decode_positions=(),
-    )
-
-    packed_graph._bind_packed_decode_graph_capture_state(
-        owner,
-        sessions=sessions,
-        layout=layout,
-        positions=positions,
-        state_was_dirty=False,
-    )
-
-    assert owner._packed_decode_sessions == sessions
-    assert owner._packed_decode_last_layout is layout
-    # Importing state for capture does not execute a token transition.  A graph
-    # invalidated before its first replay therefore has nothing to scatter.
-    assert owner._packed_decode_state_dirty is False
-    assert owner._packed_decode_session_ids == (id(sessions[0]), 0, id(sessions[2]))
-    assert owner._packed_decode_positions == positions
-
-    packed_graph._bind_packed_decode_graph_capture_state(
-        owner,
-        sessions=sessions,
-        layout=layout,
-        positions=positions,
-        state_was_dirty=True,
-    )
-    assert owner._packed_decode_state_dirty is True
 
 
 def test_packed_graph_kernel_resolution_tracks_native_width(monkeypatch) -> None:
@@ -386,12 +349,10 @@ def test_packed_decode_graph_replays_and_closes_registered_submission(monkeypatc
     owner = SimpleNamespace(
         runtime=runtime,
         _graph_lifetime=Qwen35GGUFGraphLifetime(),
-        _packed_decode_session_ids=(),
-        _packed_decode_positions=(),
-        _packed_decode_last_layout=None,
-        _packed_decode_state_dirty=False,
+        _packed_slots=PackedSlots(),
         last_packed_execution_manifest=None,
     )
+    owner._packed_slots.hold(sessions, (5, 5), linear_current=True)
     graph = Qwen35GGUFPackedDecodeGraph(
         owner=owner,
         sessions=sessions,
@@ -432,6 +393,16 @@ def test_packed_decode_graph_replays_and_closes_registered_submission(monkeypatc
     monkeypatch.setattr(packed_graph, "_final_transition_layout", lambda _graph: "layout")
 
     graph.replay(1)
+
+    assert owner._packed_slots == PackedSlots(
+        sessions=sessions, kv_rows=(6, 6), linear_current=True, deferred_layout="layout",
+    )
+    # A verification that took the slots over leaves nothing to replay from.
+    for session in sessions:
+        session.position = 6
+    owner._packed_slots.hold(sessions, (6, 6), linear_current=False)
+    with pytest.raises(RuntimeError, match="reused by other work"):
+        graph.replay(1)
 
     assert calls[:2] == [("submission_launch", 0xB0), ("stream_synchronize", 0xB0)]
     assert ("submission_provenance",) not in calls

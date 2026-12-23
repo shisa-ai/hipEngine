@@ -27,8 +27,7 @@ def flush_packed_decode_owners_if_chunk_changed(chunk: Sequence[Any]) -> None:
     owner = chunk[0].packed_decode_owner
     sessions = tuple(slot.session for slot in chunk)
     if owner is not None and all(slot.packed_decode_owner is owner for slot in chunk):
-        owner_sessions = tuple(getattr(owner, "_packed_decode_sessions", ()))
-        owner_dirty = bool(getattr(owner, "_packed_decode_state_dirty", False))
-        if owner_dirty and owner_sessions == sessions:
+        continues = getattr(owner, "packed_decode_continues", None)
+        if callable(continues) and continues(sessions):
             return
     flush_packed_decode_owners(chunk)

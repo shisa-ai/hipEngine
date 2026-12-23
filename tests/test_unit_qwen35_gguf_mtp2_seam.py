@@ -2845,7 +2845,6 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
     owner.runner = SimpleNamespace(weights=weights, hidden_size=2)
     owner.runtime = runtime
     owner._verify_hidden_seed_buf = Buffer(0x1000, 6 * 8)
-    owner._packed_verify_max_written_positions = (0, 0)
     owner._verify_linear_state_row_pair = lambda layer_id: (
         Buffer(0x2000, 6 * 16),
         Buffer(0x3000, 6 * 32),
@@ -2938,7 +2937,6 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
             config=SimpleNamespace(layer_types=(runner_mod.FULL_ATTENTION,))
         )
     )
-    owner._packed_verify_max_written_positions = (0, 0)
     owner.runtime = SimpleNamespace()
     owner._copy_session_packed_kv_segments = (
         lambda session, packed_state, slot_index, layer_id, **kwargs: calls.append(

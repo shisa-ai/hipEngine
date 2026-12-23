@@ -182,17 +182,15 @@ def test_gguf_resident_reset_invalidates_packed_state_metadata(monkeypatch) -> N
     session._last_pre_output_norm_hidden = np.ones((1,), dtype=np.float32)
     session._last_layer_output_hidden = {3: np.ones((1,), dtype=np.float32)}
     session._verify_hidden_seed_rows_populated = 2
-    session._packed_verify_session_ids = (11, 22)
-    session._packed_verify_max_written_positions = (4, 4)
-    session._packed_decode_sessions = (object(),)
-    session._packed_decode_last_layout = object()
-    session._packed_decode_state_dirty = True
-    session._packed_decode_session_ids = (33,)
-    session._packed_decode_positions = (5,)
+    neighbour = object()
+    session._packed_slots.hold(
+        (neighbour, session), (5, 17), linear_current=True, deferred_layout=object()
+    )
     flush_calls: list[int] = []
 
     def fake_flush(self, *, stream: int = 0):
         flush_calls.append(int(stream))
+        self._packed_slots.deferred_layout = None
         return True
 
     session.flush_packed_decode_state = MethodType(fake_flush, session)
@@ -211,13 +209,9 @@ def test_gguf_resident_reset_invalidates_packed_state_metadata(monkeypatch) -> N
     assert session._last_pre_output_norm_hidden is None
     assert session._last_layer_output_hidden == {}
     assert session._verify_hidden_seed_rows_populated == 0
-    assert session._packed_verify_session_ids == ()
-    assert session._packed_verify_max_written_positions == ()
-    assert session._packed_decode_sessions == ()
-    assert session._packed_decode_last_layout is None
-    assert session._packed_decode_state_dirty is False
-    assert session._packed_decode_session_ids == ()
-    assert session._packed_decode_positions == ()
+    # The neighbour's flushed rows stay usable; this session's do not.
+    assert session._packed_slots.rows_held(0, neighbour) == 5
+    assert session._packed_slots.rows_held(1, session) == 0
 
 
 def test_gguf_resident_reset_flushes_packed_state_before_clearing_slot(monkeypatch) -> None:
@@ -238,7 +232,7 @@ def test_gguf_resident_reset_flushes_packed_state_before_clearing_slot(monkeypat
     session._reset_current_slot_only = True
     session.runtime = SimpleNamespace(name="runtime")
     session._position = 17
-    session._packed_decode_state_dirty = True
+    session._packed_slots.deferred_layout = object()
 
     def fake_flush(self, *, stream: int = 0):
         events.append("flush")
@@ -273,7 +267,7 @@ def test_gguf_resident_reset_leaves_slot_intact_when_packed_flush_fails(monkeypa
     session._reset_current_slot_only = True
     session.runtime = SimpleNamespace(name="runtime")
     session._position = 17
-    session._packed_decode_state_dirty = True
+    session._packed_slots.deferred_layout = object()
 
     def fake_flush(self, *, stream: int = 0):
         raise RuntimeError("flush failed")
@@ -399,8 +393,6 @@ def test_gguf_packed_verify_initial_state_uses_fused_pair_copy_when_enabled() ->
     owner.runner = SimpleNamespace(
         weights=SimpleNamespace(config=SimpleNamespace(layer_types=(LINEAR_ATTENTION,)))
     )
-    owner._packed_verify_session_ids = ()
-    owner._packed_verify_max_written_positions = ()
     fused_calls = []
     owner._fused_packed_verify_initial_state_transfer_enabled = MethodType(
         lambda self: True, owner
@@ -671,18 +663,10 @@ def test_gguf_single_slot_state_import_uses_strict_unfused_copy() -> None:
 def test_gguf_resident_discards_terminal_packed_decode_state_without_scatter() -> None:
     session = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
     session.use_iq_dense_mmq = False
-    session._packed_decode_sessions = (object(),)
-    session._packed_decode_last_layout = object()
-    session._packed_decode_state_dirty = True
-    session._packed_decode_session_ids = (33,)
-    session._packed_decode_positions = (5,)
+    session._packed_slots.hold((object(),), (5,), linear_current=True, deferred_layout=object())
 
     assert session.discard_packed_decode_state() is True
-    assert session._packed_decode_sessions == ()
-    assert session._packed_decode_last_layout is None
-    assert session._packed_decode_state_dirty is False
-    assert session._packed_decode_session_ids == ()
-    assert session._packed_decode_positions == ()
+    assert session._packed_slots == gguf_runner.PackedSlots()
     assert session.discard_packed_decode_state() is False
 
 
@@ -707,18 +691,12 @@ def test_gguf_resident_release_idle_packed_workspace_requires_safe_lifecycle(
     session._packed_verify_state = SimpleNamespace(
         buffers=(DeviceBuffer(ptr=0x4000, nbytes=40),)
     )
-    session._packed_verify_session_ids = (11, 22)
-    session._packed_verify_max_written_positions = (4, 4)
-    session._packed_decode_sessions = (object(),)
-    session._packed_decode_last_layout = object()
-    session._packed_decode_state_dirty = True
-    session._packed_decode_session_ids = (33,)
-    session._packed_decode_positions = (5,)
+    session._packed_slots.hold((object(),), (5,), linear_current=True, deferred_layout=object())
 
     with pytest.raises(RuntimeError, match="unflushed packed state"):
         session.release_idle_packed_workspace()
 
-    session._packed_decode_state_dirty = False
+    session._packed_slots.deferred_layout = None
     live_graph = SimpleNamespace(closed=False)
     session._graph_lifetime().register(live_graph)
     with pytest.raises(RuntimeError, match="live graph"):
@@ -730,13 +708,7 @@ def test_gguf_resident_release_idle_packed_workspace_requires_safe_lifecycle(
     assert session._packed_ar_attention_workspace is None
     assert session._packed_verify_scratch is None
     assert session._packed_verify_state is None
-    assert session._packed_verify_session_ids == ()
-    assert session._packed_verify_max_written_positions == ()
-    assert session._packed_decode_sessions == ()
-    assert session._packed_decode_last_layout is None
-    assert session._packed_decode_state_dirty is False
-    assert session._packed_decode_session_ids == ()
-    assert session._packed_decode_positions == ()
+    assert session._packed_slots == gguf_runner.PackedSlots()
 
 
 def test_gguf_packed_verify_layout_maps_rows_and_slot_state() -> None:
@@ -1453,12 +1425,12 @@ def test_gguf_packed_workspace_resize_scatters_deferred_decode_state_first(
         max_positions=1024,
         gdn_segment_capacity=1,
     )
-    owner._packed_decode_state_dirty = True
+    owner._packed_slots.deferred_layout = object()
     events: list[tuple[object, ...]] = []
 
     def fake_flush(self, *, stream=0):
         events.append(("flush", int(stream)))
-        self._packed_decode_state_dirty = False
+        self._packed_slots.deferred_layout = None
         return True
 
     def fake_free(self, *, runtime):
@@ -2390,17 +2362,17 @@ def test_gguf_deferred_packed_state_scatter_follows_noncontiguous_device_pages(
     owner.runtime = runtime
     runtime.device_synchronize = lambda: None
     owner._packed_verify_state = packed_state
-    owner._packed_decode_sessions = (session,)
-    owner._packed_decode_last_layout = _build_gguf_packed_verify_layout(
+    deferred_layout = _build_gguf_packed_verify_layout(
         (_GGUFPackedVerifySlotBlock(input_token_ids=(13,), start_position=258),),
         block_size=256,
     )
-    session.position = 259
+    session._position = 259
+    owner._packed_slots.hold((session,), (259,), linear_current=True)
     for reused, refs in (((8,), 1), ((), 2)):
         runtime.copies.clear()
         session._device_kv_allocation.reused_block_ids = reused
         session._device_kv_pool = SimpleNamespace(refcount={8: refs, 10: 1}.__getitem__)
-        owner._packed_decode_state_dirty = True
+        owner._packed_slots.deferred_layout = deferred_layout
         assert owner.flush_packed_decode_state()
         assert runtime.copies == [
             (key.ptr + 512 * row_nbytes, packed_key.ptr + 256 * row_nbytes, 3 * row_nbytes),
@@ -2409,11 +2381,11 @@ def test_gguf_deferred_packed_state_scatter_follows_noncontiguous_device_pages(
         assert session._position == 259
 
     runtime.copies.clear()
-    owner._packed_decode_state_dirty = True
+    owner._packed_slots.deferred_layout = deferred_layout
     session._device_kv_pool = SimpleNamespace(refcount={8: 2, 10: 2}.__getitem__)
     with pytest.raises(RuntimeError, match="overlaps a shared page"):
         owner.flush_packed_decode_state()
-    assert not runtime.copies and owner._packed_decode_state_dirty
+    assert not runtime.copies and owner._packed_slots.deferred
 
 
 def test_hip_event_stage_recorder_accumulates_aliases_and_closes() -> None:

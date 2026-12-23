@@ -570,7 +570,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     packed_trajectory.append(list(packed_tokens))
                     reference_trajectory.append(list(reference_tokens))
                 dirty_before_flush = all(
-                    bool(group_owner._packed_decode_state_dirty)
+                    bool(group_owner.has_deferred_packed_decode_state)
                     for group_owner in group_owners
                 )
                 flush_results = [
@@ -672,7 +672,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         packed_trajectory.append(list(packed_tokens))
                         reference_trajectory.append(list(reference_tokens))
                     dirty_before_flush = all(
-                        bool(group_owner._packed_decode_state_dirty)
+                        bool(group_owner.has_deferred_packed_decode_state)
                         for group_owner in group_owners
                     )
                     flush_results = [
@@ -721,7 +721,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                             else None
                         )
                         dirty_before_flush = dirty_before_flush or bool(
-                            group_owner._packed_decode_state_dirty
+                            group_owner.has_deferred_packed_decode_state
                         )
                         flushed = bool(graph.flush_packed_state()) or flushed
                         graph_manifests.append(
@@ -750,7 +750,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         if eager_execution_manifest is None:
                             eager_execution_manifest = retained_manifest
                     dirty_before_flush = dirty_before_flush or bool(
-                        group_owner._packed_decode_state_dirty
+                        group_owner.has_deferred_packed_decode_state
                     )
                     flushed = bool(group_owner.flush_packed_decode_state()) or flushed
                 for index in live_indices:

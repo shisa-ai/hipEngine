@@ -430,7 +430,7 @@ def test_resident_slot_view_shares_owner_but_resets_slot_local_bookkeeping() -> 
     # owning a private allocation (serving-load stability contract).
     assert view._packed_verify_state is session._packed_verify_state
     assert view._packed_verify_scratch is session._packed_verify_scratch
-    assert view._packed_decode_state_dirty is session._packed_decode_state_dirty
+    assert view._packed_slots is session._packed_slots
     assert view._resident_batch_owner is session
     assert view._resident_slot_index == 2
 
@@ -582,7 +582,7 @@ def test_gguf_prefix_state_clone_copies_exact_current_hybrid_boundary(monkeypatc
         session.kv_storage_layout = "uniform"
         session._device_kv_allocation = allocation
         session._device_kv_pool = object()
-        session._packed_decode_state_dirty = False
+        session._packed_slots.deferred_layout = None
         session._runtime_state_library = object()
         session._position = 0
         session._hidden_seed_fp32_populated = True
@@ -684,12 +684,7 @@ def test_gguf_current_state_clone_copies_private_kv_at_arbitrary_boundary(
             backing=object(),
         )
         session._device_kv_pool = object()
-        session._packed_decode_state_dirty = False
-        session._packed_decode_sessions = ()
-        session._packed_decode_session_ids = ()
-        session._packed_decode_positions = ()
-        session._packed_verify_session_ids = ()
-        session._packed_verify_max_written_positions = ()
+        session._packed_slots.deferred_layout = None
         session._runtime_state_library = object()
         session._position = 0
         session._hidden_seed_fp32_populated = True
@@ -751,7 +746,7 @@ def test_gguf_prefix_state_snapshot_outlives_source_session_and_restores_boundar
         session.kv_storage_layout = "uniform"
         session._device_kv_allocation = allocation
         session._device_kv_pool = object()
-        session._packed_decode_state_dirty = False
+        session._packed_slots.deferred_layout = None
         session._runtime_state_library = object()
         session._position = 0
         session._hidden_seed_fp32_populated = True
@@ -846,7 +841,7 @@ def test_prefix_snapshot_replay_restore_accepts_original_owner_allocation(
         session.kv_storage_layout = "uniform"
         session._device_kv_allocation = allocation
         session._device_kv_pool = object()
-        session._packed_decode_state_dirty = False
+        session._packed_slots.deferred_layout = None
         session._runtime_state_library = object()
         session._position = 0
         session._hidden_seed_fp32_populated = True
@@ -956,7 +951,7 @@ def test_prefix_snapshot_clone_accepts_a_rebuilt_vmm_backing(monkeypatch) -> Non
         session.kv_storage_layout = "uniform"
         session._device_kv_allocation = allocation
         session._device_kv_pool = object()
-        session._packed_decode_state_dirty = False
+        session._packed_slots.deferred_layout = None
         session._runtime_state_library = object()
         session._position = 0
         session._hidden_seed_fp32_populated = True

@@ -31,6 +31,7 @@ from hipengine.generation.sampling import SampleResult, SamplingMode, ToolCallCo
 from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 
 class _FakeTokenizer:
@@ -2136,8 +2137,7 @@ def test_gguf_submit_poll_sampled_rows_use_packed_model_ticks(monkeypatch) -> No
             self.runner = kwargs["shared_runner"]
             self._graph_lifetime = Qwen35GGUFGraphLifetime()
             self.position = 0
-            self._packed_decode_state_dirty = False
-            self._packed_decode_sessions = ()
+            self.packed_slots = PackedSlots()
 
         @staticmethod
         def _logits(primary: int, secondary: int) -> np.ndarray:
@@ -2194,18 +2194,25 @@ def test_gguf_submit_poll_sampled_rows_use_packed_model_ticks(monkeypatch) -> No
                         logits=(self._logits(primary, primary + 1) if return_logits else None),
                     )
                 )
-            self._packed_decode_state_dirty = True
-            self._packed_decode_sessions = tuple(sessions)
+            self.packed_slots.hold(
+                sessions, (0,) * len(sessions), linear_current=True, deferred_layout=object()
+            )
             return results
 
+        @property
+        def has_deferred_packed_decode_state(self):
+            return self.packed_slots.deferred
+
+        def packed_decode_continues(self, sessions):
+            return self.packed_slots.deferred and self.packed_slots.holds(sessions)
+
         def discard_packed_decode_state(self):
-            was_dirty = self._packed_decode_state_dirty
-            self._packed_decode_sessions = ()
-            self._packed_decode_state_dirty = False
+            was_dirty = self.packed_slots.deferred
+            self.packed_slots.forget()
             return was_dirty
 
         def flush_packed_decode_state(self):
-            self._packed_decode_state_dirty = False
+            self.packed_slots.deferred_layout = None
             return True
 
         def close(self):
@@ -2397,8 +2404,7 @@ def test_gguf_submit_poll_stochastic_rows_use_batched_native_sampler_without_log
             self.runner = kwargs["shared_runner"]
             self._graph_lifetime = Qwen35GGUFGraphLifetime()
             self.position = 0
-            self._packed_decode_state_dirty = False
-            self._packed_decode_sessions = ()
+            self.packed_slots = PackedSlots()
 
         def reset(self):
             self.position = 0
@@ -2433,8 +2439,9 @@ def test_gguf_submit_poll_stochastic_rows_use_batched_native_sampler_without_log
             )
             for session in sessions:
                 session.position += 1
-            self._packed_decode_state_dirty = True
-            self._packed_decode_sessions = tuple(sessions)
+            self.packed_slots.hold(
+                sessions, (0,) * len(sessions), linear_current=True, deferred_layout=object()
+            )
             return [SimpleNamespace(token_id=1, logits=None) for _ in sessions]
 
         @staticmethod
@@ -2484,14 +2491,20 @@ def test_gguf_submit_poll_stochastic_rows_use_batched_native_sampler_without_log
                 "did not use the batch sampler"
             )
 
+        @property
+        def has_deferred_packed_decode_state(self):
+            return self.packed_slots.deferred
+
+        def packed_decode_continues(self, sessions):
+            return self.packed_slots.deferred and self.packed_slots.holds(sessions)
+
         def discard_packed_decode_state(self):
-            was_dirty = self._packed_decode_state_dirty
-            self._packed_decode_sessions = ()
-            self._packed_decode_state_dirty = False
+            was_dirty = self.packed_slots.deferred
+            self.packed_slots.forget()
             return was_dirty
 
         def flush_packed_decode_state(self):
-            self._packed_decode_state_dirty = False
+            self.packed_slots.deferred_layout = None
             return True
 
         def close(self):
@@ -2945,8 +2958,7 @@ def test_gguf_submit_poll_runner_owns_and_reuses_resident_sessions(monkeypatch) 
             self.runner = kwargs["shared_runner"]
             self._graph_lifetime = Qwen35GGUFGraphLifetime()
             self.position = 0
-            self._packed_decode_state_dirty = False
-            self._packed_decode_sessions = ()
+            self.packed_slots = PackedSlots()
             calls.append(("session_init", self.slot_id, kwargs.get("max_sequence_length")))
 
         def reset(self):
@@ -3026,19 +3038,26 @@ def test_gguf_submit_poll_runner_owns_and_reuses_resident_sessions(monkeypatch) 
             )
             for session in sessions:
                 session.position += 1
-            self._packed_decode_state_dirty = True
-            self._packed_decode_sessions = tuple(sessions)
+            self.packed_slots.hold(
+                sessions, (0,) * len(sessions), linear_current=True, deferred_layout=object()
+            )
             return [SimpleNamespace(token_id=int(token) + 1) for token in token_ids]
 
+        @property
+        def has_deferred_packed_decode_state(self):
+            return self.packed_slots.deferred
+
+        def packed_decode_continues(self, sessions):
+            return self.packed_slots.deferred and self.packed_slots.holds(sessions)
+
         def discard_packed_decode_state(self):
-            was_dirty = self._packed_decode_state_dirty
-            self._packed_decode_sessions = ()
-            self._packed_decode_state_dirty = False
+            was_dirty = self.packed_slots.deferred
+            self.packed_slots.forget()
             return was_dirty
 
         def flush_packed_decode_state(self):
             calls.append(("flush", self.slot_id))
-            self._packed_decode_state_dirty = False
+            self.packed_slots.deferred_layout = None
             return True
 
         def close(self):
@@ -3954,13 +3973,20 @@ def test_gguf_resident_runner_waits_for_stable_membership_before_graph_capture()
     )
     pending = SimpleNamespace(native_greedy=True, native_sampled=False, slot=None)
     runner._rows = {
-        1: SimpleNamespace(native_greedy=True, native_sampled=False, slot=object()),
+        1: SimpleNamespace(
+            native_greedy=True, native_sampled=False, slot=SimpleNamespace(done=False)
+        ),
         2: pending,
     }
+    first = runner._rows[1]
 
-    assert runner._packed_graph_capture_membership_stable() is False
-    pending.slot = object()
-    assert runner._packed_graph_capture_membership_stable() is True
+    assert runner._packed_graph_capture_membership_stable([first, pending]) is False
+    pending.slot = SimpleNamespace(done=False)
+    assert runner._packed_graph_capture_membership_stable([first, pending]) is True
+    # Another decoding request would take the packed slots at every step.
+    assert runner._packed_graph_capture_membership_stable([first]) is False
+    pending.slot.done = True
+    assert runner._packed_graph_capture_membership_stable([first]) is True
 
 
 @pytest.mark.parametrize(

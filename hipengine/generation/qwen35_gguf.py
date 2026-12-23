@@ -13285,13 +13285,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if d2_metadata is not None:
             self._last_physical_group_plan["d2"] = d2_metadata
 
-    def _packed_graph_capture_membership_stable(self) -> bool:
-        """Require every registered native row to finish prefill before capture."""
+    def _packed_graph_capture_membership_stable(
+        self, group: Sequence[_GGUFResidentLoopRow]
+    ) -> bool:
+        """Capture only for a group that will keep the packed slots to itself.
 
+        Every native row has finished prefill, and no other request is still
+        decoding: its steps would take the slots over and close the graph.
+        """
+
+        members = {id(row) for row in group}
         return all(
-            row.slot is not None
+            row.slot is not None and (id(row) in members or row.slot.done)
             for row in self._rows.values()
-            if row.native_greedy and not row.native_sampled
+            if row.slot is not None or (row.native_greedy and not row.native_sampled)
         )
 
     def _step_native_rows_compact(
@@ -13422,26 +13429,14 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         for slot, index in zip(concrete, active_indices, strict=True):
             expected_sessions[index] = slot.session
         expected_session_tuple = tuple(expected_sessions)
-        owner_sessions = tuple(
-            getattr(execution_owner, "_packed_decode_sessions", ())
-        )
         if (
-            bool(getattr(execution_owner, "_packed_decode_state_dirty", False))
-            and owner_sessions != expected_session_tuple
+            getattr(execution_owner, "has_deferred_packed_decode_state", False)
+            and not execution_owner.packed_decode_continues(expected_session_tuple)
+            and not execution_owner.flush_packed_decode_state()
         ):
-            flush_owner = getattr(execution_owner, "flush_packed_decode_state", None)
-            if not callable(flush_owner) or not bool(flush_owner()):
-                raise RuntimeError(
-                    "GGUF shared packed owner could not flush a changed session"
-                    " tuple (dirty="
-                    f"{bool(getattr(execution_owner, '_packed_decode_state_dirty', False))}"
-                    ", state="
-                    f"{getattr(execution_owner, '_packed_verify_state', None) is not None}"
-                    ", layout="
-                    f"{getattr(execution_owner, '_packed_decode_last_layout', None) is not None}"
-                    f", recorded_sessions={len(owner_sessions)}"
-                    f", expected_sessions={len(expected_session_tuple)})"
-                )
+            raise RuntimeError(
+                "GGUF shared packed owner could not flush another group's decode state"
+            )
         graphs = {
             id(graph): graph
             for slot in concrete
@@ -13469,7 +13464,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         row.native_greedy and not row.native_sampled
                         for row in rows
                     )
-                    and self._packed_graph_capture_membership_stable()
+                    and self._packed_graph_capture_membership_stable(rows)
                     and not any(
                         bool(
                             getattr(
@@ -13673,9 +13668,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         fallback_reason: str = "packed_decode_unavailable",
     ) -> None:
         resident_owner = getattr(self, "_resident_batch_owner", None)
-        if bool(getattr(resident_owner, "_packed_decode_state_dirty", False)):
-            flush_owner = getattr(resident_owner, "flush_packed_decode_state", None)
-            if not callable(flush_owner) or not bool(flush_owner()):
+        if getattr(resident_owner, "has_deferred_packed_decode_state", False):
+            if not resident_owner.flush_packed_decode_state():
                 raise RuntimeError(
                     "GGUF shared packed owner could not flush before serial decode"
                 )

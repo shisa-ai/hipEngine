@@ -5671,6 +5671,7 @@ class Qwen35GGUFMTP2Adapter:
                 ):
                     next_position = int(summary_position) + 1
                     target._position = next_position
+                    owner.record_packed_commit(target, next_position)
                     target.scratch.position_host[0] = next_position
                     target.scratch.context_host[0] = next_position + 1
                 accept = AcceptResult(

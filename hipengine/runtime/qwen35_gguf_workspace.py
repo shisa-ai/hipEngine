@@ -1,7 +1,7 @@
 """Shared packed storage lifetime, independent of scheduling and session views."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 
@@ -52,20 +52,99 @@ class StandalonePackedBackingLease:
 
 
 @dataclass
+class PackedSlots:
+    """What each packed slot holds, and whether a newer copy waits there.
+
+    Prefill, decode, verification and graph replay reuse the same slots, so they
+    share this one record. A row is listed only once its session has committed
+    it: a rejected or failed speculative row is imported again.
+    """
+
+    sessions: tuple = ()
+    # Leading KV rows of each slot that equal its session's committed rows.
+    kv_rows: tuple[int, ...] = ()
+    # The packed Conv/GDN states equal the sessions' states at ``kv_rows``.
+    # False when the last pass read and wrote the sessions' own state instead.
+    linear_current: bool = False
+    # Layout of a decode whose packed results the sessions do not have yet.
+    deferred_layout: object | None = None
+
+    @property
+    def deferred(self) -> bool:
+        return self.deferred_layout is not None
+
+    def forget(self) -> None:
+        self.sessions = ()
+        self.kv_rows = ()
+        self.linear_current = False
+        self.deferred_layout = None
+
+    def hold(
+        self, sessions, kv_rows, *, linear_current: bool, deferred_layout: object | None = None,
+    ) -> None:
+        self.sessions = tuple(sessions)
+        self.kv_rows = tuple(int(rows) for rows in kv_rows)
+        if len(self.kv_rows) != len(self.sessions):
+            raise ValueError("packed slots need one KV row count per session")
+        self.linear_current = bool(linear_current)
+        self.deferred_layout = deferred_layout
+
+    def holds(self, sessions) -> bool:
+        """The slots belong to exactly these sessions, in this order."""
+
+        wanted = tuple(sessions)
+        return len(wanted) == len(self.sessions) and all(
+            held is session for held, session in zip(self.sessions, wanted, strict=True)
+        )
+
+    def rows_held(self, slot: int, session: object) -> int:
+        if slot < len(self.sessions) and self.sessions[slot] is session:
+            return self.kv_rows[slot]
+        return 0
+
+    def linear_held(self, slot: int, session: object, position: int) -> bool:
+        """The packed Conv/GDN state is this session's state at ``position``."""
+
+        return (
+            self.linear_current
+            and slot < len(self.sessions)
+            and self.sessions[slot] is session
+            and self.kv_rows[slot] == position
+        )
+
+    def commit(self, session: object, position: int) -> None:
+        """Rows below ``position`` were accepted from the slot of ``session``."""
+
+        self.kv_rows = tuple(
+            int(position) if held is session else rows
+            for held, rows in zip(self.sessions, self.kv_rows, strict=True)
+        )
+
+    def rewind(self, session: object, position: int) -> None:
+        """``session`` continues from ``position``, maybe with other tokens."""
+
+        if any(
+            held is session and rows > position
+            for held, rows in zip(self.sessions, self.kv_rows, strict=True)
+        ):
+            if self.deferred:
+                raise RuntimeError("cannot rewind a session with deferred packed decode state")
+            self.release(session)
+
+    def release(self, session: object) -> None:
+        """``session`` was reset or replaced; its slot matches nobody."""
+
+        self.sessions = tuple(None if held is session else held for held in self.sessions)
+
+
+@dataclass
 class PackedWorkspaceOwner:
     """One buffer/charge owner shared by the batch session and its slot views."""
 
     verify_state: object | None = None
     verify_scratch: object | None = None
     ar_attention_workspace: object | None = None
-    verify_session_ids: tuple[int, ...] = ()
-    verify_max_written_positions: tuple[int, ...] = ()
-    decode_sessions: tuple = ()
-    decode_last_layout: object | None = None
-    decode_state_dirty: bool = False
-    decode_session_ids: tuple[int, ...] = ()
-    decode_positions: tuple[int, ...] = ()
-    decode_direct_linear_state: bool = False
+    slots: PackedSlots = field(default_factory=PackedSlots)
 
     def nbytes(self) -> int:
         seen: set[int] = set()
@@ -128,10 +207,4 @@ class PackedWorkspaceOwner:
             if growth_key is not None:
                 growth_pool.release_workspace(growth_key)
         self.verify_state = None
-        self.verify_session_ids = ()
-        self.verify_max_written_positions = ()
-        self.decode_sessions = ()
-        self.decode_last_layout = None
-        self.decode_state_dirty = False
-        self.decode_session_ids = ()
-        self.decode_positions = ()
+        self.slots.forget()
