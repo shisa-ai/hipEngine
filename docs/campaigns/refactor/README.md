@@ -116,7 +116,7 @@ The old code gave wrong text for two groups at once, so it is no reference there
 
 Taking turns therefore costs no more than waiting in line, but on the 27B it gives up most of the gain from batching: one group of four takes 9.9 s where two groups of two take 14.2 s. Device memory did not change over 20 and 32 mixed requests.
 
-`tests/test_live_gguf_mixed_decode_groups.py` keeps the reproduction: 17 cases of groups joining, leaving, repeating prompts and being cancelled. Before the fix 10 of them fail.
+`tests/test_live_gguf_mixed_decode_groups.py` keeps the reproduction: groups joining, leaving, repeating prompts and being cancelled. Before the fix 10 of its first 17 cases failed. It also checks that MTP drafted, that the groups overlapped and that the deadline ended a running request, so a fallback cannot pass it.
 
 ## C. Simplify model and speculative adapters if duplication remains
 
@@ -134,9 +134,9 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 
 **Done when:** cancellation at each boundary retires a request once, published tokens survive recovery, and request-local failures do not unnecessarily close the service. Use the [failure containment contract](../../reference/EXECUTION-OWNERSHIP.md) to check which failures really do require shutdown. If A–C already establish these properties, skip D.
 
-**Outcome.** No restructuring, but real lifecycle gaps. Image generation drove the whole model between the steps of resident text; it now waits for an idle engine (`d97993d0f`). That fix had two defects of its own, found in review and fixed in `0f4ed6ba5`: waiting work escaped `command_queue_size`, and an image ran after its caller had timed out. A command is now claimed once, by the driver that starts it or the caller that leaves.
+**Outcome.** No restructuring, but real lifecycle gaps. Image generation drove the whole model between the steps of resident text; it now waits for an idle engine (`d97993d0f`). That fix had two defects of its own, found in review and fixed in `0f4ed6ba5`: waiting work escaped `command_queue_size`, and an image ran after its caller had timed out. A command is now claimed once, by the driver that starts it or the caller that leaves. A second review found that a command moving to the held list briefly gave up its place in the queue; it now keeps one reservation until it runs or is dropped.
 
-Two decode groups still take turns on one set of slots and copy state at every switch. The measured cost is below; a planner that merges them is worth opening only if that workload matters.
+Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. It is a possible performance campaign, not part of this refactor. Profile first: state imports and writebacks, graph capture after each switch, combining compatible plain and speculative rows, and what a second workspace would cost in memory.
 
 ## Evidence and stopping rule
 
