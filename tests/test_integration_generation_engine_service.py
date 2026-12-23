@@ -25,6 +25,7 @@ from hipengine.generation import (
     SubmitPollTextGenerator,
     register_text_generator,
 )
+from hipengine.generation.engine_service import _CommandResponse, _ServiceCommand
 from hipengine.llm import SamplingParams
 from hipengine.server.batcher import _GenerationBatcher, _QueuedBatchResult
 
@@ -1667,8 +1668,6 @@ def test_a_started_image_stays_with_the_engine_when_its_caller_times_out() -> No
 def test_only_one_side_can_settle_whether_a_command_starts() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from hipengine.generation.engine_service import _CommandResponse
-
     with ThreadPoolExecutor(2) as pool:
         for _ in range(500):
             response, together = _CommandResponse(), threading.Barrier(2)
@@ -1678,3 +1677,35 @@ def test_only_one_side_can_settle_whether_a_command_starts() -> None:
                 return response.claim()
 
             assert sorted(f.result(5.0) for f in [pool.submit(claim) for _ in range(2)]) == [False, True]
+
+
+def test_a_command_keeps_its_place_while_moving_to_the_held_list(held_engine) -> None:
+    driver, service, first, pool = held_engine(command_queue_size=1)
+    moving, proceed = threading.Event(), threading.Event()
+    process = service._process_command
+
+    def paused_process(command):
+        if command.needs_idle_engine:
+            moving.set()
+            assert proceed.wait(5.0)
+        return process(command)
+
+    service._process_command = paused_process
+    image = pool.submit(service.generate_multimodal_detailed, "a", None, _request("a"))
+    _wait_for(lambda: service._commands.qsize() == 1)
+    driver.step.release()
+    assert moving.wait(5.0)
+    assert service._commands.empty() and not service._held
+    try:
+        with pytest.raises(GenerationAdmissionRejected):
+            service._put_command(_ServiceCommand(
+                "control", _CommandResponse(), method_name="generate_multimodal_detailed",
+            ))
+    finally:
+        proceed.set()
+    driver.step.release(20)
+    assert image.result(5.0).text == "a"
+    first.result(5.0)
+    # Its place is free again once it has run.
+    assert service.generate_multimodal_detailed("b", None, _request("b")).text == "b"
+    assert service._waiting_generations == 0

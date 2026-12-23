@@ -337,6 +337,10 @@ class EngineService:
         # Driver thread only: a command that needs the engine idle, and the
         # submissions that arrived behind it and must not overtake it.
         self._held: deque[_ServiceCommand] = deque()
+        # Generation commands admitted but not yet run or dropped, wherever they
+        # wait. Moving one from the queue to the held list must not free its place.
+        self._waiting_generations = 0
+        self._waiting_lock = threading.Lock()
         self._stream_queue_max_chunks = configured_stream_bound
         self._idle_wait_seconds = idle_wait
         self._command_timeout_seconds = command_timeout
@@ -1017,16 +1021,20 @@ class EngineService:
             self._put_command(command)
 
     def _put_command(self, command: _ServiceCommand) -> None:
-        # Held commands count against new generation only: a cancellation,
-        # metrics read or shutdown must still reach a driver that holds some.
-        waiting = self._commands.qsize() + len(self._held)
-        full = command.generates and waiting >= self._commands.maxsize
-        if not full:
+        # Only generation reserves a place: a cancellation, metrics read or
+        # shutdown must still reach a driver that holds waiting work.
+        with self._waiting_lock:
+            waiting = self._waiting_generations
+            admitted = not command.generates or waiting < self._commands.maxsize
+            if admitted and command.generates:
+                self._waiting_generations += 1
+        if admitted:
             try:
                 self._commands.put_nowait(command)
                 return
             except queue.Full:
-                pass
+                waiting = self._commands.qsize()
+                self._stopped_waiting(command)
         raise GenerationAdmissionRejected(
             "engine service command queue is full",
             resource="engine_command_queue",
@@ -1034,6 +1042,11 @@ class EngineService:
             current_units=waiting,
             capacity_units=self._commands.maxsize,
         )
+
+    def _stopped_waiting(self, command: _ServiceCommand) -> None:
+        if command.generates:
+            with self._waiting_lock:
+                self._waiting_generations -= 1
 
     def _control(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         frontend = self._frontend_controls.get(method_name)
@@ -1254,6 +1267,7 @@ class EngineService:
         return self._run_command(command)
 
     def _run_command(self, command: _ServiceCommand) -> _CommandResponse | None:
+        self._stopped_waiting(command)
         if not command.response.claim():
             return None
         if command.needs_idle_engine:
@@ -1742,6 +1756,7 @@ class EngineService:
                 command = self._held.popleft() if self._held else self._commands.get_nowait()
             except queue.Empty:
                 return
+            self._stopped_waiting(command)
             if command.kind == "shutdown":
                 # Shutdown queued during fatal cleanup only asks the driver to
                 # stop, which the failing tick already did. Acknowledge it
