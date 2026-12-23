@@ -432,10 +432,13 @@ def _session_app(llm: Any) -> Any:
 
 @pytest.mark.parametrize("fields", [{}, {"logprobs": True}])
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("resident_kv", [False, True])
 def test_a_streamed_turn_is_stored_like_a_buffered_one(
-    stream: bool, fields: dict[str, Any],
+    resident_kv: bool, stream: bool, fields: dict[str, Any],
 ) -> None:
     class SessionLLM(ResidentSessionPromptFakeLLM):
+        supports_resident_session_kv = resident_kv
+
         def generate_detailed(self, prompts, sampling_params):
             return [
                 GenerationOutput(

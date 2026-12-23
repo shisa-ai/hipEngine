@@ -2126,8 +2126,8 @@ model id from `/v1/hipengine/capabilities`, uses deterministic Qwen-friendly
 defaults (`temperature=0`, `reasoning_effort=none`), enables SSE usage and
 hipEngine extension metadata, sets `timeout_ms`, sends tool schemas per request,
 explicitly sends `session.commit="append_none"` as the current stateless
-no-retain policy, and keeps stateful `session.id` out of the default streaming
-payload plus intentionally unused tool-policy fields and unsupported
+no-retain policy, and keeps stateful `session.id` out of the default payload
+plus intentionally unused tool-policy fields and unsupported
 grammar/guidance fields in `do_not_send`. Validation-only controls such as
 `guided_json`, `guided_regex`, `guided_choice`, `guided_patch`, and
 `guided_diff` are not blocklisted.
@@ -2170,7 +2170,8 @@ not implemented.
 Deterministic buffered chat session requests that stop by generation length may
 mint continuation handles; the resume request must send the same existing
 `session.id` and omit `messages`.
-This is not resident KV reuse. `session.id` on completions, streaming chat,
+Streamed turns are stored like buffered ones, before the final event.
+This is not resident KV reuse. `session.id` on completions,
 `n>1`, unsupported `session.commit` modes, and other `session` payloads return
 HTTP 400 with `error.code: "unsupported_parameter"` and `error.param` set to the
 rejected field.

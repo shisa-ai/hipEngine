@@ -375,7 +375,7 @@ def _session_commit_policy_capability() -> dict[str, Any]:
             "append_all",
         ],
         "supported_endpoints": ["chat_completions"],
-        "supported_streaming": False,
+        "supported_streaming": True,
         "resident_kv_commit": False,
         "visible_only_reprefill": False,
         "visible_only_replay": "rerender_app_local_transcript",

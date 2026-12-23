@@ -1006,16 +1006,6 @@ def test_server_rejects_wrong_model_and_unsupported_options(caplog) -> None:
             {
                 "model": "fake-model",
                 "messages": [{"role": "user", "content": "hello"}],
-                "stream": True,
-                "session": {"id": "session_123"},
-            },
-            "stream",
-        ),
-        (
-            "/v1/chat/completions",
-            {
-                "model": "fake-model",
-                "messages": [{"role": "user", "content": "hello"}],
                 "n": 2,
                 "session": {"id": "session_123"},
             },

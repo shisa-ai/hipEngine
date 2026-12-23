@@ -281,14 +281,6 @@ def _unsupported_agentic_request_param(
             if "id" in session:
                 if not isinstance(request, ChatCompletionRequest):
                     return "session.id"
-                if request.stream and not bool(
-                    getattr(
-                        _model_chat_protocol_target(engine),
-                        "supports_resident_session_kv",
-                        False,
-                    )
-                ):
-                    return "stream"
                 if _request_n(request) != 1:
                     return "n"
                 if set(session.keys()) - _SESSION_ALLOWED_STATEFUL_KEYS:
