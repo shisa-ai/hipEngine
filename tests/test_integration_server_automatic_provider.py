@@ -1,0 +1,113 @@
+"""Requests that do not name a provider use an automatic one when it can serve them."""
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+
+from hipengine.server import create_app
+from tests.test_integration_server_speculative_provider import (
+    _config,
+    _int8_resident,
+    _sse_payloads,
+    _SpeculativeFakeLLM,
+)
+
+
+class _Automatic(_SpeculativeFakeLLM):
+    supports_independent_generation = True
+    supports_controlled_streaming = True
+
+    @property
+    def speculative_capabilities(self):
+        return {**super().speculative_capabilities, "policy": "automatic",
+                "processed_target_verification": True,
+                "supported_sampling_fields": ["temperature", "stop_token_sequences"]}
+
+
+def _post(client, stream=False, **body):
+    body = {"model": "fake-model", "prompt": "hi", "max_tokens": 2, "stream": stream, **body}
+    if stream:
+        body["stream_options"] = {"include_usage": True, "include_hipengine": True}
+    response = client.post("/v1/completions", json=body)
+    assert response.status_code == 200, response.text
+    if not stream:
+        payload = response.json()
+        return payload["choices"][0]["text"], payload["hipengine"]["generation_shape"]["route"]
+    return "".join(c.get("text", "") for p in _sse_payloads(response.text)
+                   for c in p.get("choices", [])), None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("body", "route"), [
+    ({}, "spec"), ({"temperature": 0.6}, "spec"), ({"speculative": True}, "spec"),
+    # Opting out, and controls the provider does not declare, decode as usual.
+    ({"speculative": False}, "ar"), ({"speculative": {"enabled": False}}, "ar"),
+    ({"logit_bias": {"10": 1.0}}, "ar"), ({"top_k": 3}, "ar"),
+])
+def test_ordinary_request_uses_an_idle_automatic_provider(stream, body, route):
+    with TestClient(create_app(_config(), llm=_Automatic())) as client:
+        text, realized = _post(client, stream, **body)
+    assert text == f"{route}:hi"
+    assert realized in (None, "speculative" if route == "spec" else "default")
+
+
+def test_two_choices_and_int8_kv_decode_as_usual():
+    for fake, body in ((_Automatic(), {"n": 2}), (_int8_resident(_Automatic()), {})):
+        with TestClient(create_app(_config(), llm=fake)) as client:
+            assert _post(client, **body)[0] == "ar:hi"
+        assert not fake.speculative_calls
+
+
+def test_capabilities_report_the_automatic_policy():
+    with TestClient(create_app(_config(), llm=_Automatic())) as client:
+        block = client.get("/v1/hipengine/capabilities").json()["sampling"]["speculative"]
+    assert (block["policy"], block["default_enabled"]) == ("automatic", True)
+
+
+@pytest.mark.parametrize("first_stream", [False, True])
+@pytest.mark.parametrize("second_stream", [False, True])
+def test_request_arriving_during_a_draft_joins_the_ordinary_batch(first_stream, second_stream):
+    """The second request must neither wait for the first nor share its provider."""
+    fake, running, release = _Automatic(), threading.Event(), threading.Event()
+    generate, stream = fake.generate_speculative_detailed, fake.stream_speculative_detailed
+
+    def slow_generate(prompts, params):
+        running.set()
+        assert release.wait(20)
+        return generate(prompts, params)
+
+    def slow_stream(prompt, params):
+        running.set()
+        assert release.wait(20)
+        yield from stream(prompt, params)
+
+    fake.generate_speculative_detailed, fake.stream_speculative_detailed = slow_generate, slow_stream
+    with TestClient(create_app(_config(), llm=fake)) as client, ThreadPoolExecutor(2) as pool:
+        try:
+            first = pool.submit(_post, client, first_stream)
+            assert running.wait(10)
+            second = pool.submit(_post, client, second_stream, prompt="later").result(timeout=10)
+            assert second[0] == "ar:later" and second[1] in (None, "default")
+            assert not first.done()
+        finally:
+            release.set()
+        assert first.result(timeout=10)[0] == "spec:hi"
+        # Idle again.
+        deadline = time.monotonic() + 5
+        while _post(client)[0] != "spec:hi":
+            assert time.monotonic() < deadline
+
+
+@pytest.mark.parametrize(("fake", "text"), [
+    (_Automatic(), "dflash (default when idle)"),
+    (_SpeculativeFakeLLM(), 'dflash (per request, "speculative": true)'),
+])
+def test_startup_banner_names_the_provider(fake, text):
+    from hipengine.server.api import _speculation_startup_text
+
+    assert _speculation_startup_text(
+        _config(), capability={"serving_route": False}, budget={}, engine=fake) == text

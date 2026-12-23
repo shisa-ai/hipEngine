@@ -65,6 +65,19 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
                 assert got.generated_token_ids == want.generated_token_ids
                 assert got.finish_details == want.finish_details
                 assert got.finish_details.reasoning_tokens == 12 + len(close)
+            # A following turn resumes after the previous reply and answers as a cold run does.
+            encode = llm._get_text_generator().tokenize
+            native = llm._get_text_generator()._speculative_provider._native
+            turn = tuple(encode("List the planets and one fact about each. " * 12))
+            reply = llm.generate_speculative_detailed([turn], params)[0].generated_token_ids
+            turn = turn + tuple(reply) + tuple(encode("\nNow name the largest one."))
+            resumed = llm.generate_speculative_detailed([turn], params)[0]
+            cache = resumed.telemetry.diagnostics["prefix_cache"]
+            assert cache["reused_tokens"] == len(turn) - len(encode("\nNow name the largest one.")) - 1
+            native.prefix_cache.clear()
+            cold = llm.generate_speculative_detailed([turn], params)[0]
+            assert cold.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+            assert resumed.generated_token_ids == cold.generated_token_ids
         # Closing the public iterator must retire its service child, even though
         # the target and draft caches remain available for subsequent requests.
         stream = llm.stream_speculative_detailed("Write a detailed story about a cat.",

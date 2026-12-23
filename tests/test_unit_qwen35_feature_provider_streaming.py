@@ -2,6 +2,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.test_unit_qwen35_feature_provider_sessions import provider_case, req
@@ -11,11 +12,20 @@ def _install_steps(monkeypatch, obj, calls, ids=(7, 8, 9)):
     def steps(*args, **kwargs):
         calls.append(("prefill", args[1]))
         yield None
+        # DFlash2 applies the request's own selection and finish rule per token;
+        # the other providers trim whole blocks afterwards.
+        control = kwargs.get("control")
         for i in range(len(ids)):
             calls.append(("step", args[1]))
+            finished = i == len(ids) - 1
+            if control is not None:
+                control.select(ids[i], lambda i=i: np.eye(100, dtype=np.float32)[ids[i]])
+                finished = control.finished
             yield dict(output_ids=list(ids[:i + 1]), elapsed_s=1.0, draft_forwards=i + 1,
                        mean_acceptance=0.5, graph_verify_cycles=i + 1,
-                       finish_reason="length", eos_token_id=None, finished=i == len(ids) - 1)
+                       finish_reason="length", eos_token_id=None, finished=finished)
+            if finished:
+                return
     monkeypatch.setattr(f"hipengine.speculative.{obj.provider_name}_cycle.iter_{obj.provider_name}_cycle", steps,
                         raising=False)
 
@@ -28,7 +38,8 @@ def test_stream_yields_before_later_cycles_and_closes_on_abandon(provider_case, 
     assert len([c for c in calls if c[0] == "step"]) == 1
     stream.close()
     assert any(c[0] == "release" for c in calls)
-    assert any(c[0] == "draft_close" for c in calls)
+    # Stopped between cycles, so the next request can still use the drafter.
+    assert obj._native is not None and not any(c[0] == "draft_close" for c in calls)
 
 
 def test_child_admission_is_lazy_and_advance_is_one_work_unit(provider_case, monkeypatch):
@@ -74,7 +85,8 @@ def test_cancel_between_cycles_closes_request_and_allows_reuse(provider_case, mo
     with pytest.raises(GenerationCancelled):
         next(stream)
     assert not obj._active_children
-    assert any(c[0] == "draft_close" for c in calls)
+    # Stopped between cycles, so the next request can still use the drafter.
+    assert obj._native is not None and not any(c[0] == "draft_close" for c in calls)
 
 
 def test_interleaved_children_finish_without_losing_their_history(provider_case, monkeypatch):

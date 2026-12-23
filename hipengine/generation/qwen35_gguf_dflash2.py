@@ -2,7 +2,7 @@
 
 Attachment is capability-gated on the drafter's declared geometry (hidden size,
 vocabulary, tap layers), never on names, paths or hashes. One request at a time;
-prompt-prefix reuse is not implemented.
+a prompt that continues an earlier one resumes from the state that one left.
 """
 from __future__ import annotations
 
@@ -178,7 +178,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             "tree_supported": False,
             "transaction_mode": "kv_truncate",
             "resource_ownership": "request-private draft state + target-owned pooled session",
-            "policy": "explicit_attach",
+            "policy": "automatic",
             "streaming_compatible": True,
             "candidate_budget": self.candidate_budget,
             "exactness_mode": "target_corrected",
@@ -218,9 +218,12 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
 
     def _make_native(self, session, max_seq):
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
+        from hipengine.speculative.dflash2_prefix import DFlash2PrefixCache
 
-        return DFlash2NativeDrafter(
+        native = DFlash2NativeDrafter(
             self._config, self._weights, runtime=session.runtime, max_context_len=max_seq)
+        native.prefix_cache = DFlash2PrefixCache(native, session.runtime)
+        return native
 
     def _cycle_steps(self, session, native, prompt_ids, request):
         from hipengine.speculative.dflash2_cycle import iter_dflash2_cycle
@@ -228,7 +231,8 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         control = TargetControl(request, prompt_ids, self.target.tokenizer)
         steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
-            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control)
+            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control,
+            prefix=getattr(native, "prefix_cache", None))
         with contextlib.closing(steps):
             for update in steps:
                 yield None if update is None else control.annotate(update)

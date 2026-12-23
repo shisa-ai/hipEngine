@@ -36,6 +36,8 @@ def test_output_boundaries(provider_case, monkeypatch, boundary):
         expected = "7"
     elif boundary == "min_tokens":
         request = replace(request, min_tokens=3, stop_token_ids=(7, 8), eos_token_id=99)
+        if obj.provider_name == "dflash2":
+            expected = ""  # AR's rule: min_tokens holds back EOS, not a named stop token.
     elif boundary == "unmatched_prefix":
         request = replace(request, stop_token_sequences=((8, 10),))
     else:
@@ -95,7 +97,7 @@ def test_service_stream_publishes_before_next_cycle_and_cancels(provider_case, m
         assert not closer.is_alive()
         assert service.live_loop_snapshot()["engine_service"]["active_children"] == 0
         assert not obj._active_children
-        assert any(c[0] == "draft_close" for c in calls)
+        assert obj._native is not None and not any(c[0] == "draft_close" for c in calls)
     finally:
         next_cycle.set()
         stream.close()
@@ -201,3 +203,30 @@ def test_llm_closes_underlying_speculative_stream(monkeypatch):
     next(public)
     public.close()
     assert closed == [True]
+
+
+@pytest.mark.parametrize(("reason", "kept"), [
+    ("completed", True), ("disconnect", True), ("cancelled", True), ("error", False), ("shutdown", False),
+])
+def test_only_a_failure_discards_the_target_session(provider_case, monkeypatch, reason, kept):
+    """A client that goes away between cycles leaves a session worth keeping."""
+    from contextlib import contextmanager
+    obj, calls, _ = provider_case
+    _install_steps(monkeypatch, obj, calls)
+    pooled = []
+    @contextmanager
+    def scope(**kwargs):
+        try:
+            yield SimpleNamespace(runtime=object()), False
+        except BaseException:
+            pooled.append(False)
+            raise
+        pooled.append(True)
+    monkeypatch.setattr(obj.target, "_resident_session_scope", scope)
+    child = obj.create_child(replace(req(), max_tokens=3))
+    child.advance()
+    try:
+        child.close(reason=reason)
+    except GeneratorExit:
+        pass
+    assert pooled == [kept]

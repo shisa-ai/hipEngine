@@ -19885,6 +19885,7 @@ class Qwen35GGUFResidentSession:
         dflash2_capture: DFlash2HiddenCaptureTargets | None = None,
         dms_capture: DMSCaptureSink | None = None,
         record_gpu_stage_timings: bool = False,
+        resume: object | None = None,
     ) -> Qwen35GGUFNextTokenProbeResult:
         """Consume prompt tokens once and return the greedy next token.
 
@@ -19903,6 +19904,11 @@ class Qwen35GGUFResidentSession:
         Prefer ``target_hidden_chunk_sink`` for request-owned streaming catch-up:
         it consumes each completed target chunk before the target buffers are
         reused and carries only one hidden row across chunks.
+
+        ``resume`` continues a prefix this session already holds: K/V rows below
+        ``resume.position`` must still be the ones ``token_ids`` produced, and
+        ``resume.restore_target(session)`` puts back the recurrent states of that
+        position. Only the remaining tokens are prefilled.
         """
 
         if not token_ids:
@@ -20047,6 +20053,8 @@ class Qwen35GGUFResidentSession:
                     bulk_kwargs["dms_capture"] = dms_capture
                 if record_gpu_stage_timings:
                     bulk_kwargs["record_gpu_stage_timings"] = True
+                if resume is not None:
+                    bulk_kwargs["resume"] = resume
                 if (
                     internal_dms_capture
                     and self.dms_prefill_mode == "layer_outer"
@@ -20087,6 +20095,8 @@ class Qwen35GGUFResidentSession:
             raise ValueError("DMS capture requires the bulk prefill path")
         if record_gpu_stage_timings:
             raise ValueError("GPU stage timing currently requires bulk GGUF prefill")
+        if resume is not None:
+            raise ValueError("resuming a held prefix requires bulk GGUF prefill")
         if dflash2_capture is not None:
             raise ValueError(
                 "DFlash2 prefill tap capture requires the bulk prefill path "
@@ -20160,6 +20170,7 @@ class Qwen35GGUFResidentSession:
         dms_capture: DMSCaptureSink | None = None,
         dms_pack_sink: object | None = None,
         record_gpu_stage_timings: bool = False,
+        resume: object | None = None,
     ) -> Qwen35GGUFNextTokenProbeResult | None:
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -20237,6 +20248,13 @@ class Qwen35GGUFResidentSession:
                 )
         if bulk_attention_mode not in {"bulk", "native"}:
             raise ValueError("bulk_attention_mode must be 'bulk' or 'native'")
+        if resume is not None:
+            if dms_capture is not None or getattr(self, "_dms_prefill_reuse", None) is not None:
+                raise ValueError("compact DMS prefill has its own prefix reuse")
+            tail = rows - int(resume.position)
+            if int(resume.position) <= 0 or tail < int(self.runner.weights.config.ssm_conv_kernel):
+                raise ValueError(
+                    f"cannot resume a {rows}-token prefill at position {resume.position}")
         runtime = self.runtime or get_hip_runtime()
         gpu_stage_timings: dict[str, float] = {}
         self.last_prefill_gpu_stage_timings_ms = gpu_stage_timings
@@ -20293,6 +20311,9 @@ class Qwen35GGUFResidentSession:
         self.reset(stream=stream)
         dms_reuse = getattr(self, "_dms_prefill_reuse", None)
         prefix_start = 0 if dms_reuse is None else len(dms_reuse.tokens)
+        if resume is not None:
+            prefix_start = int(resume.position)
+            resume.restore_target(self)
         if dms_reuse is not None:
             from hipengine.runtime.dms_prefix import restore_recurrent_prefix
             from hipengine.runtime.dms_prefill_cache import write_prefix

@@ -32,7 +32,10 @@ hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
   --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
 ```
 
-Send `"speculative": true` in a request to use it; other requests run plain AR.
+Requests use it by default. It serves one request at a time: a request that
+arrives while others are running joins the ordinary AR batch instead of waiting,
+as does one with `"speculative": false`, a grammar, `n` above 1 or INT8 KV.
+`"speculative": true` insists on it, and queues or fails rather than fall back.
 Startup loads the drafter. Sampling, penalties, thinking budgets, stops,
 logprobs, JSON mode and tool calls are supported: each verified position is
 selected by the AR sampler, and drafts are kept while they equal the selection.
@@ -40,9 +43,15 @@ Greedy output can differ from AR at near-ties, and a seeded sample can differ
 where a draw lands on a probability boundary, because block and single-row
 target kernels round differently. Repeats of one request are exact.
 
-Not implemented: grammars, prompt-prefix reuse (each request prefills its whole
-prompt), and more than one active DFlash2 request; further ones queue. These
-are why ordinary requests do not use it by default.
+A prompt that continues an earlier one prefills only its new part. The session
+keeps one conversation's K/V plus up to four copies of the recurrent state and
+drafter window (about 0.2 GiB each): near the end of the prompt, at the end of
+the reply, and where an earlier prompt diverged, such as after a shared system
+prompt. `usage.prompt_tokens_details.cached_tokens` reports the reused tokens.
+Resuming rounds differently from one full prefill, as any other chunk split does.
+
+Not implemented: grammars, and more than one active DFlash2 request.
 
 Measurements are in `benchmarks/experiments/` under `dflash2-qwen38-provider`,
-`dflash2-serving-controls`, `dflash2-verify-width` and `dflash2-q4-ffn`.
+`dflash2-serving-controls`, `dflash2-verify-width`, `dflash2-q4-ffn` and
+`dflash2-prefix-reuse`.

@@ -1991,7 +1991,7 @@ def _speculative_provider_capability(
     *,
     engine: Any | None = None,
 ) -> dict[str, Any]:
-    """Describe the generic explicit provider without implying default routing."""
+    """Describe the generic provider and whether ordinary requests use it."""
 
     configured = config.speculative_provider is not None
     supported = configured and _engine_supports_speculative(engine)
@@ -2016,6 +2016,7 @@ def _speculative_provider_capability(
     if not supported:
         return payload
     capabilities = _engine_speculative_capabilities(engine)
+    automatic = _provider_is_automatic(engine)
     payload.update(capabilities)
     payload.update(
         {
@@ -2023,8 +2024,8 @@ def _speculative_provider_capability(
             "serving_route": True,
             "request_field": "speculative",
             "configured_provider": config.speculative_provider,
-            "policy": "explicit_only",
-            "default_enabled": False,
+            "policy": "automatic" if automatic else "explicit_only",
+            "default_enabled": automatic,
             "streaming_compatible": _engine_supports_speculative_streaming(engine),
             "candidate_budget": resolved_budget,
             "candidate_budget_resolution": _candidate_budget_resolution(
@@ -3611,6 +3612,8 @@ class _QueuedGeneration:
     cancelled: bool = False
     finished: bool = False
     producer_task: asyncio.Task[None] | None = None
+    # Caller-owned; receives ``route`` when dispatch changes a stream's route.
+    realized: dict[str, Any] | None = None
 
 
 class _CompositeGenerationCancellationToken:
@@ -3943,6 +3946,7 @@ class _GenerationBatcher:
         route_decision: Mapping[str, Any] | None = None,
         thinking_policy: str | None = None,
         error_extra: Mapping[str, Any] | None = None,
+        realized: dict[str, Any] | None = None,
     ) -> AsyncIterator[GenerationStreamChunk]:
         """Yield generated stream chunks through a per-request queue owned by the batcher."""
 
@@ -3960,6 +3964,7 @@ class _GenerationBatcher:
                 None if route_decision is None else deepcopy(dict(route_decision))
             ),
             thinking_policy=None if thinking_policy is None else str(thinking_policy),
+            realized=realized,
         )
         self._queue.append(item)
         if self._worker is None or self._worker.done():
@@ -4055,6 +4060,16 @@ class _GenerationBatcher:
         """
 
         engine = self._engine_factory()
+        if (
+            str(first.route) == _SPECULATIVE_PROVIDER_ROUTE
+            and (first.route_decision or {}).get("request_mode") == "automatic"
+            and self._active_requests > 0
+        ):
+            # The provider serves one request at a time. Rather than wait for it,
+            # a request that did not ask for it joins the ordinary batch.
+            first.route, first.route_decision = _SPECULATIVE_MTP_DEFAULT_ROUTE, None
+            if first.realized is not None:
+                first.realized["route"] = first.route
         if first.stream_queue is not None:
             if _engine_supports_controlled_streaming(engine):
                 active_limit = self._route_request_cap(first.route)
@@ -4083,6 +4098,7 @@ class _GenerationBatcher:
                 _SPECULATIVE_MTP_DEFAULT_ROUTE,
                 _SPECULATIVE_MTP_BATCH_ROUTE,
                 _SPECULATIVE_MTP_AUTO_ROUTE,
+                _SPECULATIVE_PROVIDER_ROUTE,
             }
             and _engine_supports_independent_generation(engine)
         ):
@@ -7106,6 +7122,7 @@ def create_app(
             token_accounting = _stream_token_accounting(engine) if include_hipengine else None
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
+            realized_stream: dict[str, Any] = {}
             async for token in _iterate_with_literal_stops(
                 generation_batcher.stream(
                     (generation_prompt,),
@@ -7113,6 +7130,7 @@ def create_app(
                     thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
+                    realized=realized_stream,
                     error_extra=route_rejection_extra(
                         requested_model=request.model,
                         reason="engine_busy",
@@ -7464,7 +7482,7 @@ def create_app(
             stream_chunk=done_stream_chunk,
             include_hipengine=include_hipengine,
             extra_hipengine=_stream_speculative_mtp_metadata(
-                generation_route,
+                realized_stream.get("route", generation_route),
                 backend_detail,
                 route_decision=generation_route_decision,
                 thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
@@ -10020,6 +10038,7 @@ def create_app(
             )
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
+            realized_stream: dict[str, Any] = {}
             async for token in _iterate_with_literal_stops(
                 generation_batcher.stream(
                     (generation_prompt,),
@@ -10027,6 +10046,7 @@ def create_app(
                     thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
                     route=generation_route,
                     route_decision=generation_route_decision,
+                    realized=realized_stream,
                     error_extra=route_rejection_extra(
                         requested_model=request.model,
                         reason="engine_busy",
@@ -10601,7 +10621,7 @@ def create_app(
                 include_hipengine=include_hipengine,
                 final_hipengine=_merge_hipengine_metadata(
                     _stream_speculative_mtp_metadata(
-                        generation_route,
+                        realized_stream.get("route", generation_route),
                         backend_detail,
                         route_decision=generation_route_decision,
                         thinking_policy=_request_speculative_mtp_thinking(config, request, engine=_loaded_engine(app)),
@@ -10631,7 +10651,7 @@ def create_app(
                 include_hipengine=include_hipengine,
                 extra_hipengine=_merge_hipengine_metadata(
                     _stream_speculative_mtp_metadata(
-                        generation_route,
+                        realized_stream.get("route", generation_route),
                         backend_detail,
                         route_decision=generation_route_decision,
                         thinking_policy=_request_speculative_mtp_thinking(
@@ -12875,6 +12895,10 @@ def _speculation_startup_text(
     its provenance is not a measurement on this cell.
     """
 
+    if config.speculative_provider is not None and _engine_supports_speculative(engine):
+        use = ("default when idle" if _provider_is_automatic(engine)
+               else 'per request, "speculative": true')
+        return f"{config.speculative_provider} ({use})"
     if not capability["serving_route"]:
         return f"MTP unavailable (policy {config.speculative_mtp_serving})"
     plan = _engine_speculative_mtp_serving_capability(engine)
@@ -15417,6 +15441,39 @@ def _effective_speculative_candidate_budget(
     return _candidate_budget_resolution(config, engine=engine)["resolved"]
 
 
+def _provider_is_automatic(engine: Any | None) -> bool:
+    """Whether the loaded provider asks to serve requests that do not name it."""
+
+    return bool(
+        _engine_supports_speculative(engine)
+        and _engine_speculative_capabilities(engine).get("policy") == "automatic"
+    )
+
+
+def _speculative_provider_blockers(
+    engine: Any | None, sampling: SamplingParams, *, prompt_count: int, choices: int,
+) -> list[str]:
+    """Name the controls of one request that the loaded provider cannot serve."""
+
+    blockers = list(_provider_speculative_sampling_blockers(engine, sampling, generic=True))
+    if str(sampling.kv_storage) not in {"auto", "bf16"}:
+        blockers.append("kv_storage")
+    # This provider route is BF16-only. BF16 KV stores no scales, so the fixed
+    # server's INT8 scale metadata cannot make a BF16-resident request
+    # incompatible. A resident INT8 engine stays rejected even when the
+    # requested spelling is "auto" and its scale metadata looks qualified,
+    # because the route cannot run on INT8 KV.
+    if _speculative_provider_effective_kv_storage(engine, sampling) != "bf16":
+        blockers.append("kv_storage")
+        if str(sampling.kv_scale_dtype) != "fp16":
+            blockers.append("kv_scale_dtype")
+        if str(sampling.kv_scale_granularity) != "per_token_head":
+            blockers.append("kv_scale_granularity")
+    if int(prompt_count) != 1 or int(choices) != 1:
+        blockers.append("c")
+    return list(dict.fromkeys(blockers))
+
+
 def _speculative_provider_route_for_request(
     config: ServerConfig,
     request: CompletionRequest | ChatCompletionRequest,
@@ -15425,9 +15482,27 @@ def _speculative_provider_route_for_request(
     sampling: SamplingParams,
     prompt_count: int,
 ) -> str | None:
+    """Return the provider route, or ``None`` for the model's other routes.
+
+    An explicit request runs on the provider or raises. A request that does not
+    mention ``speculative`` uses a provider that declares itself automatic when
+    it can serve every control asked for, and is otherwise decoded as usual.
+    """
+
     enabled, requested_provider, requested_budget = (
         _request_speculative_provider_config(request)
     )
+    if (
+        enabled is None
+        and config.speculative_provider is not None
+        and not _request_speculative_mtp_enabled(request)
+        and _provider_is_automatic(engine)
+    ):
+        blocked = _speculative_provider_blockers(
+            engine, sampling, prompt_count=prompt_count, choices=_request_n(request))
+        streamable = not bool(getattr(request, "stream", False)) or (
+            _engine_supports_speculative_streaming(engine))
+        return _SPECULATIVE_PROVIDER_ROUTE if streamable and not blocked else None
     if not enabled:
         return None
     if _request_speculative_mtp_enabled(request):
@@ -15472,25 +15547,10 @@ def _speculative_provider_route_for_request(
             code="unsupported_parameter",
             param="speculative",
         )
-    blockers = list(_provider_speculative_sampling_blockers(engine, sampling, generic=True))
     capabilities = _engine_speculative_capabilities(engine)
     guard = capabilities.get("compatibility_guard", "raw_greedy_bf16_c1")
-    if str(sampling.kv_storage) not in {"auto", "bf16"}:
-        blockers.append("kv_storage")
-    # This provider route is BF16-only. BF16 KV stores no scales, so the fixed
-    # server's INT8 scale metadata cannot make a BF16-resident request
-    # incompatible. A resident INT8 engine stays rejected even when the
-    # requested spelling is "auto" and its scale metadata looks qualified,
-    # because the route cannot run on INT8 KV.
-    if _speculative_provider_effective_kv_storage(engine, sampling) != "bf16":
-        blockers.append("kv_storage")
-        if str(sampling.kv_scale_dtype) != "fp16":
-            blockers.append("kv_scale_dtype")
-        if str(sampling.kv_scale_granularity) != "per_token_head":
-            blockers.append("kv_scale_granularity")
-    if int(prompt_count) != 1 or _request_n(request) != 1:
-        blockers.append("c")
-    blockers = list(dict.fromkeys(blockers))
+    blockers = _speculative_provider_blockers(
+        engine, sampling, prompt_count=prompt_count, choices=_request_n(request))
     if blockers:
         raise OpenAIHTTPError(
             400,
@@ -15593,7 +15653,8 @@ def _generation_route_for_request(
         prompt_count=len(prompts),
     )
     if provider_route is not None:
-        return provider_route, None
+        automatic = _request_speculative_provider_config(request)[0] is None
+        return provider_route, {"request_mode": "automatic"} if automatic else None
     route = _speculative_mtp_route_for_request(
         config,
         request,

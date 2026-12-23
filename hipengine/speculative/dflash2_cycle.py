@@ -80,32 +80,61 @@ def _read_verify_logits(session, verified, row: int, runtime) -> np.ndarray:
 
 
 def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
-                       return_logits: bool = False):
-    """Prefill the target and seed the drafter from the prompt's tap rows."""
+                       return_logits: bool = False, start: int = 0, resume=None):
+    """Prefill the target from ``start`` and feed the drafter its tap rows.
+
+    ``resume`` holds the target state at ``start``; the drafter's context already
+    ends there.
+    """
     hidden_size = int(session.runner.hidden_size)
     total = len(prompt_ids)
     window = int(native.sliding_window)
-    start = max(0, total - window) if window > 0 else 0
-    rows = total - start
+    first = max(start, total - window) if window > 0 else start
+    rows = total - first
     nbytes = rows * hidden_size * DType.BF16.itemsize
     buffers = {}
     try:
         for layer in tap_layers:
             buffers[layer + 1] = malloc(nbytes, runtime=runtime)
         targets = DFlash2HiddenCaptureTargets(
-            hidden_size=hidden_size, rows=rows, buffers=buffers, start_row=start)
+            hidden_size=hidden_size, rows=rows, buffers=buffers, start_row=first)
         probe = session.prefill(
-            prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=return_logits)
-        native.reset_context()
-        native.skip_to(start)
+            prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=return_logits,
+            **({"resume": resume} if resume is not None else {}))
+        if not start:
+            native.reset_context()
+        if first > native.ctx_len:
+            native.skip_to(first)  # drops the held rows, which the window has passed
         native.append_target_taps_device(
             [buffers[layer + 1].ptr for layer in tap_layers], rows,
-            np.arange(start, total, dtype=np.int32), tap_dtype="bf16")
+            np.arange(first, total, dtype=np.int32), tap_dtype="bf16")
         runtime.device_synchronize()
         return probe
     finally:
         for buffer in buffers.values():
             free(buffer, runtime=runtime)
+
+
+def _prefill_reusing_prefix(session, native, prompt_ids, tap_layers, runtime, prefix, *,
+                            return_logits: bool):
+    """Prefill only what the session does not hold; return the probe and reused count."""
+    min_tail = int(session.runner.weights.config.ssm_conv_kernel)
+    resume, cuts = prefix.begin(session, prompt_ids, min_tail=min_tail)
+    reused = start = 0
+    if resume is not None:
+        reused = start = resume.position
+        prefix.restore_draft(resume)
+    # Until a segment completes, only the rows before it are known to be good.
+    prefix.tokens = prefix.tokens[:start]
+    for end in (*cuts, len(prompt_ids)):
+        probe = _prefill_with_taps(
+            session, native, prompt_ids[:end], tap_layers, runtime,
+            return_logits=return_logits and end == len(prompt_ids), start=start, resume=resume)
+        prefix.extend(prompt_ids[start:end])
+        if end in cuts:
+            prefix.save()
+            start, resume = end, prefix.saves[-1]
+    return probe, reused
 
 
 def _confident_prefix(scores) -> int:
@@ -178,11 +207,13 @@ def run_dflash2_cycle(*args, **kwargs) -> dict:
 
 
 def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
-                       candidate_budget=None, control=None):
+                       candidate_budget=None, control=None, prefix=None):
     """Yield ``None`` after prefill, then an update per committed group of tokens.
 
     ``candidate_budget`` caps the verified prefix, which also ends early where
     the selector loses confidence. The drafter always runs its trained block.
+    ``prefix`` is the drafter's ``DFlash2PrefixCache``; without one every prompt is
+    prefilled in full.
     """
     tap_layers = [int(layer) for layer in native.config.target_layer_ids]
     trained = int(native.block_size) - 1
@@ -192,6 +223,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     if control is None:
         control = RawArgmaxControl(max_new_tokens)
     accepted = proposed = cycles = graph_cycles = logits_rows = 0
+    reused = 0
     elapsed = 0.0
     stage_s = dict.fromkeys(STAGES, 0.0)
 
@@ -210,13 +242,22 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
                 "proposed_draft_tokens": proposed,
                 "target_logits_rows_read": logits_rows,
                 **{f"{name}_s": value for name, value in stage_s.items()},
+                **({} if prefix is None else {"prefix_cache": {
+                    "enabled": True, "reused_tokens": reused, "saved_states": len(prefix.saves),
+                    "saved_bytes": prefix.nbytes,
+                }}),
             },
         }
 
     session.reset()
-    probe = _prefill_with_taps(
-        session, native, prompt_ids, tap_layers, runtime,
-        return_logits=control.needs_prefill_logits)
+    if prefix is None:
+        probe = _prefill_with_taps(
+            session, native, prompt_ids, tap_layers, runtime,
+            return_logits=control.needs_prefill_logits)
+    else:
+        probe, reused = _prefill_reusing_prefix(
+            session, native, prompt_ids, tap_layers, runtime, prefix,
+            return_logits=control.needs_prefill_logits)
     yield None  # Let the service handle cancellation after prefill.
     if max_new_tokens < 1:
         yield update(True)
@@ -230,7 +271,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             marks = [time.perf_counter()]
             drafts = _propose(session, native, ids_buf, root, runtime)[:n_verify]
             marks.append(time.perf_counter())
-            start_pos = int(session.position)
+            start_pos, block_root = int(session.position), root
             verified = verify_qwen35_gguf_native_b2_target(
                 session, [root] + drafts, bulk_attention_mode="native",
                 capture_layer_output_hidden=tap_layers,
@@ -253,8 +294,13 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
                 k += 1
             session._commit_verify_linear_state_row(k, position=start_pos + k + 1)
             marks.append(time.perf_counter())
-            if not control.finished:
+            # The last block's rows only matter to a later turn that resumes here.
+            if prefix is not None or not control.finished:
                 _append_verified_taps(native, verified, tap_layers, k + 1, runtime)
+            if prefix is not None:
+                prefix.extend([block_root, *drafts[:k]])
+                if control.finished:
+                    prefix.save()
             marks.append(time.perf_counter())
             for name, begin, end in zip(STAGES, marks, marks[1:]):
                 stage_s[name] += end - begin

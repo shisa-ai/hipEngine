@@ -311,6 +311,8 @@ class DFlash2NativeDrafter:
         self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
         self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
+        # Attached by the provider; released with the drafter whose window it copies.
+        self.prefix_cache = None
 
     def _upload_rope(self, positions: int):
         buffers = []
@@ -345,6 +347,9 @@ class DFlash2NativeDrafter:
         return True
 
     def close(self) -> None:
+        if getattr(self, "prefix_cache", None) is not None:
+            self.prefix_cache.clear()
+            self.prefix_cache = None
         if getattr(self, '_loom_draft', None):
             self._loom_draft[1].close()
             self._loom_draft = None

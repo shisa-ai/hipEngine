@@ -256,6 +256,9 @@ class FeatureDraftChild:
             if self._closed:
                 return
             self._closed = True
+            # Suspended between cycles: committed state is consistent, so a client
+            # that went away does not cost the next request its session and prefix.
+            suspended = getattr(self._steps, "gi_frame", None) is not None
             try:
                 if self._steps is not None:
                     self._steps.close()
@@ -263,7 +266,8 @@ class FeatureDraftChild:
                 try:
                     if self._scope is not None:
                         scope, self._scope = self._scope, None
-                        if reason == "completed":
+                        if reason == "completed" or (
+                                suspended and reason not in {"error", "shutdown"}):
                             try:
                                 scope.__exit__(None, None, None)
                             except BaseException:
