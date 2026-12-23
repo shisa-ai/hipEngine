@@ -18383,7 +18383,11 @@ def _parse_chat_tool_calls_for_engine(
     parser = getattr(target, "chat_tool_parser", None)
     parse = getattr(parser, "parse", None)
     if not callable(parse):
-        return _parse_chat_tool_calls(text, tools=tools)
+        # A bare JSON object is an answer unless the request declared tools and
+        # did not ask for structured output.
+        return _parse_chat_tool_calls(
+            text, tools=tools, allow_bare_json=allow_bare_json_tools and bool(tools)
+        )
     parser_name = str(getattr(parser, "name", type(parser).__name__))
     if not tools and getattr(parser,"requires_declared_tools",False):
         return _ParsedChatOutput(text=str(text),tool_calls=(),tool_parser_name=parser_name)

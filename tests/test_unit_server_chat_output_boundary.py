@@ -152,7 +152,7 @@ AST_HASHES = {
     "_is_incomplete_duplicate_tool_prefix_control_residue": "cdc960280aaaba5d",
     "_json_schema_resolves_to_string": "28d4aee2fa0d2f5d",
     "_looks_like_partial_json": "db29cbfd7f4b898b",
-    "_parse_chat_tool_calls": "4499bf74b1707bd3",
+    "_parse_chat_tool_calls": "fdf97ea3f410aa1c",
     "_parsed_tool_call_from_block_body": "cb2955b4f42969a5",
     "_parsed_tool_call_from_function_xml": "217503da9a0deaec",
     "_parsed_tool_call_from_json": "7decb5f64b554148",
@@ -1049,3 +1049,15 @@ def test_tool_call_name_prefix_text_oracle(name: str, expected: str) -> None:
 def test_partial_json_and_unclosed_tool_call_helpers(text, partial, unclosed) -> None:
     assert chat_output._looks_like_partial_json(text) is partial
     assert chat_output._has_unclosed_tool_call(text) is unclosed
+
+
+@pytest.mark.parametrize("tools, bare_allowed, is_call", [
+    (None, True, False), (TOOLS, False, False), (TOOLS, True, True)])
+def test_bare_json_answer_is_a_tool_call_only_when_tools_allow_it(tools, bare_allowed, is_call):
+    from hipengine.server.api import _parse_chat_tool_calls_for_engine
+
+    text = '{"name": "Alice", "age": 30}'
+    parsed = _parse_chat_tool_calls_for_engine(
+        None, text, tools=tools, allow_bare_json_tools=bare_allowed)
+    assert bool(parsed.tool_calls) is is_call
+    assert parsed.text == ("" if is_call else text)
