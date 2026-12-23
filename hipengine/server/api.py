@@ -4164,7 +4164,7 @@ def create_app(
                     await asyncio.to_thread(_prompt_token_count, engine, prompt)
                 )
             completion_tokens = len(generated_ids)
-            return {
+            response = {
                 "id": f"chatcmpl-{uuid.uuid4().hex}",
                 "object": "chat.completion",
                 "created": int(time.time()),
@@ -4208,6 +4208,7 @@ def create_app(
                 getattr(engine, "count_tokens", None),
                 [str(message.get("reasoning_content") or "")],
             )
+            return response
         try:
             admitted_session_id = await session_store.reserve(
                 _session_id(request),
