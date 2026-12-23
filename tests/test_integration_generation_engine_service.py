@@ -1546,3 +1546,135 @@ def test_closing_answers_an_image_that_was_still_waiting() -> None:
             image.result(5.0)
         closing.result(5.0)
     assert driver.order == ["first:50"]
+
+
+@pytest.fixture
+def held_engine():
+    """An engine with one resident text request, stepped by hand."""
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    driver = _WholeModelDriver()
+    made = []
+
+    def start(**kwargs):
+        service = EngineService(driver, idle_wait_seconds=0.0, **kwargs)
+        made.append(service)
+        first = service.submit_child(_request("first:9"))
+        assert driver.polling.wait(5.0)
+        return driver, service, first, pool
+
+    def hold(service, prompt, request=None):
+        held = len(service._held)
+        future = pool.submit(
+            service.generate_multimodal_detailed, prompt, None, request or _request(prompt)
+        )
+        _wait_for(lambda: service._commands.qsize() == 1)
+        driver.step.release()
+        _wait_for(lambda: len(service._held) == held + 1)
+        return future
+
+    start.hold = hold
+    with ThreadPoolExecutor(6) as pool:
+        yield start
+        driver.step.release(200)
+        for service in made:
+            service.close()
+
+
+def test_held_work_counts_against_the_command_queue_bound(held_engine) -> None:
+    driver, service, first, pool = held_engine(command_queue_size=1)
+    image = held_engine.hold(service, "image0")
+    for submit in (
+        lambda: service.generate_multimodal_detailed("image1", None, _request("image1")),
+        lambda: service.submit_child(_request("text:1")),
+    ):
+        with pytest.raises(GenerationAdmissionRejected) as refused:
+            submit()
+        assert (refused.value.current_units, refused.value.capacity_units) == (1, 1)
+
+    # Cancelling the request it waits for must still get through.
+    cancelled = pool.submit(first.cancel)
+    _wait_for(lambda: service._commands.qsize() == 1)
+    driver.step.release(20)
+    cancelled.result(5.0)  # Not refused.
+    with pytest.raises(GenerationCancelled):
+        first.result(5.0)
+    assert image.result(5.0).text == "image0"
+    assert service.submit_child(_request("text:1")).result(5.0)
+
+
+@pytest.mark.parametrize("ending", ["timeout", "cancelled", "deadline"])
+def test_a_held_image_whose_caller_is_gone_never_runs(held_engine, ending) -> None:
+    driver, service, first, pool = held_engine(
+        command_timeout_seconds=0.3 if ending == "timeout" else 30.0
+    )
+    token = GenerationCancellationToken()
+    request = _request("image", cancellation_token=token)
+    if ending == "deadline":
+        request = replace(request, deadline_at=time.monotonic() + 0.2)
+    image = held_engine.hold(service, "image", request)
+    later = pool.submit(service.submit_child, _request("later:1"))
+    if ending == "cancelled":
+        token.cancel()
+    if ending == "timeout":
+        with pytest.raises(EngineCommandTimeout, match="started=no"):
+            image.result(5.0)
+    elif ending == "deadline":
+        time.sleep(0.25)
+    assert driver.order == ["first:9"]
+
+    driver.step.release(20)
+    if ending != "timeout":
+        with pytest.raises(GenerationCancelled) as ended:
+            image.result(5.0)
+        assert ended.value.finish_details.deadline_exceeded is (ending == "deadline")
+    first.result(5.0)
+    later.result(5.0).result(5.0)
+    assert service.generate_multimodal_detailed("next", None, _request("next")).text == "next"
+    assert driver.order == ["first:9", "later:1", ("next", 0)]
+
+
+def test_a_started_image_stays_with_the_engine_when_its_caller_times_out() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    driver = _WholeModelDriver()
+    running, release = threading.Event(), threading.Event()
+
+    def slow_image(prompt, image, request):
+        running.set()
+        assert release.wait(5.0)
+        return driver._image(prompt, image, request)
+
+    driver.generate_multimodal_detailed = slow_image
+    service = EngineService(driver, idle_wait_seconds=0.0, command_timeout_seconds=0.3)
+    driver.step.release(50)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            image = pool.submit(service.generate_multimodal_detailed, "image", None, _request("image"))
+            assert running.wait(5.0)
+            with pytest.raises(EngineCommandTimeout, match="started=yes"):
+                image.result(5.0)
+            text = pool.submit(service.submit_child, _request("text:1"))
+            release.set()
+            text.result(5.0).result(5.0)
+    finally:
+        release.set()
+        service.close()
+    assert driver.order == [("image", 0), "text:1"]
+
+
+def test_only_one_side_can_settle_whether_a_command_starts() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hipengine.generation.engine_service import _CommandResponse
+
+    with ThreadPoolExecutor(2) as pool:
+        for _ in range(500):
+            response, together = _CommandResponse(), threading.Barrier(2)
+
+            def claim():
+                together.wait(5.0)
+                return response.claim()
+
+            assert sorted(f.result(5.0) for f in [pool.submit(claim) for _ in range(2)]) == [False, True]
