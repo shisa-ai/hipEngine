@@ -162,9 +162,14 @@ that list fields by hand.
 
 `impact` ranks unchanged functions by how specifically they relate to the edited
 lines: callers, callees, rare shared names, same-named implementations, and code
-that sorts exceptions when a raise changes. It is a reading list, not a gate. A
-short list does not show that an edit is safe. It does not see edits to module
-constants or class bodies, except added and removed dataclass fields.
+that sorts exceptions when a raise changes. It treats a changed field or module
+constant the same way: who reads it, which constructor calls take the new default
+or pass fields by position, and which tests name it. For a range it reads the
+tests of the newer revision; `--current-tests` uses this checkout's.
+
+It is a reading list, not a gate, and a short list does not show that an edit is
+safe. `scripts/code_graph_eval.py` scores it on past edits that a later commit
+had to correct.
 
 | Lifetime | Typical resources | Release/transfer boundary |
 | --- | --- | --- |

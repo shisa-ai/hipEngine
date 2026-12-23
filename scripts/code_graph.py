@@ -6,8 +6,9 @@ cannot go stale. Run ``python3 scripts/code_graph.py COMMAND --help``.
 
 Before and after a change:
 
-  impact [RANGE]      what an edit reaches: unchanged functions to read next,
-                      copies that may drop a field, tests to look at. RANGE is
+  impact [RANGE]      what an edit to a function, field or constant reaches:
+                      unchanged functions to read next, copies that may drop a
+                      field, tests to look at. RANGE is
                       OLD..NEW, or OLD to compare with the working tree
                       (default HEAD)
   fields CLASS        where an object is built, copied or listed by hand, and
@@ -31,9 +32,7 @@ To choose what to clean up:
   dot, json [PREFIX]  the module graph for Graphviz, or everything as JSON
 
 Limits: dynamic access (``getattr``, registries, plugins) is invisible. An
-attribute on anything but ``self`` is matched by name, not by type. Use the
-``impact`` compares functions: it does not see edits to constants. Use the
-output to find what a change may reach, not to prove that nothing else does.
+attribute on anything but ``self`` is matched by name, not by type. Use the output to find what a change may reach, not to prove that nothing else does.
 """
 
 from __future__ import annotations
@@ -175,12 +174,12 @@ def read_revision(revision: str, paths: list[str], root: Path = ROOT) -> dict[Pa
              if n.endswith(".py")]
     done = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], capture_output=True, check=True,
                           input="".join(f"{revision}:{n}\n" for n in names).encode())
-    found, rest = {}, done.stdout
+    found, data, at = {}, done.stdout, 0
     for name in names:
-        header, _, rest = rest.partition(b"\n")
-        size = int(header.split()[-1])
-        found[root / name] = rest[:size].decode()
-        rest = rest[size + 1:]
+        start = data.index(b"\n", at) + 1
+        at = start + int(data[at:start].split()[-1])
+        found[root / name] = data[start:at].decode()
+        at += 1
     return found
 
 
@@ -557,6 +556,81 @@ def dataclass_fields(node: ast.ClassDef) -> dict[str, bool] | None:
 
 
 @dataclass(frozen=True)
+class Declared:
+    """A class field or module constant an edit changed, outside any function."""
+
+    module: str
+    owner: str  # The class, or "" for a module constant.
+    name: str
+    line: int
+    changes: tuple[str, ...]  # "added", "removed", "default 1 -> 2", ...
+
+    @property
+    def label(self) -> str:
+        return f"{self.owner}.{self.name}" if self.owner else self.name
+
+
+def _declarations(tree: ast.Module) -> dict[tuple[str, str], tuple[int, dict[str, str]]]:
+    """``(class, field)`` or ``("", constant)`` -> its line and what defines it."""
+
+    found = {}
+    for node in _top_level(tree.body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for name in _targets(node):
+                value = ast.unparse(node.value) if node.value else "none"
+                found["", name] = node.lineno, {"value": value}
+        if not isinstance(node, ast.ClassDef):
+            continue
+        found[node.name, ""] = node.lineno, {}
+        decorators = " ".join(ast.unparse(d) for d in node.decorator_list)
+        built, keyword_only, position = "dataclass" in decorators, "kw_only=True" in decorators, 0
+        for child in node.body:
+            if isinstance(child, ast.Assign):  # A class constant.
+                for name in _targets(child):
+                    found[node.name, name] = child.lineno, {"value": ast.unparse(child.value)}
+            if not isinstance(child, ast.AnnAssign) or not isinstance(child.target, ast.Name):
+                continue
+            kind, value = ast.unparse(child.annotation), ast.unparse(child.value) if child.value else "none"
+            if built and kind.endswith("KW_ONLY"):
+                keyword_only = True
+                continue
+            about = {"type": kind, "default": value}
+            if built and "ClassVar" not in kind and "init=False" not in value:
+                if (keyword_only or "kw_only=True" in value) and "kw_only=False" not in value:
+                    about["position"] = "keyword only"
+                else:
+                    position += 1
+                    about["position"] = str(position)
+            found[node.name, child.target.id] = child.lineno, about
+    return found
+
+
+def changed_declarations(old: dict[str, ast.Module], new: dict[str, ast.Module]) -> list[Declared]:
+    """Fields and constants that differ. A new constant or class has no users yet."""
+
+    found, moved = [], Counter()
+    trees = {name: (_declarations(old[name]) if name in old else {}, _declarations(new[name]) if name in new else {})
+             for name in sorted({*old, *new})}
+    for was, now in trees.values():
+        moved.update((key, str(now[key][1])) for key in now.keys() - was.keys())
+    for module, (was, now) in trees.items():
+        for owner, name in [*now, *(key for key in was if key not in now)]:
+            a, b, whole = was.get((owner, name)), now.get((owner, name)), (owner, "")
+            if not name or (owner and (whole not in was or whole not in now)):
+                continue  # A class that came or went whole.
+            if a is None:
+                changes = ["added"] if owner else []
+            elif b is None:
+                changes = [] if moved[(owner, name), str(a[1])] else ["removed"]
+            else:
+                changes = [f"{what} {a[1].get(what, 'none')} -> {b[1].get(what, 'none')}"
+                           for what in sorted({*a[1], *b[1]}) if a[1].get(what) != b[1].get(what)]
+            if changes:
+                found.append(Declared(module, owner, name, (b or a)[0], tuple(changes)))
+    return found
+
+
+@dataclass(frozen=True)
 class PartialCopy:
     module: str
     node: ast.expr
@@ -652,43 +726,76 @@ def class_named(graph: Graph, name: str) -> Definition:
     return found[0]
 
 
+_COPIERS = {"replace", "fields", "asdict", "astuple"}
+
+
 @dataclass(frozen=True)
 class FieldSite:
     module: Module
     node: ast.expr
-    how: str  # "build", "replace", "list" or "all"
+    how: str  # "build", "build with **", "replace", "replace?", "list" or "all"
     fields: frozenset[str]  # The fields it names. "all" names none by hand.
+
+
+def construction_sites(graph: Graph, owner: Definition, defaults: dict[str, bool]) -> Iterator[FieldSite]:
+    """Calls that build ``owner``, and which fields they set."""
+
+    key = (owner.module, owner.name)
+    for m in graph.modules.values():
+        # A lazy or renamed import still needs the name once in the module.
+        for node in m.nodes if owner.name in m.source else ():
+            if isinstance(node, ast.Call) and graph.lookup(m, node.func) == key:
+                given = frozenset(k.arg for k in node.keywords if k.arg)
+                if any(k.arg is None for k in node.keywords):
+                    yield FieldSite(m, node, "build with **", given)
+                else:
+                    yield FieldSite(m, node, "build", given | frozenset(list(defaults)[:len(node.args)]))
 
 
 def field_sites(graph: Graph, owner: Definition, defaults: dict[str, bool]) -> Iterator[FieldSite]:
     """Expressions that carry an object's fields, and which ones they name."""
 
+    yield from construction_sites(graph, owner, defaults)
+
     key, names = (owner.module, owner.name), set(defaults)
+    classes = set(_dataclasses(graph))
     for m in graph.modules.values():
-        takes: dict[int, set[str]] = {}  # Function -> arguments annotated with the class.
-        for f in m.nodes:
-            if isinstance(f, _FUNCS):
-                typed = {a.arg for a in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs) if a.annotation
-                         and any(graph.lookup(m, part) == key for part in ast.walk(a.annotation))}
-                if typed:
-                    for child in ast.walk(f):
-                        takes.setdefault(id(child), set()).update(typed)
+        # Call -> the dataclasses each local name may be, from annotations and
+        # from assigning a constructor call. Inner functions come later and win.
+        known: dict[int, dict[str, set[tuple[str, str]]]] = {}
+        copying = {id(n) for n in m.nodes if isinstance(n, ast.Call) and n.args and _call_name(n) in _COPIERS}
+        for f in m.nodes if copying else ():
+            if isinstance(f, (*_FUNCS, ast.ClassDef)):
+                holds = [n for n in ast.walk(f) if id(n) in copying]
+                if not holds:
+                    continue
+                local: dict[str, set[tuple[str, str]]] = {}
+                if isinstance(f, ast.ClassDef):
+                    if (m.name, f.name) in classes:
+                        local["self"] = {(m.name, f.name)}
+                else:
+                    for a in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs):
+                        if a.arg != "self":
+                            local[a.arg] = {found for part in (ast.walk(a.annotation) if a.annotation else ())
+                                            if (found := graph.lookup(m, part)) in classes}
+                    for n in ast.walk(f):
+                        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call):
+                            made = graph.lookup(m, n.value.func)
+                            for target in n.targets:
+                                if made in classes and isinstance(target, ast.Name):
+                                    local.setdefault(target.id, set()).add(made)
+                for child in holds:
+                    known[id(child)] = {**known.get(id(child), {}), **local}
         for node in m.nodes:
             if not isinstance(node, ast.Call):
                 continue
             given = frozenset(k.arg for k in node.keywords if k.arg)
             called = _call_name(node)
-            if graph.lookup(m, node.func) == key:
-                if any(k.arg is None for k in node.keywords):
-                    yield FieldSite(m, node, "build with **", given)
-                else:
-                    yield FieldSite(m, node, "build", given | frozenset(list(defaults)[:len(node.args)]))
-            elif called == "replace" and node.args and given and given <= names:
-                # The argument's type is unknown, so match by its field names.
-                yield FieldSite(m, node, "replace", given)
-            elif called in {"fields", "asdict", "astuple"} and node.args and ast.unparse(node.args[0]) in (
-                takes.get(id(node), set()) | {owner.name}
-            ):
+            subject = ast.unparse(node.args[0]) if node.args and called in _COPIERS else ""
+            types = known.get(id(node), {}).get(subject, set())
+            if called == "replace" and given and given <= names and (key in types or not types):
+                yield FieldSite(m, node, "replace" if key in types else "replace?", given)
+            elif called in {"fields", "asdict", "astuple"} and (key in types or subject == owner.name):
                 yield FieldSite(m, node, "all", frozenset())
     for copy in partial_lists(graph, complete=True):
         if copy.target == owner.name:
@@ -908,12 +1015,15 @@ def changed_functions(old: dict[str, dict[str, Function]], new: dict[str, dict[s
     return [c for c in changes if c.kind == "changed" or (c.function.name, c.function.body) not in moved]
 
 
-def leads(changes: list[Change], index: dict[str, dict[str, Function]], *, common: int = 25) -> list[Lead]:
+def leads(changes: list[Change], index: dict[str, dict[str, Function]], *, common: int = 25,
+          declared: list[Declared] = [], builders: list[tuple[str, FieldSite]] = []) -> list[Lead]:
     """Rank unchanged functions by how specifically a change relates to them.
 
     A name few functions touch says more than one that many do, so each shared
     name counts by its rarity. Callers, callees and same-named implementations
-    count too, and so does code that sorts exceptions when a raise changes.
+    count too, and so does code that sorts exceptions when a raise changes. For
+    a declared field, code that also names its class counts most, however common
+    the field's name is. ``builders`` construct a class, with a reason to look.
     """
 
     every = [f for module in index.values() for f in module.values()]
@@ -933,6 +1043,27 @@ def leads(changes: list[Change], index: dict[str, dict[str, Function]], *, commo
                 lead.score += weight
                 lead.reasons[reason] = line
 
+    for item in declared:
+        if set(item.changes) and all(c.startswith("position") for c in item.changes):
+            continue  # Its position moved: only a constructor call can notice.
+        users = touching.get(item.name, []) if item.owner else [
+            f for f in every if item.name in f.module.source and any(isinstance(n, (ast.Name, ast.Attribute)) and
+                                    getattr(n, "id", getattr(n, "attr", "")) == item.name for n in ast.walk(f.node))]
+        knows = [f for f in users if not item.owner or f.name.startswith(f"{item.owner}.") or any(
+            isinstance(n, ast.Name) and n.id == item.owner or isinstance(n, ast.Attribute) and n.attr == item.owner
+            or isinstance(n, ast.Constant) and isinstance(n.value, str) and item.owner in n.value and n.value != item.name
+            for n in ast.walk(f.node))]
+        for f in users:
+            line = min(f.items.get(item.name, [f.node.lineno]))
+            if any(f is k for k in knows):
+                note(f, 1.0 + 1.0 / len(knows), f"uses {item.label}", line)
+            elif len(users) <= common:
+                note(f, 1.0 / len(users), f"uses the name {item.name}", line)
+    for reason, site in builders:
+        inside = [f for f in index.get(site.module.name, {}).values()
+                  if f.node.lineno <= site.node.lineno <= f.node.end_lineno]
+        if inside:
+            note(max(inside, key=lambda f: f.node.lineno), 0.5, reason, site.node.lineno)
     for change in changes:
         name = change.function.short
         callers = touching.get(name, [])
@@ -1029,7 +1160,8 @@ def cmd_fields(graph: Graph, args: argparse.Namespace) -> None:
     for site in field_sites(graph, owner, defaults):
         grouped[site.how, site.fields].append(site.module.at(site.node))
     titles = {"build": "Built here", "build with **": "Built with ** (its other fields are unknown)",
-              "list": "Listed by hand: a key, comparison or payload", "replace": "Copied with replace, which keeps every other field (matched by field names)",
+              "list": "Listed by hand: a key, comparison or payload", "replace": "Copied with replace, which keeps every other field",
+              "replace?": "Possible copies: replace() with these field names on an object of unknown type",
               "all": "Every field, whatever they are"}
     for how, title in titles.items():
         groups = [(names, sites) for (kind, names), sites in grouped.items() if kind == how]
@@ -1038,10 +1170,10 @@ def cmd_fields(graph: Graph, args: argparse.Namespace) -> None:
         for names, sites in sorted(groups, key=lambda g: (-len(g[0]), g[1])):
             left = [f for f in defaults if f not in names]
             if one:
-                note = "" if how == "all" else "names it" if one in names else "keeps it" if how == "replace" else "LEAVES IT OUT"
+                note = "" if how == "all" else "names it" if one in names else "keeps it" if how.startswith("replace") else "LEAVES IT OUT"
             elif how == "all":
                 note = ""
-            elif how == "replace" or len(names) <= len(left):
+            elif how.startswith("replace") or len(names) <= len(left):
                 note = "names " + ", ".join(sorted(names)[:args.limit]) + (" ..." if len(names) > args.limit else "")
             else:
                 note = "leaves out " + (", ".join(left[:args.limit]) + (" ..." if len(left) > args.limit else "") or "nothing")
@@ -1057,66 +1189,121 @@ def cmd_fields(graph: Graph, args: argparse.Namespace) -> None:
                     print(f"  {kind:6} {m.at(node)}")
 
 
-def _test_files(names: dict[str, float], root: Path) -> list[tuple[float, str, list[str], int]]:
-    """Tests that mention edited names: score, file, names, asserting lines."""
+def _test_files(names: dict[str, float], fields: list[tuple[str, str]],
+                texts: dict[str, str]) -> list[tuple[float, str, list[str], int]]:
+    """Tests that mention edited names: score, file, names, asserting lines.
 
-    if not names:
+    A field counts where its class is named too, however common the name is.
+    """
+
+    if not names and not fields:
         return []
-    texts = {path: path.read_text(encoding="utf-8") for path in sorted((root / "tests").glob("test_*.py"))}
     word = re.compile(r"[A-Za-z_]\w*")
-    words = {path: set(word.findall(text)) & set(names) for path, text in texts.items()}
+    wanted = {*names, *(part for pair in fields for part in pair)}
+    mentions = {path: set(word.findall(text)) & wanted for path, text in texts.items()}
+    words = {path: found & set(names) for path, found in mentions.items()}
     spread = Counter(name for found in words.values() for name in found)
+    pairs = {path: [(owner, name) for owner, name in fields if {owner, name} <= found]
+             for path, found in mentions.items()}
+    paired = Counter(pair for found in pairs.values() for pair in found)
     rows = []
     for path, found in words.items():
         found = {name for name in found if spread[name] <= 20}
-        if found:
-            asserting = sum("assert" in line and bool(found.intersection(word.findall(line)))
+        if found or pairs[path]:
+            told = found | {name for _, name in pairs[path]}
+            asserting = sum("assert" in line and bool(told.intersection(word.findall(line)))
                             for line in texts[path].splitlines())
             score = sum(names[name] / spread[name] for name in found)
-            rows.append((score + min(asserting, 5) * 0.05, str(path.relative_to(root)),
-                         sorted(found, key=lambda n: (spread[n], n)), asserting))
+            score += sum(2.0 / paired[pair] for pair in pairs[path])
+            shown = [f"{owner}.{name}" for owner, name in pairs[path]] + sorted(found, key=lambda n: (spread[n], n))
+            rows.append((score + min(asserting, 5) * 0.05, path, shown, asserting))
     return sorted(rows, key=lambda row: (-row[0], row[1]))
 
 
-def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
-    before, dots, _ = args.range.partition("..")
-    if "..." in args.range:
-        raise SystemExit("use OLD..NEW; for a merge base, name it: $(git merge-base A B)..B")
-    changed = set(_git("diff", "--name-only", "--no-renames", args.range, "--", PACKAGE, root=graph.root).split())
-    if not dots:
-        changed |= set(_git("ls-files", "--others", "--exclude-standard", "--", PACKAGE, root=graph.root).split())
+def _declared_at(graph: Graph, d: Declared) -> str:
+    module = graph.modules.get(d.module)
+    return f"{module.path.relative_to(graph.root) if module else d.module}:{d.line}"
+
+
+def _builders_affected(graph: Graph, declared: list[Declared]) -> list[tuple[str, FieldSite]]:
+    """Constructor calls that take a changed default, or a moved position."""
+
+    by_class = defaultdict(list)
+    for d in declared:
+        if d.owner and d.module in graph.modules:
+            by_class[d.module, d.owner].append(d)
+    found = []
+    for (module, owner), items in by_class.items():
+        definition = graph.modules[module].definitions[owner]
+        defaults = dataclass_fields(definition.node)
+        if defaults is None:
+            continue
+        defaulted = {d.name for d in items if any(c.startswith("default") for c in d.changes)} & set(defaults)
+        moved = [int(position) for d in items for c in d.changes if c.startswith("position ")
+                 for position in c.split() if position.isdigit()]
+        for site in construction_sites(graph, definition, defaults) if defaulted or moved else ():
+            if site.how == "build":
+                left = sorted(defaulted - site.fields)
+                if left:
+                    found.append((f"builds {owner} with the default {', '.join(left[:4])}", site))
+                if moved and len(site.node.args) >= min(moved):
+                    found.append((f"passes {owner} fields by position", site))
+    return found
+
+
+def compare(graph: Graph, before: str, paths: set[str]) -> tuple[list[Change], list[Declared], list[Lead]]:
+    """What differs between ``graph`` and revision ``before``, and what to read next."""
+
+    names = sorted(name for name in paths if name.endswith(".py"))
+    previous = read_revision(before, names, graph.root) if names else {}
     new = {name: functions(m) for name, m in graph.modules.items()}
-    old = dict(new)
-    previous = read_revision(before, sorted(changed), graph.root) if changed else {}
-    for path in (graph.root / name for name in changed if name.endswith(".py")):
+    old, trees_old, trees_new = dict(new), {}, {}
+    for path in (graph.root / name for name in names):
         name = _module_name(path, graph.root)
         old.pop(name, None)
         if path in previous:
-            old[name] = functions(Module(name, path, previous[path], ast.parse(previous[path], str(path))))
+            trees_old[name] = ast.parse(previous[path], str(path))
+            old[name] = functions(Module(name, path, previous[path], trees_old[name]))
+        if name in graph.modules:
+            trees_new[name] = graph.modules[name].tree
     changes = changed_functions(old, new)
-    found = leads(changes, new)
+    declared = changed_declarations(trees_old, trees_new)
+    return changes, declared, leads(changes, new, declared=declared, builders=_builders_affected(graph, declared))
+
+
+def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
+    before, dots, after = args.range.partition("..")
+    if "..." in args.range:
+        raise SystemExit("use OLD..NEW; for a merge base, name it: $(git merge-base A B)..B")
+    paths = set(_git("diff", "--name-only", "--no-renames", args.range, "--", PACKAGE, root=graph.root).split())
+    if not dots:
+        paths |= set(_git("ls-files", "--others", "--exclude-standard", "--", PACKAGE, root=graph.root).split())
+    changes, declared, found = compare(graph, before, paths)
 
     edited = defaultdict(list)
     for change in changes:
         if change.kind != "removed":
             edited[change.function.module.name].append(change.function.node)
-    fields_changed = {}
-    for path, source in previous.items():
-        module = graph.modules.get(_module_name(path, graph.root))
-        for node in ast.parse(source).body if module else ():
-            if isinstance(node, ast.ClassDef) and node.name in module.definitions:
-                was, now = dataclass_fields(node), dataclass_fields(module.definitions[node.name].node) if isinstance(module.definitions[node.name].node, ast.ClassDef) else None
-                if was is not None and now is not None and was != now:
-                    fields_changed[node.name] = (sorted(set(now) - set(was)), sorted(set(was) - set(now)))
+    added = defaultdict(set)
+    for item in declared:
+        if item.owner and "added" in item.changes:
+            added[item.owner].add(item.name)
     copies = [c for c in (*partial_copies(graph), *partial_lists(graph))
-              if set(c.omitted) & set(fields_changed.get(c.target, ((), ()))[0])
+              if set(c.omitted) & added.get(c.target, set())
               or any(f.lineno <= c.node.lineno <= f.end_lineno for f in edited[c.module])]
     names: dict[str, float] = {}
     for change in changes:
         names[change.function.short] = 2.0
         for name, weight in change.near.items():
             names[name] = max(names.get(name, 0), weight)
-    tests = _test_files(names, graph.root)
+    fields = [(d.owner, d.name) for d in declared if d.owner and not all(c.startswith("position") for c in d.changes)]
+    names.update((d.name, 2.0) for d in declared if not d.owner)
+    # A range is judged by the tests it had, unless today's are asked for.
+    source = (after or "HEAD") if dots and not args.current_tests else ""
+    texts = ({str(p.relative_to(graph.root)): text for p, text in read_revision(source, ["tests"], graph.root).items()}
+             if source else {str(p.relative_to(graph.root)): p.read_text(encoding="utf-8")
+                             for p in sorted((graph.root / "tests").glob("test_*.py"))})
+    tests = _test_files(names, fields, {p: text for p, text in texts.items() if re.fullmatch(r"tests/test_\w+\.py", p)})
 
     def place(f: Function, line: int | None = None) -> str:
         return f"{f.module.path.relative_to(graph.root)}:{line or f.node.lineno}"
@@ -1124,11 +1311,12 @@ def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps({
             "changed": [{"function": c.function.name, "at": place(c.function), "kind": c.kind} for c in changes],
-            "fields": {name: {"added": a, "removed": b} for name, (a, b) in fields_changed.items()},
+            "declared": [{"name": d.label, "at": _declared_at(graph, d), "changes": d.changes} for d in declared],
             "copies": [{"class": c.target, "at": graph.modules[c.module].at(c.node), "omits": c.omitted} for c in copies],
             "read_next": [{"function": lead.function.name, "at": place(lead.function), "score": round(lead.score, 2),
                            "reasons": [{"why": why, "at": place(lead.function, line), "source": lead.function.line(line)}
                                        for why, line in lead.reasons.items()]} for lead in found[:args.top]],
+            "tests_from": source or "working tree",
             "tests": [{"file": file, "names": names, "asserting_lines": n} for _, file, names, n in tests[:args.top]],
         }, indent=1))
         return
@@ -1137,8 +1325,16 @@ def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
         print(f"  {change.kind:8} {place(change.function)} {change.function.name}")
     if len(changes) > args.top:
         print(f"  ... {len(changes) - args.top} more")
-    for name, (added, removed) in fields_changed.items():
-        print(f"\nFields of {name}: " + ", ".join([*(f"+{f}" for f in added), *(f"-{f}" for f in removed)] or ["a default changed"]))
+    if declared:
+        print(f"\nChanged fields and constants: {len(declared)}")
+        shifted = [d for d in declared if all(c.startswith("position") for c in d.changes)]
+        rest = [d for d in declared if d not in shifted]
+        for d in rest[:args.top]:
+            print(f"  {_declared_at(graph, d)} {d.label}: {'; '.join(c[:120] for c in d.changes)}")
+        if len(rest) > args.top:
+            print(f"  ... {len(rest) - args.top} more")
+        for owner, count in Counter(d.owner for d in shifted).items():
+            print(f"  {owner}: {count} field(s) moved to another positional argument")
     if copies:
         print("\nCopies and keys that leave fields out, in the edited code or missing an added field")
         for c in copies:
@@ -1150,7 +1346,7 @@ def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
         for why, line in list(lead.reasons.items())[:3]:
             shown = "" if line == lead.function.node.lineno else f"  {line}: {lead.function.line(line)[:90]}"
             print(f"      {why}{shown}")
-    print("\nTests that mention the edited names (asserting lines)")
+    print(f"\nTests that mention the edited names (asserting lines), from {source or 'the working tree'}")
     for _, file, mentioned, asserting in tests[:args.top]:
         print(f"  {asserting:3}  {file}: {', '.join(mentioned[:5])}")
 
@@ -1373,6 +1569,8 @@ def main(argv: list[str] | None = None) -> int:
     impact = command("impact", cmd_impact)
     impact.add_argument("range", nargs="?", default="HEAD", help="OLD..NEW, or OLD for the working tree")
     impact.add_argument("--json", action="store_true")
+    impact.add_argument("--current-tests", action="store_true",
+                        help="for a range, look in this checkout's tests instead of the tests of NEW")
     command("fields", cmd_fields, "name")
     command("contracts", cmd_contracts, prefix=PACKAGE)
     command("key", cmd_key, "name")

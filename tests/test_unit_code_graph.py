@@ -30,12 +30,17 @@ class Shape:
     extra: int = 0
     hidden: int = field(default=0, init=False)
 
+@dataclass
+class Tile:
+    extra: int = 0
+
 def helper():
     return 1
 ''',
     "user.py": '''
 from dataclasses import fields, replace
 from pkg import Lazy, Shape
+from pkg.shape import Tile
 from pkg import shape as shapes
 
 LIMIT = 3
@@ -68,6 +73,16 @@ def every(shape: Shape):
 
 def moved(shape):
     return replace(shape, extra=1)
+
+def nudged(shape: Shape | None):
+    return replace(shape, extra=1)
+
+def rebuilt(src):
+    made = Shape(1, 2)
+    return replace(made, extra=1)
+
+def another(tile: Tile):
+    return replace(tile, extra=1)
 
 def renamed():
     from pkg import cycle as shapes
@@ -195,7 +210,7 @@ def test_field_sites_say_which_fields_each_place_names(graph) -> None:
     found = {site.module.at(site.node).split()[-1]: (site.how, len(site.fields))
              for site in code_graph.field_sites(graph, owner, defaults)}
     # ``pkg`` exports Lazy by name table; ``every`` cannot miss a field.
-    assert found == {"copy": ("build", 4), "full": ("build", 5), "moved": ("replace", 1),
+    assert found == {"copy": ("build", 4), "full": ("build", 5), "moved": ("replace?", 1), "nudged": ("replace", 1), "rebuilt": ("replace", 1),
                      "key": ("list", 5), "every": ("all", 0)}
     assert graph.lookup(graph.modules["pkg.user"], ast.parse("Lazy", mode="eval").body) == ("pkg.cycle", "Box")
 
@@ -280,6 +295,94 @@ def test_removed_code_still_leads_to_its_users() -> None:
     assert "calls cancelled" in _leads(BEFORE, gone)["queue"]
 
 
+OPTIONS = """
+from dataclasses import dataclass, field
+LIMIT = 3
+@dataclass
+class Options:
+    seed: int = 1
+    top: int = 0
+def consume(opts: Options):
+    return opts.seed
+def other(thing):
+    return thing.seed
+def by_position():
+    return Options(4)
+def by_name():
+    return Options(seed=4, top=2)
+def limited():
+    return LIMIT
+"""
+
+
+def _declared(before: str, after: str) -> dict[str, tuple[str, ...]]:
+    return {d.label: d.changes for d in code_graph.changed_declarations({"m": ast.parse(before)}, {"m": ast.parse(after)})}
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    ("seed: int = 1", "seed: int = 2", {"Options.seed": ("default 1 -> 2",)}),
+    ("seed: int = 1", "seed: int", {"Options.seed": ("default 1 -> none",)}),
+    ("seed: int = 1", "seed: list = field(default_factory=list)",
+     {"Options.seed": ("default 1 -> field(default_factory=list)", "type int -> list")}),
+    ("seed: int = 1", "new: int = 0\n    seed: int = 1",
+     {"Options.new": ("added",), "Options.seed": ("position 1 -> 2",), "Options.top": ("position 2 -> 3",)}),
+    ("seed: int = 1", "seed: int = 1\n    new: int = field(default=0, kw_only=True)", {"Options.new": ("added",)}),
+    ("seed: int = 1", "seed: int = field(default=1, kw_only=True)",
+     {"Options.seed": ("default 1 -> field(default=1, kw_only=True)", "position 1 -> keyword only"),
+      "Options.top": ("position 2 -> 1",)}),
+    ("    top: int = 0\n", "", {"Options.top": ("removed",)}),
+    ("LIMIT = 3", "LIMIT = 4", {"LIMIT": ("value 3 -> 4",)}),
+    ("LIMIT = 3", "LIMIT = 3\nNEW = 1", {}),
+    ("LIMIT = 3", "LIMIT = 3  # Same.", {}),
+])
+def test_a_changed_declaration_says_what_changed(old, new, expected) -> None:
+    assert OPTIONS.count(old) == 1
+    assert _declared(OPTIONS, OPTIONS.replace(old, new)) == expected
+
+
+def test_a_constant_moved_to_another_module_is_not_a_change() -> None:
+    old = {"a": ast.parse("LIMIT = 3"), "b": ast.parse("")}
+    assert code_graph.changed_declarations(old, {"a": old["b"], "b": old["a"]}) == []
+
+
+def test_a_field_only_edit_leads_to_its_users_builders_and_tests(tmp_path, capsys, monkeypatch) -> None:
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+    (tmp_path / "hipengine").mkdir()
+    (tmp_path / "tests").mkdir()
+    # The field's name is everywhere, so only naming its class makes a test relevant.
+    for i in range(25):
+        (tmp_path / f"tests/test_{i}.py").write_text("def test():\n    assert other.seed == 1\n")
+    (tmp_path / "tests/test_opts.py").write_text("def test():\n    assert Options().seed == 1\n")
+    file = tmp_path / "hipengine/options.py"
+    file.write_text(OPTIONS)
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "one")
+    monkeypatch.setattr(code_graph, "ROOT", tmp_path)
+    monkeypatch.setattr(code_graph, "Graph", lambda trees=("hipengine",), sources=None: Graph(tmp_path, trees, sources))
+
+    def impact(source):
+        file.write_text(source)
+        assert code_graph.main(["impact", "--json"]) == 0
+        found = json.loads(capsys.readouterr().out)
+        assert found["changed"] == []
+        return ({lead["function"]: [r["why"] for r in lead["reasons"]] for lead in found["read_next"]},
+                [t["file"] for t in found["tests"]])
+
+    read, tests = impact(OPTIONS.replace("seed: int = 1", "seed: int = 2"))
+    assert read == {"consume": ["uses Options.seed"], "other": ["uses the name seed"],
+                    "by_name": ["uses Options.seed"]}
+    assert list(read)[-1] == "other" and tests == ["tests/test_opts.py"]
+    read, tests = impact(OPTIONS.replace("seed: int = 1", "new: int = 0\n    seed: int = 1"))
+    assert read == {"by_position": ["passes Options fields by position"]}
+    read, _ = impact(OPTIONS.replace("top: int = 0", "top: int = 5"))
+    assert read["by_position"] == ["builds Options with the default top"]
+    read, _ = impact(OPTIONS.replace("LIMIT = 3", "LIMIT = 4"))
+    assert read == {"limited": ["uses LIMIT"]}
+
+
 def test_impact_reads_both_revisions(tmp_path, capsys, monkeypatch) -> None:
     def git(*args):
         subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
@@ -304,13 +407,17 @@ def test_impact_reads_both_revisions(tmp_path, capsys, monkeypatch) -> None:
 
     working = impact()
     assert [c["function"] for c in working["changed"]] == ["Batcher.run"]
-    assert working["fields"] == {"S": {"added": ["added"], "removed": []}}
+    assert [(d["name"], d["changes"]) for d in working["declared"]] == [("S.added", ["added"])]
     assert [c["omits"] for c in working["copies"]] == [["added"]]
     assert "Batcher.queue" in [lead["function"] for lead in working["read_next"]]
     assert working["tests"] == [{"file": "tests/test_x.py", "names": ["cancelled"], "asserting_lines": 1}]
     git("commit", "-qam", "two")
     file.write_text("broken = 1\n")  # A range describes its own trees, not this one.
-    assert impact("HEAD^..HEAD") == working
+    (tmp_path / "tests/test_later.py").write_text("def test():\n    assert cancelled(2)\n")
+    past = impact("HEAD^..HEAD")
+    assert past.pop("tests_from") == "HEAD" and working.pop("tests_from") == "working tree"
+    assert past == working
+    assert len(impact("HEAD^..HEAD", "--current-tests")["tests"]) == 2
 
 
 @pytest.mark.parametrize("argv", [
