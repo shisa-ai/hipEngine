@@ -246,7 +246,7 @@ def test_qwen35_paro_row_sampling_state_binds_thinking_budget() -> None:
         thinking_soft_close_window=1,
     )
 
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     assert state.thinking_budget is not None
     assert state.thinking_budget.close_sequence == (42, 43)
     assert state.thinking_budget.hard_token_cap == 1
@@ -265,7 +265,7 @@ def test_qwen35_paro_row_sampling_state_binds_request_forced_tokens() -> None:
         forced_token_reason="tool_choice_required",
     )
 
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
 
     assert state.forced_tokens == (77, 78)
     assert state.forced_token_reason == "tool_choice_required"
@@ -279,7 +279,7 @@ def test_qwen35_paro_row_sampling_state_queues_post_thinking_forced_tokens() -> 
         post_thinking_forced_token_reason="tool_choice_required",
     )
 
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     state.observe(42)
     state.observe(43)
     state.prepare_for_selection()
@@ -295,7 +295,7 @@ def test_qwen35_paro_row_sampling_state_repairs_tool_close_suffix() -> None:
         force_sequence_completion_reason="tool_call_close_repair",
     )
 
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     state.observe(70)
 
     assert state.forced_tokens == (71,)
@@ -304,7 +304,7 @@ def test_qwen35_paro_row_sampling_state_repairs_tool_close_suffix() -> None:
 
 def test_qwen35_paro_row_sampling_state_queues_json_object_close_suffix() -> None:
     request = _request(json_object_close_forcing=True)
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     tokenizer = SimpleNamespace(encode=lambda text: [71] if text == "}" else [])
 
     qwen35._queue_json_object_close_if_needed(
@@ -325,7 +325,7 @@ def test_qwen35_paro_telemetry_reports_post_thinking_forced_queue() -> None:
         post_thinking_forced_tokens_pending=(77, 78),
         post_thinking_forced_token_reason="tool_choice_required",
     )
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     state.observe(99)
 
     telemetry = qwen35._telemetry_for_tokens(
@@ -349,7 +349,7 @@ def test_qwen35_paro_telemetry_reports_sequence_completion_repair() -> None:
         force_sequence_completion_token_sequences=((70, 71),),
         force_sequence_completion_reason="tool_call_close_repair",
     )
-    state = qwen35._row_sampling_state(request, [1, 2], row_index=0)
+    state = qwen35.row_sampling_state(request, [1, 2], row_index=0)
     state.observe(70)
 
     telemetry = qwen35._telemetry_for_tokens(

@@ -26,7 +26,7 @@ from hipengine.generation.sampling import (
     normalize_stop_token_sequences,
     plan_sampler,
     speculative_mtp_sampling_blockers,
-    thinking_budget_state_from_params,
+    row_sampling_state,
 )
 from hipengine.kvcache import KVTransaction
 from hipengine.speculative.interfaces import (
@@ -1125,21 +1125,12 @@ class ResidentBatchScheduler:
         sampling_params = sampling or PerRowSamplingParams()
         self._pending.append(RequestState.from_tokens(rid, prompt_row, max_new_tokens=max_new_tokens))
         self._sampling[rid] = sampling_params
-        self._sampling_states[rid] = RowSamplingState(
-            prompt_tokens=prompt_row,
-            seed=sampling_params.resolved_seed(request_id=rid, row_index=row_index),
-            request_id=rid,
+        self._sampling_states[rid] = row_sampling_state(
+            sampling_params,
+            prompt_row,
             row_index=row_index,
-            stop_token_sequences=sampling_params.stop_token_sequences,
-            forced_tokens_pending=sampling_params.forced_tokens_pending,
-            forced_token_reason=sampling_params.forced_token_reason,
-            post_thinking_forced_tokens_pending=sampling_params.post_thinking_forced_tokens_pending,
-            post_thinking_forced_token_reason=sampling_params.post_thinking_forced_token_reason,
-            force_sequence_completion_token_sequences=sampling_params.force_sequence_completion_token_sequences,
-            force_sequence_completion_reason=sampling_params.force_sequence_completion_reason,
-            json_object_close_forcing=sampling_params.json_object_close_forcing,
-            tool_call_constraint=sampling_params.tool_call_constraint,
-            thinking_budget=thinking_budget_state_from_params(sampling_params),
+            request_id=rid,
+            seed=sampling_params.resolved_seed(request_id=rid, row_index=row_index),
         )
         self._observability[rid] = _RequestObservabilityState(
             submitted_at=self._clock(),

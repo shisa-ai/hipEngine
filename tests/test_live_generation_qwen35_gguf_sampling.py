@@ -2610,7 +2610,7 @@ def test_gguf_sampled_packed_unavailable_reports_model_serial_fallback(monkeypat
     sampling_request = qwen35_gguf._request_with_tokenizer_eos(request, tokenizer)
     rows = []
     for row_index, (request_id, prompt_ids) in enumerate(((10, (10, 11)), (11, (20,)))):
-        state = qwen35_gguf._gguf_row_sampling_state(
+        state = qwen35_gguf.row_sampling_state(
             sampling_request,
             list(prompt_ids),
             row_index=row_index,
@@ -6649,7 +6649,7 @@ def test_gguf_telemetry_reports_post_thinking_forced_queue_before_close() -> Non
         post_thinking_forced_tokens_pending=(3, 16),
         post_thinking_forced_token_reason="tool_choice_required",
     )
-    state = qwen35_gguf._gguf_row_sampling_state(request, [10, 11], row_index=0)
+    state = qwen35_gguf.row_sampling_state(request, [10, 11], row_index=0)
     state.observe(1)
 
     telemetry = qwen35_gguf._gguf_telemetry(

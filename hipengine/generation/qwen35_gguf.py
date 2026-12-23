@@ -95,10 +95,9 @@ from hipengine.generation.sampling import (
     RowSamplingState,
     SamplingMode,
     plan_sampler,
-    row_seed_for_index,
+    row_sampling_state,
     select_token,
     supports_native_gpu_sampling,
-    thinking_budget_state_from_params,
 )
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.qwen35_gguf import (
@@ -6877,7 +6876,7 @@ class Qwen35GGUFBringupGenerator:
         timing: dict[str, float] | None = None,
     ) -> GenerationOutput:
         sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
-        state = _gguf_row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         samples = []
         raise_if_generation_deadline_expired(request)
         result = session.prefill(prompt_ids, return_logits=True)
@@ -7025,7 +7024,7 @@ class Qwen35GGUFBringupGenerator:
     ) -> Iterator[GenerationStreamChunk]:
         sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
         telemetry_timing = {"tokenize_ms": max(0.0, float(tokenize_ms))}
-        state = _gguf_row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         generated_ids: list[int] = []
         live_phase = None if state.thinking_budget is not None else "answer"
         decoder = _GGUFStreamDecoder(self.tokenizer)
@@ -12018,7 +12017,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 row.request,
                 self.generator.tokenizer,
             )
-            sampling_state = _gguf_row_sampling_state(
+            sampling_state = row_sampling_state(
                 sampling_request,
                 list(row.prompt_ids),
                 row_index=row.row_index,
@@ -14435,29 +14434,6 @@ def _request_with_tokenizer_eos(
     if eos_token_id is None:
         return request
     return replace(request, eos_token_id=int(eos_token_id))
-
-
-def _gguf_row_sampling_state(
-    request: GenerationRequest,
-    prompt_ids: list[int],
-    *,
-    row_index: int,
-) -> RowSamplingState:
-    return RowSamplingState(
-        prompt_tokens=tuple(int(token) for token in prompt_ids),
-        seed=row_seed_for_index(request, row_index),
-        row_index=row_index,
-        stop_token_sequences=request.stop_token_sequences,
-        forced_tokens_pending=request.forced_tokens_pending,
-        forced_token_reason=request.forced_token_reason,
-        post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-        post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-        force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-        force_sequence_completion_reason=request.force_sequence_completion_reason,
-        json_object_close_forcing=request.json_object_close_forcing,
-        tool_call_constraint=request.tool_call_constraint,
-        thinking_budget=thinking_budget_state_from_params(request),
-    )
 
 
 def _gguf_generation_output(
