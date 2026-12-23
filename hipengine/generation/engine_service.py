@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping
 import time
 import traceback
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Callable, Iterator, Sequence
 
 from hipengine.generation.concurrency2 import (
@@ -48,6 +49,14 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 300.0
 # Log one diagnostic line when a command waits this long, so an operator can see
 # what the driver was doing instead of only a timeout traceback.
 DEFAULT_SLOW_COMMAND_WARN_SECONDS = 10.0
+
+# These drive the whole model themselves instead of joining the scheduler, so no
+# scheduled request may be resident while one runs.
+_IDLE_ENGINE_METHODS = frozenset({
+    "generate_multimodal_detailed",
+    "generate_multimodal_speculative_mtp_detailed",
+})
+_SUBMIT_COMMANDS = frozenset({"submit", "submit_many", "submit_speculative_many"})
 
 # The server configures this logger for its own output, so a slow-command or
 # timeout diagnostic lands in the server log with the rest of the request lines.
@@ -159,6 +168,10 @@ class _ServiceCommand:
     method_name: str | None = None
     args: tuple[Any, ...] = ()
     kwargs: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def needs_idle_engine(self) -> bool:
+        return self.kind == "control" and self.method_name in _IDLE_ENGINE_METHODS
 
 
 class EngineServiceHandle:
@@ -297,6 +310,9 @@ class EngineService:
             getattr(driver, "canonical_token_events", True)
         )
         self._commands: queue.Queue[_ServiceCommand] = queue.Queue(maxsize=queue_size)
+        # Driver thread only: a command that needs the engine idle, and the
+        # submissions that arrived behind it and must not overtake it.
+        self._held: deque[_ServiceCommand] = deque()
         self._stream_queue_max_chunks = configured_stream_bound
         self._idle_wait_seconds = idle_wait
         self._command_timeout_seconds = command_timeout
@@ -478,7 +494,10 @@ class EngineService:
             # Unset on an instance built by object.__new__ in tests, and the
             # delegation below would otherwise recurse until the stack dies.
             raise AttributeError(name)
-        return getattr(self._driver, name)
+        value = getattr(self._driver, name)
+        if name in _IDLE_ENGINE_METHODS and callable(value):
+            return partial(self._control, name)
+        return value
 
     def submit_child(
         self,
@@ -863,7 +882,7 @@ class EngineService:
             "sole_driver": True,
             "driver_thread_id": self.driver_thread_id,
             "active_children": len(self._states_by_service_id),
-            "command_queue_depth": self._commands.qsize(),
+            "command_queue_depth": self._commands.qsize() + len(self._held),
             "speculative_routes": {
                 "engine_service_verify_chain": int(
                     self._speculative_route_counts["engine_service_verify_chain"]
@@ -1013,6 +1032,7 @@ class EngineService:
         driver_error: BaseException | None = None
         try:
             while shutdown_response is None:
+                self._release_held_commands()
                 if not self._states_by_service_id:
                     try:
                         command = self._commands.get(timeout=0.1)
@@ -1180,7 +1200,21 @@ class EngineService:
                         error=reclaim_error or GenerationCancelled(details),
                     )
 
+    def _release_held_commands(self) -> None:
+        while self._held and not (
+            self._held[0].needs_idle_engine and self._states_by_service_id
+        ):
+            self._run_command(self._held.popleft())
+
     def _process_command(self, command: _ServiceCommand) -> _CommandResponse | None:
+        if (command.needs_idle_engine and (self._held or self._states_by_service_id)) or (
+            command.kind in _SUBMIT_COMMANDS and self._held
+        ):
+            self._held.append(command)
+            return None
+        return self._run_command(command)
+
+    def _run_command(self, command: _ServiceCommand) -> _CommandResponse | None:
         self._active_command_kind = command.kind
         self._active_command_method = command.method_name
         self._active_command_started_at = time.monotonic()
@@ -1213,7 +1247,7 @@ class EngineService:
                 parts.append(f"driver_command_s={now - command_started_at:.1f}")
         if tick_started_at is not None:
             parts.append(f"driver_tick_s={now - tick_started_at:.1f}")
-        parts.append(f"queued_commands={self._commands.qsize()}")
+        parts.append(f"queued_commands={self._commands.qsize() + len(self._held)}")
         parts.append(f"active_requests={len(self._states_by_service_id)}")
         parts.append(f"driver_alive={'yes' if self._thread.is_alive() else 'no'}")
         return " ".join(parts)
@@ -1267,7 +1301,7 @@ class EngineService:
     def _process_command_inner(self, command: _ServiceCommand) -> _CommandResponse | None:
         if command.kind == "shutdown":
             return command.response
-        if command.kind in {"submit", "submit_many", "submit_speculative_many"}:
+        if command.kind in _SUBMIT_COMMANDS:
             states = (
                 (command.state,)
                 if command.kind == "submit" and command.state is not None
@@ -1652,7 +1686,7 @@ class EngineService:
     def _fail_pending_commands(self, error: BaseException) -> None:
         while True:
             try:
-                command = self._commands.get_nowait()
+                command = self._held.popleft() if self._held else self._commands.get_nowait()
             except queue.Empty:
                 return
             if command.kind == "shutdown":

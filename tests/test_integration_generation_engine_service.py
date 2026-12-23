@@ -1465,3 +1465,84 @@ def test_generation_batcher_shutdown_waits_for_independent_model_thread() -> Non
         assert batcher.active() is False
 
     asyncio.run(run())
+
+
+class _WholeModelDriver(_FakeSoleDriver):
+    """Records which text requests are resident when an image is generated."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.polling = threading.Event()
+        self.step = threading.Semaphore(0)
+        self.order: list[object] = []
+
+    def submit_detailed(self, request):
+        self.order.append(str(request.prompts[0]))
+        return super().submit_detailed(request)
+
+    def poll(self, *, max_ticks: int = 1):
+        self.polling.set()
+        assert self.step.acquire(timeout=5.0)
+        return super().poll(max_ticks=max_ticks)
+
+    def _image(self, prompt, image, request):
+        self.order.append((prompt, len(self._active)))
+        return GenerationOutput(text=prompt)
+
+    generate_multimodal_detailed = _image
+    generate_multimodal_speculative_mtp_detailed = _image
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5.0
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize(
+    "method", ["generate_multimodal_detailed", "generate_multimodal_speculative_mtp_detailed"]
+)
+def test_image_generation_waits_for_resident_text_and_is_not_overtaken(method: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    driver = _WholeModelDriver()
+    service = EngineService(driver, idle_wait_seconds=0.0)
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            first = service.submit_child(_request("first:3"))
+            assert driver.polling.wait(5.0)
+            image = pool.submit(getattr(service, method), "image", None, _request("image"))
+            _wait_for(lambda: service._commands.qsize() == 1)
+            driver.step.release()
+            _wait_for(lambda: service._commands.empty())
+            later = [pool.submit(service.submit_child, _request(f"later{i}:1")) for i in range(2)]
+            driver.step.release(20)
+            assert image.result(5.0).text == "image"
+            for handle in (first, *(item.result(5.0) for item in later)):
+                handle.result(5.0)
+    finally:
+        driver.step.release(100)
+        service.close()
+    assert driver.order[:2] == ["first:3", ("image", 0)]
+    assert sorted(driver.order[2:]) == ["later0:1", "later1:1"]
+
+
+def test_closing_answers_an_image_that_was_still_waiting() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    driver = _WholeModelDriver()
+    service = EngineService(driver, idle_wait_seconds=0.0)
+    with ThreadPoolExecutor(2) as pool:
+        service.submit_child(_request("first:50"))
+        assert driver.polling.wait(5.0)
+        image = pool.submit(service.generate_multimodal_detailed, "image", None, _request("image"))
+        _wait_for(lambda: service._commands.qsize() == 1)
+        driver.step.release()
+        _wait_for(lambda: service._commands.empty())
+        closing = pool.submit(service.close)
+        driver.step.release(100)
+        with pytest.raises(RuntimeError, match="closed"):
+            image.result(5.0)
+        closing.result(5.0)
+    assert driver.order == ["first:50"]

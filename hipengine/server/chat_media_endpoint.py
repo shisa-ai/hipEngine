@@ -144,6 +144,7 @@ class ChatMediaEndpoint:
         lifecycle: _RequestLifecycle,
     ) -> dict[str, Any]:
         prompt, items = media
+        await lifecycle.run(self._service.batcher.after_startup_smoke())
         engine = self._service.engine()
         # A prompt-driven model's task *is* its prompt. An image-only request
         # (no text part, or only whitespace) means "do the model's default
