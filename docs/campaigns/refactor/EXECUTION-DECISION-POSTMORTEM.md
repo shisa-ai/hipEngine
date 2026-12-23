@@ -16,7 +16,7 @@ The first audit (`956d014ee`) closed too early. Review found, among other things
 | Change streaming error handling | `prepare_single_stream`, `submit_single_stream` and `report_single_stream_failure` in `hipengine/server/api.py` | Chat still emits its own role event. A failure after headers must travel in the stream. |
 | Move cached pages | `hipengine/kvcache/pool.py`: `backing_pages` and `contiguous_backing_page` | A direct view needs contiguous backing. A readable page is not necessarily writable. The runner still checks shared ownership before copying back. |
 | Change slot or workspace lifetime | `resident_slot_view` and `close` in `hipengine/runtime/qwen35_gguf_runner.py` | Slots borrow scratch but have their own cursors and capture leases. The batch owner must check all borrowers before teardown. |
-| Recover from a failed speculative step | [Execution ownership](../reference/EXECUTION-OWNERSHIP.md) and `hipengine/generation/qwen35_gguf_mtp2.py` | The executor knows which rows may have changed. The scheduler knows which tokens it published. Neither fact alone proves retry is safe. |
+| Recover from a failed speculative step | [Execution ownership](../../reference/EXECUTION-OWNERSHIP.md) and `hipengine/generation/qwen35_gguf_mtp2.py` | The executor knows which rows may have changed. The scheduler knows which tokens it published. Neither fact alone proves retry is safe. |
 
 `git diff --numstat 08e459d71..371dede39` shows **−271 lines** in `server/api.py`, **+323** in `qwen35_gguf_mtp2.py`, **+380** across `hipengine/` and **+4,951** across `tests/`. We removed duplicated stream handling but added rollback and failure handling that had been missing. The large runner and generator files still cost readers time. We did not measure developer effort, and we found no reason to put unrelated model families behind a universal runner (`469d310a5`).
 
@@ -75,7 +75,7 @@ Multi-token prediction (MTP) proposes tokens for the target model to verify. Whe
 | hipBLASLt failures used a different status space and could be treated as local replay failures. | Use `HipblasLtError` and classify it as a device fault during recovery. | `27aa1f944`, `26da1fb97` |
 | An apparently consistent cursor or identifiable group could allow fallback despite a device fault (H1). | Check for device faults before either fallback or request-level containment. | `20b4cfea7` |
 
-**Related work outside the count.** The lead-in separated incompatible thinking budgets (`5dec49c46`). A parallel [cache-history investigation](REASONING-CONTROLS.md#qwen36-history-dependent-output) traced Qwen3.6 output changes on cache misses to gaps selecting a different prefill executor. `a78dbe62f` addressed that selection; `d2f717bc2` recorded the evidence here. Tests for stale KV bytes, shifted and gapped prefix attention, and swapped private suffixes (`978cb1e03`, `9dbb766a7`, `a4d634058`) also protected behavior that already worked. They were not additional bugs.
+**Related work outside the count.** The lead-in separated incompatible thinking budgets (`5dec49c46`). A parallel [cache-history investigation](../REASONING-CONTROLS.md#qwen36-history-dependent-output) traced Qwen3.6 output changes on cache misses to gaps selecting a different prefill executor. `a78dbe62f` addressed that selection; `d2f717bc2` recorded the evidence here. Tests for stale KV bytes, shifted and gapped prefix attention, and swapped private suffixes (`978cb1e03`, `9dbb766a7`, `a4d634058`) also protected behavior that already worked. They were not additional bugs.
 
 ## How to catch the next one
 
@@ -86,7 +86,7 @@ Multi-token prediction (MTP) proposes tokens for the target model to verify. Whe
 
 ## Evidence and remaining work
 
-The [integrated audit](../../worklog/entries/20261222T193438.658674Z-lhl-execution-decisions-integrated-audit-f3c361.md) records the passing default suite and live `hipengine serve` checks on zbook with Qwen3.8-27B Q4_K_M. All 36 serial responses matched the earlier capture on text, token IDs, finish details and recorded speculation fields. The [concurrent JSON reproducer](../../worklog/entries/20261222T110634.552344Z-lhl-packed-mtp-constraints-5ae7df.md) went from six invalid responses to six valid ones matching serial IDs. These are different comparisons: preserving a good baseline and correcting a known failure.
+The [integrated audit](../../../worklog/entries/20261222T193438.658674Z-lhl-execution-decisions-integrated-audit-f3c361.md) records the passing default suite and live `hipengine serve` checks on zbook with Qwen3.8-27B Q4_K_M. All 36 serial responses matched the earlier capture on text, token IDs, finish details and recorded speculation fields. The [concurrent JSON reproducer](../../../worklog/entries/20261222T110634.552344Z-lhl-packed-mtp-constraints-5ae7df.md) went from six invalid responses to six valid ones matching serial IDs. These are different comparisons: preserving a good baseline and correcting a known failure.
 
 The short, non-interleaved timing comparison cannot establish a throughput change. The default suite was not `--suite all`. We did not establish identical output across batch schedules or explain the earlier GPU hang.
 
