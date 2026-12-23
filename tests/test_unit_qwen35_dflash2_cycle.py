@@ -82,6 +82,37 @@ def test_cycle_emits_the_target_sequence(monkeypatch, on_device, wrong_at, budge
     assert freed and sorted(b.ptr for b in freed) == sorted(b.ptr for b in allocated)
 
 
+def test_confident_prefix_stops_where_the_whole_prefix_becomes_unlikely():
+    def rows(*confidence):
+        # Two candidates per row; the path takes the better one.
+        return np.log([[p, 1.0 - p] for p in confidence]) + 17.0
+
+    assert cycle._confident_prefix(rows(.99, .99, .99, .99, .99, .99, .99)) == 7
+    # 0.6 * 0.6 = 0.36 is kept; a third 0.6 gives 0.216.
+    assert cycle._confident_prefix(rows(.6, .6, .6, .99, .99, .99, .99)) == 2
+    # One draft is always verified, however unsure the selector is.
+    assert cycle._confident_prefix(np.zeros((7, 16))) == 1
+
+
+def test_cycle_accounts_for_blocks_of_different_lengths(monkeypatch):
+    session, native, appended, _, _ = _case(monkeypatch, wrong_at=7)
+    lengths, sizes = iter([2, 7, 1, 4, 7, 7]), []
+
+    def propose(_session, _native, _ids, bonus, _runtime):
+        sizes.append(next(lengths))
+        return [bonus + i + 1 for i in range(sizes[-1])]
+
+    monkeypatch.setattr(cycle, "_propose", propose)
+    result = cycle.run_dflash2_cycle(
+        session, native, prompt_ids=(1, 2, 3), max_new_tokens=19,
+        runtime=NS(device_synchronize=lambda: None), candidate_budget=7)
+    assert result["output_ids"] == list(range(100, 119))
+    assert sizes == [2, 7, 1, 4]
+    assert result["diagnostics"]["proposed_draft_tokens"] == 14
+    assert result["mean_acceptance"] == 1.0
+    assert [rows for rows, _ in appended[1:]] == [3, 8, 2]
+
+
 def test_long_prompt_captures_only_the_draft_window(monkeypatch):
     session, native, appended, allocated, _ = _case(monkeypatch, wrong_at=0)
     native.sliding_window = 5

@@ -38,6 +38,12 @@ from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets
 
 STAGES = ("draft", "verify", "commit", "append")
 
+# Verify a draft only while the selector gives the whole prefix up to it at
+# least this probability. Each extra target row costs 3-4 ms on gfx1151 against
+# about 30 ms per delivered token, and the selector is overconfident at the low
+# end (0.34 stated, 0.12 accepted). The optimum is flat from 0.2 to 0.35.
+MIN_PREFIX_CONFIDENCE = 0.25
+
 
 class RawArgmaxControl:
     """Plain greedy selection with a length-only finish rule."""
@@ -102,8 +108,19 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
             free(buffer, runtime=runtime)
 
 
+def _confident_prefix(scores) -> int:
+    """Count the leading drafts worth a target row; at least one.
+
+    The selector's path takes the best score of every row, so the softmax of
+    that best score is its confidence in the draft given the ones before it.
+    """
+    scores = np.asarray(scores, dtype=np.float64)
+    confidence = 1.0 / np.exp(scores - scores.max(axis=1, keepdims=True)).sum(axis=1)
+    return max(1, int((np.cumprod(confidence) >= MIN_PREFIX_CONFIDENCE).sum()))
+
+
 def _propose(session, native, ids_buf, bonus: int, runtime) -> list[int]:
-    """Draft the full trained block and return the selector's path."""
+    """Draft the full trained block and return the selector's confident prefix."""
     runner = session.runner
     block = native.block_size
     tokens = np.full(block, native.config.mask_token_id, dtype=np.int64)
@@ -124,8 +141,8 @@ def _propose(session, native, ids_buf, bonus: int, runtime) -> list[int]:
             in_features=runner.hidden_size, out_features=runner.vocab_size,
             activation_dtype=GGUF_ACTIVATION_BF16, output_dtype=GGUF_OUTPUT_F32,
             runtime=runtime)
-    path, _ = native.select(hidden, None, native.logits.ptr, np.asarray([bonus], np.int32))
-    return [int(token) for token in path]
+    path, scores = native.select(hidden, None, native.logits.ptr, np.asarray([bonus], np.int32))
+    return [int(token) for token in path[:_confident_prefix(scores)]]
 
 
 def _append_verified_taps(native, verified, tap_layers, rows: int, runtime) -> None:
@@ -164,8 +181,8 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
                        candidate_budget=None, control=None):
     """Yield ``None`` after prefill, then an update per committed group of tokens.
 
-    ``candidate_budget`` truncates the verified prefix. The drafter always runs
-    its trained block geometry.
+    ``candidate_budget`` caps the verified prefix, which also ends early where
+    the selector loses confidence. The drafter always runs its trained block.
     """
     tap_layers = [int(layer) for layer in native.config.target_layer_ids]
     trained = int(native.block_size) - 1
@@ -174,7 +191,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
         raise ValueError("DFlash2 candidate budget must be positive")
     if control is None:
         control = RawArgmaxControl(max_new_tokens)
-    accepted = cycles = graph_cycles = logits_rows = 0
+    accepted = proposed = cycles = graph_cycles = logits_rows = 0
     elapsed = 0.0
     stage_s = dict.fromkeys(STAGES, 0.0)
 
@@ -183,14 +200,14 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
         return {
             "output_ids": list(control.output_ids), "elapsed_s": elapsed, "finished": finished,
             "draft_forwards": cycles, "graph_verify_cycles": graph_cycles,
-            "mean_acceptance": accepted / (cycles * n_verify) if cycles else 0.0,
+            "mean_acceptance": accepted / proposed if proposed else 0.0,
             "accepted_per_draft": accepted / cycles if cycles else 0.0,
             # The first token belongs to prefill, not to the timed cycles.
             "tokens_per_s": (count - 1) / elapsed if elapsed else 0.0,
             "finish_reason": "length",
             "diagnostics": {
                 "accepted_draft_tokens": accepted,
-                "proposed_draft_tokens": cycles * n_verify,
+                "proposed_draft_tokens": proposed,
                 "target_logits_rows_read": logits_rows,
                 **{f"{name}_s": value for name, value in stage_s.items()},
             },
@@ -231,7 +248,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             k = 0
             while True:
                 root = control.select(int(verified.token_ids[k]), read_logits)
-                if control.finished or k >= n_verify or root != drafts[k]:
+                if control.finished or k >= len(drafts) or root != drafts[k]:
                     break
                 k += 1
             session._commit_verify_linear_state_row(k, position=start_pos + k + 1)
@@ -243,6 +260,7 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
                 stage_s[name] += end - begin
             elapsed += marks[-1] - marks[0]
             accepted += k
+            proposed += len(drafts)
             cycles += 1
             yield update(control.finished)
     finally:
