@@ -242,21 +242,46 @@ def test_root_readme_is_compact_model_first_and_synced() -> None:
     assert "docs/HOWTO-README.md" in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
 
 
-def _expected_public_row(artifact: dict) -> str:
+def _expected_public_row(artifact: dict, key: str, prefill_artifact: dict) -> str:
     expected = f"| {artifact['model']} | {artifact['quant']} |"
-    for phase, tokens in [('prefill', 512), ('decode', 128)]:
-        rates = [tokens / r[phase + '_s'] for r in artifact['rows'] if r['visit'] >= 0]
-        summary = artifact['summary'][phase + '_tok_s']
-        assert (summary['min'], summary['median'], summary['max']) == (
-            min(rates), statistics.median(rates), max(rates)
-        )
-        expected += f" **{summary['median']:.1f}** |"
+    prefill = prefill_artifact['models'][key]
+    prefill_rates = [
+        4096 / row['prefill_s']
+        for row in prefill['rows']
+        if row['length'] == 4096 and row['visit'] >= 0
+    ]
+    prefill_summary = prefill['summary']['4096']['prefill_tok_s']
+    assert (prefill_summary['min'], prefill_summary['median'], prefill_summary['max']) == (
+        min(prefill_rates), statistics.median(prefill_rates), max(prefill_rates)
+    )
+    expected += f" **{prefill_summary['median']:.1f}** |"
+
+    release_prefill_rates = [
+        512 / row['prefill_s'] for row in artifact['rows'] if row['visit'] >= 0
+    ]
+    release_prefill_summary = artifact['summary']['prefill_tok_s']
+    assert (
+        release_prefill_summary['min'],
+        release_prefill_summary['median'],
+        release_prefill_summary['max'],
+    ) == (
+        min(release_prefill_rates),
+        statistics.median(release_prefill_rates),
+        max(release_prefill_rates),
+    )
+
+    decode_rates = [128 / row['decode_s'] for row in artifact['rows'] if row['visit'] >= 0]
+    decode_summary = artifact['summary']['decode_tok_s']
+    assert (decode_summary['min'], decode_summary['median'], decode_summary['max']) == (
+        min(decode_rates), statistics.median(decode_rates), max(decode_rates)
+    )
+    expected += f" **{decode_summary['median']:.1f}** |"
     return expected
 
 
 def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     root = Path(__file__).resolve().parents[1]
-    results = root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json'
+    results = root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json'
     report = json.loads(results.read_text(encoding='utf-8'))
     assert report['dirty'] is False and report['gpu_id'] == 'gfx1151'
     assert report['execution_profile'] == 'default'
@@ -264,6 +289,17 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
     assert report['prompt_tokens'] == 512 and report['capacity'] == 1
     assert report['prefix_cache'] == report['speculative_mtp_serving'] == 'off'
     assert set(report['models']) == {'q4', 'moe', 'ud', 'paro', 'dense', 'flash', 'gemma', 'muse', 'nemo', 'ornith'}
+    prefill_results = root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json'
+    prefill_report = json.loads(prefill_results.read_text(encoding='utf-8'))
+    assert set(prefill_report['models']) == set(report['models'])
+    sweep_table = (root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.md').read_text(encoding='utf-8')
+    for key in ('gemma', 'muse', 'nemo', 'ornith', 'moe', 'ud', 'paro', 'flash', 'dense', 'q4'):
+        artifact = report['models'][key]
+        values = ' | '.join(
+            f"{prefill_report['models'][key]['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
+            for length in (512, 1024, 4096)
+        )
+        assert f"| {artifact['model']} | {artifact['quant']} | {values} |" in sweep_table
     for key, model in report['models'].items():
         if key in ('nemo', 'paro'):
             assert model['execution_profile'] is None and model['manifest'] is None
@@ -277,18 +313,53 @@ def test_gfx1151_release_rates_match_repeated_public_requests() -> None:
             assert len({(r['prompt'], r['output']) for r in rows}) == 1
             if category == 'code':
                 assert rows[0]['prompt'] == model['logits']['prompt']
-        expected = _expected_public_row(model)
-        if key == 'nemo':
-            refreshed = json.loads((
-                root / 'benchmarks/results/2026-12-21-nemochonk-gfx1151-release.json'
-            ).read_text(encoding='utf-8'))
-            assert refreshed['dirty'] is False
-            assert len(refreshed['rows']) == 16
-            assert refreshed['model'] == model['model']
-            assert refreshed['quant'] == model['quant']
-            expected = _expected_public_row(refreshed)
+        expected = _expected_public_row(model, key, prefill_report)
         for path in (root / 'README.md', root / 'benchmarks/README.md'):
             assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
+
+
+def test_gfx1151_inkling2_public_rows_match_artifacts() -> None:
+    root = Path(__file__).resolve().parents[1]
+    prefill = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-inkling2-prefill-lengths.json').read_text(encoding='utf-8')
+    )
+    release = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-inkling2-release.json').read_text(encoding='utf-8')
+    )
+    assert prefill['family'] == release['family'] == 'packed'
+    assert prefill['dirty'] is release['dirty'] is False
+    assert prefill['execution_profile'] == release['execution_profile'] == 'production'
+    assert prefill['workload']['prompt_lengths'] == [512, 1024, 4096]
+    assert release['workload']['prompt_lengths'] == [512]
+    assert release['workload']['output_tokens'] == 129
+    for length in (512, 1024, 4096):
+        rates = [
+            length / row['prefill_s']
+            for row in prefill['rows']
+            if row['length'] == length and row['visit'] >= 0
+        ]
+        summary = prefill['summary'][str(length)]['prefill_tok_s']
+        assert (summary['min'], summary['median'], summary['max']) == (
+            min(rates), statistics.median(rates), max(rates)
+        )
+    decode_rates = [128 / row['decode_s'] for row in release['rows'] if row['visit'] >= 0]
+    decode = release['summary']['512']['decode_tok_s']
+    assert (decode['min'], decode['median'], decode['max']) == (
+        min(decode_rates), statistics.median(decode_rates), max(decode_rates)
+    )
+    expected = (
+        "| Inkling 2 Mini | GGUF `UD-Q4_K_M` | "
+        f"**{prefill['summary']['4096']['prefill_tok_s']['median']:.1f}** | "
+        f"**{decode['median']:.1f}** | 34.8 (DSpark) |"
+    )
+    for path in (root / 'README.md', root / 'benchmarks/README.md'):
+        assert expected in _strip_markdown_links(path.read_text(encoding='utf-8'))
+    values = ' | '.join(
+        f"{prefill['summary'][str(length)]['prefill_tok_s']['median']:.1f}"
+        for length in (512, 1024, 4096)
+    )
+    table = (root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.md').read_text(encoding='utf-8')
+    assert f"| Inkling 2 Mini | GGUF `UD-Q4_K_M` | {values} |" in table
 
 
 def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None:
@@ -326,10 +397,14 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     for key in ("numerical_passed", "state_passed", "lifecycle_passed"):
         assert gate["decision"][key] is True
     assert summary["correctness"]["public_api_plain_and_mtp_passed"] is True
-    release = json.loads((repo_root / 'benchmarks/results/2026-12-20-gfx1151-release/rates.json').read_text())
+    release = json.loads((repo_root / 'benchmarks/results/2026-12-22-gfx1151-release/rates.json').read_text())
     rates = release['models']['flash']['summary']
+    prefill = json.loads(
+        (repo_root / 'benchmarks/results/2026-12-22-gfx1151-prefill-lengths.json').read_text(encoding='utf-8')
+    )
+    prefill_4096 = prefill['models']['flash']['summary']['4096']['prefill_tok_s']
     speculative = json.loads(
-        (results.parent / '2026-12-20-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
+        (results.parent / '2026-12-22-gfx1151-mtp/rates.json').read_text(encoding='utf-8')
     )
     flash = speculative['models']['flash']
     measured = [row for row in flash['rows'] if row['visit'] >= 0]
@@ -339,7 +414,7 @@ def test_flashnext_gfx1151_october_same_host_artifacts_and_release_mtp() -> None
     assert decode == flash['decode_tok_s']['median']
     expected = (
         "| Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | "
-        f"**{rates['prefill_tok_s']['median']:.1f}** | "
+        f"**{prefill_4096['median']:.1f}** | "
         f"**{rates['decode_tok_s']['median']:.1f}** | "
         f"**{decode:.1f}** |"
     )
@@ -590,3 +665,60 @@ def test_gfx1151_legacy_paro_diagnostic_is_not_published() -> None:
     assert artifact["native_batch_width_profile"]["oracle_status"] == (
         "invalid_batch_shaped_c1_reference"
     )
+
+
+def test_gfx1151_qwen4_prefix_cache_public_rows_match_artifacts() -> None:
+    root = Path(__file__).resolve().parents[1]
+    multiturn = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-multiturn.json').read_text(encoding='utf-8')
+    )
+    session = json.loads(
+        (root / 'benchmarks/results/2026-12-23-gfx1151-qwen4-prefix-cache-session-replay.json').read_text(encoding='utf-8')
+    )
+    assert multiturn['provenance']['dirty'] is False
+    assert session['provenance']['dirty'] is False
+    assert multiturn['model']['quant'] == session['model']['quant'] == 'gguf_qwen4_35b_a3b_ud_q4_k_xl'
+    off = multiturn['modes']['off']['repetitions'][0]['summary']
+    radix = multiturn['modes']['radix']['repetitions'][0]['summary']
+    for label, kind in (
+        ('Coding, transcript resent', 'code_cumulative'),
+        ('Coding, transcript rebuilt', 'code_fixture'),
+        ('Chat (ShareGPT)', 'sharegpt'),
+    ):
+        off_kind = off['by_kind'][kind]
+        radix_kind = radix['by_kind'][kind]
+        wall_delta = 100.0 * (radix_kind['wall_ms'] - off_kind['wall_ms']) / off_kind['wall_ms']
+        if kind == 'sharegpt':
+            row = (
+                f"| {label} | {off_kind['output_tokens_per_second']:.2f} tok/s | "
+                f"{radix_kind['output_tokens_per_second']:.2f} tok/s | {wall_delta:.1f}% |"
+            )
+        else:
+            row = (
+                f"| {label} | {off_kind['output_tokens_per_second']:.2f} tok/s | "
+                f"**{radix_kind['output_tokens_per_second']:.2f}** tok/s | **{wall_delta:.1f}%** |"
+            )
+        for path in (root / 'README.md', root / 'benchmarks/README.md'):
+            assert row in path.read_text(encoding='utf-8')
+    all_wall_delta = 100.0 * (radix['wall_ms'] - off['wall_ms']) / off['wall_ms']
+    all_row = (
+        f"| All lanes | {off['output_tokens_per_second']:.2f} tok/s | "
+        f"**{radix['output_tokens_per_second']:.2f}** tok/s | **{all_wall_delta:.1f}%** |"
+    )
+    for path in (root / 'README.md', root / 'benchmarks/README.md'):
+        assert all_row in path.read_text(encoding='utf-8')
+
+    session_off = session['modes']['off']['repetitions'][0]['summary']
+    session_radix = session['modes']['radix']['repetitions'][0]['summary']
+    readme = (root / 'README.md').read_text(encoding='utf-8')
+    assert (
+        f"| Off | {session_off['output_tokens_per_second']:.2f} tok/s | "
+        f"{session_off['wall_ms'] / 1000.0 / session_off['turns']:.1f} s | 0/32 |"
+    ) in readme
+    assert (
+        f"| Radix | **{session_radix['output_tokens_per_second']:.2f} tok/s** | "
+        f"**{session_radix['wall_ms'] / 1000.0 / session_radix['turns']:.1f} s** | "
+        f"**{session_radix['hits']}/{session_radix['lookups']}** |"
+    ) in readme
+    speedup = session_radix['output_tokens_per_second'] / session_off['output_tokens_per_second']
+    assert f"**{speedup:.2f}x end-to-end throughput**" in readme

@@ -87,8 +87,10 @@ Use `--since REF` to isolate impact since a release, `--details` for configurati
 includes history. JSON includes the measurement identity and matching paths.
 `bench_tables.py --write` snapshots committed code, not dirty paths. `--check`
 replays that snapshot with the current evidence and needs its Git history.
-Refresh flags are not performance regressions. See
-[`campaigns/BENCHMARK-FRESHNESS.md`](campaigns/BENCHMARK-FRESHNESS.md).
+Refresh flags are not performance regressions. For the operational refresh
+procedure and environment/version capture, follow
+[`reference/BENCHMARK-REFRESH-CHECKLIST.md`](reference/BENCHMARK-REFRESH-CHECKLIST.md).
+See also [`campaigns/BENCHMARK-FRESHNESS.md`](campaigns/BENCHMARK-FRESHNESS.md).
 
 Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and
 only when the lead asks.

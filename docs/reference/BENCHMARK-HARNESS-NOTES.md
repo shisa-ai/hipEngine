@@ -242,9 +242,29 @@ Unless explicitly stated otherwise, hipEngine benchmarks run on:
 - Host: `therock` Python 3.12 env; PyTorch `2.11.0+rocm7.13.0` only when the `[torch]` dlpack extra is used
 - ROCm: 7.13.x series; HIP runtime `7.13.26162` (verify with `python3 -c "import torch; print(torch.version.hip)"` when torch is installed, otherwise `/opt/rocm/bin/hipcc --version`)
 
-Full spec and roofline derivation: `docs/ROOFLINE.md` §1 (hardware) and §2 (roofline fundamentals).
+For the gfx1151 / Strix Halo release-rate lane (Radeon 8060S, Ryzen AI MAX+ 395):
+
+- GPU: AMD Radeon 8060S Graphics (`gfx1151`), 120 GiB GTT + 512 MiB VRAM aperture, 125 GiB unified host memory
+- Host: `~/miniforge3/envs/therock102/bin/python3` (TheRock 10.2), Python 3.12.13; key packages at the 2026-12-22 refresh: numpy 2.4.6, scipy 1.18.1, pyyaml 6.0.3, jinja2 3.1.6, packaging 26.2
+- ROCm/HIP: TheRock `10.2.0` (`python -m rocm_sdk version`), HIP `7.17.26434-0000000`, AMD clang `24.0.0git`, Linux/driver `7.3.8-1-cachyos`
+- Power: AC online, `tuned` `accelerator-performance` active, `platform_profile=performance`, CPU governors `performance`, GPU DPM `auto`
+
+Full spec and roofline derivation: `docs/ROOFLINE.md` §1 (hardware) and §2 (roofline fundamentals); gfx1151 roofline is in [`ROOFLINE-gfx1151.md`](ROOFLINE-gfx1151.md).
 
 Capture at the top of every benchmark run:
+
+```bash
+python3 scripts/bench_host_env.py --output /tmp/bench-host-env.json
+# Or use the hermetic wrapper, which also checks power state and the GPU lock:
+scripts/run_gfx1151_bench.sh scripts/bench_host_env.py --output /tmp/bench-host-env.json
+```
+
+`bench_host_env.py` records host/kernel, driver, ROCm SDK version/targets/root,
+full `hipcc --version`, GPU and memory sysfs, power/tuned/governor state,
+Python version/executable, package versions, selected environment variables,
+and repository commit/dirty state. For the full refresh procedure and
+pitfalls, use [`BENCHMARK-REFRESH-CHECKLIST.md`](BENCHMARK-REFRESH-CHECKLIST.md).
+If the older manual capture block is still needed:
 
 ```bash
 rocminfo | grep -E 'Name:|gfx' | head -4
@@ -277,6 +297,19 @@ can appear to hang in `hipcc --version` probing instead of executing kernels.
 Artifact notes may show TheRock HIP `hipMemGetInfo` totals that differ from
 `rocm-smi`; use hipEngine tracked/owned allocation peaks for per-session rollups
 and keep sampled HIP memory as auxiliary evidence.
+
+### gfx1151 release-rate refresh (512/129 AR and MTP)
+
+For the published Strix Halo release-rate rows (`halo.py` 512-input/129-output
+AR plus the MTP/DFlash2/Assistant/DSpark drivers), follow
+[`BENCHMARK-REFRESH-CHECKLIST.md`](BENCHMARK-REFRESH-CHECKLIST.md). Use
+`scripts/run_gfx1151_bench.sh` (or reproduce its hermetic `env -i` wrapper)
+with the latest TheRock 10.2 environment
+`~/miniforge3/envs/therock102/bin/python3`; verify the power profile and
+`hipengine.__file__` before starting. Do not use the older
+`run_gfx1151_readme_refresh.sh` for these rows: that wrapper is the six-shape
+comparison sweep (`therock` env, llama.cpp lanes), not the release-rate
+protocol.
 
 ### gfx1151 README rows: use the committed UMA-aware wrapper
 

@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-22-gfx1151-release/rates.json",
+  "artifact_key": "nemo",
+  "benchmark": "release-rates",
+  "command": [
+    "benchmarks/results/2026-12-22-gfx1151-release/halo.py",
+    "nemo",
+    "/home/lhl/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "/tmp/rel011/ar/nemo.json"
+  ],
+  "commit": "584b2081b06b384eedbd7d96b56b3330d568665c",
+  "family": "nemochonk",
+  "host": "gfx1151",
+  "id": "2026-12-22-gfx1151-release-nemo",
+  "measured_at": "2026-12-22",
+  "model": "NemoChonk Nano 95B-A7B",
+  "notes": "",
+  "quant": "W8 + MXFP4",
+  "refresh_paths": [
+    "hipengine/generation/nemochonk*",
+    "hipengine/chat/nemochonk*",
+    "hipengine/runtime/nemochonk*",
+    "hipengine/loading/nemochonk*",
+    "hipengine/kernels/**/*nemochonk*",
+    "hipengine/quant/nemochonk*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 44.750913884277196,
+      "median": 44.733377110189764,
+      "min": 44.72523362329078,
+      "relative_stdev": 0.0002010767157667776
+    },
+    "prefill_tok_s": {
+      "max": 1489.1072446106643,
+      "median": 1428.4020600745237,
+      "min": 1397.293413142426,
+      "relative_stdev": 0.02399847761711907
+    },
+    "wall_s": {
+      "max": 3.2277920239721425,
+      "median": 3.2200550159905106,
+      "min": 3.2041587209969293,
+      "relative_stdev": 0.002633586229550558
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "execution_profile": "default",
+    "ignore_eos": true,
+    "kv_storage": "auto (BF16; NemoChonk uses internal FP8)",
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

@@ -125,26 +125,27 @@ decode steps.
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
-Except for Hy4, Laguna and Maple, these runs use 512 input tokens and 128
-decode steps. The MTP column uses separate workloads. Compare decoding modes
-using matched runs in the benchmark report, not adjacent columns.
+Prompt processing uses 4,096 input tokens except Hy4 (8K), Laguna and Maple.
+Text generation uses 512 input tokens and 128 decode steps; the MTP column
+uses separate workloads. Compare decoding modes using matched runs in the
+benchmark report, not adjacent columns.
 
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
-| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1884.1** | **43.0** | **68.7** |
+| Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
 | Hy4 Flash (8K) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | 233.64 | 15.26 | — |
-| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | — | — | 34.8 (DSpark) |
+| Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
-| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **613.5** | **13.9** | 36.7 (DFlash2) |
-| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **1378.3** | **44.6** | 61.9 |
-| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **1990.6** | **68.6** | 61.6 |
-| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2031.7** | **68.5** | — |
-| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **1818.6** | **60.8** | 68.3 |
-| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1675.7** | **68.8** | **70.7** |
-| Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1016.4** | **18.9** | **37.5** |
-| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **578.5** | **12.2** | **27.0** |
-| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2043.4** | **55.4** | 57.4 |
+| Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **616.5** | **14.0** | 36.8 (DFlash2) |
+| NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **2441.1** | **44.7** | 63.3 |
+| Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2498.5** | **68.5** | 60.5 |
+| Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2500.3** | **68.4** | — |
+| Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2472.4** | **60.7** | 67.2 |
+| Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1793.2** | **68.7** | **70.7** |
+| Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1628.2** | **18.9** | **43.3** |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **27.5** |
+| Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2852.3** | **56.9** | 64.1 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)
 
@@ -171,14 +172,14 @@ context from available GPU memory.
 Multi-turn conversations resend the whole transcript, so hipEngine reuses the
 KV pages and hybrid state of any 256-token-aligned prefix a later request
 repeats. Radix is the default for both the direct engine and HTTP serving
-(`--prefix-cache off` to disable). Qwen3.6-35B-A3B `UD-Q4_K_M` on Strix Halo:
+(`--prefix-cache off` to disable). Qwen4-35B-A3B `UD-Q4_K_XL` on Strix Halo:
 
 | Lane | Cache off | Cache on | Wall time |
 | --- | ---: | ---: | ---: |
-| Coding, transcript resent | 10.09 tok/s | **16.49** tok/s | **-38.8%** |
-| Coding, transcript rebuilt | 10.13 tok/s | **12.67** tok/s | **-20.0%** |
-| Chat (ShareGPT) | 29.50 tok/s | 29.15 tok/s | +1.2% |
-| All lanes | 16.93 tok/s | **20.81** tok/s | **-18.6%** |
+| Coding, transcript resent | 31.75 tok/s | **40.78** tok/s | **-22.1%** |
+| Coding, transcript rebuilt | 31.35 tok/s | **39.16** tok/s | **-20.0%** |
+| Chat (ShareGPT) | 49.75 tok/s | 50.09 tok/s | -0.7% |
+| All lanes | 40.67 tok/s | **45.61** tok/s | **-10.8%** |
 
 ### Serving several requests at once
 
@@ -198,17 +199,15 @@ correctness checks.
 ### Coding-Agent Session Replay
 
 Replaying a recorded coding session shows the benefit of avoiding repeated
-prompt processing. Qwen3.6-35B-A3B `UD_Q4_K_M` on Strix Halo (`gfx1151`):
+prompt processing. Qwen4-35B-A3B `UD-Q4_K_XL` on Strix Halo (`gfx1151`):
 
 | Prefix cache | End-to-end output | Average turn | Cache hits |
 | --- | ---: | ---: | ---: |
-| Off | 7.05 tok/s | 18.2 s | 0/32 |
-| Radix, default retention | 12.61 tok/s | 10.2 s | 19/32 |
-| Radix, 16 retained snapshots | **19.69 tok/s** | **6.5 s** | **30/32** |
+| Off | 24.94 tok/s | 5.1 s | 0/32 |
+| Radix | **38.26 tok/s** | **3.3 s** | **29/32** |
 
-**2.79x end-to-end throughput**, with 91% of prompt tokens reused rather than
-recomputed. The 16-snapshot setting uses more memory and is opt-in.
-[Results and retention guidance](benchmarks/README.md#current-default-notes).
+**1.53x end-to-end throughput**, with 69% of prompt tokens reused rather than
+recomputed. [Results and retention guidance](benchmarks/README.md#current-default-notes).
 
 ## Limits
 

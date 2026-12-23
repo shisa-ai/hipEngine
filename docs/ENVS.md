@@ -4,7 +4,7 @@ owns: Complete environment-variable reference and the recommended profiles for n
 ---
 # Environment variables
 
-Last updated: 2026-10-21
+Last updated: 2026-12-22
 
 This is the complete env-var reference for hipEngine. Every environment
 variable read by the runtime, the tests, or the bundled benchmark/development
@@ -57,28 +57,36 @@ shows the current gfx1151 clean-process wrapper.
 
 TheRock installs ROCm pieces inside the Python environment. Build the process
 environment around that prefix rather than mixing its libraries with
-`/opt/rocm`. The canonical gfx1151 prefix is the dedicated `therock` environment
-(Python 3.12, ROCm 10.1.0) in the `mambaforge` prefix, not the base interpreter;
-the base interpreter has no ROCm packages installed:
+`/opt/rocm`. For the current gfx1151 release-rate refresh, the verified prefix
+is `~/miniforge3/envs/therock102` (Python 3.12.13, ROCm 10.2.0, HIP
+`7.17.26434-0000000`). Older notes name `~/mambaforge/envs/therock` or
+`~/miniforge3/envs/therock`; verify the interpreter with
+`"$PY" -m rocm_sdk version` before measuring, and never use the 10.0 staging
+environment for a 10.2 row:
 
 ```bash
-ENV_PREFIX=~/mambaforge/envs/therock
+ENV_PREFIX=~/miniforge3/envs/therock102
 PY=$ENV_PREFIX/bin/python
 ROOT=$("$PY" -m rocm_sdk path --root)
-SITE=$ENV_PREFIX/lib/python3.12/site-packages
-ROCM_LIBS="$SITE/_rocm_sdk_core/lib:$SITE/_rocm_sdk_devel/lib:$SITE/_rocm_sdk_libraries/lib"
+ROCM_LIBS="$ROOT/lib:$ROOT/../_rocm_sdk_core/lib:$ROOT/../_rocm_sdk_libraries/lib"
 
 env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" \
   SHELL="$SHELL" TERM="${TERM:-xterm}" \
-  PATH="$ENV_PREFIX/bin:$ROOT/bin:$ROOT/lib/llvm/bin:/usr/local/bin:/usr/bin:/bin" \
+  PATH="$ROOT/bin:$(dirname "$PY"):/usr/local/bin:/usr/bin:/bin" \
   LD_LIBRARY_PATH="$ROCM_LIBS" \
   HIP_PATH="$ROOT" ROCM_PATH="$ROOT" HIP_LIB_PATH="$ROOT/lib" \
   HIP_INCLUDE_PATH="$ROOT/include" \
-  HIP_DEVICE_LIB_PATH="$ROOT/lib/llvm/amdgcn/bitcode" \
-  HIPENGINE_HIP_ARCH=gfx1151 PYTHONPATH=. \
+  HIPENGINE_HIP_ARCH=gfx1151 \
+  HIPENGINE_COMPILER_VERSION_FILE="$HIPCC_VERSION_FILE" \
+  PYTHONPATH=. OPENBLAS_NUM_THREADS=1 \
   "${PASSTHROUGH[@]}" \
   "$PY" <command>
 ```
+
+For the full gfx1151 release-rate procedure and the exact power/version checks,
+see [`reference/BENCHMARK-REFRESH-CHECKLIST.md`](reference/BENCHMARK-REFRESH-CHECKLIST.md).
+`scripts/run_gfx1151_bench.sh` implements this wrapper, records
+`scripts/bench_host_env.py`, and runs under `scripts/bench_gpu_monitor.py`.
 
 `env -i` discards the caller's environment, so an experiment switch such as
 `HIPENGINE_...=1 cmd` on the command line never reaches the child. The command
@@ -1048,6 +1056,26 @@ in [`benchmarks/HARNESSES.md`](../benchmarks/HARNESSES.md) for the protocols.
 | `SKIP_HIPENGINE_PREBUILD` | unset | `1` skips the hipEngine prebuild step in the TheRock wrapper scripts. |
 | `FIXTURE` / `DTYPE` / `ARMS` / `REQS` / `HERE` / `RECREATE` / `SITE` / `PORT` / `HOST` / `PYTHON` / `PYTHON_BIN` / `BASE_PYTHON` / `VENV` | per-script defaults | Per-script parameter locals (fixture path, dtype, arm list, requirement set, output root, recreate flag, site/port/host, and interpreter paths) read by the shell harnesses; each script assigns its own default. |
 
+### gfx1151 release benchmark wrapper (`run_gfx1151_bench.sh`, `bench_gpu_monitor.py`, `bench_host_env.py`)
+
+| Variable | Default | Values / notes |
+| --- | --- | --- |
+| `THEROCK_PY` | `~/miniforge3/envs/therock102/bin/python3` | TheRock 10.2 interpreter used for the hermetic `env -i` child. |
+| `REPO_ROOT` | wrapper repository root | Clean checkout or detached worktree measured by the run. |
+| `RUN_ID` | UTC timestamp | Run identifier used in the log and ledger. |
+| `LOGDIR` | `/tmp/hipengine-gfx1151-bench/$RUN_ID` | Output directory for environment manifest, log, ledger and `hipcc.txt`. |
+| `GPU_LOCK` | `/tmp/hipengine-gfx1151-perf.lock` | `flock` lock serializing gfx1151 GPU benchmarks. |
+| `GPU_IDLE_CHECK` | `1` | `0` skips the `fuser -s /dev/kfd` check (diagnostic only). |
+| `REQUIRE_CLEAN` | `1` | `0` allows a dirty tree (diagnostic only; retained rows require clean). |
+| `SKIP_POWER_CHECK` | `0` | `1` skips AC/platform-profile/CPU-governor checks. |
+| `HIPCC_VERSION_FILE` | `$LOGDIR/hipcc.txt` | Compiler-version file used as the JIT cache key and recorded in host metadata. |
+| `BENCH_LEDGER` | `$LOGDIR/ledger.jsonl` | JSONL monitor records with command, commit, peak memory and GPU busy. |
+| `BENCH_REQUIRE_BUSY` | `1` | `0` allows commands that do not use the GPU. |
+| `BENCH_SKIP_POWER_CHECK` | from `SKIP_POWER_CHECK` | Monitor-side power-state skip flag. |
+| `BENCH_SETTLE_SECONDS` | `4` | Settle time before the monitor checks GPU idle. |
+| `BENCH_MAX_GIB` | `116` | Abort when sampled GTT + VRAM + child RSS exceeds this. |
+| `AMDGPU_CARD` | `card1` | DRM sysfs card sampled by the monitor. |
+
 ### YuE2 model, gate, and timing harnesses
 
 | Variable | Default | Values / notes |
@@ -1116,6 +1144,10 @@ counter).
 
 The Inkling 2 probe records `HIP_FORCE_DEV_KERNARG` from the HIP runtime
 environment. Run separate processes with `0` and `1` to compare settings.
+
+Internal shell/Python locals in the gfx1151 wrapper (`BENCH_ENV`, `LEDGER`)
+are not user knobs; set `BENCH_LEDGER` and the documented wrapper overrides
+instead.
 
 ## Third-party environment variables
 

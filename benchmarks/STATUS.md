@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `1f38818ce` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `584b2081b` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
@@ -67,21 +67,21 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 
 | Model | Quant | Mode | Prefill | Decode | Tested | Release | Commit | Status | Evidence |
 | --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 1,884.1 | 43.0 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [gemma](results/2026-12-20-gfx1151-release/rates.json) |
-| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | Assistant | — | 68.7 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [gemma](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Inkling 2 Mini | UD-Q4_K_M | DSpark | — | 34.8 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [packed](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | AR | 613.5 | 13.9 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [muse](results/2026-12-20-gfx1151-release/rates.json) |
-| Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | DFlash2 | — | 36.7 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [muse](results/2026-12-20-gfx1151-mtp/rates.json) |
-| NemoChonk Nano 95B-A7B | W8 + MXFP4 | AR | 1,378.3 | 44.6 |  2026-12-21 | v0.10.1 | `42ea8031c` | REFRESH | [JSON](results/2026-12-21-nemochonk-gfx1151-release.json) |
-| Ornith 1.5 35B-A3B | GGUF Q4_K_M | AR | 1,990.6 | 68.6 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [ornith](results/2026-12-20-gfx1151-release/rates.json) |
-| Ornith 1.5 35B-A3B | GGUF Q4_K_M | MTP | — | 61.6 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [ornith](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Qwen3.6-35B-A3B | GGUF Q4_K_M | AR | 2,031.7 | 68.5 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [moe](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen3.6-35B-A3B | GGUF UD-Q4_K_M | AR | 1,818.6 | 60.8 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [ud](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen3.6-35B-A3B | ParoQuant W4 | AR | 1,675.7 | 68.8 |  2026-12-20 | v0.10.0 | `17ea42394` | REFRESH | [paro](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen3.6-35B-A3B | UD-Q4_K_M | MTP | — | 68.3 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [ud](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Qwen3.8 Flash-Next | GGUF UD-Q4_K_XL | AR | 1,016.4 | 18.9 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [flash](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen3.8 Flash-Next | GGUF UD-Q4_K_XL | MTP | — | 37.5 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [flash](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Qwen3.8-27B Dense | GGUF Q4_K_M | AR | 578.5 | 12.2 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [dense](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen3.8-27B Dense | GGUF Q4_K_M | MTP | — | 27.0 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [dense](results/2026-12-20-gfx1151-mtp/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 2,043.4 | 55.4 |  2026-12-20 | v0.10.0 | `1293eb9f9` | REFRESH | [q4](results/2026-12-20-gfx1151-release/rates.json) |
-| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | MTP | — | 57.4 |  2026-12-20 | v0.10.0 | `ef94355dd` | REFRESH | [q4](results/2026-12-20-gfx1151-mtp/rates.json) |
+| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 1,896.4 | 43.0 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [gemma](results/2026-12-22-gfx1151-release/rates.json) |
+| Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | Assistant | — | 78.9 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [gemma](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Inkling 2 Mini | UD-Q4_K_M | DSpark | — | 34.8 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [packed](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | AR | 611.7 | 14.0 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [muse](results/2026-12-22-gfx1151-release/rates.json) |
+| Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | DFlash2 | — | 36.8 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [muse](results/2026-12-22-gfx1151-mtp/rates.json) |
+| NemoChonk Nano 95B-A7B | W8 + MXFP4 | AR | 1,428.4 | 44.7 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [nemo](results/2026-12-22-gfx1151-release/rates.json) |
+| Ornith 1.5 35B-A3B | GGUF Q4_K_M | AR | 2,071.6 | 68.5 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [ornith](results/2026-12-22-gfx1151-release/rates.json) |
+| Ornith 1.5 35B-A3B | GGUF Q4_K_M | MTP | — | 60.5 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [ornith](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Qwen3.6-35B-A3B | GGUF Q4_K_M | AR | 2,109.7 | 68.4 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [moe](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen3.6-35B-A3B | GGUF UD-Q4_K_M | AR | 1,904.6 | 60.7 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [ud](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen3.6-35B-A3B | ParoQuant W4 | AR | 1,680.3 | 68.7 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [paro](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | MTP | — | 67.2 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [ud](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Qwen3.8 Flash-Next | GGUF UD-Q4_K_XL | AR | 1,039.3 | 18.9 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [flash](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen3.8 Flash-Next | GGUF UD-Q4_K_XL | MTP | — | 43.3 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [flash](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Qwen3.8-27B Dense | GGUF Q4_K_M | AR | 603.4 | 12.1 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [dense](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen3.8-27B Dense | GGUF Q4_K_M | MTP | — | 27.5 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [dense](results/2026-12-22-gfx1151-mtp/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | AR | 2,084.4 | 56.9 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [q4](results/2026-12-22-gfx1151-release/rates.json) |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | MTP | — | 64.1 |  2026-12-22 | unreleased | `584b2081b` | MEASURED | [q4](results/2026-12-22-gfx1151-mtp/rates.json) |
