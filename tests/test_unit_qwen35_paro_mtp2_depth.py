@@ -14,6 +14,7 @@ import pytest
 import hipengine.generation.qwen35_paro_mtp2 as paro_mtp2_module
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.hip import HipError
 from hipengine.core.tensor import Tensor
 from hipengine.generation.qwen35_paro import Qwen35ParoOneTokenGenerator
 from hipengine.generation.qwen35_paro_mtp2 import (
@@ -820,6 +821,71 @@ def test_failed_target_restore_retains_journal_for_retry(sync_failure) -> None:
     assert state.draft_snapshots == ()
     assert proposer.calls.count(("restore", 0)) == 1
     assert session.copies[-1] == (1, 0, 0)
+
+
+def test_restored_cycle_may_continue_autoregressively() -> None:
+    adapter = _adapter(depth=3, proposer=_ChainProposer(token=201, drafted=(202, 203)))
+    plan = _plan(adapter, desired=3)
+    adapter.propose_batch(plan, (_semantics(),))
+    error = RuntimeError("cycle failed")
+    adapter.rollback_cycle(plan, None, error)
+
+    assert adapter.recover_cycle_failure(plan, error) is True
+    assert REQUEST_ID in adapter._disabled_requests
+
+
+def test_cycle_that_could_not_be_restored_may_not_continue() -> None:
+    adapter = _adapter(depth=3, proposer=_ChainProposer(token=201, drafted=(202, 203)))
+    plan = _plan(adapter, desired=3)
+    adapter.propose_batch(plan, (_semantics(),))
+    state = adapter._states[REQUEST_ID]
+
+    assert adapter.recover_cycle_failure(plan, RuntimeError("restore failed")) is False
+    # The undo stays reachable: dropping the request would lose it.
+    assert adapter._states[REQUEST_ID] is state
+    assert state.journal is not None
+
+
+def test_device_fault_may_not_continue() -> None:
+    adapter = _adapter(depth=3, proposer=_ChainProposer(token=201, drafted=(202, 203)))
+    plan = _plan(adapter, desired=3)
+
+    assert adapter.recover_cycle_failure(plan, HipError(1, "device lost")) is False
+
+
+def test_failure_after_tokens_were_recorded_may_not_continue() -> None:
+    """Falling back would drop the recorded tokens from the client's stream."""
+
+    steps: list = []
+    owner = _owner(steps=steps)
+    owner._session._verify = _VerifyResult(accepted_tokens=(201, 202), bonus=900)
+    adapter = _adapter(
+        depth=3, proposer=_ChainProposer(token=201, drafted=(202, 203)), owner=owner
+    )
+    plan = _plan(adapter, desired=3)
+    record = owner._record_step
+
+    def fail_on_second(row, step):
+        if steps:
+            raise RuntimeError("detokenizer failed")
+        record(row, step)
+
+    owner._record_step = fail_on_second
+    with pytest.raises(RuntimeError, match="detokenizer failed") as failure:
+        graph = adapter.propose_batch(plan, (_semantics(),))
+        adapter.reserve_claims(_complete_claims(3))
+        adapter.prepare_requests(plan, (_semantics(),))
+        adapter.execute_target_frontier(
+            plan,
+            _frontier(adapter, graph),
+            complete_claims=_complete_claims(3),
+            commit=True,
+            cancelled_request_ids=lambda: (),
+        )
+    adapter.rollback_cycle(plan, None, failure.value)
+
+    assert len(steps) == 1
+    assert adapter.recover_cycle_failure(plan, failure.value) is False
 
 
 def test_cancel_after_verify_restores_both_owners_and_publishes_nothing() -> None:
