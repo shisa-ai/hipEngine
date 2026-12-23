@@ -86,7 +86,7 @@ def test_admit_only_provider_declared_sampling(engine, spelling, controls):
 @pytest.mark.parametrize('controls,blocker', [
     (dict(resident_session_key='session'), 'resident_session_key'),
 ])
-def test_unsupported_controls_remain_early_errors_or_named_fallback(engine, controls, blocker):
+def test_unsupported_controls_are_refused_and_named(engine, controls, blocker):
     sampling = SamplingParams(temperature=.8, logprobs=True, **controls)
     with pytest.raises(SpeculationRefused) as caught:
         route(engine, sampling)
@@ -96,9 +96,10 @@ def test_unsupported_controls_remain_early_errors_or_named_fallback(engine, cont
     assert 'temperature' not in detail['blockers']
     assert 'logprobs' not in detail['blockers']
     assert detail['compatibility_guard'] == 'target_distribution_bf16_c1'
-    selected = route(engine, sampling, 'speculative_mtp')
-    assert selected == 'speculative_mtp_k0'
-    _, decision = _resolve_realized_generation_route(selected, intent=SpeculationIntent(mtp=True), group_rows=1,
+    with pytest.raises(SpeculationRefused, match=blocker):
+        route(engine, sampling, 'speculative_mtp')
+    # A request that did not ask for speculation is answered without it.
+    _, decision = _resolve_realized_generation_route('speculative_mtp_k0', intent=SpeculationIntent(), group_rows=1,
                                                       sampling=sampling, engine=engine)
     assert blocker in decision['sampling_blockers']
     assert 'temperature' not in decision['sampling_blockers']
@@ -115,7 +116,8 @@ def test_withdrawing_one_control_restores_only_its_guard(engine, controls, field
     with pytest.raises(SpeculationRefused) as caught:
         route(engine, SamplingParams(temperature=.8, **controls))
     assert caught.value.detail['blockers'] == [field]
-    assert route(engine, SamplingParams(temperature=.8, **controls), 'speculative_mtp') == 'speculative_mtp_k0'
+    with pytest.raises(SpeculationRefused, match=field):
+        route(engine, SamplingParams(temperature=.8, **controls), 'speculative_mtp')
 
 
 def test_sampling_capabilities_match_admission_and_do_not_promote_automatic(engine):
