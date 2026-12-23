@@ -4,22 +4,35 @@
 Nothing is imported or executed, and nothing is checked in, so the answers
 cannot go stale. Run ``python3 scripts/code_graph.py COMMAND --help``.
 
+Before and after a change:
+
+  impact [RANGE]      what an edit reaches: unchanged functions to read next,
+                      copies that may drop a field, tests to look at. RANGE is
+                      OLD..NEW, or OLD to compare with the working tree
+                      (default HEAD)
+  fields CLASS        where an object is built, copied or listed by hand, and
+                      which fields each site leaves out; CLASS.FIELD for one
+  state NAME          readers and writers of a class's attributes, a function's
+                      closure variables, one CLASS.ATTRIBUTE with its storage
+                      and related state, or an attribute across the package
+  key NAME            who writes and who reads a string key of a payload dict
+  symbol NAME         where a definition lives, what it uses, who uses it
+
+To choose what to clean up:
+
   contracts [PREFIX]  data that can go missing between modules without an error:
                       objects rebuilt field by field that leave fields at their
                       defaults, keys and payloads that list fields by hand, and
                       getattr probes for names nothing defines
-  key NAME            who writes and who reads a string key of a payload dict
   hotspots            where the size, shared state and import cycles are
   modules [PREFIX]    modules under a prefix: size, fan-in, fan-out
   module NAME         what a module imports, who imports it, its definitions
-  symbol NAME         where a definition lives, what it uses, who uses it
-  state NAME          readers and writers of a class's attributes, a function's
-                      closure variables, or one attribute across the package
   path A B            shortest import chain from module A to module B
-  dot [PREFIX]        module graph for Graphviz
+  dot, json [PREFIX]  the module graph for Graphviz, or everything as JSON
 
 Limits: dynamic access (``getattr``, registries, plugins) is invisible. An
 attribute on anything but ``self`` is matched by name, not by type. Use the
+``impact`` compares functions: it does not see edits to constants. Use the
 output to find what a change may reach, not to prove that nothing else does.
 """
 
@@ -30,10 +43,13 @@ import ast
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import difflib
 from functools import cached_property
 import gc
 import json
 from pathlib import Path
+import re
+import subprocess
 import symtable
 import sys
 
@@ -75,6 +91,8 @@ class Module:
     # Local name -> (module, symbol); symbol is "" for a module object.
     bindings: dict[str, tuple[str, str]] = field(default_factory=dict)
     # The same for imports inside functions, by the function that holds them.
+    # Names a module-level ``__getattr__`` resolves -> (module, symbol).
+    lazy: dict[str, tuple[str, str]] = field(default_factory=dict)
     local_bindings: list[tuple[ast.AST, str, tuple[str, str]]] = field(default_factory=list)
     # Imported module -> True when some import of it runs at module load.
     imports: dict[str, bool] = field(default_factory=dict)
@@ -143,15 +161,40 @@ def _top_level(body: list[ast.stmt]) -> Iterator[ast.stmt]:
                     yield from _top_level(child.body if isinstance(child, ast.ExceptHandler) else [child])
 
 
+def _git(*args: str, root: Path = ROOT, stdin: str | None = None) -> str:
+    done = subprocess.run(["git", "-C", str(root), *args], input=stdin, capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(done.stderr.strip() or f"git {args[0]} failed")
+    return done.stdout
+
+
+def read_revision(revision: str, paths: list[str], root: Path = ROOT) -> dict[Path, str]:
+    """Python sources below ``paths`` as committed in ``revision``."""
+
+    names = [n for n in _git("ls-tree", "-r", "--name-only", revision, "--", *paths, root=root).splitlines()
+             if n.endswith(".py")]
+    done = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], capture_output=True, check=True,
+                          input="".join(f"{revision}:{n}\n" for n in names).encode())
+    found, rest = {}, done.stdout
+    for name in names:
+        header, _, rest = rest.partition(b"\n")
+        size = int(header.split()[-1])
+        found[root / name] = rest[:size].decode()
+        rest = rest[size + 1:]
+    return found
+
+
 class Graph:
-    def __init__(self, root: Path = ROOT, trees: tuple[str, ...] = (PACKAGE,)) -> None:
+    def __init__(self, root: Path = ROOT, trees: tuple[str, ...] = (PACKAGE,),
+                 sources: dict[Path, str] | None = None) -> None:
         self.root = root
         self.modules: dict[str, Module] = {}
-        for tree in trees:
-            for path in sorted((root / tree).rglob("*.py")):
-                source = path.read_text(encoding="utf-8")
-                name = _module_name(path, root)
-                self.modules[name] = Module(name, path, source, ast.parse(source, str(path)))
+        if sources is None:
+            sources = {path: path.read_text(encoding="utf-8")
+                       for tree in trees for path in sorted((root / tree).rglob("*.py"))}
+        for path, source in sources.items():
+            name = _module_name(path, root)
+            self.modules[name] = Module(name, path, source, ast.parse(source, str(path)))
         for module in self.modules.values():
             self._collect(module)
         for module in self.modules.values():
@@ -210,6 +253,13 @@ class Graph:
                     load_time = id(node) in eager and id(node) not in typing_only
                     module.imports[imported] = module.imports.get(imported, False) or load_time
 
+        if "__getattr__" in module.definitions:
+            # Lazy exports: ``_LAZY = {"Name": "package.module"}``.
+            for table in (n for n in module.tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict)):
+                for key, value in zip(table.value.keys, table.value.values):
+                    if _text(value) in self.modules:
+                        module.lazy[_text(key)] = (_text(value), _text(key))
+
     def origin(self, module: str, symbol: str) -> tuple[str, str]:
         """Follow re-exports to the module that defines a symbol."""
 
@@ -217,9 +267,10 @@ class Graph:
         while (module, symbol) not in seen and module in self.modules:
             seen.add((module, symbol))
             owner = self.modules[module]
-            if symbol in owner.definitions or symbol not in owner.bindings:
+            passed_on = owner.bindings.get(symbol) or owner.lazy.get(symbol)
+            if symbol in owner.definitions or passed_on is None:
                 break
-            target, renamed = owner.bindings[symbol]
+            target, renamed = passed_on
             if not renamed:
                 return target, ""
             module, symbol = target, renamed
@@ -420,6 +471,34 @@ def class_state(node: ast.ClassDef) -> dict[str, dict[str, set[str]]]:
     return state
 
 
+def read_alone(node: ast.ClassDef) -> dict[tuple[str, str], list[tuple[int, str]]]:
+    """``(a, b)`` -> statements that read changing state ``a`` without ``b``.
+
+    Only for pairs that at least two methods read together and at most two
+    statements read apart: the exception may have missed one of them.
+    """
+
+    changing = {name for name, kinds in class_state(node).items()
+                if (kinds["write"] | kinds["mutate"]) - {"__init__", "__post_init__"}}
+    reads = []
+    for method in (n for n in ast.walk(node) if isinstance(n, _FUNCS)):
+        for statement in ast.walk(method):
+            if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr)):
+                names = {n for n, kind, _ in _access(statement, _self_attribute) if kind == "read"} & changing
+                if names:
+                    reads.append((names, statement.lineno, method.name))
+    together = defaultdict(set)
+    for names, _, method in reads:
+        for pair in ((a, b) for a in names for b in names if a != b):
+            together[pair].add(method)
+    found = {}
+    for (a, b), methods in together.items():
+        alone = [(line, method) for names, line, method in reads if a in names and b not in names]
+        if len(methods) > 1 and 0 < len(alone) <= 2:
+            found[a, b] = alone
+    return found
+
+
 def closure_state(module: Module, node: ast.AST) -> dict[str, dict[str, set[str]]]:
     """Variable of a function -> access kind -> nested functions sharing it."""
 
@@ -523,11 +602,12 @@ def partial_copies(graph: Graph, *, minimum: int = 4) -> Iterator[PartialCopy]:
                 yield PartialCopy(m.name, node, _call_name(node), source, copied, omitted)
 
 
-def partial_lists(graph: Graph, *, minimum: int = 5) -> Iterator[PartialCopy]:
+def partial_lists(graph: Graph, *, minimum: int = 5, complete: bool = False) -> Iterator[PartialCopy]:
     """Tuples, lists and dicts that spell out most fields of a typed argument.
 
     A cache key, a comparison or a payload written this way ignores a field
-    added later, as a constructor call does.
+    added later, as a constructor call does. ``complete`` also yields the ones
+    that name every field today.
     """
 
     classes = _dataclasses(graph)
@@ -557,12 +637,62 @@ def partial_lists(graph: Graph, *, minimum: int = 5) -> Iterator[PartialCopy]:
                         fields = classes[typed[argument]]
                         listed = attributes & set(fields)
                         omitted = tuple(f for f in fields if f not in listed and not f.startswith("_"))
-                        if len(listed) >= max(minimum, len(fields) / 2) and omitted:
+                        if len(listed) >= max(minimum, len(fields) / 2) and (omitted or complete):
                             found = True
                             yield PartialCopy(m.name, node, typed[argument][1], argument, len(listed), omitted)
                     if found:
                         continue
                 pending.extend(ast.iter_child_nodes(node))
+
+
+def class_named(graph: Graph, name: str) -> Definition:
+    found = [d for d in graph.find_definitions(name) if isinstance(d.node, ast.ClassDef)]
+    if len(found) != 1:
+        raise SystemExit(f"{name!r}: " + (", ".join(f"{d.module}.{d.name}" for d in found) or "not a class"))
+    return found[0]
+
+
+@dataclass(frozen=True)
+class FieldSite:
+    module: Module
+    node: ast.expr
+    how: str  # "build", "replace", "list" or "all"
+    fields: frozenset[str]  # The fields it names. "all" names none by hand.
+
+
+def field_sites(graph: Graph, owner: Definition, defaults: dict[str, bool]) -> Iterator[FieldSite]:
+    """Expressions that carry an object's fields, and which ones they name."""
+
+    key, names = (owner.module, owner.name), set(defaults)
+    for m in graph.modules.values():
+        takes: dict[int, set[str]] = {}  # Function -> arguments annotated with the class.
+        for f in m.nodes:
+            if isinstance(f, _FUNCS):
+                typed = {a.arg for a in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs) if a.annotation
+                         and any(graph.lookup(m, part) == key for part in ast.walk(a.annotation))}
+                if typed:
+                    for child in ast.walk(f):
+                        takes.setdefault(id(child), set()).update(typed)
+        for node in m.nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            given = frozenset(k.arg for k in node.keywords if k.arg)
+            called = _call_name(node)
+            if graph.lookup(m, node.func) == key:
+                if any(k.arg is None for k in node.keywords):
+                    yield FieldSite(m, node, "build with **", given)
+                else:
+                    yield FieldSite(m, node, "build", given | frozenset(list(defaults)[:len(node.args)]))
+            elif called == "replace" and node.args and given and given <= names:
+                # The argument's type is unknown, so match by its field names.
+                yield FieldSite(m, node, "replace", given)
+            elif called in {"fields", "asdict", "astuple"} and node.args and ast.unparse(node.args[0]) in (
+                takes.get(id(node), set()) | {owner.name}
+            ):
+                yield FieldSite(m, node, "all", frozenset())
+    for copy in partial_lists(graph, complete=True):
+        if copy.target == owner.name:
+            yield FieldSite(graph.modules[copy.module], copy.node, "list", frozenset(names - set(copy.omitted)))
 
 
 def undefined_probes(graph: Graph) -> dict[str, list[tuple[Module, ast.Call]]]:
@@ -624,6 +754,219 @@ def key_access(module: Module, name: str) -> Iterator[tuple[str, ast.AST]]:
             yield "read", node
 
 
+@dataclass
+class Function:
+    """One function, method or nested function, and the names it touches."""
+
+    module: Module
+    name: str  # Qualified inside the module: ``Class.method`` or ``outer.inner``.
+    node: ast.AST
+    # What it touches -> the lines that do. Calls, attributes, payload keys and
+    # exceptions share one namespace: they are matched by name.
+    items: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
+    calls: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
+    raises: set[str] = field(default_factory=set)
+    # Exception types it tells apart, by ``except`` or ``isinstance``.
+    sorts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def short(self) -> str:
+        return self.name.rpartition(".")[2]
+
+    @property
+    def where(self) -> str:
+        return f"{self.module.path.relative_to(ROOT) if self.module.path.is_relative_to(ROOT) else self.module.path}"
+
+    @cached_property
+    def body(self) -> str:
+        """Source without the docstring, comments or nested functions."""
+
+        return "\n".join(ast.unparse(n) for n in self.node.body
+                         if not isinstance(n, _DEFS) and not (isinstance(n, ast.Expr) and _text(n.value)))
+
+    def line(self, number: int) -> str:
+        return self.module.source.splitlines()[number - 1].strip()
+
+
+def functions(module: Module) -> dict[str, Function]:
+    found: dict[str, Function] = {}
+
+    def visit(node: ast.AST, scope: str, owner: Function | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _DEFS):
+                name = f"{scope}.{child.name}" if scope else child.name
+                inner = None
+                if isinstance(child, _FUNCS):
+                    inner = Function(module, name, child)
+                    # Overloads and property accessors share a name; keep all.
+                    while name in found:
+                        name += "'"
+                    found[name] = inner
+                visit(child, name.rstrip("'"), inner)
+                continue
+            if owner is not None:
+                touched = None
+                if isinstance(child, ast.Call):
+                    owner.calls[_call_name(child)].append(child.lineno)
+                    if _call_name(child) == "isinstance" and len(child.args) == 2:
+                        for part in ast.walk(child.args[1]):
+                            if isinstance(part, (ast.Name, ast.Attribute)):
+                                name = getattr(part, "id", None) or part.attr
+                                if name.endswith(("Error", "Exception", "Fault")):
+                                    owner.sorts.setdefault(name, child.lineno)
+                elif isinstance(child, ast.Raise) and isinstance(child.exc, ast.Call):
+                    owner.raises.add(_call_name(child.exc))
+                if isinstance(child, ast.Attribute):
+                    touched = child.attr
+                elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                    touched = child.func.id
+                elif isinstance(child, ast.keyword) or isinstance(child, ast.arg):
+                    touched = child.arg
+                elif isinstance(child, ast.Constant) and isinstance(child.value, str) and child.value.isidentifier():
+                    touched = child.value
+                elif isinstance(child, ast.Name) and child.id in module.bindings:
+                    touched = child.id
+                if touched and touched not in {"self", "cls"}:
+                    owner.items[touched].append(getattr(child, "lineno", owner.node.lineno))
+            visit(child, scope, owner)
+
+    visit(module.tree, "", None)
+    return found
+
+
+@dataclass
+class Change:
+    function: Function
+    kind: str  # "added", "removed" or "changed"
+    near: dict[str, float]  # Name -> 1.0 on an edited line, less beside one.
+    calls: dict[str, float]  # The same, for calls only.
+    raises: set[str]  # Exception types it newly raises, or stopped raising.
+
+
+@dataclass
+class Lead:
+    """An unchanged function worth reading because of a change."""
+
+    function: Function
+    score: float = 0.0
+    reasons: dict[str, int] = field(default_factory=dict)
+
+
+_BESIDE = 6  # Lines around an edit whose names still say what it is about.
+
+
+def _edited_lines(a: Function | None, b: Function | None) -> tuple[set[int], set[int]]:
+    """Line numbers an edit touches in the old and the new function."""
+
+    def code(f: Function | None) -> tuple[int, list[str]]:
+        if f is None:
+            return 1, []
+        lines = f.module.source.splitlines()[f.node.lineno - 1:f.node.end_lineno]
+        return f.node.lineno, ["" if line.strip().startswith("#") else line.strip() for line in lines]
+
+    (start_a, lines_a), (start_b, lines_b) = code(a), code(b)
+    old, new = set(), set()
+    for tag, i, j, k, m in difflib.SequenceMatcher(None, lines_a, lines_b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            old.update(range(start_a + i, start_a + j))
+            new.update(range(start_b + k, start_b + m))
+            if k == m:  # A pure deletion: its surroundings are what changed.
+                new.update((start_b + k - 1, start_b + k))
+    return old, new
+
+
+def _near(items: dict[str, list[int]], edited: set[int]) -> dict[str, float]:
+    found = {}
+    for name, lines in items.items():
+        distance = min((abs(line - e) for line in set(lines) for e in edited), default=_BESIDE + 1)
+        if distance <= _BESIDE:
+            found[name] = 1.0 if distance == 0 else 0.4
+    return found
+
+
+def changed_functions(old: dict[str, dict[str, Function]], new: dict[str, dict[str, Function]]) -> list[Change]:
+    changes = []
+    for module in sorted({*old, *new}):
+        before, after = old.get(module, {}), new.get(module, {})
+        if before is after:
+            continue  # The file did not change.
+        for name in sorted({*before, *after}):
+            a, b = before.get(name), after.get(name)
+            if a and b and a.body == b.body:
+                continue
+            was, now = _edited_lines(a, b)
+            near, calls = ({}, {}) if b is None else (_near(b.items, now), _near(b.calls, now))
+            for removed, target in ((_near(a.items, was), near), (_near(a.calls, was), calls)) if a else ():
+                for item, weight in removed.items():
+                    target[item] = max(target.get(item, 0), weight)
+            changes.append(Change(b or a, "changed" if a and b else "added" if b else "removed", near, calls,
+                                  (a.raises if a else set()) ^ (b.raises if b else set())))
+    # Code moved to another module unedited is not a change to read.
+    ends = {kind: Counter((c.function.name, c.function.body) for c in changes if c.kind == kind)
+            for kind in ("added", "removed")}
+    moved = ends["added"].keys() & ends["removed"].keys()
+    return [c for c in changes if c.kind == "changed" or (c.function.name, c.function.body) not in moved]
+
+
+def leads(changes: list[Change], index: dict[str, dict[str, Function]], *, common: int = 25) -> list[Lead]:
+    """Rank unchanged functions by how specifically a change relates to them.
+
+    A name few functions touch says more than one that many do, so each shared
+    name counts by its rarity. Callers, callees and same-named implementations
+    count too, and so does code that sorts exceptions when a raise changes.
+    """
+
+    every = [f for module in index.values() for f in module.values()]
+    touching: dict[str, list[Function]] = defaultdict(list)
+    named: dict[str, list[Function]] = defaultdict(list)
+    for f in every:
+        named[f.short].append(f)
+        for item in f.items:
+            touching[item].append(f)
+    changed = {(c.function.module.name, c.function.name) for c in changes}
+    found: dict[int, Lead] = {}
+
+    def note(f: Function, weight: float, reason: str, line: int) -> None:
+        if (f.module.name, f.name) not in changed:
+            lead = found.setdefault(id(f), Lead(f))
+            if reason not in lead.reasons:
+                lead.score += weight
+                lead.reasons[reason] = line
+
+    for change in changes:
+        name = change.function.short
+        callers = touching.get(name, [])
+        if not name.startswith("__") and len(callers) <= common:
+            for f in callers:
+                note(f, 1.0 / max(1, len(callers)) + 0.5, f"calls {name}", f.items[name][0])
+        twins = named[name]
+        if not name.startswith("__") and 1 < len(twins) <= common:
+            for f in twins:
+                note(f, 1.0, f"also implements {name}", f.node.lineno)
+        # What the edit calls, and what that does in turn.
+        for call, weight in change.calls.items():
+            targets = [f for f in named[call] if f is not change.function]
+            # ``items.append()`` is a list far more often than a method here.
+            if call.startswith("__") or call in _MUTATORS or not 0 < len(targets) <= 6:
+                continue
+            for f in targets:
+                note(f, weight / len(targets), f"is called by {name}", f.node.lineno)
+                for inner in f.calls:
+                    if 0 < len(named[inner]) <= 2:
+                        for g in named[inner]:
+                            note(g, 0.4 * weight / len(named[inner]), f"is reached through {call}", g.node.lineno)
+        if change.raises:
+            for f in every:
+                if f.sorts:
+                    note(f, 0.5, f"sorts exceptions ({name} changed what it raises)", min(f.sorts.values()))
+        for item, weight in change.near.items():
+            users = touching.get(item, [])
+            if len(users) <= common and item != name:
+                for f in users:
+                    note(f, weight / max(1, len(users)), f"uses {item}", f.items[item][0])
+    return sorted(found.values(), key=lambda lead: (-lead.score, lead.function.where, lead.function.node.lineno))
+
+
 def _print_state(
     state: dict[str, dict[str, set[str]]], *, limit: int, storage: dict[str, str] | None = None,
 ) -> None:
@@ -666,6 +1009,150 @@ def _print_copies(graph: Graph, found: Iterator[PartialCopy], args: argparse.Nam
             shown = ", ".join(copy.omitted[:args.limit])
             more = f" (+{len(copy.omitted) - args.limit})" if len(copy.omitted) > args.limit else ""
             print(f"  {graph.modules[copy.module].at(copy.node)}: {copy.copied} from {copy.source}; omits {shown}{more}")
+
+
+def cmd_fields(graph: Graph, args: argparse.Namespace) -> None:
+    try:
+        owner, one = class_named(graph, args.name), ""
+    except SystemExit:
+        if "." not in args.name:
+            raise
+        name, _, one = args.name.rpartition(".")
+        owner = class_named(graph, name)
+    defaults = dataclass_fields(owner.node)
+    if defaults is None:
+        raise SystemExit(f"{owner.name} is not a dataclass")
+    if one and one not in defaults:
+        raise SystemExit(f"{owner.name} has no field {one!r}")
+    print(f"{owner.module}.{owner.name}: {len(defaults)} fields")
+    grouped: dict[tuple[str, frozenset[str]], list[str]] = defaultdict(list)
+    for site in field_sites(graph, owner, defaults):
+        grouped[site.how, site.fields].append(site.module.at(site.node))
+    titles = {"build": "Built here", "build with **": "Built with ** (its other fields are unknown)",
+              "list": "Listed by hand: a key, comparison or payload", "replace": "Copied with replace, which keeps every other field (matched by field names)",
+              "all": "Every field, whatever they are"}
+    for how, title in titles.items():
+        groups = [(names, sites) for (kind, names), sites in grouped.items() if kind == how]
+        if groups:
+            print(f"\n{title}: {sum(len(sites) for _, sites in groups)}")
+        for names, sites in sorted(groups, key=lambda g: (-len(g[0]), g[1])):
+            left = [f for f in defaults if f not in names]
+            if one:
+                note = "" if how == "all" else "names it" if one in names else "keeps it" if how == "replace" else "LEAVES IT OUT"
+            elif how == "all":
+                note = ""
+            elif how == "replace" or len(names) <= len(left):
+                note = "names " + ", ".join(sorted(names)[:args.limit]) + (" ..." if len(names) > args.limit else "")
+            else:
+                note = "leaves out " + (", ".join(left[:args.limit]) + (" ..." if len(left) > args.limit else "") or "nothing")
+            if note:
+                print(f"  {len(names)} of {len(defaults)}, {note}")
+            for site in sorted(sites):
+                print(f"    {site}")
+    if one:
+        print("\nRead as an attribute")
+        for m in graph.modules.values():
+            if one in m.source:
+                for _, kind, node in _access(m.tree, lambda n: one if isinstance(n, ast.Attribute) and n.attr == one else None):
+                    print(f"  {kind:6} {m.at(node)}")
+
+
+def _test_files(names: dict[str, float], root: Path) -> list[tuple[float, str, list[str], int]]:
+    """Tests that mention edited names: score, file, names, asserting lines."""
+
+    if not names:
+        return []
+    texts = {path: path.read_text(encoding="utf-8") for path in sorted((root / "tests").glob("test_*.py"))}
+    word = re.compile(r"[A-Za-z_]\w*")
+    words = {path: set(word.findall(text)) & set(names) for path, text in texts.items()}
+    spread = Counter(name for found in words.values() for name in found)
+    rows = []
+    for path, found in words.items():
+        found = {name for name in found if spread[name] <= 20}
+        if found:
+            asserting = sum("assert" in line and bool(found.intersection(word.findall(line)))
+                            for line in texts[path].splitlines())
+            score = sum(names[name] / spread[name] for name in found)
+            rows.append((score + min(asserting, 5) * 0.05, str(path.relative_to(root)),
+                         sorted(found, key=lambda n: (spread[n], n)), asserting))
+    return sorted(rows, key=lambda row: (-row[0], row[1]))
+
+
+def cmd_impact(graph: Graph, args: argparse.Namespace) -> None:
+    before, dots, _ = args.range.partition("..")
+    if "..." in args.range:
+        raise SystemExit("use OLD..NEW; for a merge base, name it: $(git merge-base A B)..B")
+    changed = set(_git("diff", "--name-only", "--no-renames", args.range, "--", PACKAGE, root=graph.root).split())
+    if not dots:
+        changed |= set(_git("ls-files", "--others", "--exclude-standard", "--", PACKAGE, root=graph.root).split())
+    new = {name: functions(m) for name, m in graph.modules.items()}
+    old = dict(new)
+    previous = read_revision(before, sorted(changed), graph.root) if changed else {}
+    for path in (graph.root / name for name in changed if name.endswith(".py")):
+        name = _module_name(path, graph.root)
+        old.pop(name, None)
+        if path in previous:
+            old[name] = functions(Module(name, path, previous[path], ast.parse(previous[path], str(path))))
+    changes = changed_functions(old, new)
+    found = leads(changes, new)
+
+    edited = defaultdict(list)
+    for change in changes:
+        if change.kind != "removed":
+            edited[change.function.module.name].append(change.function.node)
+    fields_changed = {}
+    for path, source in previous.items():
+        module = graph.modules.get(_module_name(path, graph.root))
+        for node in ast.parse(source).body if module else ():
+            if isinstance(node, ast.ClassDef) and node.name in module.definitions:
+                was, now = dataclass_fields(node), dataclass_fields(module.definitions[node.name].node) if isinstance(module.definitions[node.name].node, ast.ClassDef) else None
+                if was is not None and now is not None and was != now:
+                    fields_changed[node.name] = (sorted(set(now) - set(was)), sorted(set(was) - set(now)))
+    copies = [c for c in (*partial_copies(graph), *partial_lists(graph))
+              if set(c.omitted) & set(fields_changed.get(c.target, ((), ()))[0])
+              or any(f.lineno <= c.node.lineno <= f.end_lineno for f in edited[c.module])]
+    names: dict[str, float] = {}
+    for change in changes:
+        names[change.function.short] = 2.0
+        for name, weight in change.near.items():
+            names[name] = max(names.get(name, 0), weight)
+    tests = _test_files(names, graph.root)
+
+    def place(f: Function, line: int | None = None) -> str:
+        return f"{f.module.path.relative_to(graph.root)}:{line or f.node.lineno}"
+
+    if args.json:
+        print(json.dumps({
+            "changed": [{"function": c.function.name, "at": place(c.function), "kind": c.kind} for c in changes],
+            "fields": {name: {"added": a, "removed": b} for name, (a, b) in fields_changed.items()},
+            "copies": [{"class": c.target, "at": graph.modules[c.module].at(c.node), "omits": c.omitted} for c in copies],
+            "read_next": [{"function": lead.function.name, "at": place(lead.function), "score": round(lead.score, 2),
+                           "reasons": [{"why": why, "at": place(lead.function, line), "source": lead.function.line(line)}
+                                       for why, line in lead.reasons.items()]} for lead in found[:args.top]],
+            "tests": [{"file": file, "names": names, "asserting_lines": n} for _, file, names, n in tests[:args.top]],
+        }, indent=1))
+        return
+    print(f"Changed: {len(changes)} function(s)")
+    for change in changes[:args.top]:
+        print(f"  {change.kind:8} {place(change.function)} {change.function.name}")
+    if len(changes) > args.top:
+        print(f"  ... {len(changes) - args.top} more")
+    for name, (added, removed) in fields_changed.items():
+        print(f"\nFields of {name}: " + ", ".join([*(f"+{f}" for f in added), *(f"-{f}" for f in removed)] or ["a default changed"]))
+    if copies:
+        print("\nCopies and keys that leave fields out, in the edited code or missing an added field")
+        for c in copies:
+            omitted = ", ".join(c.omitted[:args.limit]) + (" ..." if len(c.omitted) > args.limit else "")
+            print(f"  {graph.modules[c.module].at(c.node)}: {c.target}, omits {omitted}")
+    print(f"\nRead next: unchanged code most specifically related to the edit ({min(args.top, len(found))} of {len(found)})")
+    for lead in found[:args.top]:
+        print(f"  {place(lead.function)} {lead.function.name}")
+        for why, line in list(lead.reasons.items())[:3]:
+            shown = "" if line == lead.function.node.lineno else f"  {line}: {lead.function.line(line)[:90]}"
+            print(f"      {why}{shown}")
+    print("\nTests that mention the edited names (asserting lines)")
+    for _, file, mentioned, asserting in tests[:args.top]:
+        print(f"  {asserting:3}  {file}: {', '.join(mentioned[:5])}")
 
 
 def cmd_key(graph: Graph, args: argparse.Namespace) -> None:
@@ -760,20 +1247,61 @@ def cmd_symbol(graph: Graph, args: argparse.Namespace) -> None:
                 print(f"    {module}: {', '.join(symbols[:args.limit])}{more}")
 
 
+def _state_of(graph: Graph, m: Module, node: ast.ClassDef, name: str) -> None:
+    """One attribute of one class: who changes it, where it lives, what goes with it."""
+
+    state, stored = class_state(node), property_storage(node).get(name)
+    where = m.path.relative_to(graph.root)
+    print(f"## {m.name}.{node.name}.{name}" + ("" if stored is None else f"  (property of {stored or 'a computed value'})"))
+    for method in (n for n in node.body if isinstance(n, _FUNCS)):
+        if method.name != name:
+            for found, kind, at in _access(method, _self_attribute):
+                if found == name:
+                    print(f"  {kind:6} {where}:{at.lineno} {method.name}: {m.source.splitlines()[at.lineno - 1].strip()}")
+    if stored:
+        attribute = stored.rpartition(".")[2]
+        print(f"\nother access to its storage, by the name {attribute}")
+        for other in graph.modules.values():
+            if attribute in other.source:
+                for _, kind, at in _access(other.tree, lambda n: attribute if isinstance(n, ast.Attribute) and n.attr == attribute else None):
+                    row = other.at(at)
+                    if not row.endswith(f" {name}"):
+                        print(f"  {kind:6} {row}")
+    writers = (state[name]["write"] | state[name]["mutate"]) - {"__init__"}
+    related = {other: writers & (kinds["write"] | kinds["mutate"]) for other, kinds in state.items() if other != name}
+    related = {other: shared for other, shared in related.items() if len(shared) > 1 and len(shared) * 2 >= len(writers)}
+    if related:
+        print(f"\nusually changed with it (methods in common, of {len(writers)})")
+        for other, shared in sorted(related.items(), key=lambda r: (-len(r[1]), r[0]))[:12]:
+            missing = writers - shared
+            print(f"  {len(shared):3}  {other}{f'; not in {chr(44).join(sorted(missing))}' if missing else ''}")
+
+
 def cmd_state(graph: Graph, args: argparse.Namespace) -> None:
-    name = args.name.rpartition(".")[2]
+    prefix, _, name = args.name.rpartition(".")
     found = False
     for m in graph.modules.values():
         for node in m.nodes:
-            if isinstance(node, _DEFS) and node.name == name:
+            if isinstance(node, ast.ClassDef) and prefix and f"{m.name}.{node.name}".endswith(f".{prefix}"):
+                if name in class_state(node):
+                    found = True
+                    _state_of(graph, m, node, name)
+            elif isinstance(node, _DEFS) and node.name == name and (not prefix or f".{m.name}".endswith(f".{prefix}")):
                 state = class_state(node) if isinstance(node, ast.ClassDef) else closure_state(m, node)
                 if state:
                     found = True
                     print(f"## {m.name}.{name} ({m.path.relative_to(graph.root)}:{node.lineno})")
                     storage = property_storage(node) if isinstance(node, ast.ClassDef) else None
                     _print_state(state, limit=args.limit, storage=storage)
+                    alone = read_alone(node) if isinstance(node, ast.ClassDef) else {}
+                    if alone:
+                        print("\nread together by several methods, but alone here")
+                    for (a, b), sites in sorted(alone.items())[:args.top]:
+                        print(f"  {a} without {b}: " + ", ".join(f"line {line} {method}" for line, method in sites))
     if found:
         return
+    if prefix:
+        raise SystemExit(f"{prefix!r} holds no state named {name!r}")
     # Not a class or function with shared state: an attribute name.
     rows = defaultdict(list)
     for m in graph.modules.values():
@@ -841,6 +1369,11 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("prefix", nargs="?", default=prefix)
         sub.add_argument("--limit", type=int, default=12, help="names shown per line")
         sub.add_argument("--top", type=int, default=12, help="rows per section")
+        return sub
+    impact = command("impact", cmd_impact)
+    impact.add_argument("range", nargs="?", default="HEAD", help="OLD..NEW, or OLD for the working tree")
+    impact.add_argument("--json", action="store_true")
+    command("fields", cmd_fields, "name")
     command("contracts", cmd_contracts, prefix=PACKAGE)
     command("key", cmd_key, "name")
     command("hotspots", cmd_hotspots, prefix=PACKAGE)
@@ -857,7 +1390,12 @@ def main(argv: list[str] | None = None) -> int:
     trees = (PACKAGE, "tests", "scripts") if args.tests else (PACKAGE,)
     gc.disable()  # Syntax trees are large, live to the end, and hold no garbage.
     try:
-        args.handler(Graph(trees=trees), args)
+        newer = getattr(args, "range", "").partition("..")
+        if newer[1]:  # Describe the edit in the tree it was made to.
+            graph = Graph(sources=read_revision(newer[2] or "HEAD", [PACKAGE], ROOT))
+        else:
+            graph = Graph(trees=trees)
+        args.handler(graph, args)
     except BrokenPipeError:
         sys.stderr.close()
     return 0

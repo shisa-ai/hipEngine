@@ -361,7 +361,8 @@ def build_parser() -> argparse.ArgumentParser:
             "can use the exact raw-argmax MTP route; hard keeps full enforcement, "
             "served on MTP where the route can apply the budget and on AR otherwise; "
             "auto is hard where the loaded MTP provider verifies the budget itself "
-            "and hint elsewhere "
+            "and hint elsewhere. A request that names its own thinking limit "
+            "is held to it unless it also asks for hint "
             "(env HIPENGINE_SPECULATIVE_MTP_THINKING; default: auto)"
         ),
     )

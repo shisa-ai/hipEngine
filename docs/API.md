@@ -24,6 +24,17 @@ a model name.
 pip install hipengine
 ```
 
+### Python imports
+
+Import the public names from the package:
+
+```python
+from hipengine.server import ServerConfig, create_app, render_chat_prompt
+```
+
+`render_chat_prompt` is no longer available from `hipengine.server.api`. The
+other modules under `hipengine.server` are internal and can move.
+
 ## Run
 
 ```bash

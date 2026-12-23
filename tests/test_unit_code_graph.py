@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -10,7 +13,11 @@ from scripts import code_graph
 from scripts.code_graph import Graph
 
 FILES = {
-    "__init__.py": "from pkg.shape import Shape\n",
+    "__init__.py": """from pkg.shape import Shape
+_LAZY = {"Lazy": "pkg.lazy"}
+def __getattr__(name): ...
+""",
+    "lazy.py": "from pkg.cycle import Box as Lazy\n",
     "shape.py": '''
 from dataclasses import dataclass, field
 
@@ -27,7 +34,8 @@ def helper():
     return 1
 ''',
     "user.py": '''
-from pkg import Shape
+from dataclasses import fields, replace
+from pkg import Lazy, Shape
 from pkg import shape as shapes
 
 LIMIT = 3
@@ -54,6 +62,12 @@ def key(shape: Shape):
 
 def short_key(shape: Shape | None):
     return (shape.a, (shape.b, shape.c), shape.d)
+
+def every(shape: Shape):
+    return tuple(getattr(shape, f.name) for f in fields(shape))
+
+def moved(shape):
+    return replace(shape, extra=1)
 
 def renamed():
     from pkg import cycle as shapes
@@ -175,7 +189,133 @@ def test_key_access_finds_payload_writers_and_readers(graph) -> None:
     assert [kind for kind, _ in code_graph.key_access(module, "stored")] == ["read", "write"]
 
 
+def test_field_sites_say_which_fields_each_place_names(graph) -> None:
+    owner = code_graph.class_named(graph, "Shape")
+    defaults = code_graph.dataclass_fields(owner.node)
+    found = {site.module.at(site.node).split()[-1]: (site.how, len(site.fields))
+             for site in code_graph.field_sites(graph, owner, defaults)}
+    # ``pkg`` exports Lazy by name table; ``every`` cannot miss a field.
+    assert found == {"copy": ("build", 4), "full": ("build", 5), "moved": ("replace", 1),
+                     "key": ("list", 5), "every": ("all", 0)}
+    assert graph.lookup(graph.modules["pkg.user"], ast.parse("Lazy", mode="eval").body) == ("pkg.cycle", "Box")
+
+
+def test_state_read_apart_from_its_partner_is_listed() -> None:
+    source = """
+class Pool:
+    def __init__(self): self.a, self.b, self.fixed = set(), set(), 1
+    def start(self, x): self.a.add(x); self.b.add(x)
+    def busy(self): return self.a, self.b, self.fixed
+    def tasks(self): return [*self.a, *self.b, self.fixed]
+    def wait(self): return tuple(self.a)
+"""
+    assert code_graph.read_alone(ast.parse(source).body[0]) == {("a", "b"): [(7, "wait")]}
+
+
+BEFORE = """
+class Batcher:
+    def run(self, group):
+        self.serve(group)
+    def queue(self, item):
+        if cancelled(item):
+            return
+        self.run([item])
+    def serve(self, group):
+        return plan(group)
+    def far(self):
+        return unrelated()
+def cancelled(item):
+    return item.gone
+def plan(group):
+    return check_width(group)
+def check_width(group):
+    if len(group) > 2:
+        raise ValueError("too wide")
+def triage(error):
+    return isinstance(error, ValueError)
+def unrelated():
+    return 0
+"""
+AFTER = BEFORE.replace("        self.serve(group)\n", """        for half in (group[:1], group[1:]):
+            self.serve([item for item in half if not cancelled(item)])
+""")
+
+
+def _functions(source: str, root: Path = Path("/tree")) -> dict:
+    path = root / "pkg/batcher.py"
+    return {"pkg.batcher": code_graph.functions(code_graph.Module("pkg.batcher", path, source, ast.parse(source)))}
+
+
+def _leads(before: str, after: str) -> dict[str, dict[str, int]]:
+    changes = code_graph.changed_functions(_functions(before), _functions(after))
+    return {lead.function.short: lead.reasons for lead in code_graph.leads(changes, _functions(after))}
+
+
+def test_an_edit_leads_to_callers_callees_and_code_sharing_its_names() -> None:
+    found = _leads(BEFORE, AFTER)
+    assert "calls run" in found["queue"] and "uses cancelled" in found["queue"]
+    assert "is called by run" in found["serve"] and "is called by run" in found["cancelled"]
+    assert "is reached through serve" in found["plan"]
+    assert "far" not in found and "unrelated" not in found and "triage" not in found
+
+
+def test_a_comment_or_docstring_is_not_an_edit() -> None:
+    noted = BEFORE.replace("        self.serve(group)\n", '        """Runs."""\n        # Now.\n        self.serve(group)\n')
+    assert code_graph.changed_functions(_functions(BEFORE), _functions(noted)) == []
+
+
+def test_a_new_exception_type_leads_to_code_that_sorts_exceptions() -> None:
+    found = _leads(BEFORE, BEFORE.replace('raise ValueError("too', 'raise WidthError("too'))
+    assert found["triage"] == {"sorts exceptions (check_width changed what it raises)": 21}
+
+
+def test_moving_a_function_to_another_module_is_not_an_edit() -> None:
+    before, after = _functions(BEFORE), _functions(BEFORE)
+    after["pkg.new"] = {"unrelated": after["pkg.batcher"].pop("unrelated")}
+    assert code_graph.changed_functions(before, after) == []
+
+
+def test_removed_code_still_leads_to_its_users() -> None:
+    gone = BEFORE.replace("def cancelled(item):\n    return item.gone\n", "")
+    assert "calls cancelled" in _leads(BEFORE, gone)["queue"]
+
+
+def test_impact_reads_both_revisions(tmp_path, capsys, monkeypatch) -> None:
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+    (tmp_path / "hipengine").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_x.py").write_text("def test():\n    assert cancelled(1)\n")
+    file = tmp_path / "hipengine/batcher.py"
+    shape = "from dataclasses import dataclass\n@dataclass\nclass S:\n    a: int = 0\n    b: int = 0\n    c: int = 0\n    d: int = 0\n"
+    copy = "def again(s):\n    return S(a=s.a, b=s.b, c=s.c, d=s.d)\n"
+    file.write_text(BEFORE + shape + copy)
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "one")
+    file.write_text(AFTER + shape + "    added: int = 0\n" + copy)
+    monkeypatch.setattr(code_graph, "ROOT", tmp_path)
+    monkeypatch.setattr(code_graph, "Graph", lambda trees=("hipengine",), sources=None: Graph(tmp_path, trees, sources))
+
+    def impact(*argv):
+        assert code_graph.main(["impact", "--json", *argv]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    working = impact()
+    assert [c["function"] for c in working["changed"]] == ["Batcher.run"]
+    assert working["fields"] == {"S": {"added": ["added"], "removed": []}}
+    assert [c["omits"] for c in working["copies"]] == [["added"]]
+    assert "Batcher.queue" in [lead["function"] for lead in working["read_next"]]
+    assert working["tests"] == [{"file": "tests/test_x.py", "names": ["cancelled"], "asserting_lines": 1}]
+    git("commit", "-qam", "two")
+    file.write_text("broken = 1\n")  # A range describes its own trees, not this one.
+    assert impact("HEAD^..HEAD") == working
+
+
 @pytest.mark.parametrize("argv", [
+    ["fields", "SamplingParams"], ["fields", "SamplingParams.tool_call_constraint"], ["impact"],
+    ["state", "_GenerationBatcher._queue"],
     ["contracts", "hipengine/server"], ["modules", "hipengine.server"], ["module", "server/api.py"],
     ["symbol", "ServerConfig"], ["state", "_GenerationBatcher"], ["state", "create_app"], ["state", "retire_ids"],
     ["key", "static_intent_allowed"], ["path", "server.api", "server.errors"], ["dot", "hipengine.server"],
@@ -190,7 +330,5 @@ def test_commands_run_on_this_repository(argv, capsys, monkeypatch) -> None:
 
 def _repository_graph(cache: list[Graph] = []) -> Graph:
     if not cache:
-        trees = ("hipengine/server", "hipengine/generation")
-        assert all((Path(code_graph.ROOT) / tree).is_dir() for tree in trees)
-        cache.append(Graph(trees=trees))
+        cache.append(Graph())
     return cache[0]

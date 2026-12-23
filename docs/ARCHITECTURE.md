@@ -125,7 +125,7 @@ them imports the application at runtime.
 
 `hipengine/server/api.py` holds `create_app` and nothing else. The other server
 modules are layered below it without import cycles, and each name is imported
-from the module that defines it
+from the module that defines it, not through `api.py`
 ([`tests/test_unit_server_pure_owner_consumers.py`](../tests/test_unit_server_pure_owner_consumers.py)).
 To find an owner:
 
@@ -147,15 +147,24 @@ decision was made in several places. Start with the data.
 
 | Question | Command |
 | --- | --- |
+| What should I read after this edit? Which copies and tests does it touch? | `impact`, `impact OLD..NEW` (`--json` for scripts) |
+| Where is this object built, copied or listed, and which fields does each place leave out? | `fields RowSamplingState`, `fields SamplingParams.seed` |
 | Which objects are rebuilt by hand and can lose a field? Which `getattr` probes can only return their default? | `contracts [PREFIX]` |
 | Who writes and reads this payload key? | `key static_intent_allowed` |
-| Who writes and reads this attribute, class or closure state? | `state retire_ids`, `state _GenerationBatcher`, `state create_app` |
+| Who writes and reads this attribute, class or closure state? | `state retire_ids`, `state _GenerationBatcher`, `state create_app`, `state Qwen35GGUFResidentSession._position` |
 | Who uses this definition? | `symbol ServerConfig` |
 | What does this module depend on, and why? | `module server/batcher.py`, `path server.api kvcache` |
 | What should be cleaned up next? | `hotspots [PREFIX]` |
 
 `contracts` lists places to check, not defects: a copy may set the field
-afterwards, or the route may refuse it.
+afterwards, or the route may refuse it. The same holds for keys and payloads
+that list fields by hand.
+
+`impact` ranks unchanged functions by how specifically they relate to the edited
+lines: callers, callees, rare shared names, same-named implementations, and code
+that sorts exceptions when a raise changes. It is a reading list, not a gate. A
+short list does not show that an edit is safe. It does not see edits to module
+constants or class bodies, except added and removed dataclass fields.
 
 | Lifetime | Typical resources | Release/transfer boundary |
 | --- | --- | --- |

@@ -25,7 +25,7 @@ from hipengine.generation import (
     SubmitPollTextGenerator,
     register_text_generator,
 )
-from hipengine.server.api import SamplingParams
+from hipengine.llm import SamplingParams
 from hipengine.server.batcher import _GenerationBatcher, _QueuedBatchResult
 
 
