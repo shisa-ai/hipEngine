@@ -176,6 +176,10 @@ a model with a declared MTP/NextN head receives MTP when a request omits
 implementation declaration; retained evidence describes measured cells but is
 not an admission gate.
 
+On a server with no separate speculative provider, `"speculative": true` means
+the same as `"speculative_mtp": true`, including its refusals. Combining it with
+`"speculative_mtp": false`, or naming a `provider`, gets a 400.
+
 The implementation declaration is the automatic scope for every artifact the
 kernels implement, whether or not a measurement covers it. Admission is
 capability-only: backend and architecture, KV storage, layout, scale dtype and

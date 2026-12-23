@@ -20,6 +20,7 @@ import asyncio
 
 import pytest
 
+from tests.support.server_api_support import EXPLICIT
 from hipengine.llm import SamplingParams
 from hipengine.server.batcher import _GenerationBatcher
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
@@ -195,7 +196,7 @@ def test_mixed_policy_requests_do_not_coalesce_into_one_dispatch(first: str) -> 
                     (f"prompt-{policy}",),
                     _budgeted(),
                     include_batch_metadata=True,
-                    route="speculative_mtp",
+                    route="speculative_mtp", intent=EXPLICIT,
                     thinking_policy=policy,
                 )
                 for policy in policies
@@ -243,7 +244,7 @@ def test_same_policy_keeps_distinct_enforcement_per_prompt(change, reverse):
         if reverse:
             rows.reverse()
         results = await asyncio.gather(*(
-            batcher.submit((prompt,), params, route='speculative_mtp',
+            batcher.submit((prompt,), params, route='speculative_mtp', intent=EXPLICIT,
                            thinking_policy='hard', include_batch_metadata=True)
             for prompt, params in rows
         ))
@@ -272,7 +273,7 @@ def test_same_policy_requests_still_coalesce() -> None:
                 batcher.submit(
                     (f"prompt-{index}",),
                     _budgeted(),
-                    route="speculative_mtp",
+                    route="speculative_mtp", intent=EXPLICIT,
                     thinking_policy="hard",
                 )
                 for index in range(2)
@@ -305,7 +306,7 @@ def test_streaming_mtp_applies_the_same_policy_as_blocking(
             async for chunk in batcher.stream(
                 ("prompt",),
                 _budgeted(),
-                route="speculative_mtp",
+                route="speculative_mtp", intent=EXPLICIT,
                 thinking_policy=policy,
             )
         ]
@@ -333,14 +334,14 @@ def test_blocking_and_streaming_agree_on_the_budget(
         await _batcher(blocking).submit(
             ("prompt",),
             _budgeted(),
-            route="speculative_mtp",
+            route="speculative_mtp", intent=EXPLICIT,
             thinking_policy=policy,
         )
         streaming = SpeculativeMTPFakeLLM()
         async for _ in _batcher(streaming).stream(
             ("prompt",),
             _budgeted(),
-            route="speculative_mtp",
+            route="speculative_mtp", intent=EXPLICIT,
             thinking_policy=policy,
         ):
             pass

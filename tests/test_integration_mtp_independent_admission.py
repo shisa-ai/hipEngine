@@ -4,6 +4,7 @@ import threading
 
 import pytest
 
+from tests.support.server_api_support import AUTOMATIC, EXPLICIT
 from hipengine.llm import SamplingParams
 from hipengine.generation import GenerationOutput
 from hipengine.server.batcher import _GenerationBatcher
@@ -36,11 +37,11 @@ class ResidentEngine(SpeculativeMTPFakeLLM):
 async def _overlap(slow_request, fast_request, *, window=0):
     engine = ResidentEngine()
     batcher = _GenerationBatcher(engine_factory=lambda: engine, batch_window_seconds=window, max_active_requests=4)
-    slow = asyncio.create_task(batcher.submit(("slow",), route="speculative_mtp", **slow_request))
+    slow = asyncio.create_task(batcher.submit(("slow",), route="speculative_mtp", intent=EXPLICIT, **slow_request))
     fast = None
     try:
         assert await asyncio.to_thread(engine.first_started.wait, 2)
-        fast = asyncio.create_task(batcher.submit(("fast",), route="speculative_mtp", **fast_request))
+        fast = asyncio.create_task(batcher.submit(("fast",), route="speculative_mtp", intent=EXPLICIT, **fast_request))
         assert await asyncio.to_thread(engine.second_started.wait, 1), "MTP admission waited for the first request to finish"
         fast_result = await asyncio.wait_for(fast, 1)
         assert not slow.done()
@@ -119,10 +120,10 @@ def test_requests_that_cannot_speculate_batch_across_prompt_lengths(independent)
         )
         prompts = [(7,) * n for n in (10, 300, 600)]
         decision = {"plan_fingerprint": "p", "admitted": True, "automatic_eligible": False,
-                    "request_mode": "automatic", "static_intent_allowed": False,
+                    "static_intent_allowed": False,
                     "key": {"realized_group_rows": 1}, "selected_candidate_count": 3}
         results = await asyncio.wait_for(asyncio.gather(*(
-            batcher.submit((p,), SamplingParams(max_tokens=2), route="speculative_mtp_k0",
+            batcher.submit((p,), SamplingParams(max_tokens=2), route="speculative_mtp_k0", intent=AUTOMATIC,
                            route_decision=decision, detailed=True, include_batch_metadata=True)
             for p in prompts
         )), 5)
@@ -166,7 +167,7 @@ def test_a_width_refusal_splits_the_group_instead_of_failing_it(requests, widest
         decision = {"plan_fingerprint": "p", "admitted": True, "request_mode": "explicit",
                     "key": {"realized_group_rows": 1}, "selected_candidate_count": 3}
         results = await asyncio.wait_for(asyncio.gather(*(
-            batcher.submit((f"p{i}",), SamplingParams(max_tokens=2), route="speculative_mtp",
+            batcher.submit((f"p{i}",), SamplingParams(max_tokens=2), route="speculative_mtp", intent=EXPLICIT,
                            route_decision=decision, detailed=True, include_batch_metadata=True)
             for i in range(requests)
         ), return_exceptions=True), 5)

@@ -246,9 +246,6 @@ class SamplingParams:
     thinking_close_token_ids: tuple[int, ...] = ()
     thinking_hard_token_cap: int | None = None
     thinking_soft_close_window: int = 0
-    # The client named a numeric reasoning limit. Otherwise the cap above is a
-    # default, which a faster route may relax.
-    thinking_budget_requested: bool = field(default=False, kw_only=True)
     ignore_eos: bool = False
     kv_storage: str = "auto"
     kv_scale_dtype: str = "fp16"

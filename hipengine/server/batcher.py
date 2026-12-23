@@ -47,10 +47,12 @@ from hipengine.server.engine_probes import (
 from hipengine.server.error_payloads import (
     _execution_failed_error,
     _generation_admission_http_error,
+    _speculation_refused_http_error,
 )
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
 from hipengine.server.mtp_accounting import _mtp_execution_accounting
 from hipengine.server.request_control import _STREAM_DONE
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.speculation_routing import (
     _DispatchRoute,
     _MTPCircuitBreaker,
@@ -98,15 +100,23 @@ class _QueuedGeneration:
     include_batch_metadata: bool = False
     route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE
     route_decision: dict[str, Any] | None = None
+    # Required beside a speculative route: a default would answer for the client.
+    intent: SpeculationIntent | None = None
     thinking_policy: str | None = None
     mtp_dispatch: _MTPDispatch | None = None
     cancelled: bool = False
     finished: bool = False
     producer_task: asyncio.Task[None] | None = None
 
+    def __post_init__(self) -> None:
+        if self.intent is None:
+            if self.route != _SPECULATIVE_MTP_DEFAULT_ROUTE or self.route_decision is not None:
+                raise ValueError(f"route {self.route!r} needs the intent of the request it was chosen for")
+            self.intent = SpeculationIntent()
+
     @property
     def dispatch(self) -> _DispatchRoute:
-        return _DispatchRoute(self.route, self.route_decision)
+        return _DispatchRoute(self.route, self.route_decision, self.intent)
 
     @dispatch.setter
     def dispatch(self, value: _DispatchRoute) -> None:
@@ -403,6 +413,7 @@ class _GenerationBatcher:
         include_batch_metadata: bool = False,
         route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE,
         route_decision: Mapping[str, Any] | None = None,
+        intent: SpeculationIntent | None = None,
         thinking_policy: str | None = None,
         error_extra: Mapping[str, Any] | None = None,
     ) -> list[Any] | _QueuedBatchResult:
@@ -422,6 +433,7 @@ class _GenerationBatcher:
                 route_decision=(
                     None if route_decision is None else deepcopy(dict(route_decision))
                 ),
+                intent=intent,
                 thinking_policy=None if thinking_policy is None else str(thinking_policy),
             )
         )
@@ -429,6 +441,8 @@ class _GenerationBatcher:
             self._worker = loop.create_task(self._run())
         try:
             return await future
+        except SpeculationRefused as exc:
+            raise _speculation_refused_http_error(exc) from exc
         except GenerationAdmissionRejected as exc:
             raise _generation_admission_http_error(
                 exc,
@@ -443,6 +457,7 @@ class _GenerationBatcher:
         *,
         route: str = _SPECULATIVE_MTP_DEFAULT_ROUTE,
         route_decision: Mapping[str, Any] | None = None,
+        intent: SpeculationIntent | None = None,
         thinking_policy: str | None = None,
         mtp_dispatch: _MTPDispatch | None = None,
         error_extra: Mapping[str, Any] | None = None,
@@ -466,6 +481,7 @@ class _GenerationBatcher:
             route_decision=(
                 None if route_decision is None else deepcopy(dict(route_decision))
             ),
+            intent=intent,
             thinking_policy=None if thinking_policy is None else str(thinking_policy),
         )
         self._queue.append(item)
@@ -482,6 +498,8 @@ class _GenerationBatcher:
                         retry_after_seconds=self._retry_after_seconds,
                         error_extra=error_extra,
                     ) from event
+                if isinstance(event, SpeculationRefused):
+                    raise _speculation_refused_http_error(event) from event
                 if isinstance(event, BaseException):
                     raise event
                 yield event
@@ -927,8 +945,8 @@ class _GenerationBatcher:
                 prompts=prompts,
                 sampling=sampling,
             )
-        except OpenAIHTTPError as exc:
-            if exc.status_code != 501 or len(group) == 1:
+        except SpeculationRefused as exc:
+            if not exc.fewer_rows_may_run or len(group) == 1:
                 raise
             await self._serve_halves(group)
             return
@@ -942,7 +960,7 @@ class _GenerationBatcher:
         """Serve a group refused at its width as two smaller ones.
 
         The batcher chose this width, not the clients. Each half is admitted
-        again at its own; a request refused alone still gets its 501, and
+        again at its own; a request refused alone is still refused, and
         explicit speculation never becomes AR. One half's failure is its own.
         """
 
@@ -1319,7 +1337,6 @@ _COHORT_OWN_SAMPLING_FIELDS = _COMPOSED_SAMPLING_FIELDS | {
     "resident_session_key",
     "speculative_mtp",
     "speculative_mtp_automatic",
-    "thinking_budget_requested",
     "tool_call_constraint",
 }
 

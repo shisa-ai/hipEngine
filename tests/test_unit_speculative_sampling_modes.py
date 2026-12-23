@@ -55,7 +55,6 @@ def _params(**overrides):
         "force_sequence_completion_token_sequences": (),
         "force_sequence_completion_reason": None,
         "json_object_close_forcing": False,
-        "thinking_budget_requested": False,
         "tool_call_constraint": None,
         "thinking_close_token_ids": (),
         "thinking_hard_token_cap": None,
@@ -429,10 +428,6 @@ def _serving_engine(*modes: str):
     )
 
 
-def _serving_request(speculative_mtp=True):
-    return SimpleNamespace(speculative_mtp=speculative_mtp)
-
-
 def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     """The server's route choice is the sampled route's outermost gate.
 
@@ -444,6 +439,7 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     """
 
     from hipengine.server.errors import OpenAIHTTPError
+    from hipengine.server.speculation_intent import SpeculationIntent
     from hipengine.server.speculation_routing import (
         _SPECULATIVE_MTP_AUTO_ROUTE,
         _SPECULATIVE_MTP_BATCH_ROUTE,
@@ -466,7 +462,7 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     def route(engine, sampling, *, explicit=True, mode="auto"):
         return _speculative_mtp_route_for_request(
             _server_config(speculative_mtp_serving=mode),
-            _serving_request(explicit),
+            SpeculationIntent(mtp=explicit),
             engine=engine,
             sampling=sampling,
         )

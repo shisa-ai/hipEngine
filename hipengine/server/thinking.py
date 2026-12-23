@@ -33,7 +33,28 @@ _THINKING_BUDGET_UNSET = object()
 
 
 @dataclass(frozen=True)
+class RequestedThinkingLimits:
+    """The numeric reasoning limits a client named, as it sent them.
+
+    Effort levels fill ``_ThinkingControl`` with defaults and short generations
+    shrink them. These values stay as sent: a named limit holds or is refused.
+    """
+
+    cap: int | None = None
+    answer_reserve: int | None = None
+
+    @property
+    def named(self) -> bool:
+        return self.cap is not None or bool(self.answer_reserve)
+
+
+@dataclass(frozen=True)
 class _ThinkingControl:
+    """The effective reasoning controls, defaults included.
+
+    ``requested`` separates a client's limit from a default of the same size.
+    """
+
     enabled: bool | None = None
     effort: str | None = None
     allow_unbounded: bool = False
@@ -49,12 +70,7 @@ class _ThinkingControl:
     # What the rendered prompt does with reasoning, including the template
     # default when the request omitted every control. None: unresolved.
     effective_enabled: bool | None = None
-    # The request named the answer reserve, so it holds in full or the request
-    # is refused. A default reserve yields to a short generation budget.
-    answer_reserve_requested: bool = False
-    # The request named a numeric limit (a cap or an answer reserve), not only
-    # an effort alias or how to close. A limit is enforced on every route.
-    budget_requested: bool = False
+    requested: RequestedThinkingLimits = RequestedThinkingLimits()
 
 
 def _thinking_control_from_request(
@@ -442,8 +458,8 @@ def _thinking_control_from_request(
     if hard_think_cap is None and max_think_tokens is not None:
         hard_think_cap = max_think_tokens
     # Read before effort defaults fill the same fields.
-    budget_requested = hard_think_cap is not None or bool(min_answer_tokens)
-    answer_reserve_requested = min_answer_tokens is not None
+    requested = RequestedThinkingLimits(cap=hard_think_cap, answer_reserve=min_answer_tokens)
+    keep_reserve = requested.answer_reserve is not None
     if effective_enabled is not False:
         if generation_budget is _THINKING_BUDGET_UNSET:
             generation_budget = _thinking_generation_budget(
@@ -466,7 +482,7 @@ def _thinking_control_from_request(
                 hard_think_cap=hard_think_cap,
                 min_answer_tokens=min_answer_tokens,
                 soft_close_window=soft_close_window,
-                keep_reserve=answer_reserve_requested,
+                keep_reserve=keep_reserve,
             )
         elif allow_unbounded and hard_think_cap is None:
             defaults = _THINKING_EFFORT_DEFAULTS.get(str(budget_effort or "").strip().lower())
@@ -477,7 +493,7 @@ def _thinking_control_from_request(
                 hard_think_cap=None,
                 min_answer_tokens=min_answer_tokens,
                 soft_close_window=None,
-                keep_reserve=answer_reserve_requested,
+                keep_reserve=keep_reserve,
             )
         else:
             hard_think_cap, min_answer_tokens, soft_close_window = _apply_thinking_effort_defaults(
@@ -486,7 +502,7 @@ def _thinking_control_from_request(
                 hard_think_cap=hard_think_cap,
                 min_answer_tokens=min_answer_tokens,
                 soft_close_window=soft_close_window,
-                keep_reserve=answer_reserve_requested,
+                keep_reserve=keep_reserve,
             )
     control = _ThinkingControl(
         enabled=enabled,
@@ -502,8 +518,7 @@ def _thinking_control_from_request(
         resolved_level=resolved_level,
         rounded_effort=rounded_effort,
         effective_enabled=effective_enabled,
-        answer_reserve_requested=answer_reserve_requested,
-        budget_requested=budget_requested,
+        requested=requested,
     )
     _validate_thinking_control(control, close_marker=close_marker)
     return control
@@ -755,21 +770,6 @@ def _validate_thinking_control(
         )
 
 
-def _request_mtp_thinking_mode(request: Any) -> str | None:
-    """The thinking mode named inside the request's own ``speculative_mtp``."""
-
-    raw = getattr(request, "speculative_mtp", None)
-    value = raw.get("thinking") if isinstance(raw, Mapping) else None
-    return None if value is None else str(value).strip().lower().replace("-", "_")
-
-
-def _request_waives_thinking_limit(request: Any) -> bool:
-    """Whether the request asks for speculation with its limit as a hint only."""
-
-    raw = getattr(request, "speculative_mtp", None)
-    return _request_mtp_thinking_mode(request) == "hint" and raw.get("enabled") is not False
-
-
 def _effective_thinking_token_cap(thinking, close_token_ids, generation_budget):
     """Leave space for the full closing sequence and the admitted answer reserve."""
     cap = thinking.hard_think_cap
@@ -778,11 +778,11 @@ def _effective_thinking_token_cap(thinking, close_token_ids, generation_budget):
         return None
     if generation_budget is not None:
         available = int(generation_budget) - reserve - len(close_token_ids)
-        if available < 0 and not thinking.answer_reserve_requested:
+        if available < 0 and thinking.requested.answer_reserve is None:
             # A default reserve yields to a short max_tokens.
             available = int(generation_budget) - len(close_token_ids)
         if available < 0:
-            if not thinking.budget_requested:
+            if not thinking.requested.named:
                 return None  # Only defaults: enforce nothing.
             raise OpenAIHTTPError(
                 400, "generation budget cannot fit the thinking close sequence and answer reserve",

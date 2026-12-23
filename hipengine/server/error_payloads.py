@@ -17,7 +17,7 @@ from hipengine.generation import (
 )
 from hipengine.server.chat_validation import ChatValidationError
 from hipengine.server.config import ServerConfig
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
 from hipengine.server.metrics import _ServerMetrics
 
 
@@ -30,6 +30,20 @@ def _resident_prepare_http_error(exc: BaseException) -> "OpenAIHTTPError":
         error_type="server_error",
         code="resident_prepare_failed",
         extra={"hipengine": {"guidance": _resident_prepare_guidance(exc)}},
+    )
+
+
+def _speculation_refused_http_error(exc: SpeculationRefused) -> OpenAIHTTPError:
+    """The one place a speculation refusal gets a status code."""
+
+    unavailable = exc.refusal is SpeculationRefusal.UNAVAILABLE
+    return OpenAIHTTPError(
+        503 if unavailable else 501,
+        str(exc),
+        error_type="server_error" if unavailable else "unsupported_feature",
+        code="engine_unavailable" if unavailable else "unsupported_feature",
+        param=exc.param,
+        extra=None if exc.detail is None else {"hipengine": {exc.param: exc.detail}},
     )
 
 

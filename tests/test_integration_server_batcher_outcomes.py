@@ -12,11 +12,11 @@ from hipengine.server.batcher import _GenerationBatcher, _sampling_key
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.speculation_routing import _MTPDispatch
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
-from tests.support.server_api_support import _test_static_eligibility
+from tests.support.server_api_support import EXPLICIT, _test_static_eligibility
 
 CANCELLED = FinishDetails(reason="cancelled", cancelled=True)
 DEADLINE = FinishDetails(reason="deadline_exceeded", deadline_exceeded=True)
-SINGLETON = {"plan_fingerprint": "p", "admitted": True, "request_mode": "explicit",
+SINGLETON = {"plan_fingerprint": "p", "admitted": True,
              "key": {"realized_group_rows": 1}, "selected_candidate_count": 3}
 
 
@@ -55,7 +55,7 @@ async def _finish(batcher, *requests):
 
 def _submit(batcher, prompt, streaming=False, *, token=None, **sampling):
     sampling = SamplingParams(max_tokens=2, cancellation_token=token, **sampling)
-    route = dict(route="speculative_mtp", route_decision=SINGLETON)
+    route = dict(route="speculative_mtp", intent=EXPLICIT, route_decision=SINGLETON)
     if not streaming:
         return batcher.submit((prompt,), sampling, **route)
 

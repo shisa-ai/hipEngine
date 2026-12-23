@@ -889,6 +889,7 @@ def test_serving_budget_prefers_the_published_owner_depth(
 
 
 def test_gfx1151_moe_automatic_ar_keeps_explicit_mtp_capability():
+    from hipengine.server.speculation_intent import SpeculationIntent
     from hipengine.server.speculation_routing import _serving_plan_route_decision
 
     plugin = Qwen35MoeGGUFModel()
@@ -906,7 +907,7 @@ def test_gfx1151_moe_automatic_ar_keeps_explicit_mtp_capability():
         assert plan["request_mode"] == mode
         assert plan["admitted"] and not plan["automatic_eligible"]
         route, decision = _serving_plan_route_decision(
-            plan, requested_route=requested, group_rows=1, output_horizon_tokens=128,
+            plan, intent=SpeculationIntent(mtp=mode == "explicit" or None), requested_route=requested, group_rows=1, output_horizon_tokens=128,
         )
         assert route == expected
         assert decision["static_intent_allowed"] is (mode == "explicit")

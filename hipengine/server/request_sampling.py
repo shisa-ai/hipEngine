@@ -26,6 +26,7 @@ from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.finish import _stop_strings
 from hipengine.server.prompt_tokens import _tokenize_text, _tokenizer_capability_flags
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.structured_requests import (
     _guided_choice_values,
     _guided_json_mode,
@@ -40,7 +41,6 @@ from hipengine.server.thinking import (
     _ThinkingControl,
     _effective_thinking_token_cap,
     _request_thinking_control,
-    _request_waives_thinking_limit,
     _thinking_effectively_open,
     _thinking_generation_budget,
 )
@@ -50,6 +50,7 @@ def _thinking_budget_sampling_kwargs(
     config: ServerConfig,
     request: ChatCompletionRequest,
     *,
+    intent: SpeculationIntent,
     engine: Any,
     max_context_tokens: int | None,
     prepared_thinking: _ThinkingControl | None = None,
@@ -90,7 +91,7 @@ def _thinking_budget_sampling_kwargs(
     )
     # A default is best effort. A limit the client named must not vanish here:
     # without closing tokens no route can enforce it.
-    required = thinking.budget_requested and not _request_waives_thinking_limit(request)
+    required = intent.requires_thinking_limit
     try:
         close_token_ids = _tokenize_text(engine, close_text)
     except OpenAIHTTPError as exc:
@@ -118,7 +119,6 @@ def _thinking_budget_sampling_kwargs(
         "thinking_close_token_ids": close_token_ids,
         "thinking_hard_token_cap": cap,
         "thinking_soft_close_window": min(int(thinking.soft_close_window or 0), cap),
-        "thinking_budget_requested": thinking.budget_requested,
     }
 
 

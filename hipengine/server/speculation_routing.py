@@ -2,7 +2,10 @@
 
 The decision has stages, because its inputs arrive at different times:
 
-1. Request: ``_generation_route_for_request`` records intent and the model
+0. Request: ``_speculation_intent`` records what the client asked for. Every
+   later stage is handed that record. None reads it back from a plan, a route or
+   the sampling, which are all rebuilt on the way.
+1. Admission: ``_generation_route_for_request`` picks a route and the model
    plugin's plan.
 2. Queue: ``_DispatchRoute.group_key`` says which requests may share a call.
 3. Dispatch: ``_realized_group_dispatch`` replans at the actual group width, then
@@ -11,6 +14,9 @@ The decision has stages, because its inputs arrive at different times:
    ``_available_dispatch`` when they leave the queue.
 4. Engine call: ``_DispatchRoute.engine_call`` returns the engine route and the
    sampling it is sent, for buffered and streamed requests alike.
+
+A request for speculation by name that cannot run raises ``SpeculationRefused``;
+only the server boundary turns that into an HTTP error.
 
 The batcher owns queueing and grouping. It asks these functions and never reads
 a route decision's fields itself.
@@ -38,7 +44,7 @@ from hipengine.generation import (
     supports_speculative_mtp_sampling,
     thinking_budget_active,
 )
-from hipengine.server.config import ServerConfig, _SPECULATIVE_MTP_THINKING_MODES
+from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
     _engine_speculative_capabilities,
     _engine_supports_default_mtp,
@@ -50,10 +56,9 @@ from hipengine.server.engine_probes import (
     _mtp_provider_verifies_thinking_budget,
     _provider_supported_sampling_fields,
 )
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
 from hipengine.server.mtp_accounting import _mtp_counted_int, _mtp_execution_accounting
-from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
-from hipengine.server.thinking import _request_mtp_thinking_mode
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.speculative.policy import (
     DEFAULT_AUTO_DEPTH_POLICY,
     select_offline_speculative_depth,
@@ -124,9 +129,6 @@ _SPECULATIVE_MTP_AUTO_REJECTION_REASON = (
 )
 
 _SPECULATIVE_PROVIDER_ROUTE = "speculative"
-_SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS = frozenset(
-    {"enabled", "provider", "candidate_budget"}
-)
 
 
 @dataclass
@@ -155,6 +157,7 @@ def _mtp_unavailable_route_fallback(
     *,
     requested_route: str,
     route_decision: Mapping[str, Any] | None,
+    intent: SpeculationIntent,
     breaker: "_MTPCircuitBreaker | None",
     engine: Any,
     prompts: Sequence[PromptInput],
@@ -168,11 +171,12 @@ def _mtp_unavailable_route_fallback(
     request into an autoregressive request.
     """
 
-    # A transitional K0 prediction still enters the MTP provider. The queue
-    # carries the selected route, so recover the original request intent too.
-    if route == _SPECULATIVE_MTP_DEFAULT_ROUTE and (
+    # A transitional K0 prediction still enters the MTP provider.
+    enters_mtp = (
         _execution_route_for_static_intent(route, route_decision) == _SPECULATIVE_MTP_BATCH_ROUTE
-    ):
+    )
+    if route == _SPECULATIVE_MTP_DEFAULT_ROUTE and enters_mtp:
+        # Report the route this prediction came from.
         requested_route = (route_decision or {}).get("requested_route") or requested_route
     elif str(route) not in {
         _SPECULATIVE_MTP_BATCH_ROUTE,
@@ -192,19 +196,11 @@ def _mtp_unavailable_route_fallback(
         reason = "mtp_circuit_breaker_open"
         evidence = "circuit_breaker_scope_open"
     breaker.attach(engine)
-    if (
-        str(requested_route) == _SPECULATIVE_MTP_BATCH_ROUTE
-        and (route_decision or {}).get("request_mode") != "automatic"
-    ):
-        raise OpenAIHTTPError(
-            503,
+    if intent.explicit_mtp and enters_mtp:
+        raise SpeculationRefused(
+            SpeculationRefusal.UNAVAILABLE,
             f"requested speculative_mtp cannot execute: {reason}; restart the server to reset",
-            error_type="server_error",
-            code="engine_unavailable",
-            param="speculative_mtp",
-            extra={"hipengine": {"speculative_mtp": {
-                "reason": reason, "circuit_breaker": breaker.snapshot(),
-            }}},
+            detail={"reason": reason, "circuit_breaker": breaker.snapshot()},
         )
     return _SPECULATIVE_MTP_DEFAULT_ROUTE, {
         "requested_route": str(requested_route),
@@ -221,6 +217,7 @@ def _mtp_unavailable_route_fallback(
 def _serving_plan_route_decision(
     plan: Mapping[str, Any],
     *,
+    intent: SpeculationIntent,
     requested_route: str,
     group_rows: int,
     output_horizon_tokens: int,
@@ -285,8 +282,7 @@ def _serving_plan_route_decision(
     static_max_rows = int(static_payload.get("max_realized_group_rows", 0) or 0)
     # Enabled serving uses the batch route for implicit requests too.
     automatic = route == _SPECULATIVE_MTP_AUTO_ROUTE or (
-        route == _SPECULATIVE_MTP_BATCH_ROUTE
-        and copied.get("request_mode") == "automatic"
+        route == _SPECULATIVE_MTP_BATCH_ROUTE and not intent.explicit_mtp
     )
     if automatic and int(group_rows) > static_max_rows:
         # Losing/unqualified automatic widths must select true AR before provider
@@ -311,15 +307,12 @@ def _serving_plan_route_decision(
         not admitted
         and not static_intent_allowed
         and route == _SPECULATIVE_MTP_BATCH_ROUTE
-        and copied.get("request_mode") != "automatic"
+        and not automatic
     ):
-        raise OpenAIHTTPError(
-            501,
+        raise SpeculationRefused(
+            SpeculationRefusal.WIDTH_NOT_ADMITTED,
             f"requested speculative_mtp cannot execute: {reason}",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
-            param="speculative_mtp",
-            extra={"hipengine": {"speculative_mtp": {"reason": reason, "key": key}}},
+            detail={"reason": reason, "key": key},
         )
     selected_route = (
         _SPECULATIVE_MTP_BATCH_ROUTE
@@ -345,7 +338,7 @@ def _serving_plan_route_decision(
     )
     return selected_route, {
         "requested_route": reported_requested_route,
-        "request_mode": copied.get("request_mode", "explicit" if route == _SPECULATIVE_MTP_BATCH_ROUTE else "automatic"),
+        "request_mode": intent.request_mode,
         "selected_route": selected_route,
         "reason": reason,
         "k0_class": k0_class,
@@ -386,6 +379,7 @@ def _realized_model_serving_plan(
     prompts: Sequence[PromptInput],
     sampling: SamplingParams,
     precomputed_decision: Mapping[str, Any] | None,
+    intent: SpeculationIntent,
 ) -> dict[str, Any] | None:
     """Re-resolve model evidence after the queue's physical group is known.
 
@@ -415,11 +409,7 @@ def _realized_model_serving_plan(
         sampling_mode=sampling_mode,
         kv_storage=str(precomputed_key.get("kv_storage") or sampling.kv_storage),
         memory_fit=bool(precomputed_key.get("memory_fit", True)),
-        request_mode=str(
-            precomputed_decision.get("request_mode")
-            or precomputed_key.get("request_mode")
-            or "automatic"
-        ),
+        request_mode=intent.request_mode,
     )
     if decision is None:
         return None
@@ -430,10 +420,7 @@ def _realized_model_serving_plan(
     )
     if not isinstance(payload, Mapping):
         raise TypeError("realized speculative MTP serving plan must be a mapping")
-    realized = deepcopy(dict(payload))
-    if precomputed_decision.get("request_mode") is not None:
-        realized["request_mode"] = precomputed_decision["request_mode"]
-    return realized
+    return deepcopy(dict(payload))
 
 
 def _static_eligibility_from_route_decision(
@@ -482,15 +469,12 @@ def _mtp_dispatch_sampling(
 def _sampling_for_realized_generation_route(
     sampling: SamplingParams,
     route_decision: Mapping[str, Any] | None,
+    intent: SpeculationIntent,
 ) -> SamplingParams:
     """Attach typed static provider intent without selecting future C_due/K."""
 
     eligibility = _static_eligibility_from_route_decision(route_decision)
-    automatic = bool(
-        eligibility is not None
-        and isinstance(route_decision, Mapping)
-        and route_decision.get("request_mode") == "automatic"
-    )
+    automatic = eligibility is not None and not intent.explicit_mtp
     if (
         sampling.speculative_mtp_static_eligibility == eligibility
         and sampling.speculative_mtp_automatic == automatic
@@ -517,6 +501,7 @@ def _execution_route_for_static_intent(
 def _resolve_realized_generation_route(
     requested_route: str,
     *,
+    intent: SpeculationIntent,
     group_rows: int,
     sampling: SamplingParams,
     precomputed_decision: Mapping[str, Any] | None = None,
@@ -543,7 +528,7 @@ def _resolve_realized_generation_route(
                 precomputed_decision = dict(precomputed_decision, static_intent_allowed=False)
         elif (
             route == _SPECULATIVE_MTP_BATCH_ROUTE
-            and precomputed_decision.get("request_mode", "explicit") == "explicit"
+            and intent.explicit_mtp
             and not bool(precomputed_decision.get("admitted"))
             and str(precomputed_decision.get("reason"))
             == "physical_group_not_qualified"
@@ -583,7 +568,7 @@ def _resolve_realized_generation_route(
             )
             return route, {
                 "requested_route": route,
-                "request_mode": precomputed_decision.get("request_mode", "explicit"),
+                "request_mode": intent.request_mode,
                 "selected_route": route,
                 "reason": "physical_group_deferred_to_resident_owner",
                 "policy_cell": precomputed_decision.get("evidence_key"),
@@ -615,6 +600,7 @@ def _resolve_realized_generation_route(
             }
         return _serving_plan_route_decision(
             precomputed_decision,
+            intent=intent,
             requested_route=route,
             group_rows=int(group_rows),
             output_horizon_tokens=int(sampling.max_tokens),
@@ -768,6 +754,7 @@ class _MTPCircuitBreaker:
         if isinstance(exc, (
             NotImplementedError, ValueError, GenerationAdmissionRejected,
             GenerationCancelled, GenerationDeadlineExceeded, OpenAIHTTPError,
+            SpeculationRefused,
         )):
             return
         if isinstance(exc, GenerationExecutionFailed):
@@ -873,172 +860,21 @@ def _provider_speculative_sampling_blockers(
     return tuple(dict.fromkeys(field for field in blockers if field not in supported))
 
 
-def _request_speculative_provider_config(
-    request: CompletionRequest | ChatCompletionRequest,
-) -> tuple[bool | None, str | None, int | None]:
-    raw = getattr(request, "speculative", None)
-    if raw is None:
-        return None, None, None
-    if isinstance(raw, bool):
-        return raw, None, None
-    if not isinstance(raw, Mapping):
-        raise OpenAIHTTPError(
-            400,
-            "speculative must be a boolean or object",
-            code="unsupported_parameter",
-            param="speculative",
-        )
-    unknown = set(raw) - _SPECULATIVE_PROVIDER_ALLOWED_REQUEST_KEYS
-    if unknown:
-        raise OpenAIHTTPError(
-            400,
-            "speculative contains unsupported fields: "
-            + ", ".join(sorted(str(key) for key in unknown)),
-            code="unsupported_parameter",
-            param="speculative",
-        )
-    enabled = raw.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise OpenAIHTTPError(
-            400,
-            "speculative.enabled must be a boolean",
-            code="unsupported_parameter",
-            param="speculative",
-        )
-    provider = raw.get("provider")
-    if provider is not None:
-        provider = str(provider).strip()
-        if not provider:
-            raise OpenAIHTTPError(
-                400,
-                "speculative.provider must be non-empty",
-                code="unsupported_parameter",
-                param="speculative",
-            )
-    budget = raw.get("candidate_budget")
-    if budget is not None:
-        if isinstance(budget, bool):
-            raise OpenAIHTTPError(
-                400,
-                "speculative.candidate_budget must be a positive integer",
-                code="unsupported_parameter",
-                param="speculative",
-            )
-        try:
-            budget = int(budget)
-        except (TypeError, ValueError) as exc:
-            raise OpenAIHTTPError(
-                400,
-                "speculative.candidate_budget must be a positive integer",
-                code="unsupported_parameter",
-                param="speculative",
-            ) from exc
-        if budget <= 0:
-            raise OpenAIHTTPError(
-                400,
-                "speculative.candidate_budget must be a positive integer",
-                code="unsupported_parameter",
-                param="speculative",
-            )
-    return enabled, provider, budget
-
-
-def _request_speculative_mtp_enabled(request: CompletionRequest | ChatCompletionRequest) -> bool | None:
-    raw = getattr(request, "speculative_mtp", None)
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, Mapping):
-        enabled = raw.get("enabled", True)
-        if isinstance(enabled, bool):
-            return enabled
-        raise OpenAIHTTPError(
-            400,
-            "speculative_mtp.enabled must be a boolean",
-            code="unsupported_parameter",
-            param="speculative_mtp",
-        )
-    raise OpenAIHTTPError(
-        400,
-        "speculative_mtp must be a boolean or object",
-        code="unsupported_parameter",
-        param="speculative_mtp",
-    )
-
-
-def _resolve_mtp_thinking_policy(mode: str, engine: Any | None) -> str:
-    """Resolve against current capabilities, which planning can change."""
-    if mode == "auto":
-        return "hard" if _mtp_provider_verifies_thinking_budget(engine) else "hint"
-    return mode
-
-
-def _request_speculative_mtp_thinking(
-    config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
-    *,
-    sampling: SamplingParams,
-    engine: Any | None = None,
-) -> str:
-    """Return the per-request MTP thinking policy, resolved to "hint" or "hard".
-
-    A numeric limit the client named is a contract: it is ``hard`` unless the
-    same request asks for another policy. The server's setting decides only
-    what happens to budgets the client did not ask for.
-
-    ``hint`` keeps the thinking hints in the rendered prompt but relaxes the
-    host-sampler thinking-budget enforcement (soft-close bias, EOS
-    suppression, hard-close forcing) so the request can use the exact
-    raw-argmax MTP route.  ``hard`` keeps full host-sampler enforcement; a
-    budget-carrying request is served by the sampled route, which applies the
-    request's own per-row law, and the raw-argmax route keeps refusing it.
-
-    ``auto`` (the default) resolves to ``hard`` when the loaded provider
-    verifies the budget itself, and to ``hint`` otherwise: relaxation exists to
-    reach the MTP route, and such a provider serves the budgeted request on it.
-    Measured on Qwen3.8-Flash-Next (gfx1151): the two policies give identical
-    tokens below the cap at the same speed, while ``hint`` let an ``xhigh``
-    request reason through all of ``max_tokens`` without answering. On
-    Qwen3.8-27B, whose route serves a budget through host processing, ``hard``
-    cost 16-36% wall time, so ``auto`` keeps ``hint`` there. A ``hint`` or
-    ``hard`` named in the request is honored as given.
-    """
-
-    mode = str(config.speculative_mtp_thinking)
-    named = False
-    requested = _request_mtp_thinking_mode(request)
-    if requested is not None:
-        mode = requested
-        named = mode != "auto"
-        if mode not in _SPECULATIVE_MTP_THINKING_MODES:
-            raise OpenAIHTTPError(
-                400,
-                "speculative_mtp.thinking must be 'auto', 'hint' or 'hard'",
-                code="unsupported_parameter",
-                param="speculative_mtp",
-            )
-    if sampling.thinking_budget_requested and not named:
-        return "hard"
-    return _resolve_mtp_thinking_policy(mode, engine)
-
-
 def _speculative_mtp_route_for_request(
     config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
+    intent: SpeculationIntent,
     *,
     engine: Any | None,
     sampling: SamplingParams,
     defer_budget_check: bool = False,
     budget_plan: Mapping[str, Any] | None = None,
 ) -> str:
-    explicit = _request_speculative_mtp_enabled(request)
     configured_mode = str(config.speculative_mtp_serving)
-    if explicit is False:
+    if intent.mtp is False:
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
-    if explicit is None and configured_mode not in {"auto", "enabled"}:
+    if intent.mtp is None and configured_mode not in {"auto", "enabled"}:
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
-    explicit_requested = explicit is True
+    explicit_requested = intent.explicit_mtp
     if configured_mode == "off":
         if explicit_requested:
             raise OpenAIHTTPError(
@@ -1050,14 +886,13 @@ def _speculative_mtp_route_for_request(
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
     if not _engine_supports_speculative_mtp(engine):
         if explicit_requested:
-            raise OpenAIHTTPError(
-                501,
+            raise SpeculationRefused(
+                SpeculationRefusal.UNSUPPORTED,
                 "speculative_mtp is not supported by this model/backend",
-                error_type="unsupported_feature",
-                code="unsupported_feature",
-                param="speculative_mtp",
             )
         return _SPECULATIVE_MTP_DEFAULT_ROUTE
+    if explicit_requested and intent.candidate_budget is not None:
+        _require_configured_candidate_budget(config, intent, engine=engine)
     if (
         configured_mode == "enabled"
         and not explicit_requested
@@ -1068,9 +903,7 @@ def _speculative_mtp_route_for_request(
         return _SPECULATIVE_MTP_K0_ROUTE
     sampling = _mtp_dispatch_sampling(
         sampling,
-        thinking_policy=_request_speculative_mtp_thinking(
-            config, request, sampling=sampling, engine=engine,
-        ),
+        thinking_policy=intent.thinking_policy(config.speculative_mtp_thinking, engine),
     )
     # An explicit request is admitted only for the controls the loaded provider
     # declares; an implicit one keeps the route's own blockers. Either way an
@@ -1106,7 +939,7 @@ def _speculative_mtp_route_for_request(
     ):
         if explicit_requested and (
             not _provider_supported_sampling_fields(_engine_speculative_capabilities(engine))
-            or (sampling.thinking_budget_requested and "thinking_budget" in sampling_blockers)
+            or (intent.thinking_limits.named and "thinking_budget" in sampling_blockers)
         ):
             # A provider that declares no processed controls at all cannot serve
             # this request, so an explicit ask is refused before any provider
@@ -1232,43 +1065,43 @@ def _effective_speculative_candidate_budget(
     return _candidate_budget_resolution(config, engine=engine)["resolved"]
 
 
+def _require_configured_candidate_budget(
+    config: ServerConfig, intent: SpeculationIntent, *, engine: Any | None,
+) -> int | None:
+    """Return the depth to run at; a request may name it but not change it."""
+
+    effective = _effective_speculative_candidate_budget(config, engine=engine)
+    requested = intent.candidate_budget
+    if requested is not None and effective is not None and requested != effective:
+        raise OpenAIHTTPError(
+            400,
+            "requested speculative candidate budget does not match the configured owner",
+            code="unsupported_parameter",
+            param="speculative",
+        )
+    return effective if requested is None else requested
+
+
 def _speculative_provider_route_for_request(
     config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
+    intent: SpeculationIntent,
     *,
     engine: Any | None,
     sampling: SamplingParams,
     prompt_count: int,
+    stream: bool = False,
 ) -> str | None:
-    enabled, requested_provider, requested_budget = (
-        _request_speculative_provider_config(request)
-    )
-    if not enabled:
+    if not intent.provider:
         return None
-    if _request_speculative_mtp_enabled(request):
-        raise OpenAIHTTPError(
-            400,
-            "speculative and speculative_mtp cannot both be enabled",
-            code="unsupported_parameter",
-            param="speculative",
-        )
     configured_provider = config.speculative_provider
     if configured_provider is None:
-        # ``speculative: true`` is the generic client spelling for speculative
-        # decoding.  On a model with the native MTP route, map it to that route
-        # instead of rejecting a server-default request merely because no
-        # legacy external provider was configured.  If MTP is unavailable, the
-        # caller gets the typed 501 below rather than a misleading 400.
-        if _engine_supports_speculative_mtp(engine):
-            return _SPECULATIVE_MTP_BATCH_ROUTE
-        raise OpenAIHTTPError(
-            501,
+        # On a model with its own MTP route this request was recorded as MTP.
+        raise SpeculationRefused(
+            SpeculationRefusal.UNSUPPORTED,
             "speculative decoding is not supported by this model/backend",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
             param="speculative",
         )
-    selected_provider = requested_provider or configured_provider
+    selected_provider = intent.provider_name or configured_provider
     if selected_provider != configured_provider:
         raise OpenAIHTTPError(
             400,
@@ -1276,17 +1109,7 @@ def _speculative_provider_route_for_request(
             code="unsupported_parameter",
             param="speculative",
         )
-    effective_budget = _effective_speculative_candidate_budget(config, engine=engine)
-    candidate_budget = (
-        effective_budget if requested_budget is None else int(requested_budget)
-    )
-    if effective_budget is not None and candidate_budget != effective_budget:
-        raise OpenAIHTTPError(
-            400,
-            "requested speculative candidate budget does not match the configured owner",
-            code="unsupported_parameter",
-            param="speculative",
-        )
+    candidate_budget = _require_configured_candidate_budget(config, intent, engine=engine)
     blockers = list(_provider_speculative_sampling_blockers(engine, sampling, generic=True))
     capabilities = _engine_speculative_capabilities(engine)
     guard = capabilities.get("compatibility_guard", "raw_greedy_bf16_c1")
@@ -1303,7 +1126,7 @@ def _speculative_provider_route_for_request(
             blockers.append("kv_scale_dtype")
         if str(sampling.kv_scale_granularity) != "per_token_head":
             blockers.append("kv_scale_granularity")
-    if int(prompt_count) != 1 or request.n not in (None, 1):
+    if int(prompt_count) != 1:
         blockers.append("c")
     blockers = list(dict.fromkeys(blockers))
     if blockers:
@@ -1328,19 +1151,15 @@ def _speculative_provider_route_for_request(
             },
         )
     if not _engine_supports_speculative(engine):
-        raise OpenAIHTTPError(
-            501,
+        raise SpeculationRefused(
+            SpeculationRefusal.UNSUPPORTED,
             "speculative provider is not supported by this model/backend",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
             param="speculative",
         )
-    if bool(getattr(request, "stream", False)) and not _engine_supports_speculative_streaming(engine):
-        raise OpenAIHTTPError(
-            501,
+    if stream and not _engine_supports_speculative_streaming(engine):
+        raise SpeculationRefused(
+            SpeculationRefusal.UNSUPPORTED,
             "speculative provider does not support streaming",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
             param="speculative",
         )
     return _SPECULATIVE_PROVIDER_ROUTE
@@ -1348,16 +1167,14 @@ def _speculative_provider_route_for_request(
 
 def _mtp_plan_sampling_mode(
     config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
+    intent: SpeculationIntent,
     *,
     engine: Any | None,
     sampling: SamplingParams,
 ) -> str:
     effective_sampling = _mtp_dispatch_sampling(
         sampling,
-        thinking_policy=_request_speculative_mtp_thinking(
-            config, request, sampling=sampling, engine=engine,
-        ),
+        thinking_policy=intent.thinking_policy(config.speculative_mtp_thinking, engine),
     )
     mode = speculative_serving_sampling_mode(effective_sampling)
     if (
@@ -1374,7 +1191,7 @@ def _mtp_plan_sampling_mode(
 
 def _engine_speculative_mtp_serving_plan(
     config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
+    intent: SpeculationIntent,
     *,
     engine: Any | None,
     sampling: SamplingParams,
@@ -1385,21 +1202,20 @@ def _engine_speculative_mtp_serving_plan(
     resolver = getattr(engine, "resolve_speculative_mtp_serving_plan", None)
     if not callable(resolver) or not prompts:
         return None
-    sampling_mode = _mtp_plan_sampling_mode(config, request, engine=engine, sampling=sampling)
-    request_mode = "explicit" if _request_speculative_mtp_enabled(request) is True else "automatic"
+    sampling_mode = _mtp_plan_sampling_mode(config, intent, engine=engine, sampling=sampling)
     for attempt in range(2):
         decision = resolver(
             realized_group_rows=len(prompts),
             sampling_mode=sampling_mode,
             kv_storage=str(sampling.kv_storage),
             memory_fit=True,
-            request_mode=request_mode,
+            request_mode=intent.request_mode,
         )
         if decision is None or not thinking_budget_active(sampling):
             break
         # Loading a cold verifier can change the budget's sampling class.
         # Replan before either HTTP path consumes a stale admission or refusal.
-        current = _mtp_plan_sampling_mode(config, request, engine=engine, sampling=sampling)
+        current = _mtp_plan_sampling_mode(config, intent, engine=engine, sampling=sampling)
         if current == sampling_mode:
             break
         if attempt:
@@ -1415,18 +1231,20 @@ def _engine_speculative_mtp_serving_plan(
 
 def _generation_route_for_request(
     config: ServerConfig,
-    request: CompletionRequest | ChatCompletionRequest,
+    intent: SpeculationIntent,
     *,
     engine: Any | None,
     sampling: SamplingParams,
     prompts: Sequence[PromptInput],
+    stream: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     provider_route = _speculative_provider_route_for_request(
         config,
-        request,
+        intent,
         engine=engine,
         sampling=sampling,
         prompt_count=len(prompts),
+        stream=stream,
     )
     if provider_route is not None:
         return provider_route, None
@@ -1435,7 +1253,7 @@ def _generation_route_for_request(
     )
     route = _speculative_mtp_route_for_request(
         config,
-        request,
+        intent,
         engine=engine,
         sampling=sampling,
         defer_budget_check=check_after_plan,
@@ -1448,21 +1266,21 @@ def _generation_route_for_request(
         return route, None
     plan = _engine_speculative_mtp_serving_plan(
         config,
-        request,
+        intent,
         engine=engine,
         sampling=sampling,
         prompts=prompts,
     )
     if check_after_plan:
         route = _speculative_mtp_route_for_request(
-            config, request, engine=engine, sampling=sampling, budget_plan=plan,
+            config, intent, engine=engine, sampling=sampling, budget_plan=plan,
         )
     if plan is None:
-        if route == _SPECULATIVE_MTP_BATCH_ROUTE and _request_speculative_mtp_enabled(request) is not True:
-            return route, {"request_mode": "automatic"}
+        if route == _SPECULATIVE_MTP_BATCH_ROUTE and not intent.explicit_mtp:
+            return route, {"request_mode": intent.request_mode}
         return route, None
-    explicit_requested = _request_speculative_mtp_enabled(request) is True
-    plan["request_mode"] = "explicit" if explicit_requested else "automatic"
+    explicit_requested = intent.explicit_mtp
+    plan["request_mode"] = intent.request_mode
     plan_reason = str(plan.get("reason") or "")
     if (
         explicit_requested
@@ -1472,17 +1290,14 @@ def _generation_route_for_request(
             or plan_reason == "mtp_contract_unsupported"
         )
     ):
-        raise OpenAIHTTPError(
-            501,
+        raise SpeculationRefused(
+            SpeculationRefusal.UNSUPPORTED,
             f"requested speculative_mtp cannot execute: {plan_reason}",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
-            param="speculative_mtp",
-            extra={"hipengine": {"speculative_mtp": {
+            detail={
                 "reason": plan_reason,
                 "implementation_key": plan.get("implementation_key"),
                 "key": plan.get("key"),
-            }}},
+            },
         )
     defer_physical_group = bool(
         explicit_requested
@@ -1490,12 +1305,9 @@ def _generation_route_for_request(
         and plan_reason == "physical_group_not_qualified"
     )
     if explicit_requested and not plan.get("admitted") and not defer_physical_group:
-        raise OpenAIHTTPError(
-            501,
+        raise SpeculationRefused(
+            SpeculationRefusal.UNSUPPORTED,
             f"requested speculative_mtp cannot execute: {plan_reason}",
-            error_type="unsupported_feature",
-            code="unsupported_feature",
-            param="speculative_mtp",
         )
     static_payload = plan.get("static_eligibility")
     static_eligible = bool(
@@ -1540,10 +1352,15 @@ class _DispatchRoute:
     ``route`` is the reported route. ``decision`` explains it and may carry
     static intent: permission for the resident owner to speculate even though
     this group's prediction is autoregressive. ``engine_route`` accounts for it.
+    ``intent`` is what the client asked for and never changes with the route.
     """
 
     route: str
-    decision: Mapping[str, Any] | None = None
+    decision: Mapping[str, Any] | None
+    intent: SpeculationIntent
+
+    def _resolved(self, route: str, decision: Mapping[str, Any] | None) -> "_DispatchRoute":
+        return _DispatchRoute(route, decision, self.intent)
 
     @property
     def engine_route(self) -> str:
@@ -1592,8 +1409,8 @@ class _DispatchRoute:
 
         if self.route != _SPECULATIVE_MTP_K0_ROUTE or self.enters_mtp:
             return self
-        return _DispatchRoute(*_resolve_realized_generation_route(
-            self.route, group_rows=group_rows, sampling=sampling,
+        return self._resolved(*_resolve_realized_generation_route(
+            self.route, intent=self.intent, group_rows=group_rows, sampling=sampling,
             precomputed_decision=self.decision, engine=engine,
         ))
 
@@ -1622,9 +1439,9 @@ class _DispatchRoute:
             # explicit request with an automatic one would apply one row's
             # intent to the other, either widening automatic policy onto a
             # cell only the explicit request may form or withholding the
-            # explicit request's declared cell. The plan fingerprint cannot
-            # carry this, because it omits `request_mode`.
-            str(decision.get("request_mode") or ""),
+            # explicit request's declared cell. Plain autoregressive rows
+            # attach no intent, so they batch together whoever asked.
+            None if self.plain_autoregressive else self.intent.explicit_mtp,
         )
 
     def engine_call(
@@ -1643,10 +1460,16 @@ class _DispatchRoute:
         """
 
         route = self.engine_route
-        sampling = _sampling_for_realized_generation_route(sampling, self.decision)
+        sampling = _sampling_for_realized_generation_route(sampling, self.decision, self.intent)
         sent = sampling
         if route == _SPECULATIVE_MTP_BATCH_ROUTE:
             sent = _mtp_dispatch_sampling(sampling, thinking_policy=thinking_policy)
+            if (
+                self.intent.requires_thinking_limit
+                and thinking_budget_active(sampling)
+                and not thinking_budget_active(sent)
+            ):
+                raise RuntimeError("a reasoning limit the client named was dropped before the engine call")
         if receipt is not None and route in {
             _SPECULATIVE_MTP_BATCH_ROUTE, _SPECULATIVE_PROVIDER_ROUTE,
         }:
@@ -1665,8 +1488,9 @@ def _available_dispatch(
 ) -> _DispatchRoute:
     """Apply the breaker and operator rollback as they stand now."""
 
-    return _DispatchRoute(*_mtp_unavailable_route_fallback(
+    return dispatch._resolved(*_mtp_unavailable_route_fallback(
         dispatch.route,
+        intent=dispatch.intent,
         requested_route=requested_route,
         route_decision=dispatch.decision,
         breaker=breaker,
@@ -1692,8 +1516,8 @@ def _prepared_stream_dispatch(
     to be reported truthfully.
     """
 
-    realized = _DispatchRoute(*_resolve_realized_generation_route(
-        planned.route, group_rows=1, sampling=sampling,
+    realized = planned._resolved(*_resolve_realized_generation_route(
+        planned.route, intent=planned.intent, group_rows=1, sampling=sampling,
         precomputed_decision=planned.decision, engine=engine,
     ))
     return _available_dispatch(
@@ -1731,7 +1555,7 @@ def _realized_group_dispatch(
         _SPECULATIVE_MTP_K0_ROUTE,
     }:
         plan = request_plan or decision
-        realized = _realized_model_serving_plan(engine, prompts, sampling, plan)
+        realized = _realized_model_serving_plan(engine, prompts, sampling, plan, planned.intent)
         planned_by_provider = (plan or {}).get("plan_fingerprint") is not None
         coalesced_plan = coalesced and planned_by_provider
         if (
@@ -1740,14 +1564,12 @@ def _realized_group_dispatch(
             and (realized or {}).get("plan_fingerprint") is None
         ):
             coalesced_plan = True
-            decision = {
-                "admitted": False, "reason": "realized_mtp_plan_unavailable",
-                "request_mode": plan.get("request_mode"),
-            }
+            decision = {"admitted": False, "reason": "realized_mtp_plan_unavailable"}
         elif realized is not None:
             decision = realized
-    realized_route = _DispatchRoute(*_resolve_realized_generation_route(
+    realized_route = planned._resolved(*_resolve_realized_generation_route(
         planned.route,
+        intent=planned.intent,
         group_rows=len(prompts),
         sampling=sampling,
         precomputed_decision=decision,

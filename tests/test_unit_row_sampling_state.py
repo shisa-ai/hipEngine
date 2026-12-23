@@ -28,12 +28,6 @@ THINKING = {"thinking_close_token_ids": (4,), "thinking_hard_token_cap": 2, "thi
             "post_thinking_forced_tokens_pending": (12,), "post_thinking_forced_token_reason": "after"}
 
 
-def test_the_budget_flag_does_not_shift_positional_sampling_arguments() -> None:
-    names = [f.name for f in fields(SamplingParams) if f.init and not f.kw_only]
-    assert "thinking_budget_requested" not in names
-    assert names[names.index("thinking_soft_close_window") + 1] == "ignore_eos"
-
-
 def test_every_request_control_reaches_the_row() -> None:
     controls = {f.name for f in fields(RowSamplingState) if f.init} - ROW_OWNED
     # A new field must be classified here, and then carried by the builder.

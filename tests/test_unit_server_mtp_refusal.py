@@ -30,7 +30,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.error_payloads import _speculation_refused_http_error
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _speculative_mtp_route_for_request,
@@ -39,7 +41,6 @@ from hipengine.server.speculation_routing import (
 from tests.test_unit_speculative_sampling_modes import (
     _params,
     _serving_engine,
-    _serving_request,
     _server_config,
 )
 
@@ -47,7 +48,7 @@ from tests.test_unit_speculative_sampling_modes import (
 def _route(*, mode: str, explicit, engine, sampling=None) -> str:
     return _speculative_mtp_route_for_request(
         _server_config(speculative_mtp_serving=mode),
-        _serving_request(explicit),
+        SpeculationIntent(mtp=explicit),
         engine=engine,
         sampling=_params() if sampling is None else sampling,
     )
@@ -78,10 +79,11 @@ def test_explicit_request_is_refused_by_name_when_serving_is_off() -> None:
 def test_explicit_request_is_refused_by_name_when_the_engine_cannot_run_mtp() -> None:
     """An incapable engine names the capability instead of quietly serving AR."""
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(mode="auto", explicit=True, engine=_incapable_engine())
 
-    error = excinfo.value
+    assert not excinfo.value.fewer_rows_may_run
+    error = _speculation_refused_http_error(excinfo.value)
     assert error.status_code == 501
     assert error.code == "unsupported_feature"
     assert error.error_type == "unsupported_feature"
@@ -143,9 +145,9 @@ def test_explicit_request_never_silently_degrades_to_ar() -> None:
     of the failure directly.
     """
 
-    for mode, engine in (
-        ("off", _serving_engine("greedy_fast")),
-        ("auto", _incapable_engine()),
+    for mode, engine, refusal in (
+        ("off", _serving_engine("greedy_fast"), OpenAIHTTPError),
+        ("auto", _incapable_engine(), SpeculationRefused),
     ):
-        with pytest.raises(OpenAIHTTPError):
+        with pytest.raises(refusal):
             _route(mode=mode, explicit=True, engine=engine)

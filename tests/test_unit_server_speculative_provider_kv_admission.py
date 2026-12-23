@@ -17,6 +17,7 @@ from hipengine import SamplingParams
 from hipengine.server import ServerConfig
 from hipengine.server.__main__ import build_parser
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.speculation_intent import _speculation_intent
 from hipengine.server.speculation_routing import _speculative_provider_route_for_request
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 
@@ -104,10 +105,11 @@ def _route(
 ) -> str | None:
     return _speculative_provider_route_for_request(
         config,
-        request,
+        _speculation_intent(config, request, engine=engine),
         engine=engine,
         sampling=sampling if sampling is not None else _sampling_for(config, request),
-        prompt_count=1,
+        # The endpoints expand `n` into rows before they choose a route.
+        prompt_count=request.n or 1,
     )
 
 

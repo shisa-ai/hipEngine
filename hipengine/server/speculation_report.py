@@ -32,6 +32,7 @@ from hipengine.server.mtp_accounting import (
     _mtp_telemetry_parts,
     _telemetry_generated_token_count,
 )
+from hipengine.server.speculation_intent import _resolve_mtp_thinking_policy
 from hipengine.server.speculation_routing import (
     _MTPDispatch,
     _SPECULATIVE_MTP_AUTO_REJECTION_REASON,
@@ -39,7 +40,6 @@ from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _candidate_budget_resolution,
     _effective_speculative_candidate_budget,
-    _resolve_mtp_thinking_policy,
 )
 from hipengine.speculative.accounting import span_accounting
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY

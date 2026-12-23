@@ -22,6 +22,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     GRAPH_KERNEL_TIME_HISTOGRAM_BUCKETS,
@@ -666,3 +667,8 @@ def _sse_payloads(text: str) -> list[dict]:
             continue
         payloads.append(json.loads(line.removeprefix("data: ")))
     return payloads
+
+
+# What a request asked for, for tests that enter below the HTTP layer.
+EXPLICIT = SpeculationIntent(mtp=True)
+AUTOMATIC = SpeculationIntent()

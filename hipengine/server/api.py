@@ -158,6 +158,7 @@ from hipengine.server.error_payloads import (
     _execution_failed_error,
     _format_validation_error,
     _generation_admission_http_error,
+    _speculation_refused_http_error,
     _record_openai_error,
     _request_cancelled_error,
     _resident_prepare_guidance,
@@ -166,7 +167,7 @@ from hipengine.server.error_payloads import (
     _routing_response_metadata,
     _validation_error_param,
 )
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
 from hipengine.server.finish import (
     _LiteralStopStream,
     _apply_stop,
@@ -315,6 +316,7 @@ from hipengine.server.songs import (
     _song_generator,
     _song_request_from_body,
 )
+from hipengine.server.speculation_intent import SpeculationIntent, _speculation_intent
 from hipengine.server.speculation_report import (
     _mtp_response_summary,
     _speculative_mtp_capability,
@@ -330,9 +332,6 @@ from hipengine.server.speculation_routing import (
     _SPECULATIVE_PROVIDER_ROUTE,
     _generation_route_for_request,
     _prepared_stream_dispatch,
-    _request_speculative_mtp_enabled,
-    _request_speculative_mtp_thinking,
-    _request_speculative_provider_config,
     _resolve_realized_generation_route,
 )
 from hipengine.server.sse import (
@@ -401,7 +400,7 @@ from hipengine.server.structured_requests import (
     _structured_output_failure_reason,
     _structured_result_validation,
 )
-from hipengine.server.thinking import _ThinkingControl
+from hipengine.server.thinking import _ThinkingControl, _request_thinking_control
 from hipengine.server.tool_results import (
     _chat_message_from_parsed,
     _invalid_tool_call_hard_error,
@@ -1644,8 +1643,12 @@ def create_app(
                         )
                         async with session_lock:
                             mtp_smoke_prompt = chat_prompt_for_request(mtp_smoke_request, engine)
+                            mtp_smoke_intent = speculation_intent(mtp_smoke_request, engine)
                             mtp_smoke_sampling = replace(
-                                sampling_params(mtp_smoke_request, (mtp_smoke_prompt,), engine),
+                                sampling_params(
+                                    mtp_smoke_request, (mtp_smoke_prompt,), engine,
+                                    intent=mtp_smoke_intent,
+                                ),
                                 cancellation_token=mtp_token,
                             )
                             mtp_smoke_prompt_tokens = _count_tokens_for_admission(engine, mtp_smoke_prompt)
@@ -1661,7 +1664,7 @@ def create_app(
                             # fails the warmup the same way.
                             mtp_smoke_route, mtp_smoke_route_decision = _generation_route_for_request(
                                 config,
-                                mtp_smoke_request,
+                                mtp_smoke_intent,
                                 engine=engine,
                                 sampling=mtp_smoke_sampling,
                                 prompts=(mtp_smoke_prompt,),
@@ -1679,9 +1682,9 @@ def create_app(
                             include_batch_metadata=True,
                             route=mtp_smoke_route,
                             route_decision=mtp_smoke_route_decision,
-                            thinking_policy=_request_speculative_mtp_thinking(
-                                config, mtp_smoke_request,
-                                sampling=mtp_smoke_sampling, engine=engine,
+                            intent=mtp_smoke_intent,
+                            thinking_policy=mtp_smoke_intent.thinking_policy(
+                                config.speculative_mtp_thinking, engine,
                             ),
                         )
                     except Exception as exc:
@@ -1773,7 +1776,10 @@ def create_app(
                         async with session_lock:
                             smoke_prompt = chat_prompt_for_request(smoke_request, engine)
                             smoke_sampling = replace(
-                                sampling_params(smoke_request, (smoke_prompt,), engine),
+                                sampling_params(
+                                    smoke_request, (smoke_prompt,), engine,
+                                    intent=speculation_intent(smoke_request, engine),
+                                ),
                                 cancellation_token=chat_token,
                             )
                             smoke_prompt_tokens = _count_tokens_for_admission(engine, smoke_prompt)
@@ -2084,11 +2090,26 @@ def create_app(
             content={"error": error_payload},
         )
 
+    def speculation_intent(
+        request: CompletionRequest | ChatCompletionRequest,
+        engine: Any,
+        prepared_thinking: _ThinkingControl | None = None,
+    ) -> SpeculationIntent:
+        limits = {}
+        # A resumed prompt is already rendered and accepts no reasoning limits.
+        if isinstance(request, ChatCompletionRequest) and request.continuation_id is None:
+            limits["thinking_limits"] = _request_thinking_control(
+                request, engine, chat_default_max_tokens=config.chat_default_max_tokens,
+                prepared=prepared_thinking,
+            ).requested
+        return _speculation_intent(config, request, engine=engine, **limits)
+
     def sampling_params(
         request: CompletionRequest | ChatCompletionRequest,
         prompts: Sequence[PromptInput],
         engine: Any,
         *,
+        intent: SpeculationIntent,
         deadline_at: float | None = None,
         cancellation_token: GenerationCancellationToken | None = None,
         prepared_thinking: _ThinkingControl | None = None,
@@ -2104,6 +2125,7 @@ def create_app(
             _thinking_budget_sampling_kwargs(
                 config,
                 request,
+                intent=intent,
                 engine=engine,
                 max_context_tokens=effective_max_context_tokens(engine),
                 prepared_thinking=prepared_thinking,
@@ -2260,10 +2282,12 @@ def create_app(
                 engine = get_llm()
                 prompts = await _prepare_prompt_inputs_async(engine, prompts)
                 admission_started = time.perf_counter()
+                intent = speculation_intent(request, engine, prepared_thinking)
                 sampling = sampling_params(
                     request,
                     prompts,
                     engine,
+                    intent=intent,
                     deadline_at=deadline_at,
                     cancellation_token=cancellation_token,
                     prepared_thinking=prepared_thinking,
@@ -2277,10 +2301,11 @@ def create_app(
                 generation_route, generation_route_decision = (
                     _generation_route_for_request(
                         config,
-                        request,
+                        intent,
                         engine=engine,
                         sampling=sampling,
                         prompts=prompts,
+                        stream=bool(request.stream),
                     )
                 )
                 await ensure_resident_context(
@@ -2314,6 +2339,7 @@ def create_app(
                 generation_route, generation_route_decision = (
                     _resolve_realized_generation_route(
                         generation_route,
+                        intent=intent,
                         group_rows=len(prompts),
                         sampling=sampling,
                         precomputed_decision=generation_route_decision,
@@ -2332,7 +2358,7 @@ def create_app(
             # does, so the direct autoregressive call cannot produce its
             # logprobs either.
             speculative_logprobs = logprobs_requested and _DispatchRoute(
-                generation_route, generation_route_decision,
+                generation_route, generation_route_decision, intent,
             ).speculates
             if logprobs_requested and not speculative_logprobs:
                 await generation_batcher.after_startup_smoke()
@@ -2360,8 +2386,9 @@ def create_app(
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    thinking_policy=_request_speculative_mtp_thinking(
-                        config, request, sampling=sampling, engine=_loaded_engine(app),
+                    intent=intent,
+                    thinking_policy=intent.thinking_policy(
+                        config.speculative_mtp_thinking, _loaded_engine(app),
                     ),
                     route=generation_route,
                     route_decision=generation_route_decision,
@@ -2405,6 +2432,10 @@ def create_app(
         except (EngineServiceClosed, EngineCommandTimeout) as exc:
             app.state.hipengine_server_metrics.record_failure()
             raise _engine_unavailable_error(exc) from exc
+        except SpeculationRefused as exc:
+            openai_exc = _speculation_refused_http_error(exc)
+            _record_openai_error(app.state.hipengine_server_metrics, openai_exc)
+            raise openai_exc from exc
         except OpenAIHTTPError as exc:
             _record_openai_error(app.state.hipengine_server_metrics, exc)
             raise
@@ -2499,20 +2530,8 @@ def create_app(
         *,
         prepared_thinking: _ThinkingControl | None = None,
         resident_session_key: str | None = None,
-    ) -> tuple[
-        Any,
-        SamplingParams,
-        str,
-        dict[str, Any] | None,
-        PromptInput,
-    ]:
-        async def prepare_stream() -> tuple[
-            Any,
-            SamplingParams,
-            str,
-            dict[str, Any] | None,
-            PromptInput,
-        ]:
+    ) -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
+        async def prepare_stream() -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
             async with session_lock:
                 # The lock can become available while request control drains a
                 # cancelled waiter. Do not start engine work during that drain.
@@ -2524,33 +2543,36 @@ def create_app(
                 if isinstance(request, CompletionRequest):
                     generation_prompt = await _prepare_prompt_input_async(engine, prompt)
                 admission_started = time.perf_counter()
+                intent = speculation_intent(request, engine, prepared_thinking)
                 sampling = sampling_params(
                     request,
                     (generation_prompt,),
                     engine,
+                    intent=intent,
                     deadline_at=control.deadline_at,
                     cancellation_token=control.cancellation_token,
                     prepared_thinking=prepared_thinking,
                     resident_session_key=resident_session_key,
                 )
-                generation_route, generation_route_decision = (
-                    _generation_route_for_request(
+                planned = _DispatchRoute(
+                    *_generation_route_for_request(
                         config,
-                        request,
+                        intent,
                         engine=engine,
                         sampling=sampling,
                         prompts=(generation_prompt,),
-                    )
+                        stream=True,
+                    ),
+                    intent,
                 )
-                mtp_dispatch.stream_plan = generation_route_decision
+                mtp_dispatch.stream_plan = planned.decision
                 dispatch = _prepared_stream_dispatch(
-                    _DispatchRoute(generation_route, generation_route_decision),
+                    planned,
                     breaker=app.state.hipengine_mtp_circuit_breaker,
                     engine=engine,
                     prompt=generation_prompt,
                     sampling=sampling,
                 )
-                generation_route, generation_route_decision = dispatch.route, dispatch.decision
                 await ensure_resident_context(
                     engine,
                     preparation_sampling(request),
@@ -2576,13 +2598,7 @@ def create_app(
                     (generation_prompt,),
                     (time.perf_counter() - admission_started) * 1_000.0,
                 )[0]
-                return (
-                    engine,
-                    sampling,
-                    generation_route,
-                    generation_route_decision,
-                    generation_prompt,
-                )
+                return engine, sampling, dispatch, generation_prompt
 
         # Waiting for the session lock is part of the request deadline.
         return await _await_with_request_control(prepare_stream(), control)
@@ -2592,19 +2608,19 @@ def create_app(
         sampling: SamplingParams,
         mtp_dispatch: _MTPDispatch,
         request: CompletionRequest | ChatCompletionRequest,
-        generation_route: str,
-        generation_route_decision: dict[str, Any] | None,
+        dispatch: _DispatchRoute,
         engine: Any,
     ) -> AsyncIterator[GenerationStreamChunk]:
         return generation_batcher.stream(
             (generation_prompt,),
             sampling,
             mtp_dispatch=mtp_dispatch,
-            thinking_policy=_request_speculative_mtp_thinking(
-                config, request, sampling=sampling, engine=_loaded_engine(app),
+            intent=dispatch.intent,
+            thinking_policy=dispatch.intent.thinking_policy(
+                config.speculative_mtp_thinking, _loaded_engine(app),
             ),
-            route=generation_route,
-            route_decision=generation_route_decision,
+            route=dispatch.route,
+            route_decision=dispatch.decision,
             error_extra=route_rejection_extra(
                 requested_model=request.model,
                 reason="engine_busy",
@@ -2639,8 +2655,8 @@ def create_app(
         elif isinstance(exc, ResidentPreparationError):
             error = _resident_prepare_http_error(exc)
             _record_openai_error(metrics, error)
-        elif isinstance(exc, OpenAIHTTPError):
-            error = exc
+        elif isinstance(exc, (OpenAIHTTPError, SpeculationRefused)):
+            error = exc if isinstance(exc, OpenAIHTTPError) else _speculation_refused_http_error(exc)
             _record_openai_error(metrics, error)
         else:
             # Backend exception formatting can itself fail. Count first.
@@ -2715,8 +2731,7 @@ def create_app(
             (
                 engine,
                 sampling,
-                generation_route,
-                generation_route_decision,
+                dispatch,
                 generation_prompt,
             ) = await prepare_single_stream(
                 request,
@@ -2739,8 +2754,7 @@ def create_app(
                     sampling,
                     mtp_dispatch,
                     request,
-                    generation_route,
-                    generation_route_decision,
+                    dispatch,
                     engine,
                 ),
                 control,
@@ -2887,9 +2901,9 @@ def create_app(
             stream_chunk=done_stream_chunk,
             include_hipengine=include_hipengine,
             extra_hipengine=_stream_speculative_mtp_metadata(
-                generation_route,
+                dispatch.route,
                 backend_detail,
-                route_decision=generation_route_decision,
+                route_decision=dispatch.decision,
                 mtp_dispatch=mtp_dispatch,
             ),
             stream_started_at=stream_started_at,
@@ -4030,8 +4044,8 @@ def create_app(
                 or getattr(request,"guided_grammar",None) is not None):
                 raise OpenAIHTTPError(400,"multimodal grammar decoding is not supported",
                                       code="unsupported_parameter",param="grammar")
-            if (_request_speculative_mtp_enabled(request) is True
-                    or _request_speculative_provider_config(request)[0] is True):
+            intent = _speculation_intent(config, request, engine=None)
+            if intent.explicit_mtp or intent.provider:
                 raise OpenAIHTTPError(400, 'multimodal speculative generation is not implemented',
                                       code='unsupported_parameter', param='speculative_mtp')
             if request.stream:
@@ -4123,7 +4137,8 @@ def create_app(
                                 remaining if default is None else min(max(0, int(default)), remaining)
                             )
                 sampling = sampling_params(
-                    chat_request, (prompt,), engine, deadline_at=control.deadline_at,
+                    chat_request, (prompt,), engine,
+                    intent=speculation_intent(chat_request, engine, thinking), deadline_at=control.deadline_at,
                     cancellation_token=control.cancellation_token, prepared_thinking=thinking,
                 )
             try:
@@ -4243,10 +4258,8 @@ def create_app(
             async def prepare_prompt() -> _ChatContextRender:
                 async with session_lock:
                     engine = get_llm()
-                    speculative_enabled, _provider, _budget = (
-                        _request_speculative_provider_config(request)
-                    )
-                    if not speculative_enabled:
+                    # A separately configured provider's request is not prepared here.
+                    if not _speculation_intent(config, request, engine=engine).provider:
                         await ensure_resident_context(
                             engine,
                             preparation_sampling(request),
@@ -4574,6 +4587,7 @@ def create_app(
                             request,
                             prompts,
                             engine,
+                            intent=speculation_intent(request, engine, prepared_thinking),
                             deadline_at=control.deadline_at,
                             cancellation_token=control.cancellation_token,
                             prepared_thinking=prepared_thinking,
@@ -5282,8 +5296,7 @@ def create_app(
             (
                 engine,
                 sampling,
-                generation_route,
-                generation_route_decision,
+                dispatch,
                 generation_prompt,
             ) = await prepare_single_stream(
                 request,
@@ -5326,8 +5339,7 @@ def create_app(
                     sampling,
                     mtp_dispatch,
                     request,
-                    generation_route,
-                    generation_route_decision,
+                    dispatch,
                     engine,
                 ),
                 control,
@@ -5697,9 +5709,9 @@ def create_app(
                 include_hipengine=include_hipengine,
                 final_hipengine=_merge_hipengine_metadata(
                     _stream_speculative_mtp_metadata(
-                        generation_route,
+                        dispatch.route,
                         backend_detail,
-                        route_decision=generation_route_decision,
+                        route_decision=dispatch.decision,
                         mtp_dispatch=mtp_dispatch,
                     ),
                     reasoning_metadata,
@@ -5727,9 +5739,9 @@ def create_app(
                 include_hipengine=include_hipengine,
                 extra_hipengine=_merge_hipengine_metadata(
                     _stream_speculative_mtp_metadata(
-                        generation_route,
+                        dispatch.route,
                         backend_detail,
-                        route_decision=generation_route_decision,
+                        route_decision=dispatch.decision,
                         mtp_dispatch=mtp_dispatch,
                     ),
                     reasoning_metadata,

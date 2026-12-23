@@ -22,6 +22,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from tests.support.server_api_support import AUTOMATIC, EXPLICIT
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     GRAPH_KERNEL_TIME_HISTOGRAM_BUCKETS,
@@ -60,7 +61,7 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
 from hipengine.server.batcher import (
     _GenerationBatcher,
     _QueuedBatchResult,
@@ -87,6 +88,7 @@ from hipengine.server.startup import (
 )
 from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
 from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_intent import _speculation_intent
 from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
@@ -130,6 +132,7 @@ def test_automatic_realized_mtp_propagates_typed_static_intent() -> None:
     automatic = _sampling_for_realized_generation_route(
         sampling,
         route_decision,
+        AUTOMATIC,
     )
     pure_k0 = _sampling_for_realized_generation_route(
         automatic,
@@ -137,6 +140,7 @@ def test_automatic_realized_mtp_propagates_typed_static_intent() -> None:
             **route_decision,
             "static_intent_allowed": False,
         },
+        AUTOMATIC,
     )
 
     assert automatic.speculative_mtp_static_eligibility == eligibility
@@ -164,12 +168,14 @@ def test_automatic_width_above_static_bound_becomes_pure_k0() -> None:
     }
     selected, automatic = _serving_plan_route_decision(
         plan,
+        intent=AUTOMATIC,
         requested_route=_SPECULATIVE_MTP_AUTO_ROUTE,
         group_rows=2,
         output_horizon_tokens=25,
     )
     _explicit_selected, explicit = _serving_plan_route_decision(
         plan,
+        intent=EXPLICIT,
         requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
         group_rows=2,
         output_horizon_tokens=25,
@@ -244,7 +250,7 @@ def test_explicit_c2_intent_survives_request_time_c1_plan_rejection() -> None:
             served_model_name="fake-model",
             speculative_mtp_serving="opt_in",
         ),
-        request,
+        _speculation_intent(ServerConfig(model="fake-path"), request, engine=fake),
         engine=fake,
         sampling=SamplingParams(max_tokens=25),
         prompts=("one",),
@@ -256,6 +262,7 @@ def test_explicit_c2_intent_survives_request_time_c1_plan_rejection() -> None:
     assert plan["reason"] == "physical_group_not_qualified"
     deferred_route, deferred = _resolve_realized_generation_route(
         route,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -309,6 +316,7 @@ def test_explicit_width_deferred_plan_preserves_static_intent() -> None:
     }
     route, deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -324,6 +332,7 @@ def test_explicit_width_deferred_plan_preserves_static_intent() -> None:
     denied = dict(plan, static_intent_allowed=False)
     _route, denied_deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=denied,
@@ -375,6 +384,7 @@ def test_reresolved_width_deferred_plan_derives_static_intent() -> None:
     }
     route, deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -408,7 +418,7 @@ def test_explicit_c1_plan_drops_intent_when_rejection_is_not_a_width_miss() -> N
                 served_model_name="fake-model",
                 speculative_mtp_serving="opt_in",
             ),
-            request,
+            _speculation_intent(ServerConfig(model="fake-path"), request, engine=fake),
             engine=fake,
             sampling=SamplingParams(max_tokens=25, temperature=0.4),
             prompts=("one",),
@@ -433,9 +443,7 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
     prompts = ("one", "two", "three")
     route, plan = _generation_route_for_request(
         config,
-        CompletionRequest(
-            model="fake-model", prompt="one", max_tokens=25, speculative_mtp=True
-        ),
+        EXPLICIT,
         engine=fake,
         sampling=sampling,
         prompts=prompts,
@@ -454,6 +462,7 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
 
     realized_route, decision = _resolve_realized_generation_route(
         route,
+        intent=EXPLICIT,
         group_rows=len(prompts),
         sampling=sampling,
         precomputed_decision=plan,
@@ -486,15 +495,10 @@ def test_explicit_capability_miss_names_the_axis_and_never_screens() -> None:
     sampling = SamplingParams(max_tokens=25)
     prompts = tuple(str(index) for index in range(9))
 
-    with pytest.raises(OpenAIHTTPError, match="dense_group_above_offered_width"):
+    with pytest.raises(SpeculationRefused, match="dense_group_above_offered_width"):
         _generation_route_for_request(
             config,
-            CompletionRequest(
-                model="fake-model",
-                prompt="one",
-                max_tokens=25,
-                speculative_mtp=True,
-            ),
+            EXPLICIT,
             engine=fake,
             sampling=sampling,
             prompts=prompts,
@@ -531,9 +535,10 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
     }
     built = {}
     for label, request in requests.items():
+        intent = _speculation_intent(config, request, engine=fake)
         route, plan = _generation_route_for_request(
             config,
-            request,
+            intent,
             engine=fake,
             sampling=sampling,
             prompts=(request.prompt,),
@@ -545,6 +550,7 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
             sampling=sampling,
             route=route,
             route_decision=plan,
+            intent=intent,
         )
 
     first = built[arrival]
@@ -569,7 +575,7 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
     # still coalesces with the automatic one.
     peer_route, peer_plan = _generation_route_for_request(
         config,
-        CompletionRequest(model="fake-model", prompt="peer", max_tokens=25),
+        AUTOMATIC,
         engine=fake,
         sampling=sampling,
         prompts=("peer",),
@@ -579,25 +585,27 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
         sampling=sampling,
         route=peer_route,
         route_decision=peer_plan,
+        intent=AUTOMATIC,
     )
     assert batcher._group_key(peer) == batcher._group_key(built["automatic"])
 
     # Each request's own decision is what its own group runs.
     for item in (first, second):
         realized = _realized_model_serving_plan(
-            fake, item.prompts, item.sampling, item.route_decision
+            fake, item.prompts, item.sampling, item.route_decision, item.intent
         )
         _, decision = _resolve_realized_generation_route(
             item.route,
+            intent=item.intent,
             group_rows=len(item.prompts),
             sampling=item.sampling,
             precomputed_decision=realized,
         )
         group_sampling = _sampling_for_realized_generation_route(
-            item.sampling, decision
+            item.sampling, decision, item.intent
         )
         assert group_sampling.speculative_mtp_automatic is (
-            item.route_decision["request_mode"] == "automatic"
+            not item.intent.explicit_mtp
         )
 
 
@@ -611,15 +619,10 @@ def test_explicit_depth_above_the_declaration_is_a_capability_refusal() -> None:
         speculative_mtp_serving="opt_in",
     )
 
-    with pytest.raises(OpenAIHTTPError, match="mtp_candidate_depth_unsupported"):
+    with pytest.raises(SpeculationRefused, match="mtp_candidate_depth_unsupported"):
         _generation_route_for_request(
             config,
-            CompletionRequest(
-                model="fake-model",
-                prompt="one",
-                max_tokens=25,
-                speculative_mtp=True,
-            ),
+            EXPLICIT,
             engine=fake,
             sampling=SamplingParams(max_tokens=25),
             prompts=("one", "two"),
@@ -645,7 +648,8 @@ def test_automatic_route_rejects_any_explicit_only_realized_plan(
         "automatic_eligible": False,
     }
     selected, decision = _serving_plan_route_decision(
-        {**plan, "request_mode": "automatic"},
+        plan,
+        intent=AUTOMATIC,
         requested_route=requested_route,
         group_rows=2,
         output_horizon_tokens=24,
@@ -657,7 +661,8 @@ def test_automatic_route_rejects_any_explicit_only_realized_plan(
     assert decision["selected_candidate_count"] == 0
 
     explicit_selected, explicit = _serving_plan_route_decision(
-        {**plan, "request_mode": "explicit"},
+        plan,
+        intent=EXPLICIT,
         requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
         group_rows=2,
         output_horizon_tokens=24,

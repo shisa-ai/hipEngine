@@ -31,7 +31,8 @@ from hipengine.generation import GenerationOutput, GenerationStreamChunk
 from hipengine.generation.engine_loop import SubmitPollTextGenerator
 from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 from hipengine.models.gemma4 import Gemma4GGUFModel
-from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError, SpeculationRefusal, SpeculationRefused
+from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
@@ -80,7 +81,7 @@ def _gemma_engine():
 def _route(*, explicit=True, stream=False, sampling=None, mode="auto", engine=None):
     return _speculative_mtp_route_for_request(
         _server_config(speculative_mtp_serving=mode),
-        SimpleNamespace(speculative_mtp=explicit, stream=stream),
+        SpeculationIntent(mtp=explicit),
         engine=_gemma_engine() if engine is None else engine,
         sampling=_params() if sampling is None else sampling,
     )
@@ -147,10 +148,9 @@ def test_explicit_request_is_refused_by_name_when_the_engine_cannot_run_mtp() ->
         supports_speculative_mtp=False,
         speculative_mtp_sampling_modes=(),
     )
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(explicit=True, engine=incapable)
-    assert excinfo.value.status_code == 501
-    assert excinfo.value.code == "unsupported_feature"
+    assert excinfo.value.refusal is SpeculationRefusal.UNSUPPORTED
 
 
 # --------------------------------------------------- generator plan resolver
@@ -337,7 +337,7 @@ def test_server_route_keeps_enabled_mode_on_mtp(monkeypatch) -> None:
     llm, _provider = _llm_with_generator(monkeypatch)
     route, plan = _generation_route_for_request(
         _server_config(speculative_mtp_serving="enabled"),
-        SimpleNamespace(speculative_mtp=None, stream=False),
+        SpeculationIntent(mtp=None),
         engine=llm,
         sampling=SamplingParams(max_tokens=8),
         prompts=("hi",),
@@ -350,7 +350,7 @@ def test_server_route_selects_mtp_for_a_sampled_request(monkeypatch) -> None:
     llm, _provider = _llm_with_generator(monkeypatch)
     route, plan = _generation_route_for_request(
         _server_config(speculative_mtp_serving="auto"),
-        SimpleNamespace(speculative_mtp=True, stream=False),
+        SpeculationIntent(mtp=True),
         engine=llm,
         sampling=SamplingParams(max_tokens=8, temperature=0.7),
         prompts=("hi",),
@@ -363,7 +363,7 @@ def test_server_route_keeps_the_automatic_request_on_mtp(monkeypatch) -> None:
     llm, _provider = _llm_with_generator(monkeypatch)
     route, plan = _generation_route_for_request(
         _server_config(speculative_mtp_serving="auto"),
-        SimpleNamespace(speculative_mtp=None, stream=False),
+        SpeculationIntent(mtp=None),
         engine=llm,
         sampling=SamplingParams(max_tokens=8),
         prompts=("hi",),
@@ -374,6 +374,7 @@ def test_server_route_keeps_the_automatic_request_on_mtp(monkeypatch) -> None:
     # admitted capability plan must realize on the batch route for execution.
     realized, _decision = _resolve_realized_generation_route(
         route,
+        intent=SpeculationIntent(),
         group_rows=1,
         sampling=SamplingParams(max_tokens=8),
         precomputed_decision=plan,
@@ -385,16 +386,15 @@ def test_server_route_refuses_an_explicit_width_the_capability_lacks(monkeypatch
     """Five rows exceed one physical group's four-request capability."""
 
     llm, _provider = _llm_with_generator(monkeypatch)
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _generation_route_for_request(
             _server_config(speculative_mtp_serving="auto"),
-            SimpleNamespace(speculative_mtp=True, stream=False),
+            SpeculationIntent(mtp=True),
             engine=llm,
             sampling=SamplingParams(max_tokens=8),
             prompts=("a", "b", "c", "d", "e"),
         )
-    assert excinfo.value.status_code == 501
-    assert excinfo.value.code == "unsupported_feature"
+    assert excinfo.value.refusal is SpeculationRefusal.UNSUPPORTED
 
 
 def test_llm_streams_mtp_through_the_generator(monkeypatch) -> None:

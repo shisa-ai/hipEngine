@@ -10,6 +10,7 @@ from hipengine.server.speculation_report import (
     _speculative_mtp_capability,
     _speculative_provider_capability,
 )
+from hipengine.server.speculation_intent import SpeculationIntent, _speculation_intent
 from hipengine.server.speculation_routing import (
     _speculative_mtp_route_for_request,
     _speculative_provider_route_for_request,
@@ -56,10 +57,11 @@ def config(**kw):
 
 def route(engine, sampling, spelling='speculative'):
     req = CompletionRequest(model='target', prompt='one', **{spelling: True})
+    intent = _speculation_intent(config(), req, engine=engine)
     if spelling == 'speculative':
-        return _speculative_provider_route_for_request(config(), req, engine=engine,
+        return _speculative_provider_route_for_request(config(), intent, engine=engine,
                                                        sampling=sampling, prompt_count=1)
-    return _speculative_mtp_route_for_request(config(), req, engine=engine, sampling=sampling)
+    return _speculative_mtp_route_for_request(config(), intent, engine=engine, sampling=sampling)
 
 
 @pytest.mark.parametrize('spelling', ['speculative', 'speculative_mtp'])
@@ -96,7 +98,7 @@ def test_unsupported_controls_remain_early_errors_or_named_fallback(engine, cont
     assert detail['compatibility_guard'] == 'target_distribution_bf16_c1'
     selected = route(engine, sampling, 'speculative_mtp')
     assert selected == 'speculative_mtp_k0'
-    _, decision = _resolve_realized_generation_route(selected, group_rows=1,
+    _, decision = _resolve_realized_generation_route(selected, intent=SpeculationIntent(mtp=True), group_rows=1,
                                                       sampling=sampling, engine=engine)
     assert blocker in decision['sampling_blockers']
     assert 'temperature' not in decision['sampling_blockers']
@@ -130,9 +132,8 @@ def test_sampling_capabilities_match_admission_and_do_not_promote_automatic(engi
     assert 'thinking_budget' not in explicit['incompatible_fields']
     assert 'grammar' in explicit['supported_sampling_fields']
     assert 'sampled' in explicit['allowed_execution_modes']
-    req = CompletionRequest(model='target', prompt='one')
     assert _speculative_mtp_route_for_request(config(speculative_mtp_serving='enabled'),
-        req, engine=engine, sampling=SamplingParams(temperature=.8)) == 'speculative_mtp_k0'
+        SpeculationIntent(), engine=engine, sampling=SamplingParams(temperature=.8)) == 'speculative_mtp_k0'
 
 
 def test_boolean_processed_capability_alone_does_not_disable_guards(engine):

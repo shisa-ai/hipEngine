@@ -143,9 +143,9 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
     routed = []
     route = speculation_routing._generation_route_for_request
 
-    def record_route(config, request, **kwargs):
-        routed.append(str(request))
-        return route(config, request, **kwargs)
+    def record_route(config, intent, **kwargs):
+        routed.append(str(kwargs["prompts"]))
+        return route(config, intent, **kwargs)
 
     async def release_holder(task):
         # The waiter's token has been cancelled, but its task is still alive.

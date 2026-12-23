@@ -84,7 +84,7 @@ callers rather than inferring ownership from the filename.
 | Subsystem | Owns | Must delegate | Start here |
 | --- | --- | --- | --- |
 | Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py` (routes), `hipengine/server/admission.py`, `hipengine/server/schemas.py`; [API](API.md) |
-| Speculative routing | Request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`batcher.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
+| Speculative routing | Carrying request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`batcher.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_intent.py`, `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
 | Speculative failure outcome | Whether a failed cycle may continue autoregressively, and which requests are lost | Undoing the cycle and rebuilding the target (adapter), proving the device is quiet (runner), retiring requests (engine loop) | `hipengine/generation/speculative_failure.py`; [execution ownership](reference/EXECUTION-OWNERSHIP.md) |
 | Construction | Temporary ownership until generator, driver and service publication; setup-error cleanup | Model loading and declared capabilities | `hipengine/generation/construction.py`; [construction evidence](campaigns/MAIN-PATH-OWNERSHIP-EVIDENCE.md) |
 | Generation engine | Request identity, scheduling, cancellation, outputs and scheduler commit boundaries | Format-specific memory pricing, layer arithmetic and draft execution | `hipengine/generation/engine_service.py`, `hipengine/generation/engine_loop.py`, `hipengine/generation/batch_scheduler.py`; [Generation 2](reference/CONCURRENCY2.md) |
@@ -118,10 +118,18 @@ resource lifetimes remain in the application; device scheduling stays in the
 existing generation service.
 
 Server speculation is split by question. `hipengine/server/engine_probes.py` asks
-the loaded engine what it supports, `hipengine/server/speculation_routing.py`
+the loaded engine what it supports, `hipengine/server/speculation_intent.py`
+records what the client asked for, `hipengine/server/speculation_routing.py`
 decides what one request does, `hipengine/server/mtp_accounting.py` reads what it
 drafted, and `hipengine/server/speculation_report.py` tells the client. None of
 them imports the application at runtime.
+
+`SpeculationIntent` is read from the request once and travels unchanged with it
+to the engine call. A plan, a route decision and `SamplingParams` are derived and
+get replaced, so do not work out from them what the client asked for. A request
+for speculation by name that cannot run raises `SpeculationRefused`, whose
+`refusal` says whether fewer rows might still be admitted. Only
+`error_payloads.py` gives it a status code.
 
 `hipengine/server/api.py` holds `create_app` and nothing else. The other server
 modules are layered below it without import cycles, and each name is imported

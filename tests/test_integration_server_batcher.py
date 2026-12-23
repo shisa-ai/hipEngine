@@ -22,6 +22,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from tests.support.server_api_support import AUTOMATIC, EXPLICIT
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     GRAPH_KERNEL_TIME_HISTOGRAM_BUCKETS,
@@ -359,10 +360,10 @@ def test_only_a_working_mtp_request_clears_the_breaker_count(stream, counts, cle
         async def send() -> None:
             args = (("prompt",), SamplingParams(max_tokens=2))
             if stream:
-                async for _ in batcher.stream(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE):
+                async for _ in batcher.stream(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT):
                     pass
             else:
-                await batcher.submit(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+                await batcher.submit(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
 
         for fail in (True, False, True):
             fake.fail = fail
@@ -403,8 +404,7 @@ def test_late_breaker_only_affects_its_queued_prompt_bucket(monkeypatch, explici
         async def request(index):
             return [chunk async for chunk in batcher.stream(
                 (prompts[index],), SamplingParams(max_tokens=3),
-                route=_SPECULATIVE_MTP_BATCH_ROUTE, mtp_dispatch=receipts[index],
-                route_decision={'request_mode': 'explicit' if explicit else 'automatic'},
+                route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT if explicit else AUTOMATIC, mtp_dispatch=receipts[index],
             )]
 
         async with asyncio.timeout(5):
@@ -459,7 +459,7 @@ def test_retryable_mtp_admission_does_not_trip_breaker(stream: bool) -> None:
         batcher = _GenerationBatcher(
             engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
         )
-        kwargs = dict(prompts=("prompt",), sampling=SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE)
+        kwargs = dict(prompts=("prompt",), sampling=SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
         with pytest.raises(OpenAIHTTPError) as error:
             if stream:
                 await anext(batcher.stream(**kwargs))
@@ -483,14 +483,14 @@ def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: boo
         prompts = ("prompt",)
         sampling = SamplingParams(max_tokens=2)
         with pytest.raises(RuntimeError, match="injected MTP"):
-            await batcher.submit(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+            await batcher.submit(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
         assert not breaker.is_open(breaker.scope(fake, prompts))
         with pytest.raises(RuntimeError, match="injected MTP"):
-            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE))
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
         assert breaker.is_open(breaker.scope(fake, prompts))
         assert fake.mtp_circuit_breaker_state["state"] == "open"
         with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
-            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE))
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
         assert len(fake.mtp_calls) == 2
 
     asyncio.run(run())
@@ -522,7 +522,7 @@ def test_group_failure_counts_once_per_scope_for_every_stream_it_retires() -> No
         async def stream() -> None:
             with pytest.raises(OpenAIHTTPError) as error:
                 await anext(batcher.stream(
-                    ("prompt",), SamplingParams(max_tokens=2), route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                    ("prompt",), SamplingParams(max_tokens=2), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 ))
             assert error.value.code == "execution_failed"
 
@@ -549,7 +549,7 @@ def test_mtp_stream_request_errors_do_not_open_breaker(error) -> None:
         batcher = _GenerationBatcher(
             engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
         )
-        stream = batcher.stream(("prompt",), SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE)
+        stream = batcher.stream(("prompt",), SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
         assert (await anext(stream)).text == "partial"
         with pytest.raises(error):
             await anext(stream)
@@ -572,13 +572,13 @@ def test_generation_batcher_open_mtp_breaker_rejects_explicit_third_launch() -> 
                 await batcher.submit(
                     ("prompt",),
                     SamplingParams(max_tokens=2),
-                    route="speculative_mtp",
+                    route="speculative_mtp", intent=EXPLICIT,
                 )
         with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
             await batcher.submit(
                 ("prompt",),
                 SamplingParams(max_tokens=2),
-                route="speculative_mtp",
+                route="speculative_mtp", intent=EXPLICIT,
             )
 
         assert len(fake.mtp_calls) == 2
@@ -867,7 +867,7 @@ def test_generation_batcher_keeps_speculative_mtp_and_default_routes_separate() 
 
         default_result, mtp_result = await asyncio.gather(
             batcher.submit(("one",), sampling),
-            batcher.submit(("two", "three"), sampling, route="speculative_mtp"),
+            batcher.submit(("two", "three"), sampling, route="speculative_mtp", intent=EXPLICIT),
         )
 
         assert default_result == ["generated:one"]
@@ -891,8 +891,8 @@ def test_generation_batcher_coalesces_speculative_mtp_with_request_tokens() -> N
         )
 
         first, second = await asyncio.gather(
-            batcher.submit(("one",), first_sampling, route="speculative_mtp"),
-            batcher.submit(("two",), second_sampling, route="speculative_mtp"),
+            batcher.submit(("one",), first_sampling, route="speculative_mtp", intent=EXPLICIT),
+            batcher.submit(("two",), second_sampling, route="speculative_mtp", intent=EXPLICIT),
         )
 
         assert first == ["mtp:one"]
@@ -1050,17 +1050,18 @@ def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, un
             breaker.record_failure(breaker.scope(fake, prompts), RuntimeError("failed"))
         receipt = _MTPDispatch()
         eligibility = _test_static_eligibility()
+        intent = EXPLICIT if explicit else AUTOMATIC
         route, decision = _serving_plan_route_decision(
             {"admitted": False, "reason": "physical_group_not_qualified",
-             "static_intent_allowed": True, "static_eligibility": eligibility.as_dict(),
-             "request_mode": "explicit" if explicit else "automatic"},
+             "static_intent_allowed": True, "static_eligibility": eligibility.as_dict()},
+            intent=intent,
             requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
             group_rows=1, output_horizon_tokens=25,
         )
         assert route == "default" and decision["k0_class"] == "transitional_k0"
         stream = batcher.stream(
             prompts, SamplingParams(max_tokens=25), route=route,
-            route_decision=decision, mtp_dispatch=receipt,
+            route_decision=decision, intent=intent, mtp_dispatch=receipt,
         )
         if explicit and unavailable:
             with pytest.raises(OpenAIHTTPError, match=unavailable):
@@ -1229,8 +1230,7 @@ def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool, policy:
         sampling = SamplingParams(max_tokens=8, temperature=0.0, **budget)
         receipt = _MTPDispatch()
         route = _SPECULATIVE_MTP_BATCH_ROUTE
-        decision = {'request_mode': 'automatic'}
-        kwargs = dict(route=route, route_decision=decision, thinking_policy=policy)
+        kwargs = dict(route=route, intent=AUTOMATIC, thinking_policy=policy)
         if rollback:
             breaker.disable_new_mtp(reason='mtp_operator_rollback')
 
@@ -1251,7 +1251,7 @@ def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool, policy:
         assert len(chunks) == len(batch) == 1
         meta = _stream_speculative_mtp_metadata(
             route, _coerce_generation_output(chunks[0]),
-            route_decision=decision, mtp_dispatch=receipt,
+            route_decision={"request_mode": "automatic"}, mtp_dispatch=receipt,
         )
         summary = meta['speculative_mtp']
         if rollback:
@@ -1300,8 +1300,7 @@ def test_mtp_rollback_while_stream_waits_for_capacity(explicit: bool) -> None:
         try:
             assert await asyncio.to_thread(started.wait, 5)
             pending = asyncio.create_task(collect(
-                'waiting', route=_SPECULATIVE_MTP_BATCH_ROUTE, mtp_dispatch=receipt,
-                route_decision={'request_mode': 'explicit' if explicit else 'automatic'},
+                'waiting', route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT if explicit else AUTOMATIC, mtp_dispatch=receipt,
             ))
             await asyncio.sleep(0)
             assert batcher.active_requests() == batcher.queue_depth() == 1
@@ -2023,7 +2022,7 @@ def test_server_production_gguf_uses_backend_physical_mtp_route_limit() -> None:
                 batcher.submit(
                     (f"prompt-{index}",),
                     sampling,
-                    route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                    route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 )
                 for index in range(8)
             )
@@ -2085,7 +2084,7 @@ def test_generation_batcher_applies_mtp_route_group_limit() -> None:
 
         results = await asyncio.gather(
             *(
-                batcher.submit((f"prompt-{index}",), sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+                batcher.submit((f"prompt-{index}",), sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
                 for index in range(8)
             )
         )
@@ -2129,7 +2128,7 @@ def test_generation_batcher_re_resolves_model_plan_at_realized_c2_before_mutatio
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    route=_SPECULATIVE_MTP_AUTO_ROUTE,
+                    route=_SPECULATIVE_MTP_AUTO_ROUTE, intent=AUTOMATIC,
                     route_decision=c1_plan,
                 )
                 for prompt in ("one", "two")
@@ -2170,7 +2169,7 @@ def test_generation_batcher_shape_separates_c8_queue_from_c4_verifier_groups() -
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                    route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 )
                 for index in range(8)
             )
