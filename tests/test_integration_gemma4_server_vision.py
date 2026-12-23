@@ -88,13 +88,14 @@ def test_http_image_auto_budget_uses_expanded_prompt(default_cap):
     assert generator.calls[0][2].max_tokens == min(8192 if default_cap is None else default_cap,1024-291-1)
 
 
-@pytest.mark.parametrize('thinking',[True,False])
-def test_http_image_answer_reports_its_reasoning_like_a_text_answer(thinking):
+@pytest.mark.parametrize('thinking,reported,expected',[(True,0,2),(True,5,5),(False,0,None)])
+def test_http_image_answer_reports_its_reasoning_like_a_text_answer(thinking,reported,expected):
     class Reasons(ImageGenerator):
         def generate_multimodal_detailed(self,prompt,media,request):
             text = '<think>\nlooks red\n</think>\n\nred' if thinking else 'red'
             return GenerationOutput(text=text,generated_token_ids=(7,8,9),prompt_tokens=291,
-                                    finish_details=FinishDetails(reason='stop',sampler_mode='greedy'))
+                                    finish_details=FinishDetails(reason='stop',sampler_mode='greedy',
+                                                                 reasoning_tokens=reported))
 
     buf = io.BytesIO()
     Image.new('RGB',(4,6),'red').save(buf,format='PNG')
@@ -111,4 +112,5 @@ def test_http_image_answer_reports_its_reasoning_like_a_text_answer(thinking):
     body = response.json()
     assert body['choices'][0]['message']['content'].strip() == 'red'
     assert body['hipengine']['reasoning_controls']['enabled'] is thinking
-    assert body['usage'].get('reasoning_tokens') == (2 if thinking else None)
+    assert body['usage'].get('reasoning_tokens') == expected
+    assert body['choices'][0]['finish_details'].get('reasoning_tokens',0) == reported

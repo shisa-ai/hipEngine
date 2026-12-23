@@ -2842,6 +2842,7 @@ def create_app(
                     ),
                 ).reasoning_content
             ],
+            (backend_detail,),
         )
         app.state.hipengine_server_metrics.record_success(usage)
         if config.info:
@@ -4207,6 +4208,7 @@ def create_app(
                 response["usage"],
                 getattr(engine, "count_tokens", None),
                 [str(message.get("reasoning_content") or "")],
+                (detail,),
             )
             return response
         try:
@@ -4513,6 +4515,7 @@ def create_app(
                     str(choice.get("message", {}).get("reasoning_content") or "")
                     for choice in choices
                 ],
+                batch.details,
             )
             await _maybe_write_agentic_result_replay_artifact(
                 config,
@@ -4718,6 +4721,7 @@ def create_app(
                             ).reasoning_content
                             for row_prompt, text in zip(prompts, full_text)
                         ],
+                        last_stream_chunks,
                     )
                     app.state.hipengine_server_metrics.record_success(usage)
                     if config.info:
@@ -5076,6 +5080,7 @@ def create_app(
                         ).reasoning_content
                         for row_prompt, output in zip(prompts, batch.outputs)
                     ],
+                    batch.details,
                 )
                 yield chat_usage(
                     response_id,
@@ -5522,6 +5527,7 @@ def create_app(
                     ),
                 ).reasoning_content
             ],
+            (backend_detail,),
         )
         app.state.hipengine_server_metrics.record_success(usage)
         if config.info:

@@ -53,10 +53,23 @@ def _set_reasoning_usage(
     usage: dict[str, Any],
     token_counter: Any,
     reasoning_texts: Sequence[str],
+    details: Sequence[Any],
 ) -> None:
-    if not callable(token_counter):
-        return
-    total = sum(_safe_count(token_counter, text) for text in reasoning_texts if text)
+    """Report each choice's reasoning tokens once, from the best source it has.
+
+    The engine's count is the tokens it generated while reasoning, closing
+    tokens included, and equals ``finish_details.reasoning_tokens``. Only a
+    choice without one is estimated by counting its parsed text, which has lost
+    its markers and surrounding whitespace.
+    """
+
+    total = 0
+    for text, detail in zip(reasoning_texts, details, strict=True):
+        reported = _finish_reasoning_token_total((detail,))
+        if reported:
+            total += reported
+        elif text and callable(token_counter):
+            total += _safe_count(token_counter, text)
     if total <= 0:
         return
     usage["reasoning_tokens"] = total
