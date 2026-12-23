@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from anyio import CancelScope
@@ -78,6 +78,87 @@ def _request_outcome(request: Request, metrics: _ServerMetrics) -> _RequestOutco
     if outcome is None:
         outcome = request.state.hipengine_outcome = _RequestOutcome(metrics)
     return outcome
+
+
+class _RequestLifecycle:
+    """One HTTP generation request, from its deadline to the end of its response.
+
+    The endpoint enters it, and leaving it ends the request. A streamed response
+    outlives the endpoint, so ``hand_over`` leaves the ending to the stream.
+    However the request ends, it is counted once and its cleanup runs once.
+    """
+
+    def __init__(self, control: _RequestControl, outcome: _RequestOutcome) -> None:
+        self.control = control
+        self.outcome = outcome
+        self._cleanups: list[Callable[[], Awaitable[None]]] = []
+        self._failure_hooks: list[Callable[[OpenAIHTTPError], Awaitable[None]]] = []
+        self._handed_over = False
+        self._over = False
+
+    def on_end(self, cleanup: Callable[[], Awaitable[None]]) -> None:
+        self._cleanups.append(cleanup)
+
+    def on_failure(self, hook: Callable[[OpenAIHTTPError], Awaitable[None]]) -> None:
+        """Run ``hook`` if generation or its response fails. It may add details."""
+
+        self._failure_hooks.append(hook)
+
+    async def run(self, awaitable: Awaitable[Any]) -> Any:
+        """Await work that the deadline or a disconnect may end early."""
+
+        return await _await_with_request_control(awaitable, self.control)
+
+    def hand_over(self) -> None:
+        """Leave the ending to a streamed response.
+
+        The response owns the connection's receive channel and is cancelled when
+        the client leaves, so the request must stop polling for a disconnect.
+        """
+
+        self._handed_over = True
+        self.control = replace(self.control, disconnected=None)
+
+    async def __aenter__(self) -> _RequestLifecycle:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
+        if exc is None and self._handed_over:
+            return
+        # A request refused before generation is not a generation request.
+        if isinstance(exc, OpenAIHTTPError) and self.outcome.is_answered:
+            await self.failed(exc)
+        if exc is None:
+            self.outcome.ended()
+        await self.end()
+
+    async def failed(self, error: OpenAIHTTPError) -> None:
+        self.outcome.failed(error)
+        hooks, self._failure_hooks = self._failure_hooks, []
+        with CancelScope(shield=True):
+            for hook in hooks:
+                await hook(error)
+
+    async def end(self) -> None:
+        self._over = True
+        cleanups, self._cleanups = self._cleanups, []
+        # A cancelled response must still give back what it reserved.
+        with CancelScope(shield=True):
+            for cleanup in reversed(cleanups):
+                await cleanup()
+
+    async def cancel(self) -> None:
+        """End a request whose client left. A complete answer still completes it."""
+
+        if self._over:
+            return
+        finish_details = FinishDetails(reason="cancelled", cancelled=True)
+        self.control.cancellation_token.cancel(finish_details)
+        if self.outcome.is_answered:
+            self.outcome.ended()
+        else:
+            await self.failed(_request_cancelled_error(finish_details))
+        await self.end()
 
 
 _STREAM_DONE = object()

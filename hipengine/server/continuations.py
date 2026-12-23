@@ -385,3 +385,15 @@ def _effective_session_cache_action(
     if reason in _SESSION_UNSAFE_VISIBLE_REASONS or synthetic_tokens > 0:
         return "append_prompt_only"
     return requested_action
+
+
+def _settle_session_cache_action(
+    request: ChatCompletionRequest, finish_details: dict[str, Any],
+) -> str | None:
+    """Return what this turn stores, correcting ``finish_details`` if it is less."""
+
+    requested = _session_cache_action(request)
+    effective = _effective_session_cache_action(requested, finish_details)
+    if effective != requested:
+        finish_details["cache_action"] = effective
+    return effective

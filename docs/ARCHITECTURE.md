@@ -133,12 +133,18 @@ for speculation by name that cannot run raises `SpeculationRefused`, whose
 The engine, the queue and speculation routing raise typed exceptions that say
 what happened, such as `GenerationQueueRefused` or `MemoryAdmissionRefused`.
 Only `error_payloads._failure_http_error` turns one into a status code, so a
-new failure type is mapped there and every endpoint answers it alike. A
-request has one `_RequestOutcome` (`request_control.py`). It notes when the
-answer is complete, but counts the request only when the response ends, fails or
-is dropped by the client. Record outcomes through it, not in the metrics.
+new failure type is mapped there and every endpoint answers it alike.
 
-`hipengine/server/api.py` holds `create_app` and nothing else. The other server
+A generation request has one `_RequestLifecycle` (`request_control.py`). It
+holds the deadline and cancellation, runs the cleanup and failure hooks an
+endpoint registers, and counts the request once, when its response ends, fails
+or is dropped by the client. A streamed response outlives its endpoint, so
+`GenerationStream` takes the lifecycle over: it alone sends usage, error events
+and `[DONE]`, and ends the request before the last event. The generators it
+wraps yield only the answer and raise on failure.
+
+`hipengine/server/api.py` holds `create_app`, which wires the owners together
+and registers routes. The other server
 modules are layered below it without import cycles, and each name is imported
 from the module that defines it, not through `api.py`
 ([`tests/test_unit_server_pure_owner_consumers.py`](../tests/test_unit_server_pure_owner_consumers.py)).
@@ -149,9 +155,13 @@ To find an owner:
 | Is the request valid and admitted? | `admission.py`, `structured_requests.py`, `continuations.py`, `request_vocabulary.py` |
 | What does the model see? | `chat_prompt.py`, `thinking.py`, `prompt_tokens.py` |
 | How is it sampled and stopped? | `request_sampling.py`, `finish.py` |
-| When does it run, and how does it end early? | `batcher.py`, `request_control.py`, `engine_calls.py` |
-| What does the client get back? | `sse.py`, `tool_results.py`, `logprob_payloads.py`, `usage.py`, `error_payloads.py` |
-| What does the server report about itself? | `capability_report.py`, `metrics_collection.py`, `startup.py`, `request_log.py`, `replay.py`, `diagnostics.py` |
+| Which steps does an endpoint take? | `completion_endpoint.py`, `chat_endpoint.py`, `chat_media_endpoint.py` |
+| When does it run, and how does it end early? | `generation_service.py` (admission, route, submission), `batcher.py`, `request_control.py`, `engine_calls.py` |
+| How is chat output read, streamed and stored? | `chat_answer.py`, `chat_stream.py`, `chat_context.py`, `chat_sessions.py`, `continuation_handles.py` |
+| How does a response fail or end? | `failure_reporting.py`, `generation_stream.py`, `error_payloads.py` |
+| How does the model load and become ready? | `model_startup.py`, `resident_context.py` |
+| What does the client get back? | `buffered_response.py`, `sse.py`, `tool_results.py`, `logprob_payloads.py`, `usage.py` |
+| What does the server report about itself? | `capability_manifest.py`, `capability_report.py`, `metrics_collection.py`, `startup.py`, `request_log.py`, `replay.py`, `diagnostics.py` |
 
 ## Tracing a change
 

@@ -490,7 +490,7 @@ def test_lazy_server_exports_resolve_to_their_owners() -> None:
         (
             "hipengine.server.api",
             (
-                "SongGenerationRequest", "CompletionRequest", "ChatMessage",
+                "SongGenerationRequest", "CompletionRequest",
                 "ChatCompletionRequest", "TokenizeRequest", "DetokenizeRequest",
                 "TokenDiagnosticRequest", "FitContextRequest",
             ),

@@ -10,6 +10,10 @@ import json
 import re
 
 
+class ToolStreamError(ValueError):
+    """The model wrote a call this stream cannot deliver."""
+
+
 class XMLToolStream:
     def __init__(self, *, names, string_typed):
         self.names = set(names)
@@ -66,7 +70,7 @@ class XMLToolStream:
                     return
                 self.name = match[1].strip()
                 if self.name not in self.names:
-                    raise ValueError('unknown streamed tool name')
+                    raise ToolStreamError('unknown streamed tool name')
                 self.index += 1
                 self.keys = set()
                 self.pending = self.pending[match.end():]
@@ -85,9 +89,9 @@ class XMLToolStream:
                     return
                 self.key = match[1].strip()
                 if not self.key:
-                    raise ValueError('empty streamed tool parameter')
+                    raise ToolStreamError('empty streamed tool parameter')
                 if self.key in self.keys:
-                    raise ValueError('duplicate streamed tool parameter')
+                    raise ToolStreamError('duplicate streamed tool parameter')
                 prefix = ',' if self.keys else ''
                 self.keys.add(self.key)
                 self.is_string = self.string_typed(self.name, self.key)
@@ -137,7 +141,7 @@ class XMLToolStream:
 
     def finish(self):
         if self.state != 'text':
-            raise ValueError('incomplete streamed XML tool call')
+            raise ToolStreamError('incomplete streamed XML tool call')
         text, self.pending = self.pending, ''
         if text:
             yield 'content', -1, '', text

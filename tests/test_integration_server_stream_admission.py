@@ -162,15 +162,15 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
         fake.prepare_entered = entered
         fake.prepare_release = release
     else:
-        original_prepare = prompt_tokens._prepare_prompt_input_async
+        original_prepare = prompt_tokens._prepare_prompt_inputs_async
 
-        async def blocked_prepare(engine, prompt, *, render_ms=0.0):
-            if first_prompt in str(prompt):
+        async def blocked_prepare(engine, prompts):
+            if first_prompt in str(prompts):
                 entered.set()
                 assert await asyncio.to_thread(release.wait, 5.0)
-            return await original_prepare(engine, prompt, render_ms=render_ms)
+            return await original_prepare(engine, prompts)
 
-        monkeypatch.setattr(generation_service, "_prepare_prompt_input_async", blocked_prepare)
+        monkeypatch.setattr(generation_service, "_prepare_prompt_inputs_async", blocked_prepare)
 
     async def run() -> None:
         first_response = await _start_response(

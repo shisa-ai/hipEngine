@@ -7,7 +7,7 @@ replay artifacts it was asked to write.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fastapi import Request
@@ -23,8 +23,14 @@ from hipengine.server.error_payloads import (
 )
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.replay import _maybe_write_stream_error_replay_artifact
-from hipengine.server.request_control import _RequestOutcome, _request_outcome
+from hipengine.server.request_control import (
+    _RequestLifecycle,
+    _RequestOutcome,
+    _request_control,
+    _request_outcome,
+)
 from hipengine.server.request_log import _log_stream_failure
+from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 
 
 class FailureReporter:
@@ -36,6 +42,15 @@ class FailureReporter:
 
     def outcome(self, raw_request: Request) -> _RequestOutcome:
         return _request_outcome(raw_request, self.state.hipengine_server_metrics)
+
+    def lifecycle(
+        self, request: CompletionRequest | ChatCompletionRequest, raw_request: Request,
+    ) -> _RequestLifecycle:
+        """Start a request: its deadline runs from here."""
+
+        return _RequestLifecycle(
+            _request_control(self.config, request, raw_request), self.outcome(raw_request),
+        )
 
     def route_rejection_extra(
         self,
@@ -115,6 +130,7 @@ class FailureReporter:
         requested_model: str | None,
         raw_request: Request,
         request_at_fault: bool = True,
+        generated_text: Sequence[str] = (),
     ) -> tuple[OpenAIHTTPError, bool]:
         """Report the failure and return its error and partial usage eligibility.
 
@@ -148,5 +164,6 @@ class FailureReporter:
             finish_details=error.finish_details,
             extra=error.extra,
             engine=getattr(self.state, "hipengine_llm", None),
+            generated_text_chunks=generated_text or None,
         )
         return error, partial_usage

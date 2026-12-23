@@ -11,10 +11,8 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
-
-from fastapi import Request
 
 from hipengine import SamplingParams
 from hipengine.generation import GenerationCancellationToken, GenerationStreamChunk, PromptInput
@@ -41,13 +39,13 @@ from hipengine.server.engine_calls import (
     _row_seeds_for_request,
     _validate_logprob_details,
 )
-from hipengine.server.error_payloads import _deadline_exceeded_error, _routing_rejection_metadata
+from hipengine.server.engine_probes import _engine_supports_stream_many
+from hipengine.server.error_payloads import _deadline_exceeded_error
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.failure_reporting import FailureReporter
 from hipengine.server.metrics_collection import _kv_pool_stream_payload_async
 from hipengine.server.model_lifecycle import ModelBuildSpec, ModelLifecycle
 from hipengine.server.prompt_tokens import (
-    _prepare_prompt_input_async,
     _prepare_prompt_inputs_async,
     _request_logprobs_enabled,
     _request_max_tokens,
@@ -56,8 +54,7 @@ from hipengine.server.prompt_tokens import (
     _with_admission_prepare_ms,
 )
 from hipengine.server.request_control import (
-    _RequestControl,
-    _await_with_request_control,
+    _RequestLifecycle,
     _deadline_detail_from_outputs,
     _raise_for_request_control,
 )
@@ -95,6 +92,36 @@ from hipengine.server.speculation_routing import (
 )
 from hipengine.server.thinking import _ThinkingControl, _request_thinking_control
 from hipengine.server.usage import _usage
+
+
+@dataclass(frozen=True)
+class ChatPreparation:
+    """What rendering a chat prompt already settled for its generation."""
+
+    thinking: _ThinkingControl | None = None
+    resident_session_key: str | None = None
+    fit_context_extra: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class AdmittedGeneration:
+    """A request ready to run: its engine, prepared rows, sampling and route."""
+
+    engine: Any
+    prompts: tuple[PromptInput, ...]
+    sampling: SamplingParams
+    dispatch: _DispatchRoute
+
+
+@dataclass(frozen=True)
+class LiveGeneration:
+    """A generation whose chunks are read as they are produced."""
+
+    admitted: AdmittedGeneration
+    # Enters the queue. Call it once the response is ready to send chunks.
+    submit: Callable[[], AsyncIterator[GenerationStreamChunk]]
+    # Filled in as the route really runs; ``None`` when no route was planned.
+    receipt: _MTPDispatch | None
 
 
 class GenerationService:
@@ -360,20 +387,94 @@ class GenerationService:
         )
         return prompt
 
+    async def _admit(
+        self,
+        prompts: Sequence[PromptInput],
+        request: CompletionRequest | ChatCompletionRequest,
+        lifecycle: _RequestLifecycle,
+        chat: ChatPreparation,
+        *,
+        stream: bool,
+    ) -> AdmittedGeneration:
+        """Resolve sampling, route and context for one request, in that order.
+
+        The caller holds ``preparation_lock``.
+        """
+
+        control = lifecycle.control
+        # The lock can become available while request control drains a cancelled
+        # waiter. Do not start engine work during that drain.
+        await _raise_for_request_control(control)
+        control.cancellation_token.raise_if_cancelled()
+        engine = self.engine()
+        rows = tuple(await _prepare_prompt_inputs_async(engine, prompts))
+        started = time.perf_counter()
+        intent = self.speculation_intent(request, engine, chat.thinking)
+        sampling = self.sampling_params(
+            request,
+            rows,
+            engine,
+            intent=intent,
+            deadline_at=control.deadline_at,
+            cancellation_token=control.cancellation_token,
+            prepared_thinking=chat.thinking,
+            resident_session_key=chat.resident_session_key,
+        )
+        if _request_n(request) > 1:
+            sampling = replace(
+                sampling, row_seeds=_row_seeds_for_request(request.seed, len(rows)),
+            )
+        dispatch = _DispatchRoute(
+            *_generation_route_for_request(
+                self.config, intent, engine=engine, sampling=sampling, prompts=rows, stream=stream,
+            ),
+            intent,
+        )
+        await self._context.ensure(
+            engine, self._context.preparation_sampling(request), phase="preparation",
+        )
+        _validate_context_budget(
+            self._context.effective_max_tokens(engine),
+            engine,
+            rows,
+            sampling,
+            fit_context_extra=chat.fit_context_extra,
+            error_extra=self._failures.route_rejection_extra(
+                requested_model=request.model, reason="context_overflow", engine=engine,
+            ),
+        )
+        rows = tuple(
+            _with_admission_prepare_ms(rows, (time.perf_counter() - started) * 1_000.0)
+        )
+        return AdmittedGeneration(engine, rows, sampling, dispatch)
+
+    async def generate(
+        self,
+        prompts: Sequence[PromptInput],
+        request: CompletionRequest | ChatCompletionRequest,
+        lifecycle: _RequestLifecycle,
+        chat: ChatPreparation = ChatPreparation(),
+    ) -> _GeneratedBatch:
+        """Generate every row before returning, for a buffered or replayed response."""
+
+        try:
+            batch = await lifecycle.run(self._generate(prompts, request, lifecycle, chat))
+        except OpenAIHTTPError as exc:
+            await lifecycle.failed(exc)
+            raise
+        # Noted here, not in ``_generate``: a deadline can expire first and
+        # discard the partial answer the engine still returns.
+        lifecycle.outcome.answered(batch.usage)
+        return batch
+
     async def _generate(
         self,
         prompts: Sequence[PromptInput],
         request: CompletionRequest | ChatCompletionRequest,
-        *,
-        deadline_at: float | None = None,
-        cancellation_token: GenerationCancellationToken | None = None,
-        fit_context_extra: Mapping[str, Any] | None = None,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
+        lifecycle: _RequestLifecycle,
+        chat: ChatPreparation,
     ) -> _GeneratedBatch:
-        info_started_at = time.perf_counter()
-        generation_shape: dict[str, Any] | None = None
-        mtp_dispatch = None
+        started = time.perf_counter()
         try:
             _validate_generation_request(
                 self.config,
@@ -382,301 +483,199 @@ class GenerationService:
                 route_unsupported_grammar=True,
             )
             async with self.preparation_lock:
-                engine = self.engine()
-                prompts = await _prepare_prompt_inputs_async(engine, prompts)
-                admission_started = time.perf_counter()
-                intent = self.speculation_intent(request, engine, prepared_thinking)
-                sampling = self.sampling_params(
-                    request,
-                    prompts,
-                    engine,
-                    intent=intent,
-                    deadline_at=deadline_at,
-                    cancellation_token=cancellation_token,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
+                admitted = await self._admit(
+                    prompts, request, lifecycle, chat, stream=bool(request.stream),
                 )
-                if _request_n(request) > 1:
-                    sampling = replace(
-                        sampling,
-                        row_seeds=_row_seeds_for_request(request.seed, len(prompts)),
-                    )
-                generation_route, generation_route_decision = (
-                    _generation_route_for_request(
-                        self.config,
-                        intent,
-                        engine=engine,
-                        sampling=sampling,
-                        prompts=prompts,
-                        stream=bool(request.stream),
-                    )
-                )
-                await self._context.ensure(
-                    engine,
-                    self._context.preparation_sampling(request),
-                    phase="preparation",
-                )
-                _validate_context_budget(
-                    self._context.effective_max_tokens(engine),
-                    engine,
-                    prompts,
-                    sampling,
-                    fit_context_extra=fit_context_extra,
-                    error_extra={
-                        "hipengine": {
-                            "routing": _routing_rejection_metadata(
-                                self.config,
-                                requested_model=request.model,
-                                reason="context_overflow",
-                                engine=engine,
-                            )
-                        }
-                    },
-                )
-                prompts = _with_admission_prepare_ms(
-                    prompts,
-                    (time.perf_counter() - admission_started) * 1_000.0,
-                )
-            logprobs_requested = _request_logprobs_enabled(request)
-            if logprobs_requested:
-                generation_route, generation_route_decision = (
-                    _resolve_realized_generation_route(
-                        generation_route,
-                        intent=intent,
-                        group_rows=len(prompts),
-                        sampling=sampling,
-                        precomputed_decision=generation_route_decision,
-                        engine=engine,
-                    )
-                )
-            # A logprob belongs to the token the route committed, and a
-            # speculative cycle commits several at once from verified rows the
-            # direct call below never sees. A logprobs request the plan admits
-            # to the speculative route therefore goes through the batcher like
-            # any other request, which is also the only path that can produce
-            # the metadata. A request the plan does not admit keeps the direct
-            # autoregressive call it has always used.
-            # Any speculative route keeps the batcher: the generic provider
-            # route commits several tokens per cycle exactly as the MTP route
-            # does, so the direct autoregressive call cannot produce its
-            # logprobs either.
-            speculative_logprobs = logprobs_requested and _DispatchRoute(
-                generation_route, generation_route_decision, intent,
-            ).speculates
-            if logprobs_requested and not speculative_logprobs:
-                await self.batcher.after_startup_smoke()
-                raw_outputs = await _generate_detailed(engine, tuple(prompts), sampling)
-                scheduler_token_chunks = _backend_scheduler_token_chunks(engine)
-                direct_backend_groups = (
-                    _backend_generation_group_shape(engine, input_rows=len(prompts)),
-                )
-                generation_shape = _queue_generation_shape(
-                    route=generation_route,
-                    route_cap=self.batcher._route_request_cap(generation_route),
-                    route_cap_applied=False,
-                    queue_group_id=f"direct-{uuid.uuid4().hex}",
-                    queue_request_count=1,
-                    queue_prompt_rows=len(prompts),
-                    item_index=0,
-                    item_prompt_offset=0,
-                    item_prompt_rows=len(prompts),
-                    backend_groups=direct_backend_groups,
-                    route_decision=generation_route_decision,
-                )
-            else:
-                queued_result = await self.batcher.submit(
-                    tuple(prompts),
-                    sampling,
-                    detailed=True,
-                    include_batch_metadata=True,
-                    intent=intent,
-                    thinking_policy=intent.thinking_policy(
-                        self.config.speculative_mtp_thinking, getattr(self.state, "hipengine_llm", None),
-                    ),
-                    route=generation_route,
-                    route_decision=generation_route_decision,
-                )
-                if isinstance(queued_result, _QueuedBatchResult):
-                    raw_outputs = queued_result.outputs
-                    scheduler_token_chunks = queued_result.scheduler_token_chunks
-                    generation_shape = queued_result.generation_shape
-                    mtp_dispatch = queued_result.mtp_dispatch
-                else:
-                    raw_outputs = queued_result
-                    scheduler_token_chunks = None
+            result = await self._run_buffered(admitted, request)
         except Exception as exc:
             # The caller counts it: a deadline it saw first replaces this error.
             error = self._failures.generation_error(exc, requested_model=request.model)
             if error is exc:
                 raise
             raise error from exc
-
-        details = [_coerce_generation_output(item) for item in raw_outputs]
-        deadline_detail = _deadline_detail_from_outputs(details)
-        if deadline_detail is not None:
-            raise _deadline_exceeded_error(deadline_detail)
-        outputs = [item.text for item in details]
-        if len(outputs) != len(prompts):
-            raise OpenAIHTTPError(
-                500,
-                f"generator returned {len(outputs)} outputs for {len(prompts)} prompts",
-                error_type="server_error",
-                code="bad_generator_output",
-            )
-        if _request_logprobs_enabled(request):
-            _validate_logprob_details(details, outputs)
-        batch = _GeneratedBatch(
-            outputs=outputs,
-            usage=_usage(engine, prompts, outputs, details=details),
-            details=details,
-            prepared_prompts=tuple(prompts),
-            scheduler_token_chunks=scheduler_token_chunks,
-            generation_shape=generation_shape,
-            mtp_dispatch=mtp_dispatch,
-        )
+        batch = _generated_batch(admitted, request, result)
         if self.config.info:
             _log_request_info(
                 config=self.config,
                 request=request,
                 usage=batch.usage,
-                timing=_generation_output_timing(details),
-                kv_pool=await _kv_pool_stream_payload_async(engine),
-                kv_request_bytes=_generation_output_kv_request_bytes(details),
-                wall_ms=(time.perf_counter() - info_started_at) * 1000.0,
+                timing=_generation_output_timing(batch.details),
+                kv_pool=await _kv_pool_stream_payload_async(admitted.engine),
+                kv_request_bytes=_generation_output_kv_request_bytes(batch.details),
+                wall_ms=(time.perf_counter() - started) * 1000.0,
             )
         return batch
 
-    async def generate(
-        self,
-        prompts: Sequence[PromptInput],
-        request: CompletionRequest | ChatCompletionRequest,
-        control: _RequestControl,
-        raw_request: Request,
-        *,
-        fit_context_extra: Mapping[str, Any] | None = None,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> _GeneratedBatch:
-        try:
-            batch = await _await_with_request_control(
-                self._generate(
-                    prompts,
-                    request,
-                    deadline_at=control.deadline_at,
-                    cancellation_token=control.cancellation_token,
-                    fit_context_extra=fit_context_extra,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
-                ),
-                control,
-            )
-        except OpenAIHTTPError as exc:
-            self._failures.outcome(raw_request).failed(exc)
-            raise
-        # Noted here, not in ``generate``: a deadline can expire first and
-        # discard the partial answer the engine still returns.
-        self._failures.outcome(raw_request).answered(batch.usage)
-        return batch
-
-    async def prepare_single_stream(
-        self,
-        request: CompletionRequest | ChatCompletionRequest,
-        prompt: PromptInput,
-        control: _RequestControl,
-        mtp_dispatch: _MTPDispatch,
-        *,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
-        async def prepare_stream() -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
-            async with self.preparation_lock:
-                # The lock can become available while request control drains a
-                # cancelled waiter. Do not start engine work during that drain.
-                await _raise_for_request_control(control)
-                control.cancellation_token.raise_if_cancelled()
-                engine = self.engine()
-                generation_prompt = prompt
-                # Chat has already rendered and prepared its prompt before SSE.
-                if isinstance(request, CompletionRequest):
-                    generation_prompt = await _prepare_prompt_input_async(engine, prompt)
-                admission_started = time.perf_counter()
-                intent = self.speculation_intent(request, engine, prepared_thinking)
-                sampling = self.sampling_params(
-                    request,
-                    (generation_prompt,),
-                    engine,
-                    intent=intent,
-                    deadline_at=control.deadline_at,
-                    cancellation_token=control.cancellation_token,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
-                )
-                planned = _DispatchRoute(
-                    *_generation_route_for_request(
-                        self.config,
-                        intent,
-                        engine=engine,
-                        sampling=sampling,
-                        prompts=(generation_prompt,),
-                        stream=True,
-                    ),
-                    intent,
-                )
-                mtp_dispatch.stream_plan = planned.decision
-                dispatch = _prepared_stream_dispatch(
-                    planned,
-                    breaker=self.state.hipengine_mtp_circuit_breaker,
-                    engine=engine,
-                    prompt=generation_prompt,
+    async def _run_buffered(
+        self, admitted: AdmittedGeneration, request: CompletionRequest | ChatCompletionRequest,
+    ) -> _QueuedBatchResult:
+        engine, prompts, sampling = admitted.engine, admitted.prompts, admitted.sampling
+        dispatch = admitted.dispatch
+        if _request_logprobs_enabled(request):
+            dispatch = _DispatchRoute(
+                *_resolve_realized_generation_route(
+                    dispatch.route,
+                    intent=dispatch.intent,
+                    group_rows=len(prompts),
                     sampling=sampling,
-                )
-                await self._context.ensure(
-                    engine,
-                    self._context.preparation_sampling(request),
-                    phase="preparation",
-                )
-                _validate_context_budget(
-                    self._context.effective_max_tokens(engine),
-                    engine,
-                    (generation_prompt,),
-                    sampling,
-                    error_extra={
-                        "hipengine": {
-                            "routing": _routing_rejection_metadata(
-                                self.config,
-                                requested_model=request.model,
-                                reason="context_overflow",
-                                engine=engine,
-                            )
-                        }
-                    },
-                )
-                generation_prompt = _with_admission_prepare_ms(
-                    (generation_prompt,),
-                    (time.perf_counter() - admission_started) * 1_000.0,
-                )[0]
-                return engine, sampling, dispatch, generation_prompt
-
-        # Waiting for the session lock is part of the request deadline.
-        return await _await_with_request_control(prepare_stream(), control)
-
-    def submit_single_stream(
-        self,
-        generation_prompt: PromptInput,
-        sampling: SamplingParams,
-        mtp_dispatch: _MTPDispatch,
-        request: CompletionRequest | ChatCompletionRequest,
-        dispatch: _DispatchRoute,
-        engine: Any,
-    ) -> AsyncIterator[GenerationStreamChunk]:
-        return self.batcher.stream(
-            (generation_prompt,),
+                    precomputed_decision=dispatch.decision,
+                    engine=engine,
+                ),
+                dispatch.intent,
+            )
+            # A logprob belongs to the token the route committed, and a
+            # speculative cycle commits several at once from verified rows the
+            # direct call below never sees. A logprobs request the plan admits
+            # to a speculative route, MTP or a separate provider, therefore goes
+            # through the batcher like any other request, which is also the only
+            # path that can produce the metadata. A request the plan does not
+            # admit keeps the direct autoregressive call it has always used.
+            if not dispatch.speculates:
+                return await self._run_direct(engine, prompts, sampling, dispatch)
+        queued = await self.batcher.submit(
+            prompts,
             sampling,
-            mtp_dispatch=mtp_dispatch,
+            detailed=True,
+            include_batch_metadata=True,
             intent=dispatch.intent,
-            thinking_policy=dispatch.intent.thinking_policy(
-                self.config.speculative_mtp_thinking, getattr(self.state, "hipengine_llm", None),
-            ),
+            thinking_policy=self._thinking_policy(dispatch.intent),
             route=dispatch.route,
             route_decision=dispatch.decision,
         )
+        return queued if isinstance(queued, _QueuedBatchResult) else _QueuedBatchResult(queued)
+
+    async def _run_direct(
+        self,
+        engine: Any,
+        prompts: tuple[PromptInput, ...],
+        sampling: SamplingParams,
+        dispatch: _DispatchRoute,
+    ) -> _QueuedBatchResult:
+        await self.batcher.after_startup_smoke()
+        outputs = await _generate_detailed(engine, prompts, sampling)
+        return _QueuedBatchResult(
+            outputs=outputs,
+            scheduler_token_chunks=_backend_scheduler_token_chunks(engine),
+            generation_shape=_queue_generation_shape(
+                route=dispatch.route,
+                route_cap=self.batcher._route_request_cap(dispatch.route),
+                route_cap_applied=False,
+                queue_group_id=f"direct-{uuid.uuid4().hex}",
+                queue_request_count=1,
+                queue_prompt_rows=len(prompts),
+                item_index=0,
+                item_prompt_offset=0,
+                item_prompt_rows=len(prompts),
+                backend_groups=(_backend_generation_group_shape(engine, input_rows=len(prompts)),),
+                route_decision=dispatch.decision,
+            ),
+        )
+
+    def _thinking_policy(self, intent: SpeculationIntent) -> str:
+        return intent.thinking_policy(
+            self.config.speculative_mtp_thinking, getattr(self.state, "hipengine_llm", None),
+        )
+
+    async def start_stream(
+        self,
+        prompt: PromptInput,
+        request: CompletionRequest | ChatCompletionRequest,
+        lifecycle: _RequestLifecycle,
+        chat: ChatPreparation = ChatPreparation(),
+    ) -> LiveGeneration:
+        """Admit one live row, for a response that submits it when it can send."""
+
+        async def admit() -> LiveGeneration:
+            async with self.preparation_lock:
+                admitted = await self._admit((prompt,), request, lifecycle, chat, stream=True)
+            receipt = _MTPDispatch()
+            receipt.stream_plan = admitted.dispatch.decision
+            dispatch = _prepared_stream_dispatch(
+                admitted.dispatch,
+                breaker=self.state.hipengine_mtp_circuit_breaker,
+                engine=admitted.engine,
+                prompt=admitted.prompts[0],
+                sampling=admitted.sampling,
+            )
+            return LiveGeneration(
+                replace(admitted, dispatch=dispatch),
+                lambda: self.batcher.stream(
+                    admitted.prompts,
+                    admitted.sampling,
+                    mtp_dispatch=receipt,
+                    intent=dispatch.intent,
+                    thinking_policy=self._thinking_policy(dispatch.intent),
+                    route=dispatch.route,
+                    route_decision=dispatch.decision,
+                ),
+                receipt,
+            )
+
+        # Waiting for the lock is part of the request deadline.
+        return await lifecycle.run(admit())
+
+    async def start_live_rows(
+        self,
+        prompts: Sequence[PromptInput],
+        request: ChatCompletionRequest,
+        lifecycle: _RequestLifecycle,
+        chat: ChatPreparation,
+    ) -> LiveGeneration | None:
+        """Admit several live rows, or return ``None`` if they must be buffered.
+
+        Live rows run without a route decision, so a request that names
+        speculation is left to buffered generation, which plans or refuses it.
+        """
+
+        async def admit() -> LiveGeneration | None:
+            async with self.preparation_lock:
+                engine = self.engine()
+                # A lazily loaded engine reports its streaming surface once prepared.
+                await self._context.ensure(
+                    engine, self._context.preparation_sampling(request), phase="preparation",
+                )
+                if not _engine_supports_stream_many(engine):
+                    return None
+                intent = self.speculation_intent(request, engine, chat.thinking)
+                if intent.explicit_mtp or intent.provider:
+                    return None
+                admitted = await self._admit(prompts, request, lifecycle, chat, stream=True)
+            return LiveGeneration(
+                admitted,
+                lambda: self.batcher.stream(admitted.prompts, admitted.sampling),
+                None,
+            )
+
+        return await lifecycle.run(admit())
+
+
+def _generated_batch(
+    admitted: AdmittedGeneration,
+    request: CompletionRequest | ChatCompletionRequest,
+    result: _QueuedBatchResult,
+) -> _GeneratedBatch:
+    """Check what the engine returned and count its tokens."""
+
+    details = [_coerce_generation_output(item) for item in result.outputs]
+    deadline_detail = _deadline_detail_from_outputs(details)
+    if deadline_detail is not None:
+        raise _deadline_exceeded_error(deadline_detail)
+    outputs = [item.text for item in details]
+    if len(outputs) != len(admitted.prompts):
+        raise OpenAIHTTPError(
+            500,
+            f"generator returned {len(outputs)} outputs for {len(admitted.prompts)} prompts",
+            error_type="server_error",
+            code="bad_generator_output",
+        )
+    if _request_logprobs_enabled(request):
+        _validate_logprob_details(details, outputs)
+    return _GeneratedBatch(
+        outputs=outputs,
+        usage=_usage(admitted.engine, admitted.prompts, outputs, details=details),
+        details=details,
+        prepared_prompts=admitted.prompts,
+        scheduler_token_chunks=result.scheduler_token_chunks,
+        generation_shape=result.generation_shape,
+        mtp_dispatch=result.mtp_dispatch,
+    )

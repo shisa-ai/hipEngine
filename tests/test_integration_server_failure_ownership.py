@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from hipengine.generation import (
     EngineCommandTimeout,
     EngineServiceClosed,
+    FinishDetails,
     GenerationAdmissionRejected,
     GenerationCancelled,
     GenerationDeadlineExceeded,
@@ -26,13 +27,15 @@ from hipengine.generation import (
     GenerationOutput,
     GenerationStreamChunk,
     GenerationTelemetry,
+    TokenLogprob,
 )
 from hipengine.llm import ResidentPreparationError
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused, price_memory_admission
+from hipengine.server import chat_stream
 from hipengine.server.api import create_app
 from hipengine.server.config import ServerConfig
 from hipengine.server.speculation_routing import _MTPCircuitBreaker
-from tests.support.server_api_fakes import FakeLLM
+from tests.support.server_api_fakes import FakeLLM, ResidentSessionPromptFakeLLM
 
 FAILURES = {
     "deadline": (GenerationDeadlineExceeded, 408, "deadline_exceeded", "failed"),
@@ -227,12 +230,10 @@ def test_a_conflict_in_the_speculation_fields_is_a_400(endpoint: str) -> None:
 def test_a_fault_after_generation_is_not_blamed_on_the_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from hipengine.server import api
-
     def broken(*_: Any, **__: Any) -> None:
         raise ValueError("server bug")
 
-    monkeypatch.setattr(api, "_scheduler_token_chunks_by_request", broken)
+    monkeypatch.setattr(chat_stream, "_scheduler_token_chunks_by_request", broken)
     app = create_app(
         ServerConfig(model="fake-path", served_model_name="fake-model", eager_load=False),
         llm=FakeLLM(),
@@ -277,14 +278,14 @@ def test_a_timed_out_request_is_not_also_counted_as_completed() -> None:
 
 # Endpoint, request fields, and the formatting step that fails after generation.
 AFTER_GENERATION = {
-    "completion": ("completion", {}, "_apply_stop"),
-    "completion_stream": ("completion_stream", {}, "_apply_stop"),
+    "completion": ("completion", {}, "completion_endpoint._apply_stop"),
+    "completion_stream": ("completion_stream", {}, "completion_endpoint._apply_stop"),
     # Echo is generated in full, then replayed as a stream.
-    "completion_buffered_stream": ("completion_stream", {"echo": True}, "_completion_stream"),
-    "chat": ("chat", {}, "_chat_finish_details_payload"),
-    "chat_stream": ("chat_stream", {}, "_chat_finish_details_payload"),
-    "chat_stream_many": ("chat_stream_many", {}, "_chat_finish_details_payload"),
-    "chat_stream_many_live": ("chat_stream_many", {}, "_chat_finish_details_payload"),
+    "completion_buffered_stream": ("completion_stream", {"echo": True}, "completion_endpoint._completion_stream"),
+    "chat": ("chat", {}, "chat_answer._chat_finish_details_payload"),
+    "chat_stream": ("chat_stream", {}, "chat_stream._chat_finish_details_payload"),
+    "chat_stream_many": ("chat_stream_many", {}, "chat_answer._chat_finish_details_payload"),
+    "chat_stream_many_live": ("chat_stream_many", {}, "chat_stream._chat_finish_details_payload"),
 }
 
 
@@ -322,15 +323,13 @@ def _counts(app: Any) -> tuple[int, int, int, int]:
 def test_a_request_is_counted_once_when_its_response_ends(
     monkeypatch: pytest.MonkeyPatch, name: str, fails: bool,
 ) -> None:
-    from hipengine.server import api
-
     endpoint, fields, step = AFTER_GENERATION[name]
     app = _answering_app(name)
     if fails:
         def broken(*_: Any, **__: Any) -> Any:
             raise ValueError("formatting bug")
 
-        monkeypatch.setattr(api, step, broken)
+        monkeypatch.setattr(f"hipengine.server.{step}", broken)
         error, status, _ = _ask(app, endpoint, **fields)
         assert status in (None, 500)
         assert error["hipengine"]["status_code"] == 500
@@ -419,3 +418,150 @@ def test_explicit_speculation_the_model_lacks_is_refused_everywhere(
 ) -> None:
     error, _, _ = _ask(_answering_app(name), AFTER_GENERATION[name][0], **fields)
     assert (error["code"], error["param"]) == ("unsupported_feature", next(iter(fields)))
+
+
+def _session_app(llm: Any) -> Any:
+    return create_app(
+        ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+            max_chat_sessions=1,
+        ),
+        llm=llm,
+    )
+
+
+@pytest.mark.parametrize("fields", [{}, {"logprobs": True}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_streamed_turn_is_stored_like_a_buffered_one(
+    stream: bool, fields: dict[str, Any],
+) -> None:
+    class SessionLLM(ResidentSessionPromptFakeLLM):
+        def generate_detailed(self, prompts, sampling_params):
+            return [
+                GenerationOutput(
+                    text="reply", token_logprobs=(TokenLogprob(token_id=1, token_text="reply", logprob=0.0),),
+                )
+                for _ in prompts
+            ]
+
+        def stream(self, prompt, sampling_params):
+            yield from ("re", "ply")
+
+    app = _session_app(SessionLLM())
+    client = TestClient(app)
+    body = {**_body("chat")[1], **fields, "stream": stream, "session": {"id": "a"}}
+    assert '"error"' not in client.post("/v1/chat/completions", json=body).text
+    record = app.state.hipengine_chat_sessions["a"]
+    assert [message["role"] for message in record.messages] == ["user", "assistant"]
+    assert record.messages[-1]["content"] == "reply"
+    assert not app.state.hipengine_chat_session_pending
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_new_session_stays_reserved_until_its_stream_ends(fails: bool) -> None:
+    pending: list[set[str]] = []
+
+    class WatchingLLM(ResidentSessionPromptFakeLLM):
+        def stream(self, prompt, sampling_params):
+            pending.append(set(app.state.hipengine_chat_session_pending))
+            yield "reply"
+            if fails:
+                raise GenerationCancelled
+
+    app = _session_app(WatchingLLM())
+    body = {**_body("chat")[1], "stream": True, "session": {"id": "a"}}
+    response = TestClient(app).post("/v1/chat/completions", json=body)
+    assert pending == [{"a"}] and not app.state.hipengine_chat_session_pending
+    roles = [message["role"] for message in app.state.hipengine_chat_sessions["a"].messages]
+    assert roles == (["user"] if fails else ["user", "assistant"])
+    if fails:
+        assert '"cache_action":"append_prompt_only"' in response.text
+
+
+_LOOK = {"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>{"name":"look","argu',
+        "<tool_call><function=lo",
+        "<tool_call><function=look><parameter=city>Par",
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_tool_call_cut_off_by_the_length_limit_says_so(stream: bool, text: str) -> None:
+    finish = FinishDetails(reason="length", length_limit=4)
+
+    class CutOffLLM(FakeLLM):
+        def generate_detailed(self, prompts, sampling_params):
+            return [GenerationOutput(text=text, finish_details=finish) for _ in prompts]
+
+        def stream_detailed(self, prompt, sampling_params):
+            yield GenerationStreamChunk(text=text, finish_details=finish)
+
+    body = {
+        **_body("chat")[1], "stream": stream, "tools": [_LOOK], "tool_choice": "required",
+    }
+    text_ = TestClient(_session_app(CutOffLLM())).post("/v1/chat/completions", json=body).text
+    assert '"finish_reason":"length"' in text_ and '"error"' not in text_
+
+
+def test_a_stream_nobody_reads_still_ends_its_request() -> None:
+    app = _session_app(ResidentSessionPromptFakeLLM())
+    path, body = _body("chat")
+    payload = json.dumps({**body, "stream": True, "session": {"id": "a"}}).encode()
+
+    bodies = [payload]
+
+    async def receive() -> dict[str, Any]:
+        if not bodies:
+            await asyncio.Event().wait()
+        return {"type": "http.request", "body": bodies.pop(), "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        raise OSError("client left before the response started")
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "scheme": "http",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 1), "server": ("test", 80),
+    }
+    with pytest.raises(BaseException):  # noqa: B017 - the server's wrapper varies
+        asyncio.run(app(scope, receive, send))
+    assert not app.state.hipengine_chat_session_pending
+    assert _counts(app) == (1, 0, 1, 1)
+
+
+def test_a_streamed_call_to_an_unknown_tool_is_the_models_error() -> None:
+    text = "<tool_call><function=other></function></tool_call>"
+    app = _session_app(FakeLLM(outputs=[text], stream_chunks=[text]))
+    error, _, _ = _ask(app, "chat_stream", tools=[_LOOK], tool_choice="required")
+    assert error["code"] == "invalid_tool_call"
+    assert _counts(app) == (1, 0, 1, 0)
+
+
+def test_a_cancelled_stream_of_several_choices_reports_what_it_delivered() -> None:
+    class CancelledRowsLLM(FakeLLM):
+        supports_controlled_streaming = True
+        supports_stream_many = True
+
+        def stream_many_detailed(self, prompts, sampling_params):
+            for row, _ in enumerate(prompts):
+                yield GenerationStreamChunk(
+                    text="word",
+                    telemetry=GenerationTelemetry(decode_state={"row_index": row}),
+                )
+            raise GenerationCancelled
+
+    path, body = _body("chat_stream_many")
+    response = TestClient(_session_app(CancelledRowsLLM())).post(
+        path, json={**body, "stream_options": {"include_usage": True}},
+    )
+    events = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")
+    ]
+    usage, = [event["usage"] for event in events if event.get("usage")]
+    assert usage["completion_tokens"] > 0
+    assert events[-1]["error"]["code"] == "cancelled"

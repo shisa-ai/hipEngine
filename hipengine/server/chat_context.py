@@ -12,10 +12,9 @@ from hipengine.server.chat_prompt import _render_prepared_chat_prompt_for_reques
 from hipengine.server.chat_sessions import ChatSessionStore
 from hipengine.server.config import ServerConfig
 from hipengine.server.continuations import (
-    _effective_session_cache_action,
-    _session_cache_action,
     _session_context_overflow_policy,
     _session_id,
+    _settle_session_cache_action,
     _validate_session_request,
 )
 from hipengine.server.diagnostics import (
@@ -27,7 +26,7 @@ from hipengine.server.diagnostics import (
 from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.prompt_tokens import _prompt_token_count, _request_max_tokens
 from hipengine.server.resident_context import ResidentContext
-from hipengine.server.schemas import ChatCompletionRequest, ChatMessage, TokenDiagnosticRequest
+from hipengine.server.schemas import ChatCompletionRequest, TokenDiagnosticRequest
 from hipengine.server.structured_requests import _chat_request_with_messages
 from hipengine.server.thinking import _ThinkingControl
 
@@ -238,27 +237,20 @@ class ChatContext:
             "fit_context_extra": rendered.fit_context_extra,
         }
 
-    async def commit_error(
-        self,
-        request: ChatCompletionRequest,
-        *,
-        request_messages: Sequence[ChatMessage | Mapping[str, Any]],
-        exc: OpenAIHTTPError,
-    ) -> None:
-        if not isinstance(exc.finish_details, Mapping):
+    async def commit_error(self, request: ChatCompletionRequest, error: OpenAIHTTPError) -> None:
+        """Keep the prompt of a turn that ended early, and say so in its error."""
+
+        if not isinstance(error.finish_details, Mapping):
             return
-        requested_cache_action = _session_cache_action(request)
-        effective_cache_action = _effective_session_cache_action(
-            requested_cache_action,
-            exc.finish_details,
-        )
-        if effective_cache_action != "append_prompt_only":
+        finish_details = dict(error.finish_details)
+        cache_action = _settle_session_cache_action(request, finish_details)
+        if cache_action != "append_prompt_only":
             return
-        exc.finish_details = {**dict(exc.finish_details), "cache_action": effective_cache_action}
+        error.finish_details = {**finish_details, "cache_action": cache_action}
         await self.sessions.commit(
             _session_id(request),
-            cache_action=effective_cache_action,
-            request_messages=request_messages,
+            cache_action=cache_action,
+            request_messages=request.messages,
             raw_output="",
             visible_message={"role": "assistant", "content": ""},
         )

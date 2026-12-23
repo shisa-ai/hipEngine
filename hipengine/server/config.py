@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
 
 from hipengine import DMSConfig
 from hipengine.kernels.backends import backend_package_capability
@@ -309,13 +308,13 @@ def _resolved_generation_surfaces(engine: Any | None) -> tuple[str, ...]:
     return tuple(str(surface) for surface in surfaces)
 
 
-def _served_generation_surfaces(app: FastAPI) -> tuple[str, ...]:
+def _served_generation_surfaces(state: Any) -> tuple[str, ...]:
     """The served surfaces, from the startup resolution when there is one."""
 
-    cached = getattr(app.state, "hipengine_generation_surfaces", None)
+    cached = getattr(state, "hipengine_generation_surfaces", None)
     if cached is not None:
         return tuple(cached)
-    return _resolved_generation_surfaces(getattr(app.state, "hipengine_llm", None))
+    return _resolved_generation_surfaces(getattr(state, "hipengine_llm", None))
 
 
 def _startup_generation_surfaces(config: ServerConfig) -> tuple[str, ...]:

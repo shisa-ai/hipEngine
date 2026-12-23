@@ -34,12 +34,10 @@ from hipengine.server.stream_events import (
     chat_delta,
     chat_done,
     chat_error,
-    chat_role,
     chat_tool_call,
     completion_delta,
     completion_done,
     completion_error,
-    completion_usage,
     stream_chunk_with_phase,
     stream_usage_token_payload,
     tool_call_argument_chunks,
@@ -371,18 +369,6 @@ def _completion_stream(
             kv_pool=kv_pool,
             phase=done_phase,
         )
-    if usage is not None:
-        yield completion_usage(
-            response_id,
-            created,
-            model,
-            usage,
-            include_hipengine=include_hipengine,
-            stream_started_at=stream_started_at,
-            routing=routing,
-            kv_pool=kv_pool,
-        )
-    yield "data: [DONE]\n\n"
 
 
 def _scheduler_token_chunks_by_request(
@@ -572,29 +558,6 @@ def _scheduler_chunks_support_chat_logprob_stream(
         ):
             return False
     return True
-
-
-def _chat_stream(
-    response_id: str,
-    created: int,
-    model: str,
-    text: str,
-    finish_reason: str,
-) -> Iterator[str]:
-    yield chat_role(response_id, created, model)
-    split = _split_reasoning(text)
-    if split.reasoning_content:
-        yield chat_delta(
-            response_id,
-            created,
-            model,
-            "reasoning_content",
-            split.reasoning_content,
-        )
-    if split.content:
-        yield chat_delta(response_id, created, model, "content", split.content)
-    yield _chat_stream_done(response_id, created, model, finish_reason)
-    yield "data: [DONE]\n\n"
 
 
 def _chat_stream_parsed(
