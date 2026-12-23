@@ -21,3 +21,28 @@ response metadata, and capability payload.
 
 The campaign record and open live-parity items are in
 [REASONING-CONTROLS.md](../campaigns/REASONING-CONTROLS.md#qwen38-27b).
+
+## DFlash2 speculative decoding
+
+The `dflash2` provider runs the z-lab DFlash2 drafter against this target on
+gfx1151:
+
+```bash
+hipengine serve --model Qwen3.8-27B-Q4_K_M.gguf --backend hip_gfx1151 \
+  --speculative-provider dflash2 --draft-model /path/to/Qwen3.8-27B-DFlash2
+```
+
+Send `"speculative": true` in a request to use it; other requests run plain AR.
+Startup loads the drafter. Sampling, penalties, thinking budgets, stops,
+logprobs, JSON mode and tool calls are supported: each verified position is
+selected by the AR sampler, and drafts are kept while they equal the selection.
+Greedy output can differ from AR at near-ties, and a seeded sample can differ
+where a draw lands on a probability boundary, because block and single-row
+target kernels round differently. Repeats of one request are exact.
+
+Not implemented: grammars, prompt-prefix reuse (each request prefills its whole
+prompt), and more than one active DFlash2 request; further ones queue. These
+are why ordinary requests do not use it by default.
+
+Measurements are in `benchmarks/experiments/` under `dflash2-qwen38-provider`
+and `dflash2-serving-controls`.
