@@ -137,3 +137,47 @@ def test_generator_closes_attached_provider_before_shared_weights():
     owner.close()
     assert events == ["provider", "runner"]
     assert owner._speculative_provider is None
+
+
+def test_unpinned_context_is_shared_across_request_lengths(provider_case):
+    obj, calls, _ = provider_case
+    obj.target._prepared_max_sequence_length = None
+    obj._native.max_context_len = 1 << 20
+    for length in (2, 900, 5000, 9000, 40):
+        obj._prepare_request = lambda request, length=length: tuple([1] * length)
+        obj.generate_detailed(req())
+    sizes = [value["max_sequence_length"] for name, value in calls if name == "scope"]
+    assert sizes == [8192, 8192, 8192, 16384, 16384]
+
+
+def test_request_longer_than_the_pinned_context_is_refused(provider_case):
+    obj, calls, _ = provider_case
+    obj._prepare_request = lambda request: tuple([1] * 256)
+    with pytest.raises(ValueError, match="target context capacity"):
+        obj.generate_detailed(req())
+    assert not any(name == "scope" for name, _ in calls)
+
+
+@pytest.mark.parametrize("reason, kept", [("disconnect", True), ("cancel", True), ("error", False)])
+def test_abandoned_request_keeps_the_loaded_drafter(provider_case, reason, kept):
+    obj, calls, _ = provider_case
+    native = obj._native
+    child = obj.create_child(req())
+    child.advance()
+    child.close(reason=reason)
+    assert (obj._native is native) is kept
+    assert (("draft_close",) in calls) is not kept
+
+
+def test_cancellation_seen_by_the_child_keeps_the_loaded_drafter(provider_case):
+    from dataclasses import replace
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+    obj, calls, _ = provider_case
+    obj._cycle_steps = lambda *args: (None for _ in range(2))
+    native, token = obj._native, GenerationCancellationToken()
+    child = obj.create_child(replace(req(), cancellation_token=token))
+    child.advance()
+    token.cancel()
+    with pytest.raises(GenerationCancelled):
+        child.advance()
+    assert obj._native is native and ("draft_close",) not in calls

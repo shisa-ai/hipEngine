@@ -4,7 +4,11 @@ from __future__ import annotations
 import threading
 import time
 
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import (
+    GenerationCancelled,
+    GenerationDeadlineExceeded,
+    raise_if_generation_deadline_expired,
+)
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
 from hipengine.kernels.backends import hip_target_arch_environment
 from hipengine.speculative.streaming import trim_speculative_output
@@ -13,9 +17,27 @@ from hipengine.speculative.streaming import trim_speculative_output
 class FeatureDraftTextProvider:
     """Share immutable weights; lease mutable target and drafter state per request."""
 
+    # Large enough that a 2048-token draft window already has its full K/V ring.
+    _min_context = 8192
+
     def _init_request_owner(self):
         self._lock = threading.RLock()
         self._active_children = set()
+        self._context_capacity = 0
+
+    def _request_context(self, required):
+        """Return a context shared across requests, so sessions pool and drafts persist.
+
+        Capacity only grows, by doubling: one session size per request length
+        would allocate a new target session (and drafter) for each of them.
+        """
+        limit = getattr(self.target, "_prepared_max_sequence_length", None)
+        if limit and required > limit:
+            raise ValueError("request and draft workspace exceed target context capacity")
+        if required > self._context_capacity:
+            capacity = max(self._min_context, 1 << (int(required) - 1).bit_length())
+            self._context_capacity = min(capacity, int(limit)) if limit else capacity
+        return self._context_capacity
 
     def create_child(self, request):
         # Admission does not tokenize, allocate, or execute model work.
@@ -111,9 +133,7 @@ class FeatureDraftChild:
                     owner.target._prepare_kv_policy(self.request)
                     owner._ensure_loaded()
                     required = len(self._prompt) + self.request.max_tokens + owner._workspace_tokens()
-                    maximum = getattr(owner.target, "_prepared_max_sequence_length", None) or required
-                    if required > maximum:
-                        raise ValueError("request and draft workspace exceed target context capacity")
+                    maximum = owner._request_context(required)
                     scope = owner.target._resident_session_scope(
                         shared_runner=owner.target._get_shared_runner(),
                         pool_name=f"{owner.provider_name}_target", max_sequence_length=maximum,
@@ -121,6 +141,9 @@ class FeatureDraftChild:
                     session, self._reused = scope.__enter__()
                     self._scope = scope
                     self.native, owner._native = owner._native, None
+                    grow = getattr(self.native, "grow_context", None)
+                    if grow is not None:
+                        grow(maximum)
                     if self.native is not None and self.native.max_context_len < maximum:
                         native, self.native = self.native, None
                         native.close()
@@ -145,34 +168,46 @@ class FeatureDraftChild:
                     self._prefill_ms += (time.perf_counter() - started) * 1000
                     return None
                 return self._publish(update)
+            except (GenerationCancelled, GenerationDeadlineExceeded):
+                self.close(reason="cancel")
+                raise
             except BaseException:
                 self.close(reason="error")
                 raise
 
     def _publish(self, update):
         request = self.request
-        tail = trim_speculative_output(
-            update["output_ids"], max_tokens=request.max_tokens, min_tokens=request.min_tokens,
-            eos_token_id=self._eos, stop_token_ids=self._stops,
-            stop_token_sequences=request.stop_token_sequences, ignore_eos=request.ignore_eos,
-        )
-        finished = tail.finish_reason is not None or update["finished"]
-        details = None
-        if finished:
-            reason = tail.finish_reason or "length"
-            details = FinishDetails(
-                reason=reason, eos_token_id=self._eos if reason == "eos" else None,
-                stop_sequence=tail.matched_stop_sequence,
-                length_limit=request.max_tokens if reason == "length" else None,
-                sampler_mode="greedy", phase="decode",
+        if "finish_details" in update:
+            # The provider applied the target's own finish rule while verifying.
+            details = update["finish_details"]
+            finished = details is not None
+            tokens = update["output_ids"]
+            matched = details.stop_sequence if finished else ()
+        else:
+            tail = trim_speculative_output(
+                update["output_ids"], max_tokens=request.max_tokens, min_tokens=request.min_tokens,
+                eos_token_id=self._eos, stop_token_ids=self._stops,
+                stop_token_sequences=request.stop_token_sequences, ignore_eos=request.ignore_eos,
             )
-        new_ids = tail.token_ids[len(self._ids):]
+            finished = tail.finish_reason is not None or update["finished"]
+            details = None
+            if finished:
+                reason = tail.finish_reason or "length"
+                details = FinishDetails(
+                    reason=reason, eos_token_id=self._eos if reason == "eos" else None,
+                    stop_sequence=tail.matched_stop_sequence,
+                    length_limit=request.max_tokens if reason == "length" else None,
+                    sampler_mode="greedy", phase="decode",
+                )
+            tokens, matched = tail.token_ids, tail.matched_stop_sequence
+        logprobs = update.get("token_logprobs")
+        new_ids = tokens[len(self._ids):]
         for index, token in enumerate(new_ids):
             self._ids.append(token)
             self._pending.append(token)
             final = finished and index == len(new_ids) - 1
             if final:
-                suppressed = len(tail.matched_stop_sequence) or (1 if details.reason == "eos" else 0)
+                suppressed = len(matched) or (1 if details.reason == "eos" else 0)
                 visible = self._pending[:-suppressed] if suppressed else self._pending
                 self._pending = []
             else:
@@ -182,16 +217,19 @@ class FeatureDraftChild:
             text = (self._decoder.feed(visible, final=final) if self._decoder is not None
                     else self.provider.target.tokenizer.decode(visible, skip_special=False))
             self._text.append(text)
-            self._events.append((token, GenerationStreamChunk(text=text)))
+            self._events.append((token, GenerationStreamChunk(
+                text=text, token_logprobs=(logprobs[len(self._ids) - 1],) if logprobs else ())))
         if not finished:
             return None
         self.provider.last_decode_seconds = update["elapsed_s"]
         self.output = GenerationOutput(
             text="".join(self._text), generated_token_ids=tuple(self._ids),
             prompt_tokens=len(self._prompt), finish_details=details,
+            token_logprobs=logprobs or (),
             telemetry={
                 "execution_path": self.provider.execution_path,
                 "prompt_tokens": len(self._prompt), "generated_tokens": len(self._ids),
+                **update.get("decode_state", {}),
                 "diagnostics": {
                     "target_session_reused": self._reused,
                     **{key: update[key] for key in ("draft_forwards", "graph_verify_cycles", "mean_acceptance")},
@@ -204,8 +242,8 @@ class FeatureDraftChild:
         if self._events:
             token, chunk = self._events[-1]
             self._events[-1] = (token, GenerationStreamChunk(
-                text=chunk.text, finish_details=details, generated_token_ids=tuple(self._ids),
-                telemetry=self.output.telemetry,
+                text=chunk.text, token_logprobs=chunk.token_logprobs, finish_details=details,
+                generated_token_ids=tuple(self._ids), telemetry=self.output.telemetry,
             ))
         return self.output
 
@@ -237,7 +275,10 @@ class FeatureDraftChild:
                     try:
                         if self.native is not None:
                             native, self.native = self.native, None
-                            if reason == "completed" and not self.provider._closed and self.provider._native is None:
+                            # An abandoned request stops between cycles and the next one
+                            # resets the draft state; only a failure makes it suspect.
+                            if (reason not in {"error", "shutdown"} and not self.provider._closed
+                                    and self.provider._native is None):
                                 self.provider._native = native
                             else:
                                 native.close()

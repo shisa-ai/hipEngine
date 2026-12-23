@@ -74,10 +74,11 @@ def test_cycle_emits_the_target_sequence(monkeypatch, on_device, wrong_at, budge
     assert all(dtype == "fp32" for _, dtype in appended[1:])
     if limit:
         accepted = result["diagnostics"]["accepted_draft_tokens"]
-        assert accepted + result["draft_forwards"] == limit
+        # Prefill supplies the first token; every block adds its accepted run plus one.
+        assert accepted + result["draft_forwards"] == limit - 1
         # The final block needs no context: nothing drafts after it.
-        assert len(appended) == result["draft_forwards"]
-        assert session.position == 3 + limit
+        assert len(appended) == max(1, result["draft_forwards"])
+        assert session.position == 3 + limit - 1
     assert freed and sorted(b.ptr for b in freed) == sorted(b.ptr for b in allocated)
 
 
@@ -88,7 +89,7 @@ def test_long_prompt_captures_only_the_draft_window(monkeypatch):
     inner = session.prefill
     session.prefill = lambda ids, **kw: (seen.append(kw["dflash2_capture"]), inner(ids, **kw))[1]
     assert cycle._prefill_with_taps(
-        session, native, tuple(range(12)), [0, 2], NS(device_synchronize=lambda: None)) == 100
+        session, native, tuple(range(12)), [0, 2], NS(device_synchronize=lambda: None)).token_id == 100
     assert (seen[0].start_row, seen[0].rows) == (7, 5)
     assert {b.nbytes for b in allocated} == {5 * 4 * 2}
     assert appended == [(5, "bf16")] and native.ctx_len == 12
@@ -111,3 +112,155 @@ def test_prefill_capture_clips_rows_before_the_window(start_row):
         for offset in range(0, nbytes, 2):
             covered[(dst + offset - 5000) // 2] = (src + offset - 100) // 2
     assert covered == {row - start_row: row for row in range(start_row, total)}
+
+
+VOCAB, EOS, CLOSE = 40, 39, 30
+
+
+class _Tokenizer:
+    eos_token_id = EOS
+
+    def decode(self, ids, **_):
+        return "".join(chr(97 + int(i) % 26) for i in ids)
+
+    def encode(self, text):
+        return [ord(c) - 97 for c in text]
+
+
+def _logits(history):
+    """Deterministic target law of the whole history."""
+    rng = np.random.default_rng([len(history), *history[-3:]])
+    return (rng.normal(size=VOCAB) * 2.0).astype(np.float32)
+
+
+def _request(**fields):
+    from hipengine.generation.registry import GenerationRequest
+
+    base = dict(prompts=((1, 2, 3),), max_tokens=40, temperature=0.0, top_p=1.0, ignore_eos=False)
+    return GenerationRequest(**{**base, **fields})
+
+
+def _ar_reference(request):
+    """The resident AR sampled loop, reduced to its selection and finish calls."""
+    from hipengine.generation import qwen35_gguf as ar
+
+    tokenizer, prompt = _Tokenizer(), [1, 2, 3]
+    params = ar._request_with_tokenizer_eos(request, tokenizer)
+    state = ar._gguf_row_sampling_state(params, prompt, row_index=0)
+    ids, samples = [], []
+    while True:
+        sample = ar._select_from_gguf_logits(
+            NS(logits=_logits(prompt + ids)), params, state, tokenizer)
+        ids.append(int(sample.token_id))
+        samples.append(sample)
+        ar._gguf_queue_json_object_close_if_needed(
+            state, tokenizer, ar._gguf_token_text(tokenizer, sample),
+            remaining_tokens=request.max_tokens - len(ids))
+        if len(ids) >= request.max_tokens or ar._gguf_finished(ids, tokenizer, request):
+            return ids, samples, ar._gguf_finish_details(ids, tokenizer, params, state)
+
+
+def _run_controlled(monkeypatch, request, accuracy):
+    from hipengine.generation.qwen35_gguf_dflash2 import TargetControl
+
+    session, native, *_ = _case(monkeypatch, wrong_at=7)
+    committed, block, reads = [1, 2, 3], [], []
+    rng = np.random.default_rng(5)
+    session.prefill = lambda ids, **kw: (
+        setattr(session, "position", len(ids)),
+        NS(token_id=int(np.argmax(_logits(list(ids)))), logits=_logits(list(ids))))[1]
+
+    def commit(row, position):
+        committed.extend(block[: row + 1])
+        assert position == len(committed)
+        session.position = position
+
+    session._commit_verify_linear_state_row = commit
+
+    def propose(_session, _native, _ids, root, _runtime):
+        history, drafts = committed + [root], []
+        for _ in range(7):
+            guess = int(np.argmax(_logits(history))) if rng.random() < accuracy else 5
+            drafts.append(guess)
+            history.append(guess)
+        return drafts
+
+    def verify(_session, tokens, **_):
+        block[:] = tokens
+        return NS(token_ids=[int(np.argmax(_logits(committed + block[: i + 1]))) for i in range(len(block))],
+                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None)
+
+    def read(_session, _verified, row, _runtime):
+        reads.append(row)
+        return _logits(committed + block[: row + 1])
+
+    monkeypatch.setattr(cycle, "_propose", propose)
+    monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", verify)
+    monkeypatch.setattr(cycle, "_read_verify_logits", read)
+    control = TargetControl(request, (1, 2, 3), _Tokenizer())
+    result = None
+    for update in cycle.iter_dflash2_cycle(
+            session, native, prompt_ids=(1, 2, 3), max_new_tokens=request.max_tokens,
+            runtime=NS(device_synchronize=lambda: None), candidate_budget=7, control=control):
+        if update is not None:
+            result = control.annotate(update)
+    return result, reads
+
+
+THINK = dict(thinking_close_token_ids=(CLOSE, 31), thinking_hard_token_cap=12)
+CASES = {
+    "greedy": {},
+    "sampled": dict(temperature=0.8, seed=7),
+    "sampled_filters": dict(temperature=1.1, top_p=0.8, top_k=12, min_p=0.02, seed=3),
+    "penalties": dict(repetition_penalty=1.3, presence_penalty=0.4, frequency_penalty=0.2),
+    "bias_suppress": dict(logit_bias=((4, 3.0),), suppress_token_ids=(7, 8), min_tokens=20,
+                          eos_token_id=EOS),
+    "logprobs": dict(logprobs=True, top_logprobs=3),
+    "sampled_logprobs": dict(temperature=0.7, seed=1, logprobs=True, top_logprobs=2),
+    "stops": dict(stop_token_ids=(11, 12)),
+    "forced": dict(forced_tokens_pending=(9, 10, 11)),
+    "stop_sequence": dict(temperature=1.5, seed=4, stop_token_sequences=((5,), (6, 7))),
+    "ignore_eos": dict(temperature=1.5, seed=4, ignore_eos=True),
+}
+
+
+@pytest.mark.parametrize("accuracy", [0.0, 0.8, 1.0])
+@pytest.mark.parametrize("name", [*CASES, "thinking", "thinking_soft", "thinking_sampled"])
+def test_controlled_cycle_matches_autoregressive_selection(monkeypatch, name, accuracy):
+    fields = CASES.get(name)
+    if fields is None:
+        fields = {**THINK, **({"temperature": 0.9, "seed": 2} if name == "thinking_sampled" else {}),
+                  **({"thinking_soft_close_window": 6} if name == "thinking_soft" else {})}
+    request = _request(**fields)
+    ids, samples, details = _ar_reference(request)
+    result, _ = _run_controlled(monkeypatch, request, accuracy)
+    assert result["output_ids"] == ids
+    assert result["finish_details"].to_json_dict() == details.to_json_dict()
+    if request.logprobs:
+        assert [t.logprob for t in result["token_logprobs"]] == [s.logprob for s in samples]
+    else:
+        assert "token_logprobs" not in result
+
+
+def test_thinking_budget_reads_logits_only_when_a_processor_can_act(monkeypatch):
+    request = _request(ignore_eos=True, max_tokens=40, **THINK)
+    result, reads = _run_controlled(monkeypatch, request, 1.0)
+    # Two forced close tokens and any suppressed EOS; every other row is the raw argmax.
+    assert len(result["output_ids"]) == 40 and 2 <= len(reads) <= 5
+    assert CLOSE in result["output_ids"]
+
+
+def test_verify_logits_read_rejects_a_buffer_from_another_block(monkeypatch):
+    row = _logits([1])
+
+    def copy(pointer, source, nbytes, runtime):
+        assert source.ptr == 1000 + 2 * row.nbytes
+        import ctypes
+        ctypes.memmove(pointer, row.ctypes.data, nbytes)
+
+    monkeypatch.setattr(cycle, "copy_device_to_host", copy)
+    session = NS(runner=NS(vocab_size=VOCAB), _verify_logits_buf=DeviceBuffer(1000, 8 * row.nbytes))
+    top = int(np.argmax(row))
+    assert np.array_equal(cycle._read_verify_logits(session, NS(token_ids=[0, 0, top]), 2, None), row)
+    with pytest.raises(RuntimeError, match="do not match"):
+        cycle._read_verify_logits(session, NS(token_ids=[0, 0, (top + 1) % VOCAB]), 2, None)

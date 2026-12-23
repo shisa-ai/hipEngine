@@ -5790,6 +5790,11 @@ def create_app(
         max_prompt_tokens = _startup_max_prompt_tokens(max_context)
         mtp_startup_warmup_requested = str(config.speculative_mtp_serving) != "off"
         mtp_route_enabled = mtp_startup_warmup_requested and _engine_supports_speculative_mtp(engine)
+        # A configured independent provider loads its drafter and captures its
+        # graphs on first use, so it is warmed at startup like the MTP route.
+        provider_route_enabled = (
+            config.speculative_provider is not None and _engine_supports_speculative(engine)
+        )
         if config.startup_scratch_probe:
             scratch_preparer = getattr(engine, "prepare_request_scratch", None)
             scratch_probe_context_unknown = max_prompt_tokens is None
@@ -5948,7 +5953,7 @@ def create_app(
             startup_checks["chat_smoke"] = {"enabled": True, "status": "pending"}
         else:
             startup_checks["chat_smoke"] = {"enabled": False, "status": "disabled"}
-        if config.startup_chat_smoke and mtp_route_enabled:
+        if config.startup_chat_smoke and (mtp_route_enabled or provider_route_enabled):
             startup_checks["mtp_smoke"] = {"enabled": True, "status": "pending"}
         elif config.startup_chat_smoke:
             startup_checks["mtp_smoke"] = {
@@ -6067,7 +6072,7 @@ def create_app(
                 # Warm the speculative route first: it is the long pole on
                 # production models, and queueing it ahead of user requests keeps
                 # a first MTP request from paying the warmup a second time.
-                if config.startup_chat_smoke and mtp_route_enabled:
+                if config.startup_chat_smoke and (mtp_route_enabled or provider_route_enabled):
                     mtp_smoke_started = time.perf_counter()
                     mtp_token = GenerationCancellationToken()
                     app.state.hipengine_startup_smoke_tokens.add(mtp_token)
@@ -6083,7 +6088,16 @@ def create_app(
                             temperature=0.0,
                             top_p=1.0,
                             max_tokens=_STARTUP_MTP_SMOKE_MAX_TOKENS,
-                            speculative_mtp=True,
+                            # Providers that verify only raw argmax refuse a thinking
+                            # budget, so the provider warmup asks for a plain answer.
+                            **(
+                                {
+                                    "speculative": True,
+                                    "chat_template_kwargs": {"enable_thinking": False},
+                                }
+                                if provider_route_enabled
+                                else {"speculative_mtp": True}
+                            ),
                         )
                         async with session_lock:
                             mtp_smoke_prompt = chat_prompt_for_request(mtp_smoke_request, engine)

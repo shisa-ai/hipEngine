@@ -1,11 +1,12 @@
 """Qwen3.5/3.8 GGUF DFlash2 speculative provider.
 
 Attachment is capability-gated on the drafter's declared geometry (hidden size,
-vocabulary, tap layers), never on names, paths or hashes. Greedy, one request:
-sampled acceptance and prompt-prefix reuse are not implemented.
+vocabulary, tap layers), never on names, paths or hashes. One request at a time;
+prompt-prefix reuse is not implemented.
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,105 @@ from hipengine.speculative.registry import (
     register_speculative_provider,
 )
 
-QWEN35_DFLASH2_EXECUTION_PATH = "qwen35_gguf_dflash2_block_greedy"
+QWEN35_DFLASH2_EXECUTION_PATH = "qwen35_gguf_dflash2_block"
+
+# Processors that can leave the raw target argmax unchanged at a given step.
+_ARGMAX_PRESERVING = frozenset({"thinking_budget", "stop_token_ids", "stop_token_sequences"})
+
+
+class TargetControl:
+    """One request's token selection and finish rule, shared with AR decoding.
+
+    Selection, constraints, forced tokens and finish details are the resident AR
+    route's own functions, so a draw here is the draw AR would make from the same
+    logits. Greedy requests read a logits row only when a processor can change
+    that row's argmax.
+    """
+
+    def __init__(self, request: GenerationRequest, prompt_ids, tokenizer) -> None:
+        from hipengine.generation import qwen35_gguf as ar
+        from hipengine.generation.sampling import SamplingMode, logprobs_requested, plan_sampler
+
+        self._ar = ar
+        self.request = ar._request_with_tokenizer_eos(request, tokenizer)
+        self.tokenizer = tokenizer
+        self.plan = plan_sampler(self.request)
+        self.output_ids: list[int] = []
+        self._logprobs = [] if logprobs_requested(request) else None
+        self._last_sample = None
+        self.state = (
+            None if self.plan.mode is SamplingMode.GREEDY_FAST
+            else ar._gguf_row_sampling_state(self.request, list(prompt_ids), row_index=0))
+        self._raw_argmax_usable = (
+            request.temperature <= 0.0 and self._logprobs is None
+            and _ARGMAX_PRESERVING.issuperset(self.plan.active_processors))
+
+    @property
+    def needs_prefill_logits(self) -> bool:
+        return self.state is not None
+
+    def _raw_argmax(self, top1: int) -> int | None:
+        """The processed argmax when it is known without logits, else ``None``."""
+        state = self.state
+        budget = state.thinking_budget
+        if budget is not None:
+            state.prepare_for_selection()
+            if state.has_forced_tokens or budget.soft_close_bias is not None:
+                return None
+            if budget.eos_suppression_active and top1 == self.request.eos_token_id:
+                return None
+        state.observe(top1)
+        return top1
+
+    def select(self, top1: int, read_logits) -> int:
+        ar, state = self._ar, self.state
+        token = int(top1)
+        self._last_sample = None
+        if state is not None:
+            raw = self._raw_argmax(token) if self._raw_argmax_usable else None
+            if raw is None:
+                sample = ar.select_token(
+                    read_logits(), self.request, state,
+                    token_text_for_id=lambda token_id: self.tokenizer.decode([int(token_id)]))
+                token = int(sample.token_id)
+                self._last_sample = sample
+                if self._logprobs is not None:
+                    self._logprobs.append(ar._gguf_token_logprob(self.tokenizer, sample))
+                if state.has_token_text_constraint:
+                    ar._gguf_queue_json_object_close_if_needed(
+                        state, self.tokenizer, ar._gguf_token_text(self.tokenizer, sample),
+                        remaining_tokens=self.request.max_tokens - len(self.output_ids) - 1)
+        self.output_ids.append(token)
+        return token
+
+    @property
+    def finished(self) -> bool:
+        return (len(self.output_ids) >= self.request.max_tokens
+                or self._ar._gguf_finished(self.output_ids, self.tokenizer, self.request))
+
+    def annotate(self, update: dict) -> dict:
+        """Attach the finish decision and per-request telemetry to one update."""
+        ar = self._ar
+        update["finish_details"] = (
+            ar._gguf_finish_details(
+                self.output_ids, self.tokenizer, self.request, self.state, sampler_plan=self.plan)
+            if update["finished"] else None)
+        if self._logprobs is not None:
+            update["token_logprobs"] = tuple(self._logprobs)
+        if update["finished"]:
+            forced_id, forced_reason, forced_left = ar._gguf_forced_token_metadata(self._last_sample)
+            update["decode_state"] = {
+                "sampler_mode": self.plan.mode.value,
+                "active_processors": self.plan.active_processors,
+                "sampler_fast_path_blockers": self.plan.fast_path_blockers,
+                "sampler_fallback_reason": self.plan.fallback_reason,
+                "stop_suffix_state": ar._gguf_stop_suffix_state(
+                    self.output_ids, self.request.stop_token_sequences),
+                "forced_token_id": forced_id, "forced_token_reason": forced_reason,
+                "forced_tokens_remaining": forced_left,
+                **ar._gguf_decode_state_from_sampling_state(self.state),
+            }
+        return update
 
 
 class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
@@ -82,9 +181,21 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             "policy": "explicit_attach",
             "streaming_compatible": True,
             "candidate_budget": self.candidate_budget,
-            "exactness_mode": "target_corrected_greedy",
+            "exactness_mode": "target_corrected",
             "execution_path": QWEN35_DFLASH2_EXECUTION_PATH,
-            "sampling": "greedy_only",
+            "processed_target_verification": True,
+            "compatibility_guard": "target_distribution_bf16_c1",
+            "sampling_algorithm": "target_draw_match_deterministic_draft",
+            "supported_sampling_fields": [
+                "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
+                "logit_bias", "repetition_penalty", "presence_penalty",
+                "frequency_penalty", "suppress_token_ids", "ignore_eos",
+                "logprobs", "top_logprobs", "stop_token_ids", "stop_token_sequences",
+                "min_tokens", "eos_token_id", "thinking_budget",
+                "forced_tokens_pending", "post_thinking_forced_tokens_pending",
+                "force_sequence_completion_token_sequences", "json_object_close_forcing",
+                "tool_call_constraint",
+            ],
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
@@ -93,17 +204,10 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         raise_if_generation_deadline_expired(request)
         if len(request.prompts) != 1:
             raise ValueError("Qwen3.5 DFlash2 serves one prompt per request")
-        if request.temperature > 0.0:
-            raise NotImplementedError(
-                "Qwen3.5 DFlash2 implements greedy (temperature=0); "
-                "sampled speculative acceptance is not implemented")
-        blockers = []
         if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
-        if blockers:
-            raise NotImplementedError("Qwen3.5 DFlash2 does not implement: " + ", ".join(blockers))
+            raise NotImplementedError("Qwen3.5 DFlash2 does not implement grammar-constrained decoding")
+        if request.resident_session_key:
+            raise NotImplementedError("Qwen3.5 DFlash2 does not implement resident session reuse")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")
@@ -121,9 +225,13 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
     def _cycle_steps(self, session, native, prompt_ids, request):
         from hipengine.speculative.dflash2_cycle import iter_dflash2_cycle
 
-        return iter_dflash2_cycle(
+        control = TargetControl(request, prompt_ids, self.target.tokenizer)
+        steps = iter_dflash2_cycle(
             session, native, prompt_ids=prompt_ids, max_new_tokens=request.max_tokens,
-            runtime=session.runtime, candidate_budget=self.candidate_budget)
+            runtime=session.runtime, candidate_budget=self.candidate_budget, control=control)
+        with contextlib.closing(steps):
+            for update in steps:
+                yield None if update is None else control.annotate(update)
 
 
 def make_qwen35_dflash2_text_provider(*, target_generator: Any, config: SpeculativeProviderConfig):
@@ -146,5 +254,6 @@ register_speculative_provider(
 __all__ = [
     "QWEN35_DFLASH2_EXECUTION_PATH",
     "Qwen35DFlash2TextProvider",
+    "TargetControl",
     "make_qwen35_dflash2_text_provider",
 ]

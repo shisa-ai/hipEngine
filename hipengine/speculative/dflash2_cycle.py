@@ -1,9 +1,16 @@
-"""DFlash2 target-corrected greedy cycle over the Qwen3.5 GGUF resident session.
+"""DFlash2 target-corrected cycle over the Qwen3.5 GGUF resident session.
 
 The drafter fills its trained block in one forward, the target verifies a prefix
 of it in one pass, and the accepted drafts plus the corrected token are
 committed. Embedding lookup, LM head, target taps and draft K/V stay on device;
-only the proposed and verified token ids cross to the host.
+only the proposed and verified token ids cross to the host, plus the target
+logits rows a ``control`` asks for.
+
+``control`` supplies the request's token selection and finish rule. Drafts are
+deterministic proposals: each verified row is selected exactly as autoregressive
+decoding would select it, and the cycle continues while that selection equals
+the draft. The emitted sequence therefore follows the target's own sampling law
+and random stream for any processors or temperature.
 """
 from __future__ import annotations
 
@@ -12,7 +19,14 @@ import time
 import numpy as np
 
 from hipengine.core.dtype import DType
-from hipengine.core.memory import copy_host_array_to_device, free, malloc
+from hipengine.core.memory import (
+    DeviceBuffer,
+    copy_device_to_host,
+    copy_host_array_to_device,
+    free,
+    host_array_ptr,
+    malloc,
+)
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_BF16,
@@ -25,7 +39,42 @@ from hipengine.runtime.qwen35_gguf_runner import DFlash2HiddenCaptureTargets
 STAGES = ("draft", "verify", "commit", "append")
 
 
-def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime) -> int:
+class RawArgmaxControl:
+    """Plain greedy selection with a length-only finish rule."""
+
+    def __init__(self, max_new_tokens: int) -> None:
+        self.max_new_tokens = int(max_new_tokens)
+        self.output_ids: list[int] = []
+
+    needs_prefill_logits = False
+
+    def select(self, top1: int, read_logits) -> int:
+        self.output_ids.append(int(top1))
+        return int(top1)
+
+    @property
+    def finished(self) -> bool:
+        return len(self.output_ids) >= self.max_new_tokens
+
+
+def _read_verify_logits(session, verified, row: int, runtime) -> np.ndarray:
+    """Read one target logits row of the block that was just verified."""
+    vocab = int(session.runner.vocab_size)
+    logits = np.empty(vocab, dtype=np.float32)
+    source = session._verify_logits_buf
+    if source is None:
+        raise RuntimeError("target verify published no logits")
+    copy_device_to_host(
+        host_array_ptr(logits), DeviceBuffer(int(source.ptr) + row * logits.nbytes, logits.nbytes),
+        logits.nbytes, runtime=runtime)
+    # The buffer is shared by every LM-head route, so prove it holds this block.
+    if logits[int(verified.token_ids[row])] != logits.max():
+        raise RuntimeError("target verify logits do not match the verified block")
+    return logits
+
+
+def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
+                       return_logits: bool = False):
     """Prefill the target and seed the drafter from the prompt's tap rows."""
     hidden_size = int(session.runner.hidden_size)
     total = len(prompt_ids)
@@ -40,14 +89,14 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime) -> int:
         targets = DFlash2HiddenCaptureTargets(
             hidden_size=hidden_size, rows=rows, buffers=buffers, start_row=start)
         probe = session.prefill(
-            prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=False)
+            prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=return_logits)
         native.reset_context()
         native.skip_to(start)
         native.append_target_taps_device(
             [buffers[layer + 1].ptr for layer in tap_layers], rows,
             np.arange(start, total, dtype=np.int32), tap_dtype="bf16")
         runtime.device_synchronize()
-        return int(probe.token_id)
+        return probe
     finally:
         for buffer in buffers.values():
             free(buffer, runtime=runtime)
@@ -112,8 +161,8 @@ def run_dflash2_cycle(*args, **kwargs) -> dict:
 
 
 def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
-                       candidate_budget=None):
-    """Yield ``None`` after prefill, then one update per verified block.
+                       candidate_budget=None, control=None):
+    """Yield ``None`` after prefill, then an update per committed group of tokens.
 
     ``candidate_budget`` truncates the verified prefix. The drafter always runs
     its trained block geometry.
@@ -123,53 +172,71 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
     n_verify = trained if candidate_budget is None else min(trained, int(candidate_budget))
     if n_verify < 1:
         raise ValueError("DFlash2 candidate budget must be positive")
-    session.reset()
-    bonus = _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime)
-    yield None  # Let the service handle cancellation after prefill.
-    output_ids: list[int] = []
-    accepted = cycles = graph_cycles = 0
+    if control is None:
+        control = RawArgmaxControl(max_new_tokens)
+    accepted = cycles = graph_cycles = logits_rows = 0
     elapsed = 0.0
     stage_s = dict.fromkeys(STAGES, 0.0)
 
     def update(finished: bool) -> dict:
+        count = len(control.output_ids)
         return {
-            "output_ids": list(output_ids), "elapsed_s": elapsed, "finished": finished,
+            "output_ids": list(control.output_ids), "elapsed_s": elapsed, "finished": finished,
             "draft_forwards": cycles, "graph_verify_cycles": graph_cycles,
             "mean_acceptance": accepted / (cycles * n_verify) if cycles else 0.0,
             "accepted_per_draft": accepted / cycles if cycles else 0.0,
-            "tokens_per_s": len(output_ids) / elapsed if elapsed else 0.0,
+            # The first token belongs to prefill, not to the timed cycles.
+            "tokens_per_s": (count - 1) / elapsed if elapsed else 0.0,
             "finish_reason": "length",
             "diagnostics": {
                 "accepted_draft_tokens": accepted,
                 "proposed_draft_tokens": cycles * n_verify,
+                "target_logits_rows_read": logits_rows,
                 **{f"{name}_s": value for name, value in stage_s.items()},
             },
         }
 
+    session.reset()
+    probe = _prefill_with_taps(
+        session, native, prompt_ids, tap_layers, runtime,
+        return_logits=control.needs_prefill_logits)
+    yield None  # Let the service handle cancellation after prefill.
+    if max_new_tokens < 1:
+        yield update(True)
+        return
+    root = control.select(
+        int(probe.token_id), lambda: np.asarray(probe.logits, dtype=np.float32).reshape(-1))
+    yield update(control.finished)
     ids_buf = malloc(int(native.block_size) * 8, runtime=runtime)
     try:
-        while len(output_ids) < max_new_tokens:
+        while not control.finished:
             marks = [time.perf_counter()]
-            drafts = _propose(session, native, ids_buf, bonus, runtime)[:n_verify]
+            drafts = _propose(session, native, ids_buf, root, runtime)[:n_verify]
             marks.append(time.perf_counter())
             start_pos = int(session.position)
             verified = verify_qwen35_gguf_native_b2_target(
-                session, [bonus] + drafts, bulk_attention_mode="native",
+                session, [root] + drafts, bulk_attention_mode="native",
                 capture_layer_output_hidden=tap_layers,
                 capture_linear_state_rows=True, defer_linear_state_commit=True,
                 fallback=True)
             graph_cycles += bool(session.last_native_spec_target_submitted)
             marks.append(time.perf_counter())
-            remaining = max_new_tokens - len(output_ids)
+
+            def read_logits():
+                nonlocal logits_rows
+                logits_rows += 1
+                return _read_verify_logits(session, verified, k, runtime)
+
+            # Row k holds the target's decision after root + drafts[:k].
             k = 0
-            while k < n_verify and k + 1 < remaining and int(verified.token_ids[k]) == drafts[k]:
+            while True:
+                root = control.select(int(verified.token_ids[k]), read_logits)
+                if control.finished or k >= n_verify or root != drafts[k]:
+                    break
                 k += 1
             session._commit_verify_linear_state_row(k, position=start_pos + k + 1)
             marks.append(time.perf_counter())
-            output_ids += [bonus] + drafts[:k]
-            bonus = int(verified.token_ids[k])
-            finished = len(output_ids) >= max_new_tokens
-            if not finished:
+            if not control.finished:
                 _append_verified_taps(native, verified, tap_layers, k + 1, runtime)
             marks.append(time.perf_counter())
             for name, begin, end in zip(STAGES, marks, marks[1:]):
@@ -177,8 +244,6 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             elapsed += marks[-1] - marks[0]
             accepted += k
             cycles += 1
-            if not finished:
-                yield update(False)
-        yield update(True)
+            yield update(control.finished)
     finally:
         free(ids_buf, runtime=runtime)

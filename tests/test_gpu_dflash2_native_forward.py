@@ -422,3 +422,33 @@ def test_device_tap_append_matches_host_projection(_runtime, tap_dtype):
         native.close()
         for buffer in buffers:
             free(buffer, runtime=_runtime)
+
+
+def test_grown_context_matches_a_drafter_built_at_that_size(_runtime, monkeypatch):
+    from hipengine.speculative.dflash2_native import DFlash2NativeDrafter, _to_bf16_bits, _from_bf16_bits
+
+    monkeypatch.setattr(DFlash2NativeDrafter, "_APPEND_CHUNK", 8)
+    rng = np.random.default_rng(6060)
+    config, weights = _make_small_config(), _make_small_weights(rng)
+    projected = _to_bf16_bits(rng.standard_normal((8, 256), dtype=np.float32) * 0.02)
+    noise = _to_bf16_bits(rng.standard_normal((4, 256), dtype=np.float32) * 0.02)
+
+    def draft(native):
+        native.reset_context()
+        native.skip_to(300)
+        native.append_projected_rows(projected, np.arange(300, 308, dtype=np.int32))
+        ptr = native.forward(noise, np.arange(312, dtype=np.int64))
+        native.runtime.device_synchronize()
+        return _from_bf16_bits(native._d2h(ptr, (3, 256), np.uint16))
+
+    with DFlash2NativeDrafter(config, weights, max_context_len=400) as built:
+        expected = draft(built)
+    with DFlash2NativeDrafter(config, weights, max_context_len=160) as grown:
+        with pytest.raises(ValueError):
+            draft(grown)
+        owned = len(grown._bufs)
+        assert grown.grow_context(400) and grown.max_context_len == 400
+        assert len(grown._bufs) == owned
+        assert np.array_equal(draft(grown), expected)
+    with DFlash2NativeDrafter(config, weights, max_context_len=20) as short:
+        assert not short.grow_context(400)  # Its K/V ring is smaller than the window needs.

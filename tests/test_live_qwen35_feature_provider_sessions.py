@@ -50,6 +50,21 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
             assert chunks[-1].generated_token_ids == ar.generated_token_ids
             assert chunks[-1].telemetry.diagnostics["target_session_reused"] is True
             assert sum(chunk.finish_details is not None for chunk in chunks) == 1
+        if method == "dflash2":
+            # Greedy control matches AR. A sampled draw can fall on a boundary that
+            # single-row and block verification round differently, so it must repeat.
+            close = tuple(llm._get_text_generator().tokenize("</think>"))
+            for temperature in (0.0, 0.7):
+                controlled = SamplingParams(
+                    temperature=temperature, top_p=0.95, seed=11, max_tokens=33, ignore_eos=True,
+                    thinking_close_token_ids=close, thinking_hard_token_cap=12)
+                route = (llm.generate_detailed if temperature == 0.0
+                         else llm.generate_speculative_detailed)
+                want = route([prompt], controlled)[0]
+                got = llm.generate_speculative_detailed([prompt], controlled)[0]
+                assert got.generated_token_ids == want.generated_token_ids
+                assert got.finish_details == want.finish_details
+                assert got.finish_details.reasoning_tokens == 12 + len(close)
         # Closing the public iterator must retire its service child, even though
         # the target and draft caches remain available for subsequent requests.
         stream = llm.stream_speculative_detailed("Write a detailed story about a cat.",

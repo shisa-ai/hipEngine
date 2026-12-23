@@ -236,9 +236,8 @@ class DFlash2NativeDrafter:
                     storage[name] = _upload(name, quantize(weights[name])).ptr
         # Precomputed rotary tables (position * rotary_dim layout).
         self._rope_max = self.max_context_len + self.block_size + 2
-        cos, sin = _dflash2_rope_tables(self._rope_max, self.rope_theta, self.head_dim)
-        self.cos_table = _upload("__cos", cos).ptr
-        self.sin_table = _upload("__sin", sin).ptr
+        self._rope_bufs = self._upload_rope(self._rope_max)
+        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
 
         # Scratch buffers (block_size rows unless noted).
         hbytes = self.block_size * self.hidden_size * 2
@@ -283,6 +282,38 @@ class DFlash2NativeDrafter:
         self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
         self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
+
+    def _upload_rope(self, positions: int):
+        buffers = []
+        for table in _dflash2_rope_tables(positions, self.rope_theta, self.head_dim):
+            buffers.append(malloc(table.nbytes, runtime=self.runtime))
+            self._bufs.append(buffers[-1])
+            self._staged_h2d(buffers[-1].ptr, table)
+        return buffers
+
+    def grow_context(self, max_context_len: int) -> bool:
+        """Extend the position range in place when the window's K/V geometry allows it.
+
+        A sliding-window drafter keeps the same resident K/V for any longer
+        context; only its rotary tables cover absolute positions.
+        """
+        context = int(max_context_len)
+        if context <= self.max_context_len:
+            return True
+        chunk = self._context_chunk_size(context, self.block_size)
+        capacity = self.kv_capacity(context, self.sliding_window, chunk, self.block_size)
+        if (self.sliding_window <= 0 or chunk != self._context_chunk
+                or capacity != self._kv_capacity):
+            return False
+        self.runtime.device_synchronize()
+        old, rope_max = self._rope_bufs, context + self.block_size + 2
+        self._rope_bufs = self._upload_rope(rope_max)
+        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
+        self._rope_max, self.max_context_len = rope_max, context
+        for buffer in old:
+            self._bufs.remove(buffer)
+            free(buffer, runtime=self.runtime)
+        return True
 
     def close(self) -> None:
         if getattr(self, '_loom_draft', None):
