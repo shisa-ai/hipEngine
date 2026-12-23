@@ -1127,15 +1127,18 @@ def test_coalesced_streams_require_realized_admission(monkeypatch, explicit, rea
                 await asyncio.sleep(0)
             paired.set()
             results = await asyncio.gather(*tasks)
-        assert fake.plan_calls[-1]['realized_group_rows'] == 2
-        assert not fake.mtp_calls
+        assert 2 in [call['realized_group_rows'] for call in fake.plan_calls]
         if explicit:
+            # The pair is refused, never run on a singleton plan; each runs alone.
             assert not fake.calls
+            assert [len(prompts) for prompts, _ in fake.mtp_calls] == [1, 1]
             for frames in results:
-                error = next(frame['error'] for frame in frames if 'error' in frame)
-                assert error['code'] == 'unsupported_feature'
-                assert reason in error['message']
+                assert not any('error' in frame for frame in frames)
+                done = next(c for frame in frames for c in frame.get('choices', []) if c.get('finish_reason'))
+                assert done['hipengine']['generation_shape']['route_decision']['realized_group_rows'] == 1
         else:
+            assert not fake.mtp_calls
+            assert fake.plan_calls[-1]['realized_group_rows'] == 2
             assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
             for frames in results:
                 done = next(c for frame in frames for c in frame.get('choices', []) if c.get('finish_reason'))

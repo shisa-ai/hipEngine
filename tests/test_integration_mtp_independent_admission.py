@@ -141,3 +141,46 @@ def test_requests_that_cannot_speculate_batch_across_prompt_lengths(independent)
         reported = shape["route_decision"]
         assert reported["requested_route"] == "speculative_mtp"
         assert reported["k0_class"] == "pure_k0" and reported["request_mode"] == "automatic"
+
+
+@pytest.mark.parametrize("requests,widest,calls", [
+    (2, 1, [1, 1]), (3, 2, [1, 2]), (4, 2, [2, 2]), (4, 4, [4]), (2, 0, []),
+])
+def test_a_width_refusal_splits_the_group_instead_of_failing_it(requests, widest, calls):
+    """Being queued together must not refuse a request that can run alone."""
+
+    class Engine(SpeculativeMTPFakeLLM):
+        def resolve_speculative_mtp_serving_plan(self, **key):
+            admitted = key["realized_group_rows"] <= widest
+            return {
+                "plan_fingerprint": "p", "key": key, "admitted": admitted,
+                "selected_candidate_count": 3 if admitted else 0,
+                "reason": "qualified" if admitted else "group_too_wide",
+            }
+
+    async def run():
+        engine = Engine()
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: engine, batch_window_seconds=0.01, max_active_requests=4,
+        )
+        decision = {"plan_fingerprint": "p", "admitted": True, "request_mode": "explicit",
+                    "key": {"realized_group_rows": 1}, "selected_candidate_count": 3}
+        results = await asyncio.wait_for(asyncio.gather(*(
+            batcher.submit((f"p{i}",), SamplingParams(max_tokens=2), route="speculative_mtp",
+                           route_decision=decision, detailed=True, include_batch_metadata=True)
+            for i in range(requests)
+        ), return_exceptions=True), 5)
+        assert batcher.active_requests() == 0 and batcher.queue_depth() == 0
+        await batcher.shutdown(grace_seconds=1)
+        return engine, results
+
+    engine, results = asyncio.run(run())
+    assert [len(prompts) for prompts, _ in engine.mtp_calls] == calls
+    assert not engine.calls  # Explicit speculation never becomes ordinary decoding.
+    for i, result in enumerate(results):
+        if not widest:
+            assert result.status_code == 501 and "group_too_wide" in str(result)
+            continue
+        assert result.outputs[0].text == f"mtp:p{i}"
+        shape = result.generation_shape
+        assert shape["route_decision"]["realized_group_rows"] == shape["queue_group"]["request_count"]

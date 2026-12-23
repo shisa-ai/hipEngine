@@ -3472,15 +3472,29 @@ class _GenerationBatcher:
             planned = group[0].dispatch
             receipt = group[0].mtp_dispatch
             group_sampling = self._sampling_for_group(group)
-            dispatch = _realized_group_dispatch(
-                planned,
-                request_plan=receipt.stream_plan if receipt is not None else None,
-                coalesced=len(group) > 1,
-                breaker=self._mtp_circuit_breaker,
-                engine=self._engine_factory(),
-                prompts=tuple(prompts),
-                sampling=group_sampling,
-            )
+            try:
+                dispatch = _realized_group_dispatch(
+                    planned,
+                    request_plan=receipt.stream_plan if receipt is not None else None,
+                    coalesced=len(group) > 1,
+                    breaker=self._mtp_circuit_breaker,
+                    engine=self._engine_factory(),
+                    prompts=tuple(prompts),
+                    sampling=group_sampling,
+                )
+            except OpenAIHTTPError as exc:
+                if exc.status_code != 501 or len(group) == 1:
+                    raise
+                # The batcher chose this width, not the clients. Replan each
+                # half at its own width; a request refused alone still gets
+                # its 501, and explicit speculation never becomes AR.
+                middle = len(group) // 2
+                for half in (group[:middle], group[middle:]):
+                    await self._run_group(
+                        [item for item in half if not _queued_generation_cancelled(item)],
+                        manage_active=False,
+                    )
+                return
             route, route_decision = dispatch.route, dispatch.decision
             route_cap = self._route_request_cap(planned.route)
             try:

@@ -66,7 +66,7 @@ fails with `engine_unavailable` and the same reason.
 | `speculative_mtp: true` | Explicit: admitted by declaration or evidence for the loaded artifact's cell, or HTTP 501 naming the missing capability; never a silent downgrade |
 | omitted | Automatic policy: only `automatic_eligible` scopes matching the cell; otherwise AR |
 | depth (`speculative_mtp_num_tokens`) | Explicit requests may ask up to the declared/evidenced maximum; deeper is refused by name, not clamped silently |
-| width | The due group forms only within the declaration's `max_group_rows` and the backend's listed cells; a wider explicit group is refused by name (`*_group_above_offered_width` or the physical-bucket reason) |
+| width | The due group forms only within the declaration's `max_group_rows` and the backend's listed cells; a wider explicit group is refused by name (`*_group_above_offered_width` or the physical-bucket reason). When the HTTP batcher formed that group, it splits the group and replans each part, so only a request refused at its own width gets the 501 |
 | breaker/rollback open | Automatic: AR with the named reason. Explicit: HTTP 503 or an error event if streaming has started |
 
 PARO supports one resident request with greedy sampling and BF16 KV. When
