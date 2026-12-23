@@ -98,11 +98,14 @@ An external reviewer (findings R1–R17) and our own checks found more after `37
 3. **Fail on both sides of publication.** Inject failures before submission, after a device write, after token publication and during undo. Check the client's token sequence, another request, server health and the next random draw. See `tests/test_unit_uncertain_target_commit.py` and `tests/test_unit_mtp_sampled_concurrency.py`.
 4. **Exercise the second user of a resource.** Close a borrowed slot, reuse its sibling, refuse teardown during capture, then retry. Fail replacement allocation and upload separately. Verify the old buffer stays live and each allocation is freed once. See `tests/test_unit_qwen35_gguf_state_ownership.py` and `tests/test_unit_gguf_gapped_slot_local_prefill.py`.
 5. **Run every failure through every exit.** Cross each failure type with each endpoint and response mode, including failures after generation succeeds. Check the answer and the request count. See `tests/test_integration_server_failure_ownership.py`.
+6. **Run two groups at once.** Mix plain and speculative requests, and let them join, leave and be cancelled. Every single-group test passed while two groups were reading each other's packed KV slots. Give each request its own words to copy, so another request's text is unmistakable. See `tests/test_live_gguf_mixed_decode_groups.py`.
 
 ## Evidence and remaining work
 
 The [integrated audit](../../../worklog/entries/20261222T193438.658674Z-lhl-execution-decisions-integrated-audit-f3c361.md) records the passing default suite and live `hipengine serve` checks on zbook with Qwen3.8-27B Q4_K_M. All 36 serial responses matched the earlier capture on text, token IDs, finish details and recorded speculation fields. The [concurrent JSON reproducer](../../../worklog/entries/20261222T110634.552344Z-lhl-packed-mtp-constraints-5ae7df.md) went from six invalid responses to six valid ones matching serial IDs. These are different comparisons: preserving a good baseline and correcting a known failure.
 
-The short, non-interleaved timing comparison cannot establish a throughput change. The default suite was not `--suite all`. We did not establish identical output across batch schedules or explain the earlier GPU hang.
+The default suite was not `--suite all`. We did not establish identical output across batch schedules.
+
+The follow-up work settled two questions left open here. An [alternating comparison](README.md#what-it-costs) of the packed-slot fix found no throughput change on two models; it does not cover the earlier steps. A [prefill stall](../../reference/DEBUG-GFX1151-STALL.md#fast-reproduction-with-short-prompts-24-december-2026) on this host also occurs before that fix and may be the earlier GPU hang; its cause is unknown.
 
 For the next recovery change, make the commit outcome, outstanding undo and affected requests visible together. For the next KV change, look for a shared way to ask which ranges are writable. Extract those decisions when another consumer needs them; splitting files alone would leave the same assumptions in place.
