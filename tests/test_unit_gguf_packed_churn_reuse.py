@@ -351,3 +351,50 @@ def test_graph_over_the_slots_is_closed_when_another_group_takes_them(
     record("before verification")
     _verify_sync(owner, session, packed_state, start_position=256)
     assert closed == ["same group", "before verification"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        lambda session: session.step(1),
+        lambda session: session.step_async_top1(1, stream=0),
+        lambda session: session.verify_target_block((1, 2)),
+        lambda session: session.verify_target_block_serial_exact((1, 2)),
+        lambda session: session.step_rows((1,)),
+    ),
+    ids=("step", "step_async", "verify_block", "verify_serial", "step_rows"),
+)
+def test_scalar_execution_first_collects_its_deferred_packed_results(
+    monkeypatch: pytest.MonkeyPatch, call
+) -> None:
+    """A caller that forgets to flush must not decode from the older state."""
+
+    owner, session, *_ = _sync_fixture(monkeypatch)
+    session.__dict__["_packed_ws_state"] = owner._packed_workspace_state()
+    session.runner = SimpleNamespace(
+        vocab_size=8, weights=object(), hidden_size=4, __dict__={}
+    )
+    session.runtime = SimpleNamespace()
+    session.scratch.max_positions = 1024
+    session._target_scratch_owner = session.scratch
+    session.max_batch_size = 1
+    session._token_buf = session._hidden_a = session._hidden_b = session._logits_buf = object()
+
+    class Flushed(Exception):
+        pass
+
+    def flush(*, stream=0):
+        raise Flushed
+
+    session.flush_packed_decode_state = flush
+    owner._packed_slots.hold(
+        (session,), (256,), linear_current=True, deferred_layout=object()
+    )
+    with pytest.raises(Flushed):
+        call(session)
+
+    # Another group's deferred results are not this session's concern.
+    owner._packed_slots.hold(
+        (object(),), (256,), linear_current=True, deferred_layout=object()
+    )
+    session._use_own_state(stream=0)

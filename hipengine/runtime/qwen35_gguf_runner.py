@@ -21638,6 +21638,7 @@ class Qwen35GGUFResidentSession:
         environment.
         """
 
+        self._use_own_state(stream=stream)
         capture_prefill_gdn = self._capture_prefill_gdn_for_call(capture_prefill_gdn)
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -22458,6 +22459,7 @@ class Qwen35GGUFResidentSession:
 
         if stream != 0:
             raise ValueError("serial-exact target block currently supports only the default stream")
+        self._use_own_state(stream=0)
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
         rows = int(len(input_token_ids))
@@ -23111,6 +23113,7 @@ class Qwen35GGUFResidentSession:
             if token < 0 or token >= int(self.runner.vocab_size):
                 raise ValueError(f"token_id {token} outside [0, {self.runner.vocab_size})")
 
+        self._flush_packed_decode_before("scalar row execution", stream=stream)
         owner = self._target_scratch_owner
         current_positions = list(self.row_positions)
         consumed_positions = tuple(current_positions[slot] for slot in slots)
@@ -23333,6 +23336,7 @@ class Qwen35GGUFResidentSession:
 
         if position is not None and int(position) != self._position:
             raise ValueError(f"position {position} does not match session cursor {self._position}")
+        self._use_own_state(stream=0)
         runtime = self.runtime or get_hip_runtime()
         gpu_stage_timings: dict[str, float] = {}
         self.last_decode_gpu_stage_timings_ms = gpu_stage_timings
@@ -23374,6 +23378,7 @@ class Qwen35GGUFResidentSession:
 
         if position is not None and int(position) != self._position:
             raise ValueError(f"position {position} does not match session cursor {self._position}")
+        self._use_own_state(stream=stream)
         self._refresh_dms_decode_owner_marker()
         with launch_decision_session(getattr(self, "launch_decision_owner", None)), gemv_decode_session(self.use_gemv_decode), self._iq_dense_mmq_context():
             hidden_ptr = self._run_token_to_final_hidden(
@@ -28598,6 +28603,12 @@ class Qwen35GGUFResidentSession:
             return False
         self._packed_slots.forget()
         return True
+
+    def _use_own_state(self, *, stream: int) -> None:
+        """Collect packed results before a pass that works on this session's state."""
+
+        if any(held is self for held in self._packed_slots.sessions):
+            self._flush_packed_decode_before("scalar execution", stream=stream)
 
     def _flush_packed_decode_before(self, work: str, *, stream: int) -> None:
         if self._packed_slots.deferred and not self.flush_packed_decode_state(stream=stream):
