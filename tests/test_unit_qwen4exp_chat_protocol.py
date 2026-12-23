@@ -76,7 +76,7 @@ def test_malformed_xml_fails_closed(body):
 
 def test_model_hook_and_generic_json_remain_supported():
     from hipengine.chat.qwen4_exp import Qwen4ExpToolParser
-    from hipengine.server.api import _parse_chat_tool_calls_for_engine
+    from hipengine.server.tool_results import _parse_chat_tool_calls_for_engine
     engine = SimpleNamespace(chat_tool_parser=Qwen4ExpToolParser())
     xml = "<tool_call><function=lookup><parameter=key>A</parameter></function></tool_call>"
     assert _parse_chat_tool_calls_for_engine(engine,xml,tools=TOOLS).tool_calls[0].name=="lookup"
@@ -89,7 +89,7 @@ def test_model_hook_and_generic_json_remain_supported():
 
 def test_structured_json_is_not_mistaken_for_bare_tool():
     from hipengine.chat.qwen4_exp import Qwen4ExpToolParser
-    from hipengine.server.api import _parse_chat_tool_calls_for_engine
+    from hipengine.server.tool_results import _parse_chat_tool_calls_for_engine
     engine = SimpleNamespace(chat_tool_parser=Qwen4ExpToolParser())
     text = '{"name":"lookup","arguments":{"key":"A"}}'
     result = _parse_chat_tool_calls_for_engine(engine,text,tools=None)
@@ -104,8 +104,8 @@ def test_structured_json_is_not_mistaken_for_bare_tool():
 
 def test_reasoning_effort_reaches_embedded_template():
     from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
-    from hipengine.server.api import (
-        _thinking_control_from_request,_render_chat_prompt_with_model_protocol)
+    from hipengine.server.chat_prompt import _render_chat_prompt_with_model_protocol
+    from hipengine.server.thinking import _thinking_control_from_request
     from hipengine.server.schemas import ChatCompletionRequest
     request=ChatCompletionRequest(model="test",messages=[{"role":"user","content":"Hi"}],reasoning_effort="low")
     engine=SimpleNamespace(chat_template_reasoning_effort=True,
@@ -119,8 +119,8 @@ def test_reasoning_effort_reaches_embedded_template():
 
 def test_lazy_engine_loads_model_protocol_before_first_render():
     from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
-    from hipengine.server.api import (
-        _thinking_control_from_request,_render_chat_prompt_with_model_protocol)
+    from hipengine.server.chat_prompt import _render_chat_prompt_with_model_protocol
+    from hipengine.server.thinking import _thinking_control_from_request
     from hipengine.server.schemas import ChatCompletionRequest
     request=ChatCompletionRequest(model="test",messages=[{"role":"user","content":"Hi"}],tools=TOOLS)
     owner=SimpleNamespace(render_chat_prompt=lambda messages,**kwargs:

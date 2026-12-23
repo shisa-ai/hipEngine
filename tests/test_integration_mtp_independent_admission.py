@@ -6,7 +6,7 @@ import pytest
 
 from hipengine.llm import SamplingParams
 from hipengine.generation import GenerationOutput
-from hipengine.server.api import _GenerationBatcher
+from hipengine.server.batcher import _GenerationBatcher
 from hipengine.server.speculation_routing import _MTPCircuitBreaker
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
 

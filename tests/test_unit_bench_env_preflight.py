@@ -55,7 +55,7 @@ class TestServerResolvedEnvReport:
     """The server must report the values it resolved, credentials excepted."""
 
     def test_reports_only_hipengine_variables_sorted(self, monkeypatch) -> None:
-        from hipengine.server.api import _effective_hipengine_env
+        from hipengine.server.request_log import _effective_hipengine_env
 
         monkeypatch.setenv("HIPENGINE_ZZZ", "1")
         monkeypatch.setenv("HIPENGINE_AAA", "2")
@@ -71,7 +71,7 @@ class TestServerResolvedEnvReport:
         assert "OTHER_TOOL_FLAG" not in reported
 
     def test_redacts_credentials_by_exact_name(self, monkeypatch) -> None:
-        from hipengine.server.api import _effective_hipengine_env
+        from hipengine.server.request_log import _effective_hipengine_env
 
         monkeypatch.setenv("HIPENGINE_API_KEY", "sk-live-secret")
         monkeypatch.setenv("HIPENGINE_KEY", "another-secret")
@@ -87,7 +87,7 @@ class TestServerResolvedEnvReport:
     ) -> None:
         """A substring redaction rule would hide the knobs this report exists for."""
 
-        from hipengine.server.api import _effective_hipengine_env
+        from hipengine.server.request_log import _effective_hipengine_env
 
         monkeypatch.setenv(WINDOW_ENV, "8192")
         monkeypatch.setenv("HIPENGINE_MAX_CONTEXT_TOKENS", "32768")
@@ -136,7 +136,7 @@ class TestServerResolvedEnvReport:
     def test_log_fields_render_the_policy(self, monkeypatch) -> None:
         """The startup line names the policy instead of an env/resolved pair."""
 
-        from hipengine.server.api import _mtp2_context_window_log_fields
+        from hipengine.server.request_log import _mtp2_context_window_log_fields
 
         monkeypatch.setenv(WINDOW_ENV, "8192")
 

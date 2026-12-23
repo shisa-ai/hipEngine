@@ -6,7 +6,7 @@ import pytest
 from hipengine import DMSConfig, LLM
 from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 from hipengine.generation.qwen35_gguf_mtp2 import _target_verify_mode_for_context
-from hipengine.server.api import ServerConfig
+from hipengine.server.config import ServerConfig
 
 
 def test_llm_accepts_dms_and_defaults_to_single_resident_request():

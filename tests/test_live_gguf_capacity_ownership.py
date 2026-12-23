@@ -83,7 +83,8 @@ def test_public_generation_capacity_cancel_refill(hip_test_target_arch, capacity
             assert _pool_summary(runner)["workspace_lease_pages"] == capacity * 4
             assert llm.generate(["Say hello."] * capacity, sampling) == outputs
         from fastapi.testclient import TestClient
-        from hipengine.server.api import ServerConfig, create_app
+        from hipengine.server.api import create_app
+        from hipengine.server.config import ServerConfig
 
         app = create_app(ServerConfig(
             model=str(model), backend=HIP_TARGET_ARCH_BACKEND[hip_test_target_arch],

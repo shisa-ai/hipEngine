@@ -2,7 +2,11 @@
 import asyncio
 
 from hipengine.generation.registry import FinishDetails, GenerationStreamChunk, TokenLogprob
-from hipengine.server.api import _LiteralStopStream, _iterate_with_literal_stops, _literal_stop_terminal_chunk
+from hipengine.server.finish import (
+    _LiteralStopStream,
+    _iterate_with_literal_stops,
+    _literal_stop_terminal_chunk,
+)
 
 
 def collect(chunks, stop):

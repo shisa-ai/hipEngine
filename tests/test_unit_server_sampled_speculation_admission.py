@@ -5,7 +5,7 @@ import pytest
 
 from hipengine import SamplingParams
 from hipengine.server import ServerConfig
-from hipengine.server.api import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.speculation_report import (
     _speculative_mtp_capability,
     _speculative_provider_capability,

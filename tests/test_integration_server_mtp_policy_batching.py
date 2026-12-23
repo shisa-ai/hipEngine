@@ -21,7 +21,7 @@ import asyncio
 import pytest
 
 from hipengine.llm import SamplingParams
-from hipengine.server.api import _GenerationBatcher
+from hipengine.server.batcher import _GenerationBatcher
 from tests.support.server_api_fakes import SpeculativeMTPFakeLLM
 
 _BUDGET = {"thinking_close_token_ids": (7,), "thinking_hard_token_cap": 8}
@@ -40,7 +40,7 @@ def test_dispatch_uses_verifier_published_during_planning(stream, mode, greedy_o
     from fastapi.testclient import TestClient
 
     from hipengine.server import ServerConfig, create_app
-    from hipengine.server.api import _THINKING_CLOSE_MARKER
+    from hipengine.server.config import _THINKING_CLOSE_MARKER
     from tests.support.server_api_support import _sse_payloads
 
     class ColdProvider(SpeculativeMTPFakeLLM):
@@ -108,7 +108,7 @@ def test_budgeted_argmax_requires_matching_capabilities(stream, explicit, case):
     from fastapi.testclient import TestClient
 
     from hipengine.server import ServerConfig, create_app
-    from hipengine.server.api import _THINKING_CLOSE_MARKER
+    from hipengine.server.config import _THINKING_CLOSE_MARKER
 
     class BudgetVerifier(SpeculativeMTPFakeLLM):
         speculative_mtp_sampling_modes = ('greedy_fast', 'processed_argmax')

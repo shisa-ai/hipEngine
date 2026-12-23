@@ -1,0 +1,472 @@
+"""Error taxonomy, response bodies and the typed HTTP errors built from engine failures."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from copy import deepcopy
+from typing import Any
+
+from fastapi.exceptions import RequestValidationError
+
+from hipengine.generation import (
+    EngineCommandTimeout,
+    EngineServiceClosed,
+    FinishDetails,
+    GenerationAdmissionRejected,
+    GenerationExecutionFailed,
+)
+from hipengine.server.chat_validation import ChatValidationError
+from hipengine.server.config import ServerConfig
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.metrics import _ServerMetrics
+
+
+def _resident_prepare_http_error(exc: BaseException) -> "OpenAIHTTPError":
+    """Report an operator-level resident refusal with the remedy it implies."""
+
+    return OpenAIHTTPError(
+        503,
+        str(exc),
+        error_type="server_error",
+        code="resident_prepare_failed",
+        extra={"hipengine": {"guidance": _resident_prepare_guidance(exc)}},
+    )
+
+
+def _generation_admission_http_error(
+    exc: GenerationAdmissionRejected,
+    *,
+    retry_after_seconds: int,
+    error_extra: Mapping[str, Any] | None = None,
+) -> OpenAIHTTPError:
+    """Convert a bounded resource miss into the public retryable admission error."""
+
+    extra = deepcopy(dict(error_extra or {}))
+    hipengine = extra.get("hipengine")
+    if not isinstance(hipengine, dict):
+        hipengine = {}
+        extra["hipengine"] = hipengine
+    routing = hipengine.get("routing")
+    if not isinstance(routing, dict):
+        routing = {}
+        hipengine["routing"] = routing
+    routing["reason"] = "engine_busy"
+    routing["overload_source"] = "kv_pool_capacity"
+    routing["admission"] = exc.to_json_dict()
+    return OpenAIHTTPError(
+        429,
+        str(exc),
+        error_type="rate_limit_error",
+        code="engine_busy",
+        extra=extra,
+        headers={"Retry-After": str(max(1, int(retry_after_seconds)))},
+    )
+
+
+_ERROR_TAXONOMY: dict[str, dict[str, Any]] = {
+    "unsupported_parameter": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": "A request field or value is not supported by this server.",
+    },
+    "unsupported_feature": {
+        "status_code": 501,
+        "retryable": False,
+        "emitted": True,
+        "description": "The served model lacks a requested optional runtime feature.",
+    },
+    "invalid_tool_call": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "Emitted as finish_details.reason for strict tool result-validation failures; "
+            "also available as an opt-in HTTP/SSE hard error via invalid_tool_call_error_mode."
+        ),
+    },
+    "schema_violation": {
+        "status_code": 422,
+        "retryable": False,
+        "emitted": True,
+        "description": "A request, structured-output result, or strict tool result schema was violated.",
+    },
+    "invalid_continuation": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": "A continuation_id is unknown, already consumed, or incompatible with this request.",
+    },
+    "continuation_expired": {
+        "status_code": 410,
+        "retryable": False,
+        "emitted": True,
+        "description": "A continuation_id existed but expired before it was resumed.",
+    },
+    "context_overflow": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": "Prompt plus generation budget exceeds the admitted context.",
+    },
+    "deadline_exceeded": {
+        "status_code": 408,
+        "retryable": True,
+        "emitted": True,
+        "description": "The request exceeded its timeout_ms or server default deadline.",
+    },
+    "cancelled": {
+        "status_code": 499,
+        "retryable": True,
+        "emitted": True,
+        "description": "The client disconnected or the queued request was cancelled.",
+    },
+    "engine_busy": {
+        "status_code": 429,
+        "retryable": True,
+        "emitted": True,
+        "description": "The server admission queue or chat-session cap is full.",
+    },
+    "engine_unavailable": {
+        "status_code": 503,
+        "retryable": True,
+        "emitted": True,
+        "description": (
+            "The resident engine service is closed, unhealthy, or unresponsive "
+            "and cannot accept work. The message names the fatal cause the "
+            "service recorded, or - for an engine command that outlived its "
+            "liveness budget - the method, the budget, and the activity that "
+            "held the driver thread. Restart the server to restore serving."
+        ),
+    },
+    "internal_error": {
+        "status_code": 500,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "An unexpected server fault escaped request handling. The payload "
+            "still carries a message and a code, so a client never receives a "
+            "bodyless or non-JSON 500."
+        ),
+    },
+    "execution_failed": {
+        "status_code": 500,
+        "retryable": True,
+        "emitted": True,
+        "description": (
+            "The request's own execution step failed before its result could be "
+            "applied. The engine kept serving other requests; retrying the "
+            "request is safe. error.hipengine.execution names the phase, the "
+            "affected rows, and whether the failed step may have mutated device "
+            "state."
+        ),
+    },
+    "model_unavailable": {
+        "status_code": 404,
+        "retryable": False,
+        "emitted": True,
+        "description": "The requested model is not served by this process.",
+    },
+    "routing_failed": {
+        "status_code": 502,
+        "retryable": True,
+        "emitted": False,
+        "description": "Reserved for future multi-model or multi-worker routing failures.",
+    },
+}
+_ERROR_CODE_ALIASES = {
+    "context_length_exceeded": "context_overflow",
+    "invalid_request": "schema_violation",
+    "model_not_found": "model_unavailable",
+    "unsupported_content_type": "unsupported_parameter",
+    "validation_error": "schema_violation",
+}
+
+
+def _canonical_error_code(code: str | None) -> str | None:
+    if code is None:
+        return None
+    return _ERROR_CODE_ALIASES.get(str(code), str(code))
+
+
+def _error_taxonomy_manifest() -> dict[str, Any]:
+    return {
+        "schema": "hipengine.error_taxonomy.v1",
+        "codes": [
+            {"code": code, **dict(metadata)}
+            for code, metadata in sorted(_ERROR_TAXONOMY.items())
+        ],
+        "aliases": [
+            {"legacy_code": legacy, "code": canonical}
+            for legacy, canonical in sorted(_ERROR_CODE_ALIASES.items())
+        ],
+    }
+
+
+def _error_extension(status_code: int, code: str | None) -> dict[str, Any] | None:
+    canonical = _canonical_error_code(code)
+    if canonical is None:
+        return None
+    payload: dict[str, Any] = {
+        "code": canonical,
+        "status_code": int(status_code),
+    }
+    legacy = None if code is None else str(code)
+    if legacy and legacy != canonical:
+        payload["legacy_code"] = legacy
+    metadata = _ERROR_TAXONOMY.get(canonical)
+    if metadata is not None:
+        payload["retryable"] = bool(metadata["retryable"])
+    return payload
+
+
+def _error_payload(
+    *,
+    message: str,
+    error_type: str,
+    code: str | None,
+    param: str | None,
+    status_code: int,
+    finish_details: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "message": message,
+        "type": error_type,
+        "param": param,
+        "code": code,
+    }
+    extension = _error_extension(status_code, code)
+    if extension is not None:
+        payload["hipengine"] = extension
+    if finish_details is not None:
+        payload["finish_details"] = dict(finish_details)
+    if extra is not None:
+        extra_payload = dict(extra)
+        extra_hipengine = extra_payload.pop("hipengine", None)
+        if isinstance(extra_hipengine, Mapping):
+            existing = payload.get("hipengine")
+            if isinstance(existing, Mapping):
+                payload["hipengine"] = {**dict(existing), **dict(extra_hipengine)}
+            else:
+                payload["hipengine"] = dict(extra_hipengine)
+        payload.update(extra_payload)
+    return payload
+
+
+def _resident_prepare_guidance(exc: BaseException) -> str:
+    """Name the remedy the failure actually has.
+
+    ``resident_prepare`` covers both capacity failures and configuration
+    failures. A width bound above the qualified maximum is not helped by a
+    smaller context or a different KV storage, so the allocation hint is only
+    offered for an allocation error; anything else points at the setting the
+    server logs already name.
+    """
+
+    if isinstance(exc, MemoryError):
+        return "Try a lower --max-context-tokens or --kv-storage int8_per_token_head."
+    message = str(exc).lower()
+    if any(marker in message for marker in ("out of memory", "out_of_memory", "oom")):
+        return "Try a lower --max-context-tokens or --kv-storage int8_per_token_head."
+    # An allocation message states a quantity and a memory context. Requiring
+    # both keeps an unrelated "requires ..." sentence from borrowing the hint.
+    states_a_quantity = any(
+        marker in message for marker in ("needs", "requires", "insufficient", "available")
+    )
+    names_memory = any(
+        marker in message for marker in ("bytes", "gib", "mib", "gb", "mb", "memory")
+    )
+    if states_a_quantity and names_memory:
+        return "Try a lower --max-context-tokens or --kv-storage int8_per_token_head."
+    if "resident capacity" in message and "max_sequence_length" in message:
+        # The engine refuses a slot count at this context, not a memory size.
+        # Lowering context and lowering slots are different fixes; say both.
+        return (
+            "Lower --max-active-requests to the resident slot bound, or lower "
+            "--max-context-tokens to the width the qualified slot count covers."
+        )
+    return (
+        "Fix the reported configuration error; the server logs name the exact "
+        "setting that was refused."
+    )
+
+
+def _routing_response_metadata(
+    config: ServerConfig,
+    *,
+    requested_model: str | None,
+    engine: Any | None,
+) -> dict[str, Any]:
+    return {
+        "requested_model": requested_model or config.model_id,
+        "served_model": config.model_id,
+        "fallback_used": False,
+        "policy": "single_model_exact",
+        "loaded_model_count": 0 if engine is None else 1,
+        "multiple_models": False,
+    }
+
+
+def _routing_failure_metadata(
+    config: ServerConfig,
+    *,
+    requested_model: str | None,
+    reason: str,
+    engine: Any | None = None,
+) -> dict[str, Any]:
+    return {
+        **_routing_response_metadata(
+            config,
+            requested_model=requested_model,
+            engine=engine,
+        ),
+        "served_model": None,
+        "configured_model": config.model_id,
+        "matched": False,
+        "reason": str(reason),
+    }
+
+
+def _routing_rejection_metadata(
+    config: ServerConfig,
+    *,
+    requested_model: str | None,
+    reason: str,
+    engine: Any | None,
+    details: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        **_routing_response_metadata(
+            config,
+            requested_model=requested_model,
+            engine=engine,
+        ),
+        "matched": True,
+        "reason": str(reason),
+    }
+    if details is not None:
+        payload.update(dict(details))
+    return payload
+
+
+def _record_openai_error(metrics: _ServerMetrics, exc: OpenAIHTTPError) -> None:
+    if exc.code == "engine_busy":
+        metrics.record_rejected()
+    elif exc.code == "cancelled":
+        metrics.record_cancelled()
+    else:
+        metrics.record_failure()
+
+
+def _chat_validation_http_error(exc: ChatValidationError) -> OpenAIHTTPError:
+    return OpenAIHTTPError(
+        exc.status_code,
+        exc.message,
+        code=exc.code,
+        param=exc.param,
+    )
+
+
+def _deadline_finish_details() -> dict[str, Any]:
+    return FinishDetails(reason="deadline_exceeded", deadline_exceeded=True).to_json_dict()
+
+
+def _cancelled_finish_details() -> dict[str, Any]:
+    return FinishDetails(reason="cancelled", cancelled=True).to_json_dict()
+
+
+def _deadline_exceeded_error(finish_details: FinishDetails | Mapping[str, Any] | None = None) -> OpenAIHTTPError:
+    if isinstance(finish_details, FinishDetails):
+        details = finish_details.to_json_dict()
+    elif finish_details is not None:
+        details = dict(finish_details)
+    else:
+        details = _deadline_finish_details()
+    return OpenAIHTTPError(
+        408,
+        "request deadline exceeded",
+        error_type="timeout_error",
+        code="deadline_exceeded",
+        param="timeout_ms",
+        finish_details=details,
+    )
+
+
+def _engine_unavailable_error(
+    exc: EngineServiceClosed | EngineCommandTimeout,
+) -> OpenAIHTTPError:
+    """Report a closed or unresponsive service as an availability failure.
+
+    A closed or unhealthy engine service cannot accept work for any request, so
+    this is not the request's fault: the client can retry once the service is
+    healthy again. The message names the fatal cause the service recorded.
+    """
+
+    return OpenAIHTTPError(
+        503,
+        str(exc),
+        error_type="server_error",
+        code="engine_unavailable",
+    )
+
+
+def _execution_failed_error(exc: GenerationExecutionFailed) -> OpenAIHTTPError:
+    """Report one contained execution failure without blaming the whole server.
+
+    The engine service contains a request's own step failure and keeps
+    serving, so this is a request-scoped failure the client can retry. The
+    contained scope is the runner's, and its mutation class says how much of
+    the step could have reached device state. A fatal
+    failure never reaches a client this way: it closes the service and every
+    request on it reports that separately.
+    """
+
+    return OpenAIHTTPError(
+        500,
+        str(exc),
+        error_type="server_error",
+        code="execution_failed",
+        extra={"hipengine": {"execution": exc.to_json_dict()}},
+    )
+
+
+def _request_cancelled_error(finish_details: FinishDetails | Mapping[str, Any] | None = None) -> OpenAIHTTPError:
+    if isinstance(finish_details, FinishDetails):
+        details = finish_details.to_json_dict()
+    elif finish_details is not None:
+        details = dict(finish_details)
+    else:
+        details = _cancelled_finish_details()
+    return OpenAIHTTPError(
+        499,
+        "request cancelled",
+        error_type="cancelled_error",
+        code="cancelled",
+        finish_details=details,
+    )
+
+
+def _format_validation_error(exc: RequestValidationError) -> str:
+    errors = exc.errors()
+    if not errors:
+        return "invalid request"
+    first = errors[0]
+    loc = _validation_error_location(first.get("loc", ()))
+    msg = str(first.get("msg", "invalid value"))
+    return f"{loc}: {msg}" if loc else msg
+
+
+def _validation_error_param(exc: RequestValidationError) -> str | None:
+    for error in exc.errors():
+        loc = _validation_error_location(error.get("loc", ()))
+        if loc:
+            return loc
+    return None
+
+
+def _validation_error_location(value: Any) -> str | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    parts = [str(item) for item in value if item != "body"]
+    return ".".join(parts) or None

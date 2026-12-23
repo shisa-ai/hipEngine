@@ -24,7 +24,8 @@ pytestmark = pytest.mark.skipif(not _available(), reason="requires ROCm, GGUF mo
 
 def test_http_dms_int8_native_mtp_and_following_ar_request():
     from fastapi.testclient import TestClient
-    from hipengine.server.api import ServerConfig, create_app
+    from hipengine.server.api import create_app
+    from hipengine.server.config import ServerConfig
 
     app = create_app(ServerConfig(
         model=str(_MODEL), backend="hip_gfx1151", execution_profile="production",

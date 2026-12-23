@@ -9,14 +9,14 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hipengine.generation import (
     GenerationOutput,
     SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS,
     SPECULATIVE_MTP_INCOMPATIBLE_FIELDS,
 )
+from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
     _engine_speculative_capabilities,
     _engine_speculative_mtp_serving_capability,
@@ -44,11 +44,7 @@ from hipengine.server.speculation_routing import (
 from hipengine.speculative.accounting import span_accounting
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 
-if TYPE_CHECKING:
-    from hipengine.server.api import ServerConfig
 
-
-_SPECULATIVE_MTP_SERVING_MODES = ("off", "opt_in", "auto", "enabled")
 
 _SPECULATIVE_MTP_AUTO_EVIDENCE = (
     "benchmarks/results/2026-08-26-gfx1151-specdec2-perf-p9-fixed-policy.json"

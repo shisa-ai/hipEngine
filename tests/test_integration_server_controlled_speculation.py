@@ -167,7 +167,7 @@ def test_text_stop_not_matching_standalone_tokenization_never_leaks(monkeypatch,
 
 def test_queue_does_not_coalesce_hard_and_hint_policies():
     from hipengine import SamplingParams
-    from hipengine.server.api import _GenerationBatcher, _QueuedGeneration
+    from hipengine.server.batcher import _GenerationBatcher, _QueuedGeneration
     batcher = _GenerationBatcher(engine_factory=lambda: None, batch_window_seconds=0)
     hard = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', thinking_policy='hard')
     hint = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', thinking_policy='hint')
@@ -176,7 +176,7 @@ def test_queue_does_not_coalesce_hard_and_hint_policies():
 
 @pytest.mark.parametrize('text', ['', 'Calling tools now.'])
 def test_buffered_tool_logprobs_publish_once_across_calls_and_fragments(text):
-    from hipengine.server.api import _chat_stream_parsed
+    from hipengine.server.sse import _chat_stream_parsed
     from hipengine.server.chat_output import _ParsedChatOutput, _ParsedToolCall
     logs = {'content': [{'token': '<tool_call>', 'bytes': list(b'<tool_call>'), 'logprob': 0.0}]}
     calls = tuple(_ParsedToolCall(f'call_{i}', 'ping', json.dumps({'data': 'x' * 3000})) for i in range(2))

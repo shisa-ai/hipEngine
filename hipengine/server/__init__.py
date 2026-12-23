@@ -7,14 +7,14 @@ The public exports are lazy PEP 562 attributes. Importing
 ``hipengine.server.schemas`` therefore stays a schema-only import: it does not
 pull in the FastAPI application, the generation engine, or model/runtime
 modules. The first access to ``ServerConfig``, ``create_app``, or
-``render_chat_prompt`` imports ``hipengine.server.api`` and caches the resolved
+``render_chat_prompt`` imports the module that owns it and caches the resolved
 object in package globals, so identity across repeat accesses is preserved.
 """
 
 _LAZY_EXPORT_MODULES = {
-    "ServerConfig": "hipengine.server.api",
+    "ServerConfig": "hipengine.server.config",
     "create_app": "hipengine.server.api",
-    "render_chat_prompt": "hipengine.server.api",
+    "render_chat_prompt": "hipengine.server.chat_prompt",
 }
 
 __all__ = ["ServerConfig", "create_app", "render_chat_prompt"]

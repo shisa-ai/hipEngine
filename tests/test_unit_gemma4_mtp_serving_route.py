@@ -31,7 +31,7 @@ from hipengine.generation import GenerationOutput, GenerationStreamChunk
 from hipengine.generation.engine_loop import SubmitPollTextGenerator
 from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 from hipengine.models.gemma4 import Gemma4GGUFModel
-from hipengine.server.api import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,

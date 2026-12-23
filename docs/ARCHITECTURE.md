@@ -83,8 +83,8 @@ callers rather than inferring ownership from the filename.
 
 | Subsystem | Owns | Must delegate | Start here |
 | --- | --- | --- | --- |
-| Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py`, `hipengine/server/schemas.py`; [API](API.md) |
-| Speculative routing | Request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`api.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
+| Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py` (routes), `hipengine/server/admission.py`, `hipengine/server/schemas.py`; [API](API.md) |
+| Speculative routing | Request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`batcher.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
 | Speculative failure outcome | Whether a failed cycle may continue autoregressively, and which requests are lost | Undoing the cycle and rebuilding the target (adapter), proving the device is quiet (runner), retiring requests (engine loop) | `hipengine/generation/speculative_failure.py`; [execution ownership](reference/EXECUTION-OWNERSHIP.md) |
 | Construction | Temporary ownership until generator, driver and service publication; setup-error cleanup | Model loading and declared capabilities | `hipengine/generation/construction.py`; [construction evidence](campaigns/MAIN-PATH-OWNERSHIP-EVIDENCE.md) |
 | Generation engine | Request identity, scheduling, cancellation, outputs and scheduler commit boundaries | Format-specific memory pricing, layer arithmetic and draft execution | `hipengine/generation/engine_service.py`, `hipengine/generation/engine_loop.py`, `hipengine/generation/batch_scheduler.py`; [Generation 2](reference/CONCURRENCY2.md) |
@@ -108,8 +108,7 @@ BF16, INT8 and DMS storage must not each introduce another request scheduler.
 `hipengine/server/schemas.py` owns the OpenAI request models and depends only on
 Pydantic and standard-library types. Importing it does not load the application,
 generation service or model runtime. `hipengine.server` lazily exports the app
-factory/configuration; `server.api` re-exports the same schema classes for existing
-callers. `hipengine/server/json_schema.py` owns pure JSON Schema subset and value
+factory/configuration; `hipengine/server/json_schema.py` owns pure JSON Schema subset and value
 validation for structured outputs and tool parameters, with standard-library
 dependencies only. `hipengine/server/chat_result_policy.py` validates tool and
 structured results over normalized policy records and pure parser output. The
@@ -123,6 +122,40 @@ the loaded engine what it supports, `hipengine/server/speculation_routing.py`
 decides what one request does, `hipengine/server/mtp_accounting.py` reads what it
 drafted, and `hipengine/server/speculation_report.py` tells the client. None of
 them imports the application at runtime.
+
+`hipengine/server/api.py` holds `create_app` and nothing else. The other server
+modules are layered below it without import cycles, and each name is imported
+from the module that defines it
+([`tests/test_unit_server_pure_owner_consumers.py`](../tests/test_unit_server_pure_owner_consumers.py)).
+To find an owner:
+
+| Question | Module in `hipengine/server/` |
+| --- | --- |
+| Is the request valid and admitted? | `admission.py`, `structured_requests.py`, `continuations.py`, `request_vocabulary.py` |
+| What does the model see? | `chat_prompt.py`, `thinking.py`, `prompt_tokens.py` |
+| How is it sampled and stopped? | `request_sampling.py`, `finish.py` |
+| When does it run, and how does it end early? | `batcher.py`, `request_control.py`, `engine_calls.py` |
+| What does the client get back? | `sse.py`, `tool_results.py`, `logprob_payloads.py`, `usage.py`, `error_payloads.py` |
+| What does the server report about itself? | `capability_report.py`, `metrics_collection.py`, `startup.py`, `request_log.py`, `replay.py`, `diagnostics.py` |
+
+## Tracing a change
+
+`python3 scripts/code_graph.py` reads the source and answers what a change can
+reach. Most defects found while separating execution decisions were not import
+problems: a fact was missing from the object that crossed a boundary, or one
+decision was made in several places. Start with the data.
+
+| Question | Command |
+| --- | --- |
+| Which objects are rebuilt by hand and can lose a field? Which `getattr` probes can only return their default? | `contracts [PREFIX]` |
+| Who writes and reads this payload key? | `key static_intent_allowed` |
+| Who writes and reads this attribute, class or closure state? | `state retire_ids`, `state _GenerationBatcher`, `state create_app` |
+| Who uses this definition? | `symbol ServerConfig` |
+| What does this module depend on, and why? | `module server/batcher.py`, `path server.api kvcache` |
+| What should be cleaned up next? | `hotspots [PREFIX]` |
+
+`contracts` lists places to check, not defects: a copy may set the field
+afterwards, or the route may refuse it.
 
 | Lifetime | Typical resources | Release/transfer boundary |
 | --- | --- | --- |

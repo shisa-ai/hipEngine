@@ -3,10 +3,10 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from hipengine.server.api import (
-    OpenAIHTTPError, ServerConfig,
-    _thinking_budget_sampling_kwargs, create_app,
-)
+from hipengine.server.api import create_app
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.config import ServerConfig
+from hipengine.server.request_sampling import _thinking_budget_sampling_kwargs
 from hipengine.server.schemas import ChatCompletionRequest
 from tests.support.server_api_fakes import FakeLLM
 

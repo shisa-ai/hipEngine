@@ -445,7 +445,7 @@ def test_package_import_of_schemas_stays_schema_only() -> None:
     assert result.stdout.strip() == "SCHEMA_PACKAGE_IMPORT_OK"
 
 
-def test_lazy_server_exports_resolve_to_api_owned_objects() -> None:
+def test_lazy_server_exports_resolve_to_their_owners() -> None:
     probe = (
         "import sys\n"
         "import hipengine.server as server\n"
@@ -454,7 +454,8 @@ def test_lazy_server_exports_resolve_to_api_owned_objects() -> None:
         "import hipengine.server.api as api\n"
         "assert ServerConfig is api.ServerConfig\n"
         "assert create_app is api.create_app\n"
-        "assert render_chat_prompt is api.render_chat_prompt\n"
+        "import hipengine.server.chat_prompt as chat_prompt\n"
+        "assert render_chat_prompt is chat_prompt.render_chat_prompt\n"
         "assert server.ServerConfig is ServerConfig\n"
         "from hipengine.server import ServerConfig as again\n"
         "assert again is ServerConfig\n"

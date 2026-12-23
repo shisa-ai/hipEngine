@@ -11,10 +11,10 @@ from hipengine.execution_profiles import EXECUTION_PROFILE_ENV, ExecutionProfile
 from hipengine.kvcache import (
     PREFIX_CACHE_CHOICES,
     PREFIX_CACHE_DEFAULT,
-    resolve_prefix_cache_mode,
 )
 from hipengine.kvcache.dms_config import DMSConfig
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 from hipengine.server.log_style import COLOR_MODES, build_log_config
 from hipengine.server.ready_file import clear_ready_file, publish_ready_file
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env

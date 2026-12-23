@@ -26,11 +26,11 @@ from __future__ import annotations
 import pytest
 
 from hipengine.generation.engine_loop import GenerationAdmissionRejected
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    _canonical_error_code,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.error_payloads import (
     _ERROR_CODE_ALIASES,
     _ERROR_TAXONOMY,
+    _canonical_error_code,
     _error_extension,
     _error_taxonomy_manifest,
     _generation_admission_http_error,

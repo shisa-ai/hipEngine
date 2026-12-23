@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from hipengine.server import api, chat_result_policy
+from hipengine.server import chat_result_policy, structured_requests, tool_results
 from hipengine.server.chat_output import _ParsedChatOutput, _ParsedToolCall
 from hipengine.server.schemas import ChatCompletionRequest
 
@@ -103,13 +103,13 @@ def _tool_policy(request: ChatCompletionRequest) -> chat_result_policy.ToolResul
 def _install_control_trace(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     trace: list[str] = []
     for name in CONTROL_HELPERS:
-        original = getattr(api, name)
+        original = getattr(structured_requests, name)
 
         def wrapper(*args, __name=name, __original=original, **kwargs):
             trace.append(TRACE_LABELS.get(__name, __name))
             return __original(*args, **kwargs)
 
-        monkeypatch.setattr(api, name, wrapper)
+        monkeypatch.setattr(structured_requests, name, wrapper)
     return trace
 
 
@@ -132,7 +132,7 @@ def test_fixture_was_captured_from_the_pre_move_head() -> None:
 @pytest.mark.parametrize("name", sorted(FIXTURE["tool_cases"]))
 def test_tool_result_application_wrapper_matches_old_head(name: str) -> None:
     case = FIXTURE["tool_cases"][name]
-    result = api._validate_chat_tool_result(
+    result = tool_results._validate_chat_tool_result(
         _request(case["request"]),
         _parsed_from_fixture(case["parsed"]),
         case["raw_text"],
@@ -163,11 +163,11 @@ def test_structured_application_wrapper_matches_old_head(
     request = _request(case["request"])
     try:
         if case["function"] == "structured_output":
-            value = api._structured_output_failure_reason(
+            value = structured_requests._structured_output_failure_reason(
                 request, case["text"], case["finish_reason"]
             )
         else:
-            value = api._structured_length_failure_reason(
+            value = structured_requests._structured_length_failure_reason(
                 request, case["text"], case["finish_reason"]
             )
         actual = {"raised": False, "failure_reason": value}

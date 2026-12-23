@@ -1124,7 +1124,7 @@ def test_json_schema_grammar_accepts_mistral_thinking_prefix(tmp_path: Path):
 def test_server_grammar_spec_uses_mistral_tool_format(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.models.nemochonk import NEMOCHONK
-    from hipengine.server.api import _grammar_sampling_spec
+    from hipengine.server.request_sampling import _grammar_sampling_spec
     from hipengine.server.schemas import ChatCompletionRequest
 
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")

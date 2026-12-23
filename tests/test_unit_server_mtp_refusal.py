@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.server.api import OpenAIHTTPError
+from hipengine.server.errors import OpenAIHTTPError
 from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _speculative_mtp_route_for_request,

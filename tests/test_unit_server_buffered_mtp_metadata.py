@@ -4,7 +4,7 @@ import json
 import pytest
 
 from hipengine.generation import DecodeState, GenerationOutput, GenerationTelemetry
-from hipengine.server.api import (
+from hipengine.server.sse import (
     _chat_stream_scheduler_text_chunks,
     _chat_stream_scheduler_tool_call_chunks,
     _completion_stream,

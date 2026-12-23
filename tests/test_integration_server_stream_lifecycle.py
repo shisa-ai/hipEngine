@@ -144,11 +144,11 @@ async def _asgi_stream(
 def test_completion_deadline_interrupts_stream_preparation(monkeypatch) -> None:
     from functools import partial
 
-    from hipengine.server import api
+    from hipengine.server import request_control
 
     fake = BlockingPrepareFakeLLM()
     app = create_app(ServerConfig(model="fake", served_model_name="fake-model", eager_load=False), llm=fake)
-    monkeypatch.setattr(api, "_await_controlled_task_exit", partial(api._await_controlled_task_exit, timeout_s=0.05))
+    monkeypatch.setattr(request_control, "_await_controlled_task_exit", partial(request_control._await_controlled_task_exit, timeout_s=0.05))
 
     async def run():
         try:

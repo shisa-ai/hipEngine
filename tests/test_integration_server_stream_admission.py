@@ -19,7 +19,7 @@ import pytest
 from fastapi import Request
 
 from hipengine.server import ServerConfig, create_app
-from hipengine.server import api
+from hipengine.server import api, prompt_tokens, request_control, speculation_routing
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 from tests.support.server_api_fakes import FakeLLM
 from tests.support.server_api_support import _sse_payloads
@@ -139,9 +139,9 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
     followup_prompt = "followup-ok"
     entered = threading.Event()
     release = threading.Event()
-    drain = api._await_controlled_task_exit
+    drain = request_control._await_controlled_task_exit
     routed = []
-    route = api._generation_route_for_request
+    route = speculation_routing._generation_route_for_request
 
     def record_route(config, request, **kwargs):
         routed.append(str(request))
@@ -154,7 +154,7 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
 
     monkeypatch.setattr(api, "_generation_route_for_request", record_route)
     monkeypatch.setattr(
-        api, "_await_controlled_task_exit",
+        request_control, "_await_controlled_task_exit",
         release_holder if release_during_cleanup else partial(drain, timeout_s=0.05),
     )
 
@@ -162,7 +162,7 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
         fake.prepare_entered = entered
         fake.prepare_release = release
     else:
-        original_prepare = api._prepare_prompt_input_async
+        original_prepare = prompt_tokens._prepare_prompt_input_async
 
         async def blocked_prepare(engine, prompt, *, render_ms=0.0):
             if first_prompt in str(prompt):

@@ -407,7 +407,7 @@ def test_adapter_capability_admits_a_qualified_sampled_row() -> None:
 
 
 def _server_config(**overrides):
-    from hipengine.server.api import ServerConfig
+    from hipengine.server.config import ServerConfig
 
     values = {"model": "test-model", "speculative_mtp_serving": "auto"}
     values.update(overrides)
@@ -442,7 +442,7 @@ def test_server_route_keeps_a_sampled_request_only_with_a_sampled_row() -> None:
     table lists it for no artifact.
     """
 
-    from hipengine.server.api import OpenAIHTTPError
+    from hipengine.server.errors import OpenAIHTTPError
     from hipengine.server.speculation_routing import (
         _SPECULATIVE_MTP_AUTO_ROUTE,
         _SPECULATIVE_MTP_BATCH_ROUTE,

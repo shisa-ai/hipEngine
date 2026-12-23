@@ -20,9 +20,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hipengine import SamplingParams
 from hipengine.generation import (
@@ -38,6 +38,7 @@ from hipengine.generation import (
     supports_speculative_mtp_sampling,
     thinking_budget_active,
 )
+from hipengine.server.config import ServerConfig, _SPECULATIVE_MTP_THINKING_MODES
 from hipengine.server.engine_probes import (
     _engine_speculative_capabilities,
     _engine_supports_default_mtp,
@@ -62,11 +63,8 @@ from hipengine.speculative.registry import (
 )
 from hipengine.speculative.serving import SpeculativeMTPStaticEligibility
 
-if TYPE_CHECKING:
-    from hipengine.server.api import ServerConfig
 
 
-_SPECULATIVE_MTP_THINKING_MODES = ("auto", "hint", "hard")
 _SPECULATIVE_MTP_DEFAULT_ROUTE = "default"
 _SPECULATIVE_MTP_BATCH_ROUTE = "speculative_mtp"
 _SPECULATIVE_MTP_AUTO_ROUTE = "speculative_mtp_auto"

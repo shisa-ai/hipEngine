@@ -19,7 +19,8 @@ from hipengine.generation import (
     TokenLogprob,
 )
 from hipengine.server import ServerConfig, create_app
-from hipengine.server.api import OpenAIHTTPError, _RequestControl, _await_with_request_control
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.request_control import _RequestControl, _await_with_request_control
 
 
 TRACE_PATH = Path(__file__).resolve().parent / "fixtures" / "agentic_traces" / "golden_traces.json"

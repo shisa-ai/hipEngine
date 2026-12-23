@@ -305,12 +305,9 @@ def test_segments_with_real_qwen4_template_protect_data_tokens() -> None:
 
 
 def test_server_protocol_carries_precomputed_segment_token_ids() -> None:
-    from hipengine.server.api import (
-        _prepare_prompt_input,
-        _prompt_token_count,
-        _render_chat_prompt_with_model_protocol,
-        _thinking_control_from_request,
-    )
+    from hipengine.server.chat_prompt import _render_chat_prompt_with_model_protocol
+    from hipengine.server.prompt_tokens import _prepare_prompt_input, _prompt_token_count
+    from hipengine.server.thinking import _thinking_control_from_request
     from hipengine.server.schemas import ChatCompletionRequest
 
     tokenizer = _SpecialTokenizer({"<s>": 1_000_001, "<e>": 1_000_002})

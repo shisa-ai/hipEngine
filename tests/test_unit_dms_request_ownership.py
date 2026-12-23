@@ -146,7 +146,7 @@ def test_zero_output_never_claims_or_retires_a_compact_lease(runner):
 @pytest.mark.parametrize('entry', ['llm', 'server'])
 def test_public_dms_selectors_are_mutually_exclusive(entry):
     from hipengine import LLM
-    from hipengine.server.api import ServerConfig
+    from hipengine.server.config import ServerConfig
 
     kwargs = dict(dms=DMSConfig('typed.json'), dms_metadata_path='metadata.json',
                   prefix_cache='off', speculative_mtp_serving='off')

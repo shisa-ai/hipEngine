@@ -61,24 +61,29 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
-    _AGENTIC_REPLAY_FAILURE_REASONS,
-    _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
-    _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.batcher import (
     _GenerationBatcher,
     _QueuedBatchResult,
     _QueuedGeneration,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
+    _AGENTIC_REPLAY_FAILURE_REASONS,
+    _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
+    _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
+)
+from hipengine.server.startup import (
+    StartupFailure,
     _log_pretty_startup_summary,
+    _prepared_context_tokens,
     _startup_memory_summary,
 )
 from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
@@ -145,7 +150,7 @@ def test_unprepared_engine_logs_no_mtp_state_yet(caplog) -> None:
     values are the only content and the resolved line follows on its own.
     """
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     class UnpreparedEngine:
         """An engine whose generator - and MTP capability - is not resolved."""
@@ -171,7 +176,7 @@ def test_unprepared_engine_logs_no_mtp_state_yet(caplog) -> None:
 def test_missing_engine_logs_no_mtp_state(caplog) -> None:
     """No engine at all is not a resolved state either; lazy startup says pending."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
         logged = _log_effective_mtp_config(
@@ -264,7 +269,7 @@ def test_eager_startup_logs_one_resolved_mtp_line(caplog, monkeypatch) -> None:
 def test_resolved_engine_without_mtp_route_still_logs_off(caplog) -> None:
     """A resolved engine that has no MTP route reports off, as before."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     class ResolvedPlainEngine:
         _text_generator = object()
@@ -286,7 +291,7 @@ def test_resolved_engine_without_mtp_route_still_logs_off(caplog) -> None:
 def test_startup_warns_when_enabled_mtp_cannot_serve_its_budget(caplog) -> None:
     """An explicitly enabled route that cannot admit is reported, not silent."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     fake = SpeculativeMTPFakeLLM()
     fake.speculative_mtp_serving_capability = {
@@ -912,7 +917,7 @@ def test_ready_is_cheap_while_deferred_smoke_runs_and_ready_file_tracks_lifecycl
 def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
     """The first client request must not share decode batches with the smoke."""
 
-    from hipengine.server.api import _GenerationBatcher
+    from hipengine.server.batcher import _GenerationBatcher
 
     async def scenario() -> None:
         batcher = _GenerationBatcher(engine_factory=FakeLLM, batch_window_seconds=0.0)
@@ -944,7 +949,8 @@ def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
 
 
 def test_held_requests_count_toward_the_queue_bound() -> None:
-    from hipengine.server.api import OpenAIHTTPError, _GenerationBatcher
+    from hipengine.server.errors import OpenAIHTTPError
+    from hipengine.server.batcher import _GenerationBatcher
 
     async def scenario() -> None:
         batcher = _GenerationBatcher(
@@ -1029,7 +1035,7 @@ def test_held_request_is_refused_when_the_deferred_smoke_fails(extra: dict[str, 
 def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> None:
     """Logprob requests call the engine without the batcher and wait as well."""
 
-    from hipengine.server import api
+    from hipengine.server import api, engine_calls
 
     entered, release, called = threading.Event(), threading.Event(), threading.Event()
     smoke_finished_first: list[bool] = []
@@ -1042,7 +1048,7 @@ def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> No
             finished.set()
             return super().generate_speculative_mtp_detailed(prompts, sampling_params)
 
-    original = api._generate_detailed
+    original = engine_calls._generate_detailed
 
     async def recorded(engine, prompts, sampling):
         if sampling.logprobs:

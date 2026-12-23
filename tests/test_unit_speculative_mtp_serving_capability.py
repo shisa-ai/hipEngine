@@ -9,11 +9,8 @@ from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 from hipengine.llm import LLM
 from hipengine.models.kv_capabilities import ModelArtifactIdentity
 from hipengine.models.qwen35 import Qwen35GGUFModel, Qwen35MoeGGUFModel
-from hipengine.server.api import (
-    ServerConfig,
-    _log_pretty_startup_summary,
-    _speculation_startup_text,
-)
+from hipengine.server.config import ServerConfig
+from hipengine.server.startup import _log_pretty_startup_summary, _speculation_startup_text
 from hipengine.speculative.serving import (
     STRUCTURAL_REJECTION_AXES,
     SpeculativeMTPServingEvidence,
