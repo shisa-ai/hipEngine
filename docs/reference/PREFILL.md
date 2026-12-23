@@ -185,6 +185,11 @@ vendored through Git LFS and treated as a baseline runtime dependency,
 `PrefillConfig.attn_aotriton_min_tokens` defaults to `512`; pass `0` only for
 native-attention diagnostics.
 
+In the GGUF bulk path the threshold applies to the attended context (tokens
+already held plus the chunk), not to the chunk alone. The native kernel's cost
+grows with that context: on gfx1151 with Qwen3.8-27B, a 64-token chunk after
+5,500 held tokens takes 2,693 ms with native attention and 307 ms with AOTriton.
+
 | Workload | Native prefill tok/s | AOTriton threshold-512 prefill tok/s | Prefill delta | Native decode tok/s | AOTriton decode tok/s | Peak GiB delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 512 / 128 | 2125.642 | 2270.750 | +6.8% | 109.225 | 109.123 | +0.039 |
