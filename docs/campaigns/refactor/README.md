@@ -4,7 +4,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**24 December 2026 · Planning snapshot at `a521ab2a2`.** Finish the server request lifecycle first. Then give the Qwen resident session a separate campaign. Together they could take roughly as much work as the execution-decision campaign to date. Reassess the adapters and scheduler after those changes, when we know which responsibilities still cross boundaries.
+**24 December 2026 · Planning snapshot at `a521ab2a2`, status at `c60ef375f`.** Finish the server request lifecycle first. Then give the Qwen resident session a separate campaign. Together they could take roughly as much work as the execution-decision campaign to date. Reassess the adapters and scheduler after those changes, when we know which responsibilities still cross boundaries.
 
 The server and runtime face different versions of the same problem. A generator can finish while the HTTP response still fails. A device kernel can finish while the result still needs to be published or discarded. In each case, find the component that knows the outcome and give it responsibility for the transition.
 
@@ -17,14 +17,14 @@ Keep new plans and post-mortems for this series here. Link them above when work 
 
 ## Effort and order
 
-| Proposed campaign | Relative effort | Projected elapsed time | Main uncertainty |
+| Proposed campaign | Relative effort | Projected active time | Main uncertainty |
 | --- | ---: | ---: | --- |
-| A. Server lifecycle and orchestration | 0.20–0.35× | 6–10 h | Failures after generation and before delivery |
-| B. Qwen resident-session ownership | 0.45–0.85× | 13–25 h | Device lifetimes, replay and performance validation |
-| C. Generation and speculative adapters | 0.25–0.50× | 7–15 h | Which paths genuinely share execution semantics |
-| D. Shared engine and scheduling | 0.15–0.30× | 4–9 h | Cancellation races and publication across queues |
-| **A + B, then reassess** | **0.65–1.20×** | **19–35 h** | |
-| **A through D if all are justified** | **1.05–2.00×** | **31–59 h** | |
+| A. Server lifecycle and orchestration, remaining work | 0.15–0.30× | 2–3 h | Sharing stream completion without changing event order |
+| B. Qwen resident-session ownership | 0.45–0.85× | 5–9 h | Device lifetimes, replay and performance validation |
+| C. Generation and speculative adapters | 0.25–0.50× | 3–5 h | Which paths genuinely share execution semantics |
+| D. Shared engine and scheduling | 0.15–0.30× | 2–3 h | Cancellation races and publication across queues |
+| **A + B, then reassess** | **0.60–1.15×** | **6–12 h** | |
+| **A through D if all are justified** | **1.00–1.95×** | **10–20 h** | |
 
 **What 1× means.** On `zbook`, the branch range `b019a18a4..a521ab2a2` contained 87 commits: 50 fixes, 11 refactors, 12 tests, 11 documentation changes and 3 features by subject prefix. The net diff under `hipengine/` touched 79 files, with 19,347 lines added and 17,556 removed. The earliest and latest author timestamps were 29.4 hours apart. Reproduce with:
 
@@ -35,18 +35,26 @@ git diff --shortstat "$range" -- hipengine/
 git log --format= --name-only "$range" -- hipengine/ | sort | uniq -c | sort -rn | head
 ```
 
-The ratios are engineering estimates. The hours multiply each range by the timestamp span, rounded after summing. That span includes parallel work, review, validation and idle time. It measures neither labor nor compute cost. The projections assume comparable staffing and GPU access, no new algorithms and no change to the numerical schedules. Budget for defects uncovered during extraction; commit counts alone cannot tell us what fraction of time went into fixes. Refresh each estimate against a new baseline before starting it.
+The ratios are engineering estimates; plan by them. The hours multiply each range by 10.5 h, rounded after summing. That is the 29.4 h span without its six gaps of more than an hour between commits, which total 19.0 h. The cutoff matters: dropping gaps over 30 minutes leaves 7.8 h, and over two hours 13.5 h. Commit times cannot show unattended work inside a gap or idle time between close commits, so the hours are a rough guide, not labor or compute cost. Waiting for review, a lead decision or a free GPU comes on top. The projections assume comparable staffing and GPU access, no new algorithms and no change to the numerical schedules. Budget for defects uncovered during extraction; commit counts alone cannot tell us what fraction of time went into fixes. Refresh each estimate against a new baseline before starting it.
 
 ## A. Finish the server lifecycle
 
 At the snapshot, `server/api.py` had changed in 31 commits. Its `create_app()` still spanned 5,262 lines, including 837 for `eager_load_model()` and separate single- and multiple-choice chat stream handlers. The reason to extract them is that a change to one request outcome still reaches several handlers.
 
-1. Give one request-scoped owner the deadline, cancellation, terminal accounting and cleanup. Keep engine work counters separate from client outcomes.
-2. Separate buffered submission and result collection from response construction. Carry original intent, admission and what actually ran separately. A client asking explicitly for speculation gets that execution or a named refusal.
-3. Share completion and failure handling across native and buffered streams. Leave reasoning, tools and endpoint-specific formatting with their respective formatters.
-4. Extract model loading, smoke checks and readiness. Leave application construction responsible for wiring and registering routes and hooks.
+Already in place at `c60ef375f`:
 
-**Done when:** a failure after successful generation produces one failed request, not a success and a failure. Exercise buffered and streaming responses, single and multiple choices, cancellation, deadlines and failures before and after headers. Compare the live HTTP surface with the pinned baseline, including the route actually used.
+- `SpeculationIntent` carries what the client asked for to the engine call, separate from the route decision and the dispatch record. An explicit request runs or gets a named refusal (`41c6bb686`).
+- `error_payloads._failure_http_error` maps every typed failure to its answer (`95dbc46fd`), and every emitted code has a retry verdict (`5de9b6a8f`).
+- `_RequestOutcome` counts a request once, when its response ends (`c60ef375f`).
+
+Remaining, in order:
+
+1. Give one request-scoped owner the deadline, cancellation and cleanup as well as the outcome. Keep engine work counters separate from client outcomes.
+2. Share completion and failure handling across native and buffered streams. The four stream paths still repeat the same error event, usage and terminal code. Leave reasoning, tools and endpoint-specific formatting with their respective formatters.
+3. Separate buffered submission and result collection from response construction.
+4. Extract model loading, smoke checks and readiness. This barely depends on 1–3, so it can move at any point. Leave application construction responsible for wiring and registering routes and hooks.
+
+**Done when:** a change to how a request ends is made in one place for all response modes. A failure after successful generation must still produce one failed request and, on a stream, an error event; `tests/test_integration_server_failure_ownership.py` holds that. Exercise buffered and streaming responses, single and multiple choices, cancellation, deadlines and failures before and after headers. Compare the live HTTP surface with the pinned baseline, including the route actually used.
 
 ## B. Give resident state transitions explicit owners
 
@@ -59,6 +67,8 @@ At the snapshot, `server/api.py` had changed in 31 commits. Its `create_app()` s
 | Verification | Which state is provisional, committed or already visible? | Inject failures on both sides of acceptance and publication; check for lost or repeated tokens. |
 | Prefill | Which preparation and completion rules are common to the different schedules? | Compare cold, reused and gapped layouts, including interrupted and resumed work. |
 | Graph replay | What invalidates captured pointers before storage changes? | Grow or replace a workspace, then exercise replay and teardown. |
+
+**Before starting,** bring the branch up to date with `origin/main`. On 24 December it was 91 commits ahead of local `main`; `origin/main` had 12 commits it lacked, with no overlapping files under `hipengine/` and one conflict in `docs/README.md`. Rewriting a 37,000-line file while other work lands in it would end that. Agree with the lead who else may edit the runner during B. Record throughput, latency and memory on the pinned revision first, so that a slowdown can be told from noise.
 
 Inventory these lifetimes in parallel with A. Use one implementation owner for the session, with independent review and GPU validation. Moving methods into mixins that share the same mutable attributes would leave the original problem intact.
 
@@ -81,6 +91,8 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 ## Evidence and stopping rule
 
 Source spans above count the definition line through the last body line (`ast` on `git show a521ab2a2:hipengine/<path>`). Use `scripts/code_graph.py impact`, `fields` and `state` to choose what to inspect. A short list does not establish safety.
+
+Test the ending as well as the answer. The first version of the single-count change passed every test while still counting a request twice when formatting failed after generation, because no test failed at that point. For each owner, inject a failure on both sides of the moment it takes over.
 
 For each extraction, pin the revision, model, host and route. Reproduce defects first and land their fixes separately. Exercise `hipengine.LLM.generate()` or `hipengine serve` and check the selected route and fallback reason. Follow [Testing](../../TESTING.md), [Benchmarking](../../BENCHMARK.md) and the [production quality gate](../../EXECUTION-PROFILES.md#4-the-production-quality-gate). Require identity for explicitly exact comparisons; do not use it as the general quality criterion across arithmetic variants.
 

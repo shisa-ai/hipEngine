@@ -1,13 +1,13 @@
 ---
-status: current
+status: closed
 owns: Locality, runtime diagnostics, work order and regression readiness for refactoring execution decisions without losing production speed or quality.
 ---
 # Refactor campaign: keep changes local, keep the speed
 
 For the outcome, defect inventory and regression lessons, see the [campaign post-mortem](EXECUTION-DECISION-POSTMORTEM.md).
 
-**2026-12-22 · Campaign plan.** Start with the 1A correctness fix and baseline.
-Migration approval is separate.
+**2026-12-22 · Campaign plan, closed 2026-12-24.** Kept for its review procedure.
+Current work is in the [refactor roadmap](README.md).
 Source examples use `6008e787d` unless noted. Refresh each baseline when work
 starts, especially where the server and prefix-cache investigations overlap.
 

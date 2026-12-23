@@ -13,7 +13,7 @@ The first audit (`956d014ee`) closed too early. Review found, among other things
 | Change someone wants to make | Where to start now | What still crosses the boundary |
 | --- | --- | --- |
 | Change thinking limits or speculative admission | `hipengine/server/speculation_routing.py`: `_resolve_mtp_thinking_policy`, `_mtp_dispatch_sampling` and `_resolve_realized_generation_route` | Queueing records intent. Planning may load a provider; only dispatch knows the actual group and current availability. Share the rule, not a stale answer. |
-| Change streaming error handling | `prepare_single_stream`, `submit_single_stream` and `report_single_stream_failure` in `hipengine/server/api.py` | Chat still emits its own role event. A failure after headers must travel in the stream. |
+| Change streaming error handling | `prepare_single_stream`, `submit_single_stream` and `report_stream_failure` in `hipengine/server/api.py`; the answer itself is chosen in `_failure_http_error` in `hipengine/server/error_payloads.py` | Chat still emits its own role event. A failure after headers must travel in the stream. |
 | Move cached pages | `hipengine/kvcache/pool.py`: `backing_pages` and `contiguous_backing_page` | A direct view needs contiguous backing. A readable page is not necessarily writable. The runner still checks shared ownership before copying back. |
 | Change slot or workspace lifetime | `resident_slot_view` and `close` in `hipengine/runtime/qwen35_gguf_runner.py` | Slots borrow scratch but have their own cursors and capture leases. The batch owner must check all borrowers before teardown. |
 | Recover from a failed speculative step | [Execution ownership](../../reference/EXECUTION-OWNERSHIP.md) and `hipengine/generation/qwen35_gguf_mtp2.py` | The executor knows which rows may have changed. The scheduler knows which tokens it published. Neither fact alone proves retry is safe. |
@@ -77,12 +77,27 @@ Multi-token prediction (MTP) proposes tokens for the target model to verify. Whe
 
 **Related work outside the count.** The lead-in separated incompatible thinking budgets (`5dec49c46`). A parallel [cache-history investigation](../REASONING-CONTROLS.md#qwen36-history-dependent-output) traced Qwen3.6 output changes on cache misses to gaps selecting a different prefill executor. `a78dbe62f` addressed that selection; `d2f717bc2` recorded the evidence here. Tests for stale KV bytes, shifted and gapped prefix attention, and swapped private suffixes (`978cb1e03`, `9dbb766a7`, `a4d634058`) also protected behavior that already worked. They were not additional bugs.
 
+### Follow-up review, after the range above
+
+An external reviewer (findings R1–R17) and our own checks found more after `371dede39`. Most were not wrong decisions. The code that decided no longer had the information it needed, or several places decided the same thing.
+
+| Failure | Correction | Commit |
+| --- | --- | --- |
+| A queue group refused at its width failed every member, although fewer rows could run. | Split the group and ask for admission again at the new width. | `978b21694` |
+| Cancelling during a split could leave a request waiting for ever. A split stream could run without fresh admission (R5/R6). | Settle every member on its own terms and admit each half separately. | `fadc3a08c` |
+| Reasoning limits the client named were dropped, clamped or lost when the close token could not be tokenized (R3, R11, R12). | Enforce a named limit or refuse it by name. | `8c7134fbb`, `49d0a5e6a` |
+| `speculative: true` skipped the checks that `speculative_mtp: true` gets on native MTP models. | Read the request once into `SpeculationIntent` and carry that to the engine call. | `41c6bb686` |
+| Five places turned failures into answers and disagreed for 22 of 77 pairs of failure and endpoint. | Map typed failures in one function. | `95dbc46fd` |
+| OpenAI SDKs retried permanent failures, because only the JSON body said not to. | Send `x-should-retry`, and split codes that needed different answers. | `5de9b6a8f` |
+| A failure after generation counted a request twice, and some streams then ended without an error event. | Settle one outcome when the response ends. | `c60ef375f` |
+
 ## How to catch the next one
 
 1. **Change a fact between admission and execution.** Load the verifier late, change group width or open the breaker while queued. Check actual draft activity and each request's reason, not just HTTP success. Start with `tests/test_integration_server_batcher.py`.
 2. **Observe writes as well as answers.** Shift or split the lease, retain a publisher's page and finish one peer early. Check pointers, lengths and untouched bytes. A write of identical bytes passes a logits comparison. See `tests/test_live_qwen35_gguf_chunked_prefill.py` and `tests/test_unit_gguf_packed_verify_layout.py`.
 3. **Fail on both sides of publication.** Inject failures before submission, after a device write, after token publication and during undo. Check the client's token sequence, another request, server health and the next random draw. See `tests/test_unit_uncertain_target_commit.py` and `tests/test_unit_mtp_sampled_concurrency.py`.
 4. **Exercise the second user of a resource.** Close a borrowed slot, reuse its sibling, refuse teardown during capture, then retry. Fail replacement allocation and upload separately. Verify the old buffer stays live and each allocation is freed once. See `tests/test_unit_qwen35_gguf_state_ownership.py` and `tests/test_unit_gguf_gapped_slot_local_prefill.py`.
+5. **Run every failure through every exit.** Cross each failure type with each endpoint and response mode, including failures after generation succeeds. Check the answer and the request count. See `tests/test_integration_server_failure_ownership.py`.
 
 ## Evidence and remaining work
 
