@@ -19,7 +19,7 @@ import pytest
 from fastapi import Request
 
 from hipengine.server import ServerConfig, create_app
-from hipengine.server import api, prompt_tokens, request_control, speculation_routing
+from hipengine.server import generation_service, prompt_tokens, request_control, speculation_routing
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 from tests.support.server_api_fakes import FakeLLM
 from tests.support.server_api_support import _sse_payloads
@@ -152,7 +152,7 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
         release.set()
         await drain(task)
 
-    monkeypatch.setattr(api, "_generation_route_for_request", record_route)
+    monkeypatch.setattr(generation_service, "_generation_route_for_request", record_route)
     monkeypatch.setattr(
         request_control, "_await_controlled_task_exit",
         release_holder if release_during_cleanup else partial(drain, timeout_s=0.05),
@@ -170,7 +170,7 @@ def test_single_stream_deadline_while_waiting_for_session_lock(
                 assert await asyncio.to_thread(release.wait, 5.0)
             return await original_prepare(engine, prompt, render_ms=render_ms)
 
-        monkeypatch.setattr(api, "_prepare_prompt_input_async", blocked_prepare)
+        monkeypatch.setattr(generation_service, "_prepare_prompt_input_async", blocked_prepare)
 
     async def run() -> None:
         first_response = await _start_response(

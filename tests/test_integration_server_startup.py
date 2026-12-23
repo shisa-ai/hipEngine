@@ -1035,7 +1035,7 @@ def test_held_request_is_refused_when_the_deferred_smoke_fails(extra: dict[str, 
 def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> None:
     """Logprob requests call the engine without the batcher and wait as well."""
 
-    from hipengine.server import api, engine_calls
+    from hipengine.server import engine_calls, generation_service
 
     entered, release, called = threading.Event(), threading.Event(), threading.Event()
     smoke_finished_first: list[bool] = []
@@ -1056,7 +1056,7 @@ def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> No
             called.set()
         return await original(engine, prompts, sampling)
 
-    monkeypatch.setattr(api, "_generate_detailed", recorded)
+    monkeypatch.setattr(generation_service, "_generate_detailed", recorded)
     app = create_app(
         ServerConfig(
             model="fake-path",

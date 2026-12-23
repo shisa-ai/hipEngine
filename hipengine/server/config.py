@@ -359,5 +359,3 @@ def _chat_default_max_tokens_label(config: ServerConfig) -> str:
     return "auto" if config.chat_default_max_tokens is None else str(int(config.chat_default_max_tokens))
 
 
-def _loaded_engine(app: FastAPI) -> Any | None:
-    return getattr(app.state, "hipengine_llm", None)

@@ -11,13 +11,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
-import signal
-import sys
-import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -32,48 +28,26 @@ from starlette.concurrency import run_in_threadpool
 from hipengine import LLM, ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     FinishDetails,
-    GenerationCancellationToken,
-    GenerationCancelled,
     GenerationStreamChunk,
-    NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES,
     PromptInput,
     TokenLogprob,
 )
 from hipengine.kvcache import resolve_prefix_cache_mode
-from hipengine.runtime.memory_admission import MemoryAdmissionRefused
 from hipengine.server.admission import (
     _chat_live_many_streaming_allowed,
     _context_fit_payload,
     _engine_supports_stream_logprobs,
-    _unsupported_agentic_request_param,
     _validate_context_budget,
     _validate_generation_request,
     _validate_model,
 )
-from hipengine.server.batcher import (
-    _GeneratedBatch,
-    _GenerationBatcher,
-    _QueuedBatchResult,
-    _queue_generation_shape,
-)
 from hipengine.server.capability_report import (
-    _admission_capability,
-    _choice_telemetry_capability,
-    _decode_capability_summary,
-    _grammar_capability,
-    _known_unsupported_fields,
     _model_capability_summary,
-    _multimodal_capability,
-    _parallelism_capability,
     _probe_decode_telemetry,
-    _reasoning_controls_capability,
     _scheduler_fairness_capability,
-    _session_commit_policy_capability,
-    _session_continuation_capability,
-    _session_metadata_capability,
-    _structured_outputs_capability,
-    _tools_capability,
 )
+from hipengine.server.capability_manifest import capabilities_payload
+from hipengine.server.chat_context import ChatContext
 from hipengine.server.chat_output import (
     _ParsedChatOutput,
     _ParsedToolCall,
@@ -84,25 +58,16 @@ from hipengine.server.chat_output import (
 from hipengine.server.chat_prompt import (
     _reasoning_initially_open_for_prompt,
     _render_chat_prompt_for_request,
-    _render_prepared_chat_prompt_for_request,
 )
 from hipengine.server.chat_sessions import ChatSessionStore, SessionStateError
 from hipengine.server.config import (
     ServerConfig,
     _CONTINUATION_TTL_SECONDS,
-    _GGUF_DEFAULT_AR_MAX_ACTIVE_REQUESTS,
     _LOGGER,
-    _chat_default_max_tokens_label,
-    _env_flag,
-    _gguf_mtp_batch_route_max_active_requests,
-    _loaded_engine,
     _model_chat_protocol_target,
-    _resolved_generation_surfaces,
     _served_generation_surfaces,
     _server_execution_profile,
     _server_model_identity,
-    _server_model_uses_gguf,
-    _startup_generation_surfaces,
 )
 from hipengine.server.continuations import (
     _apply_continuation_defaults,
@@ -115,48 +80,31 @@ from hipengine.server.continuations import (
     _mark_structured_length_phase,
     _resident_chat_session_key,
     _session_cache_action,
-    _session_context_overflow_policy,
     _session_id,
     _validate_continuation_resume_request,
-    _validate_session_request,
 )
 from hipengine.server.diagnostics import (
     _ChatContextRender,
-    _chat_request_from_diagnostic,
-    _context_policy_session_prefix_payload,
-    _diagnostic_session_payload,
     _diagnostic_thinking_budget_payload,
 )
 from hipengine.server.engine_calls import (
-    _backend_generation_group_shape,
-    _backend_scheduler_token_chunks,
     _coalesce_stream_logprobs,
-    _coerce_generation_output,
     _coerce_generation_stream_chunk,
-    _generate_detailed,
     _output_from_stream_chunk,
     _row_seeds_for_request,
     _stream_chunk_from_detail,
-    _validate_logprob_details,
 )
 from hipengine.server.engine_probes import (
     _engine_speculative_mtp_serving_capability,
     _engine_supports_controlled_streaming,
-    _engine_supports_speculative_mtp,
     _engine_supports_stream_many,
     _kv_capability_provenance,
 )
 from hipengine.server.error_payloads import (
-    _deadline_exceeded_error,
     _error_payload,
-    _error_taxonomy_manifest,
-    _failure_http_error,
     _format_validation_error,
-    _generation_failure_http_error,
     _speculation_refused_http_error,
-    _record_openai_error,
     _request_cancelled_error,
-    _resident_prepare_guidance,
     _resident_prepare_http_error,
     _retry_headers,
     _routing_rejection_metadata,
@@ -164,6 +112,7 @@ from hipengine.server.error_payloads import (
     _validation_error_param,
 )
 from hipengine.server.errors import OpenAIHTTPError, SpeculationRefused
+from hipengine.server.failure_reporting import FailureReporter
 from hipengine.server.finish import (
     _LiteralStopStream,
     _apply_stop,
@@ -174,6 +123,7 @@ from hipengine.server.finish import (
     _literal_stop_terminal_chunk,
     _strict_tool_failure_finish_reason,
 )
+from hipengine.server.generation_service import GenerationService
 from hipengine.server.logprob_payloads import (
     _LiveSourceChunk,
     _chat_reasoning_stream_logprobs,
@@ -204,7 +154,7 @@ from hipengine.server.metrics_collection import (
     _service_health_accepts_requests,
     _service_health_diagnostics,
 )
-from hipengine.server.model_lifecycle import ModelBuildSpec, ModelLifecycle
+from hipengine.server.model_startup import ModelStartup
 from hipengine.server.multimodal import (
     extract_chat_media,
     media_for_engine,
@@ -215,24 +165,19 @@ from hipengine.server.multimodal import (
 )
 from hipengine.server.prompt_tokens import (
     _choice_request_id,
-    _count_tokens_for_admission,
     _count_tokens_strict,
     _detokenize_ids,
     _expand_prompts_for_n,
     _normalize_prompts,
     _prepare_prompt_input_async,
-    _prepare_prompt_inputs_async,
     _prompt_token_count,
     _reported_prompt_token_count,
     _request_completion_cap,
     _request_logprobs_enabled,
     _request_max_tokens,
     _request_n,
-    _request_top_logprobs,
     _tokenize_text,
-    _tokenizer_capability_flags,
     _tokenizer_compatibility_metadata,
-    _with_admission_prepare_ms,
 )
 from hipengine.server.readiness import (
     ReadinessConfig,
@@ -243,7 +188,6 @@ from hipengine.server.readiness import (
     build_readiness_payload,
     readiness_http_status,
 )
-from hipengine.server.ready_file import clear_ready_file, publish_ready_file
 from hipengine.server.replay import (
     _maybe_write_agentic_result_replay_artifact,
     _maybe_write_replay_artifact,
@@ -253,18 +197,11 @@ from hipengine.server.replay import (
 from hipengine.server.request_control import (
     _RequestControl,
     _await_with_request_control,
-    _deadline_detail_from_outputs,
     _iterate_with_request_control,
-    _raise_for_request_control,
     _request_control,
-    _request_outcome,
-    _RequestOutcome,
 )
 from hipengine.server.request_log import (
     _DebugPayloadMiddleware,
-    _effective_hipengine_env,
-    _generation_output_kv_request_bytes,
-    _generation_output_timing,
     _log_request_failure,
     _log_request_info,
     _log_stream_failure,
@@ -272,23 +209,6 @@ from hipengine.server.request_log import (
     _stream_timing_enabled,
     _stream_timing_summary,
     _telemetry_kv_request_bytes,
-)
-from hipengine.server.request_sampling import (
-    _grammar_sampling_spec,
-    _json_object_close_forcing_for_phase,
-    _no_tool_sampling_suppress_token_ids,
-    _reasoning_off_suppress_token_ids,
-    _request_eos_token_id,
-    _required_tool_sampling_forced_prefix,
-    _stop_tokens_from_stop,
-    _thinking_budget_sampling_kwargs,
-    _tool_call_sampling_constraint,
-    _tool_call_sequence_completion_token_sequences,
-)
-from hipengine.server.request_vocabulary import (
-    _LOGPROB_OMISSION_REASON,
-    _PROMPT_LOGPROB_OMISSION_REASON,
-    _SESSION_CONTEXT_OVERFLOW_POLICIES,
 )
 from hipengine.server.schemas import (
     ChatCompletionRequest,
@@ -301,6 +221,7 @@ from hipengine.server.schemas import (
     TokenDiagnosticRequest,
     TokenizeRequest,
 )
+from hipengine.server.resident_context import ResidentContext
 from hipengine.server.session_routes import create_session_router
 from hipengine.server.session_snapshot_routes import create_session_snapshot_router
 from hipengine.server.session_snapshots import (
@@ -314,23 +235,14 @@ from hipengine.server.songs import (
     _song_generator,
     _song_request_from_body,
 )
-from hipengine.server.speculation_intent import SpeculationIntent, _speculation_intent
+from hipengine.server.speculation_intent import _speculation_intent
 from hipengine.server.speculation_report import (
     _mtp_response_summary,
-    _speculative_mtp_capability,
-    _speculative_provider_capability,
 )
 from hipengine.server.speculation_routing import (
-    _DispatchRoute,
     _MTPCircuitBreaker,
     _MTPDispatch,
-    _SPECULATIVE_MTP_AUTO_ROUTE,
-    _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
-    _SPECULATIVE_PROVIDER_ROUTE,
-    _generation_route_for_request,
-    _prepared_stream_dispatch,
-    _resolve_realized_generation_route,
 )
 from hipengine.server.sse import (
     _attach_choice_telemetry,
@@ -355,27 +267,9 @@ from hipengine.server.sse import (
     _withheld_scheduler_tool_chunks_payload,
 )
 from hipengine.server.startup import (
-    StartupFailure,
     _ReadinessState,
-    _STARTUP_MTP_SMOKE_MAX_TOKENS,
-    _device_memory_snapshot,
-    _format_bytes,
     _kv_capacity_estimate_payload,
-    _log_effective_mtp_config,
-    _log_kv_capacity_summary,
-    _log_pending_mtp_config,
-    _log_pretty_startup_summary,
-    _log_startup_memory_summary,
-    _prepared_context_tokens,
-    _record_startup_memory_snapshot,
     _selected_device_payload,
-    _show_model_load_progress,
-    _startup_free_memory_guard,
-    _startup_max_prompt_tokens,
-    _startup_memory_summary,
-    _startup_mtp_smoke_prompt,
-    _startup_probe_width_reduction,
-    _warmup_realized_route,
 )
 from hipengine.server.stream_events import (
     StreamTimingTracker,
@@ -398,7 +292,7 @@ from hipengine.server.structured_requests import (
     _structured_output_failure_reason,
     _structured_result_validation,
 )
-from hipengine.server.thinking import _ThinkingControl, _request_thinking_control
+from hipengine.server.thinking import _ThinkingControl
 from hipengine.server.tool_results import (
     _chat_message_from_parsed,
     _invalid_tool_call_hard_error,
@@ -471,7 +365,6 @@ def create_app(
     )
     if config.debug:
         app.add_middleware(_DebugPayloadMiddleware)
-    session_lock = asyncio.Lock()
     session_store = ChatSessionStore(
         max_sessions=config.max_chat_sessions,
         continuation_ttl_seconds=_CONTINUATION_TTL_SECONDS,
@@ -482,77 +375,6 @@ def create_app(
     app.state.hipengine_chat_sessions = session_store.sessions
     app.state.hipengine_chat_session_pending = session_store.pending
 
-    def route_rejection_extra(
-        *,
-        requested_model: str | None,
-        reason: str,
-        engine: Any | None = None,
-        details: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return {
-            "hipengine": {
-                "routing": _routing_rejection_metadata(
-                    config,
-                    requested_model=requested_model,
-                    reason=reason,
-                    engine=getattr(app.state, "hipengine_llm", None) if engine is None else engine,
-                    details=details,
-                )
-            }
-        }
-
-    def request_outcome(raw_request: Request) -> _RequestOutcome:
-        return _request_outcome(raw_request, app.state.hipengine_server_metrics)
-
-    def failure_answer_kwargs(requested_model: str | None) -> dict[str, Any]:
-        return {
-            "retry_after_seconds": config.queue_retry_after_seconds,
-            "busy_extra": lambda: route_rejection_extra(
-                requested_model=requested_model,
-                reason="engine_busy",
-                details={
-                    "overload_source": "generation_queue_cap",
-                    "max_queued_requests": config.max_queued_requests,
-                },
-            ),
-        }
-
-    def failure_http_error(exc: BaseException) -> OpenAIHTTPError | None:
-        return _failure_http_error(exc, **failure_answer_kwargs(None))
-
-    def generation_failure_http_error(
-        exc: BaseException, *, requested_model: str | None, request_at_fault: bool = True,
-    ) -> OpenAIHTTPError:
-        """The answer for a generation that failed, logging one nobody typed."""
-
-        error = _generation_failure_http_error(
-            exc, request_at_fault=request_at_fault, **failure_answer_kwargs(requested_model)
-        )
-        if error.code == "generation_failed":
-            _LOGGER.error("GENERATION_FAILED: %s", type(exc).__name__, exc_info=exc)
-        return error
-
-    def session_state_http_error(exc: SessionStateError) -> OpenAIHTTPError:
-        extra = None
-        if exc.details is not None:
-            extra = route_rejection_extra(
-                requested_model=exc.requested_model,
-                reason="engine_busy",
-                details=exc.details,
-            )
-        http_exc = OpenAIHTTPError(
-            exc.status_code,
-            exc.message,
-            error_type=exc.error_type,
-            code=exc.code,
-            param=exc.param,
-            extra=extra,
-            headers=exc.headers,
-        )
-        if exc.record_rejection:
-            _record_openai_error(app.state.hipengine_server_metrics, http_exc)
-        return http_exc
-
     def snapshot_tokenizer_metadata() -> dict[str, Any]:
         return _tokenizer_compatibility_metadata(getattr(app.state, "hipengine_llm", None))
 
@@ -562,1374 +384,32 @@ def create_app(
             return None
         return _tokenizer_compatibility_metadata(engine)
 
-    async def commit_chat_session_error(
-        request: ChatCompletionRequest,
-        *,
-        request_messages: Sequence[ChatMessage | Mapping[str, Any]],
-        exc: OpenAIHTTPError,
-    ) -> None:
-        if not isinstance(exc.finish_details, Mapping):
-            return
-        requested_cache_action = _session_cache_action(request)
-        effective_cache_action = _effective_session_cache_action(
-            requested_cache_action,
-            exc.finish_details,
-        )
-        if effective_cache_action != "append_prompt_only":
-            return
-        exc.finish_details = {**dict(exc.finish_details), "cache_action": effective_cache_action}
-        await session_store.commit(
-            _session_id(request),
-            cache_action=effective_cache_action,
-            request_messages=request_messages,
-            raw_output="",
-            visible_message={"role": "assistant", "content": ""},
-        )
-
-    def chat_context_fit_payload(
-        chat_request: ChatCompletionRequest,
-        prompt: PromptInput,
-        engine: Any,
-    ) -> dict[str, Any]:
-        max_context = effective_max_context_tokens(engine)
-        max_tokens = _request_max_tokens(
-            chat_request,
-            (prompt,),
-            engine,
-            max_context,
-            chat_default_max_tokens=config.chat_default_max_tokens,
-        )
-        return _context_fit_payload(
-            prompt_tokens=_prompt_token_count(engine, prompt),
-            max_context_tokens=max_context,
-            max_tokens=max_tokens,
-        )
-
-    async def chat_context_candidate(
-        request: ChatCompletionRequest,
-        prefix_messages: Sequence[Mapping[str, Any]],
-        engine: Any,
-    ) -> tuple[ChatCompletionRequest, str, PromptInput, _ThinkingControl]:
-        render_request = request
-        if prefix_messages:
-            render_request = _chat_request_with_messages(
-                request,
-                (*prefix_messages, *request.messages),
-            )
-        # Rendering, tokenizing, and the thinking-budget context checks inside all
-        # issue engine control commands, so the whole candidate runs on a worker
-        # thread: a wait on the event loop thread would stall every other request's
-        # SSE stream for as long as the engine's driver thread is busy.
-        prompt, thinking, prepared_prompt = await asyncio.to_thread(
-            _render_prepared_chat_prompt_for_request,
-            render_request,
-            chat_default_max_tokens=config.chat_default_max_tokens,
-            engine=engine,
-            max_context_tokens=effective_max_context_tokens(engine),
-        )
-        return render_request, prompt, prepared_prompt, thinking
-
-    async def render_chat_context_for_request(
-        request: ChatCompletionRequest,
-        engine: Any,
-        *,
-        apply_context_policy: bool,
-    ) -> _ChatContextRender:
-        prefix_messages = await session_store.prefix_messages(_session_id(request))
-        render_request, prompt, prepared_prompt, thinking = (
-            await chat_context_candidate(
-                request,
-                prefix_messages,
-                engine,
-            )
-        )
-        effective_prefix = prefix_messages
-        session_payload = _diagnostic_session_payload(request, effective_prefix)
-        fit_context_extra = None if session_payload is None else {"session": session_payload}
-        reset_session = False
-        commit_base_messages = None
-        policy = _session_context_overflow_policy(request)
-        if (
-            apply_context_policy
-            and policy in {"auto_clear_transient", "new_session", "truncate_oldest_visible"}
-            and session_payload is not None
-        ):
-            dropped_message_count = 0
-            if (
-                policy != "auto_clear_transient"
-                and prefix_messages
-                and effective_max_context_tokens(engine) is not None
-            ):
-                prefixed_fit = await asyncio.to_thread(
-                    chat_context_fit_payload,
-                    render_request,
-                    prepared_prompt,
-                    engine,
-                )
-                if not prefixed_fit["fits"]:
-                    candidate_drop_counts = (
-                        (len(prefix_messages),)
-                        if policy == "new_session"
-                        else tuple(range(1, len(prefix_messages) + 1))
-                    )
-                    for drop_count in candidate_drop_counts:
-                        candidate_prefix = prefix_messages[drop_count:]
-                        try:
-                            (
-                                candidate_request,
-                                candidate_prompt,
-                                candidate_prepared_prompt,
-                                candidate_thinking,
-                            ) = await chat_context_candidate(
-                                request,
-                                candidate_prefix,
-                                engine,
-                            )
-                        except OpenAIHTTPError:
-                            continue
-                        candidate_fit = await asyncio.to_thread(
-                            chat_context_fit_payload,
-                            candidate_request,
-                            candidate_prepared_prompt,
-                            engine,
-                        )
-                        if candidate_fit["fits"]:
-                            prompt = candidate_prompt
-                            prepared_prompt = candidate_prepared_prompt
-                            thinking = candidate_thinking
-                            render_request = candidate_request
-                            effective_prefix = candidate_prefix
-                            dropped_message_count = drop_count
-                            reset_session = policy == "new_session"
-                            commit_base_messages = tuple(dict(item) for item in candidate_prefix)
-                            session_payload = _diagnostic_session_payload(request, effective_prefix)
-                            break
-            policy_extra = _context_policy_session_prefix_payload(
-                request,
-                session_id=_session_id(request),
-                clear_policy=policy,
-                dropped_message_count=dropped_message_count,
-                kept_prefix_message_count=len(effective_prefix),
-                reset=reset_session,
-            )
-            fit_context_extra = {"session": session_payload, **policy_extra}
-        return _ChatContextRender(
-            prompt=prompt,
-            render_request=render_request,
-            prefix_messages=tuple(dict(item) for item in effective_prefix),
-            prepared_prompt=prepared_prompt,
-            thinking=thinking,
-            session_payload=session_payload,
-            fit_context_extra=fit_context_extra,
-            reset_session_on_commit=reset_session,
-            commit_base_messages=commit_base_messages,
-        )
-
-    async def diagnostic_render_for_request(
-        request: TokenDiagnosticRequest,
-        engine: Any,
-        *,
-        apply_context_policy: bool = False,
-    ) -> dict[str, Any]:
-        has_text = request.text is not None
-        has_messages = request.messages is not None
-        if has_text == has_messages:
-            raise OpenAIHTTPError(
-                400,
-                "provide exactly one of text or messages",
-                code="invalid_request",
-                param="text",
-            )
-        if has_text:
-            if request.session is not None:
-                raise OpenAIHTTPError(
-                    400,
-                    "session diagnostics are only supported for chat messages",
-                    code="unsupported_parameter",
-                    param="session",
-                )
-            return {
-                "text": str(request.text),
-                "input_type": "text",
-                "chat_request": None,
-                "session": None,
-            }
-        chat_request = _chat_request_from_diagnostic(config, request)
-        _validate_session_request(chat_request)
-        unsupported_param = _unsupported_agentic_request_param(
-            chat_request,
-            engine=engine,
-        )
-        if unsupported_param is not None:
-            raise OpenAIHTTPError(
-                400,
-                f"{unsupported_param} is not supported by this server",
-                code="unsupported_parameter",
-                param=unsupported_param,
-            )
-        rendered = await render_chat_context_for_request(
-            chat_request,
-            engine,
-            apply_context_policy=apply_context_policy,
-        )
-        return {
-            "text": rendered.prompt,
-            "input_type": "chat",
-            "chat_request": rendered.render_request,
-            "session": rendered.session_payload,
-            "fit_context_extra": rendered.fit_context_extra,
-        }
-
     mtp_circuit_breaker = _MTPCircuitBreaker()
     app.state.hipengine_mtp_circuit_breaker = mtp_circuit_breaker
 
-    mtp_effective_state_logged = False
-
-    def log_effective_mtp_once(engine: Any) -> None:
-        """Emit the resolved MTP state once, the first time an engine resolves.
-
-        Exactly one line states the effective state per process: whichever call
-        first sees a prepared generator emits it, and later calls stay silent so
-        a request never repeats what the model load already reported.
-        """
-
-        nonlocal mtp_effective_state_logged
-        if mtp_effective_state_logged:
-            return
-        if _log_effective_mtp_config(config, engine=engine):
-            mtp_effective_state_logged = True
-
-    model_lifecycle = ModelLifecycle(
+    context = ResidentContext(config, app.state)
+    failures = FailureReporter(config, app.state)
+    service = GenerationService(
+        config,
+        app.state,
+        context=context,
+        failures=failures,
         mtp_circuit_breaker=mtp_circuit_breaker,
-        log_effective_mtp=log_effective_mtp_once,
-        shutdown_grace_seconds=config.shutdown_grace_seconds,
+        # Resolved per call, so an embedder or test can replace ``LLM`` here.
+        llm_factory=lambda *args, **kwargs: LLM(*args, **kwargs),
     )
-    model_build_spec = ModelBuildSpec(
-        model=config.model,
-        backend=config.backend,
-        quant=config.quant,
-        execution_profile=config.execution_profile,
-        ar_packed_decode=config.ar_packed_decode,
-        ar_stream_decode=config.ar_stream_decode,
-        max_active_requests=config.max_active_requests,
-        max_sequence_length=config.max_context_tokens,
-        dms=config.dms,
-        prefix_cache=prefix_cache_mode,
-        speculative_mtp_serving=config.speculative_mtp_serving,
-        speculative_provider=config.speculative_provider,
-        draft_model=config.draft_model,
-        speculative_candidate_budget=config.speculative_candidate_budget,
-        mtp_hot_vocab=config.mtp_hot_vocab,
-        kv_storage=config.kv_storage,
-        dms_metadata_path=config.dms_metadata_path,
-        kv_scale_dtype=config.kv_scale_dtype,
-        kv_scale_granularity=config.kv_scale_granularity,
-        vision_model=config.vision_model,
-        vae_model=config.vae_model,
+    app.state.hipengine_generation_batcher = service.batcher
+    chat_context = ChatContext(config, context=context, sessions=session_store)
+    startup = ModelStartup(
+        config, app.state, context=context, service=service, ready_file_path=ready_file_path,
     )
-
-    def get_llm() -> Any:
-        if app.state.hipengine_llm is None:
-            engine = model_lifecycle.build_engine(model_build_spec, LLM)
-            app.state.hipengine_llm = engine
-            model_lifecycle.attach_engine(
-                app.state.hipengine_llm,
-                newly_built=True,
-                readiness=app.state.hipengine_readiness,
-            )
-        else:
-            model_lifecycle.attach_engine(
-                app.state.hipengine_llm,
-                newly_built=False,
-                readiness=app.state.hipengine_readiness,
-            )
-        return app.state.hipengine_llm
-
-    generation_batcher = _GenerationBatcher(
-        engine_factory=get_llm,
-        batch_window_seconds=float(config.generation_batch_window_ms) / 1000.0,
-        max_queue_size=config.max_queued_requests,
-        max_active_requests=config.max_active_requests,
-        route_max_active_requests={
-            **(
-                {_SPECULATIVE_PROVIDER_ROUTE: 1}
-                if config.speculative_provider is not None
-                else {}
-            ),
-            **(
-                {
-                    _SPECULATIVE_MTP_DEFAULT_ROUTE: _GGUF_DEFAULT_AR_MAX_ACTIVE_REQUESTS,
-                    _SPECULATIVE_MTP_BATCH_ROUTE: (
-                        _gguf_mtp_batch_route_max_active_requests(config, llm)
-                    ),
-                    _SPECULATIVE_MTP_AUTO_ROUTE: _GGUF_DEFAULT_AR_MAX_ACTIVE_REQUESTS,
-                }
-                if _server_model_uses_gguf(config, llm)
-                else {}
-            ),
-        },
-        stream_queue_max_chunks=config.stream_queue_max_chunks,
-        mtp_circuit_breaker=mtp_circuit_breaker,
-    )
-    app.state.hipengine_generation_batcher = generation_batcher
-
-    def configured_max_context_tokens() -> int | None:
-        if config.max_context_tokens is None:
-            return None
-        return max(1, int(config.max_context_tokens))
-
-    def effective_max_context_tokens(engine: Any) -> int | None:
-        configured = configured_max_context_tokens()
-        if configured is not None:
-            return configured
-        cached = getattr(app.state, "hipengine_effective_max_context_tokens", None)
-        if cached is not None:
-            return max(1, int(cached))
-        prepared = _prepared_context_tokens(engine)
-        if prepared is not None:
-            app.state.hipengine_effective_max_context_tokens = prepared
-            return prepared
-        return None
-
-    def preparation_sampling(request: CompletionRequest | ChatCompletionRequest | None = None) -> SamplingParams:
-        return SamplingParams(
-            max_tokens=1,
-            temperature=0.0,
-            top_p=1.0,
-            ignore_eos=True,
-            kv_storage=(request.kv_storage if request is not None and request.kv_storage else config.kv_storage),
-            kv_scale_dtype=(
-                request.kv_scale_dtype if request is not None and request.kv_scale_dtype else config.kv_scale_dtype
-            ),
-            kv_scale_granularity=(
-                request.kv_scale_granularity
-                if request is not None and request.kv_scale_granularity
-                else config.kv_scale_granularity
-            ),
-        )
-
-    async def ensure_resident_context(
-        engine: Any,
-        sampling: SamplingParams,
-        *,
-        phase: str,
-    ) -> int | None:
-        requested_context = configured_max_context_tokens()
-        prepared = _prepared_context_tokens(engine)
-        if prepared is not None and (requested_context is None or prepared >= requested_context):
-            app.state.hipengine_effective_max_context_tokens = prepared
-            log_effective_mtp_once(engine)
-            return effective_max_context_tokens(engine)
-        preparer = getattr(engine, "prepare", None)
-        if not callable(preparer):
-            return effective_max_context_tokens(engine)
-        prepare_started = time.perf_counter()
-        prepare_memory_start = _device_memory_snapshot()
-        model_size = None
-        try:
-            model_size = Path(config.model).stat().st_size
-        except OSError:
-            pass
-        prepare_task: asyncio.Task | None = None
-        previous_sigint = None
-        try:
-            prepare_task = asyncio.create_task(
-                asyncio.to_thread(
-                    preparer,
-                    max_sequence_length=requested_context,
-                    sampling_params=sampling,
-                )
-            )
-            if threading.current_thread() is threading.main_thread():
-                loop = asyncio.get_running_loop()
-                previous_sigint = signal.getsignal(signal.SIGINT)
-
-                def interrupt_startup(signum, frame) -> None:
-                    del frame
-                    loop.call_soon_threadsafe(prepare_task.cancel)
-                    if callable(previous_sigint):
-                        previous_sigint(signum, None)
-
-                signal.signal(signal.SIGINT, interrupt_startup)
-            while not prepare_task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(prepare_task), timeout=10.0)
-                except asyncio.TimeoutError:
-                    live_memory = _device_memory_snapshot()
-                    _show_model_load_progress(
-                        config.model,
-                        model_size=model_size,
-                        start_memory=prepare_memory_start,
-                        live_memory=live_memory,
-                        interactive=sys.stderr.isatty() and "NO_COLOR" not in os.environ,
-                    )
-            prepared_result = await prepare_task
-        except asyncio.CancelledError:
-            if prepare_task is not None and not prepare_task.done():
-                prepare_task.cancel()
-            _LOGGER.warning(
-                "MODEL_LOAD: startup cancelled during %s after %.1fs",
-                phase,
-                time.perf_counter() - prepare_started,
-            )
-            raise
-        except MemoryAdmissionRefused:
-            # A priced overload refusal is a capacity answer with its own error
-            # code, not an operator misconfiguration: it is raised before any
-            # allocation, and the same request fits once consumers shrink.
-            raise
-        except MemoryError as exc:
-            guidance = (
-                "Try a lower --max-context-tokens or --kv-storage int8_per_token_head."
-            )
-            _LOGGER.error(
-                "hipEngine %s failed to allocate resident KV cache: %s. %s",
-                phase,
-                exc,
-                guidance,
-            )
-            raise ResidentPreparationError(str(exc)) from exc
-        except ResidentPreparationError as exc:
-            _LOGGER.error(
-                "hipEngine %s failed to prepare resident session/KV cache: %s. %s",
-                phase,
-                exc,
-                _resident_prepare_guidance(exc.__cause__ or exc),
-            )
-            raise
-        except Exception as exc:
-            # Log the remedy the operator would need, but do not relabel the
-            # fault. A closed service, an admission refusal, or an unexpected
-            # server fault each has its own public error code, and wrapping
-            # them all as a resident-preparation refusal hides that code from
-            # the client. Only a refusal the prepare layer raises as
-            # ``ResidentPreparationError`` is a resident-preparation failure.
-            _LOGGER.error(
-                "hipEngine %s failed to prepare resident session/KV cache: %s. %s",
-                phase,
-                exc,
-                _resident_prepare_guidance(exc),
-            )
-            raise
-        finally:
-            if previous_sigint is not None:
-                signal.signal(signal.SIGINT, previous_sigint)
-            if prepare_memory_start is not None and sys.stderr.isatty():
-                print(file=sys.stderr)
-        if prepared_result is not None:
-            app.state.hipengine_effective_max_context_tokens = max(1, int(prepared_result))
-        else:
-            prepared = _prepared_context_tokens(engine)
-            if prepared is not None:
-                app.state.hipengine_effective_max_context_tokens = prepared
-        effective = effective_max_context_tokens(engine)
-        _LOGGER.info(
-            "LOAD_TIMING: phase=%s resident_prepare_s=%.3f max_context_tokens=%s",
-            phase,
-            time.perf_counter() - prepare_started,
-            "unknown" if effective is None else str(effective),
-        )
-        # Reports the resolved context, the KV policy, and the capacity headroom
-        # on the logger the server already configures, so an automatic context
-        # selection is visible without extra flags.
-        _log_kv_capacity_summary(engine)
-        # The generator is prepared by now, so the MTP route is resolvable: this
-        # is where eager startup and the first lazy request report it.
-        log_effective_mtp_once(engine)
-        return effective
-
-    def mark_startup_failed(
-        readiness: _ReadinessState,
-        exc: BaseException,
-        *,
-        startup_started: float,
-        stage: str,
-        guidance: str,
-        timings: Mapping[str, float | None] | None = None,
-        warmup_complete: bool = False,
-    ) -> None:
-        readiness.ready = False
-        readiness.status = "error"
-        readiness.model_loaded = app.state.hipengine_llm is not None
-        readiness.warmup_complete = bool(warmup_complete)
-        readiness.startup_error = {
-            "stage": stage,
-            "type": type(exc).__name__,
-            "message": f"startup {stage} failed",
-            "guidance": guidance,
-        }
-        startup_total_s = time.perf_counter() - startup_started
-        updated_timings = dict(readiness.last_startup_timings)
-        updated_timings.update(dict(timings or {}))
-        updated_timings["startup_total_s"] = round(startup_total_s, 6)
-        readiness.last_startup_timings = updated_timings
-
-    async def eager_load_model() -> None:
-        readiness = app.state.hipengine_readiness
-        readiness.status = "starting"
-        readiness.ready = not bool(config.eager_load)
-        readiness.startup_error = None
-        startup_started = time.perf_counter()
-        startup_memory: dict[str, Any] = {}
-        startup_checks: dict[str, Any] = {}
-        readiness.last_startup_memory = startup_memory
-        readiness.last_startup_checks = startup_checks
-        _record_startup_memory_snapshot(startup_memory, "startup_begin")
-
-        def fail_startup(
-            stage: str,
-            exc: BaseException,
-            *,
-            guidance: str,
-            timings: Mapping[str, float | None] | None = None,
-        ) -> None:
-            """Record the failed stage, then end startup instead of serving 503s.
-
-            The recorded diagnosis still reaches ``/ready`` for the stages that
-            recover, and the log carries it for this one; what it must not do is
-            leave a process listening with nothing behind it.
-            """
-
-            mark_startup_failed(
-                readiness,
-                exc,
-                startup_started=startup_started,
-                stage=stage,
-                guidance=guidance,
-                timings=timings,
-            )
-            raise StartupFailure(stage, guidance, exc) from exc
-
-        def publish_ready_signal() -> None:
-            try:
-                publish_ready_file(ready_file_path)
-            except OSError as exc:
-                fail_startup(
-                    "ready_file",
-                    exc,
-                    guidance="Check the --ready-file path and its directory permissions.",
-                    timings=dict(readiness.last_startup_timings),
-                )
-            if ready_file_path is not None:
-                _LOGGER.info("READY_FILE: path=%s", ready_file_path)
-
-        try:
-            clear_ready_file(ready_file_path)
-        except OSError as exc:
-            fail_startup(
-                "ready_file",
-                exc,
-                guidance="Check the --ready-file path and its directory permissions.",
-            )
-        max_tokens = max(1, int(config.eager_load_max_tokens))
-        if not config.eager_load:
-            max_context = configured_max_context_tokens()
-            _LOGGER.info(
-                "Config: model=%s served_model=%s max_context_tokens=%s "
-                "chat_default_max_tokens=%s kv_storage=%s kv_scale_dtype=%s "
-                "kv_scale_granularity=%s eager_load=False",
-                config.model,
-                config.model_id,
-                "auto" if max_context is None else str(max_context),
-                _chat_default_max_tokens_label(config),
-                config.kv_storage,
-                config.kv_scale_dtype,
-                config.kv_scale_granularity,
-            )
-            startup_total_s = time.perf_counter() - startup_started
-            app.state.hipengine_generation_surfaces = _startup_generation_surfaces(config)
-            _LOGGER.info(
-                "SURFACES: model=%s surfaces=%s",
-                config.model_id,
-                ",".join(app.state.hipengine_generation_surfaces),
-            )
-            readiness.ready = True
-            readiness.status = "ready"
-            readiness.model_loaded = app.state.hipengine_llm is not None
-            readiness.warmup_complete = True
-            readiness.last_startup_timings = {
-                "engine_create_s": None,
-                "resident_prepare_s": None,
-                "warmup_s": None,
-                "scratch_probe_s": None,
-                "chat_smoke_s": None,
-                "startup_total_s": round(startup_total_s, 6),
-            }
-            publish_ready_signal()
-            _LOGGER.info("LOAD_TIMING: eager_load=False startup_total_s=%.3f", startup_total_s)
-            _log_pending_mtp_config(config)
-            _LOGGER.info("hipEngine is ready (lazy load).")
-            return
-        sampling = SamplingParams(
-            max_tokens=max_tokens,
-            temperature=0.0,
-            top_p=1.0,
-            ignore_eos=True,
-            kv_storage=config.kv_storage,
-            kv_scale_dtype=config.kv_scale_dtype,
-            kv_scale_granularity=config.kv_scale_granularity,
-        )
-        async with session_lock:
-            engine_started = time.perf_counter()
-            model_size = None
-            try:
-                model_size = Path(config.model).stat().st_size
-            except OSError:
-                pass
-            _LOGGER.info(
-                "MODEL_LOAD: loading model=%s size=%s backend=%s quant=%s",
-                config.model,
-                "unknown" if model_size is None else _format_bytes(model_size),
-                config.backend,
-                config.quant,
-            )
-            try:
-                load_task = asyncio.create_task(asyncio.to_thread(get_llm))
-                while not load_task.done():
-                    try:
-                        await asyncio.wait_for(asyncio.shield(load_task), timeout=10.0)
-                    except asyncio.TimeoutError:
-                        live_memory = _device_memory_snapshot()
-                        memory_suffix = (
-                            ""
-                            if live_memory is None
-                            else (
-                                f" gpu_used={_format_bytes(int(live_memory['used_bytes']))}"
-                                f"/{_format_bytes(int(live_memory['total_bytes']))}"
-                            )
-                        )
-                        _LOGGER.info(
-                            "MODEL_LOAD: still loading model=%s elapsed=%.1fs%s",
-                            config.model,
-                            time.perf_counter() - engine_started,
-                            memory_suffix,
-                        )
-                engine = await load_task
-            except Exception as exc:
-                startup_checks["engine_create"] = {
-                    "status": "failed",
-                    "exception_type": type(exc).__name__,
-                }
-                _LOGGER.exception("STARTUP_ENGINE_CREATE: failed")
-                fail_startup(
-                    "engine_create",
-                    exc,
-                    guidance="Check the configured model path, backend, quantization, and server logs.",
-                    timings={"engine_create_s": round(time.perf_counter() - engine_started, 6)},
-                )
-            engine_create_s = time.perf_counter() - engine_started
-            _LOGGER.info(
-                "MODEL_LOAD: engine created elapsed=%.1fs; preparing weights, "
-                "KV pool, and runtime workspace",
-                engine_create_s,
-            )
-            surfaces = _resolved_generation_surfaces(engine)
-            app.state.hipengine_generation_surfaces = surfaces
-            if "text" not in surfaces:
-                # A model that declares no text surface has no resident chat
-                # context, no warmup prompt, and no chat smoke to run. It has a
-                # pipeline, and building that pipeline here is what makes
-                # readiness mean the request this server advertises can be served.
-                _LOGGER.info(
-                    "MODEL_LOAD: surfaces=%s; building the generation pipeline",
-                    ",".join(surfaces),
-                )
-                song_session_started = time.perf_counter()
-                try:
-                    generator = _song_generator(engine)
-                    await asyncio.to_thread(generator.session)
-                except Exception as exc:
-                    startup_checks["song_session"] = {
-                        "status": "failed",
-                        "exception_type": type(exc).__name__,
-                    }
-                    _LOGGER.exception("STARTUP_SONG_SESSION: failed")
-                    fail_startup(
-                        "song_session",
-                        exc,
-                        guidance=(
-                            "Check the model directory and its qwen.tiktoken asset, "
-                            "the decoder checkpoint passed as --vae-model, and the "
-                            "server logs."
-                        ),
-                        timings={
-                            "engine_create_s": round(engine_create_s, 6),
-                            "song_session_s": round(
-                                time.perf_counter() - song_session_started, 6
-                            ),
-                        },
-                    )
-                song_session_s = time.perf_counter() - song_session_started
-                startup_checks["song_session"] = {
-                    "enabled": True,
-                    "status": "passed",
-                    "seconds": round(song_session_s, 6),
-                    "surfaces": list(surfaces),
-                }
-                _record_startup_memory_snapshot(startup_memory, "after_song_session")
-                guard_memory = _device_memory_snapshot()
-                if guard_memory is not None:
-                    startup_memory["guard"] = guard_memory
-                _log_startup_memory_summary(startup_memory, startup_checks)
-                _startup_free_memory_guard(
-                    memory=guard_memory, min_free_mib=config.startup_min_free_mib
-                )
-                startup_total_s = time.perf_counter() - startup_started
-                readiness.ready = True
-                readiness.status = "ready"
-                readiness.model_loaded = True
-                readiness.warmup_complete = True
-                readiness.last_startup_timings = {
-                    "engine_create_s": round(engine_create_s, 6),
-                    "resident_prepare_s": None,
-                    "warmup_s": None,
-                    "scratch_probe_s": None,
-                    "chat_smoke_s": None,
-                    "mtp_smoke_s": None,
-                    "song_session_s": round(song_session_s, 6),
-                    "startup_total_s": round(startup_total_s, 6),
-                }
-                publish_ready_signal()
-                _LOGGER.info(
-                    "LOAD_TIMING: model=%s surfaces=%s song_session_s=%.3f "
-                    "startup_total_s=%.3f",
-                    config.model_id,
-                    ",".join(surfaces),
-                    song_session_s,
-                    startup_total_s,
-                )
-                _LOGGER.info(
-                    "hipEngine is ready (%s generation).", ",".join(surfaces)
-                )
-                return
-            _LOGGER.info(
-                "SURFACES: model=%s surfaces=%s",
-                config.model_id,
-                ",".join(surfaces),
-            )
-            prepare_started = time.perf_counter()
-            try:
-                max_context = await ensure_resident_context(engine, sampling, phase="startup")
-            except Exception as exc:
-                startup_checks["resident_prepare"] = {
-                    "status": "failed",
-                    "exception_type": type(exc).__name__,
-                }
-                fail_startup(
-                    "resident_prepare",
-                    exc,
-                    guidance=_resident_prepare_guidance(exc),
-                    timings={
-                        "engine_create_s": round(engine_create_s, 6),
-                        "resident_prepare_s": round(time.perf_counter() - prepare_started, 6),
-                    },
-                )
-            resident_prepare_s = time.perf_counter() - prepare_started
-            _LOGGER.info(
-                "Config: model=%s served_model=%s max_context_tokens=%s "
-                "chat_default_max_tokens=%s kv_storage=%s kv_scale_dtype=%s "
-                "kv_scale_granularity=%s eager_load=True",
-                config.model,
-                config.model_id,
-                "unknown" if max_context is None else str(max_context),
-                _chat_default_max_tokens_label(config),
-                config.kv_storage,
-                config.kv_scale_dtype,
-                config.kv_scale_granularity,
-            )
-            _log_kv_capacity_summary(engine)
-            _validate_context_budget(max_context, engine, (config.eager_load_prompt,), sampling)
-        _record_startup_memory_snapshot(startup_memory, "after_resident_prepare")
-        _LOGGER.info(
-            "WARMUP: prompt_tokens<=%s max_tokens=%d",
-            "unknown" if max_context is None else str(max_context),
-            max_tokens,
-        )
-        warmup_started = time.perf_counter()
-        try:
-            await run_in_threadpool(engine.generate, (config.eager_load_prompt,), sampling)
-        except Exception as exc:
-            startup_checks["raw_warmup"] = {
-                "status": "failed",
-                "max_tokens": max_tokens,
-                "exception_type": type(exc).__name__,
-            }
-            _LOGGER.exception("WARMUP: failed during eager startup")
-            fail_startup(
-                "raw_warmup",
-                exc,
-                guidance="Check backend generation logs and lower --eager-load-max-tokens if needed.",
-                timings={
-                    "engine_create_s": round(engine_create_s, 6),
-                    "resident_prepare_s": round(resident_prepare_s, 6),
-                    "warmup_s": round(time.perf_counter() - warmup_started, 6),
-                },
-            )
-        warmup_s = time.perf_counter() - warmup_started
-        startup_checks["raw_warmup"] = {"status": "passed", "max_tokens": max_tokens}
-        _record_startup_memory_snapshot(startup_memory, "after_raw_warmup")
-
-        scratch_probe_s: float | None = None
-        scratch_probe_started = time.perf_counter()
-        max_prompt_tokens = _startup_max_prompt_tokens(max_context)
-        mtp_startup_warmup_requested = str(config.speculative_mtp_serving) != "off"
-        mtp_route_enabled = mtp_startup_warmup_requested and _engine_supports_speculative_mtp(engine)
-        if config.startup_scratch_probe:
-            scratch_preparer = getattr(engine, "prepare_request_scratch", None)
-            scratch_probe_context_unknown = max_prompt_tokens is None
-            scratch_probe_prompt_tokens = 64 if max_prompt_tokens is None else int(max_prompt_tokens)
-            scratch_probe_batch_size = max(1, int(config.max_active_requests or 1))
-            if not mtp_route_enabled:
-                plain_ar_limit = getattr(
-                    engine,
-                    "server_plain_ar_max_active_requests",
-                    None,
-                )
-                if plain_ar_limit is not None:
-                    plain_ar_limit = int(plain_ar_limit)
-                    if plain_ar_limit < 1:
-                        raise ValueError(
-                            "server_plain_ar_max_active_requests must be positive"
-                        )
-                    scratch_probe_batch_size = min(
-                        scratch_probe_batch_size,
-                        plain_ar_limit,
-                    )
-            requested_scratch_probe_batch_size = scratch_probe_batch_size
-            scratch_probe_width_reduction: dict[str, Any] | None = None
-            if scratch_probe_batch_size > 1:
-                scratch_probe_width_reduction = _startup_probe_width_reduction(
-                    engine,
-                    width=scratch_probe_batch_size,
-                    max_prompt_tokens=scratch_probe_prompt_tokens,
-                )
-                if scratch_probe_width_reduction is not None:
-                    _LOGGER.warning(
-                        "STARTUP_SCRATCH_PROBE: width %d reduced to 1; %s",
-                        scratch_probe_batch_size,
-                        scratch_probe_width_reduction["detail"],
-                    )
-                    scratch_probe_batch_size = 1
-            if max_prompt_tokens is None and scratch_probe_batch_size <= 1:
-                startup_checks["scratch_probe"] = {"enabled": True, "status": "skipped", "reason": "unknown_context"}
-            elif not callable(scratch_preparer):
-                startup_checks["scratch_probe"] = {"enabled": True, "status": "skipped", "reason": "backend_hook_unavailable"}
-                _LOGGER.warning("STARTUP_SCRATCH_PROBE: skipped; backend does not expose prepare_request_scratch")
-            else:
-                _LOGGER.info(
-                    "STARTUP_SCRATCH_PROBE: max_prompt_tokens=%s probe_prompt_tokens=%d max_new_tokens=0 max_batch_size=%d release_after_probe=True",
-                    "unknown" if scratch_probe_context_unknown else str(max_prompt_tokens),
-                    scratch_probe_prompt_tokens,
-                    scratch_probe_batch_size,
-                )
-                scratch_probe_failed_attempts: list[dict[str, Any]] = []
-
-                def run_scratch_probe() -> Any:
-                    return scratch_preparer(
-                        max_prompt_tokens=scratch_probe_prompt_tokens,
-                        max_new_tokens=0,
-                        sampling_params=replace(
-                            sampling, speculative_mtp=mtp_startup_warmup_requested,
-                        ),
-                        max_batch_size=scratch_probe_batch_size,
-                        release_after_probe=True,
-                    )
-
-                while True:
-                    try:
-                        scratch_result = await run_in_threadpool(run_scratch_probe)
-                    except Exception as exc:
-                        scratch_probe_failed_attempts.append(
-                            {
-                                "max_batch_size": scratch_probe_batch_size,
-                                "exception_type": type(exc).__name__,
-                            }
-                        )
-                        if scratch_probe_batch_size > 1:
-                            # Every probe slot is its own resident session, so a wider probe
-                            # can fail to allocate while one slot fits. Retry at the narrowest
-                            # width before treating the failure as fatal.
-                            _LOGGER.warning(
-                                "STARTUP_SCRATCH_PROBE: width %d failed to allocate (%s); "
-                                "retrying at width 1",
-                                scratch_probe_batch_size,
-                                exc,
-                            )
-                            scratch_probe_batch_size = 1
-                            continue
-                        startup_checks["scratch_probe"] = {
-                            "enabled": True,
-                            "status": "failed",
-                            "max_prompt_tokens": (
-                                None
-                                if scratch_probe_context_unknown
-                                else scratch_probe_prompt_tokens
-                            ),
-                            "probe_prompt_tokens": scratch_probe_prompt_tokens,
-                            "context_unknown": scratch_probe_context_unknown,
-                            "requested_max_batch_size": requested_scratch_probe_batch_size,
-                            "max_batch_size": scratch_probe_batch_size,
-                            "exception_type": type(exc).__name__,
-                            "failed_attempts": scratch_probe_failed_attempts,
-                        }
-                        _LOGGER.error(
-                            "STARTUP_SCRATCH_PROBE: failed at probe_prompt_tokens=%d: %s. "
-                            "Try a lower --max-context-tokens or a higher "
-                            "scratch/headroom reserve.",
-                            scratch_probe_prompt_tokens,
-                            exc,
-                        )
-                        fail_startup(
-                            "scratch_probe",
-                            exc,
-                            guidance=(
-                                "Try a lower --max-context-tokens or a higher "
-                                "scratch/headroom reserve."
-                            ),
-                            timings={
-                                "engine_create_s": round(engine_create_s, 6),
-                                "resident_prepare_s": round(resident_prepare_s, 6),
-                                "warmup_s": round(warmup_s, 6),
-                                "scratch_probe_s": round(
-                                    time.perf_counter() - scratch_probe_started, 6
-                                ),
-                            },
-                        )
-                    else:
-                        break
-                scratch_probe_check: dict[str, Any] = {
-                    "enabled": True,
-                    "status": "passed",
-                    "max_prompt_tokens": (
-                        None if scratch_probe_context_unknown else scratch_probe_prompt_tokens
-                    ),
-                    "probe_prompt_tokens": scratch_probe_prompt_tokens,
-                    "context_unknown": scratch_probe_context_unknown,
-                    "requested_max_batch_size": requested_scratch_probe_batch_size,
-                    "max_batch_size": scratch_probe_batch_size,
-                    "result": scratch_result,
-                }
-                if scratch_probe_width_reduction is not None:
-                    scratch_probe_check["status"] = "reduced"
-                    scratch_probe_check["width_reduction"] = scratch_probe_width_reduction
-                    scratch_probe_check["width_reduction_detail"] = scratch_probe_width_reduction[
-                        "detail"
-                    ]
-                if scratch_probe_failed_attempts:
-                    scratch_probe_check["status"] = "reduced"
-                    scratch_probe_check["failed_attempts"] = scratch_probe_failed_attempts
-                    scratch_probe_check["width_reduction_detail"] = (
-                        f"width {scratch_probe_failed_attempts[-1]['max_batch_size']} failed to "
-                        f"allocate ({scratch_probe_failed_attempts[-1]['exception_type']})"
-                    )
-                startup_checks["scratch_probe"] = scratch_probe_check
-        else:
-            startup_checks["scratch_probe"] = {"enabled": False, "status": "disabled"}
-        scratch_probe_s = time.perf_counter() - scratch_probe_started
-        _record_startup_memory_snapshot(startup_memory, "after_scratch_probe")
-
-        if config.startup_chat_smoke:
-            startup_checks["chat_smoke"] = {"enabled": True, "status": "pending"}
-        else:
-            startup_checks["chat_smoke"] = {"enabled": False, "status": "disabled"}
-        if config.startup_chat_smoke and mtp_route_enabled:
-            startup_checks["mtp_smoke"] = {"enabled": True, "status": "pending"}
-        elif config.startup_chat_smoke:
-            startup_checks["mtp_smoke"] = {
-                "enabled": False,
-                "status": "disabled",
-                "reason": "mtp_route_disabled",
-            }
-        else:
-            startup_checks["mtp_smoke"] = {"enabled": False, "status": "disabled"}
-
-        guard_memory = _device_memory_snapshot()
-        if guard_memory is not None:
-            startup_memory["guard"] = guard_memory
-        _log_startup_memory_summary(startup_memory, startup_checks)
-        _startup_free_memory_guard(memory=guard_memory, min_free_mib=config.startup_min_free_mib)
-        startup_total_s = time.perf_counter() - startup_started
-        readiness.ready = True
-        readiness.status = "ready"
-        readiness.model_loaded = True
-        readiness.warmup_complete = True
-        readiness.last_startup_checks = dict(startup_checks)
-        readiness.last_startup_memory = dict(startup_memory)
-        readiness.last_startup_timings = {
-            "engine_create_s": round(engine_create_s, 6),
-            "resident_prepare_s": round(resident_prepare_s, 6),
-            "warmup_s": round(warmup_s, 6),
-            "scratch_probe_s": None if scratch_probe_s is None else round(scratch_probe_s, 6),
-            "chat_smoke_s": None,
-            "mtp_smoke_s": None,
-            "startup_total_s": round(startup_total_s, 6),
-        }
-        publish_ready_signal()
-
-        def deferred_smoke_label(name: str) -> str:
-            check = startup_checks.get(name)
-            if isinstance(check, Mapping) and check.get("status") == "pending":
-                return "deferred"
-            return "skipped"
-
-        _LOGGER.info(
-            "LOAD_TIMING: model=%s engine_create_s=%.3f resident_prepare_s=%.3f warmup_s=%.3f scratch_probe_s=%s chat_smoke_s=%s mtp_smoke_s=%s startup_total_s=%.3f",
-            config.model_id,
-            engine_create_s,
-            resident_prepare_s,
-            warmup_s,
-            "skipped" if scratch_probe_s is None else f"{scratch_probe_s:.3f}",
-            deferred_smoke_label("chat_smoke"),
-            deferred_smoke_label("mtp_smoke"),
-            startup_total_s,
-        )
-        _log_pretty_startup_summary(
-            config,
-            engine=engine,
-            memory=_startup_memory_summary(startup_memory, startup_checks),
-            effective_context_tokens=effective_max_context_tokens(engine),
-        )
-        # Normally silent: the resolved line was already emitted when the model
-        # became resident. Kept so eager startup reports the effective state on
-        # every path that reaches readiness.
-        log_effective_mtp_once(app.state.hipengine_llm)
-
-        async def run_deferred_startup_smoke() -> None:
-            def update_check(name: str, payload: dict[str, Any]) -> None:
-                startup_checks[name] = payload
-                readiness.last_startup_checks = dict(startup_checks)
-
-            def update_timing(name: str, seconds: float) -> None:
-                timings = dict(readiness.last_startup_timings)
-                timings[name] = round(seconds, 6)
-                readiness.last_startup_timings = timings
-
-            def record_memory(stage: str) -> None:
-                _record_startup_memory_snapshot(startup_memory, stage)
-                readiness.last_startup_memory = dict(startup_memory)
-
-            def fail_deferred(stage: str, exc: BaseException, *, guidance: str) -> None:
-                generation_batcher.startup_failed_stage = stage
-                _LOGGER.error("STARTUP_SMOKE: %s failed after readiness: %s", stage, exc)
-                for name in ("mtp_smoke", "chat_smoke"):
-                    check = startup_checks.get(name)
-                    if isinstance(check, Mapping) and check.get("status") == "pending":
-                        update_check(
-                            name,
-                            {
-                                "enabled": True,
-                                "status": "skipped",
-                                "reason": f"{stage}_failed",
-                            },
-                        )
-                mark_startup_failed(
-                    readiness,
-                    exc,
-                    startup_started=startup_started,
-                    stage=stage,
-                    guidance=guidance,
-                    timings=dict(readiness.last_startup_timings),
-                    warmup_complete=True,
-                )
-                clear_ready_file(ready_file_path)
-
-            def log_smoke_summary() -> None:
-                timings = readiness.last_startup_timings
-                chat_value = timings.get("chat_smoke_s")
-                mtp_value = timings.get("mtp_smoke_s")
-                _LOGGER.info(
-                    "STARTUP_SMOKE: model=%s chat_smoke_s=%s mtp_smoke_s=%s",
-                    config.model_id,
-                    "skipped" if chat_value is None else f"{float(chat_value):.3f}",
-                    "skipped" if mtp_value is None else f"{float(mtp_value):.3f}",
-                )
-                _log_startup_memory_summary(startup_memory, startup_checks)
-
-            try:
-                if app.state.hipengine_shutdown_requested:
-                    return
-                # Warm the speculative route first: it is the long pole on
-                # production models, and queueing it ahead of user requests keeps
-                # a first MTP request from paying the warmup a second time.
-                if config.startup_chat_smoke and mtp_route_enabled:
-                    mtp_smoke_started = time.perf_counter()
-                    mtp_token = GenerationCancellationToken()
-                    app.state.hipengine_startup_smoke_tokens.add(mtp_token)
-                    try:
-                        mtp_smoke_request = ChatCompletionRequest(
-                            model=config.model_id,
-                            messages=[
-                                ChatMessage(
-                                    role="user",
-                                    content=_startup_mtp_smoke_prompt(config.eager_load_prompt),
-                                )
-                            ],
-                            temperature=0.0,
-                            top_p=1.0,
-                            max_tokens=_STARTUP_MTP_SMOKE_MAX_TOKENS,
-                            speculative_mtp=True,
-                        )
-                        async with session_lock:
-                            mtp_smoke_prompt = chat_prompt_for_request(mtp_smoke_request, engine)
-                            mtp_smoke_intent = speculation_intent(mtp_smoke_request, engine)
-                            mtp_smoke_sampling = replace(
-                                sampling_params(
-                                    mtp_smoke_request, (mtp_smoke_prompt,), engine,
-                                    intent=mtp_smoke_intent,
-                                ),
-                                cancellation_token=mtp_token,
-                            )
-                            mtp_smoke_prompt_tokens = _count_tokens_for_admission(engine, mtp_smoke_prompt)
-                            _validate_context_budget(
-                                effective_max_context_tokens(engine),
-                                engine,
-                                (mtp_smoke_prompt,),
-                                mtp_smoke_sampling,
-                            )
-                            # Resolve the route exactly as a served request does, so
-                            # the warmup runs the route an explicit MTP request would
-                            # take here -- and so a route this server would refuse
-                            # fails the warmup the same way.
-                            mtp_smoke_route, mtp_smoke_route_decision = _generation_route_for_request(
-                                config,
-                                mtp_smoke_intent,
-                                engine=engine,
-                                sampling=mtp_smoke_sampling,
-                                prompts=(mtp_smoke_prompt,),
-                            )
-                        _LOGGER.info(
-                            "WARMUP_SPECULATIVE_MTP: route=%s prompt_tokens=%d max_tokens=%d",
-                            mtp_smoke_route,
-                            mtp_smoke_prompt_tokens,
-                            int(mtp_smoke_sampling.max_tokens),
-                        )
-                        warmup_result = await generation_batcher.submit(
-                            (mtp_smoke_prompt,),
-                            mtp_smoke_sampling,
-                            detailed=True,
-                            include_batch_metadata=True,
-                            route=mtp_smoke_route,
-                            route_decision=mtp_smoke_route_decision,
-                            intent=mtp_smoke_intent,
-                            thinking_policy=mtp_smoke_intent.thinking_policy(
-                                config.speculative_mtp_thinking, engine,
-                            ),
-                        )
-                    except Exception as exc:
-                        mtp_smoke_s = time.perf_counter() - mtp_smoke_started
-                        update_timing("mtp_smoke_s", mtp_smoke_s)
-                        if app.state.hipengine_shutdown_requested:
-                            update_check(
-                                "mtp_smoke",
-                                {
-                                    "enabled": True,
-                                    "status": "cancelled",
-                                    "reason": "server_shutdown",
-                                },
-                            )
-                            return
-                        # A speculative warmup failure is not a serving failure:
-                        # the route has its own decline-and-fall-back path, and the
-                        # request that would have paid this cost still runs. Report
-                        # it and stay ready unless the engine actually closed.
-                        update_check(
-                            "mtp_smoke",
-                            {
-                                "enabled": True,
-                                "status": "failed",
-                                "exception_type": type(exc).__name__,
-                            },
-                        )
-                        mtp_smoke_health = _engine_service_health(engine)
-                        if mtp_smoke_health is not None and not bool(
-                            mtp_smoke_health.get("accepting_requests", True)
-                        ):
-                            _LOGGER.error(
-                                "WARMUP_SPECULATIVE_MTP: failed and closed the engine: %s",
-                                exc,
-                            )
-                            fail_deferred(
-                                "mtp_smoke",
-                                exc,
-                                guidance=(
-                                    "Lower --max-context-tokens or --max-active-requests, "
-                                    "or pass --speculative-mtp-serving off."
-                                ),
-                            )
-                            return
-                        _LOGGER.warning(
-                            "WARMUP_SPECULATIVE_MTP: failed; serving continues",
-                            exc_info=True,
-                        )
-                    else:
-                        mtp_smoke_s = time.perf_counter() - mtp_smoke_started
-                        update_timing("mtp_smoke_s", mtp_smoke_s)
-                        update_check(
-                            "mtp_smoke",
-                            {
-                                "enabled": True,
-                                "status": "passed",
-                                "route": str(mtp_smoke_route),
-                                "realized_route": _warmup_realized_route(warmup_result),
-                                "prompt_tokens": int(mtp_smoke_prompt_tokens),
-                                "max_tokens": int(mtp_smoke_sampling.max_tokens),
-                            },
-                        )
-                        record_memory("after_mtp_smoke")
-                    finally:
-                        app.state.hipengine_startup_smoke_tokens.discard(mtp_token)
-
-                if config.startup_chat_smoke:
-                    if app.state.hipengine_shutdown_requested:
-                        update_check(
-                            "chat_smoke",
-                            {
-                                "enabled": True,
-                                "status": "cancelled",
-                                "reason": "server_shutdown",
-                            },
-                        )
-                        return
-                    smoke_started = time.perf_counter()
-                    chat_token = GenerationCancellationToken()
-                    app.state.hipengine_startup_smoke_tokens.add(chat_token)
-                    try:
-                        smoke_request = ChatCompletionRequest(
-                            model=config.model_id,
-                            messages=[ChatMessage(role="user", content="hello")],
-                            temperature=0.0,
-                            top_p=1.0,
-                            max_tokens=max_tokens,
-                        )
-                        async with session_lock:
-                            smoke_prompt = chat_prompt_for_request(smoke_request, engine)
-                            smoke_sampling = replace(
-                                sampling_params(
-                                    smoke_request, (smoke_prompt,), engine,
-                                    intent=speculation_intent(smoke_request, engine),
-                                ),
-                                cancellation_token=chat_token,
-                            )
-                            smoke_prompt_tokens = _count_tokens_for_admission(engine, smoke_prompt)
-                            _validate_context_budget(
-                                effective_max_context_tokens(engine),
-                                engine,
-                                (smoke_prompt,),
-                                smoke_sampling,
-                            )
-                        _LOGGER.info(
-                            "WARMUP_CHAT: prompt_tokens=%d max_tokens=%d",
-                            smoke_prompt_tokens,
-                            int(smoke_sampling.max_tokens),
-                        )
-                        await generation_batcher.submit(
-                            (smoke_prompt,), smoke_sampling, detailed=True
-                        )
-                    except Exception as exc:
-                        chat_smoke_s = time.perf_counter() - smoke_started
-                        update_timing("chat_smoke_s", chat_smoke_s)
-                        if app.state.hipengine_shutdown_requested:
-                            update_check(
-                                "chat_smoke",
-                                {
-                                    "enabled": True,
-                                    "status": "cancelled",
-                                    "reason": "server_shutdown",
-                                },
-                            )
-                            return
-                        update_check(
-                            "chat_smoke",
-                            {
-                                "enabled": True,
-                                "status": "failed",
-                                "exception_type": type(exc).__name__,
-                            },
-                        )
-                        _LOGGER.exception("WARMUP_CHAT: failed after readiness")
-                        fail_deferred(
-                            "chat_smoke",
-                            exc,
-                            guidance="Check the chat template/tokenizer and server logs.",
-                        )
-                        return
-                    else:
-                        chat_smoke_s = time.perf_counter() - smoke_started
-                        update_timing("chat_smoke_s", chat_smoke_s)
-                        update_check(
-                            "chat_smoke",
-                            {
-                                "enabled": True,
-                                "status": "passed",
-                                "prompt_tokens": int(smoke_prompt_tokens),
-                                "max_tokens": int(smoke_sampling.max_tokens),
-                            },
-                        )
-                        record_memory("after_chat_smoke")
-                    finally:
-                        app.state.hipengine_startup_smoke_tokens.discard(chat_token)
-
-                if (
-                    readiness.ready
-                    and config.startup_min_free_mib is not None
-                    and not app.state.hipengine_shutdown_requested
-                ):
-                    guard_memory = _device_memory_snapshot()
-                    if guard_memory is not None:
-                        startup_memory["guard"] = guard_memory
-                        readiness.last_startup_memory = dict(startup_memory)
-                    try:
-                        _startup_free_memory_guard(
-                            memory=guard_memory, min_free_mib=config.startup_min_free_mib
-                        )
-                    except Exception as exc:
-                        fail_deferred(
-                            "startup_free_memory",
-                            exc,
-                            guidance="Lower --startup-min-free-mib or free GPU memory.",
-                        )
-            finally:
-                log_smoke_summary()
-
-        _LOGGER.info("hipEngine is ready.")
-        if config.startup_chat_smoke:
-            smoke_task = asyncio.create_task(run_deferred_startup_smoke())
-            app.state.hipengine_startup_tasks.add(smoke_task)
-            generation_batcher.startup_smoke = smoke_task
-            smoke_task.add_done_callback(app.state.hipengine_startup_tasks.discard)
-            # Let the deferred task enqueue its first smoke item before the
-            # lifespan returns, so it is ordered before a client request that
-            # arrives as soon as the port opens.
-            await asyncio.sleep(0)
-
-    async def shutdown_model() -> None:
-        readiness: _ReadinessState = app.state.hipengine_readiness
-        app.state.hipengine_shutdown_requested = True
-        clear_ready_file(ready_file_path)
-        for token in tuple(app.state.hipengine_startup_smoke_tokens):
-            token.cancel(FinishDetails(reason="cancelled", cancelled=True))
-        shutdown_result = await model_lifecycle.shutdown(
-            readiness=readiness,
-            generation_batcher=generation_batcher,
-            engine_getter=lambda: getattr(app.state, "hipengine_llm", None),
-            close_runner=run_in_threadpool,
-        )
-        startup_tasks = tuple(app.state.hipengine_startup_tasks)
-        if startup_tasks:
-            _done, pending = await asyncio.wait(startup_tasks, timeout=1.0)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        app.state.hipengine_shutdown = shutdown_result
-        model_lifecycle.mark_stopped(readiness)
 
     if hasattr(app, "add_event_handler"):
-        app.add_event_handler("startup", eager_load_model)
-        app.add_event_handler("shutdown", shutdown_model)
+        app.add_event_handler("startup", startup.start)
+        app.add_event_handler("shutdown", startup.stop)
     else:  # FastAPI-lite compatibility in minimal test/runtime environments.
-        app.router.on_startup.append(eager_load_model)
-        app.router.on_shutdown.append(shutdown_model)
+        app.router.on_startup.append(startup.start)
+        app.router.on_shutdown.append(startup.stop)
 
     async def require_auth(request: Request) -> str:
         if not config.api_key:
@@ -1951,14 +431,14 @@ def create_app(
         create_session_router(
             store=session_store,
             auth_dependency=require_auth,
-            error_translator=session_state_http_error,
+            error_translator=failures.session_error,
         ).routes
     )
     app.router.routes.extend(
         create_session_snapshot_router(
             store=session_store,
             auth_dependency=require_auth,
-            error_translator=session_state_http_error,
+            error_translator=failures.session_error,
             model=SessionSnapshotModel(
                 id=config.model_id,
                 backend=config.backend,
@@ -1985,7 +465,7 @@ def create_app(
     @app.exception_handler(OpenAIHTTPError)
     async def openai_error_handler(request: Request, exc: OpenAIHTTPError) -> JSONResponse:
         # A request refused before generation is not a generation request.
-        outcome = request_outcome(request)
+        outcome = failures.outcome(request)
         if outcome.is_answered:
             outcome.failed(exc)
         _log_request_failure(
@@ -2086,7 +566,7 @@ def create_app(
         can tell "too large right now" from "the engine cannot answer".
         """
 
-        error = failure_http_error(exc)
+        error = failures.http_error(exc)
         if error is None:
             error = OpenAIHTTPError(
                 500,
@@ -2111,7 +591,7 @@ def create_app(
             message=message,
         )
         if getattr(app.state, "hipengine_server_metrics", None) is not None:
-            request_outcome(request).failed(error)
+            failures.outcome(request).failed(error)
         error_payload = _error_payload(
             message=message,
             error_type=error.error_type,
@@ -2141,534 +621,6 @@ def create_app(
                 **error.headers,
             },
         )
-
-    def speculation_intent(
-        request: CompletionRequest | ChatCompletionRequest,
-        engine: Any,
-        prepared_thinking: _ThinkingControl | None = None,
-    ) -> SpeculationIntent:
-        limits = {}
-        # A resumed prompt is already rendered and accepts no reasoning limits.
-        if isinstance(request, ChatCompletionRequest) and request.continuation_id is None:
-            limits["thinking_limits"] = _request_thinking_control(
-                request, engine, chat_default_max_tokens=config.chat_default_max_tokens,
-                prepared=prepared_thinking,
-            ).requested
-        return _speculation_intent(config, request, engine=engine, **limits)
-
-    def sampling_params(
-        request: CompletionRequest | ChatCompletionRequest,
-        prompts: Sequence[PromptInput],
-        engine: Any,
-        *,
-        intent: SpeculationIntent,
-        deadline_at: float | None = None,
-        cancellation_token: GenerationCancellationToken | None = None,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> SamplingParams:
-        stop_token_ids, stop_token_sequences = _stop_tokens_from_stop(request.stop, engine)
-        max_tokens = _request_max_tokens(
-            request, prompts, engine, effective_max_context_tokens(engine),
-            chat_default_max_tokens=config.chat_default_max_tokens,
-        )
-        uses_stored_chat_prompt = isinstance(request, ChatCompletionRequest) and request.continuation_id is not None
-        thinking_budget = (
-            _thinking_budget_sampling_kwargs(
-                config,
-                request,
-                intent=intent,
-                engine=engine,
-                max_context_tokens=effective_max_context_tokens(engine),
-                prepared_thinking=prepared_thinking,
-                generation_budget=max_tokens,
-            )
-            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
-            else {}
-        )
-        no_tool_suppress_token_ids = (
-            _no_tool_sampling_suppress_token_ids(request, engine)
-            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
-            else ()
-        )
-        reasoning_off_suppress_token_ids = (
-            _reasoning_off_suppress_token_ids(
-                request, engine, prepared_thinking=prepared_thinking,
-                chat_default_max_tokens=config.chat_default_max_tokens,
-            )
-            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
-            else ()
-        )
-        forced_tool_token_ids, strict_tool_schema_prefix_anchored = (
-            _required_tool_sampling_forced_prefix(request, engine)
-            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
-            else ((), False)
-        )
-        tool_call_constraint = (
-            _tool_call_sampling_constraint(
-                request,
-                engine,
-                chat_default_max_tokens=config.chat_default_max_tokens,
-                prepared_thinking=prepared_thinking,
-            )
-            if isinstance(request, ChatCompletionRequest) and not uses_stored_chat_prompt
-            else None
-        )
-        force_sequence_completion_token_sequences = (
-            _tool_call_sequence_completion_token_sequences(
-                request,
-                engine,
-                forced_tool_token_ids,
-                include_object_close=strict_tool_schema_prefix_anchored,
-            )
-            if isinstance(request, ChatCompletionRequest)
-            else ()
-        )
-        if tool_call_constraint is not None and tool_call_constraint.envelope == "xml":
-            # XML closure is owned by the structural constraint. Generic close
-            # repair can inject an outer tag into an unfinished parameter, and
-            # a stop sequence strips the closing tag before the parser sees it.
-            force_sequence_completion_token_sequences = ()
-        stop_token_sequences = tuple(
-            dict.fromkeys((*stop_token_sequences, *force_sequence_completion_token_sequences))
-        )
-        initial_forced_tool_token_ids = () if thinking_budget else forced_tool_token_ids
-        post_thinking_forced_tool_token_ids = forced_tool_token_ids if thinking_budget else ()
-        suppress_token_ids = tuple(
-            dict.fromkeys(
-                (
-                    *(int(token) for token in (request.suppress_token_ids or ())),
-                    *no_tool_suppress_token_ids,
-                    *reasoning_off_suppress_token_ids,
-                )
-            )
-        )
-        return SamplingParams(
-            max_tokens=max_tokens,
-            logprobs=_request_logprobs_enabled(request),
-            top_logprobs=_request_top_logprobs(request),
-            temperature=float(request.temperature if request.temperature is not None else 0.0),
-            top_p=float(request.top_p if request.top_p is not None else 1.0),
-            top_k=int(request.top_k if request.top_k is not None else 0),
-            min_p=float(request.min_p if request.min_p is not None else 0.0),
-            repetition_penalty=float(request.repetition_penalty if request.repetition_penalty is not None else 1.0),
-            presence_penalty=float(request.presence_penalty if request.presence_penalty is not None else 0.0),
-            frequency_penalty=float(request.frequency_penalty if request.frequency_penalty is not None else 0.0),
-            logit_bias=request.logit_bias or (),
-            suppress_token_ids=suppress_token_ids,
-            min_tokens=int(request.min_tokens if request.min_tokens is not None else 0),
-            eos_token_id=_request_eos_token_id(request, engine),
-            stop_token_ids=stop_token_ids,
-            stop_token_sequences=stop_token_sequences,
-            forced_tokens_pending=initial_forced_tool_token_ids,
-            forced_token_reason="tool_choice_required" if initial_forced_tool_token_ids else None,
-            post_thinking_forced_tokens_pending=post_thinking_forced_tool_token_ids,
-            post_thinking_forced_token_reason="tool_choice_required" if post_thinking_forced_tool_token_ids else None,
-            force_sequence_completion_token_sequences=force_sequence_completion_token_sequences,
-            force_sequence_completion_reason=(
-                "tool_call_sequence_completion" if force_sequence_completion_token_sequences else None
-            ),
-            json_object_close_forcing=_json_object_close_forcing_for_phase(
-                request,
-                engine,
-                thinking_budget=thinking_budget,
-                prepared_thinking=prepared_thinking,
-                chat_default_max_tokens=config.chat_default_max_tokens,
-            ),
-            tool_call_constraint=tool_call_constraint,
-            grammar=_grammar_sampling_spec(
-                request,
-                engine,
-                prepared_thinking=(
-                    prepared_thinking if isinstance(request, ChatCompletionRequest) else None
-                ),
-            ),
-            ignore_eos=bool(request.ignore_eos),
-            kv_storage=request.kv_storage or config.kv_storage,
-            kv_scale_dtype=request.kv_scale_dtype or config.kv_scale_dtype,
-            kv_scale_granularity=request.kv_scale_granularity or config.kv_scale_granularity,
-            seed=request.seed,
-            deadline_at=deadline_at,
-            cancellation_token=cancellation_token,
-            resident_session_key=resident_session_key,
-            resident_session_cache_action=(
-                _session_cache_action(request)
-                if resident_session_key is not None
-                and isinstance(request, ChatCompletionRequest)
-                else None
-            ),
-            **thinking_budget,
-        )
-
-    def chat_prompt_for_request(request: ChatCompletionRequest, engine: Any) -> str:
-        max_context = effective_max_context_tokens(engine)
-        prompt, _thinking = _render_chat_prompt_for_request(
-            request,
-            chat_default_max_tokens=config.chat_default_max_tokens,
-            engine=engine,
-            max_context_tokens=max_context,
-        )
-        return prompt
-
-    async def generate(
-        prompts: Sequence[PromptInput],
-        request: CompletionRequest | ChatCompletionRequest,
-        *,
-        deadline_at: float | None = None,
-        cancellation_token: GenerationCancellationToken | None = None,
-        fit_context_extra: Mapping[str, Any] | None = None,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> _GeneratedBatch:
-        info_started_at = time.perf_counter()
-        generation_shape: dict[str, Any] | None = None
-        mtp_dispatch = None
-        try:
-            _validate_generation_request(
-                config,
-                request,
-                engine=getattr(app.state, "hipengine_llm", None),
-                route_unsupported_grammar=True,
-            )
-            async with session_lock:
-                engine = get_llm()
-                prompts = await _prepare_prompt_inputs_async(engine, prompts)
-                admission_started = time.perf_counter()
-                intent = speculation_intent(request, engine, prepared_thinking)
-                sampling = sampling_params(
-                    request,
-                    prompts,
-                    engine,
-                    intent=intent,
-                    deadline_at=deadline_at,
-                    cancellation_token=cancellation_token,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
-                )
-                if _request_n(request) > 1:
-                    sampling = replace(
-                        sampling,
-                        row_seeds=_row_seeds_for_request(request.seed, len(prompts)),
-                    )
-                generation_route, generation_route_decision = (
-                    _generation_route_for_request(
-                        config,
-                        intent,
-                        engine=engine,
-                        sampling=sampling,
-                        prompts=prompts,
-                        stream=bool(request.stream),
-                    )
-                )
-                await ensure_resident_context(
-                    engine,
-                    preparation_sampling(request),
-                    phase="preparation",
-                )
-                _validate_context_budget(
-                    effective_max_context_tokens(engine),
-                    engine,
-                    prompts,
-                    sampling,
-                    fit_context_extra=fit_context_extra,
-                    error_extra={
-                        "hipengine": {
-                            "routing": _routing_rejection_metadata(
-                                config,
-                                requested_model=request.model,
-                                reason="context_overflow",
-                                engine=engine,
-                            )
-                        }
-                    },
-                )
-                prompts = _with_admission_prepare_ms(
-                    prompts,
-                    (time.perf_counter() - admission_started) * 1_000.0,
-                )
-            logprobs_requested = _request_logprobs_enabled(request)
-            if logprobs_requested:
-                generation_route, generation_route_decision = (
-                    _resolve_realized_generation_route(
-                        generation_route,
-                        intent=intent,
-                        group_rows=len(prompts),
-                        sampling=sampling,
-                        precomputed_decision=generation_route_decision,
-                        engine=engine,
-                    )
-                )
-            # A logprob belongs to the token the route committed, and a
-            # speculative cycle commits several at once from verified rows the
-            # direct call below never sees. A logprobs request the plan admits
-            # to the speculative route therefore goes through the batcher like
-            # any other request, which is also the only path that can produce
-            # the metadata. A request the plan does not admit keeps the direct
-            # autoregressive call it has always used.
-            # Any speculative route keeps the batcher: the generic provider
-            # route commits several tokens per cycle exactly as the MTP route
-            # does, so the direct autoregressive call cannot produce its
-            # logprobs either.
-            speculative_logprobs = logprobs_requested and _DispatchRoute(
-                generation_route, generation_route_decision, intent,
-            ).speculates
-            if logprobs_requested and not speculative_logprobs:
-                await generation_batcher.after_startup_smoke()
-                raw_outputs = await _generate_detailed(engine, tuple(prompts), sampling)
-                scheduler_token_chunks = _backend_scheduler_token_chunks(engine)
-                direct_backend_groups = (
-                    _backend_generation_group_shape(engine, input_rows=len(prompts)),
-                )
-                generation_shape = _queue_generation_shape(
-                    route=generation_route,
-                    route_cap=generation_batcher._route_request_cap(generation_route),
-                    route_cap_applied=False,
-                    queue_group_id=f"direct-{uuid.uuid4().hex}",
-                    queue_request_count=1,
-                    queue_prompt_rows=len(prompts),
-                    item_index=0,
-                    item_prompt_offset=0,
-                    item_prompt_rows=len(prompts),
-                    backend_groups=direct_backend_groups,
-                    route_decision=generation_route_decision,
-                )
-            else:
-                queued_result = await generation_batcher.submit(
-                    tuple(prompts),
-                    sampling,
-                    detailed=True,
-                    include_batch_metadata=True,
-                    intent=intent,
-                    thinking_policy=intent.thinking_policy(
-                        config.speculative_mtp_thinking, _loaded_engine(app),
-                    ),
-                    route=generation_route,
-                    route_decision=generation_route_decision,
-                )
-                if isinstance(queued_result, _QueuedBatchResult):
-                    raw_outputs = queued_result.outputs
-                    scheduler_token_chunks = queued_result.scheduler_token_chunks
-                    generation_shape = queued_result.generation_shape
-                    mtp_dispatch = queued_result.mtp_dispatch
-                else:
-                    raw_outputs = queued_result
-                    scheduler_token_chunks = None
-        except Exception as exc:
-            # The caller counts it: a deadline it saw first replaces this error.
-            error = generation_failure_http_error(exc, requested_model=request.model)
-            if error is exc:
-                raise
-            raise error from exc
-
-        details = [_coerce_generation_output(item) for item in raw_outputs]
-        deadline_detail = _deadline_detail_from_outputs(details)
-        if deadline_detail is not None:
-            raise _deadline_exceeded_error(deadline_detail)
-        outputs = [item.text for item in details]
-        if len(outputs) != len(prompts):
-            raise OpenAIHTTPError(
-                500,
-                f"generator returned {len(outputs)} outputs for {len(prompts)} prompts",
-                error_type="server_error",
-                code="bad_generator_output",
-            )
-        if _request_logprobs_enabled(request):
-            _validate_logprob_details(details, outputs)
-        batch = _GeneratedBatch(
-            outputs=outputs,
-            usage=_usage(engine, prompts, outputs, details=details),
-            details=details,
-            prepared_prompts=tuple(prompts),
-            scheduler_token_chunks=scheduler_token_chunks,
-            generation_shape=generation_shape,
-            mtp_dispatch=mtp_dispatch,
-        )
-        if config.info:
-            _log_request_info(
-                config=config,
-                request=request,
-                usage=batch.usage,
-                timing=_generation_output_timing(details),
-                kv_pool=await _kv_pool_stream_payload_async(engine),
-                kv_request_bytes=_generation_output_kv_request_bytes(details),
-                wall_ms=(time.perf_counter() - info_started_at) * 1000.0,
-            )
-        return batch
-
-    async def generate_with_request_control(
-        prompts: Sequence[PromptInput],
-        request: CompletionRequest | ChatCompletionRequest,
-        control: _RequestControl,
-        raw_request: Request,
-        *,
-        fit_context_extra: Mapping[str, Any] | None = None,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> _GeneratedBatch:
-        try:
-            batch = await _await_with_request_control(
-                generate(
-                    prompts,
-                    request,
-                    deadline_at=control.deadline_at,
-                    cancellation_token=control.cancellation_token,
-                    fit_context_extra=fit_context_extra,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
-                ),
-                control,
-            )
-        except OpenAIHTTPError as exc:
-            request_outcome(raw_request).failed(exc)
-            raise
-        # Noted here, not in ``generate``: a deadline can expire first and
-        # discard the partial answer the engine still returns.
-        request_outcome(raw_request).answered(batch.usage)
-        return batch
-
-    async def prepare_single_stream(
-        request: CompletionRequest | ChatCompletionRequest,
-        prompt: PromptInput,
-        control: _RequestControl,
-        mtp_dispatch: _MTPDispatch,
-        *,
-        prepared_thinking: _ThinkingControl | None = None,
-        resident_session_key: str | None = None,
-    ) -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
-        async def prepare_stream() -> tuple[Any, SamplingParams, _DispatchRoute, PromptInput]:
-            async with session_lock:
-                # The lock can become available while request control drains a
-                # cancelled waiter. Do not start engine work during that drain.
-                await _raise_for_request_control(control)
-                control.cancellation_token.raise_if_cancelled()
-                engine = get_llm()
-                generation_prompt = prompt
-                # Chat has already rendered and prepared its prompt before SSE.
-                if isinstance(request, CompletionRequest):
-                    generation_prompt = await _prepare_prompt_input_async(engine, prompt)
-                admission_started = time.perf_counter()
-                intent = speculation_intent(request, engine, prepared_thinking)
-                sampling = sampling_params(
-                    request,
-                    (generation_prompt,),
-                    engine,
-                    intent=intent,
-                    deadline_at=control.deadline_at,
-                    cancellation_token=control.cancellation_token,
-                    prepared_thinking=prepared_thinking,
-                    resident_session_key=resident_session_key,
-                )
-                planned = _DispatchRoute(
-                    *_generation_route_for_request(
-                        config,
-                        intent,
-                        engine=engine,
-                        sampling=sampling,
-                        prompts=(generation_prompt,),
-                        stream=True,
-                    ),
-                    intent,
-                )
-                mtp_dispatch.stream_plan = planned.decision
-                dispatch = _prepared_stream_dispatch(
-                    planned,
-                    breaker=app.state.hipengine_mtp_circuit_breaker,
-                    engine=engine,
-                    prompt=generation_prompt,
-                    sampling=sampling,
-                )
-                await ensure_resident_context(
-                    engine,
-                    preparation_sampling(request),
-                    phase="preparation",
-                )
-                _validate_context_budget(
-                    effective_max_context_tokens(engine),
-                    engine,
-                    (generation_prompt,),
-                    sampling,
-                    error_extra={
-                        "hipengine": {
-                            "routing": _routing_rejection_metadata(
-                                config,
-                                requested_model=request.model,
-                                reason="context_overflow",
-                                engine=engine,
-                            )
-                        }
-                    },
-                )
-                generation_prompt = _with_admission_prepare_ms(
-                    (generation_prompt,),
-                    (time.perf_counter() - admission_started) * 1_000.0,
-                )[0]
-                return engine, sampling, dispatch, generation_prompt
-
-        # Waiting for the session lock is part of the request deadline.
-        return await _await_with_request_control(prepare_stream(), control)
-
-    def submit_single_stream(
-        generation_prompt: PromptInput,
-        sampling: SamplingParams,
-        mtp_dispatch: _MTPDispatch,
-        request: CompletionRequest | ChatCompletionRequest,
-        dispatch: _DispatchRoute,
-        engine: Any,
-    ) -> AsyncIterator[GenerationStreamChunk]:
-        return generation_batcher.stream(
-            (generation_prompt,),
-            sampling,
-            mtp_dispatch=mtp_dispatch,
-            intent=dispatch.intent,
-            thinking_policy=dispatch.intent.thinking_policy(
-                config.speculative_mtp_thinking, _loaded_engine(app),
-            ),
-            route=dispatch.route,
-            route_decision=dispatch.decision,
-        )
-
-    async def report_stream_failure(
-        exc: Exception,
-        *,
-        endpoint: str,
-        requested_model: str | None,
-        raw_request: Request,
-        request_at_fault: bool = True,
-    ) -> tuple[OpenAIHTTPError, bool]:
-        """Report the failure and return its error and partial usage eligibility.
-
-        Replay precedes any partial usage and terminal events.
-        """
-        outcome = request_outcome(raw_request)
-        if failure_http_error(exc) is None:
-            # Backend exception formatting can itself fail. Count first.
-            outcome.failed()
-        error = generation_failure_http_error(
-            exc, requested_model=requested_model, request_at_fault=request_at_fault,
-        )
-        outcome.failed(error)
-        # An expired deadline can also be a cancellation. The answer decides.
-        partial_usage = isinstance(exc, GenerationCancelled) and error.code == "cancelled"
-        _log_stream_failure(
-            endpoint,
-            status_code=error.status_code,
-            code=error.code,
-            param=error.param,
-            message=error.message,
-        )
-        await _maybe_write_stream_error_replay_artifact(
-            config,
-            raw_request,
-            message=error.message,
-            status_code=error.status_code,
-            code=error.code,
-            param=error.param,
-            error_type=error.error_type,
-            finish_details=error.finish_details,
-            extra=error.extra,
-            engine=getattr(app.state, "hipengine_llm", None),
-        )
-        return error, partial_usage
 
     async def stream_completion_one(
         prompt: PromptInput,
@@ -2709,7 +661,7 @@ def create_app(
                 sampling,
                 dispatch,
                 generation_prompt,
-            ) = await prepare_single_stream(
+            ) = await service.prepare_single_stream(
                 request,
                 prompt,
                 control,
@@ -2725,7 +677,7 @@ def create_app(
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
-                submit_single_stream(
+                service.submit_single_stream(
                     generation_prompt,
                     sampling,
                     mtp_dispatch,
@@ -2800,7 +752,7 @@ def create_app(
                 ],
                 (backend_detail,),
             )
-            request_outcome(raw_request).answered(usage)
+            failures.outcome(raw_request).answered(usage)
             if config.info:
                 _log_request_info(
                     config=config,
@@ -2860,7 +812,7 @@ def create_app(
                 )
             yield "data: [DONE]\n\n"
         except Exception as exc:
-            error, partial_usage = await report_stream_failure(
+            error, partial_usage = await failures.report_stream(
                 exc,
                 endpoint="POST /v1/completions stream",
                 requested_model=request.model,
@@ -2957,7 +909,7 @@ def create_app(
                 last_startup_memory=last_startup_memory,
                 last_startup_checks=last_startup_checks,
             ),
-            configured_max_context_tokens=configured_max_context_tokens(),
+            configured_max_context_tokens=context.configured_max_tokens(),
             effective_max_context_tokens=effective_context,
             loaded_model_count=0 if engine is None else 1,
             kv_capability=deepcopy(_kv_capability_provenance(engine)),
@@ -2984,11 +936,11 @@ def create_app(
                 )
             ),
             queue=ReadinessQueue(
-                depth=generation_batcher.queue_depth(),
-                max_depth=generation_batcher.max_queue_size(),
-                worker_active=generation_batcher.active(),
-                active_requests=generation_batcher.active_requests(),
-                max_active_requests=generation_batcher.max_active_requests(),
+                depth=service.batcher.queue_depth(),
+                max_depth=service.batcher.max_queue_size(),
+                worker_active=service.batcher.active(),
+                active_requests=service.batcher.active_requests(),
+                max_active_requests=service.batcher.max_active_requests(),
             ),
             sessions=deepcopy(session_store.summary()),
             config=ReadinessConfig(
@@ -3065,7 +1017,7 @@ def create_app(
         engine = getattr(app.state, "hipengine_llm", None)
         model_identity = _server_model_identity(config, engine)
         readiness: _ReadinessState = app.state.hipengine_readiness
-        configured_context = configured_max_context_tokens()
+        configured_context = context.configured_max_tokens()
         effective_context = getattr(app.state, "hipengine_effective_max_context_tokens", None)
         return {
             "object": "list",
@@ -3114,7 +1066,7 @@ def create_app(
         # prepared: a refusal has to name the refused setting, not surface as an
         # unhandled 500 that hides the remedy from the operator.
         try:
-            return _capabilities_payload()
+            return capabilities_payload(config, app.state, context)
         except ResidentPreparationError as exc:
             raise _resident_prepare_http_error(exc) from exc
         except OpenAIHTTPError:
@@ -3126,330 +1078,6 @@ def create_app(
                 error_type="server_error",
                 code="capabilities_unavailable",
             ) from exc
-
-    def _capabilities_payload() -> dict[str, Any]:
-        engine = getattr(app.state, "hipengine_llm", None)
-        model_identity = _server_model_identity(config, engine)
-        tokenizer_caps = _tokenizer_capability_flags(engine)
-        chat_protocol_target = _model_chat_protocol_target(engine)
-        chat_template_family = str(
-            getattr(chat_protocol_target, "chat_template_family", "qwen")
-        )
-        reasoning_parser_name = str(
-            getattr(chat_protocol_target, "reasoning_parser_name", "qwen_tags")
-        )
-        chat_tool_parser = getattr(chat_protocol_target, "chat_tool_parser", None)
-        stream_logprobs = _engine_supports_stream_logprobs(engine)
-        configured_context = configured_max_context_tokens()
-        cached_context = getattr(app.state, "hipengine_effective_max_context_tokens", None)
-        effective_context = configured_context if configured_context is not None else cached_context
-        gguf_native_candidate = Path(str(config.model)).suffix.lower() == ".gguf"
-        native_gpu_capability = {
-            "enabled": _env_flag(
-                "HIPENGINE_QWEN35_NATIVE_SAMPLER",
-                default=True,
-            ),
-            "env": "HIPENGINE_QWEN35_NATIVE_SAMPLER",
-            "disable_env": "HIPENGINE_QWEN35_NATIVE_SAMPLER=0",
-            "scope": "paro_c1_and_serial_per_slot_c_gt_1",
-            "c_gt_1": "serial_per_slot_when_all_rows_supported",
-            "true_batched_c_gt_1": False,
-            "default_path": True,
-            "top_k_max": 64,
-            "top_p_min_p": "exact_full_vocab_top_k_0_and_bounded_top_k",
-            "selected_logprobs": True,
-            "top_logprobs": {
-                "full_vocab_top_k_0": True,
-                "bounded_top_k": True,
-                "max": 64,
-                "constraint": "top_k=0 or top_logprobs <= top_k <= 64",
-            },
-            "processors": [
-                "logit_bias",
-                "repetition_penalty",
-                "presence_penalty",
-                "frequency_penalty",
-                "suppress_token_ids",
-                "min_tokens",
-            ],
-            "post_selection_controls": [
-                "stop_token_ids",
-                "stop_token_sequences",
-            ],
-            "unsupported": list(NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES),
-        }
-        if gguf_native_candidate:
-            native_gpu_capability.update(
-                {
-                    "enable_env": "HIPENGINE_QWEN35_NATIVE_SAMPLER=1",
-                    "scope": "gguf_resident_c1_and_dense_compatible_c_gt_1",
-                    "c_gt_1": (
-                        "single_batched_launch_when_compatible_else_native_rows"
-                    ),
-                    "true_batched_c_gt_1": True,
-                    "default_path": True,
-                    "unsupported": [
-                        capability
-                        for capability in NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES
-                        if capability not in {"true_batched_c_gt_1", "gguf"}
-                    ],
-                }
-            )
-        return {
-            "object": "hipengine.capabilities",
-            "effective_env": _effective_hipengine_env(),
-            "model": {
-                "id": model_identity["id"],
-                "path": config.model,
-                "backend": model_identity["backend"],
-                "quant": model_identity["quant"],
-                "kv_capability": _kv_capability_provenance(engine),
-                "execution_profile": _server_execution_profile(config, engine),
-            },
-            "context": {
-                "configured_max_context_tokens": configured_context,
-                "effective_max_context_tokens": None if effective_context is None else int(effective_context),
-                "chat_default_max_tokens": config.chat_default_max_tokens,
-                "chat_default_mode": "auto" if config.chat_default_max_tokens is None else "bounded",
-                "overflow_policy_field": "session.context_overflow_policy",
-                "default_overflow_policy": "reject",
-                "overflow_policies": list(_SESSION_CONTEXT_OVERFLOW_POLICIES),
-            },
-            "tokenizer": {
-                "tokenize": tokenizer_caps["tokenize"],
-                "detokenize": tokenizer_caps["detokenize"],
-                "count_tokens": tokenizer_caps["count_tokens"],
-                "name": None if engine is None else type(engine).__name__,
-            },
-            "chat_template": {
-                "family": chat_template_family,
-                "reasoning_parser": reasoning_parser_name,
-                "reasoning_tags": True,
-                "tool_call_tags": True,
-            },
-            "features": {
-                "completions": True,
-                "chat_completions": True,
-                "streaming": True,
-                "stream_options": {
-                    "include_usage": True,
-                    "include_hipengine": True,
-                },
-                "stream_metadata": {
-                    "metadata_version": 1,
-                    "events": ["role", "delta", "tool_call", "done", "usage", "error"],
-                    "timing": [
-                        "elapsed_ms",
-                        "ttft_ms",
-                        "decode_elapsed_ms",
-                        "decode_tokens_per_second",
-                        "backend_*",
-                    ],
-                    "server_wall_timing": True,
-                    "backend_prefill_timing": "GenerationTelemetry.timing_when_available",
-                    "choice_phase": True,
-                    "choice_finish_details": True,
-                    "choice_generated_token_ids": (
-                        "done_event_when_backend_supplies_exact_ids"
-                    ),
-                    "choice_token_accounting": tokenizer_caps["count_tokens"],
-                    "choice_token_accounting_scopes": (
-                        ["live_delta", "buffered_delta", "final_choice"]
-                        if tokenizer_caps["count_tokens"]
-                        else []
-                    ),
-                    "choice_decode_state": tokenizer_caps["count_tokens"],
-                    "choice_decode_state_scopes": (
-                        ["live_delta", "buffered_delta", "final_choice"]
-                        if tokenizer_caps["count_tokens"]
-                        else []
-                    ),
-                    "backend_telemetry_scopes": [
-                        "live_chunk",
-                        "buffered_delta_safe_decode_state",
-                        "buffered_done",
-                    ],
-                    "live_many_chunks": {
-                        "available": _engine_supports_stream_many(engine),
-                        "source": "engine.stream_many_detailed",
-                        "capability": "engine.supports_stream_many",
-                        "requires_row_index": "GenerationTelemetry.decode_state.row_index",
-                        "public_surfaces": [
-                            "chat_answer_delta",
-                            "chat_reasoning_delta",
-                        ],
-                        "safe_request_shape": {
-                            "chat_n_gt_1": True,
-                            "tools": False,
-                            "structured_outputs": False,
-                            "logprobs": False,
-                            "stop": False,
-                            "continuation": False,
-                        },
-                        "fallback": "buffered_scheduler_chunks_or_buffered_choice",
-                    },
-                    "buffered_scheduler_chunks": {
-                        "source": "engine_or_wrapped_generator.last_batch_generation.scheduler_token_chunks",
-                        "requires_single_http_request_batch": True,
-                        "text_must_reconstruct_public_choice": True,
-                        "public_surfaces": [
-                            "completion_delta",
-                            "chat_answer_delta",
-                            "chat_reasoning_delta_without_logprobs",
-                            "chat_reasoning_delta_with_private_logprobs",
-                            "chat_content_logprob_delta",
-                            "chat_structured_delta_validated",
-                            "chat_tool_argument_delta_validated",
-                        ],
-                        "fallback_surfaces": [
-                            "coalesced_multi_request_batch",
-                            "raw_text_mismatch",
-                            "invalid_tool_call",
-                            "unmappable_tool_arguments",
-                            "structured_validation_failure",
-                            "unmappable_logprobs",
-                        ],
-                        "fallback_diagnostics": [
-                            "choices[].hipengine.withheld_scheduler_tool_chunks",
-                            "choices[].hipengine.withheld_scheduler_logprob_chunks",
-                        ],
-                    },
-                    "routing": "stream_options.include_hipengine",
-                    "kv_pool": "done_and_usage_events_when_engine_exposes_kv_pool_stats",
-                },
-                "choice_telemetry": _choice_telemetry_capability(),
-                "generation_shape": {
-                    "non_streaming": True,
-                    "response_path": "hipengine.generation_shape",
-                    "schema_version": 1,
-                    "route_cap_scope": "queue_requests",
-                    "separates": [
-                        "automatic_route_decision",
-                        "route_cap",
-                        "queue_group_requests",
-                        "queue_group_prompt_rows",
-                        "backend_group_rows",
-                        "verifier_rows",
-                    ],
-                    "streaming": False,
-                },
-                "exact_token_prompts": {
-                    "completions": True,
-                    "request_forms": ["token_ids", "token_id_rows"],
-                    "direct_api": "LLM.generate_detailed/stream_detailed(token_id_rows, sampling_params)",
-                    "streaming": True,
-                    "streaming_mode": {
-                        "single_row": "live",
-                        "multiple_rows": "buffered",
-                    },
-                    "echo": False,
-                    "response_identity": "hipengine.prompt_token_accounting",
-                    "generated_id_oracle": "hipengine.token_accounting.choice_generated_token_ids",
-                },
-                "structured_outputs": _structured_outputs_capability(
-                    tokenizer_backed=(
-                        tokenizer_caps["tokenize"] and tokenizer_caps["detokenize"]
-                    ),engine=engine
-                ),
-                "grammars": _grammar_capability(engine),
-                "finish_details": True,
-                "token_diagnostics": {
-                    "tokenize": tokenizer_caps["tokenize"],
-                    "detokenize": tokenizer_caps["detokenize"],
-                    "count_tokens": tokenizer_caps["count_tokens"],
-                    "fit_context": tokenizer_caps["count_tokens"],
-                    "session_aware_chat": tokenizer_caps["count_tokens"],
-                },
-                "tools": _tools_capability(
-                    tokenizer_backed=tokenizer_caps["tokenize"],
-                    strict_decoding_backed=(
-                        tokenizer_caps["tokenize"] and tokenizer_caps["detokenize"]
-                    ),
-                    tool_parser=chat_tool_parser,
-                ),
-                "multimodal": _multimodal_capability(config, engine=engine),
-                "reasoning_controls": _reasoning_controls_capability(
-                    tokenizer_backed=tokenizer_caps["tokenize"],
-                    engine=engine,
-                    include_diagnostics=True,
-                ),
-                "logprobs": {
-                    "completions": True,
-                    "chat": True,
-                    "top_logprobs_max": 20,
-                    "streaming": "live_chunk_metadata" if stream_logprobs else "buffered",
-                    "live_chunk_metadata": stream_logprobs,
-                    "live_chunk_metadata_capability": "engine.supports_stream_logprobs",
-                    "chat_reasoning_private_stream_metadata": "choices[].hipengine.reasoning_logprobs",
-                    "requires_backend_token_metadata": True,
-                    "omission_reasons": [_LOGPROB_OMISSION_REASON, _PROMPT_LOGPROB_OMISSION_REASON],
-                    "missing_backend_metadata_error": {
-                        "code": "unsupported_feature",
-                        "status_code": 501,
-                        "param": "logprobs",
-                    },
-                },
-                "request_timeouts": {
-                    "timeout_ms": True,
-                    "default_timeout_ms": config.request_timeout_ms,
-                    "client_disconnect": True,
-                    "cooperative_backend_deadline": True,
-                    "cooperative_backend_cancel": True,
-                    "preemptive_decode_cancel": False,
-                },
-            },
-            "sampling": {
-                "modes": ["greedy", "temperature"],
-                "execution_modes": [
-                    "greedy_fast",
-                    "processed_argmax",
-                    "host_logits_sample",
-                    "gpu_sample",
-                ],
-                "parameters": [
-                    "temperature",
-                    "top_p",
-                    "top_k",
-                    "min_p",
-                    "repetition_penalty",
-                    "presence_penalty",
-                    "frequency_penalty",
-                    "logit_bias",
-                    "suppress_token_ids",
-                    "min_tokens",
-                    "eos_token_id",
-                    "json_object_close_forcing",
-                    "seed",
-                    "n",
-                    "stop",
-                ],
-                "native_gpu": native_gpu_capability,
-                "speculative_mtp": _speculative_mtp_capability(config, engine=engine),
-                "speculative": _speculative_provider_capability(config, engine=engine),
-            },
-            "cache": {
-                "prefix_cache": prefix_cache_mode,
-                "kv_storage": config.kv_storage,
-                "kv_scale_dtype": config.kv_scale_dtype,
-                "kv_scale_granularity": config.kv_scale_granularity,
-            },
-            "sessions": {
-                "resident_context": True,
-                "commit_policy": _session_commit_policy_capability(engine=engine),
-                "continuations": _session_continuation_capability(),
-                "metadata": _session_metadata_capability(config.max_chat_sessions),
-            },
-            "admission": _admission_capability(config, engine=engine),
-            "song_generation": _song_generation_capability(config, engine=engine),
-            "routing": {
-                "loaded_model_count": 0 if engine is None else 1,
-                "multiple_models": False,
-            },
-            "parallelism": _parallelism_capability(),
-            "decode": _decode_capability_summary(engine),
-            "errors": _error_taxonomy_manifest(),
-            "unsupported_fields": _known_unsupported_fields(engine),
-        }
 
     @app.post("/v1/hipengine/speculative_mtp/rollback")
     async def rollback_speculative_mtp(
@@ -3471,7 +1099,7 @@ def create_app(
 
     @app.post("/v1/hipengine/tokenize")
     async def tokenize(request: TokenizeRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-        engine = get_llm()
+        engine = service.engine()
         tokenize_started = time.perf_counter()
         token_ids = await run_in_threadpool(_tokenize_text, engine, request.text)
         tokenize_ms = max(0.0, (time.perf_counter() - tokenize_started) * 1_000.0)
@@ -3498,7 +1126,7 @@ def create_app(
 
         from hipengine.benchmark.teacher_forced_eval import evaluate_teacher_forced
 
-        engine = get_llm()
+        engine = service.engine()
         try:
             payload = await run_in_threadpool(
                 evaluate_teacher_forced,
@@ -3521,7 +1149,7 @@ def create_app(
 
     @app.post("/v1/hipengine/detokenize")
     async def detokenize(request: DetokenizeRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-        engine = get_llm()
+        engine = service.engine()
         token_ids = tuple(int(token) for token in request.token_ids)
         text = await run_in_threadpool(_detokenize_ids, engine, token_ids, request.skip_special)
         return {
@@ -3532,9 +1160,9 @@ def create_app(
 
     @app.post("/v1/hipengine/count_tokens")
     async def count_tokens(request: TokenDiagnosticRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-        engine = get_llm()
-        max_context = effective_max_context_tokens(engine)
-        rendered = await diagnostic_render_for_request(request, engine)
+        engine = service.engine()
+        max_context = context.effective_max_tokens(engine)
+        rendered = await chat_context.render_diagnostic(request, engine)
         text = str(rendered["text"])
         input_type = str(rendered["input_type"])
         tokenize_started = time.perf_counter()
@@ -3562,9 +1190,9 @@ def create_app(
 
     @app.post("/v1/hipengine/fit_context")
     async def fit_context(request: FitContextRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-        engine = get_llm()
-        max_context = effective_max_context_tokens(engine)
-        rendered = await diagnostic_render_for_request(request, engine, apply_context_policy=True)
+        engine = service.engine()
+        max_context = context.effective_max_tokens(engine)
+        rendered = await chat_context.render_diagnostic(request, engine, apply_context_policy=True)
         text = str(rendered["text"])
         input_type = str(rendered["input_type"])
         prompt_tokens = await run_in_threadpool(_count_tokens_strict, engine, text)
@@ -3621,7 +1249,7 @@ def create_app(
         server sees that as a cancelled task or, while sending, a closed iterator.
         """
 
-        outcome = request_outcome(raw_request)
+        outcome = failures.outcome(raw_request)
         try:
             async for item in iterator:
                 if item == "data: [DONE]\n\n":
@@ -3653,7 +1281,7 @@ def create_app(
             for event in events():
                 yield event
         except Exception as exc:
-            error, _ = await report_stream_failure(
+            error, _ = await failures.report_stream(
                 exc,
                 endpoint="POST /v1/completions stream",
                 requested_model=request.model,
@@ -3689,7 +1317,7 @@ def create_app(
         resident pipeline; a second concurrent request is refused with 429.
         """
 
-        engine = get_llm()
+        engine = service.engine()
         _validate_model(config, request.model, engine=engine)
         response_format = str(request.response_format).strip().lower()
         if response_format not in ("wav", "json"):
@@ -3821,7 +1449,7 @@ def create_app(
                 current_tokenizer_metadata=current_tokenizer_metadata,
             )
         except SessionStateError as exc:
-            raise session_state_http_error(exc) from exc
+            raise failures.session_error(exc) from exc
         _apply_continuation_defaults(request, continuation)
         prompts = continuation.resume_prompts() if continuation is not None else _normalize_prompts(request.prompt)
         n = _request_n(request)
@@ -3847,7 +1475,7 @@ def create_app(
                 ),
                 media_type="text/event-stream",
             )
-        batch = await generate_with_request_control(expanded_prompts, request, control, raw_request)
+        batch = await service.generate(expanded_prompts, request, control, raw_request)
         response_id = f"cmpl-{uuid.uuid4().hex}"
         created = int(time.time())
         choices = []
@@ -4020,7 +1648,7 @@ def create_app(
                 ),
                 media_type="text/event-stream",
             )
-        request_outcome(raw_request).ended()
+        failures.outcome(raw_request).ended()
         return response
 
     @app.post("/v1/chat/completions", response_model=None)
@@ -4045,7 +1673,7 @@ def create_app(
         # get_llm() to read its declarations.
         has_media = request_has_media(request.messages)
         if has_media and attached_engine is None:
-            attached_engine = get_llm()
+            attached_engine = service.engine()
         vision_target = (
             _model_chat_protocol_target(attached_engine, initialize=True)
             if has_media and attached_engine is not None
@@ -4111,7 +1739,7 @@ def create_app(
                     code="unsupported_parameter",
                 )
             prompt, media = multimodal_input
-            engine = get_llm()
+            engine = service.engine()
             # A prompt-driven model's task *is* its prompt. An image-only
             # request (no text part, or only whitespace) means "do the model's
             # default task", so substitute the engine's declared prompt rather
@@ -4155,7 +1783,7 @@ def create_app(
                 chat_request = _chat_request_with_messages(request, [ChatMessage(role='user', content=content)])
                 prompt, thinking = _render_chat_prompt_for_request(
                     chat_request, chat_default_max_tokens=config.chat_default_max_tokens,
-                    engine=engine, max_context_tokens=effective_max_context_tokens(engine),
+                    engine=engine, max_context_tokens=context.effective_max_tokens(engine),
                     # The media route admits one user message and no tools, so
                     # there is no transcript; the text-only ChatML check would
                     # reject the typed media parts.
@@ -4163,7 +1791,7 @@ def create_app(
                 )
                 if _request_completion_cap(chat_request) is None:
                     counter = getattr(engine, 'count_multimodal_tokens', None)
-                    capacity = effective_max_context_tokens(engine)
+                    capacity = context.effective_max_tokens(engine)
                     if callable(counter) and capacity is not None:
                         try:
                             count = await _await_with_request_control(
@@ -4177,9 +1805,9 @@ def create_app(
                             chat_request.max_completion_tokens = (
                                 remaining if default is None else min(max(0, int(default)), remaining)
                             )
-                sampling = sampling_params(
+                sampling = service.sampling_params(
                     chat_request, (prompt,), engine,
-                    intent=speculation_intent(chat_request, engine, thinking), deadline_at=control.deadline_at,
+                    intent=service.speculation_intent(chat_request, engine, thinking), deadline_at=control.deadline_at,
                     cancellation_token=control.cancellation_token, prepared_thinking=thinking,
                 )
             try:
@@ -4193,10 +1821,10 @@ def create_app(
                     control,
                 )
             except Exception as exc:
-                error = generation_failure_http_error(exc, requested_model=request.model)
+                error = failures.generation_error(exc, requested_model=request.model)
                 if isinstance(exc, (ValueError, NotImplementedError)):
                     error.param = "messages"
-                request_outcome(raw_request).failed(error)
+                failures.outcome(raw_request).failed(error)
                 if error is exc:
                     raise
                 raise error from exc
@@ -4275,7 +1903,7 @@ def create_app(
                 [str(message.get("reasoning_content") or "")],
                 (detail,),
             )
-            outcome = request_outcome(raw_request)
+            outcome = failures.outcome(raw_request)
             outcome.answered(response["usage"])
             outcome.ended()
             return response
@@ -4287,7 +1915,7 @@ def create_app(
                 requested_model=request.model,
             )
         except SessionStateError as exc:
-            raise session_state_http_error(exc) from exc
+            raise failures.session_error(exc) from exc
         try:
             try:
                 continuation = await session_store.pop_continuation(
@@ -4299,18 +1927,18 @@ def create_app(
                     current_tokenizer_metadata=current_tokenizer_metadata,
                 )
             except SessionStateError as exc:
-                raise session_state_http_error(exc) from exc
+                raise failures.session_error(exc) from exc
             _apply_continuation_defaults(request, continuation)
             control = _request_control(config, request, raw_request)
 
             async def prepare_prompt() -> _ChatContextRender:
-                async with session_lock:
-                    engine = get_llm()
+                async with service.preparation_lock:
+                    engine = service.engine()
                     # A separately configured provider's request is not prepared here.
                     if not _speculation_intent(config, request, engine=engine).provider:
-                        await ensure_resident_context(
+                        await context.ensure(
                             engine,
-                            preparation_sampling(request),
+                            context.preparation_sampling(request),
                             phase="preparation",
                         )
                     if continuation is not None:
@@ -4331,7 +1959,7 @@ def create_app(
                             code="invalid_request",
                             param="messages",
                         )
-                    return await render_chat_context_for_request(
+                    return await chat_context.render(
                         request,
                         engine,
                         apply_context_policy=True,
@@ -4342,7 +1970,7 @@ def create_app(
             generation_prompt = (
                 prepared_prompt.prepared_prompt
                 if prepared_prompt.prepared_prompt is not None
-                else await _prepare_prompt_input_async(get_llm(), prompt)
+                else await _prepare_prompt_input_async(service.engine(), prompt)
             )
             fit_context_extra = prepared_prompt.fit_context_extra
             resident_session_key = (
@@ -4383,7 +2011,7 @@ def create_app(
             n = _request_n(request)
             prompts = tuple(generation_prompt for _ in range(n))
             try:
-                batch = await generate_with_request_control(
+                batch = await service.generate(
                     prompts,
                     request,
                     control,
@@ -4393,7 +2021,7 @@ def create_app(
                     resident_session_key=resident_session_key,
                 )
             except OpenAIHTTPError as exc:
-                await commit_chat_session_error(
+                await chat_context.commit_error(
                     request,
                     request_messages=request.messages,
                     exc=exc,
@@ -4591,7 +2219,7 @@ def create_app(
                 response,
                 engine=getattr(app.state, "hipengine_llm", None),
             )
-            request_outcome(raw_request).ended()
+            failures.outcome(raw_request).ended()
             return response
         finally:
             await session_store.release(admitted_session_id)
@@ -4630,17 +2258,17 @@ def create_app(
             if _chat_live_many_streaming_allowed(request):
 
                 async def prepare_many_stream() -> tuple[Any, SamplingParams] | None:
-                    async with session_lock:
-                        engine = get_llm()
-                        await ensure_resident_context(engine, preparation_sampling(request), phase="preparation")
+                    async with service.preparation_lock:
+                        engine = service.engine()
+                        await context.ensure(engine, context.preparation_sampling(request), phase="preparation")
                         if not _engine_supports_stream_many(engine):
                             return None
-                        intent = speculation_intent(request, engine, prepared_thinking)
+                        intent = service.speculation_intent(request, engine, prepared_thinking)
                         if intent.explicit_mtp or intent.provider:
                             # Live rows run without a route decision. Buffered
                             # generation plans speculation or refuses it by name.
                             return None
-                        sampling = sampling_params(
+                        sampling = service.sampling_params(
                             request,
                             prompts,
                             engine,
@@ -4655,7 +2283,7 @@ def create_app(
                             row_seeds=_row_seeds_for_request(request.seed, len(prompts)),
                         )
                         _validate_context_budget(
-                            effective_max_context_tokens(engine),
+                            context.effective_max_tokens(engine),
                             engine,
                             prompts,
                             sampling,
@@ -4707,7 +2335,7 @@ def create_app(
                             routing=routing_metadata,
                         )
                     async for token in _iterate_with_request_control(
-                        generation_batcher.stream(
+                        service.batcher.stream(
                             prompts,
                             sampling,
                         ),
@@ -4791,7 +2419,7 @@ def create_app(
                         ],
                         last_stream_chunks,
                     )
-                    request_outcome(raw_request).answered(usage)
+                    failures.outcome(raw_request).answered(usage)
                     if config.info:
                         _log_request_info(
                             config=config,
@@ -4856,7 +2484,7 @@ def create_app(
                     yield "data: [DONE]\n\n"
                     return
 
-            batch = await generate_with_request_control(
+            batch = await service.generate(
                 prompts,
                 request,
                 control,
@@ -5167,7 +2795,7 @@ def create_app(
                     ),
                 )
         except Exception as exc:
-            error, _ = await report_stream_failure(
+            error, _ = await failures.report_stream(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
                 requested_model=request.model,
@@ -5226,7 +2854,7 @@ def create_app(
                 route_unsupported_grammar=True,
             )
         except OpenAIHTTPError as exc:
-            error, _ = await report_stream_failure(
+            error, _ = await failures.report_stream(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
                 requested_model=request.model,
@@ -5308,7 +2936,7 @@ def create_app(
                 sampling,
                 dispatch,
                 generation_prompt,
-            ) = await prepare_single_stream(
+            ) = await service.prepare_single_stream(
                 request,
                 generation_prompt,
                 control,
@@ -5344,7 +2972,7 @@ def create_app(
             literal_stops = _LiteralStopStream(request.stop)
             pending_stream_logprobs: list[TokenLogprob] = []
             async for token in _iterate_with_literal_stops(
-                submit_single_stream(
+                service.submit_single_stream(
                     generation_prompt,
                     sampling,
                     mtp_dispatch,
@@ -5517,7 +3145,7 @@ def create_app(
                 ],
                 (backend_detail,),
             )
-            request_outcome(raw_request).answered(usage)
+            failures.outcome(raw_request).answered(usage)
             if config.info:
                 _log_request_info(
                     config=config,
@@ -5596,7 +3224,7 @@ def create_app(
                         param="tool_calls", finish_details=finish_details,
                     )
                 if hard_error is not None:
-                    request_outcome(raw_request).failed(hard_error)
+                    failures.outcome(raw_request).failed(hard_error)
                     _log_stream_failure(
                         "POST /v1/chat/completions stream",
                         status_code=hard_error.status_code,
@@ -5734,7 +3362,7 @@ def create_app(
                 )
             yield "data: [DONE]\n\n"
         except Exception as exc:
-            error, partial_usage = await report_stream_failure(
+            error, partial_usage = await failures.report_stream(
                 exc,
                 endpoint="POST /v1/chat/completions stream",
                 requested_model=request.model,
