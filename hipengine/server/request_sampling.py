@@ -152,7 +152,7 @@ def _reasoning_off_suppress_token_ids(
         if len(ids) != 1:
             raise OpenAIHTTPError(
                 500, f"reasoning-off marker {marker!r} is not a single token",
-                code="server_error",
+                code="internal_error",
             )
         token_ids.append(int(ids[0]))
     return tuple(token_ids)

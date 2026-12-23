@@ -6,7 +6,7 @@ correct status and retryability, and that an unsupported explicit request is a
 
 Three of the four acceptance conditions are decided by pure functions:
 
-- engine closed -> ``engine_unavailable`` -> 503, retryable;
+- engine closed -> ``engine_closed`` -> 503, not retryable;
 - over capacity -> ``engine_busy`` -> 429, retryable, with ``Retry-After``;
 - unsupported explicit request -> ``unsupported_feature`` -> 501, not
   retryable.
@@ -23,10 +23,16 @@ covered here.
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
 import pytest
 
 from hipengine.generation.engine_loop import GenerationAdmissionRejected
+from hipengine import server
+from hipengine.runtime.memory_admission import ADMISSION_REFUSAL_CODE
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.request_vocabulary import _TOOL_RESULT_VALIDATION_FAILURE_REASONS
 from hipengine.server.error_payloads import (
     _ERROR_CODE_ALIASES,
     _ERROR_TAXONOMY,
@@ -34,6 +40,7 @@ from hipengine.server.error_payloads import (
     _error_extension,
     _error_taxonomy_manifest,
     _generation_admission_http_error,
+    _retry_headers,
 )
 
 
@@ -53,8 +60,8 @@ def _rejection(**overrides) -> GenerationAdmissionRejected:
 # --- The three acceptance conditions -------------------------------------
 
 
-def test_engine_closed_is_a_typed_retryable_503() -> None:
-    """Condition: engine-closed returns the typed 503."""
+def test_a_stalled_engine_is_a_typed_retryable_503() -> None:
+    """Condition: an engine that may still answer returns the typed 503."""
 
     metadata = _ERROR_TAXONOMY["engine_unavailable"]
     assert metadata["status_code"] == 503
@@ -246,6 +253,38 @@ def test_taxonomy_manifest_round_trips_the_table_and_aliases() -> None:
     } == set(_ERROR_CODE_ALIASES.items())
 
 
+def test_every_code_in_the_server_source_is_in_the_taxonomy() -> None:
+    """A new code must come with a retry verdict."""
+
+    codes = {ADMISSION_REFUSAL_CODE, *_TOOL_RESULT_VALIDATION_FAILURE_REASONS}
+    for path in Path(server.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call):
+                codes.update(
+                    keyword.value.value
+                    for keyword in node.keywords
+                    if keyword.arg == "code" and isinstance(keyword.value, ast.Constant)
+                )
+    codes.discard(None)
+    assert len(codes) > 20
+    assert {code for code in codes if _canonical_error_code(code) not in _ERROR_TAXONOMY} == set()
+
+
+@pytest.mark.parametrize("status,code,expected", [
+    (429, "engine_busy", {"x-should-retry": "true", "Retry-After": "3"}),
+    (503, "insufficient_memory", {"x-should-retry": "true", "Retry-After": "3"}),
+    (408, "deadline_exceeded", {"x-should-retry": "true"}),
+    (500, "execution_failed", {"x-should-retry": "true"}),
+    (500, "generation_failed", {"x-should-retry": "false"}),
+    (501, "unsupported_feature", {"x-should-retry": "false"}),
+    (503, "engine_closed", {"x-should-retry": "false"}),
+    (500, "not_a_real_code", {}),
+    (400, None, {}),
+])
+def test_retry_headers_say_what_the_table_says(status, code, expected) -> None:
+    assert _retry_headers(status, code, retry_after_seconds=3) == expected
+
+
 def test_every_emitted_code_is_known_to_the_taxonomy() -> None:
     """Every code the server emits must resolve to a retry verdict.
 
@@ -280,6 +319,7 @@ def test_only_declared_retryable_codes_are_retryable() -> None:
         "deadline_exceeded",
         "cancelled",
         "execution_failed",
+        "insufficient_memory",
         "routing_failed",
     } <= retryable
     # Permanent for this request: retrying reproduces the same error.
@@ -293,6 +333,13 @@ def test_only_declared_retryable_codes_are_retryable() -> None:
         "context_overflow",
         "model_unavailable",
         "internal_error",
+        # Fixed only by an operator, usually with a restart.
+        "engine_closed",
+        "speculation_unavailable",
+        "startup_failed",
+        "resident_prepare_failed",
+        # Unknown cause.
+        "generation_failed",
     } <= not_retryable
 
 
@@ -310,8 +357,8 @@ def test_unsupported_feature_is_not_retryable_while_engine_busy_is() -> None:
     assert _ERROR_TAXONOMY["unsupported_feature"]["status_code"] == 501
 
 
-def test_engine_unavailable_message_is_typed_and_actionable() -> None:
+def test_engine_closed_message_is_typed_and_actionable() -> None:
     """The 503's description must tell an operator what to do about it."""
 
-    description = _ERROR_TAXONOMY["engine_unavailable"]["description"]
+    description = _ERROR_TAXONOMY["engine_closed"]["description"]
     assert "Restart the server" in description

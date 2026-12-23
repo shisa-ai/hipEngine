@@ -56,7 +56,7 @@ Three inputs decide, in order:
 An automatic request falls back to exact strict AR when the circuit breaker
 opens or the operator rolls back MTP. The response names the reason
 (`mtp_circuit_breaker_open` or `mtp_operator_rollback`). An explicit request
-fails with `engine_unavailable` and the same reason.
+fails with `speculation_unavailable` and the same reason.
 
 ## Per-request force semantics
 

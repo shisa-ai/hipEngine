@@ -157,6 +157,7 @@ from hipengine.server.error_payloads import (
     _request_cancelled_error,
     _resident_prepare_guidance,
     _resident_prepare_http_error,
+    _retry_headers,
     _routing_rejection_metadata,
     _routing_response_metadata,
     _validation_error_param,
@@ -1984,7 +1985,12 @@ def create_app(
             param=exc.param,
             message=exc.message,
         )
-        headers = dict(exc.headers)
+        headers = {
+            **_retry_headers(
+                exc.status_code, exc.code, retry_after_seconds=config.queue_retry_after_seconds
+            ),
+            **exc.headers,
+        }
         if exc.status_code == 401:
             headers.setdefault("WWW-Authenticate", "Bearer")
         error_payload = _error_payload(
@@ -2038,6 +2044,9 @@ def create_app(
         return JSONResponse(
             status_code=422,
             content={"error": error_payload},
+            headers=_retry_headers(
+                422, "validation_error", retry_after_seconds=config.queue_retry_after_seconds
+            ),
         )
 
     @app.exception_handler(Exception)
@@ -2055,10 +2064,10 @@ def create_app(
 
         A resident service that cannot answer is reported as unavailable rather
         than as an internal fault: it is closed or unhealthy
-        (``EngineServiceClosed``), or its driver thread let a command's liveness
-        budget expire (``EngineCommandTimeout``). Neither is the request's
-        fault, and a client can retry both once the engine serves again, so
-        answering ``internal_error`` would tell it the opposite of the truth.
+        (``EngineServiceClosed``, needs a restart), or its driver thread let a
+        command's liveness budget expire (``EngineCommandTimeout``, may
+        recover). Neither is the request's fault, so neither is an
+        ``internal_error``.
 
         A request refused by the admission budget (``MemoryAdmissionRefused``)
         is a capacity answer, not a fault: the refusal is raised before anything
@@ -2116,6 +2125,12 @@ def create_app(
         return JSONResponse(
             status_code=status_code,
             content={"error": error_payload},
+            headers={
+                **_retry_headers(
+                    status_code, code, retry_after_seconds=config.queue_retry_after_seconds
+                ),
+                **error.headers,
+            },
         )
 
     def speculation_intent(

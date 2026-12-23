@@ -102,8 +102,8 @@ def test_chat_stream_rollback_after_role_before_submission(explicit, controlled,
             refusal, = rows
             assert refusal['choices'][0]['finish_reason'] == 'error'
             error = refusal['error']
-            assert error['code'] == 'engine_unavailable' and error['param'] == 'speculative_mtp'
-            assert error['hipengine']['status_code'] == 503 and error['hipengine']['retryable'] is True
+            assert error['code'] == 'speculation_unavailable' and error['param'] == 'speculative_mtp'
+            assert error['hipengine']['status_code'] == 503 and error['hipengine']['retryable'] is False
             detail = error['hipengine']['speculative_mtp']
             assert detail['reason'] == 'mtp_operator_rollback'
             assert detail['circuit_breaker']['state'] == 'operator_disabled'

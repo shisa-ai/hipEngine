@@ -622,7 +622,7 @@ def test_open_mtp_breaker_rejects_explicit_request_and_reports_state() -> None:
     assert response.status_code == 503
     body = response.json()
     assert body["error"]["param"] == "speculative_mtp"
-    assert body["error"]["code"] == "engine_unavailable"
+    assert body["error"]["code"] == "speculation_unavailable"
     assert body["error"]["hipengine"]["speculative_mtp"]["reason"] == "mtp_circuit_breaker_open"
     assert body["error"]["hipengine"]["speculative_mtp"]["circuit_breaker"]["state"] == "open"
     assert fake.mtp_calls == []
@@ -662,7 +662,7 @@ def test_open_mtp_breaker_rejects_explicit_streaming_requests(endpoint: str) -> 
     assert response.status_code == 200
     payloads = _sse_payloads(response.text)
     error = next(item["error"] for item in payloads if item.get("error"))
-    assert error["code"] == "engine_unavailable"
+    assert error["code"] == "speculation_unavailable"
     assert "mtp_circuit_breaker_open" in error["message"]
     assert not any(item.get("choices", [{}])[0].get("text") for item in payloads if item.get("choices"))
     assert fake.mtp_calls == []
@@ -801,7 +801,7 @@ def test_streaming_explicit_mtp_late_breaker_refuses(endpoint: str, controlled: 
     errors = [item["error"] for item in payloads if item.get("error")]
     assert len(errors) == 1
     error = errors[0]
-    assert error["code"] == "engine_unavailable"
+    assert error["code"] == "speculation_unavailable"
     assert error["param"] == "speculative_mtp"
     assert error["hipengine"]["speculative_mtp"]["reason"] == "mtp_circuit_breaker_open"
     assert "mtp_circuit_breaker_open" in error["message"]

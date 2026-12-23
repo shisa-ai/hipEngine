@@ -60,7 +60,7 @@ def test_explicit_mtp_cannot_fall_back_when_unavailable(operator):
             engine=engine, prompts=("prompt",), group_rows=1, output_horizon_tokens=256,
         )
     error = _speculation_refused_http_error(raised.value)
-    assert (error.status_code, error.code, error.param) == (503, "engine_unavailable", "speculative_mtp")
+    assert (error.status_code, error.code, error.param) == (503, "speculation_unavailable", "speculative_mtp")
     assert error.extra["hipengine"]["speculative_mtp"]["reason"] == (
         "mtp_operator_rollback" if operator else "mtp_circuit_breaker_open"
     )

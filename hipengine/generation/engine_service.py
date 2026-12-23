@@ -59,7 +59,7 @@ class EngineServiceClosed(RuntimeError):
 
     The message names the fatal cause the service recorded, so a caller can
     report an unavailable runtime instead of its own request fault. The server
-    maps this to a typed ``engine_unavailable`` response; a plain ``RuntimeError``
+    maps this to a typed ``engine_closed`` response; a plain ``RuntimeError``
     would reach the client as an unnamed internal error.
     """
 
@@ -71,8 +71,7 @@ class EngineCommandTimeout(TimeoutError):
     engine is already doing. The budget guards liveness, not engine work: when it
     is exhausted the service cannot say whether that work will finish, so this is
     a property of the runtime rather than of the request that happened to be
-    waiting. The server reports it the same way it reports a closed service - a
-    retryable ``engine_unavailable`` - and the message names the method, the
+    waiting. The server reports a retryable ``engine_unavailable``, and the message names the method, the
     budget, and what the driver was doing. A bare ``TimeoutError`` would instead
     be answered as a non-retryable ``internal_error`` and blame the client's
     request for a stalled server.

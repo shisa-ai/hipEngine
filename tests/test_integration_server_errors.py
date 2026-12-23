@@ -162,10 +162,12 @@ def test_closed_engine_service_answers_with_a_typed_unavailable_error() -> None:
     assert response.status_code == 503
     assert response.headers["content-type"].startswith("application/json")
     body = response.json()
-    assert body["error"]["code"] == "engine_unavailable"
+    assert body["error"]["code"] == "engine_closed"
     assert body["error"]["type"] == "server_error"
     assert body["error"]["message"] == closed_message
-    assert body["error"]["hipengine"]["retryable"] is True
+    assert body["error"]["hipengine"]["retryable"] is False
+    assert response.headers["x-should-retry"] == "false"
+    assert "Retry-After" not in response.headers
     assert body["error"]["hipengine"]["exception_type"] == "EngineServiceClosed"
 
 
@@ -227,7 +229,7 @@ def test_engine_command_timeout_answers_with_a_typed_unavailable_error() -> None
     error names the method, the budget, and the activity holding the driver thread.
     Answering the non-retryable ``internal_error`` would tell a client that its own
     request was at fault for a stalled engine, so an exhausted budget is reported
-    the way a closed service is: retryable ``engine_unavailable``.
+    as retryable ``engine_unavailable``.
     """
 
     timeout_message = (
@@ -269,6 +271,8 @@ def test_engine_command_timeout_answers_with_a_typed_unavailable_error() -> None
     assert "budget_s=300.0" in body["error"]["message"]
     assert "driver_command=control:prepare" in body["error"]["message"]
     assert body["error"]["hipengine"]["exception_type"] == "EngineCommandTimeout"
+    assert response.headers["x-should-retry"] == "true"
+    assert response.headers["Retry-After"] == "1"
 
 
 @pytest.mark.parametrize("error_class", [EngineServiceClosed, EngineCommandTimeout])
@@ -328,9 +332,11 @@ def test_closed_engine_service_mid_stream_ends_with_a_typed_error_event(error_cl
     ]
     errors = [event["error"] for event in events if isinstance(event.get("error"), dict)]
     assert errors, body
-    assert errors[-1]["code"] == "engine_unavailable"
+    assert errors[-1]["code"] == (
+        "engine_closed" if error_class is EngineServiceClosed else "engine_unavailable"
+    )
     assert errors[-1]["hipengine"]["status_code"] == 503
-    assert errors[-1]["hipengine"]["retryable"] is True
+    assert errors[-1]["hipengine"]["retryable"] is (error_class is EngineCommandTimeout)
 
 
 @pytest.mark.parametrize("stream", [False, True])

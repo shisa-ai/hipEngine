@@ -262,7 +262,7 @@ failure. Retryable admission rejections, client validation errors,
 cancellations and deadline errors do not count. An open scope stays open.
 `POST /v1/hipengine/speculative_mtp/rollback` disables MTP for all new requests without
 racing in-flight cycles, and restart resets the state. An explicit MTP request
-then fails with `engine_unavailable` and the reason `mtp_circuit_breaker_open`
+then fails with `speculation_unavailable` and the reason `mtp_circuit_breaker_open`
 or `mtp_operator_rollback` (HTTP 503, or an error event after SSE has started).
 Automatic selection may use AR and reports the substitution through
 `generation_shape.route="default"`, `generation_shape.route_decision.reason`
@@ -2278,15 +2278,37 @@ when `invalid_tool_call_error_mode="hard_error"`.
 | `deadline_exceeded` | 408 | yes | `timeout_ms` or server default deadline expired. |
 | `cancelled` | 499 | yes | Client disconnect/cancel observed at server await or stream boundaries. |
 | `engine_busy` | 429 | yes | Generation queue or chat-session cap rejected the request before generation; matched request routes include `error.hipengine.routing` with an `overload_source`. |
-| `engine_unavailable` | 503 | yes | The resident engine service is closed, unhealthy, or unresponsive and cannot accept work. `error.message` names the fatal cause the service recorded, or for an engine command that outlived its liveness budget the method, the budget, and the activity that held the driver thread. A closed or unhealthy service is also reported as `unhealthy` by `/ready`; restart the server to restore serving. |
+| `engine_unavailable` | 503 | yes | The resident engine did not answer a command within its liveness budget and may recover. `error.message` names the method, the budget, and the activity that held the driver thread. |
+| `engine_closed` | 503 | no | The resident engine closed after a fatal failure. `error.message` names the cause and `/ready` reports `unhealthy`. Restart the server to restore serving. |
+| `speculation_unavailable` | 503 | no | Speculation requested by name is switched off until the server restarts. Send the request without it. |
+| `startup_failed` | 503 | no | A startup check failed after readiness. See `/ready`, then restart the server. |
+| `resident_prepare_failed` | 503 | no | The configured context, slot count or KV policy cannot be prepared. The message names the setting to change. |
+| `capabilities_unavailable` | 503 | no | The capability report hit an unexpected fault. |
+| `generation_failed` | 500 | no | Generation failed for a reason the server does not recognise. |
+| `bad_generator_output` | 500 | no | The engine returned a different number of outputs than prompts. |
+| `invalid_api_key` | 401 | no | The API key is missing or wrong. |
+| `invalid_eval_request` | 400 | no | An evaluation request is malformed. |
+| `invalid_kv_policy` | 400 | no | A KV policy field is malformed. |
+| `unsupported_kv_policy` | 400 | no | The requested KV policy does not match what this server runs. |
+| `tool_required_not_satisfied` | 400 | no | The model made no tool call although the request required one. Normal chat `finish_details.reason`, or an opt-in hard error. |
 | `insufficient_memory` | 503 | yes | The request does not fit free device memory now and was refused before anything was allocated. The engine keeps serving. |
 | `internal_error` | 500 | no | An unexpected server fault escaped request handling. The payload still carries `error.message`, `error.code`, and `error.hipengine.exception_type`, so a client never receives a bodyless or non-JSON 500; the traceback stays in the server log. |
-| `execution_failed` | 500 | yes | The request's own execution step failed before its result could be applied, so the engine contained the failure and kept serving; `error.hipengine.execution` names the phase, the affected `request_ids`, the `work_kind`, and whether the failed step may have mutated device state (`state_mutation`). A fatal failure that closes the resident service is reported separately: `/ready` turns `unhealthy` and in-flight requests fail with `engine_unavailable`. |
+| `execution_failed` | 500 | yes | The request's own execution step failed before its result could be applied, so the engine contained the failure and kept serving; `error.hipengine.execution` names the phase, the affected `request_ids`, the `work_kind`, and whether the failed step may have mutated device state (`state_mutation`). A fatal failure that closes the resident service is reported separately: `/ready` turns `unhealthy` and in-flight requests fail with `engine_closed`. |
 | `model_unavailable` | 404 | no | Requested model is not served; legacy `error.code` is `model_not_found`; `error.hipengine.routing` describes the failed single-model match. |
 | `routing_failed` | 502 | yes | Reserved for future multi-model or multi-worker routing failures. |
 
 The same table is advertised programmatically under
 `/v1/hipengine/capabilities` as `errors`.
+
+Retry means that the same request, sent again unchanged to this server, could
+succeed without anyone stepping in. HTTP error responses repeat it as
+`x-should-retry: true` or `false`, which OpenAI SDKs obey; without it they retry
+every 5xx. Retryable 429 and 503 responses also carry `Retry-After`. Back off
+with jitter and give up after two or three attempts. Retry `deadline_exceeded`
+at most once, because a request that is too long for its timeout expires again.
+
+A stream that has started already sent HTTP 200, so its error event carries only
+`error.hipengine.retryable`. Retry it only if the partial text can be discarded.
 
 ### Health and readiness
 
@@ -2457,9 +2479,8 @@ WARNING:  ENGINE_COMMAND_SLOW: method=tokenize waited_ms=41230.5 driver_command=
 the driver is inside a scheduling tick; `queued_commands` and `active_requests` are
 the service's own depth; and `driver_alive` separates a busy driver from a stopped
 one. A command that exhausts its budget raises an error carrying the same detail,
-and the server answers the request with HTTP 503 `engine_unavailable` - retryable,
-the same shape as a closed engine service, because an engine that cannot answer is
-not the request's fault. The budget abandons the caller, not the work: the command
+and the server answers the request with a retryable HTTP 503 `engine_unavailable`,
+because an engine that cannot answer is not the request's fault. The budget abandons the caller, not the work: the command
 still runs on the driver thread once that thread is free.
 
 Replay artifacts are separately opt-in. Pass `--replay-dir /path/to/replays` or

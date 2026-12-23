@@ -45,7 +45,7 @@ FAILURES = {
         500, "execution_failed", "failed",
     ),
     "service_closed": (
-        lambda: EngineServiceClosed("engine service is closed"), 503, "engine_unavailable", "failed",
+        lambda: EngineServiceClosed("engine service is closed"), 503, "engine_closed", "failed",
     ),
     "service_stalled": (
         lambda: EngineCommandTimeout("engine did not answer"), 503, "engine_unavailable", "failed",
@@ -144,8 +144,13 @@ def test_a_failure_gets_the_same_answer_on_every_endpoint(name: str, endpoint: s
     assert observed_status in (None, status)
     assert error["hipengine"]["status_code"] == status
     assert error["code"] == code
-    if name == "memory_refused":
-        assert error["hipengine"]["retryable"] is True
+    retryable = name in {
+        "deadline", "cancelled", "kv_pool_full", "step_failed", "service_stalled", "memory_refused",
+    }
+    assert error["hipengine"]["retryable"] is retryable
+    if observed_status is not None:
+        assert headers["x-should-retry"] == str(retryable).lower()
+        assert ("Retry-After" in headers) == (retryable and status in (429, 503))
     counts = app.state.hipengine_server_metrics
     assert counts.request_total == counts.request_failed_total == 1
     assert counts.request_cancelled_total == int(outcome == "cancelled")

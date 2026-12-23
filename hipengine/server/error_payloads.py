@@ -78,8 +78,10 @@ def _failure_http_error(
         return _speculation_refused_http_error(exc)
     if isinstance(exc, GenerationExecutionFailed):
         return _execution_failed_error(exc)
-    if isinstance(exc, (EngineServiceClosed, EngineCommandTimeout)):
-        return _engine_unavailable_error(exc)
+    if isinstance(exc, EngineServiceClosed):
+        return OpenAIHTTPError(503, str(exc), error_type="server_error", code="engine_closed")
+    if isinstance(exc, EngineCommandTimeout):
+        return OpenAIHTTPError(503, str(exc), error_type="server_error", code="engine_unavailable")
     if isinstance(exc, MemoryAdmissionRefused):
         # Refused before anything was allocated, so the engine is healthy and
         # the same request may fit once other consumers shrink.
@@ -121,7 +123,7 @@ def _generation_failure_http_error(
 def _speculation_refused_http_error(exc: SpeculationRefused) -> OpenAIHTTPError:
     status_code, error_type, code = {
         SpeculationRefusal.INVALID: (400, "invalid_request_error", "unsupported_parameter"),
-        SpeculationRefusal.UNAVAILABLE: (503, "server_error", "engine_unavailable"),
+        SpeculationRefusal.UNAVAILABLE: (503, "server_error", "speculation_unavailable"),
     }.get(exc.refusal, (501, "unsupported_feature", "unsupported_feature"))
     return OpenAIHTTPError(
         status_code,
@@ -183,6 +185,8 @@ def _generation_admission_http_error(
     )
 
 
+# ``retryable`` means the same request, sent again unchanged to this server,
+# could succeed without anyone stepping in.
 _ERROR_TAXONOMY: dict[str, dict[str, Any]] = {
     "unsupported_parameter": {
         "status_code": 400,
@@ -252,11 +256,111 @@ _ERROR_TAXONOMY: dict[str, dict[str, Any]] = {
         "retryable": True,
         "emitted": True,
         "description": (
-            "The resident engine service is closed, unhealthy, or unresponsive "
-            "and cannot accept work. The message names the fatal cause the "
-            "service recorded, or - for an engine command that outlived its "
-            "liveness budget - the method, the budget, and the activity that "
-            "held the driver thread. Restart the server to restore serving."
+            "The resident engine did not answer a command within its liveness budget. "
+            "It may recover. The message names the method, the budget, and the "
+            "activity that held the driver thread."
+        ),
+    },
+    "engine_closed": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The resident engine closed after a fatal failure and accepts no work. "
+            "The message names the cause. Restart the server to restore serving."
+        ),
+    },
+    "speculation_unavailable": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "Speculation requested by name is switched off until the server restarts. "
+            "The engine still serves requests that do not ask for it."
+        ),
+    },
+    "startup_failed": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "A startup check failed after readiness, so the server is not ready. "
+            "See /ready, then restart the server."
+        ),
+    },
+    "resident_prepare_failed": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The configured context, slot count or KV policy cannot be prepared. "
+            "An operator has to change the setting the message names."
+        ),
+    },
+    "capabilities_unavailable": {
+        "status_code": 503,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The capability report could not be built because of an unexpected fault."
+        ),
+    },
+    "generation_failed": {
+        "status_code": 500,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "Generation failed for a reason the server does not recognise. Failures "
+            "known to be temporary have their own codes."
+        ),
+    },
+    "bad_generator_output": {
+        "status_code": 500,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The engine returned a different number of outputs than prompts."
+        ),
+    },
+    "invalid_api_key": {
+        "status_code": 401,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The API key is missing or wrong."
+        ),
+    },
+    "invalid_eval_request": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "An evaluation request is malformed."
+        ),
+    },
+    "invalid_kv_policy": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "A KV policy field is malformed."
+        ),
+    },
+    "unsupported_kv_policy": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The requested KV policy does not match what this server runs."
+        ),
+    },
+    "tool_required_not_satisfied": {
+        "status_code": 400,
+        "retryable": False,
+        "emitted": True,
+        "description": (
+            "The model made no tool call although the request required one. Emitted as "
+            "finish_details.reason, or as an opt-in hard error."
         ),
     },
     "insufficient_memory": {
@@ -347,6 +451,24 @@ def _error_extension(status_code: int, code: str | None) -> dict[str, Any] | Non
     if metadata is not None:
         payload["retryable"] = bool(metadata["retryable"])
     return payload
+
+
+def _retry_headers(
+    status_code: int, code: str | None, *, retry_after_seconds: int
+) -> dict[str, str]:
+    """Tell clients that only read headers what ``retryable`` says.
+
+    OpenAI SDKs retry 408, 409, 429 and every 5xx unless ``x-should-retry``
+    says otherwise. A code missing from the table gets no verdict.
+    """
+
+    retryable = (_error_extension(status_code, code) or {}).get("retryable")
+    if retryable is None:
+        return {}
+    headers = {"x-should-retry": "true" if retryable else "false"}
+    if retryable and status_code in (429, 503):
+        headers["Retry-After"] = str(max(1, int(retry_after_seconds)))
+    return headers
 
 
 def _error_payload(
@@ -524,24 +646,6 @@ def _deadline_exceeded_error(finish_details: FinishDetails | Mapping[str, Any] |
         code="deadline_exceeded",
         param="timeout_ms",
         finish_details=details,
-    )
-
-
-def _engine_unavailable_error(
-    exc: EngineServiceClosed | EngineCommandTimeout,
-) -> OpenAIHTTPError:
-    """Report a closed or unresponsive service as an availability failure.
-
-    A closed or unhealthy engine service cannot accept work for any request, so
-    this is not the request's fault: the client can retry once the service is
-    healthy again. The message names the fatal cause the service recorded.
-    """
-
-    return OpenAIHTTPError(
-        503,
-        str(exc),
-        error_type="server_error",
-        code="engine_unavailable",
     )
 
 
