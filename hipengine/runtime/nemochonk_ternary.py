@@ -15,15 +15,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
-from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
-    build_gguf_k_gemv, gguf_q6_k_gemv_coltile4_rowbatch8_bf16_f32_out)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_embedding import (
     build_gguf_q6_k_embedding, gguf_q6_k_embedding_i32_ids_bf16_out)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
+    build_gguf_q6_k_t16_gemv, gguf_q6_k_t16_gemv_decode_bf16_f32_out, gguf_q6_k_t16_gemv_rowtile_bf16_f32_out)
 from hipengine.kernels.hip_gfx1151 import ternary_g128
 from hipengine.kernels.hip_gfx1151.nemochonk_expand import nemochonk_bf16_tile_product_packed
 from hipengine.loading.nemochonk import float32_to_bf16_bits
 from hipengine.loading.nemochonk_gguf import EXPERT_STACKS, NemochonkGGUFWeights
 from hipengine.quant.gguf import dequantize_gguf_data
+from hipengine.quant.gguf_t16 import GGUF_Q6_K_T16_BLOCK_BYTES, GGUF_T16_COLS, repack_gguf_q6_k_tile16
 from hipengine.runtime.nemochonk_device import NemochonkDeviceError, NemochonkDeviceWeights, _pread_into
 
 # Largest prompt batch; longer prompts run in several.
@@ -33,8 +34,6 @@ _ROUTED_TOKENS = 32
 # Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
 _BF16_ROWS = 1024
 _TILE_ROWS = 128
-# Up to this many rows of logits, the Q6_K head is faster than its BF16 expansion on gfx1151.
-_Q6_K_ROWS = 4
 _UPLOAD_BYTES = 64 << 20
 
 
@@ -79,7 +78,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         started = time.perf_counter()
         spec, names = self.spec, self.host.names
         self.library = ternary_g128.build_ternary_g128()
-        self._q6_k_gemv = build_gguf_k_gemv()
+        self._q6_k_t16 = build_gguf_q6_k_t16_gemv()
         self._q6_k_embedding = build_gguf_q6_k_embedding()
         self._staging = self.runtime.host_malloc(_UPLOAD_BYTES)
         self._files: dict[object, int] = {}
@@ -91,9 +90,11 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                 self._put_raw("embed.q6_k", embed)
             else:
                 self._put_rounded("embed", embed)
-            self._put_rounded("lm_head", head)
-            if self._is_q6_k(head):
-                self._put_raw("lm_head.q6_k", head)
+            if self._is_q6_k(head) and self.host.tensors[head][1].shape[0] % GGUF_T16_COLS == 0:
+                self._put_q6_k_t16("lm_head", head)
+                self.packed_head = True
+            else:
+                self._put_rounded("lm_head", head)
             self._put_f32("final_norm", "model.norm.weight")
             self._put_f32("final_read", "model.wide_residual_readout.read_logit")
             for block in spec.blocks:
@@ -213,6 +214,20 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
                                     HipMemcpyKind.HOST_TO_DEVICE)
         return ptr
 
+    def _put_q6_k_t16(self, key: str, name: str) -> int:
+        raw, info = self.host.storage(name), self.host.tensors[name][1]
+        rows, step = info.shape[0], 2048
+        stride = info.shape[1] // 256 * GGUF_Q6_K_T16_BLOCK_BYTES // GGUF_T16_COLS
+        ptr = self._alloc(key, rows * stride)
+
+        def pack(at: int) -> tuple[int, np.ndarray]:
+            return at, np.ascontiguousarray(repack_gguf_q6_k_tile16(np.asarray(raw[at:at + step])[None]).tiles)
+
+        with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+            for at, tiles in pool.map(pack, range(0, rows, step)):
+                self.runtime.memcpy(ptr + at * stride, tiles.ctypes.data, tiles.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
     def _copy(self, name: str, dst: int) -> int:
         path, info = self.host.tensors[name]
         fd = self._files.get(path)
@@ -290,12 +305,15 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         return True
 
     def packed_logits(self, x, weight, out, rows) -> bool:
-        packed = self.ptrs.get("lm_head.q6_k")
-        if packed is None or rows > _Q6_K_ROWS or weight != self.ptrs["lm_head"]:
+        if not self.packed_head or weight != self.ptrs["lm_head"]:
             return False
-        gguf_q6_k_gemv_coltile4_rowbatch8_bf16_f32_out(
-            x, packed, out, rows, self.spec.hidden_size, self.spec.vocab_size, threads=128, library=self._q6_k_gemv,
-            runtime=self.runtime)
+        hidden, vocab = self.spec.hidden_size, self.spec.vocab_size
+        for row in range(0, rows, 8):
+            count = min(8, rows - row)
+            # Both give the same bits; the second reads the weights once for all its rows.
+            product = gguf_q6_k_t16_gemv_decode_bf16_f32_out if count == 1 else gguf_q6_k_t16_gemv_rowtile_bf16_f32_out
+            product(x + row * hidden * 2, weight, out + row * vocab * 4, count, hidden, vocab,
+                    library=self._q6_k_t16, runtime=self.runtime)
         return True
 
     def embed_tokens(self, glue, ids, out, tokens) -> None:

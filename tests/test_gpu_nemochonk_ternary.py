@@ -99,6 +99,30 @@ def test_repeated_runs_are_identical(case):
     assert np.array_equal(*outputs)
 
 
+@pytest.mark.parametrize("rows", [1, 2, 5, 8, 9, 17])
+def test_packed_head_matches_the_unpacked_product(case, rows):
+    from hipengine.core.hip import HipMemcpyKind
+
+    runner, _, _ = case
+    weights, runtime, spec = runner.weights, runner.runtime, runner.spec
+    assert weights.packed_head and not runner._lm_head_screen_enabled
+    x = np.random.default_rng(rows).standard_normal((rows, spec.hidden_size)).astype("<f4")
+    x = (x.view("<u4") >> 16).astype("<u2")
+    y = np.empty((rows, spec.vocab_size), "<f4")
+    px, py = runtime.malloc(x.nbytes), runtime.malloc(y.nbytes)
+    try:
+        runtime.memcpy(px, x.ctypes.data, x.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        runner._gemm_f32(px, weights.ptr("lm_head"), py, rows, spec.hidden_size, spec.vocab_size)
+        runtime.stream_synchronize(0)
+        runtime.memcpy(y.ctypes.data, py, y.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+    finally:
+        runtime.free(px)
+        runtime.free(py)
+    head = np.asarray(weights.host["lm_head.weight"], "f8")
+    expected = (x.astype("<u4") << 16).view("<f4").astype("f8") @ head.T
+    assert np.linalg.norm(y - expected) <= 1e-6 * np.linalg.norm(expected)
+
+
 def test_packed_embedding_equals_the_unpacked_rows(case):
     from hipengine.core.hip import HipMemcpyKind
 

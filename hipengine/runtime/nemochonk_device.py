@@ -1427,12 +1427,15 @@ class NemochonkDeviceWeights:
     def w8_for(self, weight_ptr: int) -> tuple[int, int] | None:
         return self._w8_by_bf16_ptr.get(int(weight_ptr))
 
+    # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
+    packed_head = False
+
     def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
         """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
         return False
 
     def packed_logits(self, x, weight, out, rows) -> bool:
-        """FP32 products with a packed copy of ``weight``, if there is one and it is faster for ``rows``."""
+        """FP32 products with the output head, if it is ``weight`` and held in a packed format."""
         return False
 
     def embed_tokens(self, glue, ids, out, tokens) -> None:
@@ -2226,7 +2229,9 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
-        self._lm_head_screen_enabled = hidden % 32 == 0 and spec.vocab_size > 0
+        self._lm_head_screen_enabled = (
+            hidden % 32 == 0 and spec.vocab_size > 0 and not self.weights.packed_head
+        )
         if self._lm_head_screen_enabled:
             screen_rows = min(logit_rows, 8)
             shards = min(64, spec.vocab_size)
@@ -3069,7 +3074,7 @@ class NemochonkDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
-        if not self._exact_arithmetic and self.weights.packed_logits(x, weight, out, rows):
+        if self.weights.packed_logits(x, weight, out, rows):
             return
         lowp = self.weights.lowp_for(weight)
         if lowp is not None and rows <= 8 and in_features % 128 == 0:
