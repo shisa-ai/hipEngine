@@ -1,8 +1,9 @@
 """Device weights of a ternary NemoChonk GGUF for ``NemochonkDeviceRunner``.
 
 Attention, dense, shared and expert matrices stay in their packed GGUF formats.
-Weights the release stores as BF16 values, and the Q6_K embedding and output
-head, are uploaded as BF16.
+So does the Q6_K embedding. The Q6_K head is uploaded twice: packed for a few
+rows of logits, and as BF16 for the greedy screen and larger batches. Weights the
+release stores as BF16 values are uploaded as BF16.
 """
 from __future__ import annotations
 
@@ -14,6 +15,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    build_gguf_k_gemv, gguf_q6_k_gemv_coltile4_rowbatch8_bf16_f32_out)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_embedding import (
+    build_gguf_q6_k_embedding, gguf_q6_k_embedding_i32_ids_bf16_out)
 from hipengine.kernels.hip_gfx1151 import ternary_g128
 from hipengine.kernels.hip_gfx1151.nemochonk_expand import nemochonk_bf16_tile_product_packed
 from hipengine.loading.nemochonk import float32_to_bf16_bits
@@ -28,6 +33,8 @@ _ROUTED_TOKENS = 16
 # Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
 _BF16_ROWS = 1024
 _TILE_ROWS = 64
+# Up to this many rows of logits, the Q6_K head is faster than its BF16 expansion on gfx1151.
+_Q6_K_ROWS = 4
 _UPLOAD_BYTES = 64 << 20
 
 
@@ -72,13 +79,21 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         started = time.perf_counter()
         spec, names = self.spec, self.host.names
         self.library = ternary_g128.build_ternary_g128()
+        self._q6_k_gemv = build_gguf_k_gemv()
+        self._q6_k_embedding = build_gguf_q6_k_embedding()
         self._staging = self.runtime.host_malloc(_UPLOAD_BYTES)
         self._files: dict[object, int] = {}
         try:
             for width, signs in self.host.rotations.signs.items():
                 self._signs[width] = self._put(f"signs.{width}", np.asarray(signs, np.int8))
-            self._put_bf16("embed", "model.embed_tokens.weight")
-            self._put_bf16("lm_head", "lm_head.weight")
+            embed, head = (self.host.names[name] for name in ("model.embed_tokens.weight", "lm_head.weight"))
+            if self._is_q6_k(embed):
+                self._put_raw("embed.q6_k", embed)
+            else:
+                self._put_rounded("embed", embed)
+            self._put_rounded("lm_head", head)
+            if self._is_q6_k(head):
+                self._put_raw("lm_head.q6_k", head)
             self._put_f32("final_norm", "model.norm.weight")
             self._put_f32("final_read", "model.wide_residual_readout.read_logit")
             for block in spec.blocks:
@@ -167,13 +182,19 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         return self._put(key, values.reshape(-1))
 
     def _put_bf16(self, key: str, *names: str) -> int:
-        """Upload matrices stacked by row. Only the embedding and head may round."""
-        if key in ("embed", "lm_head"):
-            return self._put_rounded(key, self.host.names[names[0]])
+        """Upload matrices stacked by row, which must hold BF16 values."""
         values = np.concatenate([self.host[name] for name in names])
         if (np.ascontiguousarray(values, "<f4").view("<u4") & 0xFFFF).any():
             raise NemochonkDeviceError(f"{names[0]} does not hold BF16 values")
         return self._put(key, float32_to_bf16_bits(values))
+
+    def _is_q6_k(self, name: str) -> bool:
+        return self.host.tensors[name][1].ggml_type_name == "Q6_K" and name not in self.host.rotations.blocks
+
+    def _put_raw(self, key: str, name: str) -> int:
+        ptr = self._alloc(key, self.host.tensors[name][1].nbytes)
+        self._copy(name, ptr)
+        return ptr
 
     def _put_rounded(self, key: str, name: str) -> int:
         raw, info = self.host.storage(name), self.host.tensors[name][1]
@@ -267,6 +288,22 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
             ternary_g128.ternary_dense_panel(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
                                              bf16_out=True, **options)
         return True
+
+    def packed_logits(self, x, weight, out, rows) -> bool:
+        packed = self.ptrs.get("lm_head.q6_k")
+        if packed is None or rows > _Q6_K_ROWS or weight != self.ptrs["lm_head"]:
+            return False
+        gguf_q6_k_gemv_coltile4_rowbatch8_bf16_f32_out(
+            x, packed, out, rows, self.spec.hidden_size, self.spec.vocab_size, threads=128, library=self._q6_k_gemv,
+            runtime=self.runtime)
+        return True
+
+    def embed_tokens(self, glue, ids, out, tokens) -> None:
+        packed = self.ptrs.get("embed.q6_k")
+        if packed is None:
+            return super().embed_tokens(glue, ids, out, tokens)
+        gguf_q6_k_embedding_i32_ids_bf16_out(ids, packed, out, tokens, self.spec.hidden_size, self.spec.vocab_size,
+                                     library=self._q6_k_embedding, runtime=self.runtime)
 
     def packed_experts(self, block, ws, tokens, glue) -> bool:
         experts, spec = self._experts[block], self.spec

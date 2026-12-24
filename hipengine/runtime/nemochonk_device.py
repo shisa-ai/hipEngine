@@ -1431,6 +1431,13 @@ class NemochonkDeviceWeights:
         """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
         return False
 
+    def packed_logits(self, x, weight, out, rows) -> bool:
+        """FP32 products with a packed copy of ``weight``, if there is one and it is faster for ``rows``."""
+        return False
+
+    def embed_tokens(self, glue, ids, out, tokens) -> None:
+        glue.embed(self.ptr("embed"), ids, out, tokens, self.spec.hidden_size)
+
     def packed_experts(self, block, ws, tokens, glue) -> bool:
         """Weighted expert outputs into ``pair_accum``, if this block's experts are in a packed format."""
         return False
@@ -3062,6 +3069,8 @@ class NemochonkDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        if not self._exact_arithmetic and self.weights.packed_logits(x, weight, out, rows):
+            return
         lowp = self.weights.lowp_for(weight)
         if lowp is not None and rows <= 8 and in_features % 128 == 0:
             bits, codes, scales = lowp
@@ -3758,9 +3767,7 @@ class NemochonkDeviceRunner:
             self._prepare_kv_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
-        self.glue.embed(
-            w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
-        )
+        w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if embedding_overrides:
             self._apply_embedding_overrides(
                 embedding_overrides, start_pos, tokens
@@ -4558,9 +4565,7 @@ class NemochonkDeviceRunner:
         else:
             all_ids = np.concatenate([item[1] for item in parsed])
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
-        self.glue.embed(
-            w.ptr("embed"), self.ws["ids"], self.ws["embed"], total_tokens, spec.hidden_size
-        )
+        w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],

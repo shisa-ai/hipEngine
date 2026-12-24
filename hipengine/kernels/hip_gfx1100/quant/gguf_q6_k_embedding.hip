@@ -207,9 +207,10 @@ __global__ void gguf_q5_k_embedding_bf16_out_kernel(
   }
 }
 
+template <typename TokenId>
 __launch_bounds__(256, 2)
 __global__ void gguf_q6_k_embedding_bf16_out_kernel(
-    const int64_t* __restrict__ token_ids,
+    const TokenId* __restrict__ token_ids,
     const uint8_t* __restrict__ qweight,
     uint16_t* __restrict__ out,
     int rows,
@@ -338,8 +339,9 @@ extern "C" int hipengine_gguf_q5_k_embedding_bf16_out(
   return hipGetLastError();
 }
 
-extern "C" int hipengine_gguf_q6_k_embedding_bf16_out(
-    const int64_t* token_ids,
+template <typename TokenId>
+static int launch_gguf_q6_k_embedding(
+    const TokenId* token_ids,
     const uint8_t* qweight,
     uint16_t* out,
     int64_t rows,
@@ -364,6 +366,30 @@ extern "C" int hipengine_gguf_q6_k_embedding_bf16_out(
       static_cast<int>(hidden_size),
       static_cast<int>(vocab_size));
   return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q6_k_embedding_bf16_out(
+    const int64_t* token_ids,
+    const uint8_t* qweight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t hidden_size,
+    int64_t vocab_size,
+    int64_t threads,
+    hipStream_t stream) {
+  return launch_gguf_q6_k_embedding(token_ids, qweight, out, rows, hidden_size, vocab_size, threads, stream);
+}
+
+extern "C" int hipengine_gguf_q6_k_embedding_i32_ids_bf16_out(
+    const int32_t* token_ids,
+    const uint8_t* qweight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t hidden_size,
+    int64_t vocab_size,
+    int64_t threads,
+    hipStream_t stream) {
+  return launch_gguf_q6_k_embedding(token_ids, qweight, out, rows, hidden_size, vocab_size, threads, stream);
 }
 
 extern "C" int hipengine_gguf_q8_0_embedding_bf16_out(

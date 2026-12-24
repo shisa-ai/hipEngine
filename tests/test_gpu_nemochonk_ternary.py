@@ -97,3 +97,20 @@ def test_repeated_runs_are_identical(case):
         runner.reset()
         outputs.append(runner.forward(TOKENS, all_logits=True))
     assert np.array_equal(*outputs)
+
+
+def test_packed_embedding_equals_the_unpacked_rows(case):
+    from hipengine.core.hip import HipMemcpyKind
+
+    runner, _, _ = case
+    weights, runtime, hidden = runner.weights, runner.runtime, runner.spec.hidden_size
+    ids = np.array([0, 511, 7, 7, 300], "<i4")
+    runtime.memcpy(runner.ws["ids"], ids.ctypes.data, ids.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+    weights.embed_tokens(runner.glue, runner.ws["ids"], runner.ws["embed"], len(ids))
+    runtime.stream_synchronize(0)
+    found = np.empty((len(ids), hidden), "<u2")
+    runtime.memcpy(found.ctypes.data, runner.ws["embed"], found.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+    expected = weights.host["model.embed_tokens.weight"][ids]
+    found = (found.astype("<u4") << 16).view("<f4")
+    assert "embed.q6_k" in weights.ptrs
+    np.testing.assert_allclose(found, expected, rtol=2**-8)
