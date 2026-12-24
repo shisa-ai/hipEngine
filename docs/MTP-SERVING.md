@@ -23,6 +23,7 @@ does not make an arbitrary target and draft checkpoint compatible.
 | Provider | Target and scope |
 | --- | --- |
 | `dflash` | [Muse Glimmer 30B and 1.5](API.md#muse-glimmer-prefix-reuse) with a matching draft file, BF16 cache and greedy sampling. Use `dflash` for the 1.5 DFlash2 file too. [Laguna](campaigns/LAGUNA.md) uses its own drafter. |
+| `dflash2` | [Qwen3.8-27B `Q4_K_M` GGUF](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) with its DFlash2 drafter on `hip_gfx1151`. Serves ordinary requests by default, one at a time. |
 | `dspark` | [Inkling 2 Mini GGUF](model-cards/MODEL-INKLING2-MINI.md), both AMD backends. Keep verification non-streaming. |
 | `dspine`, `eagle4` | Qwen3.5 `Q4_K_M` GGUF on `hip_gfx1151`, with a compatible feature drafter for greedy generation. |
 | `qwen4_exp_dflash2` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md#artifact) with a matching DFlash2 GGUF on `hip_gfx1100` only. |
