@@ -118,14 +118,7 @@ The performance part (step 3) needs a profile of the packed slots before a desig
 | Copies and recapture dominate, and rows are not compatible | Groups are assigned to a workspace; a second one is charged against context capacity |
 | Lost batching or waiting dominates | Nothing more; keep the function from step 2 |
 
-One tick can be split in four places in `generation/engine_loop.py`, each after its own capability query:
-
-| Function | Splits when | Default |
-| --- | --- | --- |
-| `_maybe_run_partitioned_speculative_decode` | Every row speculates and the group is wider than the adapter allows | On |
-| `_run_peer_capability_split` | Some rows are individually capable and others are not | On |
-| `_run_decode` | Some rows want drafts and others do not, after the whole group was tried | On |
-| `_run_split_refused_group` | The provider refused a group it could serve row by row | Off; diagnostic flag |
+Steps 1 and 2 are done. `plan_decode_groups` in `generation/decode_groups.py` returns the groups of a tick, in order, with a reason per row; `ResidentEngineLoop._run_decode` runs them. It replaced four functions that each split the tick after their own capability query. `test_unit_decode_groups.py` holds the table of groups.
 
 Steps:
 

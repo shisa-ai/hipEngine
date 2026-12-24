@@ -520,18 +520,10 @@ def test_partitions_refused_together_fall_back_to_one_autoregressive_batch() -> 
 
     assert runner.cycle_plans == []
     assert [work.request_ids for work in runner.decodes] == [(first, second, peer)]
-    # Each row keeps the reason its own partition plan gave it; the merged batch
-    # is the one physical step the work event reports.
-    assert [plan.request_ids for plan in runner.plans] == [(first, second), (peer,)]
-    assert runner.plans[0].reasons == (
-        SpecPlanReason.NO_PROVIDER,
-        SpecPlanReason.NO_PROVIDER,
-    )
-    assert runner.plans[1].reasons == (SpecPlanReason.NO_PROVIDER,)
-    assert runner.k0_prepares == [
-        ((first, second), (first, second)),
-        ((peer,), (peer,)),
-    ]
+    # The merged batch is one plan, and each row keeps its own reason.
+    assert [plan.request_ids for plan in runner.plans] == [(first, second, peer)]
+    assert runner.plans[0].reasons == (SpecPlanReason.NO_PROVIDER,) * 3
+    assert runner.k0_prepares == [((first, second, peer), (first, second, peer))]
     assert loop.active_count == 0
 
 

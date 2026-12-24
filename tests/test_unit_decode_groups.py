@@ -20,7 +20,7 @@ from __future__ import annotations
 import pytest
 from test_unit_speculative_peer_capability import _PeerEligibilityRunner
 
-from hipengine.generation.engine_loop import ResidentEngineLoop
+from hipengine.generation.engine_loop import ExecutionFailure, ResidentEngineLoop
 
 
 class _Runner(_PeerEligibilityRunner):
@@ -85,6 +85,8 @@ class _Bench:
         for _ in range(20):
             self.runner.steps.clear()
             self.runner.made.clear()
+            self.runner.plans.clear()
+            self.runner.k0_prepares.clear()
             received: dict[int, list[int]] = {}
             for event in self.loop.poll(max_ticks=1):
                 if event.kind == "token":
@@ -95,6 +97,11 @@ class _Bench:
         assert len(ran) == len(set(ran)), "a row ran twice in one tick"
         assert received == self.runner.made, "a client got something other than its row produced"
         self.last = {rid: route for route, ids in self.runner.steps for rid in ids}
+        published = [rid for plan in self.runner.plans for rid in plan.request_ids]
+        assert len(published) == len(set(published)), "a row was reported in two groups"
+        prepared = [rid for ids, _ in self.runner.k0_prepares for rid in ids]
+        assert len(prepared) == len(set(prepared)), "a row was prepared twice"
+        assert all(self.last[rid] == "plain" for rid in prepared), "a drafting row was prepared to stop"
         return "+".join(
             f"[{names}]" if route == "cycle" else names
             for route, ids in self.runner.steps
@@ -192,6 +199,28 @@ def test_a_row_that_finishes_in_one_group_does_not_disturb_the_next() -> None:
     bench.add("MM", tokens=2)
     bench.add("MM")
     assert bench.tick() == "[MM]+[MM]"
+    assert bench.loop.active_count == 2
+    assert bench.tick() == "[MM]"
+
+
+def test_a_contained_failure_retires_its_own_group_and_the_rest_still_run() -> None:
+    bench = _Bench(together=2, width=2)
+    lost = bench.add("MM")
+    bench.add("MM")
+    execute = bench.runner.execute_speculative_cycle
+
+    def fail(plan, *, commit):
+        if set(plan.request_ids) <= set(lost):
+            raise RuntimeError("verify failed")
+        return execute(plan, commit=commit)
+
+    bench.runner.execute_speculative_cycle = fail
+    bench.runner.contain_execution_failure = (
+        lambda error, *, phase, request_ids, work_kind: ExecutionFailure(
+            request_ids=request_ids, phase=phase, work_kind=work_kind,
+            mutation="none", reason=str(error), error=error))
+    assert bench.tick() == "[MM]"
+    assert not set(bench.last) & set(lost)
     assert bench.loop.active_count == 2
     assert bench.tick() == "[MM]"
 

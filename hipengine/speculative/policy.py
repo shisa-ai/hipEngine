@@ -261,6 +261,52 @@ def _execution_route(
     return None
 
 
+def plan_plain_decode(
+    request_semantics: Sequence[SpeculativeRequestSemantics],
+    *,
+    resident_slots: Sequence[int],
+    desired_candidate_counts: Sequence[int],
+    operation_id: str,
+    cycle_id: int,
+    context_bucket_size: int,
+    reasons: Sequence[SpecPlanReason] | None = None,
+    ar_target_widths: Sequence[int] = (1, 2, 4, 8),
+) -> SpecRequestPlan:
+    """Plan one ordinary decode step for these rows, with the reason none drafts."""
+
+    semantics = tuple(request_semantics)
+    desired = tuple(int(count) for count in desired_candidate_counts)
+    if reasons is None:
+        reasons = tuple(
+            SpecPlanReason.POLICY_SELECTED_AR if count == 0 else SpecPlanReason.NO_PROVIDER
+            for count in desired
+        )
+    quantum = int(context_bucket_size)
+    return SpecRequestPlan(
+        operation_id=operation_id,
+        cycle_id=cycle_id,
+        request_ids=tuple(row.request_id for row in semantics),
+        resident_slots=tuple(resident_slots),
+        candidate_counts=(0,) * len(semantics),
+        reasons=tuple(reasons),
+        k0_classes=tuple(
+            SpecK0Class.PURE if count == 0 else SpecK0Class.TRANSITIONAL for count in desired
+        ),
+        mode="decode",
+        capability_key=None,
+        provider_key=None,
+        target_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
+        provider_transaction_mode=None,
+        proposal_widths=(),
+        target_row_decomposition=_physical_groups(len(semantics), ar_target_widths),
+        context_bucket_size=(
+            (max(row.context_tokens for row in semantics) + quantum - 1) // quantum
+        ) * quantum,
+        execution_route="ar",
+        requested_candidate_counts=desired,
+    )
+
+
 def plan_speculative_requests(
     capability: SpeculativeCapability | None,
     request_semantics: Sequence[SpeculativeRequestSemantics],
@@ -299,36 +345,20 @@ def plan_speculative_requests(
         (max(row.context_tokens for row in semantics) + quantum - 1) // quantum
     ) * quantum
 
-    if capability is None:
-        counts = (0,) * len(semantics)
-        reasons = tuple(
-            SpecPlanReason.POLICY_SELECTED_AR if count == 0 else SpecPlanReason.NO_PROVIDER
-            for count in desired
-        )
-        return SpecRequestPlan(
+    def plain(reasons: Sequence[SpecPlanReason] | None = None) -> SpecRequestPlan:
+        return plan_plain_decode(
+            semantics,
+            resident_slots=slots,
+            desired_candidate_counts=desired,
+            reasons=reasons,
             operation_id=operation_id,
             cycle_id=cycle_id,
-            request_ids=request_ids,
-            resident_slots=slots,
-            candidate_counts=counts,
-            reasons=reasons,
-            k0_classes=tuple(
-                SpecK0Class.PURE
-                if desired_count == 0
-                else SpecK0Class.TRANSITIONAL
-                for desired_count in desired
-            ),
-            mode="decode",
-            capability_key=None,
-            provider_key=None,
-            target_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
-            provider_transaction_mode=None,
-            proposal_widths=(),
-            target_row_decomposition=_physical_groups(len(semantics), ar_target_widths),
-            context_bucket_size=context_bucket,
-            execution_route="ar",
-            requested_candidate_counts=desired,
+            context_bucket_size=quantum,
+            ar_target_widths=ar_target_widths,
         )
+
+    if capability is None:
+        return plain()
 
     route = _execution_route(
         capability,
@@ -410,30 +440,7 @@ def plan_speculative_requests(
         has_spec = False
 
     if not has_spec:
-        return SpecRequestPlan(
-            operation_id=operation_id,
-            cycle_id=cycle_id,
-            request_ids=request_ids,
-            resident_slots=slots,
-            candidate_counts=counts,
-            reasons=reasons,
-            k0_classes=tuple(
-                SpecK0Class.PURE
-                if desired_count == 0
-                else SpecK0Class.TRANSITIONAL
-                for desired_count in desired
-            ),
-            mode="decode",
-            capability_key=None,
-            provider_key=None,
-            target_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
-            provider_transaction_mode=None,
-            proposal_widths=(),
-            target_row_decomposition=_physical_groups(len(semantics), ar_target_widths),
-            context_bucket_size=context_bucket,
-            execution_route="ar",
-            requested_candidate_counts=desired,
-        )
+        return plain(reasons)
 
     ceilings = counts
     if len(counts) == 1 and counts[0] == capability.max_candidates_per_request:
@@ -484,6 +491,7 @@ __all__ = [
     "OfflineSpeculativeDepthCell",
     "OfflineSpeculativeDepthDecision",
     "OfflineSpeculativeDepthPolicy",
+    "plan_plain_decode",
     "plan_speculative_requests",
     "select_offline_speculative_depth",
 ]

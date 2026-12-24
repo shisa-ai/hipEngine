@@ -26,6 +26,7 @@ from hipengine.generation.batch_scheduler import (
     ResidentBatchScheduler,
 )
 from hipengine.generation.concurrency2 import stream_mailbox_bound
+from hipengine.generation.decode_groups import DecodeGroup, plan_decode_groups
 from hipengine.generation.deadline import (
     GenerationCancelled,
     GenerationDeadlineExceeded,
@@ -50,7 +51,7 @@ from hipengine.speculative.frontier import (
     SpeculativeCapability,
     TargetFrontier,
 )
-from hipengine.speculative.policy import SpecRequestPlan, plan_speculative_requests
+from hipengine.speculative.policy import SpecRequestPlan
 from hipengine.speculative.provider import (
     SpeculativeRequestSemantics,
     resolve_staged_speculative_runner,
@@ -3192,145 +3193,97 @@ class ResidentEngineLoop:
         )
 
     def _run_decode(self, work: WorkItem) -> tuple[EngineLoopEvent, ...]:
-        # A runner may stop speculating for a registered request (for example
-        # an automatic MTP row returned to plain batched decode). Its live
-        # count keeps such rows out of the speculative partition, so they
-        # decode together instead of one partition each.
-        live_count = getattr(self.runner, "speculative_live_candidate_count", None)
-        desired = tuple(
-            (
-                int(live_count(int(request_id), registered))
-                if callable(live_count) and registered
-                else registered
-            )
-            for request_id in work.request_ids
-            for registered in (
-                self._speculative_candidate_counts.get(int(request_id), 0),
-            )
-        )
-        partitioned = self._maybe_run_partitioned_speculative_decode(
-            work,
-            desired,
-        )
-        if partitioned is not None:
-            return partitioned
-        speculative = self._maybe_run_speculative_cycle(work)
-        if speculative is not None:
-            return speculative
-        if any(desired) and not all(desired):
-            spec_ids = tuple(
-                request_id
-                for request_id, count in zip(work.request_ids, desired, strict=True)
-                if count > 0
-            )
-            spec_work = self._decode_work_subset(work, spec_ids)
-            spec_desired = tuple(
-                self._speculative_candidate_counts[int(request_id)]
-                for request_id in spec_ids
-            )
-            disjoint_speculative = self._maybe_run_partitioned_speculative_decode(
-                spec_work,
-                spec_desired,
-            )
-            if disjoint_speculative is None:
-                disjoint_speculative = self._maybe_run_speculative_cycle(spec_work)
-            if disjoint_speculative is not None:
-                ar_ids = tuple(
-                    request_id
-                    for request_id, count in zip(
-                        work.request_ids,
-                        desired,
-                        strict=True,
-                    )
-                    if count == 0
-                )
-                ar_events = self._run_ar_decode(
-                    self._decode_work_subset(work, ar_ids)
-                )
-                return (*disjoint_speculative, *ar_events)
-        return self._run_ar_decode(work)
+        """Serve every due row once, in the groups the planner chose."""
 
-    def _maybe_run_partitioned_speculative_decode(
-        self,
-        work: WorkItem,
-        desired: Sequence[int],
-    ) -> tuple[EngineLoopEvent, ...] | None:
-        """Lower one wide all-spec due item into bounded fair frontiers.
-
-        The resident scheduler remains the sole fairness owner: request order is
-        stable, every due row is served exactly once in this tick, and each
-        physical subgroup resolves its own immutable plan before mutation.
-        """
-
-        counts = tuple(int(value) for value in desired)
-        if len(work.request_ids) <= 1 or not counts or not all(counts):
-            return None
-        resolve_width = getattr(
+        groups = plan_decode_groups(
             self.runner,
-            "speculative_partition_max_requests",
-            None,
+            work,
+            registered=tuple(
+                self._speculative_candidate_counts.get(int(request_id), 0)
+                for request_id in work.request_ids
+            ),
+            describe=self._speculative_semantics,
+            next_cycle_id=self._next_speculative_cycle_id,
+            context_bucket_size=self.scheduler.context_bucket_size,
+            singleton_cycles=self.speculative_split_refused_groups,
         )
-        if not callable(resolve_width):
-            return None
-        max_requests = int(resolve_width(work))
-        if max_requests <= 0:
-            # RF-M5 (docs/REFACTOR.md): a zero bound is the partition owner's
-            # instruction that this group must not run MTP sub-groups -- it is
-            # over-width, ineligible, or disabled -- so serve the whole item as
-            # one autoregressive batch. Falling through to the speculative
-            # cycle here was the 2026-09-19 width-8 fail-open: the cycle ran
-            # whole-item draft cycles on a group the partition owner had
-            # routed to AR.
-            return tuple(self._run_ar_decode(work))
-        if len(work.request_ids) <= max_requests:
-            return None
         events: list[EngineLoopEvent] = []
-        for start in range(0, len(work.request_ids), max_requests):
-            request_ids = work.request_ids[start : start + max_requests]
-            subgroup = self._decode_work_subset(work, request_ids)
-            speculative = self._maybe_run_speculative_cycle(subgroup)
-            if speculative is None:
-                events.extend(self._run_ar_decode(subgroup))
-            else:
-                events.extend(speculative)
+        for group in groups:
+            events.extend(self._run_decode_group(group))
         return tuple(events)
 
-    @staticmethod
-    def _decode_work_subset(
-        work: WorkItem,
-        request_ids: Sequence[int],
-    ) -> WorkItem:
-        selected = tuple(int(request_id) for request_id in request_ids)
-        if not selected or any(request_id not in work.request_ids for request_id in selected):
-            raise ValueError("decode work subset must be a non-empty request subset")
-        selected_set = set(selected)
-        row_indices = tuple(
-            index
-            for index, request_id in enumerate(work.row_to_request)
-            if int(request_id) in selected_set
+    def _next_speculative_cycle_id(self) -> int:
+        self._speculative_cycle_sequence += 1
+        return self._speculative_cycle_sequence
+
+    def _speculative_semantics(self, request_id: int) -> SpeculativeRequestSemantics:
+        request = self.scheduler.active_batch.requests[int(request_id)]
+        params = self.scheduler.sampler_params_block((request_id,)).params_for(int(request_id))
+        return SpeculativeRequestSemantics(
+            request_id=int(request_id),
+            sampling_mode=_speculative_sampling_mode(self.runner, request_id, params),
+            mode="verify_chain",
+            context_tokens=max(1, int(request.context_len)),
+            remaining_decode=int(request.remaining_decode),
         )
-        slots = ()
-        if work.slot_ids:
-            slot_by_request = dict(
-                zip(work.request_ids, work.slot_ids, strict=True)
+
+    def _run_decode_group(self, group: DecodeGroup) -> tuple[EngineLoopEvent, ...]:
+        """Publish one group's plan, then run its cycle or its plain step."""
+
+        plan = group.plan
+        if plan is not None:
+            self._publish_speculative_plan(plan)
+        if group.drafts:
+            events = self._run_speculative_cycle(group)
+            if events is not None:
+                return events
+            # The runner undid the cycle, so these rows decode as usual.
+        elif plan is not None:
+            events = self._prepare_plain_decode(group)
+            if events is not None:
+                return events
+        return self._run_ar_decode(group.work)
+
+    def _publish_speculative_plan(self, plan: SpecRequestPlan) -> None:
+        """Report the group each row runs in, and why it drafts or not."""
+
+        self._last_speculative_plan = plan
+        self._recent_speculative_plans.append(plan)
+        if os.environ.get("HIPENGINE_DEBUG_SAMPLED_ROUTE"):
+            import sys
+
+            rows = zip(plan.request_ids, plan.candidate_counts, plan.reasons, strict=True)
+            print(
+                f"[plan-debug] cycle={plan.cycle_id} "
+                + " ".join(f"rid={rid} k={count} reason={reason.value}" for rid, count, reason in rows),
+                file=sys.stderr,
+                flush=True,
             )
-            slots = tuple(int(slot_by_request[request_id]) for request_id in selected)
-        selected_slots = set(slots)
-        active_mask = (
-            tuple(index in selected_slots for index in range(len(work.active_mask)))
-            if work.active_mask
-            else ()
-        )
-        return WorkItem(
-            kind=work.kind,
-            request_ids=selected,
-            row_to_request=tuple(work.row_to_request[index] for index in row_indices),
-            token_rows=tuple(work.token_rows[index] for index in row_indices)
-            if work.token_rows
-            else (),
-            slot_ids=slots,
-            active_mask=active_mask,
-        )
+        note_plan = getattr(self.runner, "note_speculative_plan", None)
+        if callable(note_plan):
+            # The response cannot reconstruct the realized width or the group's
+            # decision from the route-level fields it already reports.
+            note_plan(plan)
+
+    def _prepare_plain_decode(self, group: DecodeGroup) -> tuple[EngineLoopEvent, ...] | None:
+        """Keep the drafts of a plain group in step; return events only if that failed."""
+
+        plan = group.plan
+        # The reason is counted when the decode that follows emits the row's token.
+        self._pending_ar_reasons.update(zip(plan.request_ids, plan.reasons, strict=True))
+        prepare_k0 = getattr(self.runner, "prepare_speculative_k0", None)
+        if callable(prepare_k0):
+            try:
+                prepare_k0(plan, group.semantics, stream=None)
+            except BaseException as exc:
+                contained = self._contain_execution_failure(
+                    exc, phase="speculative_prepare", work=group.work)
+                if contained is None:
+                    raise self._fatal_execution_failure(
+                        exc, phase="speculative_prepare", work=group.work) from exc
+                self._record_contained_decode_step(group.work)
+                return contained
+        return None
 
     def _run_ar_decode(self, work: WorkItem) -> tuple[EngineLoopEvent, ...]:
         start = time.perf_counter()
@@ -3461,11 +3414,7 @@ class ResidentEngineLoop:
     ) -> None:
         """Attribute AR output at the decode that emitted it, once per token.
 
-        A speculative plan that selects autoregressive decoding can be prepared
-        more than once for the same row within a tick (a mixed group is retried
-        as its speculative subset), so counting at preparation double-counts a
-        single emitted token. The plan's reason is carried here instead, to the
-        decode that actually produced the output.
+        Counting at preparation would count a token whose decode never ran.
         """
 
         if not self._pending_ar_reasons:
@@ -3481,356 +3430,13 @@ class ResidentEngineLoop:
             if callable(observe):
                 observe(request_id, reason)
 
-    def _resolve_speculative_capability(
-        self,
-        semantics: tuple[SpeculativeRequestSemantics, ...],
-    ) -> SpeculativeCapability | None:
-        resolve = getattr(self.runner, "speculative_capability", None)
-        if not callable(resolve):
-            return None
-        capability = resolve(semantics)
-        if capability is not None and not isinstance(capability, SpeculativeCapability):
-            raise TypeError(
-                "runner speculative_capability must return SpeculativeCapability or None"
-            )
-        return capability
+    def _run_speculative_cycle(self, group: DecodeGroup) -> tuple[EngineLoopEvent, ...] | None:
+        """Run one planned cycle; return None when its rows must decode plainly."""
 
-    def _compatible_speculative_subset(
-        self,
-        work: WorkItem,
-        semantics: tuple[SpeculativeRequestSemantics, ...],
-        plan: SpecRequestPlan,
-    ) -> tuple[int, ...]:
-        """Return the rows of a refused group the provider can serve on their own.
-
-        The provider runs one target verify shape, so a group that mixes rows it
-        can serve with rows it refuses -- a row that crosses the target's
-        short-context window, a row whose target profile is unsupported, a row
-        out of candidate room -- is planned K0 as a whole. This names the rows
-        that would be served if the group were decomposed.
-        """
-
-        group = tuple(int(value) for value in work.request_ids)
-        candidate = (
-            tuple(int(value) for value in plan.speculative_request_ids)
-            if plan.has_speculative_rows
-            else group
-        )
-        by_id = {int(item.request_id): item for item in semantics}
-        return tuple(
-            request_id
-            for request_id in candidate
-            if request_id in by_id
-            and self._resolve_speculative_capability((by_id[request_id],)) is not None
-        )
-
-    def _record_refused_reasons(
-        self,
-        plan: SpecRequestPlan,
-        request_ids: tuple[int, ...],
-    ) -> None:
-        """Carry a refused row's own plan reason to its AR emission."""
-
-        reason_by_id = dict(zip(plan.request_ids, plan.reasons, strict=True))
-        for request_id in request_ids:
-            reason = reason_by_id.get(int(request_id))
-            if reason is not None:
-                self._pending_ar_reasons[int(request_id)] = reason
-
-    def _run_split_refused_group(
-        self,
-        work: WorkItem,
-        semantics: tuple[SpeculativeRequestSemantics, ...],
-        plan: SpecRequestPlan,
-    ) -> tuple[EngineLoopEvent, ...] | None:
-        """Serve every individually capable row of a refused group separately.
-
-        This is the route the adapter's partition contract deliberately closes
-        (a multi-row due batch of one-row-qualified requests must not decompose
-        into serial singleton cycles), kept behind a flag so the serving ladder
-        can re-measure it on this tree against the whole-group autoregressive
-        route. Each capable row runs the same one-row cycle the scheduler would
-        run for it alone, and any row that is still refused decodes
-        autoregressively in the same tick.
-        """
-
-        eligible = self._compatible_speculative_subset(work, semantics, plan)
-        if not eligible:
-            return None
-        events: list[EngineLoopEvent] = []
-        served: list[int] = []
-        for request_id in eligible:
-            row_events = self._maybe_run_speculative_cycle(
-                self._decode_work_subset(work, (request_id,)),
-                allow_refused_split=False,
-            )
-            if row_events is None:
-                continue
-            served.append(request_id)
-            events.extend(row_events)
-        if not served:
-            return None
-        selected = set(served)
-        remainder = tuple(
-            int(request_id)
-            for request_id in work.request_ids
-            if int(request_id) not in selected
-        )
-        if not remainder:
-            return tuple(events)
-        self._record_refused_reasons(plan, remainder)
-        return (*events, *self._run_ar_decode(self._decode_work_subset(work, remainder)))
-
-    def _run_peer_capability_split(
-        self,
-        work: WorkItem,
-        semantics: tuple[SpeculativeRequestSemantics, ...],
-    ) -> tuple[EngineLoopEvent, ...] | None:
-        """Serve a due group whose rows disagree about individual capability.
-
-        A composed capability is one provider/target shape, so an adapter that
-        requires every row of the group to be ready --
-        ``Qwen4ExpServingMixed._mixed_rows_ready`` requires every row imported
-        into the shared batch -- answers ``None`` for a group that mixes a ready
-        explicit-MTP row with an ordinary AR peer. Planning that group K0 as a
-        whole takes the ready row's speculation down with the peer for as long as
-        the peer stays resident, and the desired-count subset retry in
-        ``_run_decode`` cannot recover it because an automatic peer's candidate
-        count is still non-zero.
-
-        The group is partitioned by individual capability instead. Each partition
-        resolves and publishes its own plan, so a refused row reports its own
-        group width and its own reason rather than the capable peer's, and every
-        due row still runs exactly once in this tick. Neither partition may
-        partition again: the split runs at most once per due item, which bounds
-        the extra capability resolves to one per row plus one per partition.
-
-        A group whose rows are *all* individually capable keeps the shipped route
-        (one batched autoregressive decode). That refusal is a group resource
-        miss -- the provider cannot serve this width or verify shape -- and
-        decomposing it into narrower cycles is the arm the serving ladder
-        measured slower per token, which stays behind
-        ``HIPENGINE_SPEC_MTP_SPLIT_REFUSED_GROUPS`` (docs/REFACTOR.md).
-        """
-
-        group = tuple(int(request_id) for request_id in work.request_ids)
-        if len(group) < 2:
-            return None
-        by_id = {int(item.request_id): item for item in semantics}
-        capable = tuple(
-            request_id
-            for request_id in group
-            if request_id in by_id
-            and self._resolve_speculative_capability((by_id[request_id],)) is not None
-        )
-        if not capable or len(capable) == len(group):
-            return None
-        capable_ids = frozenset(capable)
-        refused = tuple(
-            request_id for request_id in group if request_id not in capable_ids
-        )
-        capable_work = self._decode_work_subset(work, capable)
-        refused_work = self._decode_work_subset(work, refused)
-        capable_events = self._maybe_run_speculative_cycle(
-            capable_work,
-            allow_refused_split=False,
-            allow_peer_split=False,
-        )
-        refused_events = self._maybe_run_speculative_cycle(
-            refused_work,
-            allow_refused_split=False,
-            allow_peer_split=False,
-            publish_ar_plan=True,
-        )
-        if capable_events is None and refused_events is None:
-            # Individually capable rows that are still refused as a partition
-            # belong in the batch the whole-group route would have run: the
-            # partitions published their plans but opened no physical work, and
-            # each row's reason is already carried by its own plan.
-            return self._run_ar_decode(work)
-        if capable_events is None:
-            # Individually capable, but refused as a partition: its own plan
-            # already prepared K0, so it decodes autoregressively here.
-            capable_events = self._run_ar_decode(capable_work)
-        if refused_events is None:
-            refused_events = self._run_ar_decode(refused_work)
-        return (*capable_events, *refused_events)
-
-    def _maybe_run_speculative_cycle(
-        self,
-        work: WorkItem,
-        *,
-        allow_refused_split: bool = True,
-        allow_peer_split: bool = True,
-        publish_ar_plan: bool = False,
-    ) -> tuple[EngineLoopEvent, ...] | None:
-        """Plan one due item and run its speculative cycle, or return None.
-
-        ``publish_ar_plan`` builds and publishes the K0 plan even when no row of
-        this item carries speculative intent, so a partition of a mixed due
-        group still reports its own group width and reason on each of its rows.
-        """
-
-        desired = tuple(
-            self._speculative_candidate_counts.get(int(request_id), 0)
-            for request_id in work.request_ids
-        )
-        if not any(desired) and not publish_ar_plan:
-            return None
-        semantics: list[SpeculativeRequestSemantics] = []
-        sampler_block = self.scheduler.sampler_params_block(work.request_ids)
-        for request_id in work.request_ids:
-            request = self.scheduler.active_batch.requests[int(request_id)]
-            params = sampler_block.params_for(int(request_id))
-            sampling_mode = _speculative_sampling_mode(self.runner, request_id, params)
-            semantics.append(
-                SpeculativeRequestSemantics(
-                    request_id=int(request_id),
-                    sampling_mode=sampling_mode,
-                    mode="verify_chain",
-                    context_tokens=max(1, int(request.context_len)),
-                    remaining_decode=int(request.remaining_decode),
-                )
-            )
-        resolve_capability = getattr(self.runner, "speculative_capability", None)
-        capability = (
-            self._resolve_speculative_capability(tuple(semantics))
-            if callable(resolve_capability)
-            else None
-        )
-        if (
-            capability is None
-            and allow_peer_split
-            and not self.speculative_split_refused_groups
-        ):
-            # ``HIPENGINE_SPEC_MTP_SPLIT_REFUSED_GROUPS`` is the rejected
-            # measurement arm (one singleton provider cycle per capable row).
-            # Leaving it in charge of a refused group keeps the flag able to
-            # reproduce that arm exactly instead of silently re-pointing it at
-            # the partition route below.
-            peer_split = self._run_peer_capability_split(work, tuple(semantics))
-            if peer_split is not None:
-                return peer_split
-        self._speculative_cycle_sequence += 1
-        operation_id = f"specdec2-cycle:{self._speculative_cycle_sequence}"
-        graph_available = self._speculative_runner_flag(
-            "speculative_graph_available",
-            work,
-            default=True,
-        )
-        target_available = self._speculative_runner_flag(
-            "speculative_target_physical_available",
-            work,
-            default=True,
-        )
-        plan = plan_speculative_requests(
-            capability,
-            tuple(semantics),
-            resident_slots=work.slot_ids,
-            desired_candidate_counts=desired,
-            operation_id=operation_id,
-            cycle_id=self._speculative_cycle_sequence,
-            context_bucket_size=self.scheduler.context_bucket_size,
-            graph_available=graph_available,
-            target_physical_available=target_available,
-            declared_logical_c=work.declared_logical_c,
-        )
-        if os.environ.get("HIPENGINE_DEBUG_SAMPLED_ROUTE"):
-            import sys as _sys
-
-            counts = dict(
-                zip(plan.request_ids, plan.candidate_counts, strict=True)
-            )
-            print(
-                f"[plan-debug] cycle={self._speculative_cycle_sequence} "
-                f"capability={'none' if capability is None else 'set'} "
-                + " ".join(
-                    f"rid={item.request_id}({item.sampling_mode})"
-                    f" k={counts.get(item.request_id)}"
-                    f" reason={getattr(reason, 'value', reason)}"
-                    for item, reason in zip(
-                        semantics, plan.reasons, strict=True
-                    )
-                ),
-                file=_sys.stderr,
-                flush=True,
-            )
-        claims_fit = getattr(self.runner, "speculative_claims_fit", None)
-        refused = bool(
-            plan.has_speculative_rows
-            and callable(claims_fit)
-            and not bool(claims_fit(plan))
-        )
-        if refused or not plan.has_speculative_rows:
-            # The provider owns one target verify shape, so a due group that
-            # mixes rows it can serve with rows it refuses is planned K0 as a
-            # whole and the batch decodes autoregressively. The adapter's
-            # partition contract closes the alternative route (one provider
-            # cycle per capable row); the flag re-opens it for measurement, and
-            # the serving ladder measured it slower per token even at perfect
-            # depth-3 acceptance (docs/REFACTOR.md).
-            if (
-                allow_refused_split
-                and self.speculative_split_refused_groups
-            ):
-                split = self._run_split_refused_group(work, tuple(semantics), plan)
-                if split is not None:
-                    return split
-        if refused:
-            plan = plan_speculative_requests(
-                capability,
-                tuple(semantics),
-                resident_slots=work.slot_ids,
-                desired_candidate_counts=desired,
-                operation_id=operation_id,
-                cycle_id=self._speculative_cycle_sequence,
-                context_bucket_size=self.scheduler.context_bucket_size,
-                claims_fit=False,
-                graph_available=graph_available,
-                target_physical_available=target_available,
-                declared_logical_c=work.declared_logical_c,
-            )
-        self._last_speculative_plan = plan
-        self._recent_speculative_plans.append(plan)
-        note_plan = getattr(self.runner, "note_speculative_plan", None)
-        if callable(note_plan):
-            # Publish the realized group width and the group-level AR decision on
-            # the rows themselves: the response cannot reconstruct either from
-            # the route-level fields it already reports.
-            note_plan(plan)
-        if plan.is_ar_only:
-            # The AR decode that follows emits these rows' tokens; the reason is
-            # carried to that emission instead of counting at preparation.
-            for request_id, reason in zip(
-                plan.request_ids, plan.reasons, strict=True
-            ):
-                self._pending_ar_reasons[int(request_id)] = reason
-            prepare_k0 = getattr(self.runner, "prepare_speculative_k0", None)
-            if callable(prepare_k0):
-                try:
-                    prepare_k0(plan, tuple(semantics), stream=None)
-                except BaseException as exc:
-                    contained = self._contain_execution_failure(
-                        exc,
-                        phase="speculative_prepare",
-                        work=work,
-                    )
-                    if contained is None:
-                        raise self._fatal_execution_failure(
-                            exc,
-                            phase="speculative_prepare",
-                            work=work,
-                        ) from exc
-                    self._record_contained_decode_step(work)
-                    return contained
-            return None
+        work, plan = group.work, group.plan
         start = time.perf_counter()
         try:
-            result = self._run_staged_speculative_cycle(
-                plan,
-                tuple(semantics),
-                capability,
-            )
+            result = self._run_staged_speculative_cycle(plan, group.semantics, group.capability)
             if result is None:
                 execute = getattr(self.runner, "execute_speculative_cycle", None)
                 if not callable(execute):
@@ -4063,16 +3669,6 @@ class ResidentEngineLoop:
             raise
         finally:
             release_claims(reservation)
-
-    def _speculative_runner_flag(
-        self,
-        name: str,
-        work: WorkItem,
-        *,
-        default: bool,
-    ) -> bool:
-        value = getattr(self.runner, name, default)
-        return bool(value(work) if callable(value) else value)
 
     def _decode_events(self, work: WorkItem, generated_events) -> tuple[EngineLoopEvent, ...]:
         self._last_work_kind = work.kind

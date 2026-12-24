@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import time
 
 from hipengine.chat.qwen4_exp import decode_generated_text
+from hipengine.generation.decode_groups import decode_work_subset
 from hipengine.generation.qwen4_exp_mtp_stages import prepare_proposal, consume_proposal_rows
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
@@ -514,8 +515,7 @@ class Qwen4ExpServingMixed:
             survivors = tuple(rid for rid in work.request_ids if rid not in cancelled)
             if not survivors:
                 return ()
-            from hipengine.generation.engine_loop import ResidentEngineLoop
-            return self._mixed_k0_decode(ResidentEngineLoop._decode_work_subset(work, survivors))
+            return self._mixed_k0_decode(decode_work_subset(work, survivors))
         if not self._mixed_rows_ready(work.request_ids):
             ready = tuple(rid for rid in work.request_ids
                           if self._ar_batch is not None and self._ar_batch.imported(rid)
@@ -523,11 +523,10 @@ class Qwen4ExpServingMixed:
                           and (not self._row(rid).mtp_budget or self._row(rid).mixed_mtp))
             if not any(self._row(rid).mixed_mtp for rid in ready):
                 return None
-            from hipengine.generation.engine_loop import ResidentEngineLoop
             ready_set = set(ready)
-            mixed = self._mixed_k0_decode(ResidentEngineLoop._decode_work_subset(work, ready))
+            mixed = self._mixed_k0_decode(decode_work_subset(work, ready))
             remaining = tuple(rid for rid in work.request_ids if rid not in ready_set)
-            rest = self.decode_batch(ResidentEngineLoop._decode_work_subset(work, remaining), commit=True)
+            rest = self.decode_batch(decode_work_subset(work, remaining), commit=True)
             return (*mixed, *rest)
         if not any(self._row(rid).mixed_mtp for rid in work.request_ids):
             return None
@@ -543,8 +542,7 @@ class Qwen4ExpServingMixed:
             survivors = tuple(rid for rid in work.request_ids if rid not in result.cancelled_request_ids)
             if not survivors:
                 return ()
-            from hipengine.generation.engine_loop import ResidentEngineLoop
-            return self._mixed_k0_decode(ResidentEngineLoop._decode_work_subset(work, survivors))
+            return self._mixed_k0_decode(decode_work_subset(work, survivors))
         return tuple(self._published_token(self._row(rid), token, self._finish(self._row(rid)))
                      for rid, token in zip(work.request_ids, result.accept_result.correction_or_bonus_tokens, strict=True))
 

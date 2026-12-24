@@ -676,15 +676,13 @@ def test_ar_neighbor_uses_disjoint_decode_without_erasing_speculative_intent() -
     assert runner.cycle_plans[-1].request_ids == (spec_id,)
     assert runner.decodes[-1].request_ids == (ar_id,)
     assert loop.completed[ar_id].generated_tokens == (9000 + ar_id * 10,)
+    # One plan per group that ran, so each row is reported once at its real width.
     recent = loop.recent_speculative_plans[-2:]
-    assert recent[0].request_ids == (spec_id, ar_id)
-    assert recent[0].candidate_counts == (0, 0)
-    assert recent[0].k0_classes == (
-        SpecK0Class.TRANSITIONAL,
-        SpecK0Class.PURE,
-    )
-    assert recent[1].request_ids == (spec_id,)
-    assert recent[1].candidate_counts == (1,)
+    assert recent[0].request_ids == (spec_id,)
+    assert recent[0].candidate_counts == (1,)
+    assert recent[1].request_ids == (ar_id,)
+    assert recent[1].candidate_counts == (0,)
+    assert recent[1].k0_classes == (SpecK0Class.PURE,)
     assert [event.request_id for event in events if event.kind == "completed"] == [
         ar_id
     ]
