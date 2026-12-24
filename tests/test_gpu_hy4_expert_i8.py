@@ -378,8 +378,10 @@ def test_hy4_single_plane_q8(live):
             free(allocation, runtime=rt)
 
 
-@pytest.mark.parametrize('k,force_sliced', [(192, False), (2112, True)])
-def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
+# The last shape is over the 32 MB limit and runs as launches of 256 and 32 rows.
+@pytest.mark.parametrize('rows,n,k,force_sliced', [(64, 48, 192, False), (64, 48, 2112, True),
+                                                   (288, 16384, 3072, False)])
+def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(rows, n, k, force_sliced):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import free
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
@@ -389,7 +391,7 @@ def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
     from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
     from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
 
-    rows, n = 64, 48  # 2112 exercises a short final K slice after 2048 inputs.
+    # k = 2112 exercises a short final K slice after 2048 inputs.
     rng = np.random.default_rng(29410)
     x = rng.standard_normal((rows, k), dtype=np.float32)
     raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))

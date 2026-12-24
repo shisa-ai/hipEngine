@@ -161,30 +161,32 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false, bool SharedScale = false>
+template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false, bool SharedScale = false,
+          bool RowsFirst = false>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_row0, const int32_t* __restrict__ tile_cnt,
     const int32_t* __restrict__ out_row, float* __restrict__ out, int rows, int n, int k, int begin = 0, int end = 0) {
   const int lane = threadIdx.x;
+  const int column = RowsFirst ? blockIdx.y : blockIdx.x, pair = RowsFirst ? blockIdx.x : blockIdx.y;
   const int r = lane & 15;
   const int nb = k >> 5;
-  const int tile = blockIdx.y * 2 + (lane >> 4);
+  const int tile = pair * 2 + (lane >> 4);
   const int expert = tile_expert[tile];
   const int srow = tile_row0[tile] + r;
   const bool row_ok = r < tile_cnt[tile];
   const int64_t plane_stride = (int64_t)nb * rows * 32;
   const int64_t row_bytes = Q8 ? static_cast<int64_t>(nb) * 34 : static_cast<int64_t>(nb >> 3) * 144;
   const int64_t expert_bytes = row_bytes * n;
-  const int cbase = blockIdx.x * 16;
+  const int cbase = column * 16;
 
   // A side: lanes 2s (lower half) and 17+2s (upper half) hold weight column
   // cbase + s of their half's expert.
   const bool a_low = (lane & 1) == 0 && lane < 16;
   const bool a_high = (lane & 1) == 1 && lane >= 17;
   const int a_s = a_low ? (lane >> 1) : (a_high ? ((lane - 17) >> 1) : 0);
-  const int a_expert = tile_expert[blockIdx.y * 2 + (a_low ? 0 : 1)];
+  const int a_expert = tile_expert[pair * 2 + (a_low ? 0 : 1)];
 
   float sum[2][8];
 #pragma unroll
@@ -210,7 +212,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int col = cbase + c * 8 + a_s;
     if constexpr (Panel) {
       // Each head owns whole panels; the two half-waves can address different heads.
-      wbase[c] = qweight + (PerHead ? a_expert * expert_bytes : 0) + (int64_t)blockIdx.x * nb * 544;
+      wbase[c] = qweight + (PerHead ? a_expert * expert_bytes : 0) + (int64_t)column * nb * 544;
     } else {
       wbase[c] = qweight + a_expert * expert_bytes + static_cast<int64_t>(col < n ? col : 0) * row_bytes;
     }
@@ -336,6 +338,22 @@ int launch_gemm(const int8_t* planes, const float* da, const float* xsum, const 
                 const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt,
                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles, hipStream_t stream) {
   const dim3 block(32);
+  if constexpr (Panel && !PerHead) {
+    // A matrix larger than the 32 MB last-level cache would be read from DRAM
+    // again for every 32 rows. All rows of a panel run together instead, 256 at
+    // a time so that their activations stay cached too.
+    if (static_cast<int64_t>(n) * k > (int64_t{32} << 20)) {
+      for (int first = 0; first < tiles; first += 16) {
+        const int count = tiles - first < 16 ? tiles - first : 16;
+        hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel, PerHead, false, false, true>),
+                           dim3(count / 2, n / 16), block, 0, stream, planes, da, xsum, qweight, tile_expert + first,
+                           tile_row0 + first, tile_cnt + first, out_row, out, rows, n, k, 0, 0);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess) return static_cast<int>(status);
+      }
+      return 0;
+    }
+  }
   const dim3 grid(static_cast<unsigned>((n + 15) / 16), static_cast<unsigned>(tiles / 2));
   hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel, PerHead>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
                      tile_row0, tile_cnt, out_row, out, rows, n, k);
