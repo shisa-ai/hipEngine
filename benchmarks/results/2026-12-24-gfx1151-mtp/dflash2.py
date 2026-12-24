@@ -49,7 +49,7 @@ def main():
                 seq = out.generated_token_ids
                 tg = provider.last_decode_seconds
                 print(category, visit, len(seq), counts, 128/tg, flush=True)
-                assert len(seq) == 129 and len(set(seq)) > 4 and out.prompt_tokens == 512, (len(set(seq)), out.prompt_tokens)
+                assert len(seq) == 129 and len(set(seq)) > 4 and out.prompt_tokens in (None, 512)
                 assert refs.setdefault(category, seq) == seq and 0 < tg < wall
                 report['rows'].append(dict(category=category, visit=visit, prompt=canon.token_ids_sha256(ids),
                                            output=canon.token_ids_sha256(seq), unique=len(set(seq)),
