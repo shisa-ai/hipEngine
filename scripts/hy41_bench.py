@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from hipengine import LLM, SamplingParams  # noqa: E402
+from hipengine.benchmark.provenance import collect_artifact_provenance  # noqa: E402
 
 ARMS = ("draft", "plain")
 
@@ -95,7 +96,8 @@ def run(llm, generator, clock, prompt, outputs, arm):
 def summarize(rows, outputs):
     decode = (outputs - 1) / statistics.median(r["decode_s"] for r in rows)
     out = dict(prefill_tok_s=rows[0]["prompt_tokens"] / statistics.median(r["prefill_s"] for r in rows),
-               decode_tok_s=decode)
+               decode_tok_s=decode, decode_min=(outputs - 1) / max(r["decode_s"] for r in rows),
+               decode_max=(outputs - 1) / min(r["decode_s"] for r in rows))
     stats = rows[0]["stats"]
     if stats and stats["drafts"]:
         out.update(tokens_per_pass=(outputs - 1) / stats["drafts"], rows_per_pass=stats["verified_rows"] / stats["drafts"])
@@ -110,8 +112,9 @@ def main(argv=None):
     parser.add_argument("--depths", default="0", help="comma-separated prompt lengths; 0 is the chat turn itself")
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--outputs", type=int, default=129)
-    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--context", type=int, default=4352)
+    parser.add_argument("--revision", help="checkpoint revision to record")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     arms, names = args.arms.split(","), set(filter(None, args.cases.split(",")))
@@ -132,6 +135,11 @@ def main(argv=None):
         generator = llm._get_text_generator()
         generator = getattr(generator, "_inner", generator)
         report["execution_profile"] = generator.execution_profile
+        report["hipengine_artifact_provenance"] = collect_artifact_provenance(
+            repo_root=ROOT, configured_backend="hip_gfx1151", resolved_backend=generator.backend,
+            target_arch="gfx1151", model_path=args.model, model_revision=args.revision, kv_dtype="FP32",
+            command=sys.argv, warmups=1, repetitions=args.repeats,
+            timing_protocol="LLM.generate_detailed; prefill ends when the first logits reach the host")
         clock = Clock(generator)
         try:
             warm = make_prompt(generator, fixture[0]["messages"], 0)
