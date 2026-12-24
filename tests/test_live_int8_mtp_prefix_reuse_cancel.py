@@ -304,7 +304,12 @@ def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
     for attempt in range(_CANCELLATIONS):
         observed = _cancel_reused_request(llm, prompt, cache_mode=cache_mode, mtp=mtp)
         after = _trace(llm)
-        assert after == seeded, (
+        # Prefill drops the verifier's 36-byte block table and the first verify
+        # rebuilds it, so a request cancelled in between holds one fewer buffer.
+        missing = seeded["active_allocations"] - after["active_allocations"]
+        assert missing in (0, 1) and after | {
+            "active_allocations": seeded["active_allocations"]
+        } == seeded, (
             f"{label}: cancellation {attempt + 1} left the engine off its seeded "
             f"baseline ({observed['emitted']} tokens published, "
             f"finish={observed['finish']!r}); seeded={seeded} after={after}"
@@ -316,6 +321,12 @@ def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
     assert repeated == seeded_ids, (
         f"{label}: the request after the cancellations produced {repeated}, not "
         f"the seeded {seeded_ids}, so the reused prefix was corrupted"
+    )
+    # A completed request rebuilds the table, so nothing may stay missing.
+    completed = _trace(llm)
+    assert completed == seeded, (
+        f"{label}: a completed request did not restore the seeded baseline; "
+        f"seeded={seeded} completed={completed}"
     )
 
 

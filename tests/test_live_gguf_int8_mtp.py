@@ -99,6 +99,72 @@ def _assert_live_state(target, reference):
             )
 
 
+# Verification computes several rows per launch and serial decoding computes one, so
+# they round differently. Measured on gfx1151 up to position 1,280: the worst layer
+# state is within 0.102 (relative L2) and logits within 0.41 on text. Serial decoding
+# with another prefill split moves logits by 0.28. One wrong token gives 0.56 and 9.0.
+_STATE_GAP = 0.2
+_LOGIT_GAP = 1.0
+
+
+def _state_gap(target, reference):
+    """Return the largest relative L2 difference over every live layer buffer."""
+
+    assert target.position == reference.position
+    pairs = []
+    for name in ("layer_conv_states", "layer_recurrent_states", "full_key_caches", "full_value_caches"):
+        cache = name.startswith("full_")
+        for actual, expected in zip(getattr(target.scratch, name), getattr(reference.scratch, name), strict=True):
+            if actual is None:
+                assert expected is None
+                continue
+            size = target.position * (actual.nbytes // target.scratch.max_positions) if cache else actual.nbytes
+            pairs.append((name, actual, expected, size, np.int8 if cache else np.float32))
+    for actual, expected in zip(
+        target.scratch.full_kv_scale_metadata, reference.scratch.full_kv_scale_metadata, strict=True,
+    ):
+        if actual is None:
+            assert expected is None
+            continue
+        for name in ("k_scale", "v_scale"):
+            left, right = getattr(actual, name), getattr(expected, name)
+            size = target.position * 4 * left.dtype.itemsize
+            pairs.append((name, DeviceBuffer(left.ptr, size), DeviceBuffer(right.ptr, size), size, np.float32))
+    worst = (0.0, "")
+    for name, actual, expected, size, dtype in pairs:
+        left, right = (_read(b, size).view(dtype).astype(np.float64) for b in (actual, expected))
+        assert np.isfinite(left).all() and np.isfinite(right).all(), name
+        worst = max(worst, (float(np.linalg.norm(left - right) / max(np.linalg.norm(right), 1e-30)), name))
+    return worst
+
+
+def _assert_state_and_next_step_close(target, reference, token):
+    gap = _state_gap(target, reference)
+    assert gap[0] < _STATE_GAP, gap
+    actual = np.asarray(target.step(token, return_logits=True).logits, dtype=np.float64)
+    expected = np.asarray(reference.step(token, return_logits=True).logits, dtype=np.float64)
+    assert np.abs(actual - expected).max() < _LOGIT_GAP
+
+
+def _text_tokens(count):
+    from hipengine.loading import load_gguf_index
+    from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+
+    text = (Path(__file__).resolve().parents[1] / "LICENSE").read_text()
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(load_gguf_index(_MODEL)).encode(text)
+    assert len(tokens) >= count
+    return tuple(int(token) for token in tokens[:count])
+
+
+def test_state_gap_detects_a_state_one_token_off(sessions):
+    target, reference = sessions
+    prompt = (9707, 11, 220, 264)
+    root = int(target.prefill(prompt, use_bulk=False, return_logits=False).token_id)
+    target.step(root, return_logits=False)
+    reference.prefill(prompt + (root + 1,), use_bulk=False, return_logits=False)
+    assert _state_gap(target, reference)[0] > 2 * _STATE_GAP
+
+
 @pytest.mark.parametrize("accepted", [0, 1, 3])
 @pytest.mark.parametrize("graph", [False, True])
 def test_int8_mtp_commit_matches_int8_ar(sessions, accepted, graph):
@@ -107,7 +173,8 @@ def test_int8_mtp_commit_matches_int8_ar(sessions, accepted, graph):
 
 @pytest.mark.parametrize("position,graph", [(254, False), (254, True), (1022, False), (1280, True)])
 def test_int8_mtp_commit_at_page_and_split_transitions(sessions, position, graph):
-    _run_commit_case(sessions, 1, graph, (9707,) * position)
+    # Text, not one repeated token: repetition amplifies rounding.
+    _run_commit_case(sessions, 1, graph, _text_tokens(position))
 
 
 def _run_commit_case(sessions, accepted, graph, prompt):
@@ -154,11 +221,7 @@ def _run_commit_case(sessions, accepted, graph, prompt):
     reference.step(root, return_logits=False)
     for token in candidates[:accepted]:
         reference.step(token, return_logits=False)
-    _assert_live_state(target, reference)
-    correction = int(prepared.summary.next_tokens[0])
-    actual = target.step(correction, return_logits=True)
-    expected = reference.step(correction, return_logits=True)
-    np.testing.assert_array_equal(actual.logits, expected.logits)
+    _assert_state_and_next_step_close(target, reference, int(prepared.summary.next_tokens[0]))
 
 
 @pytest.mark.parametrize("graph", [False, True])
@@ -221,14 +284,22 @@ def test_int8_real_nextn_matches_ar_category_suite(sessions, provider, prompt_ro
     prompt = tuple(tokenizer.encode(text))
     length = 24
     token = int(reference.prefill(prompt, use_bulk=True, return_logits=False).token_id)
-    expected = [token]
+    expected, logits = [token], [None]
     for _ in range(length - 1):
-        token = int(reference.step(token, return_logits=False).token_id)
+        step = reference.step(token, return_logits=True)
+        token = int(step.token_id)
         expected.append(token)
+        logits.append(np.array(step.logits, dtype=np.float64).reshape(-1))
     with Qwen35GGUFMTPDecodeSession(
         target, provider, candidate_budget=3, quant="gguf_q4_k_m", target_verify_mode="native",
     ) as decoder:
         result = decoder.generate(prompt, max_new_tokens=length, use_bulk_prefill=True, prefill_draft=True)
-    assert result.token_ids == tuple(expected)
+    assert len(result.token_ids) == length
+    for index, (actual, wanted) in enumerate(zip(result.token_ids, expected, strict=True)):
+        if actual != wanted:
+            # Only a near-tie may resolve differently, and the texts part there.
+            assert index > 0
+            assert logits[index][wanted] - logits[index][actual] < _LOGIT_GAP, index
+            break
     assert result.cycles > 0
     assert result.gpu_accept_match_cpu
