@@ -181,7 +181,6 @@ def run_full_attention_prefill_attn_rows(
     route_sink: list[str] | None = None,
     consumed_rows: tuple[int, ...] | None = None,
     attention_spans: KVLiveSpans | None = None,
-    force_native_attention: bool = False,
     lora_delta: Callable[..., None] | None = None,
 ) -> bool:
     """Run the attention half of one bulk prefill layer.
@@ -331,6 +330,8 @@ def run_full_attention_prefill_attn_rows(
         )
     append_metadata = views.append_spans.scale_metadata
     spans = views.prefill_spans if attention_spans is None else attention_spans
+    # Only the native kernel reads per-row spans; the others assume causal rows.
+    native_only = attention_spans is not None
     direct_hadamard_int8 = (
         views.append_spans.storage_dtype == DType.INT8_PER_TOKEN_HEAD
         and append_metadata is not None
@@ -343,6 +344,8 @@ def run_full_attention_prefill_attn_rows(
         and views.prefill_spans.storage_dtype == DType.INT8_PER_TOKEN_HEAD
     )
     direct_int8_prefill = direct_hadamard_int8 or direct_per_token_int8
+    if native_only and direct_int8_prefill:
+        raise ValueError("custom attention spans require BF16 KV")
     if direct_int8_prefill:
         if (
             views.prefill_spans.storage_dtype != DType.INT8_PER_TOKEN_HEAD
@@ -458,7 +461,7 @@ def run_full_attention_prefill_attn_rows(
         raise ValueError("aotriton_min_tokens must be non-negative")
     use_aotriton = bool(
         allow_aotriton
-        and not force_native_attention
+        and not native_only
         and not direct_int8_prefill
         and threshold > 0
         # The native kernel's cost grows with the attended context, so a short
@@ -486,7 +489,7 @@ def run_full_attention_prefill_attn_rows(
     # Native WMMA flash is an independent production owner, not an AOTriton
     # fallback; allow_aotriton gates only the AOTriton route below.
     wmma_candidate = bool(
-        not force_native_attention
+        not native_only
         and not direct_int8_prefill
         and wmma_fn is not None
         and wmma_geometry

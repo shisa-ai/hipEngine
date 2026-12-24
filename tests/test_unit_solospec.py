@@ -346,9 +346,9 @@ class _FakeSoloSpecSession:
         self.verify_calls.append((list(tokens), dict(kwargs)))
         return SimpleNamespace(token_ids=list(self._target_rows_fn(list(tokens))))
 
-    def _commit_verify_linear_state_row(self, row, *, position):
-        self.commits.append((int(row), int(position)))
-        self.position = int(position)
+    def commit_verified_prefix(self, rows, *, start):
+        self.position = int(start) + int(rows)
+        self.commits.append((int(rows) - 1, self.position))
 
 
 def test_solospec_cycle_full_acceptance_commits_final_row():
@@ -505,31 +505,60 @@ def test_run_solospec_cycle_matches_incremental_updates():
     assert result["finish_reason"] == "length"
 
 
-def test_a_failed_adapter_upload_frees_every_buffer(monkeypatch):
+@pytest.mark.parametrize("failure", ["malloc 2", "malloc 3", "copy 1", "copy 2", "resolve 1", None])
+def test_a_failed_adapter_upload_frees_every_buffer(monkeypatch, failure):
     from hipengine.speculative import solospec
 
-    live, copies = set(), []
+    live, made, calls = set(), [], {"malloc": 0, "copy": 0, "resolve": 0}
+
+    def step(name):
+        calls[name] += 1
+        if failure == f"{name} {calls[name]}":
+            raise RuntimeError("injected")
 
     def malloc(nbytes, *, runtime):
-        buffer = SimpleNamespace(ptr=len(live) + 1, nbytes=nbytes)
-        live.add(id(buffer))
-        copies.append(buffer)  # keep ids unique
-        return buffer
-
-    def fail_second(buffer, host, *, runtime):
-        if buffer is copies[2]:
-            raise RuntimeError("upload failed")
+        step("malloc")  # the first is the rank workspace
+        made.append(SimpleNamespace(ptr=len(made) + 1, nbytes=nbytes))
+        live.add(made[-1].ptr)
+        return made[-1]
 
     monkeypatch.setattr(solospec, "malloc", malloc)
-    monkeypatch.setattr(solospec, "free", lambda buffer, *, runtime: live.remove(id(buffer)))
-    monkeypatch.setattr(solospec, "copy_host_array_to_device", fail_second)
+    monkeypatch.setattr(solospec, "free", lambda buffer, *, runtime: live.remove(buffer.ptr))
+    monkeypatch.setattr(
+        solospec, "copy_host_array_to_device", lambda *args, **kwargs: step("copy"))
+    monkeypatch.setattr(solospec, "resolve", lambda **kwargs: step("resolve"))
     monkeypatch.setattr(solospec, "validate_solospec_layout", lambda *args: None)
     pair = np.zeros((2, 2), dtype=np.float32)
     layer = SimpleNamespace(
         layer_id=3, projection="attn_output", lora_a=pair, lora_b=pair, layout=object())
     adapter = SimpleNamespace(scale=2.0, rank=2, layout=object(), layers=(layer,))
-    with pytest.raises(RuntimeError, match="upload failed"):
-        solospec.SoloSpecLoRAState(
+
+    def load():
+        return solospec.SoloSpecLoRAState(
             adapter, backend="hip_gfx1151", target_config=object(),
             target_tensor_shapes={}, runtime=object())
+
+    if failure is None:
+        state = load()
+        assert len(live) == 3
+        state.close()
+    else:
+        with pytest.raises(RuntimeError, match="injected"):
+            load()
     assert not live
+
+
+@pytest.mark.parametrize(("stops", "limit", "committed"), [((), 5, 4), ((12,), 5, 2), ((), 3, 2)])
+def test_solospec_counts_matched_and_committed_drafts_apart(stops, limit, committed):
+    from hipengine.speculative.solospec_cycle import run_solospec_cycle
+
+    session = _FakeSoloSpecSession(
+        prompt_len=3, pending=10, proposals=[[11, 12, 13, 14]],
+        target_rows_fn=lambda tokens: [11, 12, 13, 14, 15])
+    result = run_solospec_cycle(
+        session, object(), prompt_ids=[1, 2, 3], max_new_tokens=limit, width=5,
+        mask_token_id=0, stop_ids=stops)
+    counts = result["diagnostics"]
+    assert (counts["matched_draft_tokens"], counts["accepted_draft_tokens"],
+            counts["proposed_draft_tokens"]) == (4, committed, 4)
+    assert session.position == 3 + committed + 1

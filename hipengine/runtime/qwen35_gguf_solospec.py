@@ -3,12 +3,12 @@
 The pass runs the target's own layers with bidirectional attention inside the
 block and the adapter's LoRA deltas, then restores the session's committed
 state. The runner only exposes the hooks this needs: replacement attention
-spans, the native attention route and a per-layer output delta.
+spans and a per-layer output delta.
 """
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +23,6 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
-from hipengine.core.specdec2_scope import single_native_verifier_session
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.fused import (
     gguf_rmsnorm_bf16_f32_weight,
@@ -39,7 +38,6 @@ from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_BF16,
     gemv_decode_session,
     gguf_wmma_prefill_enabled,
-    native_batch_decode_session,
     target_verifier_production_q4_rowtile_session,
     target_verifier_rowtile_session,
     wmma_prefill_session,
@@ -159,10 +157,10 @@ def draft_block(
     """Run one SoloSpec draft block against the frozen target weights.
 
     With ``bidirectional=True`` every full-attention row attends to the
-    whole draft block plus its prefix; with ``False`` the pass is the
-    ordinary causal target block. Target weights are used unchanged and
-    optional ``lora_state`` adds the SoloSpec adapter deltas on the mapped
-    projections. Committed linear-attention state, position, and hidden
+    whole draft block plus its prefix; ``False`` keeps the same route with
+    causal rows, which checks its wiring against the verifier. Target
+    weights are used unchanged and optional ``lora_state`` adds the SoloSpec
+    adapter deltas on the mapped projections. Committed linear-attention state, position, and hidden
     seed state are restored before returning, so the next verify pass
     starts from unchanged committed state. Draft KV rows remain in the
     cache until that verify pass overwrites them.
@@ -371,7 +369,7 @@ def _run_draft_block(
     snapshot = session._linear_state_snapshot()
     hidden_seed_flag = bool(getattr(session, "_hidden_seed_fp32_populated", False))
     draft_span_buffers: list[DeviceBuffer] = []
-    draft_spans = None
+    draft_spans = bulk_scratch.prefill_spans  # causal rows
     if bidirectional:
         try:
             context_host = np.full((rows,), end, dtype=np.int64)
@@ -426,33 +424,18 @@ def _run_draft_block(
         dst = session._prefill_hidden_b
         layer_types = session.runner.weights.config.layer_types
         block_wmma_prefill = gguf_wmma_prefill_enabled(session.use_wmma_prefill)
-        verify_like_causal = bool(
-            not bidirectional and lora_state is None and end < 1024
+        layer_contexts = (
+            launch_decision_session(
+                getattr(session, "launch_decision_owner", None)
+            ),
+            wmma_prefill_session(block_wmma_prefill),
+            gemv_decode_session(session.use_gemv_decode),
+            target_verifier_rowtile_session(True),
+            target_verifier_production_q4_rowtile_session(
+                session.target_verifier_production_q4_rowtile
+            ),
+            session._iq_dense_mmq_verify_context(rows=rows),
         )
-        if verify_like_causal:
-            layer_contexts = (
-                launch_decision_session(
-                    getattr(session, "launch_decision_owner", None)
-                ),
-                wmma_prefill_session(block_wmma_prefill),
-                gemv_decode_session(session.use_gemv_decode),
-                native_batch_decode_session(False),
-                single_native_verifier_session(False),
-                session._iq_dense_mmq_verify_context(rows=rows),
-            )
-        else:
-            layer_contexts = (
-                launch_decision_session(
-                    getattr(session, "launch_decision_owner", None)
-                ),
-                wmma_prefill_session(block_wmma_prefill),
-                gemv_decode_session(session.use_gemv_decode),
-                target_verifier_rowtile_session(True),
-                target_verifier_production_q4_rowtile_session(
-                    session.target_verifier_production_q4_rowtile
-                ),
-                session._iq_dense_mmq_verify_context(rows=rows),
-            )
         with ExitStack() as layer_stack:
             for layer_context in layer_contexts:
                 layer_stack.enter_context(layer_context)
@@ -477,46 +460,26 @@ def _run_draft_block(
                         bulk_scratch,
                         layer_id,
                     )
-                    if verify_like_causal:
-                        session.runner._run_full_attention_decode_batch_layer_rows(
-                            layer_id,
-                            src.ptr,
-                            dst.ptr,
-                            replace(
-                                layer_scratch,
-                                cos_table=session.scratch.cos_table,
-                                sin_table=session.scratch.sin_table,
-                            ),
-                            stream=stream,
-                            expert_sidecar=None,
-                            stage_timings=None,
-                            sync_stage_timings=False,
-                            stage_prefix="solospec_draft_full_attn",
-                            verify_f32_post_norm=None,
-                        )
-                        recorder.mark("solospec_draft_full_attn_decode_batch")
-                    else:
-                        session.runner._run_full_attention_prefill_layer_aotriton(
-                            layer_id,
-                            src.ptr,
-                            dst.ptr,
-                            layer_scratch,
-                            cos_table_ptr=session.scratch.cos_table_buf.ptr,
-                            sin_table_ptr=session.scratch.sin_table_buf.ptr,
-                            max_positions=int(session.scratch.max_positions),
-                            stream=stream,
-                            aotriton_bridge=None,
-                            expert_sidecar=None,
-                            dms_capture=None,
-                            stage_prefix="solospec_draft_full_attn",
-                            gpu_stage_recorder=recorder,
-                            allow_aotriton=False,
-                            aotriton_min_tokens=None,
-                            paged_max_context_len=end,
-                            force_native_attention=True,
-                            attention_spans=draft_spans,
-                            lora_delta=apply_lora,
-                        )
+                    session.runner._run_full_attention_prefill_layer_aotriton(
+                        layer_id,
+                        src.ptr,
+                        dst.ptr,
+                        layer_scratch,
+                        cos_table_ptr=session.scratch.cos_table_buf.ptr,
+                        sin_table_ptr=session.scratch.sin_table_buf.ptr,
+                        max_positions=int(session.scratch.max_positions),
+                        stream=stream,
+                        aotriton_bridge=None,
+                        expert_sidecar=None,
+                        dms_capture=None,
+                        stage_prefix="solospec_draft_full_attn",
+                        gpu_stage_recorder=recorder,
+                        allow_aotriton=False,
+                        aotriton_min_tokens=None,
+                        paged_max_context_len=end,
+                        attention_spans=draft_spans,
+                        lora_delta=apply_lora,
+                    )
                 else:
                     raise ValueError(
                         f"unsupported layer type {layer_type!r} at layer {layer_id}"

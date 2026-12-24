@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.feature_draft import FeatureDraftTextProvider
+from hipengine.generation.feature_draft import FeatureDraftTextProvider, raw_greedy_blockers
 from hipengine.generation.registry import GenerationRequest
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -129,11 +129,7 @@ class Qwen35SoloSpecTextProvider(FeatureDraftTextProvider):
                 "Qwen3.5 SoloSpec bring-up implements greedy (temperature=0); "
                 "sampled speculative acceptance is not implemented"
             )
-        blockers = []
-        if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
+        blockers = raw_greedy_blockers(request)
         if blockers:
             raise NotImplementedError(
                 "Qwen3.5 SoloSpec does not implement: " + ", ".join(blockers)
@@ -196,6 +192,7 @@ register_speculative_provider(
         quant="gguf_q4_k_m",
     ),
     make_qwen35_solospec_text_provider,
+    # Attached only by name: it is slower than MTP and DFlash2 on this model.
     # Root + 7 masked rows. The adapter was trained on 32, but the verifier's
     # row-tiled kernels take eight rows at a time and accepted length stays near
     # five: widths 8/16 gave 19.4/11.2 tok/s on gfx1151 (AR about 12).

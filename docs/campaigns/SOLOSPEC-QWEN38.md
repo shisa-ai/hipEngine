@@ -436,10 +436,25 @@ stays explicit opt-in; AR and MTP remain unchanged.
 - Same result on current `main`: 10 mtpbench prompts, 64 tokens, one repetition,
   whole-request rate. Width 8: 19.4 tok/s, 4.78 tokens per cycle, draft 124.7 ms and
   verify 105.6 ms. Width 16: 11.2 tok/s. On the same prompts at 96 tokens, MTP runs at
-  29.2 and DFlash2 at 31.8 tok/s, so SoloSpec stays slower than both.
+  29.2 and DFlash2 at 31.8 tok/s, so SoloSpec stays slower than both. One pass and different output lengths: treat
+  the gap as directional.
 - Width 8 is now the default. It was rejected for three runs that differed from AR
-  token IDs, which is a diagnostic across arithmetic variants
+  token IDs, all at token 8 of `code_lru_cache`. There the target's two best tokens are within
+  0.01 logits, replaying the prefix with one-row decode steps ranks SoloSpec's token first, and MTP
+  picks the same token. Token identity is a diagnostic across arithmetic variants
   ([`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md)), not a quality failure. The
   quality gate has not been run for this route.
 - The draft pass lives in `hipengine/runtime/qwen35_gguf_solospec.py`. The runner keeps
-  only its hooks: attention spans, the native attention route and a per-layer output delta.
+  only its hooks: attention spans, which select the native kernel, and a per-layer output delta.
+
+### Status and handoff
+
+- Not on `main`. The implementation is kept on the remote branch `solospec-sync`; the
+  campaign's original history is on `solospec`. Only the dispatch-cache fix it turned up
+  (`fix: key the GGUF dispatch cache on the verifier's kernel scopes`) landed.
+- The result covers Qwen3.8-27B Q4_K_M on gfx1151, where MTP and DFlash2 exist and are
+  faster. It says nothing about Glimmer, or about setups where no MTP head is available or a
+  separate draft model does not fit in memory. Those are the reasons to come back.
+- Before any production use: run the model-quality gate (not run, so quality is
+  unestablished), measure gfx1100, and re-sync with `main`.
+- Greedy only. Request controls that change token choice are refused by name.

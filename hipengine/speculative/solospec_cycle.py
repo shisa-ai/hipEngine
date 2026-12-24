@@ -55,7 +55,8 @@ def iter_solospec_cycle(
 
     output_ids: list[int] = []
     produced_total = 0
-    accepted_sum = 0
+    accepted_sum = 0  # drafts this cycle committed
+    matched_sum = 0  # drafts equal to the target's choice, also past a stop or the limit
     draft_count = 0
     graph_verify_cycles = 0
     finish_reason = "length"
@@ -132,13 +133,12 @@ def iter_solospec_cycle(
         # is the stop row, so committed state matches the emitted prefix.
         commit_row = emitted_this_cycle - 1
         commit_start = time.perf_counter()
-        session._commit_verify_linear_state_row(
-            commit_row,
-            position=start_pos + emitted_this_cycle,
-        )
+        session.commit_verified_prefix(emitted_this_cycle, start=start_pos)
         commit_seconds += time.perf_counter() - commit_start
         pending = int(target_rows[commit_row])
-        accepted_sum += k
+        accepted_sum += emitted_this_cycle - 1
+        matched_sum += next(
+            (j for j in range(n_draft) if target_rows[j] != drafts[j]), n_draft)
         draft_count += 1
         elapsed += time.perf_counter() - t0
         finished = finish_reason == "stop" or produced_total >= max_new_tokens
@@ -166,6 +166,7 @@ def iter_solospec_cycle(
         "graph_verify_cycles": graph_verify_cycles,
         "diagnostics": {
             "accepted_draft_tokens": accepted_sum,
+            "matched_draft_tokens": matched_sum,
             "proposed_draft_tokens": draft_count * n_draft,
             "draft_s": draft_seconds,
             "verify_s": verify_seconds,

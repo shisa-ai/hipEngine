@@ -185,3 +185,44 @@ def test_cancellation_seen_by_the_child_keeps_the_loaded_drafter(provider_case):
     with pytest.raises(GenerationCancelled):
         child.advance()
     assert obj._native is native and ("draft_close",) not in calls
+
+
+_FEATURE_PROVIDERS = [
+    ("qwen35_gguf_eagle4", "Qwen35EAGLE4TextProvider", "eagle4"),
+    ("qwen35_gguf_dspine", "Qwen35DSpineTextProvider", "dspine"),
+    ("qwen35_gguf_solospec", "Qwen35SoloSpecTextProvider", "solospec"),
+]
+
+
+@pytest.mark.parametrize(("module", "name", "provider"), _FEATURE_PROVIDERS)
+@pytest.mark.parametrize(("field", "value"), [
+    ("suppress_token_ids", (7,)), ("logit_bias", {7: -5.0}), ("repetition_penalty", 1.1),
+    ("presence_penalty", 0.5), ("frequency_penalty", 0.5), ("min_tokens", 2),
+    ("forced_tokens_pending", (7,)), ("post_thinking_forced_tokens_pending", (7,)),
+    ("force_sequence_completion_token_sequences", ((7, 8),)),
+    ("json_object_close_forcing", True), ("logprobs", True), ("top_logprobs", 2),
+    ("grammar", {"type": "json_object"}),
+    ("stop_token_ids", (7,)), ("stop_token_sequences", ((7, 8),)), ("ignore_eos", True), (None, None),
+])
+def test_greedy_providers_refuse_controls_they_would_ignore(module, name, provider, field, value):
+    import importlib
+    from types import SimpleNamespace
+
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.speculative.registry import SpeculativeProviderConfig
+
+    owner = getattr(importlib.import_module(f"hipengine.generation.{module}"), name)(
+        SimpleNamespace(tokenize=lambda text: (1, 2)),
+        SpeculativeProviderConfig(provider=provider, draft_model="unused", candidate_budget=4))
+    values = {"ignore_eos": False, "eos_token_id": 99, **({} if field is None else {field: value})}
+    if field == "logprobs" or field == "top_logprobs":
+        values["logprobs"] = True
+    if field == "post_thinking_forced_tokens_pending":  # needs a thinking budget
+        values.update(thinking_close_token_ids=(5,), thinking_hard_token_cap=4)
+    request = GenerationRequest(
+        prompts=("hi",), max_tokens=8, temperature=0.0, top_p=1.0, **values)
+    if field in {None, "stop_token_ids", "stop_token_sequences", "ignore_eos"}:
+        assert owner._prepare_request(request) == (1, 2)
+    else:
+        with pytest.raises(NotImplementedError, match=field):
+            owner._prepare_request(request)

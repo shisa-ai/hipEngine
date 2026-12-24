@@ -36,6 +36,7 @@ Paths in this document are repository-relative.
 | `hipengine/runtime/qwen35_gguf_prefix_state.py` | Cache-owned prefix snapshots, arena recycling and copy-failure cleanup | Boundary admission, KV leases or request scheduling |
 | `hipengine/runtime/qwen35_gguf_kv.py` | Resolved KV layout validation, backing and plane views, logical/physical byte accounting, allocation and release | Runner/session construction, storage-policy selection, admission budgets, graph scheduling or kernel dispatch |
 | `hipengine/runtime/qwen35_gguf_nextn.py`, `hipengine/runtime/qwen35_gguf_mtp.py` | NextN draft execution and transactional speculative integration | Canonical target session ownership |
+| `hipengine/runtime/qwen35_gguf_solospec.py` | SoloSpec's bidirectional draft pass over a resident session, and restoring that session's state after it | Verification, acceptance, adapter buffers or attention route selection |
 | `hipengine/runtime/gguf_packed_decode_graph.py`, `hipengine/runtime/gguf_native_spec_cycle.py` | Packed decode graph replay and native speculative-cycle coordination | Public generator construction |
 
 The `qwen35_gguf_runner.py` filename describes only part of its contents. It still

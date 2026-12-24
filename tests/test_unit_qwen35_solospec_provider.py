@@ -244,7 +244,7 @@ def test_solospec_provider_rejects_sampling_and_missing_mask(monkeypatch) -> Non
     provider._loaded = True
     provider._adapter = object()
     provider._mask_token_id = 248063
-    with pytest.raises(NotImplementedError, match="grammar-constrained"):
+    with pytest.raises(NotImplementedError, match="grammar"):
         provider._prepare_request(_request(grammar=object()))
     with pytest.raises(NotImplementedError, match="logprobs"):
         provider._prepare_request(_request(logprobs=True))

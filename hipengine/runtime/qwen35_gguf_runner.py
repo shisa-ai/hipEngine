@@ -5270,7 +5270,6 @@ class Qwen35GGUFFullStackRunner:
         route_sink: list[str] | None = None,
         consumed_rows: tuple[int, ...] | None = None,
         attention_spans: object | None = None,
-        force_native_attention: bool = False,
         lora_delta=None,
     ) -> bool:
         assert self.weights is not None
@@ -5325,7 +5324,6 @@ class Qwen35GGUFFullStackRunner:
             route_sink=route_sink,
             consumed_rows=consumed_rows,
             attention_spans=attention_spans,
-            force_native_attention=force_native_attention,
             lora_delta=lora_delta,
         )
         if consumed_rows is None:
@@ -29928,6 +29926,18 @@ class Qwen35GGUFResidentSession:
             )
             np.copyto(self._verify_linear_state_src_recurrent_cached, self._verify_linear_state_src_recurrent_host)
         return True
+
+    def commit_verified_prefix(self, rows: int, *, start: int) -> None:
+        """Keep the first ``rows`` rows of the block verified at ``start``.
+
+        The block must have been verified with captured linear-state rows and a
+        deferred commit. K/V past the new position is dead until overwritten.
+        """
+
+        rows = int(rows)
+        if rows < 1:
+            raise ValueError("a verified prefix needs at least one row")
+        self._commit_verify_linear_state_row(rows - 1, position=int(start) + rows)
 
     def _commit_verify_linear_state_row(
         self,

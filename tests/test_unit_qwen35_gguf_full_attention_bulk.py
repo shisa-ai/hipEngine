@@ -802,3 +802,17 @@ def test_kv_write_only_stops_after_the_append_without_a_query(monkeypatch) -> No
     assert args[2] == args[3] == 106
     assert args[11] == args[12] == 2
     assert harness.stage_marks == ["p_attn_norm", "p_qkv_head_norm_rope", "p_kv_write"]
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_custom_attention_spans_select_the_kernel_that_reads_them(monkeypatch, flash) -> None:
+    geometry = {"head_count": 16, "head_count_kv": 2, "key_length": 256} if flash else {}
+    custom = NS(name="custom")
+    harness = _Harness(monkeypatch, rows=8, threshold=4, flash=flash, **geometry)
+    assert harness.call(attention_spans=custom) is False
+    args, _ = harness.one("native")
+    assert custom in args and harness.views.prefill_spans not in args
+
+    direct = _Harness(monkeypatch, rows=8, direct=True)
+    with pytest.raises(ValueError, match="custom attention spans require BF16"):
+        direct.call(attention_spans=custom)
