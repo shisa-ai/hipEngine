@@ -501,3 +501,27 @@ def test_streaming_drift_detector_flags_the_withdrawn_c8_class() -> None:
 
     # A profile with no streaming row at all is skipped, not flagged.
     assert _streaming_width_drift({"strict": ((2, 2),)}, narrow_row) == {}
+
+
+@pytest.mark.parametrize(("changes", "rows", "desired", "ceilings"), [
+    ({}, {}, (3,), (5,)),
+    ({}, {"remaining_decode": 5}, (3,), (4,)),            # output room
+    ({}, {"context_tokens": 4091}, (3,), (4,)),           # context room
+    ({}, {"remaining_decode": 3}, (3,), (2,)),            # already cut short
+    ({}, {}, (2,), (2,)),                                  # asked for less
+    ({"max_candidates_per_request": 2, "max_adaptive_candidates": None}, {}, (3,), (2,)),
+    ({}, {}, (3, 3), (3, 3)),                              # a group never grows
+])
+def test_planner_admits_the_deepest_chain_before_drafting(changes, rows, desired, ceilings) -> None:
+    capability = _capability(**{
+        "max_adaptive_candidates": 5, "target_row_buckets": tuple(range(1, 17)), **changes})
+    plan = _plan(capability, tuple(_semantics(i, **rows) for i in range(len(desired))), desired)
+
+    assert plan.max_candidate_counts == ceilings
+    assert all(count <= most for count, most in zip(plan.candidate_counts, ceilings, strict=True))
+
+
+def test_capability_refuses_an_adaptive_depth_it_cannot_verify() -> None:
+    for depth in (2, 32):
+        with pytest.raises(ValueError, match="max_adaptive_candidates"):
+            _capability(max_adaptive_candidates=depth)

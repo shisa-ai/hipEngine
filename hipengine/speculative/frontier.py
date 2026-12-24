@@ -265,6 +265,9 @@ class SpeculativeCapability:
     max_context_tokens: int | None = None
     terminal_zero_accept_supported: bool = False
     kv_binding: SpeculativeKVBinding | None = None
+    # Most drafts the provider may lengthen a lone full-depth chain to once it
+    # has seen those drafts. Unset means the planned depth is final.
+    max_adaptive_candidates: int | None = None
 
     def __post_init__(self) -> None:
         for field in (
@@ -305,6 +308,13 @@ class SpeculativeCapability:
             if value <= 0:
                 raise ValueError(f"{field} must be positive")
             object.__setattr__(self, field, value)
+        adaptive = self.max_adaptive_candidates
+        adaptive = self.max_candidates_per_request if adaptive is None else int(adaptive)
+        if not self.max_candidates_per_request <= adaptive:
+            raise ValueError("max_adaptive_candidates cannot be below max_candidates_per_request")
+        if adaptive > self.max_candidates_per_request and adaptive + 1 > self.max_frontier_rows:
+            raise ValueError("max_adaptive_candidates exceeds max_frontier_rows")
+        object.__setattr__(self, "max_adaptive_candidates", adaptive)
         proposal_widths = _positive_unique(self.proposal_widths, "proposal_widths")
         if any(width > self.max_requests for width in proposal_widths):
             raise ValueError("proposal width exceeds max_requests")
@@ -379,6 +389,8 @@ class SpecRequestPlan:
     execution_route: str
     declared_logical_c: int = 0
     requested_candidate_counts: tuple[int, ...] = ()
+    # Deepest chain admitted per row; the provider may draft up to it.
+    max_candidate_counts: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "operation_id", _required_text(self.operation_id, "operation_id"))
@@ -409,6 +421,13 @@ class SpecRequestPlan:
                 "requested_candidate_counts must be non-negative and align with request_ids"
             )
         object.__setattr__(self, "requested_candidate_counts", requested)
+        ceilings = tuple(int(value) for value in self.max_candidate_counts) or counts
+        if len(ceilings) != len(counts) or any(
+            ceiling < count or (count == 0 and ceiling != 0)
+            for ceiling, count in zip(ceilings, counts, strict=True)
+        ):
+            raise ValueError("max_candidate_counts must cover candidate_counts and keep K0 rows at zero")
+        object.__setattr__(self, "max_candidate_counts", ceilings)
         reasons = tuple(SpecPlanReason(reason) for reason in self.reasons)
         if len(reasons) != len(request_ids):
             raise ValueError("reasons must align with request_ids")
@@ -489,8 +508,8 @@ class SpecRequestPlan:
     def with_candidate_counts(self, counts: Sequence[int]) -> "SpecRequestPlan":
         """Return this plan for the drafts a provider actually produced.
 
-        A provider may lengthen or shorten a chain once it sees its drafts. It
-        may not start or stop speculating for a row: that is the planner's call.
+        A provider may shorten a chain, or lengthen it up to the depth the
+        planner admitted. It may not start or stop speculating for a row.
         """
 
         drafted = tuple(int(value) for value in counts)
@@ -501,6 +520,9 @@ class SpecRequestPlan:
             for count, planned in zip(drafted, self.candidate_counts, strict=True)
         ):
             raise ValueError("candidate graph must speculate for exactly the planned rows")
+        if any(count > most for count, most in zip(drafted, self.max_candidate_counts, strict=True)):
+            raise ValueError(
+                f"candidate counts {drafted} exceed the admitted depth {self.max_candidate_counts}")
         if len(self.target_row_decomposition) != 1:
             raise ValueError("only a single target pass can change its candidate counts")
         return replace(

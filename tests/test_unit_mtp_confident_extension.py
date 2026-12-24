@@ -49,7 +49,8 @@ def _extend(probability, *, reasons=(), extra=2, planned=3, drafted=3, extendabl
     target = SimpleNamespace(
         prepare_native_spec_target_graph=lambda ids, **kw: calls.append(("capture", len(ids))))
     result = adapter._extend_confident_proposal(
-        state, target, _proposal(drafted), remaining_decode=50)
+        state, target, _proposal(drafted), max_drafts=drafted + extra if drafted == planned else drafted,
+        remaining_decode=50)
     return int(result.budget), calls
 
 
@@ -109,7 +110,7 @@ def test_confidence_is_the_probability_of_the_whole_chain():
     assert probability == pytest.approx(1.0 * 0.5 * 0.75, rel=1e-5)
 
 
-def _plan(counts, rows=None):
+def _plan(counts, rows=None, most=()):
     n = len(counts)
     return SpecRequestPlan(
         operation_id="op", cycle_id=1, request_ids=tuple(range(n)), resident_slots=tuple(range(n)),
@@ -117,11 +118,12 @@ def _plan(counts, rows=None):
         mode="verify_chain", capability_key="c", provider_key="p",
         target_transaction_mode="reversible_journal", provider_transaction_mode="reversible_journal",
         proposal_widths=(n,), target_row_decomposition=rows or (n + sum(counts),),
-        context_bucket_size=256, execution_route="graph")
+        context_bucket_size=256, execution_route="graph",
+        max_candidate_counts=most)
 
 
 def test_plan_follows_the_drafts_actually_made():
-    plan = _plan((3,))
+    plan = _plan((3,), most=(5,))
     assert plan.with_candidate_counts((3,)) is plan
     for drafted in (5, 2):
         changed = plan.with_candidate_counts((drafted,))
@@ -130,7 +132,8 @@ def test_plan_follows_the_drafts_actually_made():
 
 
 @pytest.mark.parametrize(("plan", "counts"), [
-    (_plan((3,)), (0,)), (_plan((3,)), (3, 3)), (_plan((3, 3), rows=(4, 4)), (3, 5)),
+    (_plan((3,)), (0,)), (_plan((3,)), (3, 3)), (_plan((3, 3), rows=(4, 4), most=(3, 5)), (3, 5)),
+    (_plan((3,)), (4,)), (_plan((3,), most=(5,)), (6,)),
 ])
 def test_plan_rejects_rows_it_never_planned(plan, counts):
     with pytest.raises(ValueError):
@@ -149,16 +152,12 @@ def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra):
     assert adapter.max_singleton_drafts == budget + extra
 
 
-@pytest.mark.parametrize(("counts", "extra", "rows"), [
-    ((3,), 2, (6, 5)),      # a lone full-depth chain may grow
-    ((3,), 0, (4, 3)),
-    ((2,), 2, (3, 2)),      # already cut short
-    ((3, 3), 2, (8, 6)),    # a group never grows
+@pytest.mark.parametrize(("counts", "most", "rows"), [
+    ((3,), (5,), (6, 5)), ((3,), (), (4, 3)), ((3, 3), (), (8, 6)),
 ])
-def test_claims_reserve_the_longest_chain_the_cycle_may_verify(counts, extra, rows):
+def test_claims_reserve_the_deepest_admitted_chain(counts, most, rows):
     adapter = object.__new__(mtp2.Qwen35GGUFMTP2Adapter)
-    adapter.candidate_budget, adapter.confident_extra_drafts = 3, extra
     adapter._max_physical_requests = lambda: 4
-    claims = adapter.component_claims(_plan(counts))
+    claims = adapter.component_claims(_plan(counts, most=most))
     assert claims["target"].units_by_pool() == {"gguf_mtp2.target_rows": rows[0]}
     assert claims["provider"].units_by_pool() == {"gguf_mtp2.provider_rows": rows[1]}

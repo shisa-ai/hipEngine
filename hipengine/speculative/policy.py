@@ -435,6 +435,14 @@ def plan_speculative_requests(
             requested_candidate_counts=desired,
         )
 
+    ceilings = counts
+    if len(counts) == 1 and counts[0] == capability.max_candidates_per_request:
+        # Only a lone chain at full depth may grow, within the same room.
+        row = semantics[0]
+        ceiling = min(int(capability.max_adaptive_candidates), row.remaining_decode - 1)
+        if capability.max_context_tokens is not None:
+            ceiling = min(ceiling, capability.max_context_tokens - row.context_tokens - 1)
+        ceilings = (max(counts[0], ceiling),)
     speculative_requests = sum(1 for count in counts if count > 0)
     logical_rows = len(semantics) + sum(counts)
     return SpecRequestPlan(
@@ -467,6 +475,7 @@ def plan_speculative_requests(
         context_bucket_size=context_bucket,
         execution_route=route or "eager",
         declared_logical_c=declared_logical_c,
+        max_candidate_counts=ceilings,
     )
 
 

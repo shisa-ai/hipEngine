@@ -2879,7 +2879,15 @@ class Qwen35GGUFMTP2Adapter:
         )
         profile = str(getattr(self.generator, "execution_profile", None) or "legacy_exact")
         max_requests = physical_max_requests
-        max_frontier_rows = max_requests * (max_candidate_count + 1)
+        max_adaptive = max_candidate_count
+        if (
+            len(semantics) == 1
+            and max_candidate_count == self.candidate_budget
+            and not self._sampled_route_request(semantics[0].request_id)
+        ):
+            # A request bounded below the default depth keeps its bound.
+            max_adaptive = self.max_singleton_drafts
+        max_frontier_rows = max(max_requests * (max_candidate_count + 1), max_adaptive + 1)
         group_width = len(semantics)
         listed_proposal_widths = [
             width
@@ -2934,6 +2942,7 @@ class Qwen35GGUFMTP2Adapter:
             ),
             max_requests=max_requests,
             max_candidates_per_request=max_candidate_count,
+            max_adaptive_candidates=max_adaptive,
             max_frontier_rows=max_frontier_rows,
             proposal_widths=proposal_widths,
             target_row_buckets=tuple(range(2, max_frontier_rows + 1)),
@@ -3337,15 +3346,10 @@ class Qwen35GGUFMTP2Adapter:
         self,
         plan: SpecRequestPlan,
     ) -> Mapping[str, ResourceClaimSet]:
-        # ``_extend_confident_proposal`` may lengthen a lone full-depth chain.
-        growth = (
-            int(getattr(self, "confident_extra_drafts", 0))
-            if tuple(plan.candidate_counts) == (self.candidate_budget,)
-            else 0
-        )
-        rows = int(plan.logical_frontier_rows) + growth
-        candidates = int(sum(plan.candidate_counts)) + growth
+        # Reserve for the deepest chain admitted, not only the planned one.
+        candidates = int(sum(plan.max_candidate_counts))
         requests = len(plan.request_ids)
+        rows = requests + candidates
         return {
             "target": ResourceClaimSet.from_mapping(
                 f"{plan.operation_id}:target",
@@ -3620,6 +3624,7 @@ class Qwen35GGUFMTP2Adapter:
                             states[0],
                             targets[0],
                             device_proposal,
+                            max_drafts=plan.max_candidate_counts[0],
                             remaining_decode=remaining_by_id[ids[0]],
                         )
                         budgets = (int(device_proposal.budget),)
@@ -3780,6 +3785,7 @@ class Qwen35GGUFMTP2Adapter:
         target: Any,
         proposal: Any,
         *,
+        max_drafts: int,
         remaining_decode: int,
     ) -> Any:
         """Draft further when the planned drafts are likely to be accepted.
@@ -3791,8 +3797,8 @@ class Qwen35GGUFMTP2Adapter:
 
         extra = int(getattr(self, "confident_extra_drafts", 0))
         budget = int(proposal.budget) + extra
-        # Near the end of a reply the plan is already short.
-        if not extra or int(proposal.budget) != self.candidate_budget:
+        # The planner admits the longer chain, or not: it knows the room left.
+        if not extra or budget > int(max_drafts):
             return proposal
         verifier = state.verifier
         if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):

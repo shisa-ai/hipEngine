@@ -6,6 +6,8 @@ import os
 from types import SimpleNamespace
 
 import numpy as np
+from dataclasses import replace
+
 import pytest
 
 from hipengine.core.device import Device
@@ -1690,6 +1692,17 @@ def test_gfx1100_capability_owns_one_c8_k3_frontier() -> None:
         )
     ) is True
 
+    # Only a lone greedy request at the default depth may draft further.
+    adapter.confident_extra_drafts = 2
+    assert adapter.capability(semantics).max_adaptive_candidates == 3
+    assert adapter.capability(semantics[:1]).max_adaptive_candidates == 5
+    bound = adapter._static_eligibility_by_request[request_ids[0]]
+    adapter._static_eligibility_by_request[request_ids[0]] = replace(bound, max_candidate_count=2)
+    adapter.physical_target_width_depths = ((1, 2),)
+    lowered = adapter.capability(semantics[:1])
+    assert lowered is not None
+    assert (lowered.max_candidates_per_request, lowered.max_adaptive_candidates) == (2, 2)
+
 
 def test_real_adapter_requires_ar_root_and_exact_prefill_hidden_rows() -> None:
     target = SimpleNamespace(
@@ -2300,7 +2313,10 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
     assert state.proposal_device is None
 
 
-def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids() -> None:
+@pytest.mark.parametrize("extension_fails", [False, True])
+def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids(
+    monkeypatch, extension_fails,
+) -> None:
     target = SimpleNamespace(
         position=5,
         _last_target_hidden_normalized=True,
@@ -2335,7 +2351,7 @@ def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids
         executor=SimpleNamespace(
             hidden_size=8,
             capture_request_checkpoint=lambda request_id: "checkpoint",
-            restore_request_checkpoint=lambda checkpoint: None,
+            restore_request_checkpoint=lambda checkpoint: calls.append(("restore", checkpoint)),
             release_request_checkpoint=lambda checkpoint: None,
         ),
         launch_device_proposal=lambda context, candidate_budget: (
@@ -2370,10 +2386,24 @@ def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids
         speculative_request_ids=(10,),
         request_ids=(10,),
         candidate_counts=(2,),
+        max_candidate_counts=(2,),
         provider_key="nextn",
         cycle_id=3,
         resident_slots=(0,),
     )
+
+    if extension_fails:
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("extension failed")
+
+        monkeypatch.setattr(adapter, "_extend_confident_proposal", fail)
+        semantics = (SpeculativeRequestSemantics(10, "greedy", "verify_chain", 6, 8),)
+        with pytest.raises(RuntimeError, match="extension failed"):
+            adapter.propose_batch(plan, semantics)
+        assert calls == [("device", 2), ("restore", "checkpoint")]
+        # The restored state drafts again as if the failed cycle never ran.
+        monkeypatch.undo()
+        calls.clear()
 
     graph = adapter.propose_batch(
         plan,
