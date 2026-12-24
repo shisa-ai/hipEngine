@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pytest
 
 from hipengine.runtime.inkling2_device_attention import Inkling2DeviceAttention
 from hipengine.runtime.inkling2_gguf import Inkling2GGUFText
@@ -315,8 +314,7 @@ def test_session_close_releases_the_graph_recorded_against_it(monkeypatch):
     rt.stream_destroy.assert_called_once_with(7)
     rt.host_unregister.assert_called_once_with(0x5000)
     assert freed == [("c", rt), ("h", rt), ("p", rt)]
-    with pytest.raises(ValueError):
-        pin[0] = b"\0"
+    assert pin.closed
     # Releasing again, or for another session, touches nothing.
     model.release_session(session)
     other = _session(5)

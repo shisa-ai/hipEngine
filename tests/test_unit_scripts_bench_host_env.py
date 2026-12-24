@@ -7,6 +7,8 @@ import json
 import pathlib
 import sys
 
+from tests._torch_absence import run_in_clean_interpreter
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "bench_host_env.py"
 
@@ -20,7 +22,9 @@ def _load():
     return module
 
 
-def test_collect_returns_expected_manifest_without_importing_torch() -> None:
+def test_collect_returns_expected_manifest_without_importing_torch(request) -> None:
+    if not run_in_clean_interpreter(request.node.nodeid):
+        return
     module = _load()
     payload = module.collect()
     assert payload["schema"] == "bench_host_env.v1"

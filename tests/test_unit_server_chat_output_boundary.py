@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import hashlib
 import importlib.util
 import json
 import re
@@ -36,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from hipengine.server import chat_output
+from tests._ast_fingerprint import ast_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "chat_output.py"
@@ -106,7 +106,7 @@ OWNER_ONLY_NAMES = ("_XML_FUNCTION_ENVELOPE_RE", "_XML_PARAMETER_RE")
 # The parser helpers the extracted result-policy owner imports directly.
 RESULT_POLICY_NAMES = ("_find_marker", "_valid_tool_call_blocks")
 
-# sha256(ast.dump(node, include_attributes=False))[:16] captured from
+# First 16 digits of ``ast_fingerprint(node)``, captured from
 # ``hipengine/server/api.py`` before the move. The two XML envelope entries
 # were re-pinned after the move by the streaming/final XML parity fix, which
 # accepts compact envelopes and rejects duplicate parameters.
@@ -193,7 +193,7 @@ def _top_level_nodes(path: Path) -> dict[str, ast.AST]:
 
 
 def _ast_hash(node: ast.AST) -> str:
-    return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()[:16]
+    return ast_fingerprint(node)[:16]
 
 
 def _payload(parsed) -> dict:

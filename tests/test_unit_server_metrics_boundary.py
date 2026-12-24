@@ -32,6 +32,7 @@ import sys
 import pytest
 
 from hipengine.server import metrics
+from tests._ast_fingerprint import ast_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "metrics.py"
@@ -518,10 +519,7 @@ def test_unchanged_definition_asts_match_the_pre_move_control() -> None:
         if name in changed_definitions:
             continue
         source = inspect.getsource(getattr(metrics, name))
-        actual = hashlib.sha256(
-            ast.dump(ast.parse(source).body[0], include_attributes=False).encode()
-        ).hexdigest()
-        assert actual == expected, name
+        assert ast_fingerprint(ast.parse(source).body[0]) == expected, name
 
 
 def test_multiple_counter_owners_do_not_share_state() -> None:
