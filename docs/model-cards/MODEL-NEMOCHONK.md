@@ -53,7 +53,7 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Latent MoE | 512 experts, top-10, expert latent 768, expert hidden 4096, 1 shared expert, routed scale 3.16 |
 | Normalization / activation | RMSNorm eps 1e-5; activation clamp scale 16 |
 | Vocabulary / head | 262144, untied BF16 LM head |
-| Context | checkpoint declares 1,048,576; default resident context is capped at 8192 |
+| Context | checkpoint declares 1,048,576; default context is 32768; set `max_sequence_length` or `--max-context-tokens` for more |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
 | Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
 
@@ -626,7 +626,7 @@ elementwise/normalization glue.
   thinking budgets remain refused with named `NotImplementedError`s by request
   validation (HTTP 400 `unsupported_parameter`).
 - **Context qualification.** The resident context defaults to
-  `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
+  `min(max_position_embeddings, 32768)`; the earlier default of 8192 was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
   prompts up to 14,150 tokens with explicit 16,384 context, plus real-checkpoint
   16K and 32K prompt sanity runs at 32,768 context (4 greedy tokens each;

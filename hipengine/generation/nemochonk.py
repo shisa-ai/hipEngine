@@ -67,6 +67,10 @@ _SUFFIX_EXTEND_MIN_MATCH = 8
 _MAX_SUFFIX_VERIFY_ROWS = 7
 
 
+# KV storage is allocated up front: about 8 KiB per token and slot for the 422B model. It costs no speed.
+DEFAULT_CONTEXT_LENGTH = 32768
+
+
 class _AdaptiveMTPDepth:
     """Choose between checkpoint depth and depth 1 from recent draft acceptance.
 
@@ -427,7 +431,7 @@ class NemochonkGenerator:
                 f"unsupported NemoChonk execution profile {self.execution_profile!r}"
             )
         self.context_length = (
-            min(self.spec.max_position_embeddings, 8192)
+            min(self.spec.max_position_embeddings, DEFAULT_CONTEXT_LENGTH)
             if self.context_length is None
             else self._validate_context(self.context_length)
         )
