@@ -71,8 +71,8 @@ The context setting barely changes speed: 4,096-token prompts run at 641 tok/s
 with a context of 8,192 and at 625 with 262,144.
 
 Prompts run in calls of 4,096 tokens until another request generates, and of 512
-tokens from then on. Six short requests at once produced 498 tokens in 16.3 s, about
-twice the rate of one request.
+tokens from then on. Through the server, six short requests at once produced 498
+tokens in 11.1 s, and eight produced 664 in 13.3 s (`a98cfec93`).
 
 ## Quality
 
