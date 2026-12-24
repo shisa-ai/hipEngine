@@ -116,7 +116,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
             inputs = max((shape[1] for shape in self._shapes.values()), default=512)
             pairs = tokens * spec.num_experts_per_tok
             self._staged = self._alloc("ternary.staged", max(
-                tokens * ternary_g128.staged_bytes(max(inputs, spec.expert_latent_dim)),
+                max(tokens, _DENSE_ROWS) * ternary_g128.staged_bytes(max(inputs, spec.expert_latent_dim)),
                 pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
             self._hidden = self._alloc(
                 "ternary.hidden", _ROUTED_TOKENS * spec.num_experts_per_tok * spec.expert_hidden_dim * 4)

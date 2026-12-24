@@ -289,42 +289,56 @@ __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __r
 }
 
 // One matrix by X activation rows, for a few requests decoding together. A lane unpacks its weights once for all
-// of them.
-template <typename F, int X>
+// of them, and a wave takes R output rows per activation load, which outgrow the first-level cache. Products past
+// `rows` are not stored.
+template <typename F, int X, int R>
 __global__ void dense_rows_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, void* __restrict__ out,
-                                  int n, int k, int mode, float clamp) {
+                                  int rows, int n, int k, int mode, float clamp) {
   const size_t row_bytes = size_t(k / (kSub * F::kGroup)) * F::kBytes, stride = staged_bytes(k);
-  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  float acc[X] = {};
-  if (row < n) {
-    const uint8_t* line = w + size_t(row) * row_bytes;
-    for (int chunk = threadIdx.x & 31; chunk < k / 32; chunk += 32) {
+  const int row0 = (blockIdx.x * (kThreads / 32) + threadIdx.x / 32) * R, lane = threadIdx.x & 31;
+  float acc[R][X] = {};
+  if (row0 < n) {
+    for (int chunk = lane; chunk < k / 32; chunk += 32) {
       const int group = chunk / 4, s = group % F::kGroup;
-      const uint8_t* b = line + group / F::kGroup * F::kBytes;
-      uint32_t d[8] = {};
-      digits<F>(b, s, chunk & 3, d);
-      const float scale = F::scale(b, s);
+      u32x4 v[X][2];
+      int offset[X];
+      float xs[X];
 #pragma unroll
       for (int j = 0; j < X; ++j) {
         const uint8_t* act = x + stride * j;
-        const u32x4* q = reinterpret_cast<const u32x4*>(act + chunk * 32);
-        const u32x4 v[2] = {q[0], q[1]};
-        int dot = -F::kOffset * reinterpret_cast<const int32_t*>(act + k + k / kSub * 4)[chunk];
+        v[j][0] = reinterpret_cast<const u32x4*>(act + chunk * 32)[0];
+        v[j][1] = reinterpret_cast<const u32x4*>(act + chunk * 32)[1];
+        xs[j] = reinterpret_cast<const float*>(act + k)[group];
+        offset[j] = -F::kOffset * reinterpret_cast<const int32_t*>(act + k + k / kSub * 4)[chunk];
+      }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) dot = __builtin_amdgcn_sudot4(false, d[i], true, v[i / 4][i % 4], dot, false);
-        acc[j] += scale * reinterpret_cast<const float*>(act + k)[group] * float(dot);
+      for (int r = 0; r < R; ++r) {
+        const uint8_t* b = w + size_t(min(row0 + r, n - 1)) * row_bytes + group / F::kGroup * F::kBytes;
+        uint32_t d[8] = {};
+        digits<F>(b, s, chunk & 3, d);
+        const float scale = F::scale(b, s);
+#pragma unroll
+        for (int j = 0; j < X; ++j) {
+          int dot = offset[j];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) dot = __builtin_amdgcn_sudot4(false, d[i], true, v[j][i / 4][i % 4], dot, false);
+          acc[r][j] += scale * xs[j] * float(dot);
+        }
       }
     }
   }
-  __shared__ float part[X][kThreads];
+  __shared__ float part[R * X][kThreads];
 #pragma unroll
-  for (int j = 0; j < X; ++j) part[j][threadIdx.x] = acc[j];
+  for (int i = 0; i < R * X; ++i) part[i][threadIdx.x] = acc[i / X][i % X];
   __syncthreads();
-  const int lane = threadIdx.x & 31;
-  if (lane >= X || row >= n) return;
-  float y = 0;
-  for (int i = 0; i < 32; ++i) y += part[lane][threadIdx.x - lane + i];
-  store(out, size_t(lane) * n + row, y, mode, clamp);
+  for (int i = lane; i < R * X; i += 32) {
+    const int row = row0 + i / X;
+    if (row >= n) return;
+    if (i % X >= rows) continue;
+    float y = 0;
+    for (int from = 0; from < 32; ++from) y += part[i][threadIdx.x - lane + from];
+    store(out, size_t(i % X) * n + row, y, mode, clamp);
+  }
 }
 
 // The same for formats with few bytes per weight, where unpacking limits the rate. A lane takes a whole
@@ -642,7 +656,7 @@ extern "C" int hipengine_ternary_product(int type, const void* x, const void* w,
   });
 }
 
-// Rows 0..rows-1 of x by one matrix, 2 to 8 rows.
+// Rows 0..rows-1 of x by one matrix, 2 to 8 rows. Seven rows run as eight, so x must have room for eight.
 extern "C" int hipengine_ternary_dense_rows(int type, const void* x, const void* w, void* out, int rows, int n, int k,
                                             int mode, float clamp, hipStream_t stream) {
   if (!x || !w || !out || rows < 2 || rows > 8 || n < 1 || k < 1 || mode < 0 || mode > 3 ||
@@ -651,12 +665,13 @@ extern "C" int hipengine_ternary_dense_rows(int type, const void* x, const void*
   }
   return with_format(type, k, [&](auto format) {
     const auto run = [&](auto count) {
-      if (rows != decltype(count)::value) return;
-      dense_rows_kernel<decltype(format), decltype(count)::value><<<(n + kThreads / 32 - 1) / (kThreads / 32),
-                                                                    kThreads, 0, stream>>>(
-          static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), out, n, k, mode, clamp);
+      constexpr int X = decltype(count)::value;
+      if ((rows == 7 ? 8 : rows) != X) return;
+      constexpr int R = X == 8 ? 4 : 1, kRows = kThreads / 32 * R;
+      dense_rows_kernel<decltype(format), X, R><<<(n + kRows - 1) / kRows, kThreads, 0, stream>>>(
+          static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), out, rows, n, k, mode, clamp);
     };
-    run(Int<2>()), run(Int<3>()), run(Int<4>()), run(Int<5>()), run(Int<6>()), run(Int<7>()), run(Int<8>());
+    run(Int<2>()), run(Int<3>()), run(Int<4>()), run(Int<5>()), run(Int<6>()), run(Int<8>());
   });
 }
 

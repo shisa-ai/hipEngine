@@ -179,7 +179,7 @@ def test_dense_rows(kind, n, k, block, rows):
     rng = np.random.default_rng(rows)
     raw, dense = matrices(rng, kind, 1, n, k)
     with Device() as d:
-        staged = d.stage(rng.standard_normal((rows, k)), rng.choice([-1, 1], k), block)
+        staged = d.stage(rng.standard_normal((8, k)), rng.choice([-1, 1], k), block)
         exact = staged_values(d, staged, rows, k)
         out = d.up(np.full((rows + 1, n), GUARD))
         d.k.ternary_dense_rows(kind, staged, d.up(raw), out, rows, n, k, **d.opts)

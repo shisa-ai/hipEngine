@@ -51,7 +51,7 @@ def ternary_product(ggml_type, x, weights, out, n, k, *, row_scale=0, ids=0, id_
 
 def ternary_dense_rows(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,
                        runtime=None):
-    """``out[r] = W x[r]`` for 2 to 8 staged rows, which share each unpacked weight."""
+    """``out[r] = W x[r]`` for 2 to 8 staged rows, which share each unpacked weight. Seven need room for eight."""
     _call('hipengine_ternary_dense_rows', (_I,) + (_P,) * 3 + (_I,) * 4 + (ctypes.c_float,),
           (int(ggml_type), x, weights, out, rows, n, k, int(bf16_out) | 2 * bool(clamp), clamp),
           stream, library, runtime)
