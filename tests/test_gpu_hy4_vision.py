@@ -50,7 +50,7 @@ def rel_l2(y, ref):
 
 
 @pytest.mark.parametrize("rows,width,out,gelu", [(1, 16, 3, False), (129, 1152, 4304, True), (500, 4304, 1152, False),
-                                                 (37, 4608, 3072, True)])
+                                                 (7, 4608, 3072, True), (4096, 1152, 1152, False)])
 def test_linear(rows, width, out, gelu):
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
 
@@ -67,7 +67,7 @@ def test_linear(rows, width, out, gelu):
     assert rel_l2(got, reference.gelu(ref) if gelu else ref) < 1e-3
 
 
-@pytest.mark.parametrize("tokens,gain", [(1, 1), (15, 1), (33, 4), (256, 1), (257, 4), (1100, 2), (1100, 8)])
+@pytest.mark.parametrize("tokens,gain", [(1, 1), (7, 1), (15, 1), (33, 4), (127, 1), (128, 1), (129, 4), (4096, 1), (1100, 2), (1100, 8)])
 def test_attention(tokens, gain):
     """``gain`` sharpens the softmax."""
     from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
