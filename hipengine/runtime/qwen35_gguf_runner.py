@@ -15808,15 +15808,26 @@ class Qwen35GGUFResidentSession:
         if gpu_stage_recorder is not None:
             gpu_stage_recorder.mark("decode_full_attn_dms_compact")
 
+    def _slot_hidden_row(self, buffer: DeviceBuffer | None, slot: int) -> DeviceBuffer | None:
+        """The row of one slot in the owner's hidden buffer, which the owner frees."""
+
+        if buffer is None:
+            return None
+        row_nbytes = int(self._target_layout.hidden_size) * DType.BF16.itemsize
+        if int(buffer.nbytes) < (slot + 1) * row_nbytes:
+            raise RuntimeError(f"target hidden buffer has no row for resident slot {slot}")
+        return DeviceBuffer(int(buffer.ptr) + slot * row_nbytes, row_nbytes)
+
     def resident_slot_view(self, slot: int) -> "Qwen35GGUFResidentSession":
         """Create one lightweight logical session over a preallocated state slot.
 
         The view is borrowed: close() and context exit leave it live until the
         batch owner closes and releases its slot-local buffers. Model weights, temporary
         execution buffers, bulk-prefill scratch, and packed workspaces remain
-        owned by this batch session; only recurrent state, metadata, cursor,
-        graph bookkeeping, and the eventual KV lease are slot-local. Execution
-        is scheduler-serialized, so sharing temporary buffers is intentional.
+        owned by this batch session; only recurrent state, the last hidden row,
+        metadata, cursor, graph bookkeeping, and the eventual KV lease are
+        slot-local. Execution is scheduler-serialized, so sharing temporary
+        buffers is intentional.
         Repeated calls for the same physical slot return the already-registered
         view so each slot has a single logical owner for capture checks and
         teardown. A call on a slot view resolves through its physical batch
@@ -15914,6 +15925,12 @@ class Qwen35GGUFResidentSession:
         view.last_decode_gpu_stage_timings_ms = {}
         view.last_packed_prefill_plan = {}
         view.last_packed_execution_manifest = {}
+        # A step leaves its last hidden row here and the draft provider reads it on
+        # the next cycle, after other slots have run. Each slot needs its own row.
+        view._hidden_a = self._slot_hidden_row(self._hidden_a, index)
+        view._hidden_b = self._slot_hidden_row(self._hidden_b, index)
+        view._target_hidden_ptr = 0
+        view._last_target_hidden_normalized = False
         view._resident_batch_owner = self
         view._resident_slot_index = index
         views = self.__dict__.setdefault("_resident_slot_views", [])

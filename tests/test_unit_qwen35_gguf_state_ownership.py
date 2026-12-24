@@ -805,3 +805,39 @@ def test_resident_slot_view_reuses_one_owner_for_root_close_checks(
             borrowed.resident_slot_view(1)
     assert allocator.live == {}
     assert all(allocator.release_count(buffer) == 1 for buffer in backups)
+
+
+def test_each_resident_slot_keeps_its_own_last_hidden_row() -> None:
+    """A draft provider reads this row a cycle later, after other slots have run."""
+
+    row_nbytes = 8 * 2
+    owner = _minimal_session()
+    scratch_owner = _FakeSlotScratchOwner(slot_count=3)
+    owner._target_scratch_owner = scratch_owner
+    owner.scratch = scratch_owner.for_slot(0)
+    owner._hidden_a = DeviceBuffer(0x1000, 3 * row_nbytes)
+    owner._hidden_b = DeviceBuffer(0x2000, 3 * row_nbytes)
+    owner._last_target_hidden_ptr = 0x1000
+
+    first, second = owner.resident_slot_view(1), owner.resident_slot_view(2)
+
+    assert (first._hidden_a, second._hidden_a) == (
+        DeviceBuffer(0x1010, row_nbytes), DeviceBuffer(0x1020, row_nbytes))
+    assert (first._hidden_b, second._hidden_b) == (
+        DeviceBuffer(0x2010, row_nbytes), DeviceBuffer(0x2020, row_nbytes))
+    # A slot that has not run has no row, whatever the owner last published.
+    assert first._last_target_hidden_ptr == 0
+    assert owner._last_target_hidden_ptr == 0x1000
+    assert first._buffers == ()
+
+
+def test_a_slot_view_needs_a_hidden_row_of_its_own() -> None:
+    owner = _minimal_session()
+    scratch_owner = _FakeSlotScratchOwner(slot_count=3)
+    owner._target_scratch_owner = scratch_owner
+    owner.scratch = scratch_owner.for_slot(0)
+    owner._hidden_a = owner._hidden_b = DeviceBuffer(0x1000, 2 * 8 * 2)
+
+    owner.resident_slot_view(1)
+    with pytest.raises(RuntimeError, match="no row for resident slot 2"):
+        owner.resident_slot_view(2)

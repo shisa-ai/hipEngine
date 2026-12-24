@@ -121,6 +121,35 @@ def test_automatic_speculation_beside_plain_requests(client) -> None:
     assert _overlap(replies[0], replies[2])
 
 
+def test_neighbours_do_not_spoil_a_rows_drafts(client) -> None:
+    """The target rejects a bad draft, so wrong drafter input only shows in what is accepted."""
+
+    topics = ("how tides work", "why bread rises", "how a bicycle stays upright", "what makes glaciers move")
+
+    def accepted(jobs) -> list[int]:
+        def ask(job) -> int:
+            topic, mtp = job
+            response = client.post("/v1/completions", json={
+                "model": "m", "max_tokens": 48, "temperature": 0, "ignore_eos": True, "speculative_mtp": mtp,
+                "prompt": f"Explain in plain words {topic}, step by step, with one example.\n\n",
+            })
+            assert response.status_code == 200, response.text
+            return int((response.json()["hipengine"].get("speculative_mtp") or {}).get("accepted_draft_tokens") or 0)
+
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            return list(pool.map(ask, jobs))
+
+    alone = [accepted([(topic, True)])[0] for topic in topics]
+    assert min(alone) >= 8, "the prompts must be ones the drafter can help with"
+    for jobs in (
+        [(topic, True) for topic in topics[:2]],
+        [(topic, True) for topic in topics],
+        [*((topic, True) for topic in topics[:2]), *((topic, False) for topic in topics[2:])],
+    ):
+        for got, best, (_topic, mtp) in zip(accepted(jobs), alone[:len(jobs)], jobs, strict=True):
+            assert not mtp or got >= 0.7 * best, (jobs, got, best)
+
+
 def test_members_leave_and_others_take_their_slots(client) -> None:
     """Staggered arrivals keep changing both groups; the prompts repeat, so prefixes are reused."""
 
