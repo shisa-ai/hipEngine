@@ -1,4 +1,4 @@
-// Decode-time products with balanced-ternary GGUF weights (gfx1151).
+// Products with balanced-ternary GGUF weights (gfx1151).
 //
 // Weight layouts: hipengine/quant/gguf_ternary.py. The trit unpacking follows
 // TernaryNet/llama.cpp@ce0c72e (MIT), ggml/src/ggml-cuda/vecdotq.cuh.
@@ -6,12 +6,17 @@
 // Activations are staged once per input row: the signed Hadamard rotation, then
 // int8 with one FP32 scale per 128 values and an int32 sum per 32. A wave owns
 // one output row and its lanes take 32 weights at a time.
+//
+// Prompts use the int8 matrix unit on the same staged activations. A lane owns one
+// output row there, unpacks its weights and multiplies them by eight activation
+// rows per instruction. Dense products share unpacked weights between four waves.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
 namespace {
 
 constexpr int kSub = 128, kThreads = 128;
+template <int N> struct Int { static constexpr int value = N; };
 
 struct __attribute__((packed)) Word { uint32_t v; };
 struct __attribute__((packed)) Half { uint16_t v; };
@@ -146,7 +151,17 @@ __global__ void stage_kernel(const void* __restrict__ x, int bf16, const int8_t*
 
 // Job j multiplies input row j / jobs_per_x by matrix map[ids[j]]; no map means ids[j], no ids matrix 0, and a
 // negative matrix skips the job. The result is times row_scale and then job_weight.
-enum Output { kF32 = 0, kBf16 = 1, kClampedRelu2 = 2 };
+// Output flags.
+enum Output { kBf16 = 1, kClampedRelu2 = 2 };
+
+__device__ __forceinline__ void store(void* out, size_t at, float y, int mode, float clamp) {
+  if (mode & kClampedRelu2) {
+    y = clamp * tanhf(y / clamp);
+    y = y > 0 ? y * y : 0.f;
+  }
+  if (mode & kBf16) static_cast<uint16_t*>(out)[at] = f32_to_bf16(y);
+  else static_cast<float*>(out)[at] = y;
+}
 
 template <typename F>
 __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
@@ -182,13 +197,115 @@ __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __r
   for (int i = 0; i < 32; ++i) acc += part[threadIdx.x + i];
   if (row_scale) acc *= row_scale[size_t(id) * n + row];
   if (job_weight) acc *= job_weight[job];
-  if (mode == kClampedRelu2) {
-    acc = clamp * tanhf(acc / clamp);
-    acc = acc > 0 ? acc * acc : 0.f;
+  store(out, size_t(job) * n + row, acc, mode, clamp);
+}
+
+// Rows of a panel tile: a run of `count` rows of one matrix. Without tables the rows are 0..rows-1 of matrix 0.
+struct Tiles {
+  const int32_t *expert, *start, *count, *total;  // total: number of tiles
+  const int32_t *map, *x_row, *out_row;           // expert to matrix, tile row to activation row and output row
+  const float* row_weight;                        // per tile row
+  int rows;
+};
+
+using i32x8 = int __attribute__((ext_vector_type(8)));
+using i32x4 = int __attribute__((ext_vector_type(4)));
+
+// Signed codes of 32 weights as two 16-value operands.
+template <typename F>
+__device__ __forceinline__ void signed_codes(const uint8_t* b, int s, int c, i32x4 (&v)[2]) {
+  uint32_t d[8] = {};
+  F::digits(b, s, c, d);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i / 4][i % 4] = int((d[i] + (128u - F::kOffset) * 0x01010101u) ^ 0x80808080u);
+}
+
+template <typename F, int kGroups, int kWaves>
+__device__ __forceinline__ void panel(const uint8_t* x, const uint8_t* w, const float* row_scale, const Tiles& t,
+                                      int matrix, int first, int end, void* out, int n, int k, int mode, float clamp) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x / 32;
+  const int row = blockIdx.x * 32 + lane, w_row = row < n ? row : n - 1;
+  const size_t stride = staged_bytes(k);
+  const uint8_t* line = w + (size_t(matrix) * n + w_row) * (size_t(k / (kSub * F::kGroup)) * F::kBytes);
+  first += wave * 8 * kGroups;
+  const uint8_t* xp[kGroups];
+#pragma unroll
+  for (int g = 0; g < kGroups; ++g) {
+    const int r = min(first + 8 * g + ((lane & 15) >> 1), end - 1);
+    xp[g] = x + stride * (t.x_row ? t.x_row[r] : r);
   }
-  const size_t at = size_t(job) * n + row;
-  if (mode == kBf16) static_cast<uint16_t*>(out)[at] = f32_to_bf16(acc);
-  else static_cast<float*>(out)[at] = acc;
+  __shared__ i32x4 shared[kWaves > 1 ? 4 : 1][32][2];
+  float acc[kGroups][8] = {};
+  for (int group = 0; group < k / kSub; ++group) {
+    const uint8_t* b = line + group / F::kGroup * F::kBytes;
+    const int s = group % F::kGroup;
+    if constexpr (kWaves > 1) {
+      for (int c = wave; c < 4; c += kWaves) {
+        i32x4 v[2];
+        signed_codes<F>(b, s, c, v);
+        shared[c][lane][0] = v[0];
+        shared[c][lane][1] = v[1];
+      }
+      __syncthreads();
+    }
+    i32x8 sum[kGroups] = {};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      i32x4 v[2];
+      if constexpr (kWaves > 1) {
+        v[0] = shared[c][lane][0];
+        v[1] = shared[c][lane][1];
+      } else {
+        signed_codes<F>(b, s, c, v);
+      }
+#pragma unroll
+      for (int g = 0; g < kGroups; ++g) {
+        const i32x4* a = reinterpret_cast<const i32x4*>(xp[g] + group * kSub + c * 32);
+        sum[g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[0], true, v[0], sum[g], false);
+        sum[g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[1], true, v[1], sum[g], false);
+      }
+    }
+    const float ws = F::scale(b, s);
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+      const float xs = reinterpret_cast<const float*>(xp[g] + k)[group];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[g][i] += ws * __shfl(xs, 2 * i, 32) * float(sum[g][i]);
+    }
+    if constexpr (kWaves > 1) __syncthreads();
+  }
+  if (row >= n) return;
+  const float scale = row_scale ? row_scale[size_t(matrix) * n + row] : 1.f;
+  for (int i = 0; i < 8 * kGroups; ++i) {
+    const int r = first + i;
+    if (r >= end) break;
+    const float y = acc[i / 8][i % 8] * scale * (t.row_weight ? t.row_weight[r] : 1.f);
+    store(out, size_t(t.out_row ? t.out_row[r] : r) * n + row, y, mode, clamp);
+  }
+}
+
+template <typename F>
+__global__ __launch_bounds__(128) void dense_panel_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                                          Tiles t, void* __restrict__ out, int n, int k, int mode,
+                                                          float clamp) {
+  panel<F, 8, 4>(x, w, nullptr, t, 0, blockIdx.y * 256, t.rows, out, n, k, mode, clamp);
+}
+
+template <typename F>
+__global__ __launch_bounds__(32) void routed_panel_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                                          const float* __restrict__ row_scale, Tiles t,
+                                                          void* __restrict__ out, int n, int k, int mode, float clamp) {
+  const int tile = blockIdx.y;
+  if (tile >= *t.total) return;
+  const int matrix = t.map ? t.map[t.expert[tile]] : t.expert[tile], first = t.start[tile], count = t.count[tile];
+  if (matrix < 0 || count < 1) return;
+  const auto run = [&](auto groups) {
+    panel<F, decltype(groups)::value, 1>(x, w, row_scale, t, matrix, first, first + count, out, n, k, mode, clamp);
+  };
+  if (count <= 8) run(Int<1>{});
+  else if (count <= 16) run(Int<2>{});
+  else if (count <= 32) run(Int<4>{});
+  else run(Int<8>{});
 }
 
 template <typename F>
@@ -200,6 +317,21 @@ void launch(const void* x, const void* w, const void* row_scale, const void* ids
       static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale),
       static_cast<const int32_t*>(ids), static_cast<const int32_t*>(map), static_cast<const float*>(job_weight), out,
       n, k, jobs_per_x, mode, clamp);
+}
+
+template <typename Launch>
+int with_format(int type, int k, Launch launch) {
+  const auto run = [&](auto format) {
+    if (k % (kSub * decltype(format)::kGroup)) return int(hipErrorInvalidValue);
+    launch(format);
+    return int(hipGetLastError());
+  };
+  switch (type) {
+    case 66: return run(U27_1{});
+    case 67: return run(T3_2{});
+    case 73: return run(U9_2{});
+    default: return hipErrorInvalidValue;
+  }
 }
 
 }  // namespace
@@ -218,20 +350,44 @@ extern "C" int hipengine_ternary_stage(const void* x, const void* signs, void* o
 extern "C" int hipengine_ternary_product(int type, const void* x, const void* w, const void* row_scale,
                                          const void* ids, const void* map, const void* job_weight, void* out, int n,
                                          int k, int jobs, int jobs_per_x, int mode, float clamp, hipStream_t stream) {
-  if (!x || !w || !out || n < 1 || k < 1 || jobs < 1 || jobs_per_x < 1 || mode < kF32 || mode > kClampedRelu2 ||
-      (mode == kClampedRelu2 && !(clamp > 0)) || (map && !ids)) {
+  if (!x || !w || !out || n < 1 || k < 1 || jobs < 1 || jobs_per_x < 1 || mode < 0 || mode > 3 ||
+      ((mode & kClampedRelu2) && !(clamp > 0)) || (map && !ids)) {
     return hipErrorInvalidValue;
   }
-  const auto run = [&](auto format) {
-    using F = decltype(format);
-    if (k % (kSub * F::kGroup)) return int(hipErrorInvalidValue);
-    launch<F>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs, jobs_per_x, mode, clamp, stream);
-    return int(hipGetLastError());
-  };
-  switch (type) {
-    case 66: return run(U27_1{});
-    case 67: return run(T3_2{});
-    case 73: return run(U9_2{});
-    default: return hipErrorInvalidValue;
+  return with_format(type, k, [&](auto format) {
+    launch<decltype(format)>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs, jobs_per_x, mode, clamp, stream);
+  });
+}
+
+// Dense prompt product: rows 0..rows-1 of x by one matrix.
+extern "C" int hipengine_ternary_dense_panel(int type, const void* x, const void* w, void* out, int rows, int n, int k,
+                                             int mode, float clamp, hipStream_t stream) {
+  if (!x || !w || !out || rows < 1 || n < 1 || k < 1 || mode < 0 || mode > 3 ||
+      ((mode & kClampedRelu2) && !(clamp > 0))) {
+    return hipErrorInvalidValue;
   }
+  return with_format(type, k, [&](auto format) {
+    Tiles t{};
+    t.rows = rows;
+    dense_panel_kernel<decltype(format)><<<dim3((n + 31) / 32, (rows + 255) / 256), 128, 0, stream>>>(
+        static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), t, out, n, k, mode, clamp);
+  });
+}
+
+// Routed prompt product over tiles of at most 64 rows, as sorted by expert.
+extern "C" int hipengine_ternary_routed_panel(int type, const void* x, const void* w, const void* row_scale,
+                                              const int32_t* map, const int32_t* expert, const int32_t* start,
+                                              const int32_t* count, const int32_t* total, const int32_t* x_row,
+                                              const int32_t* out_row, const float* row_weight, void* out, int max_tiles,
+                                              int n, int k, int mode, float clamp, hipStream_t stream) {
+  if (!x || !w || !expert || !start || !count || !total || !out || max_tiles < 1 || n < 1 || k < 1 || mode < 0 ||
+      mode > 3 || ((mode & kClampedRelu2) && !(clamp > 0))) {
+    return hipErrorInvalidValue;
+  }
+  return with_format(type, k, [&](auto format) {
+    const Tiles t{expert, start, count, total, map, x_row, out_row, row_weight, 0};
+    routed_panel_kernel<decltype(format)><<<dim3((n + 31) / 32, max_tiles), 32, 0, stream>>>(
+        static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale), t, out,
+        n, k, mode, clamp);
+  });
 }

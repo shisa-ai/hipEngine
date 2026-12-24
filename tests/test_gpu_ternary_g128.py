@@ -150,6 +150,62 @@ def test_routed_output_modes():
         assert np.linalg.norm(got - y * weight[j]) <= 1e-2 * np.linalg.norm(y * weight[j])
 
 
+def staged_values(d, staged, rows, k):
+    q = d.read(staged, (rows, d.k.staged_bytes(k)), np.uint8)
+    scale = np.ascontiguousarray(q[:, k:k + k // 32]).view("<f4")
+    return (q[:, :k].view("i1").reshape(rows, -1, 128) * scale[..., None].astype("f8")).reshape(rows, k)
+
+
+@pytest.mark.parametrize("kind,n,k,block,rows", [
+    (U27_1, 130, 5632, 512, 300), (U27_1, 64, 7168, 1024, 256), (U27_1, 33, 2560, 512, 1), (T3_2, 96, 1536, 512, 65),
+    (U9_2, 96, 1536, 512, 257)])
+def test_dense_panel(kind, n, k, block, rows):
+    rng = np.random.default_rng(rows)
+    raw, dense = matrices(rng, kind, 1, n, k)
+    with Device() as d:
+        staged = d.stage(rng.standard_normal((rows, k)), rng.choice([-1, 1], k), block)
+        exact = staged_values(d, staged, rows, k)
+        out = d.up(np.full((rows + 1, n), GUARD))
+        d.k.ternary_dense_panel(kind, staged, d.up(raw), out, rows, n, k, **d.opts)
+        y = d.read(out, (rows + 1, n))
+    assert (y[rows] == GUARD).all()
+    assert (abs(y[:rows] - exact @ dense[0].T) <= 2e-6 * (abs(exact) @ abs(dense[0]).T) + 1e-30).all()
+
+
+@pytest.mark.parametrize("kind,n,k,block", [(T3_2, 130, 1536, 512), (U9_2, 64, 7168, 1024)])
+def test_routed_panel(kind, n, k, block):
+    """Tiles of every group size, an expert of the other tier, and unused tile slots."""
+    rng = np.random.default_rng(k)
+    raw, dense = matrices(rng, kind, 3, n, k)
+    counts, experts, id_map = [64, 5, 9, 31, 8, 40, 17], [4, 4, 0, 2, 3, 0, 4], np.int32([1, 0, 0, -1, 2])
+    starts, pairs = np.cumsum([0] + counts[:-1]), sum(counts)
+    sources, x_row, out_row = 20, rng.integers(0, 20, pairs), rng.permutation(pairs)
+    weight, row_scale = rng.uniform(0.1, 1, pairs).astype("f4"), rng.uniform(0.5, 2, (3, n)).astype("f4")
+    with Device() as d:
+        staged = d.stage(rng.standard_normal((sources, k)), rng.choice([-1, 1], k), block)
+        exact = staged_values(d, staged, sources, k)
+        table = [d.up(np.int32(list(v) + [0, 1])) for v in (experts, starts, counts)] + [d.up(np.int32([len(counts)]))]
+        out, relu = d.up(np.full((pairs + 1, n), GUARD)), d.up(np.full((pairs, n), GUARD))
+        common = dict(tiles=table, max_tiles=9, row_scale=d.up(row_scale), id_map=d.up(id_map),
+                      x_row=d.up(x_row.astype("i4")), out_row=d.up(out_row.astype("i4")), **d.opts)
+        w = d.up(raw)
+        d.k.ternary_routed_panel(kind, staged, w, out, n, k, row_weight=d.up(weight), **common)
+        d.k.ternary_routed_panel(kind, staged, w, relu, n, k, clamp=16., **common)
+        out, relu = d.read(out, (pairs + 1, n)), d.read(relu, (pairs, n))
+    assert (out[pairs] == GUARD).all()
+    for expert, start, count in zip(experts, starts, counts):
+        rows = np.arange(start, start + count)
+        got, active = out[out_row[rows]], relu[out_row[rows]]
+        if id_map[expert] < 0:
+            assert (got == GUARD).all() and (active == GUARD).all()
+            continue
+        m = dense[id_map[expert]] * row_scale[id_map[expert], :, None]
+        x = exact[x_row[rows]]
+        assert (abs(got - (x @ m.T) * weight[rows, None]) <= 2e-6 * (abs(x) @ abs(m).T) + 1e-30).all()
+        ref = np.maximum(16 * np.tanh((x @ m.T) / 16), 0) ** 2
+        np.testing.assert_allclose(active, ref, rtol=1e-4, atol=1e-4 * ref.max())
+
+
 def test_bad_shapes_are_refused():
     with Device() as d:
         p = d.up(np.zeros(4096, "f4"))

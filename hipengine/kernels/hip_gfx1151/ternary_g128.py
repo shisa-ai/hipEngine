@@ -1,4 +1,4 @@
-"""Decode-time products with balanced-ternary GGUF weights (gfx1151). See ``ternary_g128.hip``."""
+"""Products with balanced-ternary GGUF weights (gfx1151). See ``ternary_g128.hip``."""
 from __future__ import annotations
 
 import ctypes
@@ -42,9 +42,28 @@ def ternary_product(ggml_type, x, weights, out, n, k, *, row_scale=0, ids=0, id_
     share ``out``. The output is FP32, or BF16 with ``bf16_out``; ``clamp`` applies
     ``relu(clamp * tanh(y / clamp))^2`` to it.
     """
-    if bf16_out and clamp:
-        raise ValueError('the activation has FP32 output only')
-    mode = 2 if clamp else int(bf16_out)
+    mode = int(bf16_out) | 2 * bool(clamp)
     _call('hipengine_ternary_product', (_I,) + (_P,) * 7 + (_I,) * 5 + (ctypes.c_float,),
           (int(ggml_type), x, weights, row_scale or 0, ids or 0, id_map or 0, job_weight or 0, out, n, k, jobs,
            jobs_per_x, mode, clamp), stream, library, runtime)
+
+
+def ternary_dense_panel(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,
+                        runtime=None):
+    """``out[r] = W x[r]`` for many staged rows, 256 per weight read."""
+    _call('hipengine_ternary_dense_panel', (_I,) + (_P,) * 3 + (_I,) * 4 + (ctypes.c_float,),
+          (int(ggml_type), x, weights, out, rows, n, k, int(bf16_out) | 2 * bool(clamp), clamp),
+          stream, library, runtime)
+
+
+def ternary_routed_panel(ggml_type, x, weights, out, n, k, *, tiles, max_tiles, row_scale=0, id_map=0, x_row=0,
+                         out_row=0, row_weight=0, bf16_out=False, clamp=0., stream=0, library=None, runtime=None):
+    """Products of rows sorted by expert.
+
+    ``tiles`` is ``(expert, start, count, total)``: device tables of runs of at
+    most 64 sorted rows, and their number. ``x_row`` and ``out_row`` map a sorted
+    row to its activations and output row (null: itself).
+    """
+    _call('hipengine_ternary_routed_panel', (_I,) + (_P,) * 12 + (_I,) * 4 + (ctypes.c_float,),
+          (int(ggml_type), x, weights, row_scale or 0, id_map or 0, *tiles, x_row or 0, out_row or 0, row_weight or 0,
+           out, max_tiles, n, k, int(bf16_out) | 2 * bool(clamp), clamp), stream, library, runtime)
