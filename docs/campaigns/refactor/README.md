@@ -4,7 +4,88 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**24 December 2026.** The estimates and source spans below are from the planning snapshot at `a521ab2a2`.
+**24 December 2026 · main `62772c31c`.** Start with speculative provider admission (E), then continuous batching (F). Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J are proposals, not changes to the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+
+## Next campaigns
+
+| Order | Decision to make local | Evidence that the change worked |
+| --- | --- | --- |
+| E. Provider contracts (remaining C) | Can this provider honor this request at this width? | A new control needs no parallel edits to routing, batching and reporting. |
+| F. Continuous batching (remaining D) | Which ready rows can execute together now? | A late arrival, split or cancellation changes the plan without changing a peer's intent or losing work. |
+| G. Speculative transactions | What changed, what did the client see and what can run next? | The next token and recovery action follow from a recorded outcome, including when undo fails. |
+| H. Resident state (remaining B) | Where are the current rows and who may write or release them? | A new execution path need not know how to collect deferred writes. |
+| I. Generator composition | Which parts of a request belong to the engine, family and execution schedule? | A second model can reuse a rule without inheriting Qwen state. |
+| J. Large-module review | Where else does one change need several independent decisions? | Each reviewed area has a specific extraction, a reason to keep it together or a named unanswered question. |
+
+Start J's survey alongside E. Use F's workload trace to prioritize G versus H. Profile the packed-slot performance question separately from changing ownership. Re-estimate each phase after tracing its first change; the A–D hours below do not forecast this work.
+
+### Why review before another failure?
+
+Across `08e459d71..62772c31c`, `server/api.py` went from 19,539 to 972 lines (`git show REV:hipengine/server/api.py | wc -l`), while `git diff --numstat` across `hipengine/server/` shows **1,453 net lines added**. The useful result was that one owner could settle a response even after generation succeeded and formatting failed. The [post-mortem](EXECUTION-DECISION-POSTMORTEM.md) counts 40 fix commits in its narrower range, not 40 independent incidents or proof that extraction caused every discovery.
+
+For each campaign, pick a real maintenance change and trace it before and after. Record which modules decide, which merely transport the result, and which tests observe the handoff. Challenge the current code before moving it. A repeated decision or an untestable transition warrants investigation even without a reported bug. Land reproduced fixes separately. A smaller file with the same callers reconstructing the same answer fails this test.
+
+### E. One provider contract, distinct decisions
+
+Two fixes had to align adaptive draft reservation and admission (`70ed98d8c`, `72467c484`). DFlash2 needed request limits (`b1f6920ee`); EAGLE-4 and DSpine needed to refuse ignored controls (`4d74fc779`). These are fixed cases to replay, not outstanding bugs.
+
+1. **Map the existing paths first.** In `generation/engine_loop.py:submit_speculative_many_detailed`, trace staged, bounded child and whole-request submissions. Compare native dense and MoE multi-token prediction (MTP), PARO, DFlash2, EAGLE-4, DSpine and a non-Qwen provider such as Gemma. Record who declares, checks, reserves, executes and reports each control. Include direct generation and HTTP. Mark unsupported combinations explicitly.
+2. **Make selection and verification testable.** For [R0537 and R0538](../../REFACTOR.md), share Qwen GGUF token selection, finish details and sampler reporting between ordinary decoding and `TargetControl`. Have verification publish a block-scoped logits view. Reject stale access after reuse; test two rows with the same winning token but different distributions. Check sampled tokens against the same-seed ordinary path on GPU, and exercise sampled and tool calls through serving.
+3. **Derive admission from declared facts.** Reconcile `speculative/registry.py:SpeculativeProviderCapabilities`, provider `capabilities()` dictionaries and `speculative/frontier.py:SpeculativeCapability`. Keep provider facts, resolved target capability, per-group `SpecRequestPlan` and actual execution distinct. Declare supported controls, prompt/context limits and maximum draft depth once. Derive the reservation from the deepest admitted chain including verifier overhead. Replan at realized width; never cache a singleton decision as group permission. Keep draft arithmetic and hidden-state alignment in adapters.
+4. **Prove locality.** Add a fixture control and a provider using an existing execution mode. Unknown controls must not silently disappear. Test limits below, at, above and away from the boundary; assert automatic fallback and reason versus named refusal, actual draft depth and resources reserved. Start with `test_unit_specdec2_cross_model_contracts.py`, `test_unit_qwen35_dflash2_cycle.py` and `test_unit_feature_draft_cycles.py`. No provider-name switch in the scheduler.
+
+Retire whole-request compatibility (R0188) or prompt replay (R0190) only if all consumers migrate and their [ledger checks](../../REFACTOR.md) pass. Otherwise retain the path and name remaining callers. Neither removal blocks E.
+
+### F. Continuous batching from arrival to retirement
+
+Trace a short request arriving behind a long prefill while a plain row and a speculative row decode. Repeat with one cancellation, a width refusal, an early finish and a replacement row. Capture request IDs, slot IDs, readiness, reservations, group membership, actual execution and terminal events at each step. Compare direct and served traffic.
+
+| Boundary to inspect | Proposed division of responsibility |
+| --- | --- |
+| `server/batcher.py` → `generation/engine_service.py` | HTTP grouping and backpressure must not decide device eligibility. Follow a queue reservation until start or withdrawal. |
+| `generation/batch_scheduler.py:next_decode_work` → `generation/engine_loop.py` | Scheduler owns ready rows and slot identity. Trace how partitioning, `_compatible_speculative_subset` and `_run_split_refused_group` turn them into executable groups. |
+| Engine → physical runner | Plan each group against E's current limits. The runner confirms resource availability and reports writes; a refused group cannot silently change unrelated rows. |
+| Result → scheduler → stream | Commit once per row, preserve per-row reasons and allow refill without losing pending output. Keep client delivery separate from device completion. |
+
+First replay the trace against today's scheduler. Compare extracting a planning function from the loop with retaining the existing split if it already has one decision owner. Do not introduce a parallel speculative scheduler. Require bounded progress under repeated arrivals, no lost queue places, no duplicate or skipped tokens, and no cross-request text. Exercise `test_integration_generation_batch_scheduler.py`, `test_integration_specdec2_engine_service.py` and `test_live_gguf_mixed_decode_groups.py`. Verify overlap and actual drafting, not just successful responses.
+
+**Separate performance experiment.** [B's measurements](#what-it-costs) compare different groupings; they do not attribute the gap to copying. On the fixed baseline compare one group of four, two alternating pairs and serial pairs with matched requests. Measure state imports/writebacks, graph capture/replay, queue wait, time to first token, inter-token latency, throughput and peak memory. If switching dominates, compare merging compatible rows with a second workspace and with keeping the current design. Charge the second workspace against context capacity. Reject gains from starvation, reduced work or silent fallback. Never use the corrupt pre-fix path as a speed baseline.
+
+### G. Speculative commit and recovery
+
+Follow one accepted prefix through `speculative/transaction.py`, `generation/qwen35_gguf_mtp2.py:recover_cycle_failure`, the shared failure policy and scheduler publication. Compare GGUF MoE and PARO. Extend the existing transaction outcome where needed: affected rows, physical writes, remaining undo, committed sampler draws and published prefix. The executor knows writes; the scheduler knows publication. Neither can infer the other from a cursor or exception.
+
+Fail before submission, after a write, during undo and after partial publication. Check a surviving peer, next random draw, next ordinary token and service health. Use `test_unit_uncertain_target_commit.py` and `test_unit_mtp_sampled_concurrency.py`. Recovery must establish [completion and safe reclamation](../../reference/EXECUTION-OWNERSHIP.md) or stop. Keep restoration mechanics local to the adapter.
+
+### H. Resident state, cache and graph lifetime
+
+`8221e5ce7` established `PackedSlots`; `3b6b8f5ed` still had to teach several scalar entries to collect results. Trace each use of `_use_own_state`, `_flush_packed_decode_before` and direct deferred-state checks. Distinguish reading one's own rows from taking over shared storage. Move repeated transition rules to the [existing owners](../../reference/QWEN-GGUF-RUNTIME.md); do not add an unconditional synchronization.
+
+Then follow a retained prefix through checkpoint restore, copy-on-write, slot reuse and graph invalidation. Observe actual addresses, writable ranges and frees. Fail allocation and upload separately; close a borrower and run its sibling. Verify no shared prefix write, stale capture or extra copy on the unchanged path. Start with B's tests below. Compare PARO before sharing anything beyond the lifetime rule.
+
+### I. Make generation an orchestration layer
+
+Trace the same seeded request through direct, streaming and resident paths in `generation/qwen35_gguf.py`. Separate construction and capacity decisions, session acquisition, preparation, execution and result assembly where changes repeat. Reuse E's selection and G's publication outcome. Compare Qwen dense and MoE, then a different family such as Gemma or NemoChonk. Test a preparation failure and a failure after generation. A new family must not have to implement Qwen's recurrent state, draft alignment or numerical schedules to reuse lifecycle handling.
+
+### J. Review large modules across the engine
+
+At `62772c31c`, counting tracked files with `git ls-files 'hipengine/*.py' 'hipengine/*.hip'` and physical lines per file:
+
+| Source | Total | At least 1,000 lines | At least 2,000 | At least 5,000 |
+| --- | ---: | ---: | ---: | ---: |
+| Python | 864 | 127 | 48 | 13 |
+| HIP | 171 | 54 | 27 | 7 |
+
+These are screening counts, not findings. Review the largest first, then the remaining thousand-line modules by subsystem. For each, sample a recent change, identify repeated decisions and failure boundaries, and record the disposition with a source or test. Prioritize shared mutable state over long tables. Examples from Python top-level class spans (`ast` end line minus start plus one):
+
+- `Qwen35GGUFResidentSession` (17,711), `Qwen35ParoResidentSession` (13,333) and `Qwen35ParoDecodeState` (9,999): compare how state becomes authoritative, borrowed or invalid. Feed H.
+- `Qwen35GGUFResidentModelRunner` (7,035) and `Qwen35GGUFMTP2Adapter` (6,557): trace planning, execution and publication across F, G and I.
+- Review `runtime/qwen4_exp_runner.py`, `runtime/nemochonk_device.py` and `runtime/laguna_gguf_runner.py` for independent family constraints before proposing shared code. Record unavailable checkpoints as verification gaps, not architecture conclusions.
+- Review `runtime/gguf_linear.py`, Laguna attention, paged attention, linear attention and quantized kernel families separately. Look for duplicated selection, launch bounds and build ownership. A long collection of distinct kernels may need no change. Preserve the four-axis registry, `KVLiveSpans` and numerical schedules.
+
+## Prior campaigns A–D
+
+The original estimates and source spans below are from the planning snapshot at `a521ab2a2`. The E–J order above supersedes the earlier deferrals.
 
 | Campaign | Status | Done | Not done |
 | --- | --- | --- | --- |
@@ -22,7 +103,7 @@ The server and runtime face different versions of the same problem. A generator 
 
 Keep new plans and post-mortems for this series here. Link them above when work starts. Keep current subsystem contracts in [Architecture](../../ARCHITECTURE.md) and its references, and individual removal conditions in the [cleanup ledger](../../REFACTOR.md). This roadmap records priorities, not new execution rules.
 
-## Effort and order
+## Original A–D effort and order
 
 | Proposed campaign | Relative effort | Projected active time | Main uncertainty |
 | --- | ---: | ---: | --- |
@@ -164,4 +245,4 @@ Test the ending as well as the answer. The first version of the single-count cha
 
 For each extraction, pin the revision, model, host and route. Reproduce defects first and land their fixes separately. Exercise `hipengine.LLM.generate()` or `hipengine serve` and check the selected route and fallback reason. Follow [Testing](../../TESTING.md), [Benchmarking](../../BENCHMARK.md) and the [production quality gate](../../EXECUTION-PROFILES.md#4-the-production-quality-gate). Require identity for explicitly exact comparisons; do not use it as the general quality criterion across arithmetic variants.
 
-Stop when the next change is local and the relevant failure and performance checks hold. Open a separate campaign for cache retention, dispatch planning or cross-model consolidation only when a concrete defect, repeated implementation cost or measured bottleneck warrants it. Preserve `KVLiveSpans`, the four-axis registry and model-specific numerical schedules. File size alone does not justify a rewrite.
+Stop when the next change is local and the relevant failure and performance checks hold. Review unclear handoffs proactively. Expand implementation only where the review shows a repeated decision, untestable transition, concrete defect or measured bottleneck. Preserve `KVLiveSpans`, the four-axis registry and model-specific numerical schedules. File size alone does not justify a rewrite.
