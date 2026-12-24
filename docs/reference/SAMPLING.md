@@ -383,6 +383,14 @@ list and `sampling.speculative_mtp.incompatible_conditions`, so clients can
 distinguish conditional blockers such as `temperature > 0` from inert greedy
 filters like `top_p`, `top_k`, and `min_p`.
 
+Draft-model providers (DFlash, DSpine, EAGLE) follow the same rule.
+`requested_controls()` in `hipengine/generation/speculative_controls.py` names
+what a request asks for, and the provider's `ControlSupport` says what it
+honors. At temperature 0 the three filters are not requested controls, so they
+do not block a draft model. A new `GenerationRequest` field must be classified
+there as a control or not; `tests/test_unit_speculative_controls.py` fails until
+it is.
+
 ### Server/API mapping
 
 | External request field | Library field | Notes |
