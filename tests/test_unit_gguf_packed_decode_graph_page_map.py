@@ -97,8 +97,23 @@ def _capture(
         )(),
     )
 
+    build_manifest = packed_graph.build_packed_decode_execution_manifest
+
     def fake_manifest(**kwargs):
         manifest_kwargs.update(kwargs)
+        # The stub owner has no real routes, but the real manifest must accept the
+        # metadata path the capture reports.
+        built = build_manifest(
+            rows=2, layer_types=("linear_attention",), imported_slot_indices=(),
+            import_positions=(5, 7), scatter_state=False, blocks_per_slot=4,
+            linear_attention_decode_path="indexed_batch",
+            gdn_recurrent_decode_path="segments",
+            full_attention_decode_path="not_applicable", moe_decode_path="dense_ffn_rows",
+            moe_top_k=0, lm_head_decode_path="direct_top1_rows",
+            sampler_decode_path="fused_top1_i32_rows",
+            metadata_prepare_path=kwargs["metadata_prepare_path"],
+        )
+        assert built["host_device_movement"]["device_metadata_prepare_launches"] == 1
         return {"layer_families": {"sampler": {}}}
 
     monkeypatch.setattr(

@@ -178,6 +178,36 @@ def test_neighbours_do_not_spoil_a_rows_drafts(client, ran) -> None:
             assert len(beside) > len(cycles) / 2, ran
 
 
+def test_a_long_prompt_does_not_break_the_groups_after_it(client, monkeypatch) -> None:
+    """A long prompt in a group grows the shared slots, whose pages are then out of order."""
+
+    from hipengine.runtime import gguf_packed_decode_graph as graph
+
+    captured: list[str] = []
+    build = graph.build_packed_decode_execution_manifest
+
+    def record(**kwargs):
+        captured.append(kwargs["metadata_prepare_path"])
+        return build(**kwargs)
+
+    monkeypatch.setattr(graph, "build_packed_decode_execution_manifest", record)
+
+    def ask(text: str) -> int:
+        return client.post("/v1/chat/completions", json={
+            "model": "m", "max_tokens": 16, "temperature": 0, "reasoning_effort": "none",
+            "speculative_mtp": False, "messages": [{"role": "user", "content": text}],
+        }).status_code
+
+    notes = "The harbor crew logs each crate, its weight and its berth. " * 130
+    with ThreadPoolExecutor(4) as pool:
+        texts = [notes + "Summarize the notes.", "List ten rivers.", "List ten birds.", "List ten trees."]
+        assert list(pool.map(ask, texts)) == [200] * 4
+    captured.clear()
+    for group in ((False, False), (False,) * 4, (False, False, True, True)):
+        _run(client, [(seed, mtp, 0.0) for seed, mtp in enumerate(group)])
+    assert "device_positions_persistent_host_block_table" in captured, captured
+
+
 def test_members_leave_and_others_take_their_slots(client) -> None:
     """Staggered arrivals keep changing both groups; the prompts repeat, so prefixes are reused."""
 
