@@ -1,0 +1,83 @@
+{
+ "schema_version": 1,
+ "id": "2026-12-25-gfx1151-nemochonk-release-nemo-flash",
+ "model": "NemoChonk Flash 422B-A24B",
+ "quant": "GGUF ternary (2.0 bpw)",
+ "family": "nemochonk_ternary",
+ "benchmark": "release-rates",
+ "host": "gfx1151",
+ "measured_at": "2026-12-25",
+ "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+ "release": "unreleased",
+ "artifact": "benchmarks/results/2026-12-25-gfx1151-nemochonk-release/rates.json",
+ "artifact_key": "nemo-flash",
+ "workload": {
+  "capacity": 1,
+  "context": 4096,
+  "prompt_tokens": 512,
+  "output_tokens": 129,
+  "decode_transitions": 128,
+  "prefix_cache": "off",
+  "temperature": 0,
+  "ignore_eos": true,
+  "warmups_per_category": 1,
+  "repeats_per_category": 3
+ },
+ "results": {
+  "prefill_tok_s": {
+   "min": 429.05878774503856,
+   "median": 443.73846067680705,
+   "max": 459.35263326673163,
+   "relative_stdev": 0.023176834745673308
+  },
+  "wall_s": {
+   "min": 9.463526162027847,
+   "median": 9.53697357350029,
+   "max": 9.64606833603466,
+   "relative_stdev": 0.006492244461403343
+  },
+  "decode_tok_s": {
+   "min": 15.142985271743632,
+   "median": 15.266721702408802,
+   "max": 15.331335182279783,
+   "relative_stdev": 0.0042831404386045905
+  }
+ },
+ "refresh_paths": [
+  "hipengine/generation/nemochonk*",
+  "hipengine/chat/nemochonk*",
+  "hipengine/runtime/nemochonk*",
+  "hipengine/loading/nemochonk*",
+  "hipengine/kernels/**/*nemochonk*",
+  "hipengine/quant/nemochonk*",
+  "hipengine/kernels/hip_gfx1151/ternary_g128*"
+ ],
+ "review_paths": [
+  "hipengine/benchmark/**",
+  "scripts/release_bench.py",
+  "scripts/release_bench_report.py",
+  "hipengine/llm.py",
+  "hipengine/execution_profiles.py",
+  "hipengine/core/**",
+  "hipengine/dispatch/**",
+  "hipengine/generation/registry.py",
+  "hipengine/generation/construction.py",
+  "hipengine/kernels/hip_gfx1151/**"
+ ],
+ "command": [
+  "scripts/bench_prefill_lengths.py",
+  "--family",
+  "nemo",
+  "--model",
+  "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B",
+  "--output",
+  "/tmp/claude-1000/s/336206879309/scratchpad/rel/t2/plain.json",
+  "--lengths",
+  "512",
+  "--output-tokens",
+  "129",
+  "--max-sequence-length",
+  "4096"
+ ],
+ "notes": ""
+}

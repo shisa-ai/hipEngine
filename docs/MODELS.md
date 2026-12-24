@@ -46,7 +46,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
 | Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
-| Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks | — | Text/chat, Pixtral images, tools, structured output and explicit MTP | — | [Model card](model-cards/MODEL-NEMOCHONK.md) |
+| Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks<br>[NemoChonk Flash 422B ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | — | Text/chat, tools and structured output; Nano adds Pixtral images and explicit MTP | — | [Nano](model-cards/MODEL-NEMOCHONK.md), [Flash](model-cards/MODEL-NEMOCHONK-FLASH.md) |
 
 ### Reasoning controls
 
