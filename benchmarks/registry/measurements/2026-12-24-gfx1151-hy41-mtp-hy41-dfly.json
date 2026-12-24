@@ -1,0 +1,75 @@
+{
+  "artifact": "benchmarks/results/2026-12-24-gfx1151-hy41-mtp/rates.json",
+  "artifact_key": "hy41-dfly",
+  "benchmark": "mtp-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--model",
+    "/models/hf/tencent-Hy4.1-flash-INT4",
+    "--output",
+    "/tmp/claude-1000/s/336206879309/scratchpad/rel/draft.json",
+    "--family",
+    "hy4-draft",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "562f7ca3409ec4777018c8673d0f7a188b6cb592",
+  "family": "hy4",
+  "host": "gfx1151",
+  "id": "2026-12-24-gfx1151-hy41-mtp-hy41-dfly",
+  "measured_at": "2026-12-24",
+  "mode": "DFly",
+  "model": "Hy4.1 Flash",
+  "notes": "",
+  "quant": "Native INT4",
+  "refresh_paths": [
+    "hipengine/speculative/**",
+    "hipengine/generation/**/*mtp*",
+    "hipengine/generation/**/*dspark*",
+    "hipengine/generation/**/*dspine*",
+    "hipengine/kernels/**/*mtp*",
+    "hipengine/kernels/**/*dflash*",
+    "hipengine/generation/hy4*",
+    "hipengine/chat/hy4*",
+    "hipengine/runtime/hy4*",
+    "hipengine/kernels/hip_gfx1151/hy4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 50.76153209842725,
+      "median": 37.02694842041417,
+      "min": 24.342316678007922,
+      "relative_stdev": 0.27051232620711413
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

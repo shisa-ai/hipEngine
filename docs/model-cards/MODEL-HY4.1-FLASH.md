@@ -55,6 +55,11 @@ one warmup, medians of three runs. Rates average the prompts of each row
 | 3 prompts, about 2,060 tokens | 420 tok/s | 17.9 tok/s | 29.5 tok/s | 24.2-41.2 |
 | 3 prompts, about 4,100 tokens | 408 tok/s | 17.8 tok/s | 32.8 tok/s | 30.7-35.7 |
 
+On the [release workload](../../benchmarks/results/2026-12-24-gfx1151-hy41-release/rates.json)
+used for the README table, prefill is 427.1 tok/s at 4,096 tokens. Decode after
+512 tokens is 19.0 tok/s with the drafter off and 37.0 with it on (24.3-50.8).
+Those prompts repeat a short text, which can favour drafting.
+
 Plain decode is limited by memory bandwidth: almost all of a pass reads
 weights. For scale, llama.cpp (Vulkan, `c94333133`) ran the older Hy4 Flash
 Q4_K_M GGUF on the same machine at 342 and 330 tok/s prefill for 512 and 2,048

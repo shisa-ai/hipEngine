@@ -1,0 +1,74 @@
+{
+  "artifact": "benchmarks/results/2026-12-24-gfx1151-hy41-release/rates.json",
+  "artifact_key": "hy41",
+  "benchmark": "release-rates",
+  "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--model",
+    "/models/hf/tencent-Hy4.1-flash-INT4",
+    "--output",
+    "/tmp/claude-1000/s/336206879309/scratchpad/rel/plain.json",
+    "--family",
+    "hy4",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+  ],
+  "commit": "562f7ca3409ec4777018c8673d0f7a188b6cb592",
+  "family": "hy4",
+  "host": "gfx1151",
+  "id": "2026-12-24-gfx1151-hy41-release-hy41",
+  "measured_at": "2026-12-24",
+  "model": "Hy4.1 Flash",
+  "notes": "",
+  "quant": "Native INT4",
+  "refresh_paths": [
+    "hipengine/generation/hy4*",
+    "hipengine/chat/hy4*",
+    "hipengine/runtime/hy4*",
+    "hipengine/kernels/hip_gfx1151/hy4*"
+  ],
+  "release": "unreleased",
+  "results": {
+    "decode_tok_s": {
+      "max": 18.96302951615671,
+      "median": 18.95126374954178,
+      "min": 18.94486622041589,
+      "relative_stdev": 0.0002778563287863665
+    },
+    "prefill_tok_s": {
+      "max": 474.65568197366963,
+      "median": 470.08365502433,
+      "min": 464.2777617220591,
+      "relative_stdev": 0.0077429071346988895
+    }
+  },
+  "review_paths": [
+    "hipengine/benchmark/**",
+    "scripts/release_bench.py",
+    "scripts/release_bench_report.py",
+    "hipengine/llm.py",
+    "hipengine/execution_profiles.py",
+    "hipengine/core/**",
+    "hipengine/dispatch/**",
+    "hipengine/generation/registry.py",
+    "hipengine/generation/construction.py",
+    "hipengine/kernels/hip_gfx1151/**"
+  ],
+  "schema_version": 1,
+  "workload": {
+    "capacity": 1,
+    "context": 4096,
+    "decode_transitions": 128,
+    "ignore_eos": true,
+    "output_tokens": 129,
+    "prefix_cache": "off",
+    "prompt_tokens": 512,
+    "repeats_per_category": 3,
+    "temperature": 0,
+    "warmups_per_category": 1
+  }
+}

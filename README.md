@@ -37,7 +37,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | --- | --- | --- |
 | [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | BF16 safetensors | `gfx1100`, `gfx1151` (untested) |
 | [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
-| [Hy4 Flash](docs/API.md#hy4-flash-text-inference) (requires SSD) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | `gfx1151` |
+| [Hy4 / Hy4.1 Flash](docs/model-cards/MODEL-HY4.1-FLASH.md) (requires SSD) | [Native INT4 (4.1)](https://huggingface.co/tencent/Hy4.1-flash-INT4), GGUF [`Q4_K_M` (4.0)](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | `gfx1151` |
 | [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) with NVFP4 experts | `gfx1100`, `gfx1151` |
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | `gfx1100`, `gfx1151`, `sm_120a` |
@@ -125,7 +125,7 @@ decode steps.
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
-Prompt processing uses 4,096 input tokens except Hy4 (8K), Laguna and Maple.
+Prompt processing uses 4,096 input tokens except Laguna and Maple.
 Text generation uses 512 input tokens and 128 decode steps; the MTP column
 uses separate workloads. Compare decoding modes using matched runs in the
 benchmark report, not adjacent columns.
@@ -133,7 +133,7 @@ benchmark report, not adjacent columns.
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
 | Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
-| Hy4 Flash (8K) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | 233.64 | 15.26 | — |
+| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **427.1** | **19.0** | **37.0** (DFly) |
 | Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
