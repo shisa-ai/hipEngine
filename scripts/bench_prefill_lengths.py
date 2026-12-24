@@ -35,6 +35,8 @@ FAMILIES = (
     "nemo",
     "ornith",
     "packed",
+    "hy4",
+    "hy4-draft",
 )
 
 
@@ -99,6 +101,7 @@ def main() -> int:
 
     family = args.family
     split: list[float] = []
+    sessions: list = []
     if family in ("dense", "moe", "ud", "ornith"):
         from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 
@@ -137,6 +140,26 @@ def main() -> int:
         from hipengine.runtime.gemma4 import Gemma4Runner
 
         stamp_first(Gemma4Runner, "forward_argmax", split)
+    elif family in ("hy4", "hy4-draft"):
+        from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
+
+        make_session = Hy4GGUFGenerator._make_session
+
+        def timed_session(self, *args, **kwargs):
+            session = make_session(self, *args, **kwargs)
+            assert (type(session).__name__ == "Hy4DflySession") == (family == "hy4-draft")
+            sessions[:] = [session]
+            prefill_chunk = session.prefill_chunk
+
+            def timed_prefill_chunk(*args, **kwargs):
+                result = prefill_chunk(*args, **kwargs)
+                split[:] = [time.perf_counter()]
+                return result
+
+            session.prefill_chunk = timed_prefill_chunk
+            return session
+
+        Hy4GGUFGenerator._make_session = timed_session
     else:
         assert family in ("flash", "q4", "muse")
 
@@ -182,6 +205,9 @@ def main() -> int:
         else:
             assert llm.resolved_execution_profile == "production"
             assert not llm.execution_profile_fell_back_to_strict
+        if family in ("hy4", "hy4-draft"):
+            getattr(g, "_inner", g).drafting = family == "hy4-draft"
+            report["workload"]["drafting"] = family == "hy4-draft"
         report["execution_profile"] = llm.resolved_execution_profile
         report["manifest"] = llm.execution_profile_manifest_sha256
         material = canon._read_prompt_rows(src)
@@ -258,6 +284,8 @@ def main() -> int:
                         "wall_s": wall_s,
                     }
                 )
+                if family == "hy4-draft":
+                    report["rows"][-1].update(sessions[-1].stats)
         report["peak_allocated_bytes"] = memory_stats()["peak_allocated_bytes"]
 
     summary = {}
