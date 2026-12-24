@@ -5799,6 +5799,82 @@ def test_gfx1151_production_verifier_q4_scope_chunks_single_rowtiles(
     ]
 
 
+def test_production_verifier_q4_scope_is_not_pinned_by_prior_cache_fill() -> None:
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+
+    register_gfx1151_kernels(replace=True)
+    weight = _fake_weight(
+        layout=LAYOUT_GGUF_Q4_K_T16,
+        quant_key="gguf_q4_k_t16_v1",
+    )
+    rowtile_key = KernelKey(
+        "hip_gfx1151",
+        "linear",
+        "gguf_q4_k_t16_v1",
+        "dense_rowtile_bf16_bf16_out",
+    )
+    wmma_key = KernelKey(
+        "hip_gfx1151",
+        "linear",
+        "gguf_q4_k_t16_v1",
+        "t16_wmma_prefill_bf16_bf16_out",
+    )
+    originals = {
+        key: resolve(
+            backend=key.backend,
+            layer=key.layer,
+            quant=key.quant,
+            variant=key.variant,
+        )
+        for key in (rowtile_key, wmma_key)
+    }
+    rowtile_calls: list[tuple[tuple, dict]] = []
+    wmma_calls: list[tuple[tuple, dict]] = []
+    register(rowtile_key, lambda *a, **k: rowtile_calls.append((a, k)), replace=True)
+    register(wmma_key, lambda *a, **k: wmma_calls.append((a, k)), replace=True)
+    try:
+        launch_gguf_linear(
+            weight,
+            x_ptr=100,
+            out_ptr=400,
+            rows=8,
+            in_features=5_120,
+            out_features=12_288,
+            backend="hip_gfx1151",
+            stream=7,
+            runtime="runtime-sentinel",
+            use_wmma_prefill=True,
+        )
+        with (
+            target_verifier_rowtile_session(True),
+            target_verifier_production_q4_rowtile_session(True),
+        ):
+            launch_gguf_linear(
+                weight,
+                x_ptr=100,
+                out_ptr=400,
+                rows=8,
+                in_features=5_120,
+                out_features=12_288,
+                backend="hip_gfx1151",
+                stream=7,
+                runtime="runtime-sentinel",
+                use_wmma_prefill=True,
+            )
+    finally:
+        for key, fn in originals.items():
+            register(key, fn, replace=True)
+        gguf_linear_module.clear_gguf_linear_dispatch_cache()
+
+    assert len(wmma_calls) == 1
+    assert rowtile_calls == [
+        (
+            (100, 14, 400, 8, 5_120, 12_288),
+            {"stream": 7, "runtime": "runtime-sentinel"},
+        )
+    ]
+
+
 def test_gfx1151_production_verifier_q6_true_r12_uses_one_rowtile() -> None:
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 

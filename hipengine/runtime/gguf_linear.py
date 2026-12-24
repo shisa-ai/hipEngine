@@ -6131,6 +6131,9 @@ def _launch_gguf_linear_impl(
         threads not in (None, 0, 256),
         production_profile_enabled(),
         production_or_unprofiled_enabled(),
+        _target_verifier_rowtile_session_enabled.get(),
+        _target_verifier_production_q4_rowtile_session_enabled.get(),
+        _target_verifier_rowtile_chunk_child_enabled.get(),
         _dense_small_n_session_enabled.get(),
         threads is None or int(threads) in (0, 32),
     )
