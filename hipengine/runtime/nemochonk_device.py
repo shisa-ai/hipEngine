@@ -2197,7 +2197,7 @@ class NemochonkDeviceRunner:
         self._decoded_kv_rows = 0
         if (
             self.fp8_kv_cache
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         ):
             self._decoded_kv_rows = min(self.context_length, 32768)
@@ -3426,7 +3426,7 @@ class NemochonkDeviceRunner:
             and self.fp8_kv_cache
             and not self._exact_arithmetic
             and tokens >= self.MQA_WMMA_MIN_TOKENS
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         )
         dense_limit = min(spec.index_topk, 2048)
@@ -5883,7 +5883,7 @@ class NemochonkMTPDeviceRunner:
             use_flash
             and self.fp8_kv_cache
             and tokens >= self.MQA_WMMA_MIN_TOKENS
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         )
         dense_limit = min(mtp.dsa_topk, 2048)

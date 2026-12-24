@@ -289,7 +289,8 @@ def test_device_flash_dense_mqa_matches_reference(tmp_path: Path):
         weights.free()
 
 
-def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
+@pytest.mark.parametrize("heads", [16, 32])
+def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse(heads):
     from hipengine.core.device import Device
     from hipengine.core.dtype import DType
     from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
@@ -321,7 +322,7 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
 
     try:
         rng = np.random.default_rng(17)
-        heads, dim, page = 16, 256, 16
+        dim, page = 256, 16
         max_pages = 8
         live = 58
         tokens, start_pos = 37, 21

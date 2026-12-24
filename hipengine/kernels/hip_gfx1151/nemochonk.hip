@@ -3019,7 +3019,9 @@ nemochonk_mqa_wmma_sparse_bc128_kernel(
   __shared__ float s_l[kHeads];
   __shared__ float s_rescale[kHeads];
 
-  const uint16_t* qrow = q + static_cast<int64_t>(t) * kHeads * kHeadDim;
+  // blockIdx.y selects 16 of the token's heads.
+  const int64_t head_row = static_cast<int64_t>(t) * gridDim.y * kHeads + blockIdx.y * kHeads;
+  const uint16_t* qrow = q + head_row * kHeadDim;
   for (int chunk = tid; chunk < kHeads * (kHeadDim / 8); chunk += 256) {
     const int head = chunk / (kHeadDim / 8);
     const int dim = (chunk - head * (kHeadDim / 8)) * 8;
@@ -3245,7 +3247,7 @@ nemochonk_mqa_wmma_sparse_bc128_kernel(
       const int row = 2 * v + h_half;
       const float denom = s_l[row];
       const float val = denom > 0.0f ? O_acc[d_half][v] / denom : 0.0f;
-      out[(static_cast<int64_t>(t) * kHeads + row) * kHeadDim + col] =
+      out[(head_row + row) * kHeadDim + col] =
           f32_to_bf16(val);
     }
   }
@@ -3285,7 +3287,9 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
   const int dim_group = wave;
   const int32_t* irow = sparse ? indices + static_cast<int64_t>(t) * topk : nullptr;
 
-  const uint16_t* qrow = q + static_cast<int64_t>(t) * num_heads * head_dim;
+  // blockIdx.y selects 16 of the token's heads.
+  const int64_t head_row = static_cast<int64_t>(t) * num_heads + blockIdx.y * kHeads;
+  const uint16_t* qrow = q + head_row * head_dim;
   for (int chunk = tid; chunk < kChunksPerBlock; chunk += kThreads) {
     const int head = chunk / kChunksPerKey;
     const int dim = (chunk - head * kChunksPerKey) * 8;
@@ -3468,7 +3472,7 @@ nemochonk_mqa_wmma_attention_fp8_paged_kernel(
     }
   }
   __syncthreads();
-  uint16_t* out_row = out + static_cast<int64_t>(t) * num_heads * head_dim;
+  uint16_t* out_row = out + head_row * head_dim;
   for (int chunk = tid; chunk < kChunksPerBlock; chunk += kThreads) {
     const int head = chunk / kChunksPerKey;
     const int dim = (chunk - head * kChunksPerKey) * 8;
@@ -3518,6 +3522,7 @@ __global__ void nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel(
   const int lane_hi = lane >> 4;
   const int dim_group = wave_local;
   const int t = block_t + token_slot;
+  const int64_t head_row = static_cast<int64_t>(t) * num_heads + blockIdx.y * kHeads;
   const bool active_token = t < tokens;
   const int live = nemochonk_live_count(live_counts);
   const int token_total = active_token ? (live - tokens + t + 1) : 0;
@@ -3531,7 +3536,7 @@ __global__ void nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel(
     const int dim = (chunk - head * kChunksPerKey) * 8;
     if (active_token) {
       const uint16_t* qrow =
-          q + (static_cast<int64_t>(t) * num_heads + head) * head_dim + dim;
+          q + (head_row + head) * head_dim + dim;
       *reinterpret_cast<nemo_attn_half8_t*>(&q_tile[token_slot][head][dim]) =
           nemo_attn_bf16x8_to_half8(qrow);
     } else {
@@ -3700,7 +3705,7 @@ __global__ void nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel(
   }
   __syncthreads();
   if (active_token) {
-    uint16_t* out_row = out + static_cast<int64_t>(t) * num_heads * head_dim;
+    uint16_t* out_row = out + head_row * head_dim;
     for (int chunk = tid_local; chunk < kChunksPerBlock; chunk += 128) {
       const int head = chunk / kChunksPerKey;
       const int dim = (chunk - head * kChunksPerKey) * 8;
@@ -6639,7 +6644,7 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
     int topk, float scale, int sparse, const int32_t* block_table,
     const int64_t* live_counts, int block_shift, int max_blocks,
     hipStream_t stream) {
-  if (tokens <= 0 || start_pos < 0 || num_heads != 16 || head_dim != 256 ||
+  if (tokens <= 0 || start_pos < 0 || num_heads <= 0 || num_heads % 16 != 0 || head_dim != 256 ||
       block_shift < 0 || block_shift > 30 || max_blocks <= 0 || q == nullptr ||
       k_cache == nullptr || v_cache == nullptr || k_scales == nullptr ||
       v_scales == nullptr || out == nullptr || block_table == nullptr ||
@@ -6654,7 +6659,7 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (sparse) {
-    dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    dim3 grid(static_cast<unsigned>(tokens), num_heads / 16, 1);
     dim3 block(256, 1, 1);
     hipLaunchKernelGGL((nemochonk_mqa_wmma_sparse_bc128_kernel<false>),
                        grid, block, 0, stream, q, k_cache, v_cache, k_scales,
@@ -6663,14 +6668,14 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_fp8_paged(
     return static_cast<int>(hipGetLastError());
   }
   if (!sparse && tokens >= 32) {
-    dim3 grid(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+    dim3 grid(static_cast<unsigned>((tokens + 3) / 4), num_heads / 16, 1);
     dim3 block(512, 1, 1);
     hipLaunchKernelGGL(nemochonk_mqa_wmma_dense4_attention_fp8_paged_kernel,
                        grid, block, 0, stream, q, k_cache, v_cache, k_scales,
                        v_scales, out, tokens, start_pos, num_heads, head_dim,
                        scale, block_table, live_counts, block_shift, max_blocks);
   } else {
-    dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    dim3 grid(static_cast<unsigned>(tokens), num_heads / 16, 1);
     dim3 block(128, 1, 1);
     hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<false>),
                        grid, block, 0, stream, q, k_cache, v_cache, k_scales,
@@ -6704,7 +6709,7 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_decoded_paged(
     uint16_t* out, int tokens, int start_pos, int num_heads, int head_dim,
     int topk, float scale, int sparse, const int64_t* live_counts,
     hipStream_t stream) {
-  if (tokens <= 0 || start_pos < 0 || num_heads != 16 || head_dim != 256 ||
+  if (tokens <= 0 || start_pos < 0 || num_heads <= 0 || num_heads % 16 != 0 || head_dim != 256 ||
       topk < 0 || topk > NEMO_MAX_KEYS || q == nullptr || decoded == nullptr ||
       out == nullptr || live_counts == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
@@ -6715,7 +6720,7 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_decoded_paged(
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (sparse) {
-    const dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+    const dim3 grid(static_cast<unsigned>(tokens), num_heads / 16, 1);
     const dim3 block(256, 1, 1);
     hipLaunchKernelGGL((nemochonk_mqa_wmma_sparse_bc128_kernel<true>),
                        grid, block, 0, stream, q, nullptr, nullptr, nullptr,
@@ -6723,7 +6728,7 @@ extern "C" int hipengine_nemochonk_mqa_wmma_attention_decoded_paged(
                        live_counts, 0, 0, decoded);
     return static_cast<int>(hipGetLastError());
   }
-  const dim3 grid(static_cast<unsigned>(tokens), 1, 1);
+  const dim3 grid(static_cast<unsigned>(tokens), num_heads / 16, 1);
   const dim3 block(128, 1, 1);
   hipLaunchKernelGGL((nemochonk_mqa_wmma_attention_fp8_paged_kernel<true>),
                      grid, block, 0, stream, q, nullptr, nullptr, nullptr,
