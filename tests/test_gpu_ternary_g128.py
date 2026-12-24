@@ -81,7 +81,7 @@ def test_stage(block, k, rotated):
 
 @pytest.mark.parametrize("kind,n,k,block", [
     (T3_2, 300, 1536, 512), (T3_2, 129, 7168, 1024), (U9_2, 300, 1536, 512), (U9_2, 129, 7168, 1024),
-    (U27_1, 130, 5632, 512), (U27_1, 5, 2560, 512)])
+    (T3_2, 5, 2560, 512), (U9_2, 33, 2560, 512), (U27_1, 130, 5632, 512), (U27_1, 5, 2560, 512)])
 def test_product(kind, n, k, block):
     rng = np.random.default_rng(n + k)
     raw, dense = matrices(rng, kind, 3, n, k)

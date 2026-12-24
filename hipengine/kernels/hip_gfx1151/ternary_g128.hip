@@ -288,6 +288,65 @@ __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __r
   store(out, size_t(job) * n + row, acc, mode, clamp);
 }
 
+// The same for formats with few bytes per weight, where unpacking limits the rate. A lane takes a whole
+// 128-weight group and a wave shares R rows, so that R * k / 128 groups leave no lane idle.
+template <typename F, int R>
+__global__ void grouped_product_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                       const float* __restrict__ row_scale, const int32_t* __restrict__ ids,
+                                       const int32_t* __restrict__ map, const float* __restrict__ job_weight,
+                                       void* __restrict__ out, int n, int k, int jobs_per_x, int mode, float clamp) {
+  const int job = blockIdx.y, id = !ids ? 0 : map ? map[ids[job]] : ids[job];
+  if (id < 0) return;
+  const uint8_t* act = x + staged_bytes(k) * (job / jobs_per_x);
+  const uint32_t* q = reinterpret_cast<const uint32_t*>(act);
+  const float* xs = reinterpret_cast<const float*>(act + k);
+  const int32_t* sums = reinterpret_cast<const int32_t*>(act + k + k / kSub * 4);
+  const size_t row_bytes = size_t(k / (kSub * F::kGroup)) * F::kBytes;
+  const int groups = k / kSub, lane = threadIdx.x & 31;
+  const int row0 = (blockIdx.x * (kThreads / 32) + threadIdx.x / 32) * R;
+  float acc[R] = {};
+  for (int slot = lane; slot < R * groups; slot += 32) {
+    const int r = slot / groups, group = slot - r * groups, s = group % F::kGroup;
+    if (row0 + r >= n) break;
+    const uint8_t* b = w + (size_t(id) * n + row0 + r) * row_bytes + group / F::kGroup * F::kBytes;
+    GroupTrits g[F::kParts];
+#pragma unroll
+    for (int part = 0; part < F::kParts; ++part) g[part].load(F::trits(b, s, part), F::heads(b, s, part));
+    int dot = 0;
+    auto add_chunk = [&](auto index) {
+      constexpr int c = decltype(index)::value;
+      Trits t[F::kParts];
+#pragma unroll
+      for (int part = 0; part < F::kParts; ++part) t[part] = g[part].template chunk<c>();
+      uint32_t d[8] = {};
+      F::unpack(t, c, d);
+      dot -= F::kOffset * sums[group * 4 + c];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        dot = __builtin_amdgcn_sudot4(false, d[i], true, q[group * 32 + c * 8 + i], dot, false);
+      }
+    };
+    add_chunk(Int<0>());
+    add_chunk(Int<1>());
+    add_chunk(Int<2>());
+    add_chunk(Int<3>());
+    const float y = F::scale(b, s) * xs[group] * float(dot);
+#pragma unroll
+    for (int i = 0; i < R; ++i) acc[i] += i == r ? y : 0.f;  // constant indices keep acc in registers
+  }
+  __shared__ float part[R][kThreads];
+#pragma unroll
+  for (int i = 0; i < R; ++i) part[i][threadIdx.x] = acc[i];
+  __syncthreads();
+  const int row = row0 + lane;
+  if (lane >= R || row >= n) return;
+  float y = 0;
+  for (int i = 0; i < 32; ++i) y += part[lane][threadIdx.x - lane + i];
+  if (row_scale) y *= row_scale[size_t(id) * n + row];
+  if (job_weight) y *= job_weight[job];
+  store(out, size_t(job) * n + row, y, mode, clamp);
+}
+
 // Rows of a panel tile: a run of `count` rows of one matrix. Without tables the rows are 0..rows-1 of matrix 0.
 struct Tiles {
   const int32_t *expert, *start, *count, *total;  // total: number of tiles
@@ -492,11 +551,16 @@ template <typename F>
 void launch(const void* x, const void* w, const void* row_scale, const void* ids, const void* map,
             const void* job_weight, void* out, int n, int k, int jobs, int jobs_per_x, int mode, float clamp,
             hipStream_t stream) {
-  const dim3 grid_size((n + kThreads / 32 - 1) / (kThreads / 32), jobs);
-  product_kernel<F><<<grid_size, kThreads, 0, stream>>>(
-      static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale),
-      static_cast<const int32_t*>(ids), static_cast<const int32_t*>(map), static_cast<const float*>(job_weight), out,
-      n, k, jobs_per_x, mode, clamp);
+  const auto run = [&](auto kernel, int rows_per_wave) {
+    const int rows = kThreads / 32 * rows_per_wave;
+    kernel<<<dim3((n + rows - 1) / rows, jobs), kThreads, 0, stream>>>(
+        static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale),
+        static_cast<const int32_t*>(ids), static_cast<const int32_t*>(map), static_cast<const float*>(job_weight), out,
+        n, k, jobs_per_x, mode, clamp);
+  };
+  if constexpr (F::kParts == 3) run(product_kernel<F>, 1);
+  else if (k / kSub % 8) run(grouped_product_kernel<F, 8>, 8);
+  else run(grouped_product_kernel<F, 4>, 4);
 }
 
 template <typename Launch>
