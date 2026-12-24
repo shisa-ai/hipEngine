@@ -4,7 +4,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E and F are complete. The reviewer approved E's [second round](#what-the-review-of-e-found); F has not been reviewed yet. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E and F are complete. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. It recommends H next, with J beside it, ahead of G. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
@@ -12,12 +12,12 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | --- | --- | --- | --- |
 | **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
 | **F. Decode grouping** | [Complete](#what-f-changed) | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
-| **G. Speculative recovery** | F's trace shows recovery is the next cost, or a recovery defect appears | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
-| **H. Resident state** | F's trace shows slot hand-over is the next cost | Two named operations replace 15 direct checks of deferred state | A new execution path cannot forget to collect deferred writes |
+| **G. Speculative recovery** | H is done, or a recovery defect appears | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
+| **H. Resident state** | Next, as the review of F recommends | A list of what outlives the step that wrote it, and who may overwrite it | A new execution path cannot forget to collect deferred writes, or overwrite state another cycle still reads |
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
-| **J. Shared-state survey** | Now, beside F | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
+| **J. Shared-state survey** | Now, beside H | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
 
-I is an investigation, not a planned rewrite. Take G or H after F, not both at once.
+I is an investigation, not a planned rewrite. Do not run G and H at once.
 
 Rules for all of them:
 
@@ -154,6 +154,25 @@ The last one was found by the step 3 profile and matters most. All slots wrote t
 
 One option is left for a decision, not started: put the plain rows in the MTP pair's verify pass. Going from a pair to four MTP rows adds 8 target rows and 113 ms, so two plain rows should add about 30 ms where their own step takes 105 ms. That is a projection from step times, not a measurement.
 
+#### What the review of F found
+
+| Finding | Fix | Reach |
+| --- | --- | --- |
+| A cycle that also carried plain rows was not held to the width limit | `e9f666edb` | No current runner: Qwen4Exp's shared cycle has a limit equal to its capacity, and the dense adapter refuses mixed groups |
+| A row that had stopped drafting was still planned to draft where the provider would accept it | `c46cd0209` | Qwen4Exp with `HIPENGINE_QWEN4_EXP_SHARED_MTP_TARGET=1`, off by default. On Qwen4-35B the plan claimed 4 drafts for such a row in 24 of 25 cycles; the runner made none, so the text was right |
+| The live test of accepted drafts did not prove that the rows ran together | `e29ce9cf2` | It now records the groups the engine runs, and fails if requests run one at a time |
+
+Both planner defects were there before F. The random comparison missed the first because its width rule skipped cycles with plain rows, and the second because its stopped rows were always refused by the provider too. The table now checks every rule on every tick.
+
+Correct text does not show that speculation worked. Any test of a speculative path should also check what was drafted, what was accepted and which rows ran together.
+
+Measuring MTP at two to four requests afterwards led to two more changes:
+
+- **A crash, `c218fddbf`.** A long prompt in a group grows the shared slots, whose pages are then out of order. The decode graph reported that case under a name the execution manifest refused, so later pairs of short greedy requests failed with HTTP 500. v0.11.0 does the same. The unit test had stubbed the manifest.
+- **Automatic groups.** Default requests on Qwen3.8-27B now draft in groups of up to four on gfx1151, 1.12 to 1.35 times as fast ([measurement](../../../benchmarks/experiments/2026-12-25-automatic-mtp-width-2-4-4yznqoq4rezD.md)).
+
+**Older MTP figures.** `scripts/gguf_mtp_c1c8_server_bench.py` sends the same prompt in every row. All rows then have the same hidden state, so its figures were not lowered by the shared hidden row, and it could not have found that defect. Sweeps over different prompts before `bb81d71bd` were affected. Check which kind a figure is before reusing it or the decision it supports.
+
 ### G. One recovery decision after a failed cycle
 
 `speculative_failure.py:CycleFailure` already answers whether requests may continue. Three adapters still wrap it in their own policy (`recover_cycle_failure` in the dense, mixture-of-experts and PARO MTP adapters). They differ in whether they report an unfinished undo, record a reason, or disable the row. Start by checking whether the mixture-of-experts adapter, which reports no unfinished undo, can leave one.
@@ -176,7 +195,20 @@ DFlash2 takes requests automatically when it is idle, so server load can change 
 
 `8221e5ce7` made `PackedSlots` the only record of what the slots hold. Callers must still remember to ask it. In `runtime/qwen35_gguf_runner.py`, 15 checks read `_packed_slots.deferred` directly before working. Six flush or fail, which `_flush_packed_decode_before` already does. Nine refuse to continue.
 
-Steps: replace them with two operations, "take over the slots" and "require my own rows"; make the slot buffers reachable only through them; then follow one retained prefix through restore, copy-on-write, slot reuse and graph invalidation. Do not add an unconditional synchronization. Check addresses, writable ranges and frees, not just output. Compare PARO before sharing anything beyond the rule.
+The defects found in B, E and F have one shape: a result was still needed after the storage that held it had been handed on. Start by listing, for each kind of state, who writes it, who still reads it and what may overwrite it in between:
+
+| State | Question |
+| --- | --- |
+| Layer scratch | Can it go as soon as the operation returns? |
+| Last hidden row, draft conditioning | Does a later cycle read it, and can another request overwrite it first? |
+| Verifier logits | Who retires the views already handed out? |
+| Packed recurrent state | Which copy is authoritative? |
+| Captured graphs | Which addresses must stay valid, and does capturing one graph close another? |
+| Checkpoints and prefixes | Which ranges are shared and must not change? |
+
+The graph row has a known case. Capturing a longer verify graph could grow a buffer and close the shorter one; `051272ac3` made the MTP adapter restore it. The adapter should not have to know that.
+
+Steps: replace the 15 checks with two operations, "take over the slots" and "require my own rows"; make the slot buffers reachable only through them; then follow one retained prefix through restore, copy-on-write, slot reuse and graph invalidation. Do not add an unconditional synchronization. Check addresses, writable ranges and frees, not just output. Compare PARO before sharing anything beyond the rule.
 
 Give the verifier's logits buffer the same treatment. E made a stale read fail (`runtime/verify_logits.py`), but each of four writers must remember to call `invalidate_verify_logits`: buffer growth, the packed LM head, the native cycle and packed graph replay. Two teardown paths do not call it and are safe only because they also drop the pointer. Make one owner hand out the buffer for writing and retire old views as it does. Test a view held across buffer replacement, a graph replay and session teardown.
 
