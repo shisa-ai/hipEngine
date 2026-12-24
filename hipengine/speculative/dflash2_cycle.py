@@ -20,11 +20,8 @@ import numpy as np
 
 from hipengine.core.dtype import DType
 from hipengine.core.memory import (
-    DeviceBuffer,
-    copy_device_to_host,
     copy_host_array_to_device,
     free,
-    host_array_ptr,
     malloc,
 )
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
@@ -61,22 +58,6 @@ class RawArgmaxControl:
     @property
     def finished(self) -> bool:
         return len(self.output_ids) >= self.max_new_tokens
-
-
-def _read_verify_logits(session, verified, row: int, runtime) -> np.ndarray:
-    """Read one target logits row of the block that was just verified."""
-    vocab = int(session.runner.vocab_size)
-    logits = np.empty(vocab, dtype=np.float32)
-    source = session._verify_logits_buf
-    if source is None:
-        raise RuntimeError("target verify published no logits")
-    copy_device_to_host(
-        host_array_ptr(logits), DeviceBuffer(int(source.ptr) + row * logits.nbytes, logits.nbytes),
-        logits.nbytes, runtime=runtime)
-    # The buffer is shared by every LM-head route, so prove it holds this block.
-    if logits[int(verified.token_ids[row])] != logits.max():
-        raise RuntimeError("target verify logits do not match the verified block")
-    return logits
 
 
 def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
@@ -283,7 +264,9 @@ def iter_dflash2_cycle(session, native, *, prompt_ids, max_new_tokens, runtime,
             def read_logits():
                 nonlocal logits_rows
                 logits_rows += 1
-                return _read_verify_logits(session, verified, k, runtime)
+                if verified.logits is None:
+                    raise RuntimeError("target verify published no logits")
+                return verified.logits.read(k, runtime=runtime)
 
             # Row k holds the target's decision after root + drafts[:k].
             k = 0

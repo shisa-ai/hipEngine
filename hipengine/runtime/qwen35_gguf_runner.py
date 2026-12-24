@@ -156,6 +156,7 @@ from hipengine.runtime.memory_admission import (
     price_memory_admission,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
+from hipengine.runtime.verify_logits import VerifiedLogits, invalidate_verify_logits
 from hipengine.kernels.hip_gfx1100.attention import (
     aotriton_attn_fwd_compact_varlen,
     aotriton_attn_fwd_v3_compact_varlen,
@@ -1563,6 +1564,9 @@ class Qwen35GGUFBlockVerifyResult:
     layer_output_hidden_device: dict[int, int] | None = None
     layer_boundary_hidden: dict[int, dict[str, np.ndarray]] | None = None
     lm_head_logits_f32: np.ndarray | None = None
+    # Device rows, readable until the session's next LM-head write. None when the
+    # route decided tokens without materializing logits.
+    logits: VerifiedLogits | None = field(default=None, repr=False, compare=False)
     linear_state_rows_captured: bool = False
     final_linear_state_committed: bool = False
     deferred_packed_state: object | None = None
@@ -13926,6 +13930,7 @@ class Qwen35GGUFResidentSession:
     _verify_block_rows_capacity = resident_state_field("block", "rows")
     _verify_hidden_seed_rows_populated = resident_state_field("block", "populated")
     _verify_logits_buf: object | None = field(default=None, init=False)
+    _verify_logits_writes: int = field(default=0, init=False)
     _verify_lm_block_values: object | None = field(default=None, init=False)
     _verify_lm_block_indices_i32: object | None = field(default=None, init=False)
     _verify_lm_out_indices_i32: object | None = field(default=None, init=False)
@@ -22289,6 +22294,7 @@ class Qwen35GGUFResidentSession:
                     "target_block_output_norm_hidden",
                     (time.perf_counter() - t_output0) * 1000 if stage_timings is not None else 0.0,
                 )
+            logits_materialized = False
             if advance_state_only:
                 # Accepted-prefix replay: target tokens already known from the
                 # first full-block pass and discarded here. Skip the per-row
@@ -22313,6 +22319,7 @@ class Qwen35GGUFResidentSession:
                     # The direct shortcut is c1-only; multirow heads need the
                     # BF16 mirror consumed by the rowtile/logits fallback.
                     direct_top1 = rows == 1 and _gguf_verify_lm_head_q6_top1_dp4a_enabled()
+                    logits_materialized = not direct_top1
                     sample_hidden_ptr = hidden_seed_buf.ptr if direct_top1 else final_scratch.norm.ptr
                     sample_dtype = GGUF_ACTIVATION_F32 if direct_top1 else GGUF_ACTIVATION_BF16
                     if _enqueue_only:
@@ -22477,6 +22484,10 @@ class Qwen35GGUFResidentSession:
             ),
             lm_head_logits_f32=(
                 None if lm_head_logits_host is None else np.ascontiguousarray(lm_head_logits_host, dtype=np.float32)
+            ),
+            logits=(
+                VerifiedLogits.of_latest_write(self, token_host)
+                if logits_materialized else None
             ),
             linear_state_rows_captured=bool(capture_linear_state_rows),
             final_linear_state_committed=not bool(defer_linear_state_commit),
@@ -29992,6 +30003,7 @@ class Qwen35GGUFResidentSession:
         synchronize = getattr(runtime, "device_synchronize", None)
         if callable(synchronize):
             synchronize()
+        invalidate_verify_logits(self)
         for buffer in (
             self._verify_lm_out_values,
             self._verify_lm_out_indices_i32,
@@ -30322,6 +30334,7 @@ class Qwen35GGUFResidentSession:
                 "non-dp4a verifier lm-head fallback expects BF16 hidden rows, "
                 f"got {activation_dtype!r}"
             )
+        invalidate_verify_logits(self)
         rowtile = self._verify_lm_head_rowtile_chunked(
             hidden_ptr, self._verify_logits_buf.ptr, rows, stream=stream, runtime=runtime
         )

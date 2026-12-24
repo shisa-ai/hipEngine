@@ -221,15 +221,15 @@ def _run_controlled(monkeypatch, request, accuracy):
     def verify(_session, tokens, **_):
         block[:] = tokens
         return NS(token_ids=[int(np.argmax(_logits(committed + block[: i + 1]))) for i in range(len(block))],
-                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None)
+                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None,
+                  logits=NS(read=read))
 
-    def read(_session, _verified, row, _runtime):
+    def read(row, *, runtime):
         reads.append(row)
         return _logits(committed + block[: row + 1])
 
     monkeypatch.setattr(cycle, "_propose", propose)
     monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", verify)
-    monkeypatch.setattr(cycle, "_read_verify_logits", read)
     control = TargetControl(request, (1, 2, 3), _Tokenizer())
     result = None
     for update in cycle.iter_dflash2_cycle(
@@ -295,20 +295,19 @@ def test_thinking_budget_reads_logits_only_when_a_processor_can_act(monkeypatch)
     assert CLOSE in result["output_ids"]
 
 
-def test_verify_logits_read_rejects_a_buffer_from_another_block(monkeypatch):
-    row = _logits([1])
+def test_a_sampled_cycle_refuses_a_block_without_logits(monkeypatch):
+    from hipengine.generation.qwen35_gguf_dflash2 import TargetControl
 
-    def copy(pointer, source, nbytes, runtime):
-        assert source.ptr == 1000 + 2 * row.nbytes
-        import ctypes
-        ctypes.memmove(pointer, row.ctypes.data, nbytes)
-
-    monkeypatch.setattr(cycle, "copy_device_to_host", copy)
-    session = NS(runner=NS(vocab_size=VOCAB), _verify_logits_buf=DeviceBuffer(1000, 8 * row.nbytes))
-    top = int(np.argmax(row))
-    assert np.array_equal(cycle._read_verify_logits(session, NS(token_ids=[0, 0, top]), 2, None), row)
-    with pytest.raises(RuntimeError, match="do not match"):
-        cycle._read_verify_logits(session, NS(token_ids=[0, 0, (top + 1) % VOCAB]), 2, None)
+    session, native, *_ = _case(monkeypatch, wrong_at=7)
+    session.prefill = lambda ids, **kw: NS(token_id=1, logits=_logits(list(ids)))
+    verify = cycle.verify_qwen35_gguf_native_b2_target
+    monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target",
+                        lambda *a, **k: NS(**vars(verify(*a, **k)), logits=None))
+    control = TargetControl(_request(temperature=0.8, seed=7), (1, 2, 3), _Tokenizer())
+    with pytest.raises(RuntimeError, match="published no logits"):
+        cycle.run_dflash2_cycle(
+            session, native, prompt_ids=(1, 2, 3), max_new_tokens=8,
+            runtime=NS(device_synchronize=lambda: None), candidate_budget=7, control=control)
 
 
 def _unloaded_provider(monkeypatch, *, drafter_hidden=16, **target):

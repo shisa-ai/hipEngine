@@ -50,8 +50,9 @@ class TargetControl:
     """One request's token selection and finish rule, shared with AR decoding.
 
     Every rule comes from ``qwen35_gguf_selection``, which AR decoding also calls,
-    so a draw here is the draw AR would make from the same logits. Greedy
-    requests read a logits row only when a processor can change that row's argmax.
+    so a draw here is the draw AR's host sampler would make from the same logits.
+    AR's GPU sampler uses its own random stream. Greedy requests read a logits row
+    only when a processor can change that row's argmax.
     """
 
     def __init__(self, request: GenerationRequest, prompt_ids, tokenizer) -> None:

@@ -2026,17 +2026,3 @@ eager visit bit for bit there too. On that host the graph is worth 1.41 to 1.46 
 ([bench](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-wave-attention-bench-fast-graph.json)). The model still holds one
 recorded graph: a session switch re-records it, and the lockstep path that serves several streams
 at once does not use it. Remove the flag when no profile selects an eager resident decode.
-
-### R0538 — Verifier-published logits for DFlash2 sampling
-
-Owner: `hipengine/speculative/dflash2_cycle.py`.
-
-Scope: `_read_verify_logits` reads the session's shared `_verify_logits_buf` and checks only that
-its argmax matches the verified token. Two distributions can share an argmax, so this does not
-prove that the row belongs to the block. No stale read has been observed: nothing runs between the
-verify pass and the read.
-
-Done when: the verify result carries a logits view that is valid only for its own block, and the
-cycle no longer names the session's buffer.
-**Clearing action:** publish the view from `verify_qwen35_gguf_native_b2_target`, then compare
-sampled tokens with autoregressive decoding at the same seed on GPU.
