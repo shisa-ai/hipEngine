@@ -127,3 +127,28 @@ def test_public_generation_uses_the_device_route(model, monkeypatch):
         assert gen.execution_profile == "production" and not gen.execution_profile_fell_back_to_strict
         assert gen.weights._g128_gemm is not None and gen.weights._decode_dot4
         assert gen.tokenize("ab1") == (1, 2, 28)
+
+
+def test_streamed_text_matches_the_complete_answer(model):
+    from hipengine import LLM, SamplingParams
+
+    with closing(LLM(str(model), max_sequence_length=256)) as llm:
+        prompt = "hello world, this is a stream. "
+        for extra in ({}, {"stop": True}):
+            params = SamplingParams(max_tokens=24, temperature=0, ignore_eos=True)
+            whole, = llm.generate_detailed(prompt, params)
+            if extra:  # End on two consecutive tokens of the free-running answer.
+                params = SamplingParams(max_tokens=24, temperature=0, ignore_eos=True,
+                                        stop_token_sequences=(tuple(whole.generated_token_ids[9:11]),))
+                whole, = llm.generate_detailed(prompt, params)
+                assert whole.finish_details.reason == "stop"
+            chunks = list(llm.stream_detailed(prompt, params))
+            assert "".join(c.text for c in chunks) == whole.text
+            assert chunks[-1].generated_token_ids == whole.generated_token_ids
+            assert chunks[-1].finish_details == whole.finish_details
+            assert len(chunks) > len(whole.generated_token_ids) // 2  # Not one block at the end.
+        # An abandoned stream releases its session, so the next request runs.
+        stream = llm.stream_detailed(prompt, params)
+        next(stream)
+        stream.close()
+        assert llm.generate_detailed(prompt, params)[0].text == whole.text

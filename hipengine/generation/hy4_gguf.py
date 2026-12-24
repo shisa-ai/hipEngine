@@ -1,7 +1,7 @@
 """Native Hy4 Flash text generation with file-backed Engram lookups."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
@@ -14,7 +14,9 @@ from hipengine.chat.hy4 import (
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
-from hipengine.generation.registry import FinishDetails, GenerationOutput, TokenLogprob, register_text_generator
+from hipengine.generation.registry import (
+    FinishDetails, GenerationOutput, GenerationStreamChunk, TokenLogprob, register_text_generator,
+)
 from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
@@ -75,6 +77,8 @@ class Hy4ForcingRunner:
 
 
 class Hy4GGUFGenerator:
+    supports_stream_many = False
+    supports_stream_logprobs = False
     server_plain_ar_max_active_requests = 1
 
     def __init__(self, *, model_path, weight_index, backend, max_sequence_length=None):
@@ -268,6 +272,46 @@ class Hy4GGUFGenerator:
         with self._lock:
             return [self._row(request, i) for i in range(len(request.prompts))]
 
+    def stream(self, request):
+        for chunk in self.stream_detailed(request):
+            yield chunk.text
+
+    def stream_detailed(self, request):
+        """Yield text as tokens are chosen. The last chunk carries the finish and every token ID."""
+        self.validate_request(request)
+        if len(request.prompts) != 1:
+            raise ValueError("Hy4 streaming requires exactly one prompt")
+        if request.eos_token_id is None:
+            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
+        with self._lock:
+            yield from self._stream_row(request)
+
+    def _stream_row(self, request, media=None):
+        prefixes = {stop[:n] for stop in request.stop_token_sequences for n in range(1, len(stop))}
+        longest = max(map(len, prefixes), default=0)
+        # Text that may still turn out to belong to a stop sequence waits.
+        waiting, sent = [], []
+        with closing(self._iterate_row(request, 0, media)) as steps:
+            while True:
+                try:
+                    waiting.append(next(steps))
+                except StopIteration as done:
+                    output = done.value
+                    break
+                tokens = tuple(token for token, _ in waiting)
+                hold = next((n for n in range(min(len(tokens), longest), 0, -1) if tokens[-n:] in prefixes), 0)
+                ready = len(waiting) - hold
+                text = "".join(piece for _, piece in waiting[:ready])
+                del waiting[:ready]
+                if text:
+                    sent.append(text)
+                    yield GenerationStreamChunk(text=text)
+        sent = "".join(sent)
+        if not output.text.startswith(sent):
+            raise RuntimeError("Hy4 streamed text disagrees with the complete decoding")
+        yield GenerationStreamChunk(text=output.text[len(sent):], finish_details=output.finish_details,
+                                    telemetry=output.telemetry, generated_token_ids=output.generated_token_ids)
+
     def _prefill(self, session, ids, *, check):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
         if chunk_rows == 1:
@@ -282,6 +326,15 @@ class Hy4GGUFGenerator:
         return logits
 
     def _row(self, request, row, media=None):
+        steps = self._iterate_row(request, row, media)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    def _iterate_row(self, request, row, media=None):
+        """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
             raise ValueError("Hy4 needs a nonempty prompt with valid token IDs")
@@ -320,7 +373,8 @@ class Hy4GGUFGenerator:
                     if not np.isfinite(scores[token]):
                         raise ValueError("Hy4 selected a token outside the output grammar")
                     grammar.accept_token(token)
-                state.observe_selected_token_text(incremental.feed((token,)), remaining_tokens=request.max_tokens - i - 1,
+                piece = incremental.feed((token,))
+                state.observe_selected_token_text(piece, remaining_tokens=request.max_tokens - i - 1,
                                                   encode_text=self.tokenize)
                 generated = state.generated_tokens
                 if request.logprobs:
@@ -349,6 +403,7 @@ class Hy4GGUFGenerator:
                             break
                     if suppressed:
                         break
+                yield token, piece
                 if i + 1 < request.max_tokens:
                     logits = session.step(token)
         finally:
