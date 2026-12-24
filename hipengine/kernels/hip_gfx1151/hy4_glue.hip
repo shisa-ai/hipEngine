@@ -640,6 +640,17 @@ extern "C" __global__ void hy4_embed_q8_0_f32(const unsigned char* __restrict__ 
   }
 }
 
+// x[t, h, :] = table[token[t]] for a BF16 table.
+extern "C" __global__ void hy4_embed_bf16_f32(const unsigned short* __restrict__ table, const int* __restrict__ tokens,
+                                              float* __restrict__ x, int hc, int hidden) {
+  const int t = blockIdx.x;
+  const unsigned short* row = table + (int64_t)tokens[t] * hidden;
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float value = __uint_as_float((unsigned)row[i] << 16);
+    for (int h = 0; h < hc; ++h) x[(t * (int64_t)hc + h) * hidden + i] = value;
+  }
+}
+
 extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float* __restrict__ b,
                                        float* __restrict__ out, int64_t count) {
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -796,6 +807,12 @@ extern "C" int hipengine_hy4_embed_q8_0_f32(const unsigned char* table, const in
                                             int hc, int hidden, hipStream_t stream) {
   if (count <= 0 || hc <= 0 || hidden <= 0 || hidden % 32) return static_cast<int>(hipErrorInvalidValue);
   HY4_LAUNCH_1D(hy4_embed_q8_0_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
+}
+
+extern "C" int hipengine_hy4_embed_bf16_f32(const unsigned short* table, const int* tokens, float* x, int count,
+                                            int hc, int hidden, hipStream_t stream) {
+  if (count <= 0 || hc <= 0 || hidden <= 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_embed_bf16_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
 }
 
 extern "C" int hipengine_hy4_add_f32(const float* a, const float* b, float* out, int64_t count,

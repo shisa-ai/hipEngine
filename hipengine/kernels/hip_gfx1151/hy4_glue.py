@@ -193,6 +193,12 @@ def hy4_embed_q8_0(table, tokens, x, count, hc, hidden, *, stream=0, library=Non
             (table, tokens, x, count, hc, hidden), runtime)
 
 
+def hy4_embed_bf16(table, tokens, x, count, hc, hidden, *, stream=0, library=None, runtime=None):
+    """x[t, h] = table[tokens[t]] for every stream h, from a BF16 table."""
+    _launch(_fn(library, 'hipengine_hy4_embed_bf16_f32', (_V, _V, _V, _I, _I, _I)),
+            (table, tokens, x, count, hc, hidden), runtime)
+
+
 def hy4_add(a, b, out, count, *, stream=0, library=None, runtime=None):
     """out = a + b."""
     _launch(_fn(library, 'hipengine_hy4_add_f32', (_V, _V, _V, _I64)), (a, b, out, count), runtime)

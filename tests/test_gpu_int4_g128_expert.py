@@ -1,0 +1,148 @@
+"""INT4 group-128 expert kernels against float64."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from hipengine.quant.int4_g128 import dequantize_expert, pack_expert, quantize_nibbles
+from hipengine.runtime.hy4_expert_plan import expert_tile_plan
+from tests._rocm_guard import hip_runtime_available
+from tests.test_gpu_hy4_expert_i8 import _alloc, _download, _upload
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+GUARD = np.float32(-97013.5)
+
+
+def experts(rng, e, n, k):
+    q = rng.integers(-8, 8, (e, n, k))
+    q[:, :, ::k - 1] = -8  # The value without a positive counterpart.
+    scale = (rng.uniform(1e-3, 3e-2, (e, n, k // 128)).astype("f4").view("u4") >> 16).astype("<u2")
+    raw = np.stack([pack_expert(quantize_nibbles(a), s) for a, s in zip(q, scale)])
+    return raw, np.stack([dequantize_expert(r, n, k) for r in raw]).astype("f8")
+
+
+def silu_product(g, u, limit):
+    g = np.minimum(g, limit)
+    return g / (1 + np.exp(-g)) * np.clip(u, -limit, limit)
+
+
+def rel_l2(y, ref):
+    assert np.isfinite(y).all()
+    return np.linalg.norm(y.astype("f8") - ref) / np.linalg.norm(ref)
+
+
+class Device:
+    def __enter__(self):
+        from hipengine.core.hip import get_hip_runtime
+        from hipengine.kernels.hip_gfx1151.int4_g128_expert import build_int4_g128_expert
+
+        self.rt, self.owned = get_hip_runtime(), []
+        self.opts = dict(runtime=self.rt, library=build_int4_g128_expert())
+        return self
+
+    def __exit__(self, *_):
+        from hipengine.core.memory import free
+
+        for a in reversed(self.owned):
+            free(a, runtime=self.rt)
+
+    def up(self, a):
+        return _upload(a, self.rt, self.owned)
+
+    def alloc(self, shape, dtype):
+        return _alloc(shape, dtype, self.rt, self.owned)
+
+    def output(self, rows, n):
+        return self.up(np.full((rows + 2, n), GUARD, np.float32))
+
+    def read(self, p, rows, n):
+        self.rt.stream_synchronize(0)
+        y = _download(p, (rows + 2, n), np.float32, self.rt)
+        assert (y[[0, -1]] == GUARD).all()
+        return y[1:-1]
+
+
+# Single rows, one tile +-1, paired tiles +-1, a full chunk, and 4,096 routes.
+@pytest.mark.parametrize("live", [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 512, 4096])
+def test_grouped_projections(live):
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_gate_up, int4_g128_gemm, int4_g128_stage
+
+    rng = np.random.default_rng(live)
+    n, k, e, limit = 39, 1536 if live == 512 else 512, 3, 2.0
+    gate_raw, gate = experts(rng, e, n, k)
+    up_raw, up = experts(rng, e, n, k)
+    ids = rng.integers(0, e, (live, 1))
+    plan = expert_tile_plan(ids)
+    rows, tiles, valid = plan["rows"], plan["tiles"], plan["rowmask"].astype(bool)
+    x = rng.standard_normal((live, k), dtype=np.float32)
+    x[2::5] *= 1e-20
+    x[3::7] = 0
+    # Outliers stress the shared scale. Only the linear output is checked on them:
+    # near the clamp, SwiGLU multiplies a relative error by its large partner.
+    spiky = x.copy()
+    spiky[1::4, ::17] *= 300
+    ref_s = np.stack([gate[i] @ v.astype("f8") for i, v in zip(ids[:, 0], spiky)])
+    ref_g = np.stack([gate[i] @ v.astype("f8") for i, v in zip(ids[:, 0], x)])
+    ref_u = np.stack([up[i] @ v.astype("f8") for i, v in zip(ids[:, 0], x)])
+    with Device() as d:
+        xp, sp, gp, upp = d.up(x), d.up(spiky), d.up(gate_raw), d.up(up_raw)
+        src, mask, te, tr, tc, route = (d.up(plan[f]) for f in (
+            "row_src", "rowmask", "tile_expert", "tile_row0", "tile_cnt", "row_route"))
+        parts, scale = d.alloc((rows, k), np.float16), d.alloc((rows, k // 256), np.float32)
+        out = d.output(live, n)
+        for source, ref in ((sp, ref_s), (xp, ref_g)):
+            int4_g128_stage(source, src, mask, parts, scale, rows, k, **d.opts)
+            int4_g128_gemm(parts, scale, gp, te, tr, tc, route, out + n * 4, rows, n, k, tiles, **d.opts)
+            assert rel_l2(d.read(out, live, n), ref) <= 2e-3
+        fused = d.output(rows, n)
+        int4_g128_gate_up(parts, scale, gp, upp, te, tr, tc, fused + n * 4, rows, n, k, tiles, limit, **d.opts)
+        y = d.read(fused, rows, n)
+        assert (y[~valid] == GUARD).all()
+        ref = silu_product(ref_g, ref_u, limit)[plan["row_route"][valid]]
+        assert rel_l2(y[valid], ref) <= 2e-3
+
+
+@pytest.mark.parametrize("rows,routes", [(1, 1), (1, 16), (7, 7), (16, 16), (33, 33), (5, 80), (31, 496), (4096, 4096)])
+@pytest.mark.parametrize("dot4", [False, True])
+def test_selected_projections(rows, routes, dot4):
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_selected
+
+    rng = np.random.default_rng(rows * 100 + routes)
+    n, k, e, limit = 39, 512 if rows > 100 else 1536, 5, 2.0
+    gate_raw, gate = experts(rng, e, n, k)
+    up_raw, up = experts(rng, e, n, k)
+    ids = rng.integers(0, e, routes)
+    x = rng.standard_normal((rows, k), dtype=np.float32)
+    x[1::3, 32:64] = 0
+    x[::2, ::31] *= 40
+    exact = x.astype("f8")
+    if dot4:  # The declared activation quantization, applied to the reference.
+        blocks = x.reshape(-1, 32)
+        step = np.abs(blocks).max(1, keepdims=True) / np.float32(127)
+        inv = np.divide(np.float32(1), step, out=np.zeros_like(step), where=step > 0)
+        exact = (np.rint(blocks * inv).astype("f8") * step.astype("f8")).reshape(rows, k)
+    src = np.repeat(np.arange(rows), routes // rows)
+    ref_g = np.stack([gate[i] @ exact[r] for i, r in zip(ids, src)])
+    ref_u = np.stack([up[i] @ exact[r] for i, r in zip(ids, src)])
+    with Device() as d:
+        xp, gp, upp, ip = d.up(x), d.up(gate_raw), d.up(up_raw), d.up(ids.astype(np.int64))
+        scratch = d.alloc((rows * k * 9 // 8,), np.uint8) if dot4 else 0
+        out = d.output(routes, n)
+        int4_g128_selected(xp, ip, gp, out + n * 4, rows, routes, e, k, n, scratch=scratch, **d.opts)
+        assert rel_l2(d.read(out, routes, n), ref_g) <= 1e-5
+        int4_g128_selected(xp, ip, gp, out + n * 4, rows, routes, e, k, n, scratch=scratch, up=upp, limit=limit, **d.opts)
+        assert rel_l2(d.read(out, routes, n), silu_product(ref_g, ref_u, limit)) <= 1e-5
+
+
+def test_invalid_geometry_is_rejected_before_launch():
+    from hipengine.core.hip import HipError
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_gemm, int4_g128_selected, int4_g128_stage
+
+    with Device() as d:
+        p = d.alloc((64,), np.float32)
+        with pytest.raises(HipError):
+            int4_g128_stage(p, 0, p, p, p, 16, 128, **d.opts)
+        with pytest.raises(HipError):
+            int4_g128_gemm(p, p, p, p, p, p, 0, p, 8, 32, 256, 1, **d.opts)
+        with pytest.raises(HipError):
+            int4_g128_selected(p, p, p, p, 3, 16, 4, 512, 32, **d.opts)

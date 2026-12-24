@@ -367,6 +367,24 @@ def test_embedding_gather_matches_dequantize():
     _release(runtime, raw_ptr, ids_ptr, x_ptr)
 
 
+def test_bf16_embedding_gather_is_exact():
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_embed_bf16
+
+    runtime = get_hip_runtime()
+    vocab, hidden, hc = 19, 200, 4  # Hidden is neither a power of two nor a workgroup multiple.
+    table = _rng().standard_normal((vocab, hidden)).astype("<f4").view("<u4") >> 16
+    token_ids = np.array([3, 0, 18, 7, 3], dtype=np.int32)
+    x = np.full((len(token_ids), hc, hidden), np.nan, np.float32)
+    raw_ptr, _ = _upload(table.astype("<u2"), runtime)
+    ids_ptr, _ = _upload(token_ids, runtime)
+    x_ptr, _ = _upload(x, runtime)
+    hy4_embed_bf16(raw_ptr, ids_ptr, x_ptr, len(token_ids), hc, hidden, runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    np.testing.assert_array_equal(actual.view("u4"), np.repeat((table << 16)[token_ids][:, None], hc, axis=1))
+    _release(runtime, raw_ptr, ids_ptr, x_ptr)
+
+
 # -------------------------------------------------------------- softmax
 
 def _softmax_reference(scores, sinks, positions, window, rows, scale):

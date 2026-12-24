@@ -2475,6 +2475,21 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         if replace or not is_registered(key):
             register(key, launcher, replace=replace)
 
+    # Hy4.1 Flash routed experts: INT4 group-128 codes with BF16 scales.
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
+        int4_g128_gate_up, int4_g128_gemm, int4_g128_selected,
+    )
+
+    for layer, variant, launcher in (
+        ("linear", "selected_gemv_f32_f32_out", int4_g128_selected),
+        ("linear", "selected_dot4_decode_f32", int4_g128_selected),
+        ("linear", "grouped_fp16_wmma_prefill_f32", int4_g128_gemm),
+        ("moe_gate_up", "grouped_fp16_wmma_swiglu_f32", int4_g128_gate_up),
+    ):
+        key = KernelKey(_capability("BACKEND"), layer, "int4_g128", variant)
+        if replace or not is_registered(key):
+            register(key, launcher, replace=replace)
+
     from hipengine.kernels.hip_gfx1151.attention.hy4_value import (
         full_scores, full_strided_value, half_scores, half_values, wmma_scores,
     )
