@@ -114,6 +114,7 @@ class Hy4DeviceConstants:
     def __init__(self, weights, cfg):
         names = [f"blk.{i}.{suffix}" for i in range(cfg.layers) for suffix in _LAYER_CONSTANTS]
         names += list(_ROOT_CONSTANTS)
+        names += [name for name in weights._host if name.startswith("dfly.")]
         plan, total = {}, 0
         for name in names:
             array = weights._host.get(name)
@@ -164,6 +165,11 @@ def device_constants(weights, cfg) -> Hy4DeviceConstants:
 class Hy4DeviceSession:
     """One request's Hy4 forward with every activation resident on the device."""
 
+    # Extra ring rows kept past the sliding window, for positions that may be rolled back.
+    _ring_slack = 0
+    # Advances the sparse indexer; a pass that may be rolled back records its slots later.
+    _pool_launch = staticmethod(hy4_indexer_pool)
+
     def __init__(self, cfg, weights, engram, capacity: int, *, prompt_length: int | None = None,
                  rows: int = HY4_PREFILL_ROWS):
         """Same argument order as ``Hy4Session``; `rows` is the largest prefill chunk."""
@@ -206,7 +212,8 @@ class Hy4DeviceSession:
         self._engram_width = c.engram.columns * c.engram.width
         # A chunk writes all its keys before attention. Preserve the previous
         # window for its first query even after the last key has been written.
-        ring = min(self.capacity, c.window + rows - 1) if self._prompt_length > c.window else min(c.window, self.capacity)
+        slack = max(rows - 1 if self._prompt_length > c.window else 0, self._ring_slack)
+        ring = min(self.capacity, c.window + slack)
         self._key_rows = [ring if sliding else self.capacity for sliding in c.sliding]
         float_bytes = {
             "x": rows * hc * hidden, "y": rows * hidden, "post": rows * hc,
@@ -304,6 +311,7 @@ class Hy4DeviceSession:
                 # width needs its own buffer (key and value projections alternate)
                 "head_cm_k": hmax * 4, "head_cm_v": hmax * 4,
             })
+        self._plan_buffers(float_bytes, other_bytes)
         plan, total = [], 0
         for group, item_size in ((float_bytes, 4), (other_bytes, 1)):
             for name, size in group.items():
@@ -320,6 +328,20 @@ class Hy4DeviceSession:
         self._upload_tables("cos_dense", "sin_dense", c.rope_base)
         self._upload_tables("cos_sliding", "sin_sliding", c.swa_rope_base)
         self._indexed = [i for i, is_indexed in enumerate(c.indexed) if is_indexed]
+
+    def _plan_buffers(self, float_counts, byte_counts):
+        """Let a subclass add buffers to the session arena."""
+
+    def _decodes(self, count, pos0):
+        """Whether these rows use the decode kernels, with routes staying on the device."""
+        return count == 1 and pos0 >= self._prompt_length
+
+    def _indexer_rows(self, i):
+        """Buffers for this chunk's compressor values and gates of layer ``i``."""
+        return self._buf["idx_v"], self._buf["idx_g"]
+
+    def _selected_history(self, i, count, pos0):
+        """Called after layer ``i`` selected its sparse history for ``count`` rows."""
 
     def _upload_tables(self, cos_name, sin_name, base):
         cos, sin = rope_tables(base, self.cfg.rope, self.capacity)
@@ -575,7 +597,7 @@ class Hy4DeviceSession:
                 self._gate(i, "attn", count, pending)
                 self._attention(i, count, pos0)
                 self._gate(i, "ffn", count, (buf["attn_out"], self._c(i, "post_attention_norm.weight")))
-                self._feedforward(i, count, decode=count == 1 and pos0 >= self._prompt_length)
+                self._feedforward(i, count, decode=self._decodes(count, pos0))
                 pending = (buf["ffn_out"], self._c(i, "post_ffw_norm.weight"))
             if check is not None:
                 check()
@@ -607,16 +629,19 @@ class Hy4DeviceSession:
 
     def _output(self, count, pending):
         """Output gate of the last token (after its final residual), then the vocabulary projection."""
+        logits, = self._output_rows(count - 1, 1, pending)
+        return logits
+
+    def _output_rows(self, first, rows, pending):
         c, buf, runtime = self.cfg, self._buf, self.runtime
-        last = count - 1
-        hy4_hc_gate(buf["x"] + last * c.hc * c.hidden * 4, pending[0] + last * c.hidden * 4,
-                    buf["post"] + last * c.hc * 4, pending[1], self._c(None, "output_hc_fn.weight"),
+        hy4_hc_gate(buf["x"] + first * c.hc * c.hidden * 4, pending[0] + first * c.hidden * 4,
+                    buf["post"] + first * c.hc * 4, pending[1], self._c(None, "output_hc_fn.weight"),
                     self._c(None, "output_hc_scale.weight"), self._c(None, "output_hc_base.weight"),
-                    self._c(None, "output_norm.weight"), buf["y"], buf["post"], 1, c.hidden, c.hc, 1, c.eps,
+                    self._c(None, "output_norm.weight"), buf["y"], buf["post"], rows, c.hidden, c.hc, 1, c.eps,
                     c.hc_eps, 0., runtime=runtime)
-        self._dense("output.weight", buf["y"], buf["logits"], 1)
+        self._dense("output.weight", buf["y"], buf["logits"], rows)
         self._synchronize()
-        logits = np.empty(c.vocab, dtype=np.float32)
+        logits = np.empty((rows, c.vocab), dtype=np.float32)
         runtime.memcpy(logits.ctypes.data, buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
         return logits
 
@@ -702,13 +727,14 @@ class Hy4DeviceSession:
         self._dense(f"blk.{i}.indexer.attn_k.weight", buf["y"], buf["idx_k"], count)
         hy4_rms_rows(buf["idx_k"], width, self._c(i, "indexer.k_norm.weight"), buf["idx_k"], width, count, width,
                      c.eps, runtime=self.runtime)
+        values, gates = self._indexer_rows(i)
         hy4_indexer_project(buf["idx_k"], self._c(i, "indexer_compressor_value.weight"),
-                            self._c(i, "indexer_compressor_gate.weight"), buf["idx_v"], buf["idx_g"], count, width,
+                            self._c(i, "indexer_compressor_gate.weight"), values, gates, count, width,
                             runtime=self.runtime)
         n = self._indexed.index(i)
         slots = buf["slots"] + n * (2 * c.pool * width * 4)
         pools = buf["pools"] + n * ((self.capacity // c.pool) * width * 4)
-        hy4_indexer_pool(buf["idx_v"], buf["idx_g"], slots, pools, self._c(i, "indexer_compressor_ape.weight"),
+        self._pool_launch(values, gates, slots, pools, self._c(i, "indexer_compressor_ape.weight"),
                          self._c(i, "indexer_compressor_norm.weight"), cos, sin, count, width, c.pool, c.rope,
                          pos0, eps=c.eps, runtime=self.runtime)
         if pos0 + count <= c.index_top_k:
@@ -726,6 +752,7 @@ class Hy4DeviceSession:
                                          in_features=c.hidden, out_features=c.index_heads)
         hy4_sparse_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
                            pos0, count, runtime=self.runtime)
+        self._selected_history(i, count, pos0)
         return buf['idx_selected']
 
     def _stage_routes(self, qtype, n, ids):

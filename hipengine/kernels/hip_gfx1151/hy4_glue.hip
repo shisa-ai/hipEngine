@@ -657,6 +657,36 @@ extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float*
   if (i < count) out[i] = a[i] + b[i];
 }
 
+// x += w * y elementwise.
+extern "C" __global__ void hy4_muladd_f32(float* __restrict__ x, const float* __restrict__ w,
+                                          const float* __restrict__ y, int64_t count) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) x[i] = x[i] + w[i] * y[i];
+}
+
+// Best (logits + scale * delta) of each vocabulary tile, then of all tiles. The
+// lowest index wins a tie, as in np.argmax.
+constexpr int kArgTile = 2048;
+__device__ __forceinline__ void hy4_better(float& v, int& i, float w, int j) {
+  if (w > v || (w == v && j < i)) { v = w; i = j; }
+}
+__global__ void hy4_argmax_tiles(const float* __restrict__ logits, const float* __restrict__ delta, float scale,
+                                 float2* __restrict__ best, int vocab) {
+  float v = -INFINITY;
+  int at = 0x7fffffff;
+  for (int i = blockIdx.x * kArgTile + threadIdx.x; i < min(vocab, (int)(blockIdx.x + 1) * kArgTile); i += blockDim.x)
+    hy4_better(v, at, logits[i] + scale * delta[i], i);
+  for (int m = 16; m; m >>= 1) hy4_better(v, at, __shfl_xor(v, m, 32), __shfl_xor(at, m, 32));
+  if (!(threadIdx.x & 31)) best[blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32] = {v, __uint_as_float(at)};
+}
+__global__ void hy4_argmax_merge(const float2* __restrict__ best, int* __restrict__ token, int count) {
+  float v = -INFINITY;
+  int at = 0x7fffffff;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) hy4_better(v, at, best[i].x, (int)__float_as_uint(best[i].y));
+  for (int m = 16; m; m >>= 1) hy4_better(v, at, __shfl_xor(v, m, 32), __shfl_xor(at, m, 32));
+  if (!threadIdx.x) *token = at;
+}
+
 // Copy `rows` rows of `width` floats between row strides (compacts a strided slice).
 extern "C" __global__ void hy4_copy_rows_f32(const float* __restrict__ src, int64_t src_stride,
                                              float* __restrict__ dst, int64_t dst_stride, int width,
@@ -807,6 +837,24 @@ extern "C" int hipengine_hy4_embed_q8_0_f32(const unsigned char* table, const in
                                             int hc, int hidden, hipStream_t stream) {
   if (count <= 0 || hc <= 0 || hidden <= 0 || hidden % 32) return static_cast<int>(hipErrorInvalidValue);
   HY4_LAUNCH_1D(hy4_embed_q8_0_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
+}
+
+extern "C" int hipengine_hy4_muladd_f32(float* x, const float* w, const float* y, int64_t count, hipStream_t stream) {
+  if (count <= 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_muladd_f32, (count + HY4_BLOCK - 1) / HY4_BLOCK, HY4_BLOCK, x, w, y, count);
+}
+
+// scratch holds two floats per 64 vocabulary entries.
+extern "C" int hipengine_hy4_argmax_sum_f32(const float* logits, const float* delta, float scale, float* scratch,
+                                            int* token, int vocab, hipStream_t stream) {
+  if (!logits || !delta || !scratch || !token || vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
+  const int tiles = (vocab + kArgTile - 1) / kArgTile;
+  float2* best = reinterpret_cast<float2*>(scratch);
+  hy4_argmax_tiles<<<tiles, 256, 0, stream>>>(logits, delta, scale, best, vocab);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hy4_argmax_merge<<<1, 32, 0, stream>>>(best, token, tiles * 8);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_hy4_embed_bf16_f32(const unsigned short* table, const int* tokens, float* x, int count,

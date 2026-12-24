@@ -204,6 +204,17 @@ def hy4_add(a, b, out, count, *, stream=0, library=None, runtime=None):
     _launch(_fn(library, 'hipengine_hy4_add_f32', (_V, _V, _V, _I64)), (a, b, out, count), runtime)
 
 
+def hy4_muladd(x, w, y, count, *, stream=0, library=None, runtime=None):
+    """x += w * y."""
+    _launch(_fn(library, 'hipengine_hy4_muladd_f32', (_V, _V, _V, _I64)), (x, w, y, count), runtime)
+
+
+def hy4_argmax_sum(logits, delta, scale, scratch, token, vocab, *, stream=0, library=None, runtime=None):
+    """token[0] = argmax(logits + scale * delta) as int32; scratch holds vocab / 32 + 64 floats."""
+    _launch(_fn(library, 'hipengine_hy4_argmax_sum_f32', (_V, _V, _F, _V, _V, _I)),
+            (logits, delta, scale, scratch, token, vocab), runtime)
+
+
 def hy4_copy_rows(src, src_stride, dst, dst_stride, rows, width, *, stream=0, library=None, runtime=None):
     """Copy `rows` rows of `width` floats between row strides (compacts a strided slice)."""
     _launch(_fn(library, 'hipengine_hy4_copy_rows_f32', (_V, _I64, _V, _I64, _I, _I64)),

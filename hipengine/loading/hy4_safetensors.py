@@ -8,7 +8,8 @@ This module maps the published safetensors onto them:
 * FP8 (E4M3 with 128x128 BF16 block scales) and BF16 projections become Q8_0,
   the storage every tuned dense kernel reads;
 * small operands become FP32;
-* the per-layer Engram tables stay on disk.
+* the per-layer Engram tables stay on disk;
+* the DFly drafter's layers load under ``dfly.*`` names with the same rules.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from hipengine.loading.safetensors import (
     MissingTensorError, WeightIndex, _parse_safetensors_header_and_data_start,
 )
 from hipengine.quant.gguf import GGMLQuantizationType as Q, bf16_to_float32
-from hipengine.quant.int4_g128 import INT4_G128, expert_bytes, pack_expert
+from hipengine.quant.int4_g128 import INT4_G128, dequantize_expert, expert_bytes, pack_expert
 from hipengine.quant.mxfp import E4M3_MAX, E4M3_VALUES
 
 ARCHITECTURE = "HYV4FlashForConditionalGeneration"
@@ -341,6 +342,11 @@ class _Source:
             return bf16_to_float32(raw.view("<u2")).reshape(shape)
         if slot.dtype == "F32":
             return raw.view("<f4").reshape(shape)
+        if slot.dtype == "I32" and name.endswith("_packed") and len(shape) == 2:
+            n, k = hi - lo, slot.shape[1] * 8
+            scale = self.slot(name.removesuffix("_packed") + "_scale", (slot.shape[0], k // _BLOCK))
+            width = k // _BLOCK * 2
+            return dequantize_expert(np.concatenate((raw, self.files.read(scale, lo * width, n * width))), n, k)
         if slot.dtype != "F8_E4M3" or len(shape) != 2:
             raise Hy4CheckpointError(f"{name}: unsupported dtype {slot.dtype}")
         n, k = slot.shape
@@ -441,8 +447,8 @@ def _tensor(name: str, shape: tuple[int, ...], cfg: Hy4Config, src: _Source) -> 
     if name in _TOP:
         stored, suffix, base = _TOP[name], name, ""
     else:
-        layer, suffix = re.fullmatch(r"blk\.(\d+)\.(.+)", name).groups()
-        base = f"model.layers.{layer}."
+        kind, layer, suffix = re.fullmatch(r"(blk|dfly)\.(\d+)\.(.+)", name).groups()
+        base = f"model.{'layers' if kind == 'blk' else 'dfly_layers'}.{layer}."
         stored = base + _LAYER.get(suffix, "")
         attn, engram, mlp = base + "self_attn.", base + "engram_layer.", base + "mlp."
         if suffix in ("ffn_gate_exps.weight", "ffn_up_exps.weight"):
@@ -500,11 +506,90 @@ def _tensor(name: str, shape: tuple[int, ...], cfg: Hy4Config, src: _Source) -> 
 
 
 @dataclass(frozen=True)
+class DflyConfig:
+    """DFly block drafter: ``block - 1`` queries per draft over the target's own keys."""
+
+    layers: int
+    target_layers: tuple[int, ...]  # Key cache and sparse selection read by each draft layer.
+    queries: int
+    mask_token: int
+    ff: int
+    correction_ff: int
+    rank: int
+    eps: float
+
+
+def dfly_config(config: Mapping[str, Any], cfg: Hy4Config) -> DflyConfig | None:
+    """The drafter declared by the checkpoint, or None when it ships without one."""
+    layers = config.get("dfly_num_hidden_layers")
+    if not layers:
+        return None
+    required = {
+        "dfly_attn_causal": True, "dfly_attn_post_proj_norm": True, "dfly_mtp_fusion": "fuse012",
+        "dfly_sample_from_anchor": True, "dfly_enable_ihc": False, "dfly_mlp_type": "dense",
+        "dfly_enable_logit_correction": True, "dfly_enable_hidden_correction": False, "dfly_has_own_lm_head": True,
+        "dfly_enable_confidence_head": True, "dfly_confidence_head_with_lc": True,
+        "dfly_context_local_window": None,
+    }
+    wrong = sorted(k for k, v in required.items() if config.get(k) != v)
+    targets = tuple(int(i) for i in config["dfly_target_kv_layers"])
+    queries = int(config["dfly_block_size"]) - 1
+    if (wrong or len(targets) != layers or list(targets) != list(config["dfly_target_index_layer"])
+            or any(not 0 <= i < cfg.layers or not cfg.indexed[i] for i in targets) or len(set(targets)) != layers
+            or int(config["dfly_target_index_topk"]) != cfg.index_top_k or queries < 3
+            or int(config["dfly_logit_correction_num_slots"]) != queries):
+        raise Hy4CheckpointError(f"unsupported DFly drafter: {', '.join(wrong) or 'target layers or block size'}")
+    return DflyConfig(int(layers), targets, queries, int(config["dfly_mask_token_id"]),
+                      int(config["dfly_intermediate_size"]), int(config["dfly_logit_correction_intermediate_size"]),
+                      int(config["dfly_logit_correction_rank"]), float(config["dfly_rms_norm_eps"]))
+
+
+def _dfly_tensors(d: DflyConfig, cfg: Hy4Config, src: _Source) -> dict[str, Hy4Tensor]:
+    heads = cfg.heads[d.target_layers[0]]
+    hidden, nope = cfg.hidden, cfg.qk - cfg.rope
+    layer = {
+        "attn_norm.weight": (hidden,), "attn_q_a.weight": (cfg.q_rank, hidden), "attn_q_a_norm.weight": (cfg.q_rank,),
+        "attn_q_b.weight": (heads * cfg.qk, cfg.q_rank), "attn_kv_a_mqa.weight": (cfg.kv_rank + cfg.rope, hidden),
+        "attn_kv_a_norm.weight": (cfg.kv_rank,), "attn_k_b.weight": (heads, cfg.kv_rank, nope),
+        "attn_v_b.weight": (heads, cfg.value, cfg.kv_rank), "attn_gate.weight": (heads * cfg.value, hidden),
+        "attn_output.weight": (hidden, heads * cfg.value), "attn_sinks.weight": (heads,),
+        "post_attention_norm.weight": (hidden,), "ffn_norm.weight": (hidden,),
+        "ffn_gate.weight": (d.ff, hidden), "ffn_up.weight": (d.ff, hidden), "ffn_down.weight": (hidden, d.ff),
+    }
+    out = {f"dfly.{i}.{suffix}": _tensor(f"dfly.{i}.{suffix}", shape, cfg, src)
+           for i in range(d.layers) for suffix, shape in layer.items()}
+    root = "model.dfly_layers."
+
+    def add(name, stored, shape, *, small=False, packed=False):
+        src.slot(root + stored, (shape[0], shape[1] // 8) if packed else shape)
+        load = root + stored
+        out[name] = (_fp32(name, shape, lambda: src.rows(load)) if small
+                     else _q8(name, shape, lambda lo, hi: src.rows(load, lo, hi), shape[0]))
+
+    add("dfly.fuse.weight", "mtp_fusion.eh_proj.weight", (hidden, 2 * hidden))
+    for name, stored in (("dfly.fuse_embed_norm", "mtp_fusion.enorm.weight"), ("dfly.fuse_hidden_norm", "mtp_fusion.hnorm.weight"),
+                         ("dfly.fuse_gate0", "mtp_fusion.gate"), ("dfly.fuse_gate1", "mtp_fusion.gate1"),
+                         ("dfly.fuse_gate2", "mtp_fusion.gate2"), ("dfly.output_norm", "final_norm.weight"),
+                         ("dfly.lc_hidden_norm", "logit_correction.hidden_norm.weight"),
+                         ("dfly.lc_embed_norm", "logit_correction.embed_norm.weight")):
+        add(name + ".weight", stored, (hidden,), small=True)
+    add("dfly.output.weight", "lm_head.weight", (cfg.vocab, hidden))
+    for name, stored, shape in (("gate", "gate_proj", (d.correction_ff, 2 * hidden)), ("up", "up_proj", (d.correction_ff, 2 * hidden)),
+                                ("down", "down_proj", (d.rank, d.correction_ff)), ("out", "out_proj", (cfg.vocab, d.rank))):
+        add(f"dfly.lc_{name}.weight", f"logit_correction.{stored}.weight_packed", shape, packed=True)
+    add("dfly.lc_slot.weight", "logit_correction.slot_scale", (d.queries,), small=True)
+    add("dfly.confidence.weight", "confidence_head.proj.weight", (1, hidden + d.rank), small=True)
+    add("dfly.confidence.bias", "confidence_head.proj.bias", (1,), small=True)
+    return out
+
+
+@dataclass(frozen=True)
 class Hy4Checkpoint(Hy4ModelMap):
     """A weight map whose payloads come from safetensors shards."""
 
     files: ShardFiles = field(repr=False, compare=False, default=None)
     tables: tuple[Slot, ...] = ()
+    dfly: DflyConfig | None = None
 
     def open_engram(self) -> EngramShardReader:
         return EngramShardReader(self.tables, self.config.engram)
@@ -529,4 +614,7 @@ def build_hy4_checkpoint(index: WeightIndex) -> Hy4Checkpoint:
     for i in range(cfg.dense_layers, cfg.layers):
         shapes[f"blk.{i}.exp_probs_b.bias"] = (cfg.experts,)
     weights = {name: (index.model_path, _tensor(name, shape, cfg, src)) for name, shape in shapes.items()}
-    return Hy4Checkpoint(cfg, MappingProxyType(weights), files, tables)
+    drafter = dfly_config(index.config, cfg)
+    if drafter is not None:
+        weights.update((name, (index.model_path, t)) for name, t in _dfly_tensors(drafter, cfg, src).items())
+    return Hy4Checkpoint(cfg, MappingProxyType(weights), files, tables, drafter)

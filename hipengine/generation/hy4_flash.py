@@ -40,6 +40,21 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
             resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_DECODE),
             weights._libraries[INT4_G128.name], lambda k: k % 512 == 0)
 
+    # Draft with the checkpoint's own drafter; ``speculative_mtp_serving="off"`` turns it off.
+    drafting = True
+
+    def configure_engine_loop(self, config):
+        self.drafting = config.speculative_mtp_serving != "off"
+
+    def _device_session(self, needed, prompt_length):
+        # The strict profile is the one-token-at-a-time reference.
+        if self.model.dfly is None or not self.drafting or not self._fast_routes:
+            return super()._device_session(needed, prompt_length)
+        from hipengine.runtime.hy4_dfly import Hy4DflySession
+
+        return Hy4DflySession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
+                              drafter=self.model.dfly)
+
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import ReasoningControlSpec
 

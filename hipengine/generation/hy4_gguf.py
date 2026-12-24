@@ -236,8 +236,11 @@ class Hy4GGUFGenerator:
         cfg = self.model.config
         if (isinstance(self.weights, Hy4Weights) and needed <= sparse_limit(cfg)
                 and missing_capability(self.weights, cfg) is None):
-            return Hy4DeviceSession(cfg, self.weights, self.engram, needed, prompt_length=prompt_length)
+            return self._device_session(needed, prompt_length)
         return Hy4Session(cfg, self.weights, self.engram, needed, prompt_length=prompt_length)
+
+    def _device_session(self, needed, prompt_length):
+        return Hy4DeviceSession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length)
 
     @staticmethod
     def _validate_kv(storage):

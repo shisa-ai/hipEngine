@@ -14,21 +14,34 @@ HIDDEN, LATENT, FF, EXPERTS, VOCAB, HC = 128, 512, 512, 24, 64, 4
 SIZES = {"2": [[5, 7], [11, 13]]}
 
 
-def config():
+def config(*, sparse=False, dfly=False):
+    """``sparse`` uses the published indexer geometry, whose history selection starts at 2,048 tokens."""
     rope = {"rope_type": "default", "mrope_section": [12, 10, 10]}
+    drafter = {} if not dfly else {
+        "dfly_num_hidden_layers": 2, "dfly_attn_causal": True, "dfly_attn_post_proj_norm": True,
+        "dfly_mtp_fusion": "fuse012", "dfly_sample_from_anchor": True, "dfly_enable_ihc": False,
+        "dfly_mlp_type": "dense", "dfly_enable_logit_correction": True, "dfly_enable_hidden_correction": False,
+        "dfly_has_own_lm_head": True, "dfly_enable_confidence_head": True, "dfly_confidence_head_with_lc": True,
+        "dfly_context_local_window": None, "dfly_target_kv_layers": [0, 1], "dfly_target_index_layer": [0, 1],
+        "dfly_target_index_topk": 2048 if sparse else 256, "dfly_block_size": 8, "dfly_mask_token_id": 62,
+        "dfly_logit_correction_num_slots": 7, "dfly_logit_correction_rank": 128,
+        "dfly_logit_correction_intermediate_size": 256, "dfly_intermediate_size": 256, "dfly_rms_norm_eps": 1e-5,
+    }
+    rank, head, rot, index, top = (512, 64, 64, (16, 128), 2048) if sparse else (128, 32, 32, (2, 64), 256)
     return {
+        **drafter,
         "architectures": [ARCHITECTURE], "model_type": "hy_v4_flash", "image_token_id": 60, "video_token_id": 61,
         "text_config": {
             "num_hidden_layers": 3, "hidden_size": HIDDEN, "vocab_size": VOCAB, "max_position_embeddings": 4096,
             "hc_mult": HC, "rms_norm_eps": 1e-5, "hc_eps": 1e-6, "hc_magnitude": 2.0, "q_lora_rank": 64,
-            "kv_lora_rank": 128, "qk_nope_head_dim": 32, "qk_rope_head_dim": 32, "v_head_dim": 64,
-            "swa_qk_nope_head_dim": 32, "swa_qk_rope_head_dim": 32, "swa_v_head_dim": 64,
+            "kv_lora_rank": rank, "qk_nope_head_dim": head, "qk_rope_head_dim": rot, "v_head_dim": 64,
+            "swa_qk_nope_head_dim": head, "swa_qk_rope_head_dim": rot, "swa_v_head_dim": 64,
             "num_attention_heads": 2, "swa_num_attention_heads": 4, "sliding_window": 8,
             "layer_types": ["deepseek_sparse_attention", "deepseek_sparse_attention", "sliding_attention"],
             "mlp_layer_types": ["dense", "sparse", "sparse"], "first_k_dense_replace": 1,
             "rope_parameters": {"sliding_attention": {**rope, "rope_theta": 1e4},
                                 "deepseek_sparse_attention": {**rope, "rope_theta": 1e7}},
-            "index_n_heads": 2, "index_head_dim": 64, "index_topk": 256, "compressed_indexer_compress_ratio": 4,
+            "index_n_heads": index[0], "index_head_dim": index[1], "index_topk": top, "compressed_indexer_compress_ratio": 4,
             "intermediate_size": 256, "n_shared_experts": 1, "n_routed_experts": EXPERTS, "num_experts_per_tok": 4,
             "moe_intermediate_size": FF, "routed_expert_hidden_size": LATENT, "routed_scaling_factor": 3.998,
             "swiglu_limit": 10.0, "engram_layer_ids": [2], "engram_max_ngram_size": 3, "engram_n_head_per_ngram": 2,
@@ -45,6 +58,10 @@ def bf16(x):
 def checkpoint(path, cfg=None, drop=()):
     """Write shards and return the FP32 (or raw) source values by name."""
     rng = np.random.default_rng(7)
+    cfg = cfg or config()
+    t = cfg["text_config"]
+    RANK, NOPE, ROPE = t["kv_lora_rank"], t["qk_nope_head_dim"], t["qk_rope_head_dim"]
+    IH, ID = t["index_n_heads"], t["index_head_dim"]
     truth, blobs = {}, {}
 
     def put(name, array, dtype):
@@ -59,9 +76,9 @@ def checkpoint(path, cfg=None, drop=()):
         truth[name] = rng.standard_normal(shape).astype("<f4")
         put(name, truth[name], "F32")
 
-    def fp8(name, n, k):
+    def fp8(name, n, k, gain=1.):
         codes = rng.integers(0, 127, (n, k)).astype("u1") | (rng.integers(0, 2, (n, k)) << 7).astype("u1")
-        scale = bf16(rng.uniform(.001, .01, (-(-n // 128), -(-k // 128))))
+        scale = bf16(gain * rng.uniform(.001, .01, (-(-n // 128), -(-k // 128))))
         s = (scale.astype("<u4") << 16).view("<f4")
         truth[name] = np.array([[E4M3_VALUES[codes[i, j]] * s[i // 128, j // 128] for j in range(k)] for i in range(n)], "f4")
         put(name, codes, "F8_E4M3")
@@ -78,6 +95,27 @@ def checkpoint(path, cfg=None, drop=()):
         put(name + "_scale", scale, "BF16")
         truth[name] = q * np.repeat((scale.astype("<u4") << 16).view("<f4"), 128, axis=-1)
 
+    def packed(name, n, k):
+        q = rng.integers(-8, 8, (n, k))
+        words = np.zeros((n, k // 8), "<u4")
+        for i in range(8):
+            words |= (q + 8).astype("<u4").reshape(n, k // 8, 8)[..., i] << (4 * i)
+        scale = bf16(rng.uniform(.01, .1, (n, k // 128)))
+        put(name + "_packed", words.view("<i4"), "I32")
+        put(name + "_scale", scale, "BF16")
+        truth[name] = (q * np.repeat((scale.astype("<u4") << 16).view("<f4"), 128, axis=-1)).astype("f4")
+
+    def attention(a, heads, linear):
+        linear(a + "linear_gate.weight", heads * 64, HIDDEN)
+        linear(a + "o_proj.weight", HIDDEN, heads * 64)
+        linear(a + "q_b_proj.weight", heads * (NOPE + ROPE), 64)
+        half(a + "q_a_proj.weight", 64, HIDDEN)
+        half(a + "q_a_layernorm.weight", 64)
+        half(a + "kv_a_proj_with_mqa.weight", RANK + ROPE, HIDDEN)
+        half(a + "kv_a_layernorm.weight", RANK)
+        half(a + "kv_b_proj.weight", heads * (NOPE + 64), RANK)
+        full(a + "learnable_sink_param", heads)
+
     half("model.embed_tokens.weight", VOCAB, HIDDEN)
     half("lm_head.weight", VOCAB, HIDDEN)
     half("model.norm.weight", HIDDEN)
@@ -88,16 +126,7 @@ def checkpoint(path, cfg=None, drop=()):
         p, a, m = (f"model.layers.{i}." + s for s in ("", "self_attn.", "mlp."))
         for norm in ("input_layernorm", "post_attention_layernorm", "self_attn.post_proj_norm"):
             half(p + norm + ".weight", HIDDEN)
-        linear = half if i == 0 else fp8
-        linear(a + "linear_gate.weight", heads * 64, HIDDEN)
-        linear(a + "o_proj.weight", HIDDEN, heads * 64)
-        linear(a + "q_b_proj.weight", heads * 64, 64)
-        half(a + "q_a_proj.weight", 64, HIDDEN)
-        half(a + "q_a_layernorm.weight", 64)
-        half(a + "kv_a_proj_with_mqa.weight", 160, HIDDEN)
-        half(a + "kv_a_layernorm.weight", 128)
-        half(a + "kv_b_proj.weight", heads * 96, 128)
-        full(a + "learnable_sink_param", heads)
+        attention(a, heads, half if i == 0 else fp8)
         for site in ("attn", "mlp"):
             h = p + f"hc_{site}_layer.hc_pre."
             full(h + "hc_base", 2 * HC)
@@ -105,14 +134,14 @@ def checkpoint(path, cfg=None, drop=()):
             full(h + "hc_scale", 2)
         if i < 2:
             x = a + "compressed_indexer."
-            half(x + "head_weight_projection.weight", 2, HIDDEN)
-            full(x + "intra_group_ape", 4, 64)
-            full(x + "key_gate_projection.weight", 64, 64)
-            full(x + "key_value_projection.weight", 64, 64)
-            full(x + "key_norm.weight", 64)
-            half(x + "query_projection.weight", 128, 64)
-            half(x + "token_key_norm.weight", 64)
-            half(x + "token_key_projection.weight", 64, HIDDEN)
+            half(x + "head_weight_projection.weight", IH, HIDDEN)
+            full(x + "intra_group_ape", 4, ID)
+            full(x + "key_gate_projection.weight", ID, ID)
+            full(x + "key_value_projection.weight", ID, ID)
+            full(x + "key_norm.weight", ID)
+            half(x + "query_projection.weight", IH * ID, 64)
+            half(x + "token_key_norm.weight", ID)
+            half(x + "token_key_projection.weight", ID, HIDDEN)
         if i == 0:
             half(m + "gate_proj.weight", 256, HIDDEN)
             half(m + "up_proj.weight", 256, HIDDEN)
@@ -144,6 +173,31 @@ def checkpoint(path, cfg=None, drop=()):
     truth[g + "lookup_table"] = np.arange(62, dtype="<i4") // 2
     put(g + "lookup_table", truth[g + "lookup_table"], "I32")
 
+    r = "model.dfly_layers."
+    for i in range(cfg.get("dfly_num_hidden_layers", 0)):
+        p = f"{r}{i}."
+        for norm in ("input_layernorm", "post_attention_layernorm", "self_attn.post_proj_norm"):
+            half(p + norm + ".weight", HIDDEN)
+        # Small queries keep the attention soft; saturated random scores magnify rounding.
+        attention(p + "self_attn.", 2, lambda name, n, k: fp8(name, n, k, .02 if "q_b" in name else 1.))
+        fp8(p + "mlp.gate_proj.weight", 256, HIDDEN)
+        fp8(p + "mlp.up_proj.weight", 256, HIDDEN)
+        fp8(p + "mlp.down_proj.weight", HIDDEN, 256)
+    if "dfly_num_hidden_layers" in cfg:
+        half(r + "mtp_fusion.eh_proj.weight", HIDDEN, 2 * HIDDEN)
+        for name in ("mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight", "mtp_fusion.gate", "mtp_fusion.gate1",
+                     "mtp_fusion.gate2", "final_norm.weight", "logit_correction.hidden_norm.weight",
+                     "logit_correction.embed_norm.weight"):
+            half(r + name, HIDDEN)
+        fp8(r + "lm_head.weight", VOCAB, HIDDEN)
+        packed(r + "logit_correction.gate_proj.weight", 256, 2 * HIDDEN)
+        packed(r + "logit_correction.up_proj.weight", 256, 2 * HIDDEN)
+        packed(r + "logit_correction.down_proj.weight", 128, 256)
+        packed(r + "logit_correction.out_proj.weight", VOCAB, 128)
+        half(r + "logit_correction.slot_scale", 7)
+        half(r + "confidence_head.proj.weight", 1, HIDDEN + 128)
+        half(r + "confidence_head.proj.bias", 1)
+
     names = [n for n in blobs if n not in drop]
     weight_map = {}
     for part in range(2):
@@ -156,7 +210,7 @@ def checkpoint(path, cfg=None, drop=()):
         head = json.dumps(header).encode()
         (path / f"model-{part}.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + body)
     (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
-    (path / "config.json").write_text(json.dumps(cfg or config()))
+    (path / "config.json").write_text(json.dumps(cfg))
     return truth
 
 
