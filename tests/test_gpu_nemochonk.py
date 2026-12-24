@@ -5569,3 +5569,90 @@ def test_generator_grammar_matches_resident_path(tmp_path: Path):
             adapter.close()
     finally:
         generator.close()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_kv_pool_bytes_match_the_allocated_layers(tmp_path: Path, fp8: bool):
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+
+    spec, _host, weights, runner = _build_runner(tmp_path, "M-M*E*", index_topk=8)
+    sized = None
+    try:
+        sized = NemochonkDeviceRunner(
+            spec, weights, context_length=64, state_slots=4, fp8_kv_cache=fp8, fp8_indexer=fp8
+        )
+        per_token = sized._kv_bytes_per_token()
+        store = sized.kv_store
+        assert store.pool_pages == 4 * store.max_pages_per_slot
+        sizes, tokens = dict(sized.allocator._allocations), store.pool_pages * store.page_size
+        pointers = [
+            getattr(layer, name)
+            for layer in store.layers.values()
+            for name in ("k_cache", "v_cache", "k_scales", "v_scales", "idx_cache", "idx_scales")
+        ]
+        assert sum(sizes[ptr] for ptr in pointers if ptr) == tokens * per_token
+        sized.close()
+        for room, pages in ((96, 6), (1, 4), (10_000, 16)):  # tokens of room; one full context is the least
+            sized = NemochonkDeviceRunner(
+                spec, weights, context_length=64, state_slots=4, fp8_kv_cache=fp8, fp8_indexer=fp8,
+                kv_pool_bytes=room * per_token,
+            )
+            assert sized.kv_store.pool_pages == pages
+            sized.close()
+        sized = None
+    finally:
+        if sized is not None:
+            sized.close()
+        runner.close()
+        weights.free()
+
+
+@pytest.mark.parametrize("prefix_cache", ["off", "radix"])
+def test_requests_share_a_kv_pool_smaller_than_their_contexts(tmp_path: Path, monkeypatch, prefix_cache: str):
+    from hipengine.generation import nemochonk
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", index_topk=8)
+    )
+
+    def request(index: int) -> GenerationRequest:
+        prompt = tuple((offset * 7 + index * 31) % 200 + 1 for offset in range(150 + 90 * index))
+        return GenerationRequest(prompts=(prompt,), max_tokens=12, temperature=0.0, top_p=1.0, ignore_eos=True)
+
+    def generate(together: bool):
+        generator = nemochonk.NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=1024,
+        )
+        adapter = SubmitPollTextGenerator(
+            generator, capacity=8, config=EngineLoopConfig(max_active_requests=8, prefix_cache=prefix_cache)
+        )
+        try:
+            if not together:
+                return [adapter.generate_detailed(request(i))[0].generated_token_ids for i in range(6)], 0
+            pending = [adapter.submit_detailed(request(i)) for i in range(6)]
+            most = ticks = 0
+            device = adapter._runner._device_runner
+            assert device.kv_store.pool_pages == 64  # one context of 1024 tokens; the six requests need 2,418
+            while not all(adapter.generation_complete(submission) for submission in pending):
+                adapter.poll(max_ticks=1)
+                most = max(most, sum(row.slot is not None for row in adapter._runner._rows.values()))
+                ticks += 1
+                assert ticks < 2000, "requests stalled"
+            device.clear_prefix_checkpoint()
+            assert device.kv_store.used_pages == 0
+            return [adapter.take_result(submission)[0].generated_token_ids for submission in pending], most
+        finally:
+            adapter.close()
+            generator.close()
+
+    expected, _ = generate(together=False)
+    monkeypatch.setattr(nemochonk, "_KV_POOL_BYTES", 1)
+    actual, most = generate(together=True)
+    assert actual == expected
+    assert 2 <= most < 6

@@ -2040,6 +2040,7 @@ class NemochonkDeviceRunner:
         state_slots: int = 1,
         kv_page_size: int = 16,
         kv_pool_pages: int | None = None,
+        kv_pool_bytes: int | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -2052,6 +2053,7 @@ class NemochonkDeviceRunner:
         if self.kv_page_size <= 0 or self.kv_page_size & (self.kv_page_size - 1):
             raise ValueError("kv_page_size must be a positive power of two")
         self.kv_pool_pages = None if kv_pool_pages is None else int(kv_pool_pages)
+        self.kv_pool_bytes = None if kv_pool_bytes is None else int(kv_pool_bytes)
         if self.state_slots < 1 or self.state_slots > 8:
             raise ValueError("state_slots must be in 1..8")
         if spec.index_topk > 2048:
@@ -2296,6 +2298,16 @@ class NemochonkDeviceRunner:
             )
         return state
 
+    def _kv_bytes_per_token(self) -> int:
+        """Bytes of one position over all layers, as laid out by ``_NemochonkPagedKVStore.add_layer``."""
+        spec = self.spec
+        size = 2 * spec.kv_width * (1 if self.fp8_kv_cache else 2)
+        if self.fp8_kv_cache:
+            size += 2 * _fp8_kv_block_count(spec.kv_width) * 4
+        index = spec.index_head_dim + 4 if self.fp8_indexer else spec.index_head_dim * 2
+        layers = [block for block in spec.blocks if not block.is_gdp]
+        return max(1, len(layers) * size + sum(block.has_indexer for block in layers) * index)
+
     def _allocate_state(self) -> None:
         # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
         self.max_snapshot_tokens = 8 if self.spec.mtp is not None else 0
@@ -2307,6 +2319,9 @@ class NemochonkDeviceRunner:
             if self.kv_pool_pages is None
             else self.kv_pool_pages
         )
+        if self.kv_pool_bytes is not None:
+            page_bytes = self.kv_page_size * self._kv_bytes_per_token()
+            pool_pages = min(pool_pages, max(max_pages, self.kv_pool_bytes // page_bytes))
         self.kv_store = _NemochonkPagedKVStore(
             self.allocator,
             self.runtime,

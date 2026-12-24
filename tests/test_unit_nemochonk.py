@@ -1274,8 +1274,13 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
         generator.close()
 
     resident = object.__new__(NemochonkResidentModelRunner)
+    prompt, generating = (SimpleNamespace(slot=i, prompt_ids=(1, 2), position=2 * i) for i in range(2))
+    resident._rows = {1: prompt, 2: generating}
     resident._prefill_chunk_size = 512
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 512
+    resident._rows = {1: prompt, 2: prompt}
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=16384)) == 4096
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
     resident._prefill_chunk_size = 1024
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
     resident._prefill_chunk_size = 2048
@@ -1285,3 +1290,73 @@ def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=128)) == 128
     resident._prefill_chunk_size = 1024
     assert resident._device_prefill_budget(SimpleNamespace(max_tokens=256)) == 256
+
+
+def _resident_with_rows(*sizes, prefix_cache="off"):
+    from types import SimpleNamespace
+
+    from hipengine.generation.nemochonk import NemochonkResidentModelRunner
+
+    resident = object.__new__(NemochonkResidentModelRunner)
+    resident._prefill_chunk_size = 512
+    resident.generator = SimpleNamespace(_prefix_cache_mode=prefix_cache)
+    resident._rows = {
+        index: SimpleNamespace(
+            prompt_ids=(1,) * prompt,
+            request=SimpleNamespace(max_tokens=output, resident_session_cache_action=None),
+            slot=None,
+            position=0,
+            prefill_tokens_seen=0,
+        )
+        for index, (prompt, output) in enumerate(sizes)
+    }
+    return resident
+
+
+@pytest.mark.parametrize(
+    ("prompt", "generating", "prefix_cache", "calls"),
+    [
+        (10_300, False, "off", [4096, 4096, 2108]),
+        # Checkpoints at 8192, 9728 and 10240 stay available to the next prompt.
+        (10_300, False, "radix", [4096, 4096, 1536, 512, 60]),
+        (4096, False, "radix", [3584, 512]),
+        (1200, False, "radix", [512, 512, 176]),
+        (300, False, "radix", [300]),
+        (1200, True, "off", [512, 512, 176]),
+    ],
+)
+def test_nemochonk_prefill_calls_are_wide_until_a_request_generates(prompt, generating, prefix_cache, calls):
+    from types import SimpleNamespace
+
+    resident = _resident_with_rows((prompt, 8), (5, 8), prefix_cache=prefix_cache)
+    if generating:
+        resident._rows[1].slot, resident._rows[1].position = 1, 5
+    row, device, seen = resident._rows[0], SimpleNamespace(max_tokens=16384), []
+    while row.position < prompt:
+        row.prefill_tokens_seen = min(prompt, row.prefill_tokens_seen + 512)
+        while take := resident._prefill_take(row, device):
+            row.position += take
+            seen.append(take)
+    assert seen == calls
+
+
+def test_nemochonk_admission_waits_for_room_in_the_shared_pool():
+    from types import SimpleNamespace
+
+    # Each request holds its prompt, output limit and 16 draft tokens, in pages of 16 tokens.
+    resident = _resident_with_rows((100, 44), (200, 40), (16, 16), (5000, 5000))
+    store = SimpleNamespace(
+        pool_pages=20, max_pages_per_slot=20, prefix_pages_for_position=lambda tokens: (tokens + 15) // 16
+    )
+    resident._require_device_runner = lambda: SimpleNamespace(kv_store=store)
+    pending = [SimpleNamespace(request_id=index) for index in range(4)]
+    assert resident.plan_admission(pending[:1], max_items=8) == (0,)
+    # Request 1 needs 16 pages and 10 are left. Request 2 would fit but must not overtake it.
+    assert resident.plan_admission(pending, max_items=8) == (0,)
+    resident._rows[0].slot = 0
+    assert resident.plan_admission(pending[1:], max_items=8) == ()
+    assert resident.plan_admission(pending[2:], max_items=8) == (2,)
+    # One request can use the whole pool once it is empty.
+    resident._rows[0].slot = None
+    assert resident.plan_admission(pending[3:], max_items=8) == (3,)
+    assert resident.plan_admission(pending[2:3], max_items=0) == ()

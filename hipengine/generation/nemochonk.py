@@ -69,6 +69,16 @@ _MAX_SUFFIX_VERIFY_ROWS = 7
 
 # KV storage is allocated up front: about 8 KiB per token and slot for the 422B model. It costs no speed.
 DEFAULT_CONTEXT_LENGTH = 32768
+# Requests share a KV pool of this size, or of one full context if that is larger. Each reserves room for its
+# prompt and output limit, and waits in the queue until that is free.
+_KV_POOL_BYTES = 4 << 30
+# Rejected drafts are written past the last token of a request.
+_KV_DRAFT_TOKENS = 16
+# Prompt tokens per device call while other requests generate, and the spacing of prefix checkpoints.
+_PREFILL_STEP = 512
+# The same while none does. The 422B model gains nothing from larger calls, and only between calls can a request
+# be cancelled.
+_WIDE_PREFILL_TOKENS = 4096
 
 
 class _AdaptiveMTPDepth:
@@ -309,13 +319,11 @@ class NemochonkGenerator:
     chat_template_reasoning_effort = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
-    # A single resident request uses 2048-token prefill chunks to amortize
-    # expert weight reads, grouping and matrix-core launches; concurrent fair
-    # serving keeps the 512-token chunk that matches the prior production path.
-    # LLM applies the single-request override only when resident capacity is
-    # one. 16384 matches the 32 MiB decoded KV window and the 32K context
-    # workspace; larger single requests still split at the runner max_tokens.
-    engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
+    # The scheduler hands out 512-token slices. The resident runner collects
+    # them into wide calls, which amortize weight reads, and runs them as they
+    # come while other requests generate. LLM applies the single-request
+    # override only when resident capacity is one.
+    engine_loop_config_defaults = {"max_prefill_chunk_tokens": _PREFILL_STEP}
     single_request_max_prefill_chunk_tokens = 16384
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
@@ -2275,11 +2283,13 @@ class NemochonkResidentModelRunner:
         with self.generator._lock:
             if self._closed or self.generator._closed:
                 raise RuntimeError("NemoChonk resident runner is closed")
+            weights = self.generator._ensure_weights()
             self._device_runner = NemochonkDeviceRunner(
                 self.generator.spec,
-                self.generator._ensure_weights(),
+                weights,
                 context_length=self.generator.context_length,
                 state_slots=self.capacity,
+                kv_pool_bytes=_KV_POOL_BYTES,
             )
             self._prepared = True
 
@@ -2298,17 +2308,75 @@ class NemochonkResidentModelRunner:
                 self._device_runner.clear_prefix_checkpoint()
 
     def _device_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
-        """Effective per-call prefill token budget.
+        """Prompt tokens to collect before a device call.
 
-        Concurrent fair serving keeps the prior 512-token device chunk even
-        when the scheduler hands out smaller slices, so route selection and
-        parity stay unchanged. Only the single-request 2048-token policy (or
-        an explicit larger chunk) widens the device call.
+        Calls are wide until a request generates. From then on they stay at
+        512 tokens, or at an explicit larger chunk, so that its output does not
+        stop for seconds. Waiting requests gain nothing from short calls:
+        prompts are read in order of arrival.
         """
 
-        configured = int(self._prefill_chunk_size)
-        effective = 512 if configured <= 512 else configured
-        return max(1, min(int(device.max_tokens), effective))
+        if self._prefill_chunk_size <= _PREFILL_STEP and not any(
+            row.slot is not None and row.position >= len(row.prompt_ids) for row in self._rows.values()
+        ):
+            return max(1, min(int(device.max_tokens), _WIDE_PREFILL_TOKENS))
+        return self._shared_prefill_budget(device)
+
+    def _shared_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
+        return max(1, min(int(device.max_tokens), max(_PREFILL_STEP, int(self._prefill_chunk_size))))
+
+    @staticmethod
+    def _checkpoint_step(device: NemochonkDeviceRunner) -> int:
+        return max(1, min(_PREFILL_STEP, int(device.max_tokens)))
+
+    def _prefill_take(self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner) -> int:
+        """Tokens of the slices collected for ``row`` to run in one device call; 0 to wait for more."""
+
+        collected = row.prefill_tokens_seen - row.position
+        complete = row.prefill_tokens_seen == len(row.prompt_ids)
+        if collected <= 0 or (not complete and collected < self._device_prefill_budget(device)):
+            return 0
+        take = min(collected, int(device.max_tokens))
+        step = self._checkpoint_step(device)
+        aligned = (row.position + take) // step * step - row.position
+        if not complete:
+            return aligned if aligned > 0 else take
+        if aligned <= 0 or not self._prefix_checkpoints_wanted(row):
+            return take
+        # Stop at the last two checkpoint positions: the next prompt often differs shortly before the end.
+        return aligned - step if aligned > step else aligned
+
+    def _prefix_checkpoints_wanted(self, row: _NemochonkResidentRow) -> bool:
+        action = row.request.resident_session_cache_action
+        return getattr(self.generator, "_prefix_cache_mode", "off") != "off" and (
+            action is None or action in _SAFE_RESIDENT_CACHE_ACTIONS
+        )
+
+    def _kv_pages_needed(self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner) -> int:
+        tokens = len(row.prompt_ids) + int(row.request.max_tokens) + _KV_DRAFT_TOKENS
+        store = device.kv_store
+        return min(store.max_pages_per_slot, store.prefix_pages_for_position(tokens))
+
+    def plan_admission(self, pending: Sequence[RequestState], *, max_items: int) -> tuple[int, ...]:
+        """The next requests, in order, whose prompt and output limit fit the free part of the KV pool.
+
+        Stops at the first that does not fit, so that small requests cannot starve a large one. Pages held only
+        by prefix checkpoints count as free: writing evicts those.
+        """
+
+        device = self._require_device_runner()
+        free = device.kv_store.pool_pages - sum(
+            self._kv_pages_needed(row, device) for row in self._rows.values() if row.slot is not None
+        )
+        selected: list[int] = []
+        for request in tuple(pending)[: max(0, int(max_items))]:
+            row = self._rows.get(int(request.request_id))
+            if row is not None and int(row.request.max_tokens) > 0:
+                free -= self._kv_pages_needed(row, device)
+                if free < 0:
+                    break
+            selected.append(int(request.request_id))
+        return tuple(selected)
 
     @property
     def packed_prefill_max_rows(self) -> int:
@@ -2322,7 +2390,7 @@ class NemochonkResidentModelRunner:
             return max(1, min(int(self._packed_prefill_override), self.capacity))
         if self._device_runner is None:
             return 1
-        budget = self._device_prefill_budget(self._device_runner)
+        budget = self._shared_prefill_budget(self._device_runner)
         chunk_size = max(1, int(self._prefill_chunk_size))
         rows = [
             row
@@ -2558,6 +2626,8 @@ class NemochonkResidentModelRunner:
         row.pending = deque()
         row.mtp_ready = False
         row.verify_root = None
+        if self._device_runner is not None:
+            self._device_runner.kv_store.reset_slot(slot)  # the pages are shared with the other slots
         if slot not in self._free_slots:
             self._free_slots.append(slot)
             self._free_slots.sort()
@@ -2691,15 +2761,11 @@ class NemochonkResidentModelRunner:
         row: _NemochonkResidentRow,
         position: int,
     ) -> None:
-        request = row.request
-        action = request.resident_session_cache_action
-        if (
-            getattr(self.generator, "_prefix_cache_mode", "off") == "off"
-            or (action is not None and action not in _SAFE_RESIDENT_CACHE_ACTIONS)
-        ):
+        if not self._prefix_checkpoints_wanted(row):
             return
+        request = row.request
         device = self._require_device_runner()
-        if position <= 0 or position % self._device_prefill_budget(device) != 0:
+        if position <= 0 or position % self._checkpoint_step(device) != 0:
             return
         if position > len(row.prompt_ids) or row.slot is None:
             return
@@ -3258,21 +3324,10 @@ class NemochonkResidentModelRunner:
             for row in active_rows:
                 deadline_request = row.lifetime or row.request
                 raise_if_generation_deadline_expired(deadline_request)
-                prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
-                if prompt_complete:
-                    remaining = row.prefill_tokens_seen - row.position
-                    if remaining <= 0:
-                        continue
-                    take = min(chunk_budget, remaining)
-                    is_last = row.position + take == row.prefill_tokens_seen
-                else:
-                    # Buffer scheduler prefill chunks until a full effective
-                    # device chunk is available so W8/BF16 route selection
-                    # matches serial prefill regardless of scheduler chunk size.
-                    if row.prefill_tokens_seen - row.position < chunk_budget:
-                        continue
-                    take = chunk_budget
-                    is_last = False
+                take = self._prefill_take(row, device)
+                if not take:
+                    continue
+                is_last = row.position + take == len(row.prompt_ids)
                 if batch_entries and total_tokens + take > chunk_budget:
                     continue
                 part = row.prompt_ids[row.position : row.position + take]
