@@ -36,8 +36,11 @@ def test_output_boundaries(provider_case, monkeypatch, boundary):
         expected = "7"
     elif boundary == "min_tokens":
         request = replace(request, min_tokens=3, stop_token_ids=(7, 8), eos_token_id=99)
-        if obj.provider_name == "dflash2":
-            expected = ""  # AR's rule: min_tokens holds back EOS, not a named stop token.
+        if obj.provider_name != "dflash2":  # raw argmax cannot hold back EOS
+            with pytest.raises(NotImplementedError, match="min_tokens"):
+                list(obj.stream_detailed(request))
+            return
+        expected = ""  # AR's rule: min_tokens holds back EOS, not a named stop token.
     elif boundary == "unmatched_prefix":
         request = replace(request, stop_token_sequences=((8, 10),))
     else:

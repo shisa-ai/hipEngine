@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.feature_draft import FeatureDraftTextProvider
+from hipengine.generation.feature_draft import FeatureDraftTextProvider, raw_greedy_blockers
 from hipengine.generation.registry import GenerationRequest
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
@@ -101,12 +101,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
                 "Qwen3.5 DSpine bring-up implements greedy (temperature=0); "
                 "sampled speculative acceptance is not implemented"
             )
-        blockers = []
-        if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
-
+        blockers = raw_greedy_blockers(request)
         if blockers:
             raise NotImplementedError("Qwen3.5 DSpine does not implement: " + ", ".join(blockers))
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
