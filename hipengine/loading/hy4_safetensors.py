@@ -278,10 +278,10 @@ class EngramShardReader:
                 if os.preadv(fds[table[i]], [raw[i]], int(where[i])) != self.row_bytes:
                     raise EOFError(f"short read for Engram row {unique[i]}")
 
-        if len(unique) <= 16:
+        if len(unique) <= 1:
             gather(0, len(unique))
-        else:
-            edges = np.linspace(0, len(unique), min(self._workers, len(unique) // 8) + 1).astype(int)
+        else:  # One token's 16 rows take 0.5 ms this way and 2 ms in sequence.
+            edges = np.linspace(0, len(unique), min(self._workers, len(unique)) + 1).astype(int)
             for job in [self._pool.submit(gather, lo, hi) for lo, hi in zip(edges, edges[1:])]:
                 job.result()
         output = np.zeros((*ids.shape, self.layout.width), dtype=np.float32)
