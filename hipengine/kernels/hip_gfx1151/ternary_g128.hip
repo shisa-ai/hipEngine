@@ -64,22 +64,35 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
 
 __device__ __forceinline__ float grid(uint32_t k) { return k ? exp2f((int(k) - 328) * (1.f / 32)) : 0.f; }
 
+// The packed trits of 128 weights, read with few loads and split into chunks later.
+struct GroupTrits {
+  uint32_t q[6], h;
+  __device__ __forceinline__ void load(const uint8_t* qs, const uint8_t* qh) {
+    __builtin_memcpy(q, qs, sizeof(q));
+    h = half(qh);
+  }
+  template <int c>
+  __device__ __forceinline__ Trits chunk() const {
+    return {q[c], (q[4 + c / 2] >> (16 * (c & 1))) & 0xFFFFu, (h >> (8 * (c / 2))) & 0xFFu};
+  }
+};
+
 // kGroup: 128-weight groups per block. unpack() leaves code + kOffset in the lanes.
 struct T3_2 {
   static constexpr int kBytes = 108, kGroup = 4, kOffset = 1, kParts = 1;
   static __device__ __forceinline__ float scale(const uint8_t* b, int s) { return grid(b[s]); }
-  static __device__ __forceinline__ void load(const uint8_t* b, int s, int c, Trits* t) {
-    t[0] = fetch(b + 12 + 24 * s, b + 4 + 2 * s, c);
-  }
+  static __device__ __forceinline__ const uint8_t* trits(const uint8_t* b, int s, int) { return b + 12 + 24 * s; }
+  static __device__ __forceinline__ const uint8_t* heads(const uint8_t* b, int s, int) { return b + 4 + 2 * s; }
   static __device__ __forceinline__ void unpack(const Trits* t, int c, uint32_t* d) { add_trits(t[0], c, 1, d); }
 };
 struct U9_2 {
   static constexpr int kBytes = 106, kGroup = 2, kOffset = 4, kParts = 2;
   static __device__ __forceinline__ float scale(const uint8_t* b, int s) { return grid(b[s]); }
-  static __device__ __forceinline__ void load(const uint8_t* b, int s, int c, Trits* t) {
-    const uint8_t* p = b + 2 + 52 * s;
-    t[0] = fetch(p + 2, p, c);
-    t[1] = fetch(p + 26, p + 50, c);
+  static __device__ __forceinline__ const uint8_t* trits(const uint8_t* b, int s, int part) {
+    return b + 2 + 52 * s + (part ? 26 : 2);
+  }
+  static __device__ __forceinline__ const uint8_t* heads(const uint8_t* b, int s, int part) {
+    return b + 2 + 52 * s + (part ? 50 : 0);
   }
   static __device__ __forceinline__ void unpack(const Trits* t, int c, uint32_t* d) {
     add_trits(t[0], c, 3, d);
@@ -91,10 +104,11 @@ struct U27_1 {
   static __device__ __forceinline__ float scale(const uint8_t* b, int) {
     return float(*reinterpret_cast<const _Float16*>(b));
   }
-  static __device__ __forceinline__ void load(const uint8_t* b, int, int c, Trits* t) {
-    t[0] = fetch(b + 4, b + 2, c);
-    t[1] = fetch(b + 28, b + 52, c);
-    t[2] = fetch(b + 56, b + 54, c);
+  static __device__ __forceinline__ const uint8_t* trits(const uint8_t* b, int, int part) {
+    return b + (part == 0 ? 4 : part == 1 ? 28 : 56);
+  }
+  static __device__ __forceinline__ const uint8_t* heads(const uint8_t* b, int, int part) {
+    return b + (part == 0 ? 2 : part == 1 ? 52 : 54);
   }
   static __device__ __forceinline__ void unpack(const Trits* t, int c, uint32_t* d) {
     add_trits(t[0], c, 9, d);
@@ -105,7 +119,8 @@ struct U27_1 {
 template <typename F>
 __device__ __forceinline__ void digits(const uint8_t* b, int s, int c, uint32_t* d) {
   Trits t[F::kParts];
-  F::load(b, s, c, t);
+#pragma unroll
+  for (int part = 0; part < F::kParts; ++part) t[part] = fetch(F::trits(b, s, part), F::heads(b, s, part), c);
   F::unpack(t, c, d);
 }
 
@@ -300,95 +315,126 @@ __device__ __forceinline__ void panel(const uint8_t* x, const uint8_t* w, const 
 #pragma unroll
   for (int e = 0; e < kEach; ++e) line[e] = w + (size_t(matrix) * n + min(col0 + id + e * kSize, n - 1)) * row_bytes;
 
+  // Weights are read a group ahead of use, activations a chunk ahead.
+  GroupTrits now[kEach][F::kParts], next[kEach][F::kParts];
+  float now_scale[kEach], next_scale[kEach], xs = 0;
   i32x4 xv[2];
-  float xs = 0, ws[kEach];
-  Trits raw[kEach][F::kParts];
-  const auto read = [&](int j) {
-    const int group = j / 4, s = group % F::kGroup, at = group / F::kGroup * F::kBytes;
-    if (id < kRows) {
-      xv[0] = reinterpret_cast<const i32x4*>(xp + j * 32)[0];
-      xv[1] = reinterpret_cast<const i32x4*>(xp + j * 32)[1];
-      if (j % 4 == 0) xs = reinterpret_cast<const float*>(xp + k)[group];
-    }
-    if (id < kCols) {
+  const auto read_weights = [&](int group) {
+    if (id >= kCols) return;
+    const int s = group % F::kGroup, at = group / F::kGroup * F::kBytes;
 #pragma unroll
-      for (int e = 0; e < kEach; ++e) {
-        F::load(line[e] + at, s, j % 4, raw[e]);
-        if (j % 4 == 0) ws[e] = F::scale(line[e] + at, s);
-      }
+    for (int e = 0; e < kEach; ++e) {
+#pragma unroll
+      for (int part = 0; part < F::kParts; ++part)
+        next[e][part].load(F::trits(line[e] + at, s, part), F::heads(line[e] + at, s, part));
+      next_scale[e] = F::scale(line[e] + at, s);
     }
   };
-  const auto stage = [&](int j) {
-    const int buf = j & 1, scales = (j / 4) & 1;
+  const auto advance = [&] {
+#pragma unroll
+    for (int e = 0; e < kEach; ++e) {
+#pragma unroll
+      for (int part = 0; part < F::kParts; ++part) now[e][part] = next[e][part];
+      now_scale[e] = next_scale[e];
+    }
+  };
+  const auto read_x = [&](int group, int c) {
+    if (id >= kRows) return;
+    const i32x4* from = reinterpret_cast<const i32x4*>(xp + group * kSub + c * 32);
+    xv[0] = from[0];
+    xv[1] = from[1];
+    if (c == 0) xs = reinterpret_cast<const float*>(xp + k)[group];
+  };
+  // Puts chunk c of `now` and the last activations read into the shared buffer.
+  const auto stage = [&](int group, auto chunk) {
+    constexpr int c = decltype(chunk)::value, buf = c & 1;
     if (id < kRows) {
       sx[buf][0][id] = xv[0];
       sx[buf][1][id] = xv[1];
-      if (j % 4 == 0) x_scale[scales][id] = xs;
+      if (c == 0) x_scale[group & 1][id] = xs;
     }
     if (id < kCols) {
 #pragma unroll
       for (int e = 0; e < kEach; ++e) {
+        Trits raw[F::kParts];
+#pragma unroll
+        for (int part = 0; part < F::kParts; ++part) raw[part] = now[e][part].template chunk<c>();
         uint32_t d[8] = {};
-        F::unpack(raw[e], j % 4, d);
+        F::unpack(raw, c, d);
         i32x4 v[2];
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i / 4][i % 4] = int((d[i] + (128u - F::kOffset) * 0x01010101u) ^ 0x80808080u);
         sw[buf][0][id + e * kSize] = v[0];
         sw[buf][1][id + e * kSize] = v[1];
-        if (j % 4 == 0) w_scale[scales][id + e * kSize] = ws[e];
+        if (c == 0) w_scale[group & 1][id + e * kSize] = now_scale[e];
       }
     }
   };
 
-  const int r0 = wave / kAcross * 32, c0 = wave % kAcross * 64 + (lane & 15), chunks = k / 32;
+  const int r0 = wave / kAcross * 32, c0 = wave % kAcross * 64 + (lane & 15), groups = k / kSub;
   const int blocks = first + r0 + 16 < end ? 2 : first + r0 < end ? 1 : 0;
   float acc[2][4][8] = {};
   i32x8 sum[2][4] = {};
-  read(0);
-  stage(0);
-  read(1);
-  __syncthreads();
-#pragma unroll 1
-  for (int j = 0; j < chunks; ++j) {
-    const int buf = j & 1;
-    if (j + 1 < chunks) stage(j + 1);
-    if (j + 2 < chunks) read(j + 2);
-    if (blocks) {
+  const auto multiply = [&](int buf) {
 #pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        i32x4 b[4];
+    for (int half = 0; half < 2; ++half) {
+      i32x4 b[4];
 #pragma unroll
-        for (int h = 0; h < 4; ++h) b[h] = sw[buf][half][c0 + 16 * h];
+      for (int h = 0; h < 4; ++h) b[h] = sw[buf][half][c0 + 16 * h];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          if (i >= blocks) break;
-          const i32x4 a = sx[buf][half][r0 + 16 * i + (lane & 15)];
+      for (int i = 0; i < 2; ++i) {
+        if (i >= blocks) break;
+        const i32x4 a = sx[buf][half][r0 + 16 * i + (lane & 15)];
 #pragma unroll
-          for (int h = 0; h < 4; ++h)
-            sum[i][h] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b[h], sum[i][h], false);
-        }
-      }
-      if (j % 4 == 3) {
-        const int scales = (j / 4) & 1;
-        float bs[4];
-#pragma unroll
-        for (int h = 0; h < 4; ++h) bs[h] = w_scale[scales][c0 + 16 * h];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          if (i >= blocks) break;
-#pragma unroll
-          for (int v = 0; v < 8; ++v) {
-            const float as = x_scale[scales][r0 + 16 * i + 2 * v + (lane >> 4)];
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-              acc[i][h][v] += as * bs[h] * float(sum[i][h][v]);
-              sum[i][h][v] = 0;
-            }
-          }
-        }
+        for (int h = 0; h < 4; ++h)
+          sum[i][h] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b[h], sum[i][h], false);
       }
     }
-    if (j + 1 < chunks) __syncthreads();
+  };
+  read_weights(0);
+  read_x(0, 0);
+  advance();
+  stage(0, Int<0>{});
+  read_x(0, 1);
+  __syncthreads();
+#pragma unroll 1
+  for (int group = 0; group < groups; ++group) {
+    const bool more = group + 1 < groups;
+    stage(group, Int<1>{});
+    if (more) read_weights(group + 1);
+    read_x(group, 2);
+    multiply(0);
+    __syncthreads();
+    stage(group, Int<2>{});
+    read_x(group, 3);
+    multiply(1);
+    __syncthreads();
+    stage(group, Int<3>{});
+    if (more) read_x(group + 1, 0);
+    multiply(0);
+    __syncthreads();
+    if (more) {
+      advance();
+      stage(group + 1, Int<0>{});
+      read_x(group + 1, 1);
+    }
+    multiply(1);
+    float bs[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) bs[h] = w_scale[group & 1][c0 + 16 * h];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      if (i >= blocks) break;
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const float as = x_scale[group & 1][r0 + 16 * i + 2 * v + (lane >> 4)];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) acc[i][h][v] += as * bs[h] * float(sum[i][h][v]);
+      }
+#pragma unroll
+      for (int h = 0; h < 4; ++h) sum[i][h] = 0;
+    }
+    __syncthreads();
   }
   // Constant indices keep the accumulators in registers.
 #pragma unroll
