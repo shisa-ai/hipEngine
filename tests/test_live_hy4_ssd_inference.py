@@ -83,7 +83,7 @@ def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
 
     path, _ = hy4_model
     monkeypatch.delenv('HIPENGINE_EXECUTION_PROFILE', raising=False)
-    with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=20480,
+    with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=131072 + 8,
                      execution_profile=profile, max_active_requests=1)) as llm:
         llm.prepare()
         gen = llm._get_text_generator()
