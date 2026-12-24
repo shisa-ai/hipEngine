@@ -3731,6 +3731,15 @@ class NemochonkDeviceRunner:
                 runtime=self.runtime,
             )
 
+    def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
+        """Wait every few blocks of a large prompt batch.
+
+        A 4096-token batch of a 422B model is over six seconds of GPU work. One wait for all of it
+        looks like a stalled queue to ``gpu_stall``, which remaps the queue after two seconds.
+        """
+        if block_pos and block_pos % 8 == 0 and tokens >= 1024:
+            self.runtime.stream_synchronize(0)
+
     def _forward_impl(
         self,
         token_ids: Sequence[int],
@@ -3900,6 +3909,7 @@ class NemochonkDeviceRunner:
             )
 
         for block_pos, block in enumerate(blocks):
+            self._bound_queued_work(block_pos, tokens)
             b = block.index
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
@@ -4692,6 +4702,7 @@ class NemochonkDeviceRunner:
             )
 
         for block_pos, block in enumerate(blocks):
+            self._bound_queued_work(block_pos, total_tokens)
             b = block.index
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
