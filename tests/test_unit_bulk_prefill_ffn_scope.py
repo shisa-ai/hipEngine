@@ -59,9 +59,11 @@ def test_resumable_segment_binds_ffn_role_and_restores_on_failure():
         raise RuntimeError('injected segment failure')
     session._prefill_batch_native_layer_outer_segment_guarded = execute
     session._release_int8_prefill_oracles_after_call = lambda rows: events.append(rows)
+    # What these scopes contain is checked in test_unit_gguf_prefill_route_scopes.py.
+    session._prefill_route_sessions = lambda **_: linear.bulk_prefill_ffn_session()
     state = SimpleNamespace(sessions=(session,))
     with pytest.raises(RuntimeError, match='injected segment failure'):
-        session.prefill_batch_native_layer_outer_segment(state)
+        session.prefill_batch_native_layer_outer_resumable(state=state)
     assert linear._bulk_prefill_ffn_enabled.get() is False
     assert events == [(session,)]
 

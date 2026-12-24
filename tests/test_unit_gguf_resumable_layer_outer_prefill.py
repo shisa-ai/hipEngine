@@ -304,6 +304,7 @@ def _resumable_owner(
         use_wmma_prefill=False,
         use_gemv_decode=False,
         _release_int8_prefill_oracle_buffers=lambda: None,
+        _prefill_route_sessions=lambda **_: contextlib.nullcontext(),
     )
     owner.scratch = SimpleNamespace(
         max_positions=1024,

@@ -23812,22 +23812,23 @@ class Qwen35GGUFResidentSession:
                     " decode state before reusing the packed workspace slots"
                 )
         try:
-            if state is not None:
-                return self._prefill_batch_native_layer_outer_segment_guarded(
-                    state,
+            with self._prefill_route_sessions(multiple_sequences=len(session_tuple) > 1):
+                if state is not None:
+                    return self._prefill_batch_native_layer_outer_segment_guarded(
+                        state,
+                        layer_budget=layer_budget,
+                        stream=stream,
+                    )
+                return self._prefill_batch_native_layer_outer(
+                    prompt_tuple,
+                    sessions=session_tuple,
+                    chunks=chunks,
                     layer_budget=layer_budget,
                     stream=stream,
+                    executor_mode="layer_outer_resumable",
+                    target_hidden_chunk_sinks=target_hidden_chunk_sinks,
+                    suspend_in_place=suspend_in_place,
                 )
-            return self._prefill_batch_native_layer_outer(
-                prompt_tuple,
-                sessions=session_tuple,
-                chunks=chunks,
-                layer_budget=layer_budget,
-                stream=stream,
-                executor_mode="layer_outer_resumable",
-                target_hidden_chunk_sinks=target_hidden_chunk_sinks,
-                suspend_in_place=suspend_in_place,
-            )
         except BaseException:
             # A failed segment cannot be resumed, so its suspended-state
             # buffers must not be leaked. (A successful segment returns the
