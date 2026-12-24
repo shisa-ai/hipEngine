@@ -147,13 +147,13 @@ class _Bench:
     ("M", 8, 0, "[M]"),
     ("MM", 8, 0, "MM"),
     ("MMMMM", 8, 0, "MMMMM"),
-    # Today's gaps. The limit is not applied beside a plain row, so rows lose
-    # their drafts, run wider than allowed, or run where cycles are off.
-    ("MMMp", 2, 2, "MMMp"),
-    ("MMMp", 8, 2, "[MMM]+p"),
-    ("MMp", 1, 1, "MMp"),
-    ("MMp", 8, 0, "[MM]+p"),
-    # Plain rows that could share one batch run in several.
+    # The same limit beside a plain row.
+    ("MMMp", 2, 2, "[MM]+[M]+p"),
+    ("MMMp", 8, 2, "[MM]+[M]+p"),
+    ("MMp", 1, 1, "[M]+[M]+p"),
+    ("MxMp", 1, 1, "[M]+[M]+xp"),
+    ("MMp", 8, 0, "MM+p"),
+    # Today's gap. Plain rows that could share one batch run in several.
     ("xxp", 8, 0, "xx+p"),
     ("xxp", 8, 1, "x+x+p"),
     ("xxx", 8, 2, "xx+x"),

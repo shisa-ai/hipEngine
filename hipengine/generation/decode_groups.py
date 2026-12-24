@@ -146,11 +146,15 @@ class _Tick:
             able = tuple(rid for rid in ids if self._serves_alone(rid))
             if able and len(able) < len(ids):
                 self.split_by_peer = True
-                parts = [self._decide(part) for part in (
-                    able, tuple(rid for rid in ids if rid not in able))]
+                parts = (
+                    *(self._bounded(able) or (self._decide(able),)),
+                    self._decide(tuple(rid for rid in ids if rid not in able)),
+                )
                 if any(part.drafts for part in parts):
                     return tuple(sorted(parts, key=lambda part: not part.drafts))
-                return (self._plain(ids, *parts),)
+                if len(parts) == 2 and parts[0].plan is not None:
+                    return (self._plain(ids, *parts),)
+                return parts
         return (whole,)
 
     # ----------------------------------------------------------------- queries
