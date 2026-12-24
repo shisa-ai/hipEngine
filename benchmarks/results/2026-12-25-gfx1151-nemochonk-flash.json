@@ -168,13 +168,22 @@
  "server": {
   "commit": "6141da776",
   "command": "hipengine serve --max-context-tokens 131072 --max-active-requests 8",
-  "longest_pause_of_a_running_request_s": 0.07,
   "prompt_3374_tokens_s": 6.2,
   "same_text_new_question_s": 0.9,
-  "cached_tokens": 3072,
+  "cached_tokens": 3072
+ },
+ "overlapping_requests": {
+  "commit": "69004036b",
+  "command": "hipengine serve --max-context-tokens 131072 --max-active-requests 8",
+  "note": "Before 69004036b a new request waited for the running ones to finish.",
+  "short_request_sent_1_s_into_another_first_text_s": 0.62,
+  "prompt_3387_tokens_joining_a_running_request": {
+   "first_text_s": 8.5,
+   "longest_pause_of_the_running_request_s": 1.28
+  },
   "six_requests_at_once": {
    "tokens": 498,
-   "seconds": 16.3,
+   "seconds": 12.8,
    "correct": 6
   }
  }

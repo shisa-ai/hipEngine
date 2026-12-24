@@ -40,6 +40,8 @@ with 128 GB and let the GPU address 120 GiB of it.
 Requests share the KV pool. It holds every slot at full context, up to 4 GiB
 (about 540,000 tokens), or one full context if that is larger. A request reserves
 its prompt and output limit, and waits in the queue until that much is free.
+A new request joins the ones already generating. While its prompt runs, each
+512-token step pauses their replies for up to 1.3 s.
 
 ## Speed
 
