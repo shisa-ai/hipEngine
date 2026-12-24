@@ -5,9 +5,12 @@ import pytest
 from hipengine.loading import load_weight_index
 from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
 from hipengine.loading.nemochonk_gguf import (
-    InputRotations, a_log, gguf_params, nemochonk_spec_from_gguf, split_expert_tiers)
+    InputRotations, NemochonkGGUFWeights, a_log, gguf_params, nemochonk_spec_from_gguf, split_expert_tiers)
 from hipengine.models.nemochonk import NemochonkCapabilityMiss
+from hipengine.quant.gguf import dequantize_gguf_data
+from hipengine.quant.gguf_ternary import rotate_input
 from hipengine.runtime.nemochonk_reference import NemochonkReference
+from tests._nemochonk_gguf_tiny import write_tiny_nemochonk_gguf
 from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
 PATTERN = "M-M-M*E" + "MEMEM*E" * 6 + "MEMEMEM*E" + "MEMEM*E" * 4 + "MEM-M-"
@@ -103,3 +106,56 @@ def test_reference_applies_the_decay_lower_bound(tmp_path):
     free = logits(None)
     assert np.array_equal(logits(-1e6), free)
     assert not np.array_equal(logits(-1e-6), free)
+
+
+def test_gguf_weights_undo_the_rotation(tmp_path):
+    weights = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m"))
+    rng = np.random.default_rng(5)
+    for ours in ("model.layers.0.self_attn.wq.weight", "model.layers.0.mlp.w2.weight",
+                 "model.layers.2.self_attn.o_proj.weight", "model.layers.2.self_attn.wq.weight"):
+        name = weights.names[ours]
+        info = weights.tensors[name][1]
+        x = rng.standard_normal(info.shape[-1])
+        stored = dequantize_gguf_data(np.asarray(weights.storage(name)), info.ggml_type).astype("f8")
+        expected = stored @ rotate_input(x, weights.rotations.signs[len(x)], weights.rotations.blocks[name])
+        np.testing.assert_allclose(weights[ours] @ x, expected, atol=1e-5)
+    conv = np.asarray(weights.storage("blk.1.ssm_conv1d.weight"))
+    parts = [weights[f"model.layers.1.self_attn.{part}_conv1d.weight"] for part in "qkv"]
+    assert np.array_equal(np.concatenate(parts), conv)
+    stored = np.asarray(weights.storage("blk.1.ssm_a"))
+    np.testing.assert_allclose(-np.exp(weights["model.layers.1.self_attn.A_log"]), stored, rtol=1e-6)
+
+
+@pytest.mark.parametrize("projection", ["w1", "w2"])
+def test_gguf_experts_come_from_their_tier(tmp_path, projection):
+    weights = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m"))
+    in_high, rows = weights.expert_tiers(2, projection)
+    assert in_high.sum() == 3
+    n, k = weights.expert_shape(projection)
+    x = np.random.default_rng(1).standard_normal(k)
+    for expert in (int(np.flatnonzero(in_high)[0]), int(np.flatnonzero(~in_high)[-1])):
+        name, scale = weights.expert_stack(2, projection, bool(in_high[expert]))
+        raw, kind = np.asarray(weights.storage(name))[rows[expert]], weights.tensors[name][1].ggml_type
+        y = dequantize_gguf_data(raw, kind).astype("f8") @ rotate_input(
+            x, weights.rotations.signs[k], weights.rotations.blocks[name])
+        y *= np.asarray(weights.storage(scale)).reshape(-1, n)[rows[expert]]
+        np.testing.assert_allclose(weights.expert_matrix(2, projection, expert) @ x, y, atol=1e-5)
+
+
+def test_reference_runs_the_gguf(tmp_path):
+    weights = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "m"))
+    tokens = list(range(20, 44))  # Past the indexer's top-k of 16.
+    full = NemochonkReference(weights.spec, weights, capacity=32).forward(tokens)
+    assert full.shape == (24, 512) and np.isfinite(full).all() and full.std() > 0
+    split = NemochonkReference(weights.spec, weights, capacity=32)
+    parts = np.concatenate([split.forward(tokens[:7]), split.forward(tokens[7:])])
+    np.testing.assert_allclose(parts, full, atol=5e-2 * full.std())
+
+
+def test_incomplete_ggufs_are_refused(tmp_path):
+    with pytest.raises(NemochonkCapabilityMiss, match="blk.2.ffn_routed_up.weight"):
+        NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path / "a", drop="blk.2.ffn_routed_up.weight"))
+    folder = write_tiny_nemochonk_gguf(tmp_path / "b")
+    (folder / "tiny-00002-of-00002.gguf").unlink()
+    with pytest.raises(NemochonkCapabilityMiss, match="2 shards"):
+        NemochonkGGUFWeights(folder)

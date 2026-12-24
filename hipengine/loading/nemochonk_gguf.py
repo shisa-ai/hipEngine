@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from hipengine.loading.gguf import GGUFTensorInfo, discover_gguf_files, scan_gguf
+from hipengine.loading.nemochonk import NemochonkHostWeights, bf16_bits_to_float32, expected_nemochonk_tensors
 from hipengine.models.nemochonk import NemochonkCapabilityMiss, NemochonkSpec, parse_nemochonk_spec
+from hipengine.quant.gguf import dequantize_gguf_data, numpy_storage_dtype
+from hipengine.quant.gguf_ternary import rotate_input
 
 ARCHITECTURE = "mistral-large5"
 _ROTATION = "prism.hadamard."
@@ -128,4 +133,165 @@ def split_expert_tiers(low: np.ndarray, high: np.ndarray) -> tuple[np.ndarray, n
     return in_high, rows
 
 
-__all__ = ["ARCHITECTURE", "InputRotations", "a_log", "gguf_params", "nemochonk_spec_from_gguf", "split_expert_tiers"]
+_GDP = {"wq.weight": "attn_q.weight", "wk.weight": "attn_k.weight", "wv.weight": "attn_v.weight",
+        "wo_gate.weight": "attn_gate.weight", "o_proj.weight": "attn_output.weight",
+        "w_decay.weight": "ssm_alpha.weight", "w_beta.weight": "ssm_beta.weight",
+        "o_norm.weight": "ssm_norm.weight", "A_log": "ssm_a", "dt_bias": "ssm_dt.bias"}
+_MQA = {name: _GDP[name] for name in ("wq.weight", "wk.weight", "wv.weight", "o_proj.weight")}
+_INDEXER = {"q_input_norm.weight": "q_norm.weight", "q_input_norm.bias": "q_norm.bias",
+            "wq_b.weight": "attn_q_b.weight", "wk.weight": "attn_k.weight", "weights_proj.weight": "proj.weight",
+            "k_norm.weight": "k_norm.weight", "k_norm.bias": "k_norm.bias"}
+_WIDE = {"read_logit": "read", "write_logit": "write", "retention_logit": "retain"}
+_MOE = {"shortcut_norm.weight": "ffn_shortcut_norm.weight", "gate.weight": "ffn_gate_inp.weight",
+        "shortcut_wide_residual.read_logit": "wres_shortcut_read.weight", "router_biases": "exp_probs_b.bias",
+        "routed_expert_down_proj.weight": "ffn_routed_down.weight", "routed_expert_norm.weight": "ffn_routed_norm.weight",
+        "routed_expert_up_proj.weight": "ffn_routed_up.weight", "shared_experts.w1.weight": "ffn_up_shexp.weight",
+        "shared_experts.w2.weight": "ffn_down_shexp.weight"}
+_CONV = ("q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight")
+EXPERT_STACKS = {"w1": "up", "w2": "down"}
+
+
+def gguf_tensor_names(spec: NemochonkSpec) -> dict[str, str]:
+    """Runtime name to GGUF name, for everything but the experts and the merged convolution."""
+    names = {"model.embed_tokens.weight": "token_embd.weight", "lm_head.weight": "output.weight",
+             "model.norm.weight": "output_norm.weight",
+             "model.wide_residual_readout.read_logit": "output_wres_read.weight"}
+    for block in spec.blocks:
+        ours, theirs = f"model.layers.{block.index}.", f"blk.{block.index}."
+
+        def add(prefix: str, table: Mapping[str, str], stem: str = "", suffix: str = "") -> None:
+            names.update({f"{ours}{prefix}{a}": f"{theirs}{stem}{b}{suffix}" for a, b in table.items()})
+
+        add("", {"input_layernorm.weight": "attn_norm.weight"})
+        add("attention_wide_residual.", _WIDE, "wres_attn_", ".weight")
+        add("self_attn.", _GDP if block.is_gdp else _MQA)
+        if block.has_indexer:
+            add("self_attn.indexer.", _INDEXER, "indexer.")
+        if block.has_ffn:
+            add("", {"post_attention_layernorm.weight": "ffn_norm.weight"})
+            add("ffn_wide_residual.", _WIDE, "wres_ffn_", ".weight")
+        if block.ffn == "dense":
+            add("mlp.", {"w1.weight": "ffn_up.weight", "w2.weight": "ffn_down.weight"})
+        elif block.is_moe:
+            add("mlp.", _MOE)
+    return names
+
+
+class NemochonkGGUFWeights(NemochonkHostWeights):
+    """Host access to a (sharded) GGUF under the runtime names.
+
+    ``storage`` returns the packed bytes, whose matrices expect rotated input.
+    ``[]`` and ``expert_matrix`` return FP32 matrices for unrotated input. Nothing
+    is cached.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        shards = [scan_gguf(p) for p in discover_gguf_files(path)]
+        self.metadata = shards[0].metadata
+        count = int(self.metadata.get("split.count", 1) or 1)
+        numbers = [int(shard.metadata.get("split.no", 0)) for shard in shards]
+        if numbers != list(range(count)):
+            raise NemochonkCapabilityMiss(f"the GGUF has {count} shards, found numbers {numbers}")
+        self.tensors: dict[str, tuple[Path, GGUFTensorInfo]] = {
+            tensor.name: (shard.path, tensor) for shard in shards for tensor in shard.tensors}
+        super().__init__(nemochonk_spec_from_gguf(self.metadata), arrays={})
+        self.rotations = InputRotations.from_metadata(self.metadata)
+        self.names = gguf_tensor_names(self.spec)
+        self._check()
+
+    def _check(self) -> None:
+        spec = self.spec
+        expected = {name: tuple(shape) for name, (_, shape) in expected_nemochonk_tensors(spec).items()
+                    if ".mlp.experts." not in name and not name.endswith(_CONV)}
+        if expected.keys() != self.names.keys():
+            raise NemochonkCapabilityMiss(f"unmapped weights: {sorted(expected.keys() ^ self.names.keys())[:4]}")
+        shapes = {self.names[name]: shape for name, shape in expected.items()}
+        for block in spec.blocks:
+            if block.is_gdp:
+                shapes[f"blk.{block.index}.ssm_conv1d.weight"] = (spec.gdp_conv_dim, spec.gdp_conv_kernel)
+            if block.is_moe:
+                for projection, stack in EXPERT_STACKS.items():
+                    n, k = self.expert_shape(projection)
+                    in_high, _ = self.expert_tiers(block.index, projection)
+                    for high, rows in ((True, int(in_high.sum())), (False, int((~in_high).sum()))):
+                        if rows:
+                            name = self._stack(block.index, projection, high)
+                            shapes[f"{name}.weight"] = (rows, n, k)
+                            shapes[f"{name}.scale"] = (rows, n)
+        for name, shape in shapes.items():
+            if name not in self.tensors:
+                raise NemochonkCapabilityMiss(f"the GGUF has no {name}")
+            found = self.tensors[name][1].shape
+            if int(np.prod(found)) != int(np.prod(shape)) or found[-1] != shape[-1]:
+                raise NemochonkCapabilityMiss(f"{name} has shape {found}, expected {shape}")
+
+    def expert_shape(self, projection: str) -> tuple[int, int]:
+        latent, inner = self.spec.expert_latent_dim, self.spec.expert_hidden_dim
+        return (inner, latent) if projection == "w1" else (latent, inner)
+
+    @staticmethod
+    def _stack(block: int, projection: str, high: bool) -> str:
+        return f"blk.{block}.ffn_{EXPERT_STACKS[projection]}_exps{'_hi' if high else ''}"
+
+    def expert_stack(self, block: int, projection: str, high: bool) -> tuple[str, str]:
+        """GGUF names of one tier's weights and row scales."""
+        name = self._stack(block, projection, high)
+        return f"{name}.weight", f"{name}.scale"
+
+    def expert_tiers(self, block: int, projection: str) -> tuple[np.ndarray, np.ndarray]:
+        stem = f"blk.{block}.ffn_{EXPERT_STACKS[projection]}_map_"
+        return split_expert_tiers(self.storage(f"{stem}lo.weight"), self.storage(f"{stem}hi.weight"))
+
+    def storage(self, name: str) -> np.ndarray:
+        """Read-only map of a GGUF tensor as stored."""
+        if name not in self.tensors:
+            raise NemochonkCapabilityMiss(f"the GGUF has no {name}")
+        path, info = self.tensors[name]
+        return np.memmap(path, mode="r", dtype=numpy_storage_dtype(info.ggml_type), offset=info.data_offset,
+                         shape=info.byte_shape)
+
+    def _float32(self, name: str, expert: int | None = None) -> np.ndarray:
+        raw, info = self.storage(name), self.tensors[name][1]
+        if expert is not None:
+            raw = raw[expert]
+        if info.ggml_type_name == "BF16":
+            values = bf16_bits_to_float32(np.asarray(raw))
+        else:
+            values = np.asarray(dequantize_gguf_data(raw, info.ggml_type), np.float32)
+        block = self.rotations.blocks.get(name)
+        if block is None:
+            return values
+        # (H S)^T applied to each row: H is symmetric.
+        return rotate_input(values, np.float32(1), block) * self.rotations.signs[values.shape[-1]]
+
+    def has(self, name: str) -> bool:
+        return name in self.names or (name.endswith(_CONV) and self._conv_owner(name) in self.tensors)
+
+    @staticmethod
+    def _conv_owner(name: str) -> str:
+        return f"blk.{name.split('.')[2]}.ssm_conv1d.weight"
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        if name.endswith(_CONV):
+            spec = self.spec
+            ends = np.cumsum([0, spec.gdp_q_dim, spec.gdp_k_dim, spec.gdp_v_dim])
+            part = next(i for i, leaf in enumerate(_CONV) if name.endswith(leaf))
+            values = self._float32(self._conv_owner(name)).reshape(spec.gdp_conv_dim, spec.gdp_conv_kernel)
+            return values[ends[part]:ends[part + 1]]
+        if name not in self.names:
+            raise KeyError(f"NemoChonk weight {name!r} is not in the GGUF")
+        values = self._float32(self.names[name])
+        return a_log(values) if name.endswith(".A_log") else values
+
+    def expert_matrix(self, block: int | str, projection: str, expert: int) -> np.ndarray:
+        in_high, rows = self.expert_tiers(int(block), projection)
+        if not 0 <= expert < len(rows):
+            raise IndexError(f"expert {expert} out of range for block {block} {projection}")
+        row = int(rows[expert])
+        weight, scale = self.expert_stack(int(block), projection, bool(in_high[expert]))
+        row_scale = np.asarray(self.storage(scale)).reshape(-1, self.expert_shape(projection)[0])[row]
+        return self._float32(weight, row) * row_scale[:, None]
+
+
+__all__ = ["ARCHITECTURE", "EXPERT_STACKS", "InputRotations", "NemochonkGGUFWeights", "a_log", "gguf_params",
+           "gguf_tensor_names", "nemochonk_spec_from_gguf", "split_expert_tiers"]
