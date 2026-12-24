@@ -4,7 +4,7 @@ owns: Open gfx1151 short-prompt serving no-progress stall: reproduction, KFD/AQL
 ---
 # Debugging the gfx1151 short-prompt serving stall
 
-**Status:** open, reproducible; one stall captured with a frozen active HQD and decoded AQL head, then later drained without a logged reset<br>
+**Status:** open; reproduced on two machines. On zbook the queue head is held by hung shader waves, not by an unserviced queue<br>
 **Last updated:** 2026-12-24<br>
 **Capture host:** Framework Desktop, Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), kernel `7.3.8-1-cachyos`, MES `0x96`<br>
 **Reproducer:** [`scripts/repro_gfx1151_serving_stall.py`](../../scripts/repro_gfx1151_serving_stall.py), commit `3ae7621d1`<br>
@@ -19,7 +19,7 @@ machine should run to confirm or reject the same behavior. The older 128K
 prefill record is in [`DEBUG-GFX1151-STALL.md`](DEBUG-GFX1151-STALL.md); this
 document does not replace it.
 
-> **Evidence boundary:** the capture proves that a real, active 1 MiB AQL
+> **Evidence boundary (first capture, Framework):** the capture proves that a real, active 1 MiB AQL
 > queue held an unretired kernel dispatch with no reported hardware error for
 > more than two minutes. It does **not** yet distinguish a stuck shader/wave
 > from a CP/MES queue-service stall, does not prove the named kernel is faulty,
@@ -62,6 +62,93 @@ The strongest new lead is the **named unretired head dispatch**. The next work
 is to separate a shader/wave hang in that dispatch from a CP/MES queue-service
 stall, and to test whether the queue-count and GFXOFF workarounds reported in
 TheRock#9306 affect this gfx1151 stall.
+
+## ZBook replication and wave capture (24 December 2026)
+
+Host: HP ZBook Ultra G1a, `gfx1151`, kernel `7.4.0-2-cachyos`, booted the same
+day. MES `0x96`, MES KIQ `0x75`, MEC `0x24`, RLC `0x11530506` and the HIP build
+match the Framework host. SMC firmware differs (`0x0a640700`), and so do the
+`amdgpu` debug parameters, which are all at their defaults.
+
+### What the GPU is stuck on
+
+The stall captured on zbook held **eight live waves whose PCs did not change
+over 5 s**. All eight belong to the dispatch in the slot just behind
+`CP_HQD_PQ_RPTR`, which was
+`q5_k_t16_dense_rowtile_gemv_kernel<uint16_t, 4, 8, 0, false>` in batched
+decode. They form two four-wave workgroups on one WGP (`se0.sa0.wgp0`):
+
+| Waves | PC | State |
+| --- | --- | --- |
+| 6 | `+0x12ec` | past `s_barrier`, `IN_BARRIER=1`, waiting for the fourth wave of their group |
+| 1 | `+0x60` | at `s_waitcnt lgkmcnt(0)` with `LGKM_CNT=2`: two scalar loads have not returned |
+| 1 | `+0x0` | has not run its first instruction |
+
+So the slot behind the read pointer **is** the in-flight dispatch, and a hung
+shader is what holds the queue. Both blocking waves are waiting on requests
+served by the shader sequencer cache (SQC): scalar data for one, instructions
+for the other. That the SQC or its path to memory loses the request is a
+**hypothesis**, not a finding.
+
+Two limits on this capture:
+
+- The stall began within about a second of a debugfs wave read, so the read may
+  have triggered it. A later stall on the same boot had no reads before it
+  (onset about 181 s into traffic), so reads are not required. Its waves were
+  not captured.
+- `EXEC`, `MODE` and `GPR_ALLOC` read zero for the two blocking waves. Busy
+  healthy waves sometimes read that way too, so it does not mean the waves were
+  uninitialised.
+
+The head kernel differs from the Framework capture (Q4 dense WMMA prefill), so
+no single kernel is the cause.
+
+### A killed stall can leave the GPU degraded
+
+After SIGKILL of the first stalled server, the driver logged
+`failed to wait on hqd deactivate`, `queue id 0x1 at pasid ... is reset` and
+`device wedged, but no recovery needed`. The two blocking waves were still
+resident, now with a context save pending, and the GPU read 100% busy at
+2.9 GHz **with no KFD client**. A page fault from `SQC (inst)` at the dead
+process's code page followed. A debugfs MODE2 reset cleared it in about 3 s.
+A second killed stall did not leave the GPU busy, so this is intermittent.
+
+**Rounds that start on a busy, clientless GPU do not count.** Before each round:
+
+```bash
+ls /sys/class/kfd/kfd/proc/                        # must be empty
+cat /sys/class/drm/card1/device/gpu_busy_percent   # must fall below 10
+sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise reset; affects every GPU client
+```
+
+### Corrections to the first capture
+
+- `CP_HQD_PERSISTENT_STATE` bit 31 is `DISP_ACTIVE`. It reads both 0 and 1
+  during healthy work, and 0 in a stall with waves resident. It does not
+  separate hang classes.
+- `GPU_MAX_HW_QUEUES` was unset in the environment, but the `hip_gfx1151`
+  backend defaults it to **2**. The runs above used two queues, not four.
+- TheRock#9306 reports no waves at its hangs. This stall has waves, so treat it
+  as a different class.
+- The kernel keeps GFXOFF enabled during compute here: `v7.4`
+  `amdgpu_amdkfd_set_compute_idle` only disables it for MES KIQ versions up to
+  64, and this firmware is 117. A GFXOFF-off arm is therefore a real test.
+
+### Tools
+
+```bash
+# after a stall; read-only, about 6 s
+sudo python3 scripts/capture_gfx1151_stall.py PID OUTDIR [--umr UMR_CHECKOUT]
+
+# mitigation A/B: fresh server per round, clean-GPU check, capture on stall
+python3 scripts/run_gfx1151_stall_arms.py --out DIR --rounds 3 --seconds 600 \
+  --arm default --arm gfxoff-off,gfxoff=0 --arm q1,GPU_MAX_HW_QUEUES=1
+
+# JIT cache copy with launch-time instruction prefetch disabled
+python3 scripts/patch_kernel_inst_pref.py OUT_CACHE
+```
+
+The runner needs passwordless sudo and a host with no other GPU user.
 
 ## Environment at capture
 
@@ -339,8 +426,9 @@ do not assume the stalled queue is permanent, and do not wait to capture it.
 
 | Hypothesis | Current evidence | Next discriminating test |
 | --- | --- | --- |
-| CP/MES queue-service stall (queue active, no waves) | HQD active/non-empty with valid packets, error 0, frozen >2 min; GPU 100%/47 W | Capture MEC pipe busy state and waves (`umr` or equivalent) during a fresh stall; test GFXOFF off and queue-count caps |
-| Stuck shader/wave in the named q4_t16 dense WMMA prefill kernel | Named unretired head dispatch; no wave state captured | Read waves/PC/SPI status at stall; test kernel variant or input/shape that avoids that dispatch; compare with layer-drain behavior |
+| CP/MES queue-service stall (queue active, no waves) | **Rejected on zbook:** waves of the head dispatch are resident and frozen. Not checked on the Framework host | Run `capture_gfx1151_stall.py` on a Framework stall |
+| Hung wave waiting on an SQC request | One zbook capture: one wave with two unreturned scalar loads, one with no first instruction | More captures; `INST_PREF_SIZE=0` arm |
+| Fault in one named kernel | **Weakened:** the head was a Q4 WMMA prefill kernel on one host and a Q5 decode GEMV on the other | Compare heads across more captures |
 | Barrier/signal dependency problem | Three `BARRIER_AND` packets are queued behind the head; their signal values were not captured | Capture the dependency signal values at stall; check whether the head kernel is waiting on a signal or the queue is waiting on a barrier |
 | Multi-queue / oversubscription / cross-HQD interaction | Process had two 1 MiB queues and one 4 KiB queue; TheRock#9306 reports queue-count and GFXOFF workarounds | Run matched rounds with `GPU_MAX_HW_QUEUES=1` and `2`, and with GFXOFF disabled, resetting the GPU between rounds |
 | Firmware/kernel regression | TheRock#9306 reports firmware/version sensitivity; this host is on MES `0x96`, kernel `7.3.8-1-cachyos` | Repeat the same reproducer on zbook and the EPYC machine with exact firmware/kernel recording; compare stall rates and HQD state |
