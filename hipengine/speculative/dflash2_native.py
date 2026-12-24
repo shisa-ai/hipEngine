@@ -15,6 +15,7 @@ driver.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -114,6 +115,19 @@ def _quantize_q4_k_tiles(arr: np.ndarray) -> np.ndarray:
 def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
     tiles = repack_gguf_q8_0_tile16(_quantize_q8_0_raw(arr))
     return np.ascontiguousarray(tiles.tiles)
+
+
+@dataclass
+class DraftWindow:
+    """An owned copy of a drafter's projected context, ending at ``position``."""
+
+    position: int
+    rows: int
+    buffers: list  # K then V for each layer
+
+    @property
+    def nbytes(self) -> int:
+        return sum(buffer.nbytes for buffer in self.buffers)
 
 
 class DFlash2NativeDrafter:
@@ -492,7 +506,7 @@ class DFlash2NativeDrafter:
 
     def _reserve(self, rows: int) -> int:
         """Return the physical append offset; compact evicted rows first."""
-        held = self.held_rows()
+        held = self.ctx_len - self._kv_start
         if held + rows <= self._kv_capacity:
             return held
         if self.sliding_window <= 0:
@@ -517,17 +531,40 @@ class DFlash2NativeDrafter:
         self.ctx_len = 0
         self._kv_start = 0
 
-    def held_rows(self) -> int:
-        """Return how many context rows are resident, ending at ``ctx_len``."""
-        return self.ctx_len - self._kv_start
+    def save_window(self) -> DraftWindow:
+        """Copy the context rows attention can still reach at the current position."""
+        held = self.ctx_len - self._kv_start
+        rows = min(held, self.sliding_window) if self.sliding_window > 0 else held
+        window = DraftWindow(self.ctx_len, rows, [])
+        try:
+            for source, features in [
+                (buffer, self.kv_features * width)
+                for k, v in zip(self.ctx_k, self.ctx_v, strict=True) for buffer, width in ((k, 4), (v, 2))
+            ] if rows else ():
+                window.buffers.append(malloc(rows * features, runtime=self.runtime))
+                self.runtime.memcpy(
+                    window.buffers[-1].ptr, source.ptr + (held - rows) * features, rows * features,
+                    HipMemcpyKind.DEVICE_TO_DEVICE)
+        except BaseException:
+            self.release_window(window)
+            raise
+        return window
 
-    def resume_window(self, position: int, rows: int) -> None:
-        """Adopt ``rows`` K/V rows already written from physical row 0, ending at ``position``."""
-        position, rows = int(position), int(rows)
-        if not 0 <= rows <= min(position, self._kv_capacity) or position > self.max_context_len:
+    def restore_window(self, window: DraftWindow) -> None:
+        """Make a saved window the whole resident context."""
+        if window.position > self.max_context_len or window.rows > self._kv_capacity:
             raise ValueError("DFlash2 draft window does not fit its context")
-        self.ctx_len = position
-        self._kv_start = position - rows
+        live = [buffer for pair in zip(self.ctx_k, self.ctx_v, strict=True) for buffer in pair]
+        for target, saved in zip(live, window.buffers, strict=bool(window.rows)):
+            self.runtime.memcpy(target.ptr, saved.ptr, saved.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+        self.ctx_len = window.position
+        self._kv_start = window.position - window.rows
+
+    def release_window(self, window: DraftWindow) -> None:
+        if window.buffers:
+            self.runtime.device_synchronize()  # a queued copy may still use them
+        while window.buffers:
+            free(window.buffers.pop(), runtime=self.runtime)
 
     def can_resume(self, length: int) -> bool:
         length = int(length)

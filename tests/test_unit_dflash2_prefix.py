@@ -1,12 +1,15 @@
 """DFlash2 prompt-prefix reuse: a resumed turn must see exactly the state a full prefill leaves."""
-from types import SimpleNamespace as NS
+from types import MethodType, SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
 from hipengine.core.memory import DeviceBuffer
+from hipengine.runtime.qwen35_gguf_state import RecurrentStateCopy, StateMemory
 from hipengine.speculative import dflash2_cycle as cycle
+from hipengine.speculative import dflash2_native as native_module
 from hipengine.speculative import dflash2_prefix as prefix_module
+from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
 from hipengine.speculative.dflash2_prefix import DFlash2PrefixCache, common_prefix
 
 WINDOW = 600
@@ -53,29 +56,33 @@ class _Rig:
     def __init__(self, monkeypatch):
         self.memory = memory = _Memory()
         self.prefills = []
-        for module in (cycle, prefix_module):
+        for module in (cycle, native_module):
             monkeypatch.setattr(module, "malloc", memory.malloc)
             monkeypatch.setattr(module, "free", memory.free)
         self.state = memory.malloc(8)
         self.kv = np.full(KV_ROWS, -1, np.int64)
         self.session = session = NS(
             runner=NS(hidden_size=4, weights=NS(config=NS(ssm_conv_kernel=4))), position=0,
-            _state_storage=lambda: NS(canonical=NS(linear=lambda: NS(buffers=(self.state,)))),
             last_native_spec_target_submitted=True)
 
         def reset():
             memory.view(self.state.ptr, 8).view(np.int64)[0] = 7
             session.position = 0
 
-        def restore(states, *, position):
-            for live, copy in states:
-                memory.memcpy(live.ptr, copy.ptr, live.nbytes, None)
-            session.position = position
+        def capture():
+            return RecurrentStateCopy.capture(
+                NS(buffers=(self.state,)), position=session.position,
+                memory=StateMemory(memory, memory.malloc, memory.free))
+
+        def restore(copy):
+            copy.require_source(NS(buffers=(self.state,)))
+            copy.storage.restore(copy.states, memory)
+            session.position = copy.position
 
         def prefill(ids, *, resume=None, dflash2_capture=None, **_):
             reset()
             if resume is not None:
-                resume.restore_target(session)
+                restore(resume)
             start = session.position
             assert len(ids) - start >= 4
             assert [int(t) for t in self.kv[:start]] == list(ids[:start]), "resumed on stale K/V"
@@ -87,14 +94,16 @@ class _Rig:
             return NS(token_id=self.hash % 50, logits=None)
 
         session.reset, session.prefill = reset, prefill
-        session._restore_linear_state_snapshot = restore
+        session.capture_recurrent_state = capture
         self.native = native = NS(
             block_size=8, ctx_len=0, _kv_start=0, sliding_window=WINDOW, kv_features=1,
+            runtime=memory, max_context_len=KV_ROWS, _kv_capacity=KV_ROWS,
             ctx_k=[memory.malloc(KV_ROWS * 4)], ctx_v=[memory.malloc(KV_ROWS * 2)],
             config=NS(target_layer_ids=(0,), mask_token_id=0))
         native.reset_context = lambda: native.__dict__.update(ctx_len=0, _kv_start=0)
-        native.held_rows = lambda: native.ctx_len - native._kv_start
-        native.resume_window = lambda p, rows: native.__dict__.update(ctx_len=p, _kv_start=p - rows)
+        # The drafter's own window copies run for real, over host memory.
+        for name in ("save_window", "restore_window", "release_window"):
+            setattr(native, name, MethodType(getattr(DFlash2NativeDrafter, name), native))
         native.skip_to = lambda p: native.__dict__.update(ctx_len=p, _kv_start=p)
 
         def append(ptrs, rows, positions, *, tap_dtype):
@@ -107,7 +116,7 @@ class _Rig:
             native.ctx_len += rows
 
         native.append_target_taps_device = append
-        self.cache = DFlash2PrefixCache(native, memory)
+        self.cache = DFlash2PrefixCache(native)
 
         def verify(_session, tokens, **_):
             # Provisional rows: K/V is written for the whole block, state is not.
@@ -278,7 +287,18 @@ def test_failed_copy_releases_its_partial_buffers(monkeypatch):
             raise MemoryError("full")
         return inner(nbytes)
 
-    monkeypatch.setattr(prefix_module, "malloc", malloc)
+    monkeypatch.setattr(native_module, "malloc", malloc)
     with pytest.raises(MemoryError):
         rig.cache.save()
     assert len(rig.memory.live) == before and not rig.cache.saves
+
+
+def test_a_copy_is_refused_once_the_session_state_moved(monkeypatch):
+    rig = _Rig(monkeypatch)
+    copy = rig.session.capture_recurrent_state()
+    with pytest.raises(RuntimeError, match="does not belong"):
+        copy.require_source(NS(buffers=(rig.memory.malloc(8),)))
+    copy.close()
+    copy.close()
+    with pytest.raises(RuntimeError, match="does not belong"):
+        copy.require_source(NS(buffers=(rig.state,)))

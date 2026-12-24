@@ -111,7 +111,7 @@ from hipengine.runtime.qwen35_gguf_workspace import (
     StandalonePackedBackingLease,
 )
 from hipengine.runtime.qwen35_gguf_state import (
-    ResidentStateStorage, StateMemory, resident_state_field,
+    RecurrentStateCopy, ResidentStateStorage, StateMemory, resident_state_field,
 )
 from hipengine.runtime.qwen35_gguf_graph_lifetime import (
     Qwen35GGUFGraphLifetime,
@@ -18569,6 +18569,23 @@ class Qwen35GGUFResidentSession:
         )
         self._hidden_seed_fp32_populated = False
 
+    def capture_recurrent_state(self) -> RecurrentStateCopy:
+        """Return an owned copy of the recurrent states at the current position."""
+
+        if self._packed_slots.deferred:
+            raise RuntimeError("GGUF recurrent state copy has unflushed packed state")
+        return RecurrentStateCopy.capture(
+            self._state_storage().canonical.linear(),
+            position=self.position,
+            memory=StateMemory(self.runtime or get_hip_runtime(), malloc, free),
+        )
+
+    def restore_recurrent_state(self, copy: RecurrentStateCopy) -> None:
+        """Put back a copy's recurrent states and position; K/V rows are the caller's claim."""
+
+        copy.require_source(self._state_storage().canonical.linear())
+        self._restore_linear_state_snapshot(copy.states, position=copy.position)
+
     def _free_linear_state_snapshot(self, snapshot: list[tuple[DeviceBuffer, DeviceBuffer]]) -> None:
         # Backing buffers are persistent and freed with the session.
         del snapshot
@@ -19925,7 +19942,7 @@ class Qwen35GGUFResidentSession:
         dflash2_capture: DFlash2HiddenCaptureTargets | None = None,
         dms_capture: DMSCaptureSink | None = None,
         record_gpu_stage_timings: bool = False,
-        resume: object | None = None,
+        resume: RecurrentStateCopy | None = None,
     ) -> Qwen35GGUFNextTokenProbeResult:
         """Consume prompt tokens once and return the greedy next token.
 
@@ -19946,9 +19963,8 @@ class Qwen35GGUFResidentSession:
         reused and carries only one hidden row across chunks.
 
         ``resume`` continues a prefix this session already holds: K/V rows below
-        ``resume.position`` must still be the ones ``token_ids`` produced, and
-        ``resume.restore_target(session)`` puts back the recurrent states of that
-        position. Only the remaining tokens are prefilled.
+        ``resume.position`` must still be the ones ``token_ids`` produced; the
+        copy supplies the recurrent states of that position. Only the remaining tokens are prefilled.
         """
 
         if not token_ids:
@@ -20211,7 +20227,7 @@ class Qwen35GGUFResidentSession:
         dms_capture: DMSCaptureSink | None = None,
         dms_pack_sink: object | None = None,
         record_gpu_stage_timings: bool = False,
-        resume: object | None = None,
+        resume: RecurrentStateCopy | None = None,
     ) -> Qwen35GGUFNextTokenProbeResult | None:
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -20355,7 +20371,7 @@ class Qwen35GGUFResidentSession:
         prefix_start = 0 if dms_reuse is None else len(dms_reuse.tokens)
         if resume is not None:
             prefix_start = int(resume.position)
-            resume.restore_target(self)
+            self.restore_recurrent_state(resume)
         if dms_reuse is not None:
             from hipengine.runtime.dms_prefix import restore_recurrent_prefix
             from hipengine.runtime.dms_prefill_cache import write_prefix

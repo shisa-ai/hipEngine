@@ -227,7 +227,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
 
         native = DFlash2NativeDrafter(
             self._config, self._weights, runtime=session.runtime, max_context_len=max_seq)
-        native.prefix_cache = DFlash2PrefixCache(native, session.runtime)
+        native.prefix_cache = DFlash2PrefixCache(native)
         return native
 
     def _cycle_steps(self, session, native, prompt_ids, request):

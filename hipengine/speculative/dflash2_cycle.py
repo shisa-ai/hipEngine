@@ -83,7 +83,7 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
                        return_logits: bool = False, start: int = 0, resume=None):
     """Prefill the target from ``start`` and feed the drafter its tap rows.
 
-    ``resume`` holds the target state at ``start``; the drafter's context already
+    ``resume`` is the prefix save at ``start``; the drafter's context already
     ends there.
     """
     hidden_size = int(session.runner.hidden_size)
@@ -100,7 +100,7 @@ def _prefill_with_taps(session, native, prompt_ids, tap_layers, runtime, *,
             hidden_size=hidden_size, rows=rows, buffers=buffers, start_row=first)
         probe = session.prefill(
             prompt_ids, use_bulk=True, dflash2_capture=targets, return_logits=return_logits,
-            **({"resume": resume} if resume is not None else {}))
+            **({"resume": resume.target} if resume is not None else {}))
         if not start:
             native.reset_context()
         if first > native.ctx_len:
@@ -123,7 +123,7 @@ def _prefill_reusing_prefix(session, native, prompt_ids, tap_layers, runtime, pr
     reused = start = 0
     if resume is not None:
         reused = start = resume.position
-        prefix.restore_draft(resume)
+        native.restore_window(resume.draft)
     # Until a segment completes, only the rows before it are known to be good.
     prefix.tokens = prefix.tokens[:start]
     for end in (*cuts, len(prompt_ids)):

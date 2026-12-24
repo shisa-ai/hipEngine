@@ -6,6 +6,9 @@ so every row before the first token that differs is still valid. The recurrent
 this cache copies both at chosen positions. A later prompt resumes at the
 deepest copy its shared prefix reaches and prefills only the rest.
 
+This module decides which positions to keep and match. The target session and the
+drafter each make, restore and release their own copies.
+
 The cache belongs to one drafter, which is leased to one request at a time, and
 is valid for one target session. It never holds K/V of its own, so a request
 that diverges invalidates the copies past the divergence.
@@ -13,9 +16,7 @@ that diverges invalidates the copies past the divergence.
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-from hipengine.core.hip import HipMemcpyKind
-from hipengine.core.memory import DeviceBuffer, free, malloc
+from typing import Any
 
 # Copies kept at once: a prompt end and a reply end for the current turn, plus a
 # shared system prompt and one earlier turn.
@@ -31,14 +32,12 @@ MIN_GAIN_TOKENS = 128
 
 @dataclass
 class _Save:
-    position: int
-    draft_rows: int
-    states: list  # (live state buffer, copy) pairs
-    draft: list  # per drafter layer: (K copy, V copy)
-    buffers: list
+    target: Any  # the session's recurrent states
+    draft: Any  # the drafter's context window
 
-    def restore_target(self, session) -> None:
-        session._restore_linear_state_snapshot(self.states, position=self.position)
+    @property
+    def position(self) -> int:
+        return self.target.position
 
 
 def common_prefix(a, b) -> int:
@@ -51,9 +50,8 @@ def common_prefix(a, b) -> int:
 
 
 class DFlash2PrefixCache:
-    def __init__(self, native, runtime) -> None:
+    def __init__(self, native) -> None:
         self.native = native
-        self.runtime = runtime
         self.session = None
         self.tokens: list[int] = []  # tokens whose target K/V the session holds
         self.saves: list[_Save] = []  # least recently used first
@@ -92,13 +90,6 @@ class DFlash2PrefixCache:
         """Record tokens the target has now processed, in order."""
         self.tokens.extend(int(token) for token in tokens)
 
-    def restore_draft(self, save: _Save) -> None:
-        native = self.native
-        for layer, (k, v) in enumerate(save.draft):
-            self._copy(native.ctx_k[layer].ptr, k.ptr, k.nbytes)
-            self._copy(native.ctx_v[layer].ptr, v.ptr, v.nbytes)
-        native.resume_window(save.position, save.draft_rows)
-
     def save(self) -> None:
         """Copy the live recurrent state and drafter window at the current position."""
         session, native = self.session, self.native
@@ -114,31 +105,17 @@ class DFlash2PrefixCache:
                 return
         while len(self.saves) >= MAX_SAVES:
             self._drop(self.saves[0])
-        held = native.held_rows()
-        rows = min(held, native.sliding_window) if native.sliding_window > 0 else held
-        buffers: list[DeviceBuffer] = []
-
-        def copy(source_ptr: int, nbytes: int) -> DeviceBuffer:
-            buffers.append(malloc(nbytes, runtime=self.runtime))
-            self._copy(buffers[-1].ptr, source_ptr, nbytes)
-            return buffers[-1]
-
+        target = session.capture_recurrent_state()
         try:
-            states = [(state, copy(state.ptr, state.nbytes))
-                      for state in session._state_storage().canonical.linear().buffers]
-            draft = []
-            for k, v in zip(native.ctx_k, native.ctx_v, strict=True) if rows else ():
-                k_row, v_row = native.kv_features * 4, native.kv_features * 2
-                draft.append((copy(k.ptr + (held - rows) * k_row, rows * k_row),
-                              copy(v.ptr + (held - rows) * v_row, rows * v_row)))
+            draft = native.save_window()
         except BaseException:
-            self._release(buffers)
+            target.close()
             raise
-        self.saves.append(_Save(position, rows, states, draft, buffers))
+        self.saves.append(_Save(target, draft))
 
     @property
     def nbytes(self) -> int:
-        return sum(buffer.nbytes for save in self.saves for buffer in save.buffers)
+        return sum(save.target.nbytes + save.draft.nbytes for save in self.saves)
 
     def clear(self) -> None:
         for save in tuple(self.saves):
@@ -146,15 +123,7 @@ class DFlash2PrefixCache:
         self.tokens = []
         self.session = None
 
-    def _copy(self, dst: int, src: int, nbytes: int) -> None:
-        self.runtime.memcpy(dst, src, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
-
     def _drop(self, save: _Save) -> None:
         self.saves.remove(save)
-        self._release(save.buffers)
-
-    def _release(self, buffers) -> None:
-        if buffers:
-            self.runtime.device_synchronize()  # a queued copy may still use them
-        for buffer in buffers:
-            free(buffer, runtime=self.runtime)
+        save.target.close()
+        self.native.release_window(save.draft)
