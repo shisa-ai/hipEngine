@@ -1,10 +1,10 @@
 """EOS selection must restore the same live state as the AR prefix."""
 
 import pytest
-import numpy as np
 
 from tests.test_live_gguf_int8_mtp import (
-    _MODEL, _hip_available, _assert_live_state, sessions, restore_kernel_registrations,
+    _MODEL, _hip_available, _assert_live_state, _assert_same_scores, _step_scores,
+    sessions, restore_kernel_registrations,
 )
 from hipengine.runtime.qwen35_gguf_mtp import Qwen35GGUFTransactionalVerifier
 from hipengine.speculative import DraftBatch, TargetVerifyBatch, TargetCommitPlan
@@ -66,7 +66,4 @@ def test_eos_recommit_matches_ar_state_and_cursor(sessions, eos_index, graph):
         reference.step(token, return_logits=False)
     _assert_live_state(target, reference)
     assert target.position == 5 + boundary
-    np.testing.assert_array_equal(
-        target.step(eos, return_logits=True).logits,
-        reference.step(eos, return_logits=True).logits,
-    )
+    _assert_same_scores(_step_scores(target, eos), _step_scores(reference, eos))

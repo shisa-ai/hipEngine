@@ -304,7 +304,11 @@ def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
     for attempt in range(_CANCELLATIONS):
         observed = _cancel_reused_request(llm, prompt, cache_mode=cache_mode, mtp=mtp)
         after = _trace(llm)
-        assert after == seeded, (
+        # Prefill releases one 36-byte block table that the next verify recreates, so
+        # a cancellation between the two leaves one allocation fewer, never more.
+        assert after["active_allocations"] in {
+            seeded["active_allocations"], seeded["active_allocations"] - 1}
+        assert {**after, "active_allocations": 0} == {**seeded, "active_allocations": 0}, (
             f"{label}: cancellation {attempt + 1} left the engine off its seeded "
             f"baseline ({observed['emitted']} tokens published, "
             f"finish={observed['finish']!r}); seeded={seeded} after={after}"
@@ -317,6 +321,7 @@ def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
         f"{label}: the request after the cancellations produced {repeated}, not "
         f"the seeded {seeded_ids}, so the reused prefix was corrupted"
     )
+    assert _trace(llm) == seeded, f"{label}: a full request did not restore the baseline"
 
 
 @pytest.mark.parametrize("cache_mode", CACHE_MODES)

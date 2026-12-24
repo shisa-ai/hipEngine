@@ -74,29 +74,68 @@ def _read(buffer, size=None):
     return host
 
 
-def _assert_live_state(target, reference):
-    assert target.position == reference.position
-    for name in ("layer_conv_states", "layer_recurrent_states", "full_key_caches", "full_value_caches"):
-        for actual, expected in zip(getattr(target.scratch, name), getattr(reference.scratch, name), strict=True):
-            if actual is None:
-                assert expected is None
-                continue
-            size = actual.nbytes
-            if name.startswith("full_"):
-                size = target.position * (size // target.scratch.max_positions)
-            np.testing.assert_array_equal(_read(actual, size), _read(expected, size), err_msg=name)
-    for actual, expected in zip(
-        target.scratch.full_kv_scale_metadata, reference.scratch.full_kv_scale_metadata, strict=True,
-    ):
+# A block verifies its rows together and plain decoding runs them one at a time, so
+# the two round differently. Relative L2 distance of verified from serial state,
+# worst layer, on gfx1151 with Q4_K_M:
+#   Conv and recurrent: usually 0.02, up to 0.14 on some phrases, where plain decoding
+#     also moves by 0.08 when only its prefill split changes. One row early or late
+#     gives 0.42 or more, and so does one wrong token.
+#   KV and its scales: at most 0.016. One wrong token gives 0.18 or more.
+_LINEAR_STATE_BOUND = 0.2
+_KV_BOUND = 0.05
+# Largest single logit difference: at most 0.49 when healthy.
+_SCORE_BOUND = 1.0
+
+
+def _distance(actual, expected, dtype, size):
+    left, right = (_read(DeviceBuffer(b.ptr, size)).view(dtype).astype(np.float64)
+                   for b in (actual, expected))
+    return float(np.linalg.norm(left - right) / max(np.linalg.norm(right), 1e-30))
+
+
+def _state_distances(target, reference):
+    """Relative distance per state kind, worst layer first."""
+    worst = {}
+
+    def note(name, actual, expected, dtype, size):
         if actual is None:
             assert expected is None
-            continue
+            return
+        worst[name] = max(worst.get(name, 0.0), _distance(actual, expected, dtype, size))
+
+    left, right = target.scratch, reference.scratch
+    for name in ("layer_conv_states", "layer_recurrent_states"):
+        for actual, expected in zip(getattr(left, name), getattr(right, name), strict=True):
+            note(name, actual, expected, np.float32, getattr(actual, "nbytes", 0))
+    for name in ("full_key_caches", "full_value_caches"):
+        for actual, expected in zip(getattr(left, name), getattr(right, name), strict=True):
+            size = target.position * (getattr(actual, "nbytes", 0) // left.max_positions)
+            note(name, actual, expected, np.int8, size)
+    for actual, expected in zip(left.full_kv_scale_metadata, right.full_kv_scale_metadata, strict=True):
         for name in ("k_scale", "v_scale"):
-            left, right = getattr(actual, name), getattr(expected, name)
-            size = target.position * 4 * left.dtype.itemsize
-            np.testing.assert_array_equal(
-                _read(DeviceBuffer(left.ptr, size)), _read(DeviceBuffer(right.ptr, size)), err_msg=name,
-            )
+            scale = getattr(actual, name, None)
+            size = 0 if scale is None else target.position * 4 * scale.dtype.itemsize
+            note(name, scale, getattr(expected, name, None), np.float32, size)
+    return worst
+
+
+def _assert_live_state(target, reference, *, exact=False):
+    """``exact`` asks for the same bytes, which only a restored snapshot gives."""
+    assert target.position == reference.position
+    distances = _state_distances(target, reference)
+    assert distances
+    for name, distance in distances.items():
+        bound = _LINEAR_STATE_BOUND if name.startswith("layer_") else _KV_BOUND
+        assert distance <= (0 if exact else bound), distances
+
+
+def _step_scores(session, token):
+    # A copy: the two sessions share one runner.
+    return np.array(session.step(token, return_logits=True).logits, dtype=np.float32).reshape(-1)
+
+
+def _assert_same_scores(actual, expected):
+    assert float(np.abs(actual - expected).max()) < _SCORE_BOUND
 
 
 @pytest.mark.parametrize("accepted", [0, 1, 3])
@@ -107,7 +146,15 @@ def test_int8_mtp_commit_matches_int8_ar(sessions, accepted, graph):
 
 @pytest.mark.parametrize("position,graph", [(254, False), (254, True), (1022, False), (1280, True)])
 def test_int8_mtp_commit_at_page_and_split_transitions(sessions, position, graph):
-    _run_commit_case(sessions, 1, graph, (9707,) * position)
+    from hipengine.loading import load_gguf_index
+    from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
+
+    # Real text: on one repeated token the model amplifies rounding, and a healthy
+    # block at 1,022 already differs by 0.21, close to what a wrong row gives.
+    text = (Path(__file__).resolve().parents[1] / "LICENSE").read_text()
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(load_gguf_index(_MODEL)).encode(text)
+    assert len(tokens) >= position
+    _run_commit_case(sessions, 1, graph, tuple(int(token) for token in tokens[:position]))
 
 
 def _run_commit_case(sessions, accepted, graph, prompt):
@@ -155,10 +202,12 @@ def _run_commit_case(sessions, accepted, graph, prompt):
     for token in candidates[:accepted]:
         reference.step(token, return_logits=False)
     _assert_live_state(target, reference)
+    # The bound has to reject the state of a neighbouring row, not only accept this one.
     correction = int(prepared.summary.next_tokens[0])
-    actual = target.step(correction, return_logits=True)
-    expected = reference.step(correction, return_logits=True)
-    np.testing.assert_array_equal(actual.logits, expected.logits)
+    expected = _step_scores(reference, correction)
+    late = _state_distances(target, reference)
+    assert min(late["layer_conv_states"], late["layer_recurrent_states"]) > _LINEAR_STATE_BOUND, late
+    _assert_same_scores(_step_scores(target, correction), expected)
 
 
 @pytest.mark.parametrize("graph", [False, True])
@@ -181,7 +230,7 @@ def test_int8_mtp_rollback_restores_live_payload_and_scales(sessions, graph):
             remaining_decode=(4,), allow_graph=graph,
         )
         verifier.rollback(prepared)
-    _assert_live_state(target, reference)
+    _assert_live_state(target, reference, exact=True)
     np.testing.assert_array_equal(
         target.step(root, return_logits=True).logits,
         reference.step(root, return_logits=True).logits,
@@ -229,6 +278,17 @@ def test_int8_real_nextn_matches_ar_category_suite(sessions, provider, prompt_ro
         target, provider, candidate_budget=3, quant="gguf_q4_k_m", target_verify_mode="native",
     ) as decoder:
         result = decoder.generate(prompt, max_new_tokens=length, use_bulk_prefill=True, prefill_draft=True)
-    assert result.token_ids == tuple(expected)
+    split = next((i for i, pair in enumerate(zip(result.token_ids, expected, strict=True))
+                  if pair[0] != pair[1]), None)
+    if split is not None:
+        # Rounding may only decide between tokens the target scores as nearly equal.
+        reference.prefill(prompt, use_bulk=True, return_logits=False)
+        for token in expected[:split - 1]:
+            reference.step(token, return_logits=False)
+        assert split > 0
+        scores = _step_scores(reference, expected[split - 1])
+        margin = float(scores[expected[split]] - scores[result.token_ids[split]])
+        print(f"tokens split at {split} with margin {margin:.3f}")
+        assert 0 <= margin < _SCORE_BOUND, (split, margin)
     assert result.cycles > 0
     assert result.gpu_accept_match_cpu
