@@ -3815,19 +3815,11 @@ class Qwen35GGUFMTP2Adapter:
         if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
             if verifier.last_device_proposal_fallback_reason != "target_graph_not_cached":
                 return proposal
-            def capture(drafts: int) -> None:
-                target.prepare_native_spec_target_graph(
-                    (int(proposal.root_token), *((0,) * drafts)),
-                    request_id=state.request_id,
-                    capture_prefill_gdn=True,
-                )
-
-            capture(budget)
-            # The longer graph can grow the verifier's buffers, and growth closes
-            # every live graph. The drafts already launched still need theirs.
-            if not verifier.device_proposal_ready(
-                    int(proposal.budget), remaining_decode=remaining_decode):
-                capture(int(proposal.budget))
+            target.prepare_native_spec_target_graph(
+                (int(proposal.root_token), *((0,) * budget)),
+                request_id=state.request_id,
+                capture_prefill_gdn=True,
+            )
             if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
                 return proposal
         executor = state.provider.executor

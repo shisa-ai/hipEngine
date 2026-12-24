@@ -100,3 +100,42 @@ def test_warmup_uses_bounded_cache_insertion(monkeypatch):
     assert len(session._native_spec_target_graphs) == 1
     assert closed == [2]
     assert list(session._native_spec_target_graphs.values()) == [graphs[-1]]
+
+
+@pytest.mark.parametrize("grows", (True, False))
+def test_a_deeper_capture_restores_the_graphs_its_buffer_growth_closed(grows):
+    session = object.__new__(Qwen35GGUFResidentSession)
+    session._capture_prefill_gdn_for_call = lambda value: False
+    captured, live = [], []
+
+    def capture(tokens, *, sampled_accept, **kwargs):
+        drafts = len(tokens) - 1
+        if grows and drafts > max((graph.drafts for graph in live), default=drafts):
+            for graph in tuple(live):
+                graph.close()
+        graph = SimpleNamespace(context_limit=256, closed=False, drafts=drafts,
+                                compatible_with=lambda *a, **k: True)
+
+        def close():
+            if graph.closed:
+                return
+            graph.closed = True
+            live.remove(graph)
+            cycle.clear_native_target_graph_aliases(session, graph)
+
+        graph.close = close
+        live.append(graph)
+        captured.append((drafts, sampled_accept))
+        return graph
+
+    session.capture_native_spec_target_graph = capture
+    session.prepare_native_spec_target_graph((5, 0, 0, 0), request_id=1)
+    session.prepare_native_spec_target_graph((5, 0, 0, 0), request_id=1, sampled_accept=True)
+    session.prepare_native_spec_target_graph((5, 0, 0, 0, 0, 0), request_id=1)
+
+    first = [(3, False), (3, True), (5, False)]
+    assert captured == first + ([(3, False), (3, True)] if grows else [])
+    for drafts, sampled in first:
+        graph = cycle.native_target_graph_alias(
+            session, drafts, device_accept=True, sampled=sampled)
+        assert graph.drafts == drafts and not graph.closed

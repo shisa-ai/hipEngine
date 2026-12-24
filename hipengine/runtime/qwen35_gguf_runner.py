@@ -30625,6 +30625,9 @@ class Qwen35GGUFResidentSession:
         ``sampled_accept`` warms the sampled accept/commit variant, which a row
         with a non-greedy sampler needs; the two variants are separate cache
         slots because their captured accept kernels differ.
+
+        A deeper graph can grow the verifier's buffers, which closes this
+        session's other graphs. Those are captured again before returning.
         """
 
         tokens = tuple(int(token) for token in input_token_ids)
@@ -30653,28 +30656,43 @@ class Qwen35GGUFResidentSession:
             ):
                 return True
             existing.close()
-        graph = self.capture_native_spec_target_graph(
-            tokens,
-            request_id=int(request_id),
-            bulk_attention_mode="native",
-            use_wmma_prefill=False,
-            capture_linear_state_rows=True,
-            capture_prefill_gdn=capture_prefill_gdn,
-            capture_pre_output_norm_hidden=True,
-            defer_linear_state_commit=True,
-            device_accept_commit=True,
-            sampled_accept=bool(sampled_accept),
-            verify_f32_residual=verify_f32_residual,
-            verify_f32_post_norm=verify_f32_post_norm,
-        )
-        set_native_target_graph_alias(
-            self, budget, graph, device_accept=True, sampled=sampled_accept,
-        )
+        def capture(row_tokens: tuple[int, ...], sampled: bool) -> list[tuple[int, bool]]:
+            others = [
+                (depth, other_sampled, other)
+                for (depth, device_accept, other_sampled), other in tuple(
+                    self.__dict__.get("_native_target_graph_aliases", {}).items())
+                if device_accept and not bool(getattr(other, "closed", False))
+            ]
+            graph = self.capture_native_spec_target_graph(
+                row_tokens,
+                request_id=int(request_id),
+                bulk_attention_mode="native",
+                use_wmma_prefill=False,
+                capture_linear_state_rows=True,
+                capture_prefill_gdn=capture_prefill_gdn,
+                capture_pre_output_norm_hidden=True,
+                defer_linear_state_commit=True,
+                device_accept_commit=True,
+                sampled_accept=sampled,
+                verify_f32_residual=verify_f32_residual,
+                verify_f32_post_norm=verify_f32_post_norm,
+            )
+            closed = [
+                (depth, other_sampled) for depth, other_sampled, other in others
+                if bool(getattr(other, "closed", False))
+            ]
+            depth = len(row_tokens) - 1
+            set_native_target_graph_alias(
+                self, depth, graph, device_accept=True, sampled=sampled)
+            _cache_native_target_graph(
+                self, (depth, True, int(graph.context_limit), sampled), graph)
+            return closed
+
         from hipengine.runtime.gguf_native_spec_cycle import _cache_native_target_graph
 
-        _cache_native_target_graph(
-            self, (budget, True, int(graph.context_limit), bool(sampled_accept)), graph,
-        )
+        # The buffers now fit the deepest graph, so restoring the rest closes nothing.
+        for depth, sampled in capture(tokens, bool(sampled_accept)):
+            capture((tokens[0], *((0,) * depth)), sampled)
         return True
 
     def verify_target_block_native_cycle(
