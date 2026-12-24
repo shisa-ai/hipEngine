@@ -6,7 +6,8 @@ Each case names the due rows by letter and the groups that must run, in order:
  M    wants drafts; the provider serves it alone
  x    wants drafts; the provider refuses it
  j    wants drafts; the provider serves it only beside another j
- d    registered for drafts, but its runner has stopped drafting
+ d    registered for drafts, but its runner has stopped drafting it
+ D    the same, and the provider would still accept it in a cycle
  p    plain; the provider refuses it
  q    plain; the provider would accept it in a shared cycle
 ====  ==========================================================
@@ -71,11 +72,11 @@ class _Bench:
                 rid = self.loop.submit_speculative([10], max_new_tokens=tokens, desired_candidate_count=1)
             self.letters[rid] = letter
             ids.append(rid)
-            if letter in "Mq":
+            if letter in "MDq":
                 self.runner.eligible.add(rid)
             if letter == "j":
                 self.runner.joint_rows.add(rid)
-            if letter == "d":
+            if letter in "dD":
                 self.runner.stopped.add(rid)
         return tuple(ids)
 
@@ -101,6 +102,11 @@ class _Bench:
         assert len(published) == len(set(published)), "a row was reported in two groups"
         if any(self.loop._speculative_candidate_counts.get(rid) for rid in ran):
             assert set(ran) <= set(published), "a row ran without a reason"
+        for plan in self.runner.plans:
+            for rid, asked, planned in zip(
+                    plan.request_ids, plan.requested_candidate_counts, plan.candidate_counts, strict=True):
+                assert asked == (self.letters[rid] not in "pq"), "a plan forgot what its row registered"
+                assert not planned or self.letters[rid] in "Mj", "a row that does not draft was planned to"
         limit = getattr(self.runner, "speculative_partition_max_requests", None)
         cycles = [ids for route, ids in self.runner.steps if route == "cycle" and len(ids) > 1]
         assert limit is None or all(len(ids) <= limit(None) for ids in cycles), "a cycle broke the limit"
@@ -140,6 +146,18 @@ class _Bench:
     # A row that stopped drafting is a plain row.
     ("dd", 8, 1, "dd"),
     ("dMd", 8, 1, "[M]+dd"),
+    # Also when the provider would still take it: it rides along without drafts.
+    ("D", 8, None, "D"),
+    ("DD", 8, None, "DD"),
+    ("Dq", 8, None, "Dq"),
+    ("Dp", 8, None, "Dp"),
+    ("DM", 8, None, "[DM]"),
+    ("DMq", 8, None, "[DMq]"),
+    ("DMp", 8, None, "[DM]+p"),
+    ("DdM", 8, None, "[DM]+d"),
+    ("DMM", 8, 2, "[MM]+D"),
+    ("DM", 8, 1, "[M]+D"),
+    ("DMM", 8, 0, "DMM"),
     # Below, at and above the width limit.
     ("M", 2, 2, "[M]"),
     ("MM", 2, 2, "[MM]"),
@@ -196,6 +214,24 @@ def test_groups_with_the_singleton_measurement_flag(monkeypatch, rows, groups) -
     bench = _Bench(together=1)
     bench.add(rows)
     assert bench.tick() == groups
+
+
+def test_a_row_that_stops_drafting_stays_in_the_shared_cycle_without_drafts() -> None:
+    bench = _Bench()
+    first, second = bench.add("MM")
+    assert bench.tick() == "[MM]"
+    assert bench.runner.plans[-1].candidate_counts == (1, 1)
+    bench.runner.stopped.add(first)
+    bench.letters[first] = "D"
+    assert bench.tick() == "[DM]"
+    plan = bench.runner.plans[-1]
+    assert (plan.candidate_counts, plan.requested_candidate_counts) == ((0, 1), (1, 1))
+    assert [reason.value for reason in plan.reasons] == ["policy_selected_ar", "speculative_qualified"]
+    bench.loop.cancel(second)
+    assert bench.tick() == "D"
+    plan = bench.runner.plans[-1]
+    assert (plan.candidate_counts, plan.requested_candidate_counts) == ((0,), (1,))
+    assert [reason.value for reason in plan.reasons] == ["policy_selected_ar"]
 
 
 def test_a_late_arrival_joins_at_the_next_tick() -> None:

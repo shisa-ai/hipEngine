@@ -5,8 +5,11 @@ the runner what it can serve, changes no device or draft state, and returns orde
 groups that hold every row once. The engine loop runs them as given. What happens
 after a group starts, including a failed cycle, is not decided here.
 
-``speculative_partition_max_requests`` is the most rows one cycle may hold, plain ones
-included, whatever the capability accepts.
+Two runner answers bind every cycle. ``speculative_partition_max_requests`` is the
+most rows one cycle may hold, plain ones included, whatever the capability accepts.
+``speculative_live_candidate_count`` is how deep a row drafts now: a row at zero is
+planned as a plain row even where it could still draft, and its plan keeps the depth
+it registered.
 """
 
 from __future__ import annotations
@@ -75,10 +78,10 @@ class _Tick:
         self.singleton_cycles = singleton_cycles
         ids = tuple(int(request_id) for request_id in work.request_ids)
         self.registered = dict(zip(ids, registered, strict=True))
-        # A runner may stop drafting for a registered row and return it to the batch.
+        # A runner may stop drafting for a registered row, whatever it could still serve.
         live = getattr(runner, "speculative_live_candidate_count", None)
-        self.wants = {
-            rid: bool(live(rid, count) if callable(live) and count else count)
+        self.live = {
+            rid: int(live(rid, count) if callable(live) and count else count)
             for rid, count in self.registered.items()
         }
         self.semantics = {rid: describe(rid) for rid in ids}
@@ -98,10 +101,12 @@ class _Tick:
 
     def _parts(self) -> tuple[DecodeGroup, ...]:
         drafting, resting = self._split(self.ids)
+        if not drafting:
+            return (self._plain(self.ids),)
         if not resting:
             return self._offer(self.ids)
         parts = self._serve(self.ids)
-        if not drafting or any(group.drafts for group in parts):
+        if any(group.drafts for group in parts):
             return parts
         # The provider refused the group as a whole, and some rows never wanted
         # drafts. Offer it the rows that do.
@@ -111,10 +116,10 @@ class _Tick:
         return (*offered, self._plain(resting))
 
     def _split(self, ids: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """The rows that want drafts, and the rest."""
+        """The rows that want drafts now, and the rest."""
 
-        return (tuple(rid for rid in ids if self.wants[rid]),
-                tuple(rid for rid in ids if not self.wants[rid]))
+        return (tuple(rid for rid in ids if self.live[rid]),
+                tuple(rid for rid in ids if not self.live[rid]))
 
     def _offer(self, ids: tuple[int, ...]) -> tuple[DecodeGroup, ...]:
         """Offer rows in groups no wider than one draft cycle may be."""
@@ -190,7 +195,7 @@ class _Tick:
     def _decide(self, ids: tuple[int, ...]) -> DecodeGroup:
         """Ask the provider to serve exactly these rows, and plan its answer."""
 
-        desired = tuple(self.registered[rid] for rid in ids)
+        desired = tuple(self.live[rid] for rid in ids)
         work = self._subset(ids)
         semantics = tuple(self.semantics[rid] for rid in ids)
         capability = self._capability(ids) if any(desired) else None
@@ -204,6 +209,7 @@ class _Tick:
                 semantics,
                 resident_slots=work.slot_ids,
                 desired_candidate_counts=desired,
+                requested_candidate_counts=tuple(self.registered[rid] for rid in ids),
                 operation_id=f"specdec2-cycle:{cycle_id}",
                 cycle_id=cycle_id,
                 context_bucket_size=self.bucket,
@@ -235,7 +241,8 @@ class _Tick:
         return DecodeGroup(work, plan_plain_decode(
             semantics,
             resident_slots=work.slot_ids,
-            desired_candidate_counts=tuple(self.registered[rid] for rid in ids),
+            desired_candidate_counts=tuple(self.live[rid] for rid in ids),
+            requested_candidate_counts=tuple(self.registered[rid] for rid in ids),
             reasons=tuple(given[rid] for rid in ids) if refusals else None,
             operation_id=f"specdec2-cycle:{cycle_id}",
             cycle_id=cycle_id,

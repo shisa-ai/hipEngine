@@ -859,7 +859,7 @@ adding more policy to existing monoliths.
 | `hipengine/speculative/registry.py` | Register staged provider factories/capabilities while retaining migration oracle route. |
 | `hipengine/dispatch/batch.py` | Bounded proposal/frontier work metadata without backend/provider branching. |
 | `hipengine/generation/batch_scheduler.py` | Due-request plan, complete claims, fairness, frontier packing, committed multi-token accounting. |
-| `hipengine/generation/decode_groups.py` | Decide which due rows run together and whether each group drafts. |
+| `hipengine/generation/decode_groups.py` | Decide which due rows run together and whether each group drafts. No cycle holds more rows than the runner's limit, plain rows included, and a row that stopped drafting is planned at zero while its plan keeps the depth it registered. |
 | `hipengine/generation/engine_loop.py` | Execute one bounded speculative cycle per planned group and yield. |
 | `hipengine/generation/engine_service.py` | O(1) speculative admission and common child/output lifecycle. |
 | `hipengine/generation/qwen35_gguf.py` | Thin MTP2 adapter construction; old whole-request route becomes oracle/rollback. |

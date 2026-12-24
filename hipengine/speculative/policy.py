@@ -269,10 +269,15 @@ def plan_plain_decode(
     operation_id: str,
     cycle_id: int,
     context_bucket_size: int,
+    requested_candidate_counts: Sequence[int] | None = None,
     reasons: Sequence[SpecPlanReason] | None = None,
     ar_target_widths: Sequence[int] = (1, 2, 4, 8),
 ) -> SpecRequestPlan:
-    """Plan one ordinary decode step for these rows, with the reason none drafts."""
+    """Plan one ordinary decode step for these rows, with the reason none drafts.
+
+    ``desired_candidate_counts`` is what each row wants now. The plan reports
+    ``requested_candidate_counts``, what it registered, when that differs.
+    """
 
     semantics = tuple(request_semantics)
     desired = tuple(int(count) for count in desired_candidate_counts)
@@ -303,7 +308,9 @@ def plan_plain_decode(
             (max(row.context_tokens for row in semantics) + quantum - 1) // quantum
         ) * quantum,
         execution_route="ar",
-        requested_candidate_counts=desired,
+        requested_candidate_counts=(
+            desired if requested_candidate_counts is None else tuple(requested_candidate_counts)
+        ),
     )
 
 
@@ -316,6 +323,7 @@ def plan_speculative_requests(
     operation_id: str,
     cycle_id: int,
     context_bucket_size: int,
+    requested_candidate_counts: Sequence[int] | None = None,
     claims_fit: bool = True,
     circuit_breaker_open: bool = False,
     graph_available: bool = True,
@@ -324,7 +332,11 @@ def plan_speculative_requests(
     ar_target_widths: Sequence[int] = (1, 2, 4, 8),
     declared_logical_c: int = 0,
 ) -> SpecRequestPlan:
-    """Choose K or K0 for every request before opening any mutable owner."""
+    """Choose K or K0 for every request before opening any mutable owner.
+
+    ``desired_candidate_counts`` decides; ``requested_candidate_counts`` is only
+    reported, for a row that registered for more than it wants now.
+    """
 
     semantics = tuple(request_semantics)
     if not semantics:
@@ -350,6 +362,7 @@ def plan_speculative_requests(
             semantics,
             resident_slots=slots,
             desired_candidate_counts=desired,
+            requested_candidate_counts=requested_candidate_counts,
             reasons=reasons,
             operation_id=operation_id,
             cycle_id=cycle_id,
@@ -471,7 +484,9 @@ def plan_speculative_requests(
         capability_key=capability.capability_key,
         provider_key=capability.provider_key,
         target_transaction_mode=capability.target_transaction_mode,
-        requested_candidate_counts=desired,
+        requested_candidate_counts=(
+            desired if requested_candidate_counts is None else tuple(requested_candidate_counts)
+        ),
         provider_transaction_mode=capability.provider_transaction_mode,
         proposal_widths=_physical_groups(
             speculative_requests, capability.proposal_widths
