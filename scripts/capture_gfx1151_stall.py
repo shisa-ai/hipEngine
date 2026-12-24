@@ -19,6 +19,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -145,14 +146,16 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--gap", type=float, default=5)
     ap.add_argument("--umr", type=Path, help="built umr checkout; adds GRBM/CP/SPI status registers")
-    ap.add_argument("--py-spy", default=shutil.which("py-spy") or "py-spy")
+    beside = Path(sys.executable).with_name("py-spy")  # sudo's PATH usually lacks the env's bin
+    ap.add_argument("--py-spy", default=shutil.which("py-spy") or (str(beside) if beside.exists() else None))
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     mem, summary = Mem(a.pid), {"pid": a.pid, "snaps": []}
-    procs = [subprocess.Popen(cmd, stdout=open(a.out / name, "wb"), stderr=subprocess.STDOUT) for name, cmd in {
-        "pyspy.txt": [a.py_spy, "dump", "--pid", str(a.pid)],
-        "maps.txt": ["cat", f"/proc/{a.pid}/maps"], "dmesg.txt": ["dmesg", "-T"],
-        "mqds.txt": ["cat", "/sys/kernel/debug/kfd/mqds"], "rls.txt": ["cat", "/sys/kernel/debug/kfd/rls"]}.items()]
+    side = {"maps.txt": ["cat", f"/proc/{a.pid}/maps"], "dmesg.txt": ["dmesg", "-T"],
+            "mqds.txt": ["cat", "/sys/kernel/debug/kfd/mqds"], "rls.txt": ["cat", "/sys/kernel/debug/kfd/rls"]}
+    if a.py_spy:
+        side["pyspy.txt"] = [a.py_spy, "dump", "--pid", str(a.pid)]
+    procs = [subprocess.Popen(cmd, stdout=open(a.out / name, "wb"), stderr=subprocess.STDOUT) for name, cmd in side.items()]
     for n in (1, 2):
         text, qs = hqds()
         (a.out / f"hqds-{n}.txt").write_text(text)

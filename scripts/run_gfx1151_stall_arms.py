@@ -4,8 +4,9 @@
 usage: python3 scripts/run_gfx1151_stall_arms.py --out DIR --arm default --arm cap2000,sclk=2000
 
 An arm is NAME[,KEY=VALUE...]. ``sclk`` (MHz cap) and ``gfxoff=0`` are sysfs knobs that
-need passwordless sudo and are restored on exit; any other key is a server environment
-variable. A killed stall can leave its waves on the GPU, which then reads 100% busy with no
+need passwordless sudo and are restored on exit. ``probe=SECONDS`` reads the HQDs and waves
+that often during traffic, to test whether observing triggers the stall. Any other key is a
+server environment variable. A killed stall can leave its waves on the GPU, which then reads 100% busy with no
 client and spoils the next round, so each round first requires an idle GPU and otherwise
 resets it. On a stall it runs capture_gfx1151_stall.py. Results append to DIR/results.jsonl.
 Use it on a host with no other GPU user: a reset hits every client.
@@ -96,6 +97,17 @@ def telemetry(path: Path, stop: threading.Event) -> None:
             out.flush()
 
 
+def probe(every: float, path: Path, stop: threading.Event) -> None:
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import capture_gfx1151_stall as c\n"
+            "while True:\n    c.hqds(); print(time.time(), len(c.waves()), flush=True); time.sleep(float(sys.argv[2]))")
+    with path.open("wb") as log:
+        child = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code, str(REPO / "scripts"), str(every)],
+                                 stdout=log, stderr=subprocess.STDOUT)
+        stop.wait()
+        sudo("kill", str(child.pid))
+        child.wait(10)
+
+
 def wait_ready(server: subprocess.Popen, port: int, limit: float) -> float:
     started = time.monotonic()
     while time.monotonic() - started < limit:
@@ -118,6 +130,7 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
     out.mkdir(parents=True)
     was_reset = ensure_clean()
     sclk, gfxoff = settings.pop("sclk", None), settings.pop("gfxoff", None)
+    every = settings.pop("probe", None)
     if gfxoff not in (None, "0"):  # the driver refcounts this knob; only a matched off/on pair is safe
         raise SystemExit(f"gfxoff only accepts 0, got {gfxoff}")
     before, stop = len(dmesg()), threading.Event()
@@ -136,6 +149,8 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
                 cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         ready = wait_ready(server, args.port, 240)
         threading.Thread(target=telemetry, args=(out / "telemetry.csv", stop), daemon=True).start()
+        if every:
+            threading.Thread(target=probe, args=(float(every), out / "probe.log", stop), daemon=True).start()
         traffic = subprocess.run(
             [sys.executable, str(REPO / "scripts/repro_gfx1151_serving_stall.py"), "--model", "pilot", "--url",
              f"http://127.0.0.1:{args.port}", "--seconds", str(args.seconds), "--timeout", "12", "--seed", str(seed)],
@@ -146,9 +161,17 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
         row = {"arm": name, "spec": spec, "seed": seed, "result": match[1], "requests": int(match[2]),
                "seconds": int(match[3]), "ready_s": round(ready), "gpu_reset_before": was_reset,
                "kernel": os.uname().release, "sclk_table": read(DEVICE / "pp_od_clk_voltage").split()[4], "epoch": int(time.time())}
+        stop.set()
+        with (args.out / "results.jsonl").open("a") as results:  # keep the outcome even if capture fails
+            results.write(json.dumps(row) + "\n")
         if match[1] == "STALL" and not args.no_capture:
             umr = ["--umr", str(args.umr)] if args.umr else []
-            sudo(sys.executable, str(REPO / "scripts/capture_gfx1151_stall.py"), str(server.pid), str(out / "capture"), *umr)
+            command = ["sudo", "-n", sys.executable, str(REPO / "scripts/capture_gfx1151_stall.py"), str(server.pid),
+                       str(out / "capture"), *umr]
+            captured = subprocess.run(command, capture_output=True, text=True)
+            if captured.returncode:
+                pid, server = server.pid, None  # leave the stall alive: it is the evidence
+                raise SystemExit(f"STALL recorded but capture failed; server {pid} left stalled\n{captured.stderr}")
             sudo("chown", "-R", f"{os.getuid()}:{os.getgid()}", str(out / "capture"))
             got = json.loads((out / "capture/summary.json").read_text())
             row |= {"frozen": got["hqds_identical"] and got["wave_pcs_identical"], "waves": got["snaps"][1]["waves"],
@@ -164,8 +187,8 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
             set_gfxoff(1)
     time.sleep(1)
     row["dmesg"] = [re.sub(r"^\[[^]]*\]\s*", "", x)[:160] for x in dmesg()[before:]][:12]
-    with (args.out / "results.jsonl").open("a") as results:
-        results.write(json.dumps(row) + "\n")
+    row["busy_after_kill"] = not idle(6)  # True: the kill left waves on the GPU
+    (out / "result.json").write_text(json.dumps(row, indent=1))
     return row
 
 
