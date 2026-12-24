@@ -186,21 +186,35 @@ is the only record of their contents, shared by the batch owner and its slot vie
 | `kv_rows` | Leading KV rows that equal the occupant's committed rows. Rejected speculative rows never count. |
 | `linear_current` | The packed Conv/GDN states equal the occupants' states. False when a pass worked on the sessions' own state. |
 | `deferred_layout` | Set while decode results wait in the slots and the sessions do not have them. |
+| `claim` | Counts changes of contents. Verified rows left for a later commit remember it, and the commit fails if it moved. |
 
 Every pass follows the same order:
 
-1. If the slots belong to other sessions, close graphs recorded over them and flush
-   waiting results to their sessions. Verification always does both.
+1. Fetch the buffers with `_ensure_packed_verify_workspace`, the only way to reach them.
+   It takes the slots over: graphs recorded there are closed and waiting results go to
+   their sessions. A decode group that `continues` in its own slots keeps both, unless
+   the buffers have to grow. Verification and prefill never continue.
 2. Import only the rows and states the record does not cover.
 3. After success, record what the slots now hold. A failed pass leaves no claim about
    the Conv/GDN states.
 
 Moving a session's cursor backwards releases its slot, because the rows after it will be
-decoded again; with results still waiting it raises instead. Scalar passes first collect
-results waiting for their session, so a caller that forgets to flush cannot decode from
-older state. A graph replay refuses to run once the slots changed hands. The scheduler
+decoded again; with results still waiting it raises instead. Work on one session's own
+state, such as a scalar pass, a slot reset or a snapshot, calls `_use_own_state`. That
+collects results waiting for this session and leaves those of other requests alone. A graph replay refuses to run once the slots changed hands. The scheduler
 captures a packed graph only while no other request is decoding, since the next group's
 step would close it.
+
+## Verifier logits and target graphs
+
+`VerifyHeadStorage` in `hipengine/runtime/qwen35_gguf_state.py` owns a session's verifier
+logits and the buffers beside them. Every writer gets the logits buffer from
+`for_writing()`, which ends the rows of the block before. `VerifiedLogits` is a view of
+one block and refuses to read after a later write, a growth or a close.
+
+Growth closes the session's recorded target graphs. `prepare_native_spec_target_graph`
+records again those its own growth closed. Another request's prefill also closes them;
+greedy rows and sampled rows then record theirs again on the next drafting cycle.
 
 ## Layer execution inputs
 
