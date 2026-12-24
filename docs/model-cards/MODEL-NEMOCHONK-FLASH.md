@@ -43,6 +43,13 @@ its prompt and output limit, and waits in the queue until that much is free.
 A new request joins the ones already generating. While its prompt runs, each
 512-token step pauses their replies for up to 1.3 s.
 
+Requests that generate together share the reads of the dense weights, but mostly
+use different experts. All of them together, after 300-token prompts at `a98cfec93`:
+
+| Requests | 1 | 2 | 4 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode, tok/s | 15.9 | 27.1 | 41.9 | 48.7 | 53.4 |
+
 ## Speed
 
 Measured 2026-12-25 on Strix Halo (Radeon 8060S) at `6141da776`: one request, prefix

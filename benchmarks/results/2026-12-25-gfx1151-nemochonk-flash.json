@@ -173,18 +173,31 @@
   "cached_tokens": 3072
  },
  "overlapping_requests": {
-  "commit": "69004036b",
+  "commit": "a98cfec93",
   "command": "hipengine serve --max-context-tokens 131072 --max-active-requests 8",
   "note": "Before 69004036b a new request waited for the running ones to finish.",
-  "short_request_sent_1_s_into_another_first_text_s": 0.62,
+  "short_request_sent_1_s_into_another_first_text_s": 0.61,
   "prompt_3387_tokens_joining_a_running_request": {
    "first_text_s": 8.5,
-   "longest_pause_of_the_running_request_s": 1.28
+   "longest_pause_of_the_running_request_s": 1.23
   },
   "six_requests_at_once": {
    "tokens": 498,
-   "seconds": 12.8,
+   "seconds": 11.1,
    "correct": 6
+  },
+  "eight_requests_at_once": {
+   "tokens": 664,
+   "seconds": 13.3,
+   "correct": 8
+  },
+  "decode_tokens_per_second_by_requests": {
+   "note": "All requests together, 300-token prompts, forward_batch without the server",
+   "1": 15.9,
+   "2": 27.1,
+   "4": 41.9,
+   "6": 48.7,
+   "8": 53.4
   }
  }
 }

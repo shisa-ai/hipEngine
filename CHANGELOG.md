@@ -19,6 +19,8 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   now runs in large steps unless another request is generating.
 - **NemoChonk requests run together.** A new request now joins while others
   generate. It used to wait until they had finished.
+- **Faster NemoChonk Flash with several requests.** Two requests together decode at
+  27.1 tok/s instead of 20.6, and eight at 53.4 instead of 47.8, on `gfx1151`.
 - **Live NemoChonk chat.** Streamed chat replies now send reasoning, text and
   tool-call arguments as they are generated. They used to arrive in one piece at the
   end. Streamed `logprobs` were missing for NemoChonk, Gemma 4, Muse Glimmer and
