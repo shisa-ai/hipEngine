@@ -1,0 +1,105 @@
+"""Settings of the ternary NemoChonk Flash GGUF, its rotations and its expert tiers."""
+import numpy as np
+import pytest
+
+from hipengine.loading import load_weight_index
+from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+from hipengine.loading.nemochonk_gguf import (
+    InputRotations, a_log, gguf_params, nemochonk_spec_from_gguf, split_expert_tiers)
+from hipengine.models.nemochonk import NemochonkCapabilityMiss
+from hipengine.runtime.nemochonk_reference import NemochonkReference
+from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+PATTERN = "M-M-M*E" + "MEMEM*E" * 6 + "MEMEMEM*E" + "MEMEM*E" * 4 + "MEM-M-"
+
+
+def flash_metadata():
+    """Header values of TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF@8c2ad4e."""
+    symbols = [(s, PATTERN[i + 1:i + 2]) for i, s in enumerate(PATTERN) if s in "M*"]
+    arch = {
+        "block_count": 52, "context_length": 1048576, "embedding_length": 5632, "vocab_size": 262144,
+        "feed_forward_length": [{"-": 22528, "E": 7168}.get(ffn, 0) for _, ffn in symbols],
+        "attention.head_count": 32, "attention.head_count_kv": [int(s == "*") for s, _ in symbols],
+        "attention.key_length": 256, "attention.layer_norm_rms_epsilon": 1e-5, "attention.layer_norm_epsilon": 1e-6,
+        "hybrid_layer_pattern": PATTERN, "wide_residual.count": 3, "wide_residual.max_forget": 0.1,
+        "activation_tanh_clamp": 16.0, "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 40,
+        "ssm.time_step_rank": 40, "ssm.inner_size": 2560, "ssm.householder_count": 3, "ssm.decay_lower_bound": -20.0,
+        "attention.indexer.head_count": 8, "attention.indexer.key_length": 128, "attention.indexer.top_k": 2048,
+        "attention.indexer.types": [s == "*" for s, _ in symbols], "fp8_kv_cache": True, "fp8_indexer": True,
+        "expert_count": 512, "expert_used_count": 10, "expert_feed_forward_length": 7168, "expert_shared_count": 1,
+        "expert_weights_scale": 3.16, "expert_weights_norm": True, "expert_gating_func": 2,
+        "expert_latent_length": 1536, "expert_bias_on_logits": True,
+    }
+    return {"general.architecture": "mistral-large5", **{f"mistral-large5.{k}": v for k, v in arch.items()}}
+
+
+def test_flash_settings():
+    spec = nemochonk_spec_from_gguf(flash_metadata())
+    assert (spec.num_hidden_layers, len(spec.gdp_block_ids), len(spec.full_attention_block_ids)) == (52, 40, 12)
+    assert [sum(b.ffn == kind for b in spec.blocks) for kind in ("dense", "moe", "none")] == [4, 36, 12]
+    assert spec.indexer_block_ids == spec.full_attention_block_ids
+    assert (spec.gdp_q_dim, spec.gdp_k_dim, spec.gdp_v_dim, spec.gdp_output_dim) == (5120, 15360, 7680, 2560)
+    assert (spec.q_width, spec.kv_width, spec.intermediate_size) == (8192, 256, 22528)
+    assert (spec.scoring_func, spec.router_bias_space, spec.gdp_decay_lower_bound) == ("sigmoid", "logit", -20.0)
+    assert spec.mtp is None and spec.vision is None
+
+
+@pytest.mark.parametrize("key,value", [
+    ("expert_gating_func", 1), ("block_count", 51), ("attention.head_count_kv", [1, 2] + [0] * 50)])
+def test_settings_that_do_not_fit_are_refused(key, value):
+    metadata = flash_metadata()
+    metadata[f"mistral-large5.{key}"] = value
+    with pytest.raises(NemochonkCapabilityMiss):
+        gguf_params(metadata)
+
+
+def rotation_metadata(**changes):
+    values = {"version": 3, "transform": "normalized-sylvester-walsh-hadamard", "axis": "input-last-dimension",
+              "block_size": 512, "weight_names": ["a", "b"], "block_sizes": [0, 1024], "sign_mode": "explicit",
+              "sign_widths": [2, 3], "sign_values": [1, -1, -1, 1, 1]}
+    return {f"prism.hadamard.{k}": v for k, v in {**values, **changes}.items()}
+
+
+def test_rotations():
+    rotations = InputRotations.from_metadata(rotation_metadata())
+    assert rotations.blocks == {"a": 512, "b": 1024}
+    assert {w: v.tolist() for w, v in rotations.signs.items()} == {2: [1, -1], 3: [-1, 1, 1]}
+    assert not InputRotations.from_metadata({}).blocks
+
+
+@pytest.mark.parametrize("change", [
+    {"transform": "dct"}, {"version": 2}, {"inverse_weight_names": ["a"]}, {"sign_values": [1, 0, 1, 1, 1]},
+    {"sign_widths": [2]}, {"block_sizes": [512]}])
+def test_unknown_rotations_are_refused(change):
+    with pytest.raises(NemochonkCapabilityMiss):
+        InputRotations.from_metadata(rotation_metadata(**change))
+
+
+def test_expert_tiers():
+    high, rows = split_expert_tiers([0, -1, 1, -1], [-1, 1, -1, 0])
+    assert high.tolist() == [False, True, False, True] and rows.tolist() == [0, 1, 1, 0]
+    for low, hi in (([0, 1], [-1, 0]), ([0, -1], [-1, -1]), ([0, 0], [-1, -1])):
+        with pytest.raises(NemochonkCapabilityMiss):
+            split_expert_tiers(low, hi)
+
+
+def test_a_log_undoes_the_stored_decay_rate():
+    values = np.array([-4.2, 0.45, 3.67], np.float32)
+    np.testing.assert_allclose(a_log(-np.exp(values)), values, rtol=1e-6)
+    with pytest.raises(NemochonkCapabilityMiss):
+        a_log([1.0])
+
+
+def test_reference_applies_the_decay_lower_bound(tmp_path):
+    def logits(bound):
+        params = tiny_params()
+        params["gdp"]["decay"]["lower_bound"] = bound
+        path, *_ = write_tiny_nemochonk_checkpoint(tmp_path / str(bound), params=params)
+        index = load_weight_index(path)
+        spec = load_nemochonk_spec(index)
+        assert spec.gdp_decay_lower_bound == bound
+        return NemochonkReference(spec, NemochonkHostWeights(spec, index), capacity=16).forward([3, 5, 7, 9])
+
+    free = logits(None)
+    assert np.array_equal(logits(-1e6), free)
+    assert not np.array_equal(logits(-1e-6), free)

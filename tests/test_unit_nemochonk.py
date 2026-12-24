@@ -63,7 +63,6 @@ def test_spec_rejects_unimplemented_variants():
         lambda p: p.update(ragged_attention={"x": 1}),
         lambda p: p.update(yarn={"factor": 2}),
         lambda p: p["gdp"].update(output_gate="sigmoid"),
-        lambda p: p["gdp"]["decay"].update(lower_bound=-1.0),
         lambda p: p["moe"].update(shortcut_moe_pos1=False),
         lambda p: p["moe"].update(route_every_n=2),
         lambda p: p["residual"].update(residual_discount=0.5),

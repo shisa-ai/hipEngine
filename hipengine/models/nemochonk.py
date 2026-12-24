@@ -384,8 +384,6 @@ def parse_nemochonk_spec(config: Mapping[str, Any]) -> NemochonkSpec:
     gdp_decay_lower_bound = _optional_float(
         decay.get("lower_bound", gdp.get("decay_lower_bound")), "gdp.decay.lower_bound"
     )
-    if gdp_decay_lower_bound is not None:
-        raise NemochonkCapabilityMiss("GDP decay lower bound is not implemented")
 
     moe = _require(config, "moe")
     if moe.get("route_every_n", 1) != 1:

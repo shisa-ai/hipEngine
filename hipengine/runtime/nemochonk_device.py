@@ -2019,6 +2019,8 @@ class NemochonkDeviceRunner:
         kv_page_size: int = 16,
         kv_pool_pages: int | None = None,
     ) -> None:
+        if spec.gdp_decay_lower_bound is not None:
+            raise NemochonkDeviceError("the GDP kernels have no decay lower bound")
         self.spec = spec
         self.weights = weights
         self.runtime = weights.runtime
