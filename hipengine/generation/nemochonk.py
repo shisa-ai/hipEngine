@@ -322,8 +322,12 @@ class NemochonkGenerator:
     # The scheduler hands out 512-token slices. The resident runner collects
     # them into wide calls, which amortize weight reads, and runs them as they
     # come while other requests generate. LLM applies the single-request
-    # override only when resident capacity is one.
-    engine_loop_config_defaults = {"max_prefill_chunk_tokens": _PREFILL_STEP}
+    # override only when resident capacity is one. ``fair`` alternates a slice
+    # with a decode step, so a new request joins the ones already generating.
+    engine_loop_config_defaults = {
+        "max_prefill_chunk_tokens": _PREFILL_STEP,
+        "prefill_decode_policy": "fair",
+    }
     single_request_max_prefill_chunk_tokens = 16384
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
