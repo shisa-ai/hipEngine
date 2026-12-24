@@ -146,6 +146,21 @@ class MuseGlimmerGGUFGenerator:
                 raise RuntimeError("a speculative provider is already attached")
             self._speculative_provider = provider
 
+    def stop_ids(self, request: GenerationRequest) -> frozenset[int]:
+        """The token ids that end ``request``, for this route and the draft route.
+
+        ``eos_token_id`` replaces the tokenizer's EOS. Its end-of-turn id still
+        stops, and ``ignore_eos`` turns both off.
+        """
+
+        stops = {int(token) for token in request.stop_token_ids}
+        if not request.ignore_eos:
+            own = set(self.tokenizer.stop_token_ids) | {self.tokenizer.eos_token_id}
+            if request.eos_token_id is not None:
+                own = (own - {self.tokenizer.eos_token_id}) | {int(request.eos_token_id)}
+            stops |= own - {None}
+        return frozenset(stops)
+
     def speculative_capabilities(self) -> dict[str, Any]:
         provider = self._speculative_provider
         return {} if provider is None else dict(provider.capabilities())
@@ -482,11 +497,7 @@ class MuseGlimmerGGUFGenerator:
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
-        stop_ids = set(request.stop_token_ids) | set(self.tokenizer.stop_token_ids)
-        configured_eos = (
-            self.tokenizer.eos_token_id if request.eos_token_id is None
-            else int(request.eos_token_id)
-        )
+        stop_ids = self.stop_ids(request)
         sampler_mode = "greedy"
 
         decode_started = time.perf_counter()
@@ -504,10 +515,6 @@ class MuseGlimmerGGUFGenerator:
             token_id = int(selection.token_id)
             generated.append(token_id)
             if token_id in stop_ids:
-                finish_reason = "stop"
-                eos_token_id = token_id
-                break
-            if not request.ignore_eos and configured_eos is not None and token_id == configured_eos:
                 finish_reason = "stop"
                 eos_token_id = token_id
                 break

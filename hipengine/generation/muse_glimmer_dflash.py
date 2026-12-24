@@ -247,11 +247,7 @@ class MuseGlimmerDFlashTextProvider:
             initial_budget=min(self.candidate_budget, dcfg.block_size - 1),
             max_budget_cap=dcfg.block_size - 1,
         )
-        stop_ids = set(request.stop_token_ids) | set(self.target.tokenizer.stop_token_ids)
-        configured_eos = (
-            self.target.tokenizer.eos_token_id if request.eos_token_id is None
-            else int(request.eos_token_id)
-        )
+        stop_ids = self.target.stop_ids(request)
 
         started = time.perf_counter()
         reused = self._reuse_start(session, drafter, prompt_ids)
@@ -295,7 +291,7 @@ class MuseGlimmerDFlashTextProvider:
 
         def _stop_check(token: int) -> bool:
             nonlocal finish_reason, eos_token_id
-            if token in stop_ids or (not request.ignore_eos and configured_eos is not None and token == configured_eos):
+            if token in stop_ids:
                 finish_reason = "stop"
                 eos_token_id = token
                 return True

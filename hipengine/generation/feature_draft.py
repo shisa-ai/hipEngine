@@ -146,8 +146,6 @@ class FeatureDraftChild:
                     self._decoder = factory(skip_special=False) if callable(factory) else None
                     self._eos = tokenizer.eos_token_id if self.request.eos_token_id is None else self.request.eos_token_id
                     self._stops = set(self.request.stop_token_ids)
-                    if not self.request.ignore_eos:
-                        self._stops.update(getattr(tokenizer, "stop_token_ids", ()))
                     self._prefixes = tuple(
                         tuple(sequence[:width]) for sequence in self.request.stop_token_sequences
                         for width in range(1, len(sequence))
