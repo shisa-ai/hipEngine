@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping
 import time
 import traceback
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Callable, Iterator, Sequence
 
 from hipengine.generation.concurrency2 import (
@@ -49,6 +50,14 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 300.0
 # what the driver was doing instead of only a timeout traceback.
 DEFAULT_SLOW_COMMAND_WARN_SECONDS = 10.0
 
+# These drive the whole model themselves instead of joining the scheduler, so no
+# scheduled request may be resident while one runs.
+_IDLE_ENGINE_METHODS = frozenset({
+    "generate_multimodal_detailed",
+    "generate_multimodal_speculative_mtp_detailed",
+})
+_SUBMIT_COMMANDS = frozenset({"submit", "submit_many", "submit_speculative_many"})
+
 # The server configures this logger for its own output, so a slow-command or
 # timeout diagnostic lands in the server log with the rest of the request lines.
 _LOGGER = logging.getLogger("uvicorn.error")
@@ -59,7 +68,7 @@ class EngineServiceClosed(RuntimeError):
 
     The message names the fatal cause the service recorded, so a caller can
     report an unavailable runtime instead of its own request fault. The server
-    maps this to a typed ``engine_unavailable`` response; a plain ``RuntimeError``
+    maps this to a typed ``engine_closed`` response; a plain ``RuntimeError``
     would reach the client as an unnamed internal error.
     """
 
@@ -71,8 +80,7 @@ class EngineCommandTimeout(TimeoutError):
     engine is already doing. The budget guards liveness, not engine work: when it
     is exhausted the service cannot say whether that work will finish, so this is
     a property of the runtime rather than of the request that happened to be
-    waiting. The server reports it the same way it reports a closed service - a
-    retryable ``engine_unavailable`` - and the message names the method, the
+    waiting. The server reports a retryable ``engine_unavailable``, and the message names the method, the
     budget, and what the driver was doing. A bare ``TimeoutError`` would instead
     be answered as a non-retryable ``internal_error`` and blame the client's
     request for a stalled server.
@@ -122,6 +130,12 @@ class _CommandResponse:
     ready: threading.Event = field(default_factory=threading.Event)
     value: Any = None
     error: BaseException | None = None
+    _claim: threading.Lock = field(default_factory=threading.Lock)
+
+    def claim(self) -> bool:
+        """Settle once whether the driver runs the command or its caller left."""
+
+        return self._claim.acquire(blocking=False)
 
     def finish(self, *, value: Any = None, error: BaseException | None = None) -> None:
         self.value = value
@@ -160,6 +174,28 @@ class _ServiceCommand:
     method_name: str | None = None
     args: tuple[Any, ...] = ()
     kwargs: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def needs_idle_engine(self) -> bool:
+        return self.kind == "control" and self.method_name in _IDLE_ENGINE_METHODS
+
+    @property
+    def generates(self) -> bool:
+        return self.kind in _SUBMIT_COMMANDS or self.needs_idle_engine
+
+    @property
+    def abandoned(self) -> bool:
+        """The caller stopped waiting before the driver began."""
+
+        return self.response._claim.locked()
+
+    @property
+    def requests(self) -> tuple[GenerationRequest, ...]:
+        if self.kind == "control":
+            values = (*self.args, *(value for _, value in self.kwargs))
+            return tuple(value for value in values if isinstance(value, GenerationRequest))
+        states = self.states if self.state is None else (self.state,)
+        return tuple(state.request for state in states)
 
 
 class EngineServiceHandle:
@@ -298,6 +334,13 @@ class EngineService:
             getattr(driver, "canonical_token_events", True)
         )
         self._commands: queue.Queue[_ServiceCommand] = queue.Queue(maxsize=queue_size)
+        # Driver thread only: a command that needs the engine idle, and the
+        # submissions that arrived behind it and must not overtake it.
+        self._held: deque[_ServiceCommand] = deque()
+        # Generation commands admitted but not yet run or dropped, wherever they
+        # wait. Moving one from the queue to the held list must not free its place.
+        self._waiting_generations = 0
+        self._waiting_lock = threading.Lock()
         self._stream_queue_max_chunks = configured_stream_bound
         self._idle_wait_seconds = idle_wait
         self._command_timeout_seconds = command_timeout
@@ -479,7 +522,10 @@ class EngineService:
             # Unset on an instance built by object.__new__ in tests, and the
             # delegation below would otherwise recurse until the stack dies.
             raise AttributeError(name)
-        return getattr(self._driver, name)
+        value = getattr(self._driver, name)
+        if name in _IDLE_ENGINE_METHODS and callable(value):
+            return partial(self._control, name)
+        return value
 
     def submit_child(
         self,
@@ -864,7 +910,7 @@ class EngineService:
             "sole_driver": True,
             "driver_thread_id": self.driver_thread_id,
             "active_children": len(self._states_by_service_id),
-            "command_queue_depth": self._commands.qsize(),
+            "command_queue_depth": self._commands.qsize() + len(self._held),
             "speculative_routes": {
                 "engine_service_verify_chain": int(
                     self._speculative_route_counts["engine_service_verify_chain"]
@@ -975,16 +1021,32 @@ class EngineService:
             self._put_command(command)
 
     def _put_command(self, command: _ServiceCommand) -> None:
-        try:
-            self._commands.put_nowait(command)
-        except queue.Full as exc:
-            raise GenerationAdmissionRejected(
-                "engine service command queue is full",
-                resource="engine_command_queue",
-                requested_units=1,
-                current_units=self._commands.qsize(),
-                capacity_units=self._commands.maxsize,
-            ) from exc
+        # Only generation reserves a place: a cancellation, metrics read or
+        # shutdown must still reach a driver that holds waiting work.
+        with self._waiting_lock:
+            waiting = self._waiting_generations
+            admitted = not command.generates or waiting < self._commands.maxsize
+            if admitted and command.generates:
+                self._waiting_generations += 1
+        if admitted:
+            try:
+                self._commands.put_nowait(command)
+                return
+            except queue.Full:
+                waiting = self._commands.qsize()
+                self._stopped_waiting(command)
+        raise GenerationAdmissionRejected(
+            "engine service command queue is full",
+            resource="engine_command_queue",
+            requested_units=1,
+            current_units=waiting,
+            capacity_units=self._commands.maxsize,
+        )
+
+    def _stopped_waiting(self, command: _ServiceCommand) -> None:
+        if command.generates:
+            with self._waiting_lock:
+                self._waiting_generations -= 1
 
     def _control(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         frontend = self._frontend_controls.get(method_name)
@@ -996,16 +1058,17 @@ class EngineService:
         if threading.get_ident() == self._driver_thread_id:
             return getattr(self._driver, method_name)(*args, **kwargs)
         response = _CommandResponse()
-        self._enqueue(
-            _ServiceCommand(
-                "control",
-                response,
-                method_name=str(method_name),
-                args=tuple(args),
-                kwargs=tuple(kwargs.items()),
-            )
+        command = _ServiceCommand(
+            "control",
+            response,
+            method_name=str(method_name),
+            args=tuple(args),
+            kwargs=tuple(kwargs.items()),
         )
-        return self._wait_response(response, method_name=str(method_name))
+        self._enqueue(command)
+        return self._wait_response(
+            response, method_name=str(method_name), retire=command.needs_idle_engine
+        )
 
     def _drive(self) -> None:
         self._driver_thread_id = threading.get_ident()
@@ -1014,6 +1077,7 @@ class EngineService:
         driver_error: BaseException | None = None
         try:
             while shutdown_response is None:
+                self._release_held_commands()
                 if not self._states_by_service_id:
                     try:
                         command = self._commands.get(timeout=0.1)
@@ -1181,7 +1245,36 @@ class EngineService:
                         error=reclaim_error or GenerationCancelled(details),
                     )
 
+    def _release_held_commands(self) -> None:
+        # One whose caller left, or whose requests all ended, leaves now and
+        # does not keep the submissions behind it waiting.
+        for command in tuple(self._held):
+            ended = [_ended_details(request) for request in command.requests]
+            if command.abandoned or (ended and all(ended)):
+                self._held.remove(command)
+                self._run_command(command)
+        while self._held and not (
+            self._held[0].needs_idle_engine and self._states_by_service_id
+        ):
+            self._run_command(self._held.popleft())
+
     def _process_command(self, command: _ServiceCommand) -> _CommandResponse | None:
+        if (command.needs_idle_engine and (self._held or self._states_by_service_id)) or (
+            command.kind in _SUBMIT_COMMANDS and self._held
+        ):
+            self._held.append(command)
+            return None
+        return self._run_command(command)
+
+    def _run_command(self, command: _ServiceCommand) -> _CommandResponse | None:
+        self._stopped_waiting(command)
+        if not command.response.claim():
+            return None
+        if command.needs_idle_engine:
+            ended = next(filter(None, map(_ended_details, command.requests)), None)
+            if ended is not None:
+                command.response.finish(error=GenerationCancelled(ended))
+                return None
         self._active_command_kind = command.kind
         self._active_command_method = command.method_name
         self._active_command_started_at = time.monotonic()
@@ -1214,12 +1307,14 @@ class EngineService:
                 parts.append(f"driver_command_s={now - command_started_at:.1f}")
         if tick_started_at is not None:
             parts.append(f"driver_tick_s={now - tick_started_at:.1f}")
-        parts.append(f"queued_commands={self._commands.qsize()}")
+        parts.append(f"queued_commands={self._commands.qsize() + len(self._held)}")
         parts.append(f"active_requests={len(self._states_by_service_id)}")
         parts.append(f"driver_alive={'yes' if self._thread.is_alive() else 'no'}")
         return " ".join(parts)
 
-    def _wait_response(self, response: _CommandResponse, *, method_name: str) -> Any:
+    def _wait_response(
+        self, response: _CommandResponse, *, method_name: str, retire: bool = False
+    ) -> Any:
         """Wait for one command, reporting what blocked it.
 
         The budget guards liveness, not engine work: a command can legitimately
@@ -1231,6 +1326,11 @@ class EngineService:
         A command that the driver has already started is not reported as blocked
         by itself; only the timeout names its own long-running work, because that
         is the case where the caller needs to know the command is still active.
+
+        ``retire`` is for generation: work that has not started by the timeout
+        never runs, because its caller has reported a failure and may have
+        retried. Other commands still run, since some of them release resources.
+        Started work belongs to the driver until it finishes, either way.
         """
 
         started = time.monotonic()
@@ -1250,6 +1350,7 @@ class EngineService:
                 and warn_after > 0.0
                 and waited >= warn_after
                 and self._active_command_response is not response
+                and not response.ready.is_set()
             ):
                 warned = True
                 _LOGGER.warning(
@@ -1258,9 +1359,14 @@ class EngineService:
                     waited * 1000.0,
                     self._activity_snapshot(),
                 )
+        started_note = ""
+        if retire:
+            started_note = f"started={'no' if response.claim() else 'yes'} "
+            if response.ready.is_set():
+                return response.result()
         raise EngineCommandTimeout(
             "engine service command timed out: "
-            f"method={method_name} "
+            f"method={method_name} {started_note}"
             f"budget_s={self._command_timeout_seconds:.1f} "
             f"{self._activity_snapshot()}"
         )
@@ -1268,7 +1374,7 @@ class EngineService:
     def _process_command_inner(self, command: _ServiceCommand) -> _CommandResponse | None:
         if command.kind == "shutdown":
             return command.response
-        if command.kind in {"submit", "submit_many", "submit_speculative_many"}:
+        if command.kind in _SUBMIT_COMMANDS:
             states = (
                 (command.state,)
                 if command.kind == "submit" and command.state is not None
@@ -1638,24 +1744,19 @@ class EngineService:
             self._output_condition.notify_all()
 
     def _retire_expired_state(self, state: _ChildState) -> bool:
-        request = state.request
-        if generation_deadline_expired(request.deadline_at):
-            self._cancel_state(state, reason="timeout")
-            return True
-        token = request.cancellation_token
-        if token is not None and (getattr(token, "cancel_requested", False) or getattr(token, "cancelled", False)):
-            details = FinishDetails.from_value(getattr(token, "finish_details", None))
-            reason = "timeout" if details.deadline_exceeded else "disconnect"
-            self._cancel_state(state, reason=reason)
-            return True
-        return False
+        ended = _ended_details(state.request)
+        if ended is None:
+            return False
+        self._cancel_state(state, reason="timeout" if ended.deadline_exceeded else "disconnect")
+        return True
 
     def _fail_pending_commands(self, error: BaseException) -> None:
         while True:
             try:
-                command = self._commands.get_nowait()
+                command = self._held.popleft() if self._held else self._commands.get_nowait()
             except queue.Empty:
                 return
+            self._stopped_waiting(command)
             if command.kind == "shutdown":
                 # Shutdown queued during fatal cleanup only asks the driver to
                 # stop, which the failing tick already did. Acknowledge it
@@ -1670,6 +1771,21 @@ class EngineService:
     def _fail_all(self, error: BaseException) -> None:
         for state in tuple(self._states_by_service_id.values()):
             self._cancel_state(state, reason="driver_error", error=error)
+
+
+def _ended_details(request: GenerationRequest) -> FinishDetails | None:
+    """Why a request that has not started should no longer run, if it should not."""
+
+    if generation_deadline_expired(request.deadline_at):
+        return FinishDetails(reason="deadline_exceeded", deadline_exceeded=True)
+    token = request.cancellation_token
+    if token is None or not (
+        getattr(token, "cancel_requested", False) or getattr(token, "cancelled", False)
+    ):
+        return None
+    if FinishDetails.from_value(getattr(token, "finish_details", None)).deadline_exceeded:
+        return FinishDetails(reason="deadline_exceeded", deadline_exceeded=True)
+    return FinishDetails(reason="cancelled", cancelled=True)
 
 
 def _stop_safe_chunks(

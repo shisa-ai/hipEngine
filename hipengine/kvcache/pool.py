@@ -394,6 +394,30 @@ class DeviceKVPoolAllocation:
     pool_page_capacity: int | None = None
 
 
+def backing_pages(allocation: DeviceKVPoolAllocation) -> tuple[int, ...]:
+    """Translate logical page order to indices relative to the bound plane.
+
+    Chunk allocations start at their chunk's first block; global allocations
+    start at zero. Neither the order nor adjacency follows from lease ownership.
+    """
+    start = int(allocation.chunk_start_block_id)
+    # The eager comprehension avoids generator overhead on short row copies.
+    return tuple([int(block) - start for block in allocation.block_ids])
+
+
+def contiguous_backing_page(allocation: DeviceKVPoolAllocation) -> int | None:
+    """Return the first local page if a single raw view covers this lease."""
+    pages = backing_pages(allocation)
+    if not pages:
+        raise ValueError("device KV allocation must contain pages")
+    first = pages[0]
+    if pages != tuple(range(first, first + len(pages))):
+        return None
+    if first < 0:
+        raise ValueError("device KV block precedes its backing chunk")
+    return first
+
+
 class DeviceKVContiguityError(MemoryError):
     """Raised when a device KV admission cannot produce a required contiguous run.
 

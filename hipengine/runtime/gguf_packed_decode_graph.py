@@ -379,29 +379,6 @@ def _final_transition_layout(graph: "Qwen35GGUFPackedDecodeGraph"):
     )
 
 
-def _bind_packed_decode_graph_capture_state(
-    owner: Any,
-    *,
-    sessions: tuple[Any | None, ...],
-    layout: Any,
-    positions: tuple[int, ...],
-    state_was_dirty: bool,
-) -> None:
-    """Bind an import-only capture without claiming that it executed a step."""
-
-    owner._packed_decode_sessions = sessions
-    owner._packed_decode_last_layout = layout
-    # Capture imports the current session state but executes no transition.
-    # Preserve pre-capture ownership so invalidating an unreplayed graph cannot
-    # scatter a singleton transition layout and advance every session cursor.
-    owner._packed_decode_state_dirty = bool(state_was_dirty)
-    owner._packed_decode_session_ids = tuple(
-        0 if session is None else id(session)
-        for session in sessions
-    )
-    owner._packed_decode_positions = positions
-
-
 def capture_qwen35_gguf_packed_decode_graph(
     owner: Any,
     *,
@@ -494,7 +471,6 @@ def capture_qwen35_gguf_packed_decode_graph(
     if layer_ids and record_capacity <= 0:
         raise ValueError("layer-hidden recording requires record_steps")
 
-    state_was_dirty = bool(owner._packed_decode_state_dirty)
     runtime: HipRuntime = owner.runtime or get_hip_runtime()
     slot_capacity = max(1024, max_active_position + replay_span + 1)
     layout = _singleton_layout(
@@ -521,6 +497,11 @@ def capture_qwen35_gguf_packed_decode_graph(
     active_mask_device: DeviceBuffer | None = None
     discard_block_table: DeviceBuffer | None = None
     try:
+        # The graph reads and writes only the packed copy, so start from sessions
+        # that are complete. A deferred layout must not outlive its last step.
+        if owner.has_deferred_packed_decode_state:
+            if not owner.flush_packed_decode_state(stream=stream):
+                raise RuntimeError("packed graph capture could not flush deferred state")
         imported_slot_indices = owner._sync_packed_decode_initial_state(
             physical_session_tuple,
             layout,
@@ -856,12 +837,11 @@ def capture_qwen35_gguf_packed_decode_graph(
         },
     }
     owner.last_packed_execution_manifest = manifest
-    _bind_packed_decode_graph_capture_state(
-        owner,
-        sessions=physical_session_tuple,
-        layout=layout,
-        positions=positions,
-        state_was_dirty=state_was_dirty,
+    # Capture ran no step: the slots equal the sessions, and nothing is deferred.
+    owner._packed_slots.hold(
+        physical_session_tuple,
+        tuple(max(0, position) for position in positions),
+        linear_current=True,
     )
     handle = Qwen35GGUFPackedDecodeGraph(
         owner=owner,
@@ -947,6 +927,13 @@ class Qwen35GGUFPackedDecodeGraph:
                 f"packed decode graph state generation mismatch: expected {expected!r}, "
                 f"observed {observed!r}"
             )
+        slots = self.owner._packed_slots
+        if not (
+            slots.holds(self.sessions)
+            and slots.linear_current
+            and slots.kv_rows == tuple(max(0, position) for position in expected)
+        ):
+            raise RuntimeError("packed decode graph slots were reused by other work")
         launches = steps // self.steps_per_replay
         for _ in range(launches):
             if self.submission is None:
@@ -967,13 +954,13 @@ class Qwen35GGUFPackedDecodeGraph:
             session._position = int(position)
             session.scratch.position_host[0] = int(position)
             session.scratch.context_host[0] = int(position) + 1
-        self.owner._packed_decode_session_ids = tuple(
-            0 if session is None else id(session)
-            for session in self.sessions
-        )
-        self.owner._packed_decode_positions = final_positions
-        self.owner._packed_decode_last_layout = _final_transition_layout(self)
-        self.owner._packed_decode_state_dirty = True
+        if launches:
+            slots.hold(
+                self.sessions,
+                tuple(max(0, position) for position in final_positions),
+                linear_current=True,
+                deferred_layout=_final_transition_layout(self),
+            )
         graph_manifest = self.execution_manifest["graph"]
         graph_manifest["replay_count"] = self.replay_count
         graph_manifest["replayed_steps"] = self.replayed_steps

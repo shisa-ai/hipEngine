@@ -15,6 +15,7 @@ driver.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -47,11 +48,22 @@ from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
     dflash_rmsnorm_bf16,
     dflash_silu_mul_bf16,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
+    gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out,
+    gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out,
+)
 from hipengine.loading.dflash import DFlashDraftConfig
+from hipengine.quant.gguf_q4_k import quantize_gguf_q4_k, repack_gguf_q4_k_tile16
 from hipengine.quant.gguf_t16 import repack_gguf_q8_0_tile16
 
 # Re-exported helpers used by tests / the cycle driver.
 __all__ = ["DFlash2NativeDrafter"]
+
+
+def q4_mlp_supported(rows: int, hidden: int, intermediate: int) -> bool:
+    """Whether the Q4T16 row-tiled FFN kernels take this block geometry."""
+    return 2 <= rows <= 8 and not any(
+        size <= 0 or size % 256 for size in (hidden, intermediate))
 
 
 def _to_bf16_bits(x: np.ndarray) -> np.ndarray:
@@ -96,9 +108,26 @@ def _quantize_q8_0_raw(arr: np.ndarray) -> np.ndarray:
     return raw.reshape(out_f, in_f // 32 * 34)
 
 
+def _quantize_q4_k_tiles(arr: np.ndarray) -> np.ndarray:
+    return repack_gguf_q4_k_tile16(quantize_gguf_q4_k(arr)[None]).tiles
+
+
 def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
     tiles = repack_gguf_q8_0_tile16(_quantize_q8_0_raw(arr))
     return np.ascontiguousarray(tiles.tiles)
+
+
+@dataclass
+class DraftWindow:
+    """An owned copy of a drafter's projected context, ending at ``position``."""
+
+    position: int
+    rows: int
+    buffers: list  # K then V for each layer
+
+    @property
+    def nbytes(self) -> int:
+        return sum(buffer.nbytes for buffer in self.buffers)
 
 
 class DFlash2NativeDrafter:
@@ -111,6 +140,11 @@ class DFlash2NativeDrafter:
     # their resident context in disjoint spans of this size; the logical
     # context (ctx_len) remains absolute.
     _APPEND_CHUNK = 1024
+    # Rows of concatenated target taps projected per device launch.
+    _TAP_CHUNK = 256
+    _ctx_k_proj = None
+    _tap_concat = None
+    _tap_fc = None
 
     @staticmethod
     def kv_capacity(context: int, window: int, chunk: int, block: int) -> int:
@@ -209,31 +243,44 @@ class DFlash2NativeDrafter:
         if self._loom_draft:
             self._epoch = _upload('__epoch', np.array([self.block_size, 1, self.block_size], np.int32))
 
-        # Upload weights as BF16 (store raw device pointers).
-        self.wdev: dict[str, int] = {
-            name: _upload(name, _to_bf16_bits(arr)).ptr for name, arr in weights.items()
-        }
-        # Q8_0 drafter-weight quantization (bandwidth-bound forward). Quantize
-        # gate/up/down/o; v + conv projections stay BF16 (Q8 is slower at small
-        # out_features). Rollback: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
+        # The forward is bandwidth-bound, so gate/up/down are Q4_K where the
+        # exact row-tiled kernels take the block, else Q8_0 like o_proj; v + conv
+        # projections stay BF16 (Q8 is slower at small out_features).
+        # Rollback to BF16: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
         self._q8_tiles: dict[str, int] = {}
+        self._q4_mlp: dict[int, tuple[int, int, int]] = {}
+        quantized: set[str] = set()
+        if use_q8 and not self._loom_draft and q4_mlp_supported(
+            self.block_size, self.hidden_size, int(config.intermediate_size)
+        ):
+            for layer in range(self.num_layers):
+                names = [f"layers.{layer}.mlp.{part}_proj.weight" for part in ("gate", "up", "down")]
+                if all(name in weights for name in names):
+                    self._q4_mlp[layer] = tuple(
+                        _upload(name, _quantize_q4_k_tiles(weights[name])).ptr for name in names)
+                    quantized.update(names)
         if use_q8:
             for layer in range(self.num_layers):
                 for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
                                "mlp.down_proj.weight", "self_attn.o_proj.weight"):
                     name = f"layers.{layer}.{suffix}"
-                    if name not in weights:
+                    if name not in weights or name in quantized:
                         continue
                     n, k = weights[name].shape
                     raw = self._loom_draft and loom_draft.supports(self.block_size, k, n)
                     quantize = _quantize_q8_0_raw if raw else _quantize_q8_0_tiles
                     storage = self._raw_q8 if raw else self._q8_tiles
                     storage[name] = _upload(name, quantize(weights[name])).ptr
+                    quantized.add(name)
+        # Everything else runs as BF16.
+        self.wdev: dict[str, int] = {
+            name: _upload(name, _to_bf16_bits(arr)).ptr
+            for name, arr in weights.items() if name not in quantized
+        }
         # Precomputed rotary tables (position * rotary_dim layout).
         self._rope_max = self.max_context_len + self.block_size + 2
-        cos, sin = _dflash2_rope_tables(self._rope_max, self.rope_theta, self.head_dim)
-        self.cos_table = _upload("__cos", cos).ptr
-        self.sin_table = _upload("__sin", sin).ptr
+        self._rope_bufs = self._upload_rope(self._rope_max)
+        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
 
         # Scratch buffers (block_size rows unless noted).
         hbytes = self.block_size * self.hidden_size * 2
@@ -278,8 +325,45 @@ class DFlash2NativeDrafter:
         self.ctx_v = [_buf(self._kv_capacity * self.kv_features * 2) for _ in range(self.num_layers)]
         self.ctx_kpos = _buf(self._context_chunk * 4)
         self.ctx_len = 0
+        # Attached by the provider; released with the drafter whose window it copies.
+        self.prefix_cache = None
+
+    def _upload_rope(self, positions: int):
+        buffers = []
+        for table in _dflash2_rope_tables(positions, self.rope_theta, self.head_dim):
+            buffers.append(malloc(table.nbytes, runtime=self.runtime))
+            self._bufs.append(buffers[-1])
+            self._staged_h2d(buffers[-1].ptr, table)
+        return buffers
+
+    def grow_context(self, max_context_len: int) -> bool:
+        """Extend the position range in place when the window's K/V geometry allows it.
+
+        A sliding-window drafter keeps the same resident K/V for any longer
+        context; only its rotary tables cover absolute positions.
+        """
+        context = int(max_context_len)
+        if context <= self.max_context_len:
+            return True
+        chunk = self._context_chunk_size(context, self.block_size)
+        capacity = self.kv_capacity(context, self.sliding_window, chunk, self.block_size)
+        if (self.sliding_window <= 0 or chunk != self._context_chunk
+                or capacity != self._kv_capacity):
+            return False
+        self.runtime.device_synchronize()
+        old, rope_max = self._rope_bufs, context + self.block_size + 2
+        self._rope_bufs = self._upload_rope(rope_max)
+        self.cos_table, self.sin_table = (buffer.ptr for buffer in self._rope_bufs)
+        self._rope_max, self.max_context_len = rope_max, context
+        for buffer in old:
+            self._bufs.remove(buffer)
+            free(buffer, runtime=self.runtime)
+        return True
 
     def close(self) -> None:
+        if getattr(self, "prefix_cache", None) is not None:
+            self.prefix_cache.clear()
+            self.prefix_cache = None
         if getattr(self, '_loom_draft', None):
             self._loom_draft[1].close()
             self._loom_draft = None
@@ -447,6 +531,41 @@ class DFlash2NativeDrafter:
         self.ctx_len = 0
         self._kv_start = 0
 
+    def save_window(self) -> DraftWindow:
+        """Copy the context rows attention can still reach at the current position."""
+        held = self.ctx_len - self._kv_start
+        rows = min(held, self.sliding_window) if self.sliding_window > 0 else held
+        window = DraftWindow(self.ctx_len, rows, [])
+        try:
+            for source, features in [
+                (buffer, self.kv_features * width)
+                for k, v in zip(self.ctx_k, self.ctx_v, strict=True) for buffer, width in ((k, 4), (v, 2))
+            ] if rows else ():
+                window.buffers.append(malloc(rows * features, runtime=self.runtime))
+                self.runtime.memcpy(
+                    window.buffers[-1].ptr, source.ptr + (held - rows) * features, rows * features,
+                    HipMemcpyKind.DEVICE_TO_DEVICE)
+        except BaseException:
+            self.release_window(window)
+            raise
+        return window
+
+    def restore_window(self, window: DraftWindow) -> None:
+        """Make a saved window the whole resident context."""
+        if window.position > self.max_context_len or window.rows > self._kv_capacity:
+            raise ValueError("DFlash2 draft window does not fit its context")
+        live = [buffer for pair in zip(self.ctx_k, self.ctx_v, strict=True) for buffer in pair]
+        for target, saved in zip(live, window.buffers, strict=bool(window.rows)):
+            self.runtime.memcpy(target.ptr, saved.ptr, saved.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+        self.ctx_len = window.position
+        self._kv_start = window.position - window.rows
+
+    def release_window(self, window: DraftWindow) -> None:
+        if window.buffers:
+            self.runtime.device_synchronize()  # a queued copy may still use them
+        while window.buffers:
+            free(window.buffers.pop(), runtime=self.runtime)
+
     def can_resume(self, length: int) -> bool:
         length = int(length)
         return 0 <= length <= self.ctx_len and (
@@ -485,35 +604,32 @@ class DFlash2NativeDrafter:
         """Project+rotate+store one bounded chunk of context K/V at ``physical_base``."""
         self._h2d(self.ctx_kpos, positions_i32)
         kpos_ptr = self.ctx_kpos.ptr
+        # WMMA dense amortizes the weight read over the appended rows, and both
+        # outputs land in place: no per-layer scratch allocation or copy.
+        if self._ctx_k_proj is None:
+            self._ctx_k_proj = malloc(
+                self._context_chunk * self.kv_features * 4, runtime=self.runtime)
+            self._bufs.append(self._ctx_k_proj)
         for layer in range(self.num_layers):
-            k_proj = self._w(f"layers.{layer}.self_attn.k_proj.weight")
-            v_proj = self._w(f"layers.{layer}.self_attn.v_proj.weight")
-            k_norm = self._w(f"layers.{layer}.self_attn.k_norm.weight")
-            k_proj_out = malloc(rows * self.kv_features * 4, runtime=self.runtime)
-            v_proj_out = malloc(rows * self.kv_features * 2, runtime=self.runtime)
-            k_rot = malloc(rows * self.kv_features * 4, runtime=self.runtime)
-            try:
-                dflash_dense_bf16_to_f32(
-                    proj_src_ptr, k_proj, k_proj_out.ptr, rows, self.hidden_size, self.kv_features,
-                    library=self._lib1, runtime=self.runtime,
-                )
-                dflash_dense_bf16_to_bf16(
-                    proj_src_ptr, v_proj, v_proj_out.ptr, rows, self.hidden_size, self.kv_features,
-                    library=self._lib1, runtime=self.runtime,
-                )
-                dflash_key_rmsnorm_rotary_f32(
-                    k_proj_out.ptr, k_norm, self.cos_table, self.sin_table,
-                    kpos_ptr, k_rot.ptr,
-                    rows, self.num_kv_heads, self.head_dim, self.head_dim,
-                    self._rope_max, eps=self.eps, library=self._lib1, runtime=self.runtime,
-                )
-                k_dst = self.ctx_k[layer].ptr + physical_base * self.kv_features * 4
-                v_dst = self.ctx_v[layer].ptr + physical_base * self.kv_features * 2
-                self._d2d(k_dst, k_rot.ptr, rows * self.kv_features * 4)
-                self._d2d(v_dst, v_proj_out.ptr, rows * self.kv_features * 2)
-            finally:
-                for buf in (k_proj_out, v_proj_out, k_rot):
-                    free(buf, runtime=self.runtime)
+            prefix = f"layers.{layer}.self_attn"
+            dflash_dense_bf16_to_f32_wmma(
+                proj_src_ptr, self._w(f"{prefix}.k_proj.weight"), self._ctx_k_proj.ptr,
+                rows, self.hidden_size, self.kv_features,
+                library=self._lib1, runtime=self.runtime,
+            )
+            dflash_dense_bf16_to_bf16_wmma(
+                proj_src_ptr, self._w(f"{prefix}.v_proj.weight"),
+                self.ctx_v[layer].ptr + physical_base * self.kv_features * 2,
+                rows, self.hidden_size, self.kv_features,
+                library=self._lib1, runtime=self.runtime,
+            )
+            dflash_key_rmsnorm_rotary_f32(
+                self._ctx_k_proj.ptr, self._w(f"{prefix}.k_norm.weight"),
+                self.cos_table, self.sin_table, kpos_ptr,
+                self.ctx_k[layer].ptr + physical_base * self.kv_features * 4,
+                rows, self.num_kv_heads, self.head_dim, self.head_dim,
+                self._rope_max, eps=self.eps, library=self._lib1, runtime=self.runtime,
+            )
 
     def _append_ctx_kv(self, proj_src_ptr: int, positions_i32: np.ndarray, rows: int) -> None:
         """Project+rotate+store per-layer context K/V for projected rows.
@@ -590,6 +706,50 @@ class DFlash2NativeDrafter:
         if positions_i32.ndim != 1 or positions_i32.shape[0] < rows:
             raise ValueError("positions must cover every projected row")
         self._append_ctx_kv(int(proj_src_ptr), positions_i32, rows)
+
+    def append_target_taps_device(
+        self, tap_ptrs, rows: int, positions: np.ndarray, *, tap_dtype: str,
+    ) -> None:
+        """Project target tap rows on device and append their context K/V.
+
+        ``tap_ptrs`` holds one ``(rows, hidden)`` device pointer per target tap
+        layer, in ``target_layer_ids`` order. ``tap_dtype`` is ``"fp32"`` for
+        verifier taps and ``"bf16"`` for prefill taps.
+        """
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
+        from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
+
+        if tap_dtype not in ("fp32", "bf16"):
+            raise ValueError("tap_dtype must be 'fp32' or 'bf16'")
+        taps = [int(ptr) for ptr in tap_ptrs]
+        hidden = self.hidden_size
+        width = len(taps) * hidden
+        if width != int(self.config.target_hidden_concat_size):
+            raise ValueError("target tap count does not match the drafter's fc input")
+        chunk = min(self._TAP_CHUNK, self._context_chunk)
+        if self._tap_concat is None:
+            self._tap_concat = malloc(chunk * width * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_concat)
+            self._tap_fc = malloc(chunk * hidden * 2, runtime=self.runtime)
+            self._bufs.append(self._tap_fc)
+        row_bytes = hidden * (4 if tap_dtype == "fp32" else 2)
+        for offset in range(0, int(rows), chunk):
+            take = min(chunk, int(rows) - offset)
+            sources = [ptr + offset * row_bytes for ptr in taps]
+            if tap_dtype == "fp32":
+                dspine_concat_taps(sources, self._tap_concat.ptr, take, hidden,
+                                   runtime=self.runtime)
+            else:
+                for index, source in enumerate(sources):
+                    bf16_copy_strided_rows(source, self._tap_concat.ptr, take, hidden,
+                                           width, index * hidden, runtime=self.runtime)
+            dflash_dense_bf16_to_bf16_wmma(
+                self._tap_concat.ptr, self._w("fc.weight"), self._tap_fc.ptr,
+                take, width, hidden, library=self._lib1, runtime=self.runtime)
+            dflash_rmsnorm_bf16(
+                self._tap_fc.ptr, self._w("hidden_norm.weight"), self.projected_ctx.ptr,
+                take, hidden, eps=self.eps, library=self._lib1, runtime=self.runtime)
+            self._append_ctx_kv(self.projected_ctx.ptr, positions[offset:offset + take], take)
 
     # -- attention ---------------------------------------------------------
 
@@ -705,14 +865,23 @@ class DFlash2NativeDrafter:
         self._dense_bf16(self.block_norm.ptr, mlp_kp, self.conv_proj.ptr, bs, self.conv_proj_features)
         self._conv(self.block_norm.ptr, self.conv_proj.ptr, mlp_base, self.conv_out.ptr, bs, 0)
         # MLP: gate/up -> silu_mul -> down
-        self._dense_proj(self.conv_out.ptr, gate_proj, self.mlp_gate.ptr,
-                         bs, self.hidden_size, self.intermediate_size)
-        self._dense_proj(self.conv_out.ptr, up_proj, self.mlp_up.ptr,
-                         bs, self.hidden_size, self.intermediate_size)
-        dflash_silu_mul_bf16(self.mlp_gate.ptr, self.mlp_up.ptr, self.mlp_gate.ptr,
-                             bs * self.intermediate_size, library=self._lib1, runtime=self.runtime)
-        self._dense_proj(self.mlp_gate.ptr, down_proj, self.conv_out.ptr,
-                         bs, self.intermediate_size, self.hidden_size)
+        q4 = self._q4_mlp.get(layer)
+        if q4:
+            gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out(
+                self.conv_out.ptr, q4[0], q4[1], self.mlp_gate.ptr,
+                bs, self.hidden_size, self.intermediate_size, runtime=self.runtime)
+            gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out(
+                self.mlp_gate.ptr, q4[2], self.conv_out.ptr,
+                bs, self.intermediate_size, self.hidden_size, runtime=self.runtime)
+        else:
+            self._dense_proj(self.conv_out.ptr, gate_proj, self.mlp_gate.ptr,
+                             bs, self.hidden_size, self.intermediate_size)
+            self._dense_proj(self.conv_out.ptr, up_proj, self.mlp_up.ptr,
+                             bs, self.hidden_size, self.intermediate_size)
+            dflash_silu_mul_bf16(self.mlp_gate.ptr, self.mlp_up.ptr, self.mlp_gate.ptr,
+                                 bs * self.intermediate_size, library=self._lib1, runtime=self.runtime)
+            self._dense_proj(self.mlp_gate.ptr, down_proj, self.conv_out.ptr,
+                             bs, self.intermediate_size, self.hidden_size)
         # MLP conv finish (output side) — write to mlp_finish (not in-place).
         self._conv(self.conv_out.ptr, self.conv_proj.ptr, mlp_base + 2 * self.hidden_size * 2, self.mlp_finish.ptr, bs, half_offset)
         # residual: layer_out (B) + mlp_finish -> next input (A)

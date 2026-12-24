@@ -72,6 +72,7 @@ def _fake_session(
     )
     runner = _fake_dense_qwen36_runner()
     runner.vocab_size = 248_320
+    runner.weights.config.layer_types = (gguf_runner.FULL_ATTENTION,)
     session = object.__new__(Qwen35GGUFResidentSession)
     session.__dict__.update(
         runner=runner,
@@ -589,6 +590,16 @@ def _probe_growth(session, calls: list[tuple[int, str]]):
 
     session._ensure_bulk_prefill_hidden_capacity = probe
     return calls
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_prefill_checks_lease_capacity_before_reset(monkeypatch, bulk):
+    session, _, _ = _fake_session(monkeypatch)
+    session._allocate_bulk_prefill_workspace(SimpleNamespace())
+    session._device_kv_allocation = SimpleNamespace(block_ids=(4,))
+    session.reset = lambda **kwargs: pytest.fail("reset before lease validation")
+    with pytest.raises(ValueError, match="exceeds the bound"):
+        session.prefill([1] * 257, use_bulk=bulk)
 
 
 def test_scalar_bulk_prefill_grows_before_reading_the_route(monkeypatch) -> None:

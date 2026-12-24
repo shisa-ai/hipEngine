@@ -334,7 +334,7 @@ def test_mtp_policy_off_disables_speculative_pricing(monkeypatch) -> None:
 def test_pinned_context_warning_does_not_claim_an_unfitting_context_fits(caplog) -> None:
     """A pinned context the model cannot fit is reported as such, with the fit."""
 
-    from hipengine.server import api
+    from hipengine.server import config, startup
 
     estimate = SimpleNamespace(
         kv_storage_dtype="bf16",
@@ -353,8 +353,8 @@ def test_pinned_context_warning_does_not_claim_an_unfitting_context_fits(caplog)
         fits_model_max=False,
     )
     engine = SimpleNamespace(kv_capacity_estimate=estimate)
-    with caplog.at_level("WARNING", logger=api._LOGGER.name):
-        api._log_kv_capacity_summary(engine)
+    with caplog.at_level("WARNING", logger=config._LOGGER.name):
+        startup._log_kv_capacity_summary(engine)
     warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
     assert any("requested context (32768 tokens)" in message and "fits 1792 tokens" in message for message in warnings)
     assert not any("is the largest that fits" in message for message in warnings)

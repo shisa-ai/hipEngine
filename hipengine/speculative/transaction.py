@@ -152,6 +152,17 @@ def _aligned_checkpoints(
     return normalized
 
 
+def require_claims_cover(reserved: ResourceClaimSet, needed: ResourceClaimSet) -> None:
+    """Refuse work that would use more than was reserved for it."""
+
+    held = {claim.key: claim.units for claim in reserved.claims}
+    for claim in needed.claims:
+        if claim.units > held.get(claim.key, 0):
+            raise ValueError(
+                f"speculative work needs {claim.units} {claim.pool_id} but reserved "
+                f"{held.get(claim.key, 0)}")
+
+
 def compose_speculative_claims(
     claim_id: str,
     components: Mapping[str, ResourceClaimSet],
@@ -597,4 +608,5 @@ __all__ = [
     "SpecCycleStage",
     "SpecCycleTelemetry",
     "SpecCycleTransaction",
+    "require_claims_cover",
 ]

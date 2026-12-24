@@ -533,10 +533,8 @@ class _NativeMTPProposalGraph:
         result = self.launcher.launch(control)
         submit_ms = (time.perf_counter() - submit_start) * 1000.0
         if result.status is not NativeSpecCycleStatus.COMPLETE:
-            raise RuntimeError(
-                "native MTP proposal graph failed: "
-                f"status={result.status.name} error={result.error.name} "
-                f"backend_error={result.backend_error_code}"
+            raise _native_cycle_graph_registration.native_spec_cycle_error(
+                result, "native MTP proposal graph"
             )
         _stage_add(stage_timings, "native_spec_proposal_submit", submit_ms)
         _stage_add(stage_timings, "draft_device_chain_drain", submit_ms)

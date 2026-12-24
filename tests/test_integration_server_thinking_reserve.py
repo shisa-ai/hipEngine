@@ -3,11 +3,13 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from hipengine.server.api import (
-    OpenAIHTTPError, ServerConfig,
-    _thinking_budget_sampling_kwargs, create_app,
-)
+from hipengine.server.api import create_app
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.config import ServerConfig
+from hipengine.server.request_sampling import _thinking_budget_sampling_kwargs
 from hipengine.server.schemas import ChatCompletionRequest
+from hipengine.server.speculation_intent import SpeculationIntent
+from hipengine.server.thinking import _request_thinking_control
 from tests.support.server_api_fakes import FakeLLM
 
 
@@ -16,7 +18,9 @@ def lower(**fields):
     engine = FakeLLM(token_map={'</think>': [42, 43, 44]})
     req = ChatCompletionRequest(model='fake-model', messages=[{'role':'user','content':'Think then answer.'}],
                                 enable_thinking=True, **fields)
-    return _thinking_budget_sampling_kwargs(config, req, engine=engine, max_context_tokens=None)
+    limits = _request_thinking_control(req, engine, chat_default_max_tokens=None).requested
+    intent = SpeculationIntent(thinking_limits=limits)
+    return _thinking_budget_sampling_kwargs(config, req, intent=intent, engine=engine, max_context_tokens=None)
 
 
 def test_max_think_tokens_alone_sets_an_enforced_cap():

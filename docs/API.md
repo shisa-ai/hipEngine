@@ -24,6 +24,17 @@ a model name.
 pip install hipengine
 ```
 
+### Python imports
+
+Import the public names from the package:
+
+```python
+from hipengine.server import ServerConfig, create_app, render_chat_prompt
+```
+
+`render_chat_prompt` is no longer available from `hipengine.server.api`. The
+other modules under `hipengine.server` are internal and can move.
+
 ## Run
 
 ```bash
@@ -165,6 +176,13 @@ a model with a declared MTP/NextN head receives MTP when a request omits
 implementation declaration; retained evidence describes measured cells but is
 not an admission gate.
 
+On a server with no separate speculative provider, `"speculative": true` means
+the same as `"speculative_mtp": true`, including its refusals, and `false` turns
+MTP off. Giving the two fields opposite values, or naming a `provider`, gets a
+400. So do an unknown key in either object, a `candidate_budget` that is not
+a whole number, and explicit speculation with a sampling control the model's MTP
+cannot apply.
+
 The implementation declaration is the automatic scope for every artifact the
 kernels implement, whether or not a measurement covers it. Admission is
 capability-only: backend and architecture, KV storage, layout, scale dtype and
@@ -239,13 +257,15 @@ Explicit requests for missing implementation capabilities return HTTP 501 with
 the reason; automatic requests can use AR. MTP context is bounded by the
 target's allocated capacity, with no fixed 1,023-token admission cap.
 Capabilities also expose the
-restart-scoped circuit breaker. Repeated backend/runtime failures open one
-model/backend/profile/context scope, where the context bucket is the realized
-prompt length rounded up to 256 tokens; client validation errors, request
-cancellation, and deadline errors do not count.
+restart-scoped circuit breaker. Three consecutive backend/runtime failures open
+one model/backend/profile/context scope, where the context bucket is the
+realized prompt length rounded up to 256 tokens. A completed request in the
+same scope clears the count if it drafted tokens and had no recovered MTP
+failure. Retryable admission rejections, client validation errors,
+cancellations and deadline errors do not count. An open scope stays open.
 `POST /v1/hipengine/speculative_mtp/rollback` disables MTP for all new requests without
 racing in-flight cycles, and restart resets the state. An explicit MTP request
-then fails with `engine_unavailable` and the reason `mtp_circuit_breaker_open`
+then fails with `speculation_unavailable` and the reason `mtp_circuit_breaker_open`
 or `mtp_operator_rollback` (HTTP 503, or an error event after SSE has started).
 Automatic selection may use AR and reports the substitution through
 `generation_shape.route="default"`, `generation_shape.route_decision.reason`
@@ -333,8 +353,18 @@ use the loaded metadata rather than the sidecar's name to identify it.
 **MTP + thinking (reasoning effort).** The Qwen raw-argmax MTP proposer/verifier is
 exact only for the greedy fast path, so host-sampler thinking-budget enforcement
 (soft-close bias, EOS suppression, hard-close forcing) would make it inexact.
+A numeric limit named in the request is always enforced: `hard_think_cap`,
+`max_think_tokens`, `thinking_token_budget`, `budget_tokens` or `max_tokens`
+inside `reasoning`/`thinking`, or a positive `min_answer_tokens`. Automatic
+speculation serves it on MTP where the model can and with ordinary decoding
+elsewhere. A request that also asks for `speculative_mtp` gets a 400 naming
+`thinking_budget` when the model cannot do both. A model that cannot encode the
+closing marker refuses the limit by name as well. Only that request can waive its
+limit, with `"speculative_mtp": {"enabled": true, "thinking": "hint"}`.
+
+Every other budget is a default that follows from the reasoning level, and
 `--speculative-mtp-thinking` (env `HIPENGINE_SPECULATIVE_MTP_THINKING`) chooses
-what an MTP request does with its budget:
+what an MTP request does with it:
 
 - **auto** (default): **hard** where the loaded MTP provider verifies a thinking
   budget itself (it declares processed target verification with
@@ -347,16 +377,25 @@ what an MTP request does with its budget:
   cost, so auto keeps hint there.
 - **hint**: keep the reasoning hints in the rendered prompt and relax
   host-sampler enforcement so the request stays raw-greedy-compatible.
-  Reasoning can then run until `max_tokens`. Responses report
-  `thinking_controls="prompt_hint_only"`.
+  Reasoning can then run until `max_tokens`.
 - **hard**: keep full host-sampler enforcement. A provider that verifies the
   budget serves it on MTP; elsewhere automatic selection uses AR and explicit
-  MTP returns a named capability error. Responses report
-  `thinking_controls="hard_controls_preserved"`.
+  MTP returns a named capability error.
 
-A request with JSON-object close forcing keeps its budget under every policy:
-the budget's phase tracker is what keeps the forced JSON out of an open
-reasoning block. The complete typed plan and target capacity still apply;
+For MTP requests, `thinking_policy` names the resolved policy. In buffered
+responses and terminal stream metadata, `thinking_controls` reports what
+happened to the sampler budget at dispatch:
+
+- `not_applicable`: no active budget entered dispatch.
+- `prompt_hint_only`: dispatch removed the active budget.
+- `hard_controls_preserved`: the budget remained active, even under `hint`.
+  This does not mean the cap fired. Check `finish_details.forced_close` for that.
+
+Clients that previously accepted only two values must also accept `not_applicable`.
+
+A request with JSON-object close forcing or a required tool call keeps its budget
+under every policy: the budget's phase tracker is what keeps the forced output
+out of an open reasoning block. The complete typed plan and target capacity still apply;
 prompt length alone is not an MTP qualification gate.
 A request that actually samples is served by the sampled MTP route, which
 applies the budget per verified row: the phase machine, EOS suppression, and
@@ -1972,8 +2011,10 @@ error rules, and per-model matrix live in
   `max_think_tokens`, `min_answer_tokens`, `hard_think_cap`,
   `soft_close_window`, `hard_close_message`, and `hard_close_sequence`.
   `max_think_tokens` supplies the hard cap when no separate hard cap is set;
-  with an explicit hard cap it remains a soft prompt target. Numeric hard/min/
-  soft controls are clamped to the effective generation budget. Tokenizer-backed
+  with an explicit hard cap it remains a soft prompt target. The hard cap,
+  the soft window and a default answer reserve are clamped to the effective
+  generation budget; a `min_answer_tokens` named in the request is kept in full
+  or refused. Tokenizer-backed
   lowering also subtracts the complete close sequence and the admitted answer
   reserve before deciding the enforced cap. `min_answer_tokens` reserves room
   rather than requiring the model to emit that many answer tokens before EOS.
@@ -2003,9 +2044,10 @@ available, and forces the full close sequence at the hard cap on host-sampled
 PARO/GGUF paths. Flash-Next direct and scheduler-owned AR use the same
 request-owned thinking state; closing tokens pass through ordinary model
 updates, and finish metadata reports the state and counts. The reasoning count
-includes generated closing tokens. Hard-policy MTP requests fall back to AR
-with a named thinking-budget blocker; the explicit `hint` policy intentionally
-keeps only prompt hints. Qwen PARO/GGUF host-sampled paths resolve tokenizer EOS into
+includes generated closing tokens, and `usage.reasoning_tokens` reports that
+same count; only a choice whose engine reported none is estimated from its
+parsed reasoning text. **MTP + thinking** describes which budgets a speculative
+request keeps. Qwen PARO/GGUF host-sampled paths resolve tokenizer EOS into
 the sampler when the request does not supply `eos_token_id`. If a soft-biased
 first close token is selected, the remaining close suffix is forced through
 normal token selection so KV state remains consistent. If tokenization is
@@ -2087,8 +2129,8 @@ model id from `/v1/hipengine/capabilities`, uses deterministic Qwen-friendly
 defaults (`temperature=0`, `reasoning_effort=none`), enables SSE usage and
 hipEngine extension metadata, sets `timeout_ms`, sends tool schemas per request,
 explicitly sends `session.commit="append_none"` as the current stateless
-no-retain policy, and keeps stateful `session.id` out of the default streaming
-payload plus intentionally unused tool-policy fields and unsupported
+no-retain policy, and keeps stateful `session.id` out of the default payload
+plus intentionally unused tool-policy fields and unsupported
 grammar/guidance fields in `do_not_send`. Validation-only controls such as
 `guided_json`, `guided_regex`, `guided_choice`, `guided_patch`, and
 `guided_diff` are not blocklisted.
@@ -2131,7 +2173,8 @@ not implemented.
 Deterministic buffered chat session requests that stop by generation length may
 mint continuation handles; the resume request must send the same existing
 `session.id` and omit `messages`.
-This is not resident KV reuse. `session.id` on completions, streaming chat,
+Streamed turns are stored like buffered ones, before the final event.
+This is not resident KV reuse. `session.id` on completions,
 `n>1`, unsupported `session.commit` modes, and other `session` payloads return
 HTTP 400 with `error.code: "unsupported_parameter"` and `error.param` set to the
 rejected field.
@@ -2239,14 +2282,37 @@ when `invalid_tool_call_error_mode="hard_error"`.
 | `deadline_exceeded` | 408 | yes | `timeout_ms` or server default deadline expired. |
 | `cancelled` | 499 | yes | Client disconnect/cancel observed at server await or stream boundaries. |
 | `engine_busy` | 429 | yes | Generation queue or chat-session cap rejected the request before generation; matched request routes include `error.hipengine.routing` with an `overload_source`. |
-| `engine_unavailable` | 503 | yes | The resident engine service is closed, unhealthy, or unresponsive and cannot accept work. `error.message` names the fatal cause the service recorded, or for an engine command that outlived its liveness budget the method, the budget, and the activity that held the driver thread. A closed or unhealthy service is also reported as `unhealthy` by `/ready`; restart the server to restore serving. |
+| `engine_unavailable` | 503 | yes | The resident engine did not answer a command within its liveness budget and may recover. `error.message` names the method, the budget, and the activity that held the driver thread. |
+| `engine_closed` | 503 | no | The resident engine closed after a fatal failure. `error.message` names the cause and `/ready` reports `unhealthy`. Restart the server to restore serving. |
+| `speculation_unavailable` | 503 | no | Speculation requested by name is switched off until the server restarts. Send the request without it. |
+| `startup_failed` | 503 | no | A startup check failed after readiness. See `/ready`, then restart the server. |
+| `resident_prepare_failed` | 503 | no | The configured context, slot count or KV policy cannot be prepared. The message names the setting to change. |
+| `capabilities_unavailable` | 503 | no | The capability report hit an unexpected fault. |
+| `generation_failed` | 500 | no | Generation failed for a reason the server does not recognise. |
+| `bad_generator_output` | 500 | no | The engine returned a different number of outputs than prompts. |
+| `invalid_api_key` | 401 | no | The API key is missing or wrong. |
+| `invalid_eval_request` | 400 | no | An evaluation request is malformed. |
+| `invalid_kv_policy` | 400 | no | A KV policy field is malformed. |
+| `unsupported_kv_policy` | 400 | no | The requested KV policy does not match what this server runs. |
+| `tool_required_not_satisfied` | 400 | no | The model made no tool call although the request required one. Normal chat `finish_details.reason`, or an opt-in hard error. |
+| `insufficient_memory` | 503 | yes | The request does not fit free device memory now and was refused before anything was allocated. The engine keeps serving. |
 | `internal_error` | 500 | no | An unexpected server fault escaped request handling. The payload still carries `error.message`, `error.code`, and `error.hipengine.exception_type`, so a client never receives a bodyless or non-JSON 500; the traceback stays in the server log. |
-| `execution_failed` | 500 | yes | The request's own execution step failed before its result could be applied, so the engine contained the failure and kept serving; `error.hipengine.execution` names the phase, the affected `request_ids`, the `work_kind`, and whether the failed step may have mutated device state (`state_mutation`). A fatal failure that closes the resident service is reported separately: `/ready` turns `unhealthy` and in-flight requests fail with `engine_unavailable`. |
+| `execution_failed` | 500 | yes | The request's own execution step failed before its result could be applied, so the engine contained the failure and kept serving; `error.hipengine.execution` names the phase, the affected `request_ids`, the `work_kind`, and whether the failed step may have mutated device state (`state_mutation`). A fatal failure that closes the resident service is reported separately: `/ready` turns `unhealthy` and in-flight requests fail with `engine_closed`. |
 | `model_unavailable` | 404 | no | Requested model is not served; legacy `error.code` is `model_not_found`; `error.hipengine.routing` describes the failed single-model match. |
 | `routing_failed` | 502 | yes | Reserved for future multi-model or multi-worker routing failures. |
 
 The same table is advertised programmatically under
 `/v1/hipengine/capabilities` as `errors`.
+
+Retry means that the same request, sent again unchanged to this server, could
+succeed without anyone stepping in. HTTP error responses repeat it as
+`x-should-retry: true` or `false`, which OpenAI SDKs obey; without it they retry
+every 5xx. Retryable 429 and 503 responses also carry `Retry-After`. Back off
+with jitter and give up after two or three attempts. Retry `deadline_exceeded`
+at most once, because a request that is too long for its timeout expires again.
+
+A stream that has started already sent HTTP 200, so its error event carries only
+`error.hipengine.retryable`. Retry it only if the partial text can be discarded.
 
 ### Health and readiness
 
@@ -2417,9 +2483,8 @@ WARNING:  ENGINE_COMMAND_SLOW: method=tokenize waited_ms=41230.5 driver_command=
 the driver is inside a scheduling tick; `queued_commands` and `active_requests` are
 the service's own depth; and `driver_alive` separates a busy driver from a stopped
 one. A command that exhausts its budget raises an error carrying the same detail,
-and the server answers the request with HTTP 503 `engine_unavailable` - retryable,
-the same shape as a closed engine service, because an engine that cannot answer is
-not the request's fault. The budget abandons the caller, not the work: the command
+and the server answers the request with a retryable HTTP 503 `engine_unavailable`,
+because an engine that cannot answer is not the request's fault. The budget abandons the caller, not the work: the command
 still runs on the driver thread once that thread is free.
 
 Replay artifacts are separately opt-in. Pass `--replay-dir /path/to/replays` or

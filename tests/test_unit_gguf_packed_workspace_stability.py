@@ -80,13 +80,7 @@ def _make_owner(recorder: _AllocRecorder) -> gguf_runner.Qwen35GGUFResidentSessi
     owner._packed_verify_state = None
     owner._packed_verify_scratch = None
     owner._packed_ar_attention_workspace = None
-    owner._packed_verify_session_ids = ()
-    owner._packed_verify_max_written_positions = ()
-    owner._packed_decode_sessions = ()
-    owner._packed_decode_last_layout = None
-    owner._packed_decode_state_dirty = False
-    owner._packed_decode_session_ids = ()
-    owner._packed_decode_positions = ()
+    owner._packed_slots.deferred_layout = None
 
     def fake_free(self, *, runtime):
         for workspace in (
@@ -275,13 +269,7 @@ def test_slot_views_delegate_packed_workspace_to_batch_owner(monkeypatch) -> Non
     view._packed_verify_state = None
     view._packed_verify_scratch = None
     view._packed_ar_attention_workspace = None
-    view._packed_verify_session_ids = ()
-    view._packed_verify_max_written_positions = ()
-    view._packed_decode_sessions = ()
-    view._packed_decode_last_layout = None
-    view._packed_decode_state_dirty = False
-    view._packed_decode_session_ids = ()
-    view._packed_decode_positions = ()
+    view._packed_slots.deferred_layout = None
     view._resident_batch_owner = owner
 
     view._ensure_packed_verify_workspace(
@@ -315,7 +303,7 @@ def test_packed_prefill_invalidates_graph_before_flush_and_slot_reuse() -> None:
 
     owner = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
     owner.use_iq_dense_mmq = False
-    owner._packed_decode_state_dirty = True
+    owner._packed_slots.deferred_layout = object()
     owner._resident_batch_owner = None
     events: list[object] = []
     result = [SimpleNamespace(token_id=7)]
@@ -331,7 +319,7 @@ def test_packed_prefill_invalidates_graph_before_flush_and_slot_reuse() -> None:
     def flush(self, *, stream=0):
         assert graph.closed is True
         events.append(("flush", int(stream)))
-        self._packed_decode_state_dirty = False
+        self._packed_slots.deferred_layout = None
         return True
 
     def prefill(self, *args, **kwargs):
@@ -905,7 +893,6 @@ def test_real_ensure_upgrades_unleased_for_plane_consumers(monkeypatch) -> None:
         # Pin the device KV layout so the ensure path uses this exact
         # layout object (the fake pool's backing carries it).
         _device_kv_layout=layout,
-        _packed_decode_state_dirty=False,
         _invalidate_live_packed_decode_graphs=lambda: None,
     )
     owner.scratch = SimpleNamespace(max_positions=1024)
@@ -1078,11 +1065,11 @@ def test_wide_to_narrow_long_resize_is_lifecycle_safe(monkeypatch) -> None:
     graph = SimpleNamespace(closed=False)
     graph.close = lambda: (events.append("graph-close"), setattr(graph, "closed", True))
     owner._graph_lifetime().register(graph)
-    owner._packed_decode_state_dirty = True
+    owner._packed_slots.deferred_layout = object()
 
     def fake_flush(self, *, stream=0):
         events.append("flush")
-        self._packed_decode_state_dirty = False
+        self._packed_slots.deferred_layout = None
         return True
 
     owner.flush_packed_decode_state = MethodType(fake_flush, owner)

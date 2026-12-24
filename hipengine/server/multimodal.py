@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-from io import BytesIO
 import struct
 from typing import Any, Mapping, Sequence
 import zlib

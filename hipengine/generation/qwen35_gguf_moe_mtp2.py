@@ -25,6 +25,11 @@ from hipengine.generation.sampling import (
     logprobs_requested,
     speculative_sampling_mode,
 )
+from hipengine.generation.speculative_failure import (
+    assess_cycle_failure,
+    has_device_fault,
+    record_failure_reason,
+)
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.speculative.frontier import (
     CandidateGraph,
@@ -202,6 +207,10 @@ def _malloc_all(sizes: Sequence[int], *, runtime: Any) -> list[DeviceBuffer]:
             free(buffer, runtime=runtime)
         raise
     return created
+
+
+# Refusals raised before the cycle touches device state.
+_MOE_REFUSALS = (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)
 
 
 class Qwen35GGUFMoEMTP2Adapter:
@@ -1163,6 +1172,11 @@ class Qwen35GGUFMoEMTP2Adapter:
             )
             row.full_vocab_logits_d2h = False
             row.logits_d2h_bytes = 0
+        # From here the row is ahead of the scheduler. A later failure must
+        # retire it: AR fallback would drop these tokens from the stream.
+        note_commit = getattr(self.owner, "note_execution_commit", None)
+        if callable(note_commit):
+            note_commit(rid)
         slot.generated_ids.extend(output_ids)
         slot.prev_token = int(output_ids[-1])
         slot.seq_position = int(target.position)
@@ -1266,7 +1280,7 @@ class Qwen35GGUFMoEMTP2Adapter:
         plan: SpecRequestPlan,
         error: BaseException,
     ) -> bool:
-        if isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
+        if not has_device_fault(error) and isinstance(error, _MOE_REFUSALS):
             # A sampled request the cycle cannot serve, or a draft-KV write that
             # would leave its allocation, fails loudly rather than silently
             # continuing on the autoregressive path: containment retires exactly
@@ -1274,17 +1288,12 @@ class Qwen35GGUFMoEMTP2Adapter:
             return False
         reason = f"{type(error).__name__}:{error}"
         rows = tuple(self.owner._row(int(value)) for value in plan.speculative_request_ids)
-        if any(
-            row.slot is None
-            or row.lease is None
-            or int(row.lease.session.position) != int(row.slot.seq_position)
-            for row in rows
-        ):
+        refusal = assess_cycle_failure(self.owner, plan, error).fallback_refusal
+        if refusal is not None:
+            record_failure_reason(rows, refusal, reason)
             return False
-        for row in rows:
-            row.mtp2_recoverable_failures += 1
-            row.mtp2_failure_reasons.extend(("precommit_failure_ar_fallback", reason))
-            self._disabled_requests.add(int(row.request_id))
+        record_failure_reason(rows, "precommit_failure_ar_fallback", reason, recovered=True)
+        self._disabled_requests.update(int(row.request_id) for row in rows)
         return True
 
     def containment_evidence(
@@ -1294,18 +1303,13 @@ class Qwen35GGUFMoEMTP2Adapter:
     ) -> tuple[str, tuple[int, ...]] | None:
         """Retirable rows for a failed MoE cycle the adapter can scope.
 
-        Only the sampled-route capability refusal is scoped here: it is raised
-        before the cycle touches device state, so the plan's rows are
-        canonical and may be retired. Every other MoE failure keeps its existing
-        path (adapter recovery, or fatal when that cannot prove the window).
+        A capability refusal is raised before the cycle touches device state, so
+        the plan's rows are canonical and may be retired.
         """
 
-        if not isinstance(error, (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)):
-            return None
-        return (
-            "none",
-            tuple(int(value) for value in plan.speculative_request_ids),
-        )
+        if isinstance(error, _MOE_REFUSALS) and not has_device_fault(error):
+            return "none", tuple(int(value) for value in plan.speculative_request_ids)
+        return assess_cycle_failure(self.owner, plan, error).containment()
 
     @staticmethod
     def _detach_sink(sink: _MoeTargetHiddenSink) -> None:
@@ -1675,6 +1679,8 @@ def create_qwen35_gguf_moe_mtp2_adapter(
     from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
 
     adapter = Qwen35GGUFMTP2Adapter(owner, **kwargs)
+    # Confidence-chosen depth measured slower on the MoE target (-1.4%, 2026-12-17).
+    adapter.confident_extra_drafts = 0
     # Dense production rowtile arithmetic is independently qualified and must
     # not transfer to the MoE target. Prompt normalization and the packed C2
     # target numerical boundary are qualified in the MoE campaign instead.

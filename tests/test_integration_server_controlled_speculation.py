@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.support.server_api_support import EXPLICIT
 from hipengine.server import create_app
 from tests.test_integration_server_sampled_speculation import ResidentLLM
 from tests.test_integration_server_speculative_provider import _config
@@ -167,16 +168,16 @@ def test_text_stop_not_matching_standalone_tokenization_never_leaks(monkeypatch,
 
 def test_queue_does_not_coalesce_hard_and_hint_policies():
     from hipengine import SamplingParams
-    from hipengine.server.api import _GenerationBatcher, _QueuedGeneration
+    from hipengine.server.batcher import _GenerationBatcher, _QueuedGeneration
     batcher = _GenerationBatcher(engine_factory=lambda: None, batch_window_seconds=0)
-    hard = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', thinking_policy='hard')
-    hint = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', thinking_policy='hint')
+    hard = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', intent=EXPLICIT, thinking_policy='hard')
+    hint = _QueuedGeneration(('prompt',), SamplingParams(), route='speculative_mtp', intent=EXPLICIT, thinking_policy='hint')
     assert batcher._group_key(hard) != batcher._group_key(hint)
 
 
 @pytest.mark.parametrize('text', ['', 'Calling tools now.'])
 def test_buffered_tool_logprobs_publish_once_across_calls_and_fragments(text):
-    from hipengine.server.api import _chat_stream_parsed
+    from hipengine.server.sse import _chat_stream_parsed
     from hipengine.server.chat_output import _ParsedChatOutput, _ParsedToolCall
     logs = {'content': [{'token': '<tool_call>', 'bytes': list(b'<tool_call>'), 'logprob': 0.0}]}
     calls = tuple(_ParsedToolCall(f'call_{i}', 'ping', json.dumps({'data': 'x' * 3000})) for i in range(2))
@@ -232,6 +233,8 @@ def test_structured_chat_controls_execute_mtp(monkeypatch, spelling, stream, tem
             assert json.loads(''.join(m.get('content') or '' for m in messages)) == {'x': 7}
             assert choice['finish_reason'] == 'stop'
         if kind == 'hard_thinking':
+            assert extra['speculative_mtp']['thinking_policy'] == 'hard'
+            assert extra['speculative_mtp']['thinking_controls'] == 'hard_controls_preserved'
             assert ''.join(m.get('reasoning_content') or '' for m in messages) == 'ab'
             details = extra['finish_details']
             assert details['reasoning_tokens'] <= 3
@@ -276,5 +279,159 @@ def test_auto_keeps_the_budget_when_the_provider_verifies_it(monkeypatch, stream
             assert details['budget_pressure'] == 'hard_close'
             assert extra['speculative_mtp']['thinking_policy'] == 'hard'
             assert extra['speculative_mtp']['thinking_controls'] == 'hard_controls_preserved'
+    finally:
+        api.close()
+
+
+JSON_OBJECT_FORMAT = {'type': 'json_object'}
+JSON_OBJECT_SCHEMA = {
+    'type': 'json_schema',
+    'json_schema': {
+        'name': 'result',
+        'strict': True,
+        'schema': {
+            'type': 'object',
+            'properties': {'x': {'type': 'integer'}},
+            'required': ['x'],
+            'additionalProperties': False,
+        },
+    },
+}
+
+
+def capture_mtp_dispatch(monkeypatch, llm):
+    """Record the SamplingParams that actually reach the resident MTP engine."""
+    dispatched = []
+    generate = llm.generate_speculative_mtp_detailed
+    stream = llm.stream_speculative_mtp_detailed
+
+    def generate_and_capture(prompts, sampling_params=None):
+        dispatched.append(sampling_params)
+        return generate(prompts, sampling_params)
+
+    def stream_and_capture(prompt, sampling_params=None):
+        dispatched.append(sampling_params)
+        yield from stream(prompt, sampling_params)
+
+    monkeypatch.setattr(llm, 'generate_speculative_mtp_detailed', generate_and_capture)
+    monkeypatch.setattr(llm, 'stream_speculative_mtp_detailed', stream_and_capture)
+    return dispatched
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('response_format,cap', [
+    (None, 2),
+    (JSON_OBJECT_FORMAT, 2),
+    (JSON_OBJECT_SCHEMA, 2),
+    (JSON_OBJECT_FORMAT, 32),
+], ids=['omitted', 'json_object', 'json_schema_object', 'nonbinding'])
+def test_hint_mtp_reports_dispatched_controls_and_json_force_close(
+    monkeypatch, stream, response_format, cap,
+):
+    api, llm, target, draft, cfg = setup(monkeypatch, 'ab</think>{"x":7}')
+    dispatched = capture_mtp_dispatch(monkeypatch, llm)
+    body = dict(
+        model='fake-model',
+        messages=[dict(role='user', content='request')],
+        max_tokens=80,
+        temperature=0,
+        enable_thinking=True,
+        hard_think_cap=cap,
+        min_answer_tokens=7,
+        stream=stream,
+        speculative_mtp={'enabled': True, 'thinking': 'hint'},
+    )
+    if response_format is not None:
+        body['response_format'] = response_format
+    if stream:
+        body['stream_options'] = dict(include_usage=True, include_hipengine=True)
+    try:
+        with TestClient(create_app(cfg, llm=llm)) as client:
+            response = client.post('/v1/chat/completions', json=body)
+        choice, extra, payloads = extract(response, stream)
+        prove_mtp(llm, target, draft, extra, 'speculative_mtp')
+        assert len(dispatched) == 1
+        sampling = dispatched[0]
+        assert sampling is not None
+        messages = [c.get('delta', c.get('message', {})) for p in payloads for c in p.get('choices', [])]
+        reasoning = ''.join(m.get('reasoning_content') or '' for m in messages)
+        content = ''.join(m.get('content') or '' for m in messages)
+        details = extra['finish_details']
+        summary = extra['speculative_mtp']
+        assert summary['thinking_policy'] == 'hint'
+        assert choice['finish_reason'] == 'stop'
+        assert reasoning == 'ab'
+        assert content == '{"x":7}'
+        if response_format is None:
+            assert sampling.thinking_hard_token_cap is None
+            assert sampling.thinking_close_token_ids == ()
+            assert sampling.json_object_close_forcing is False
+            assert not details.get('forced_close')
+            assert details.get('budget_pressure') is None
+            assert summary['thinking_controls'] == 'prompt_hint_only'
+        else:
+            # json_object and a root-object schema activate JSON close forcing;
+            # the fixture's const-only schema did not, so this is the
+            # precondition for retaining the budget under an explicit hint.
+            assert sampling.json_object_close_forcing is True
+            assert sampling.thinking_hard_token_cap == cap
+            assert sampling.thinking_close_token_ids
+            if cap == 2:
+                assert details['forced_close'] is True
+                assert details['budget_pressure'] == 'hard_close'
+            else:
+                assert not details.get('forced_close')
+            assert details['phase'] == 'answer'
+            assert summary['thinking_controls'] == 'hard_controls_preserved'
+    finally:
+        api.close()
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('request_policy', [None, 'auto', 'hard'], ids=['auto_default', 'auto', 'hard'])
+def test_mtp_without_thinking_budget_reports_not_applicable_controls(
+    monkeypatch, stream, request_policy,
+):
+    api, llm, target, draft, _ = setup(monkeypatch, 'ab</think>{"x":7}')
+    cfg = _config(
+        speculative_provider='qwen4_exp_mtp',
+        speculative_candidate_budget=3,
+        speculative_mtp_serving='opt_in',
+        speculative_mtp_thinking='auto',
+    )
+    assert cfg.speculative_mtp_thinking == 'auto'
+    dispatched = capture_mtp_dispatch(monkeypatch, llm)
+    body = dict(
+        model='fake-model',
+        messages=[dict(role='user', content='request')],
+        max_tokens=80,
+        temperature=0,
+        enable_thinking=False,
+        stream=stream,
+        speculative_mtp=(
+            True if request_policy is None
+            else {'enabled': True, 'thinking': request_policy}
+        ),
+    )
+    if stream:
+        body['stream_options'] = dict(include_usage=True, include_hipengine=True)
+    try:
+        with TestClient(create_app(cfg, llm=llm)) as client:
+            response = client.post('/v1/chat/completions', json=body)
+        choice, extra, payloads = extract(response, stream)
+        prove_mtp(llm, target, draft, extra, 'speculative_mtp')
+        assert len(dispatched) == 1
+        sampling = dispatched[0]
+        assert sampling is not None
+        assert sampling.thinking_hard_token_cap is None
+        assert sampling.thinking_close_token_ids == ()
+        assert sampling.json_object_close_forcing is False
+        details = extra['finish_details']
+        assert not details.get('forced_close')
+        assert details.get('budget_pressure') is None
+        assert choice['finish_reason'] == 'stop'
+        summary = extra['speculative_mtp']
+        assert summary['thinking_policy'] == 'hard'
+        assert summary['thinking_controls'] == 'not_applicable'
     finally:
         api.close()

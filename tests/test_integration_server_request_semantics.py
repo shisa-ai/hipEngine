@@ -60,38 +60,45 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -838,8 +845,8 @@ def test_chat_completion_clamps_reasoning_effort_defaults_to_remaining_context()
     assert "1024 tokens for the final answer" not in prompt[0]
 
 
-def test_chat_completion_clamps_explicit_thinking_budget_hints() -> None:
-    fake = FakeLLM(outputs=["bounded answer"])
+def test_chat_completion_fits_a_named_cap_around_a_named_reserve() -> None:
+    fake = FakeLLM(outputs=["bounded answer"], token_map={"</think>": [42], "closing now</think>\n": [42, 43]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
 
@@ -857,13 +864,13 @@ def test_chat_completion_clamps_explicit_thinking_budget_hints() -> None:
 
     assert response.status_code == 200
     prompt = fake.calls[-1][0][0]
-    assert "close </think> before exceeding 50 hidden reasoning tokens" in prompt
-    assert "reserve at least 50 tokens for the final answer or tool call" in prompt
-    assert "begin closing during the final 50 hidden reasoning tokens" in prompt
+    assert "close </think> before exceeding 20 hidden reasoning tokens" in prompt
+    assert "reserve at least 80 tokens for the final answer or tool call" in prompt
+    assert "begin closing during the final 20 hidden reasoning tokens" in prompt
 
 
 def test_chat_completion_accepts_thinking_budget_prompt_hints() -> None:
-    fake = FakeLLM(outputs=["bounded answer"])
+    fake = FakeLLM(outputs=["bounded answer"], token_map={"</think>": [42], "closing now</think>\n": [42, 43]})
     app = create_app(ServerConfig(model="fake-path", served_model_name="fake-model"), llm=fake)
     client = TestClient(app)
 
@@ -1447,7 +1454,7 @@ def test_strip_chat_terminal_markers_removes_eos() -> None:
 
 
 def test_usage_exposes_reasoning_tokens() -> None:
-    from hipengine.server.api import _finish_reasoning_token_total, _usage
+    from hipengine.server.usage import _finish_reasoning_token_total, _usage
 
     details = [
         GenerationOutput(

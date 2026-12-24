@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import hipengine.generation.qwen35_gguf_mtp2 as mtp2_module
@@ -25,7 +26,9 @@ from hipengine.generation.qwen35_gguf_mtp2 import (
     Qwen35GGUFMTP2Adapter,
     _MTP2RequestState,
 )
+from hipengine.generation.sampling import RowSamplingState
 from hipengine.kvcache.backend import ResourceClaimSet
+from hipengine.llm import SamplingParams
 from hipengine.speculative import (
     CandidateGraph,
     DraftBatch,
@@ -111,11 +114,13 @@ class _Verifier:
         summary: TargetAcceptSummary,
         *,
         prepare_error: Exception | None = None,
+        target_logits: object | None = None,
     ) -> None:
         self.log = log
         self.target = target
         self.summary = summary
         self.prepare_error = prepare_error
+        self.target_logits = target_logits
         self.rollback_calls = 0
         self.commit_calls = 0
         self.finish_calls = 0
@@ -136,7 +141,11 @@ class _Verifier:
         return SimpleNamespace(
             batch=batch,
             summary=self.summary,
-            target_logits=SimpleNamespace(nbytes=0),
+            target_logits=(
+                SimpleNamespace(nbytes=0)
+                if self.target_logits is None
+                else self.target_logits
+            ),
             native_device_accept_commit=False,
             native_graph_submitted=False,
             device_state_commit_buffers=None,
@@ -344,6 +353,7 @@ class _Harness:
         *,
         prepare_error: Exception | None = None,
         restore_error: Exception | None = None,
+        target_logits: object | None = None,
     ) -> None:
         self.log = _Recorder()
         self.target = _Target(self.log)
@@ -352,7 +362,11 @@ class _Harness:
         self.summary = _summary(self.batch)
         self.executor = _Executor(self.log, restore_error=restore_error)
         self.verifier = _Verifier(
-            self.log, self.target, self.summary, prepare_error=prepare_error
+            self.log,
+            self.target,
+            self.summary,
+            prepare_error=prepare_error,
+            target_logits=target_logits,
         )
         monkeypatch.setattr(
             mtp2_module, "free", lambda buffer, runtime=None: self.log.add("free")
@@ -425,6 +439,105 @@ class _Harness:
             commit=True,
             cancelled_request_ids=probe,
         )
+
+
+def _sampled_harness(monkeypatch) -> _Harness:
+    """A C1 harness whose row samples from a peaked target law.
+
+    The logits put probability one on each next draft token and on the bonus
+    token, so the accept walk consumes four draws (three acceptances plus one
+    bonus) deterministically.
+    """
+
+    logits = np.full((4, 128), -100.0, dtype=np.float32)
+    for row, token in enumerate((101, 102, 103, 104)):
+        logits[row, token] = 0.0
+    harness = _Harness(monkeypatch, target_logits=logits)
+    state = RowSamplingState(
+        prompt_tokens=(1, 2),
+        seed=17,
+        request_id=_RID,
+        generated_tokens=(_ROOT_TOKEN,),
+        step_index=1,
+        rng_draw_count=3,
+    )
+    harness.row.sampling_state = state
+    harness.row.sampling_request = SamplingParams(
+        max_tokens=64, temperature=1.0, top_p=1.0
+    )
+    harness.row.native_sampler = False
+    harness.row.native_greedy = False
+    harness.adapter.generator.tokenizer = None
+    harness.adapter._sampled_route_request = lambda rid: True
+    harness.state.proposal_device = None
+    return harness
+
+
+def test_sampled_host_accept_cancel_after_provider_repair_preserves_rng(
+    monkeypatch,
+) -> None:
+    harness = _sampled_harness(monkeypatch)
+    harness.propose()
+    sampling_state = harness.row.sampling_state
+    before_count = sampling_state.rng_draw_count
+    before_rng = sampling_state._rng.bit_generator.state
+    expected = sampling_state.clone()
+    repair_observations = []
+
+    def repair(state, *, accepted_count, candidate_count):
+        repair_observations.append(
+            (sampling_state.rng_draw_count, sampling_state._rng.bit_generator.state)
+        )
+        harness.log.add("repair:provider", int(accepted_count))
+
+    harness.adapter._repair_provider_state = repair
+    harness.log.events.clear()
+
+    result = harness.execute(cancelled_after=2)
+
+    assert result.stage is SpecCycleStage.CANCELLED
+    # The accept walk drew from a private clone, so even after provider repair
+    # the live stream still holds its pre-cycle position and draw count.
+    assert repair_observations == [(before_count, before_rng)]
+    assert sampling_state.rng_draw_count == before_count
+    assert sampling_state._rng.bit_generator.state == before_rng
+    assert [sampling_state.random_unit() for _ in range(5)] == [
+        expected.random_unit() for _ in range(5)
+    ]
+    assert harness.state.pending_sampling_accept is None
+    assert harness.row.slot.generated_ids == [_ROOT_TOKEN]
+
+
+def test_sampled_host_accept_commit_advances_rng_exactly_once(monkeypatch) -> None:
+    harness = _sampled_harness(monkeypatch)
+    harness.propose()
+    sampling_state = harness.row.sampling_state
+    before_count = sampling_state.rng_draw_count
+    expected = sampling_state.clone()
+    repair_counts = []
+
+    def repair(state, *, accepted_count, candidate_count):
+        repair_counts.append(sampling_state.rng_draw_count)
+        harness.log.add("repair:provider", int(accepted_count))
+
+    harness.adapter._repair_provider_state = repair
+    harness.log.events.clear()
+
+    result = harness.execute()
+
+    assert result.stage is SpecCycleStage.COMMITTED
+    assert result.accept_result.accepted_counts == (3,)
+    # Provider repair ran after the accept walk but before commit, so the live
+    # stream was still pre-cycle there.
+    assert repair_counts == [before_count]
+    # Three accepted draft tokens plus one bonus token draw are adopted once.
+    assert sampling_state.rng_draw_count == before_count + 4
+    for _ in range(4):
+        expected.random_unit()
+    assert [sampling_state.random_unit() for _ in range(5)] == [
+        expected.random_unit() for _ in range(5)
+    ]
+    assert harness.state.pending_sampling_accept is None
 
 
 def test_proposal_capture_failure_leaves_no_journal_and_releases_nothing(
@@ -678,6 +791,36 @@ def test_post_commit_failure_cannot_roll_back_published_state(monkeypatch) -> No
     assert harness.state.proposal_checkpoint is None
 
 
+def test_failure_after_publishing_tokens_retires_the_row(monkeypatch) -> None:
+    """The scheduler never saw these tokens, so AR fallback would drop them."""
+    harness = _Harness(monkeypatch)
+    committed: set[int] = set()
+    harness.adapter.owner.note_execution_commit = committed.add
+    harness.adapter.owner.execution_committed_request_ids = lambda: frozenset(committed)
+    harness.row.mtp2_recoverable_failures = 0
+    harness.row.mtp2_failure_reasons = []
+    harness.propose()
+    harness.adapter._repair_provider_state = (
+        lambda state, accepted_count, candidate_count: None
+    )
+    harness.state.proposal_device = None
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("accounting failed")
+
+    monkeypatch.setattr(mtp2_module, "record_speculative_outputs", fail)
+    with pytest.raises(RuntimeError, match="accounting failed") as caught:
+        harness.execute()
+
+    # The cursors agree, so only the recorded commit can refuse the fallback.
+    assert harness.target.position == harness.row.slot.seq_position
+    assert harness.row.slot.generated_ids == [_ROOT_TOKEN, 101, 102, 104]
+    assert harness.adapter.recover_cycle_failure(harness.plan, caught.value) is False
+    assert harness.adapter.containment_evidence(harness.plan, caught.value) == (
+        "committed", (_RID,),
+    )
+
+
 def test_release_failure_after_commit_keeps_the_backup_reachable(monkeypatch) -> None:
     harness = _Harness(monkeypatch)
     harness.propose()
@@ -776,6 +919,142 @@ def test_packed_routes_keep_their_explicit_restore_sites(monkeypatch) -> None:
     assert harness.state.proposal_checkpoint is None
 
 
+
+
+def test_restore_provider_checkpoint_failure_preserves_backup_for_retry(
+    monkeypatch,
+) -> None:
+    harness = _Harness(monkeypatch)
+    harness.state.state_journal = None
+    harness.state.proposal_checkpoint = "checkpoint-7"
+    harness.state.proposal_checkpoint_restorable = True
+    harness.executor.restore_error = RuntimeError("restore failed")
+    harness.log.events.clear()
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        harness.adapter._restore_provider_checkpoint(harness.state)
+
+    # The failed restore keeps the only backup and its restorable flag; the
+    # release must not retire a backup whose restore never completed.
+    assert harness.log.names() == ["restore:provider"]
+    assert harness.state.proposal_checkpoint == "checkpoint-7"
+    assert harness.state.proposal_checkpoint_restorable is True
+
+    harness.executor.restore_error = None
+    harness.log.events.clear()
+    harness.adapter._restore_provider_checkpoint(harness.state)
+
+    assert harness.log.names() == ["restore:provider", "release:provider"]
+    assert harness.state.proposal_checkpoint is None
+    assert harness.state.proposal_checkpoint_restorable is False
+
+
+def test_multi_request_cancel_restores_every_state_and_surfaces_failure(
+    monkeypatch,
+) -> None:
+    harness = _Harness(monkeypatch)
+    second, _second_row = _second_request(harness, _RID + 1)
+    harness.state.proposal_checkpoint = "checkpoint-7"
+    harness.state.proposal_checkpoint_restorable = True
+    second.proposal_checkpoint = "checkpoint-8"
+    second.proposal_checkpoint_restorable = True
+    attempts = []
+
+    def restore(checkpoint):
+        attempts.append(checkpoint)
+        harness.log.add("restore:provider", checkpoint)
+        if checkpoint == "checkpoint-7":
+            raise RuntimeError("restore failed")
+
+    harness.executor.restore_request_checkpoint = restore
+    harness.log.events.clear()
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:multi-restore",
+        cycle_id=2,
+        request_ids=(_RID, _RID + 1),
+        speculative_request_ids=(_RID, _RID + 1),
+        candidate_counts=(3, 3),
+        target_transaction_mode=harness.plan.target_transaction_mode,
+        provider_transaction_mode=harness.plan.provider_transaction_mode,
+    )
+    frontier = SimpleNamespace(target_batch=object(), candidate_graph=None)
+    claims = ResourceClaimSet(claim_id=plan.operation_id)
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        harness.adapter._execute_target_frontier_batch(
+            plan,
+            frontier,
+            claims,
+            cancelled_request_ids=lambda: (_RID, _RID + 1),
+        )
+
+    # Both states were attempted; the second backup restored and released
+    # despite the first state's failure.
+    assert attempts == ["checkpoint-7", "checkpoint-8"]
+    assert harness.log.names() == [
+        "restore:provider",
+        "restore:provider",
+        "release:provider",
+    ]
+    assert harness.state.proposal_checkpoint == "checkpoint-7"
+    assert harness.state.proposal_checkpoint_restorable is True
+    assert second.proposal_checkpoint is None
+    assert second.proposal_checkpoint_restorable is False
+
+    attempts.clear()
+    harness.log.events.clear()
+    harness.executor.restore_request_checkpoint = lambda checkpoint: (
+        attempts.append(checkpoint),
+        harness.log.add("restore:provider", checkpoint),
+    )
+    result = harness.adapter._execute_target_frontier_batch(
+        plan,
+        frontier,
+        claims,
+        cancelled_request_ids=lambda: (_RID, _RID + 1),
+    )
+
+    assert result.stage is SpecCycleStage.CANCELLED
+    assert attempts == ["checkpoint-7"]
+    assert harness.log.names() == ["restore:provider", "release:provider"]
+    assert harness.state.proposal_checkpoint is None
+    assert harness.state.proposal_checkpoint_restorable is False
+    assert second.proposal_checkpoint is None
+
+
+def test_rollback_cycle_continues_past_restore_failure_and_keeps_backup(
+    monkeypatch,
+) -> None:
+    harness = _Harness(monkeypatch)
+    second, _second_row = _second_request(harness, _RID + 1)
+    harness.state.proposal_checkpoint = "checkpoint-7"
+    harness.state.proposal_checkpoint_restorable = True
+    second.proposal_checkpoint = "checkpoint-8"
+    second.proposal_checkpoint_restorable = True
+    attempts = []
+
+    def restore(checkpoint):
+        attempts.append(checkpoint)
+        harness.log.add("restore:provider", checkpoint)
+        if checkpoint == "checkpoint-7":
+            raise RuntimeError("restore failed")
+
+    harness.executor.restore_request_checkpoint = restore
+    harness.log.events.clear()
+    plan = SimpleNamespace(speculative_request_ids=(_RID, _RID + 1))
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        harness.adapter.rollback_cycle(plan, None, RuntimeError("cycle failed"))
+
+    assert attempts == ["checkpoint-7", "checkpoint-8"]
+    assert ("restore:provider", "checkpoint-8") in harness.log.events
+    assert ("release:provider", "checkpoint-8") in harness.log.events
+    # The failed restore keeps its state and backup reachable for a retry, but
+    # the peer request was still restored and dropped.
+    assert harness.state.proposal_checkpoint == "checkpoint-7"
+    assert harness.state.proposal_checkpoint_restorable is True
+    assert _RID in harness.adapter._states
+    assert _RID + 1 not in harness.adapter._states
 
 
 @pytest.mark.parametrize(
@@ -913,7 +1192,7 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
     harness.log.events.clear()
 
     with pytest.raises(ExceptionGroup, match="rollback failed"):
-        harness.adapter.release_request(_RID)
+        harness.adapter._drop_request(_RID, disable=True)
 
     # Nothing was freed or closed: the journal, the backup, the target and the
     # provider are all still reachable for a retry.
@@ -927,7 +1206,7 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
 
     harness.executor.restore_error = None
     harness.log.events.clear()
-    harness.adapter.release_request(_RID)
+    harness.adapter._drop_request(_RID, disable=True)
 
     assert harness.log.names() == [
         "restore:provider",
@@ -939,6 +1218,27 @@ def test_drop_request_retains_owners_until_the_restore_succeeds(monkeypatch) -> 
     assert harness.state.state_journal is None
     assert harness.state.proposal_checkpoint is None
     assert _RID not in harness.adapter._states
+
+
+def test_release_request_does_not_need_a_failed_restore_to_succeed(monkeypatch) -> None:
+    """A leaving request's slot is reset, so its undo cannot block the release."""
+
+    harness = _Harness(monkeypatch, restore_error=RuntimeError("restore failed"))
+    harness.propose()
+    with pytest.raises(ExceptionGroup, match="rollback failed"):
+        harness.execute()
+    harness.log.events.clear()
+
+    harness.adapter.release_request(_RID)
+
+    assert harness.log.names() == [
+        "release:provider",
+        "close:verifier",
+        "free",
+        "release_request",
+    ]
+    assert _RID not in harness.adapter._states
+    assert _RID not in harness.adapter._disabled_requests
 
 
 def test_drop_request_retains_the_backup_when_its_release_fails(monkeypatch) -> None:
@@ -960,10 +1260,7 @@ def test_drop_request_retains_the_backup_when_its_release_fails(monkeypatch) -> 
     with pytest.raises(RuntimeError, match="release failed"):
         harness.adapter.release_request(_RID)
 
-    assert harness.log.names() == [
-        "restore:provider",
-        "release:provider",
-    ]
+    assert harness.log.names() == ["release:provider"]
     assert harness.state.proposal_checkpoint == f"checkpoint-{_RID}"
     assert harness.adapter._states[_RID] is harness.state
     assert _RID in harness.adapter._disabled_requests

@@ -158,13 +158,15 @@ def iter_solospec_cycle(
             accepted_sum / (draft_count * n_draft) if draft_count else 0.0
         ),
         "accepted_per_draft": accepted_sum / draft_count if draft_count else 0.0,
-        "accepted_draft_tokens": accepted_sum,
-        "proposed_draft_tokens": draft_count * n_draft,
         "draft_forwards": draft_count,
         "graph_verify_cycles": graph_verify_cycles,
-        "draft_s": draft_seconds,
-        "verify_s": verify_seconds,
-        "commit_s": commit_seconds,
+        "diagnostics": {
+            "accepted_draft_tokens": accepted_sum,
+            "proposed_draft_tokens": draft_count * n_draft,
+            "draft_s": draft_seconds,
+            "verify_s": verify_seconds,
+            "commit_s": commit_seconds,
+        },
         "finish_reason": finish_reason,
         "eos_token_id": stopped_eos,
     }

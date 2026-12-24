@@ -2,7 +2,8 @@
 from fastapi.testclient import TestClient
 
 from hipengine import DMSConfig
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 from tests.support.server_api_fakes import FakeLLM
 
 

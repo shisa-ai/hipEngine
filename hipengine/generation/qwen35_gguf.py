@@ -27,6 +27,11 @@ from hipengine.benchmark.provenance import collect_model_identity, detect_device
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
 from hipengine.speculative.delegation import StagedAdapterDelegation
 import hipengine.generation.qwen35_gguf_mtp2 as _qwen35_gguf_mtp2_module
+from hipengine.generation.speculative_failure import (
+    SharedPrefixReplayUnavailable,
+    TargetReplayOwnershipError,
+    has_device_fault,
+)
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipError
 from hipengine.core.memory import free, malloc, memory_stats
@@ -90,10 +95,9 @@ from hipengine.generation.sampling import (
     RowSamplingState,
     SamplingMode,
     plan_sampler,
-    row_seed_for_index,
+    row_sampling_state,
     select_token,
     supports_native_gpu_sampling,
-    thinking_budget_state_from_params,
 )
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.qwen35_gguf import (
@@ -6872,7 +6876,7 @@ class Qwen35GGUFBringupGenerator:
         timing: dict[str, float] | None = None,
     ) -> GenerationOutput:
         sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
-        state = _gguf_row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         samples = []
         raise_if_generation_deadline_expired(request)
         result = session.prefill(prompt_ids, return_logits=True)
@@ -7020,7 +7024,7 @@ class Qwen35GGUFBringupGenerator:
     ) -> Iterator[GenerationStreamChunk]:
         sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
         telemetry_timing = {"tokenize_ms": max(0.0, float(tokenize_ms))}
-        state = _gguf_row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         generated_ids: list[int] = []
         live_phase = None if state.thinking_budget is not None else "answer"
         decoder = _GGUFStreamDecoder(self.tokenizer)
@@ -10081,11 +10085,53 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             plan.speculative_request_ids
         )
 
+    def _target_replay_snapshot(self, row, tokens):
+        """Find a matching boundary beyond every page another lease can read."""
+        session = row.lease.session
+        allocation = getattr(session, "device_kv_allocation", None)
+        if allocation is None and getattr(row, "kv_allocation", None) is None:
+            return None
+        if allocation is not row.kv_allocation or self._kv_pool is None:
+            raise TargetReplayOwnershipError(
+                "SPECDEC2 target replay lost its KV lease"
+            )
+        # A live refcount only shows that someone holds the page.
+        if self._kv_pool.allocations.get(int(row.request_id)) is not allocation:
+            raise TargetReplayOwnershipError(
+                "SPECDEC2 target replay lease is not the pool's allocation"
+            )
+        blocks = allocation.block_ids
+        if len(tokens) > len(blocks) * 256:
+            raise TargetReplayOwnershipError(
+                "SPECDEC2 target replay exceeds its KV lease"
+            )
+        boundary = 0
+        for index, block in enumerate(blocks):
+            refs = self._kv_pool.refcount(block)
+            if refs < 1:
+                raise TargetReplayOwnershipError(
+                    "SPECDEC2 target replay found an unowned page"
+                )
+            if refs > 1:
+                boundary = (index + 1) * 256
+        if not boundary:
+            return None
+        entry = self._prefix_state_snapshots.get(tokens[:boundary])
+        if (
+            boundary >= len(tokens)
+            or entry is None
+            or entry.snapshot.closed
+            or entry.snapshot.position != boundary
+            or entry.snapshot.block_ids != blocks[:boundary // 256]
+        ):
+            raise SharedPrefixReplayUnavailable(
+                "no exact target snapshot before the private suffix"
+            )
+        return entry.snapshot
+
     def restore_speculative_target_request_ids(
         self,
         request_ids: Sequence[int],
-        *,
-        require_token_match: bool = True,
     ) -> bool:
         """Rebuild named target rows from scheduler-authoritative token history."""
 
@@ -10109,23 +10155,41 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             for row, tokens in zip(concrete, token_rows, strict=True)
         ):
             return False
+        # Plan the entire group before resetting any row. An original owner
+        # can lend pages long after admission, so reuse counters are insufficient.
+        snapshots = tuple(
+            self._target_replay_snapshot(row, tokens)
+            for row, tokens in zip(concrete, token_rows, strict=True)
+        )
         self._flush_rows(concrete)
         sessions = tuple(row.lease.session for row in concrete)
-        for session in sessions:
+        replay = []
+        for session, tokens, snapshot in zip(sessions, token_rows, snapshots, strict=True):
+            if snapshot is not None:
+                session.invalidate_device_kv_graphs()
             session.reset()
+            if snapshot is not None:
+                session.restore_replay_prefix(snapshot)
+                tokens = tokens[snapshot.position:]
+            replay.append(tokens)
         owner = self._packed_execution_owner(sessions[0])
         prefill_batch = getattr(owner, "prefill_batch_native", None)
         if not callable(prefill_batch):
             return False
         try:
             results = prefill_batch(
-                token_rows,
+                tuple(replay),
                 sessions=sessions,
                 full_prompt_lengths=[len(tokens) for tokens in token_rows],
                 return_logits=False,
                 return_hidden_seeds=False,
             )
         except NotImplementedError:
+            if any(snapshot is not None for snapshot in snapshots):
+                # Scalar prefill resets to zero and cannot preserve shared pages.
+                raise SharedPrefixReplayUnavailable(
+                    "packed target replay refused the private suffix"
+                )
             # This rebuild runs after the cycle already published committed
             # tokens, so a shape refusal from the packed route must not end a
             # live stream with unsupported_parameter. Rebuild every row on the
@@ -10146,24 +10210,22 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise RuntimeError(
                 "SPECDEC2 postcommit target rebuild returned the wrong row count"
             )
-        for row, session, result in zip(
-            concrete,
-            sessions,
-            result_rows,
-            strict=True,
-        ):
-            if (
-                bool(require_token_match)
-                and not bool(getattr(row, "native_sampled", False))
-                and int(result.token_id) != int(row.slot.prev_token)
-            ):
-                raise RuntimeError(
-                    "SPECDEC2 postcommit target rebuild changed the canonical token"
-                )
+        # The scheduler owns canonical token history. A replay can sample a
+        # different token on a near tie, but it must not overwrite the committed
+        # token or stop a live stream. Record it: a bad restore looks the same.
+        for row, session, result in zip(concrete, sessions, result_rows, strict=True):
             if int(session.position) != int(row.slot.seq_position):
                 raise RuntimeError(
                     "SPECDEC2 postcommit target rebuild changed the canonical cursor"
                 )
+            if (
+                not bool(getattr(row, "native_sampled", False))
+                and int(result.token_id) != int(row.slot.prev_token)
+            ):
+                row.mtp2_failure_reasons.extend((
+                    "postcommit_replay_token_mismatch",
+                    f"replayed={int(result.token_id)} kept={int(row.slot.prev_token)}",
+                ))
         return True
 
     def register_batch(
@@ -10523,7 +10585,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """
 
         rows = tuple(int(request_id) for request_id in request_ids)
-        if not rows:
+        if not rows or has_device_fault(error):
             return None
         if str(phase) not in {"prefill", "decode"}:
             return self._contain_speculative_execution_failure(
@@ -10532,8 +10594,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 request_ids=rows,
                 work_kind=work_kind,
             )
-        if isinstance(error, HipError):
-            return None
         stepped = {
             request_id
             for request_id in rows
@@ -10596,8 +10656,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """Claim a failed speculative cycle the resolved adapter can scope."""
 
         if str(phase) not in {"speculative_prepare", "speculative_cycle"}:
-            return None
-        if isinstance(error, HipError):
             return None
         plan = self._execution_speculative_plan
         if plan is None:
@@ -11959,7 +12017,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 row.request,
                 self.generator.tokenizer,
             )
-            sampling_state = _gguf_row_sampling_state(
+            sampling_state = row_sampling_state(
                 sampling_request,
                 list(row.prompt_ids),
                 row_index=row.row_index,
@@ -13227,13 +13285,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if d2_metadata is not None:
             self._last_physical_group_plan["d2"] = d2_metadata
 
-    def _packed_graph_capture_membership_stable(self) -> bool:
-        """Require every registered native row to finish prefill before capture."""
+    def _packed_graph_capture_membership_stable(
+        self, group: Sequence[_GGUFResidentLoopRow]
+    ) -> bool:
+        """Capture only for a group that will keep the packed slots to itself.
 
+        Every native row has finished prefill, and no other request is still
+        decoding: its steps would take the slots over and close the graph.
+        """
+
+        members = {id(row) for row in group}
         return all(
-            row.slot is not None
+            row.slot is not None and (id(row) in members or row.slot.done)
             for row in self._rows.values()
-            if row.native_greedy and not row.native_sampled
+            if row.slot is not None or (row.native_greedy and not row.native_sampled)
         )
 
     def _step_native_rows_compact(
@@ -13364,26 +13429,14 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         for slot, index in zip(concrete, active_indices, strict=True):
             expected_sessions[index] = slot.session
         expected_session_tuple = tuple(expected_sessions)
-        owner_sessions = tuple(
-            getattr(execution_owner, "_packed_decode_sessions", ())
-        )
         if (
-            bool(getattr(execution_owner, "_packed_decode_state_dirty", False))
-            and owner_sessions != expected_session_tuple
+            getattr(execution_owner, "has_deferred_packed_decode_state", False)
+            and not execution_owner.packed_decode_continues(expected_session_tuple)
+            and not execution_owner.flush_packed_decode_state()
         ):
-            flush_owner = getattr(execution_owner, "flush_packed_decode_state", None)
-            if not callable(flush_owner) or not bool(flush_owner()):
-                raise RuntimeError(
-                    "GGUF shared packed owner could not flush a changed session"
-                    " tuple (dirty="
-                    f"{bool(getattr(execution_owner, '_packed_decode_state_dirty', False))}"
-                    ", state="
-                    f"{getattr(execution_owner, '_packed_verify_state', None) is not None}"
-                    ", layout="
-                    f"{getattr(execution_owner, '_packed_decode_last_layout', None) is not None}"
-                    f", recorded_sessions={len(owner_sessions)}"
-                    f", expected_sessions={len(expected_session_tuple)})"
-                )
+            raise RuntimeError(
+                "GGUF shared packed owner could not flush another group's decode state"
+            )
         graphs = {
             id(graph): graph
             for slot in concrete
@@ -13411,7 +13464,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         row.native_greedy and not row.native_sampled
                         for row in rows
                     )
-                    and self._packed_graph_capture_membership_stable()
+                    and self._packed_graph_capture_membership_stable(rows)
                     and not any(
                         bool(
                             getattr(
@@ -13615,9 +13668,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         fallback_reason: str = "packed_decode_unavailable",
     ) -> None:
         resident_owner = getattr(self, "_resident_batch_owner", None)
-        if bool(getattr(resident_owner, "_packed_decode_state_dirty", False)):
-            flush_owner = getattr(resident_owner, "flush_packed_decode_state", None)
-            if not callable(flush_owner) or not bool(flush_owner()):
+        if getattr(resident_owner, "has_deferred_packed_decode_state", False):
+            if not resident_owner.flush_packed_decode_state():
                 raise RuntimeError(
                     "GGUF shared packed owner could not flush before serial decode"
                 )
@@ -14376,29 +14428,6 @@ def _request_with_tokenizer_eos(
     if eos_token_id is None:
         return request
     return replace(request, eos_token_id=int(eos_token_id))
-
-
-def _gguf_row_sampling_state(
-    request: GenerationRequest,
-    prompt_ids: list[int],
-    *,
-    row_index: int,
-) -> RowSamplingState:
-    return RowSamplingState(
-        prompt_tokens=tuple(int(token) for token in prompt_ids),
-        seed=row_seed_for_index(request, row_index),
-        row_index=row_index,
-        stop_token_sequences=request.stop_token_sequences,
-        forced_tokens_pending=request.forced_tokens_pending,
-        forced_token_reason=request.forced_token_reason,
-        post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-        post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-        force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-        force_sequence_completion_reason=request.force_sequence_completion_reason,
-        json_object_close_forcing=request.json_object_close_forcing,
-        tool_call_constraint=request.tool_call_constraint,
-        thinking_budget=thinking_budget_state_from_params(request),
-    )
 
 
 def _gguf_generation_output(

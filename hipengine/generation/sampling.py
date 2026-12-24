@@ -1077,6 +1077,10 @@ def relax_thinking_budget_for_mtp(params: Any) -> Any:
         # Clearing the budget would force JSON from the first token, so the
         # request keeps it; the route then serves the budget or falls back to AR.
         return params
+    if _post_thinking_forced_tokens_pending(params):
+        # A required tool call queues its opening tokens for the end of the
+        # reasoning block. Without the tracker that end is never observed.
+        return params
     import dataclasses
 
     return dataclasses.replace(
@@ -1122,6 +1126,39 @@ def row_seed_for_index(params: Any, row_index: int, *, request_id: int = 0) -> i
             raise ValueError("row_seeds must be non-negative")
         return seed
     return derive_row_seed(getattr(params, "seed", None), row_index, request_id=request_id)
+
+
+def row_sampling_state(
+    params: Any,
+    prompt_tokens: Sequence[int],
+    *,
+    row_index: int = 0,
+    request_id: int = 0,
+    seed: int | None = None,
+) -> RowSamplingState:
+    """Build the state of one new row, with every control the request asks for.
+
+    ``params`` is any request type that carries the sampling controls. A model
+    that supports only some of them must refuse the others before it gets here.
+    ``seed`` overrides the seed derived from the request, row and ``request_id``.
+    """
+
+    return RowSamplingState(
+        prompt_tokens=prompt_tokens,
+        seed=row_seed_for_index(params, row_index, request_id=request_id) if seed is None else seed,
+        request_id=request_id,
+        row_index=row_index,
+        stop_token_sequences=params.stop_token_sequences,
+        forced_tokens_pending=params.forced_tokens_pending,
+        forced_token_reason=params.forced_token_reason,
+        post_thinking_forced_tokens_pending=params.post_thinking_forced_tokens_pending,
+        post_thinking_forced_token_reason=params.post_thinking_forced_token_reason,
+        force_sequence_completion_token_sequences=params.force_sequence_completion_token_sequences,
+        force_sequence_completion_reason=params.force_sequence_completion_reason,
+        json_object_close_forcing=params.json_object_close_forcing,
+        tool_call_constraint=params.tool_call_constraint,
+        thinking_budget=thinking_budget_state_from_params(params),
+    )
 
 
 def _default_row_state(params: Any) -> RowSamplingState:
@@ -1965,6 +2002,7 @@ __all__ = [
     "normalize_logit_bias_pairs",
     "normalize_stop_token_sequences",
     "plan_sampler",
+    "row_sampling_state",
     "row_seed_for_index",
     "sampler_fast_path_blockers",
     "select_token",

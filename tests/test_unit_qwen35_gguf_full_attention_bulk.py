@@ -422,6 +422,18 @@ def test_aotriton_threshold_neighbors_and_unrelated_rows(
         assert "native" in harness.labels()
 
 
+@pytest.mark.parametrize(("rows", "start", "expected"), [
+    (8, 503, False), (8, 504, True), (3, 5000, True), (511, 0, False), (64, 100, False),
+])
+def test_short_chunk_after_a_long_prefix_uses_aotriton(monkeypatch, rows, start, expected) -> None:
+    """The attended context decides, so a resumed tail is not run row by row."""
+    harness = _Harness(
+        monkeypatch, rows=rows, start=start, threshold=512, allow_aotriton=True,
+        max_positions=8192,
+    )
+    assert harness.call() is expected
+
+
 def test_wmma_flash_route_is_reported_without_claiming_aotriton(monkeypatch) -> None:
     harness = _Harness(
         monkeypatch,

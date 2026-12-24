@@ -208,7 +208,7 @@ def test_no_persistent_commit_availability(tmp_path, monkeypatch):
 
 def test_family_paths_do_not_force_unrelated_reruns():
     records = registry.load_measurements(REPO_ROOT)
-    row = next(r for r in records if r.family == 'qwen35' and r.host == 'gfx1151')
+    row = next(r for r in records if r.family == 'qwen35' and r.host == 'gfx1151' and not r.historical)
     path = 'hipengine/kernels/hip_gfx1100/linear_attn/qwen4_exp_gdn.hip'
     assert classify(row, target_commit='b'*40, changed=[path]).status == 'UNCHANGED'
     assert classify(row, target_commit='b'*40, changed=['hipengine/kernels/hip_gfx1100/qwen35.hip']).status == 'REVIEW'

@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("dms_compact.hip")
@@ -165,7 +165,7 @@ def dms_extract_decision_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"dms_extract_decision_bf16 failed with HIP error {err}")
+        raise HipError(err, "dms_extract_decision_bf16 failed")
 
 
 def dms_external_linear_decision_bf16(
@@ -234,9 +234,7 @@ def dms_external_linear_decision_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(
-            f"dms_external_linear_decision_bf16 failed with HIP error {err}"
-        )
+        raise HipError(err, "dms_external_linear_decision_bf16 failed")
 
 
 def dms_streaming_pack_bf16(
@@ -328,7 +326,7 @@ def dms_streaming_pack_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"dms_streaming_pack_bf16 failed with HIP error {err}")
+        raise HipError(err, "dms_streaming_pack_bf16 failed")
 
 
 def dms_append_decode_bf16(
@@ -416,7 +414,7 @@ def dms_append_decode_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"dms_append_decode_bf16 failed with HIP error {err}")
+        raise HipError(err, "dms_append_decode_bf16 failed")
 
 
 def dms_compact_attn_decode_splitk_producer_bf16(
@@ -485,7 +483,7 @@ def dms_compact_attn_decode_splitk_producer_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"DMS split producer failed with HIP error {err}")
+        raise HipError(err, "DMS split producer failed")
 
 
 def dms_compact_attn_decode_splitk_reduce_bf16(
@@ -523,7 +521,7 @@ def dms_compact_attn_decode_splitk_reduce_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"DMS split reducer failed with HIP error {err}")
+        raise HipError(err, "DMS split reducer failed")
 
 
 def dms_compact_attn_decode_splitk_bf16(
@@ -599,9 +597,7 @@ def dms_compact_attn_decode_splitk_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(
-            f"dms_compact_attn_decode_splitk_bf16 failed with HIP error {err}"
-        )
+        raise HipError(err, "dms_compact_attn_decode_splitk_bf16 failed")
 
 
 def dms_compact_attn_decode_bf16(
@@ -681,7 +677,7 @@ def dms_compact_attn_decode_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"dms_compact_attn_decode_bf16 failed with HIP error {err}")
+        raise HipError(err, "dms_compact_attn_decode_bf16 failed")
 
 
 def register_dms_compact_kernels(*, replace: bool = True) -> None:

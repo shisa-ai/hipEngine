@@ -181,7 +181,8 @@ def main() -> int:
     from fastapi.testclient import TestClient
 
     from hipengine import LLM
-    from hipengine.server.api import ServerConfig, create_app
+    from hipengine.server.api import create_app
+    from hipengine.server.config import ServerConfig
 
     prompts = matrix.load_prompts(Path(args.prompts).resolve())
     if int(args.packed_prefill_max_rows) > 0:

@@ -32,7 +32,7 @@ def test_dms_rejects_unsupported_compositions_before_loading(kwargs, reason):
 
 
 def test_server_requires_explicit_unsupported_compositions_to_be_disabled():
-    from hipengine.server.api import ServerConfig
+    from hipengine.server.config import ServerConfig
     with pytest.raises(ValueError, match='prefix-cache'):
         ServerConfig(model='unused', dms=DMSConfig('sidecar.json'))
     config = ServerConfig(model='unused', dms=DMSConfig('sidecar.json'),
@@ -43,7 +43,7 @@ def test_server_requires_explicit_unsupported_compositions_to_be_disabled():
 
 @pytest.mark.parametrize('storage', ['bf16', 'int8_per_token_head'])
 def test_public_dms_preserves_requested_codec_and_layer_outer_route(monkeypatch, storage):
-    from hipengine.server.api import ServerConfig
+    from hipengine.server.config import ServerConfig
     from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
     from hipengine.generation import qwen35_gguf_dms
     from types import SimpleNamespace

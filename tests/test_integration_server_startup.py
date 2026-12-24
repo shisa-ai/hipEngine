@@ -39,6 +39,7 @@ from hipengine.generation import (
     PreparedPromptInput,
     TokenLogprob,
 )
+from hipengine.chat.reasoning import ReasoningControlSpec
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_MAX_BATCH_ROWS
 from hipengine.generation.sampling import (
     NATIVE_GPU_SAMPLER_UNSUPPORTED_CAPABILITIES,
@@ -60,38 +61,45 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -142,7 +150,7 @@ def test_unprepared_engine_logs_no_mtp_state_yet(caplog) -> None:
     values are the only content and the resolved line follows on its own.
     """
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     class UnpreparedEngine:
         """An engine whose generator - and MTP capability - is not resolved."""
@@ -168,7 +176,7 @@ def test_unprepared_engine_logs_no_mtp_state_yet(caplog) -> None:
 def test_missing_engine_logs_no_mtp_state(caplog) -> None:
     """No engine at all is not a resolved state either; lazy startup says pending."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
         logged = _log_effective_mtp_config(
@@ -261,7 +269,7 @@ def test_eager_startup_logs_one_resolved_mtp_line(caplog, monkeypatch) -> None:
 def test_resolved_engine_without_mtp_route_still_logs_off(caplog) -> None:
     """A resolved engine that has no MTP route reports off, as before."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     class ResolvedPlainEngine:
         _text_generator = object()
@@ -283,7 +291,7 @@ def test_resolved_engine_without_mtp_route_still_logs_off(caplog) -> None:
 def test_startup_warns_when_enabled_mtp_cannot_serve_its_budget(caplog) -> None:
     """An explicitly enabled route that cannot admit is reported, not silent."""
 
-    from hipengine.server.api import _log_effective_mtp_config
+    from hipengine.server.startup import _log_effective_mtp_config
 
     fake = SpeculativeMTPFakeLLM()
     fake.speculative_mtp_serving_capability = {
@@ -668,6 +676,84 @@ def test_startup_warms_the_speculative_mtp_route_after_ready() -> None:
     assert prompts[0].count("one two three four") == 32
 
 
+class _DefaultOnReasoningTemplate:
+    """Minimal protocol target whose template opens reasoning by default."""
+
+    supports_thinking_budget = True
+
+    def reasoning_control_spec(self) -> ReasoningControlSpec:
+        return ReasoningControlSpec(
+            native_levels=(),
+            supports_off=True,
+            default_enabled=True,
+        )
+
+
+class _StartupMTPPolicyFakeLLM(SpeculativeMTPFakeLLM):
+    """Speculative fake with a default-on template and provider capabilities."""
+
+    def __init__(self, *, verifier_capabilities: Mapping[str, Any]) -> None:
+        super().__init__(token_map={_THINKING_CLOSE_MARKER: [42, 43]})
+        self._text_generator = _DefaultOnReasoningTemplate()
+        self.speculative_capabilities = dict(verifier_capabilities)
+        self.speculative_mtp_verifier_capabilities = dict(verifier_capabilities)
+
+
+@pytest.mark.parametrize(
+    ("verifier_capabilities", "expected_cap", "expected_close", "expected_soft"),
+    [
+        (
+            {
+                "processed_target_verification": True,
+                "supported_sampling_fields": ["thinking_budget"],
+            },
+            2,
+            (42, 43),
+            2,
+        ),
+        ({}, None, (), 0),
+    ],
+    ids=["verifying-hard", "non-verifying-hint"],
+)
+def test_startup_mtp_smoke_dispatches_the_resolved_thinking_policy(
+    verifier_capabilities,
+    expected_cap,
+    expected_close,
+    expected_soft,
+) -> None:
+    """The startup smoke dispatches the thinking policy admission resolved.
+
+    A default-on template gives the smoke request a real host thinking budget
+    (cap 2 and two close tokens within the eight-token smoke). A provider that
+    verifies the budget resolves ``auto`` to ``hard``, so the smoke must keep
+    that budget; a non-verifying provider resolves ``hint`` and relaxes it.
+    """
+
+    fake = _StartupMTPPolicyFakeLLM(verifier_capabilities=verifier_capabilities)
+    config = ServerConfig(
+        model="fake-path",
+        served_model_name="fake-model",
+        speculative_mtp_serving="opt_in",
+        speculative_mtp_thinking="auto",
+        max_active_requests=4,
+    )
+    app = create_app(config, llm=fake)
+
+    with TestClient(app) as client:
+        body = _wait_for_startup_checks(client)
+
+    check = body["startup"]["checks"]["mtp_smoke"]
+    assert check["status"] == "passed"
+    assert check["route"] == "speculative_mtp"
+    assert check["realized_route"] == "speculative_mtp"
+    assert len(fake.mtp_calls) == 1
+    _prompts, dispatched = fake.mtp_calls[0]
+    assert dispatched.max_tokens == 8
+    assert dispatched.thinking_hard_token_cap == expected_cap
+    assert dispatched.thinking_close_token_ids == expected_close
+    assert dispatched.thinking_soft_close_window == expected_soft
+
+
 def test_startup_skips_the_mtp_warmup_when_the_route_is_off() -> None:
     fake = SpeculativeMTPFakeLLM()
     config = ServerConfig(
@@ -831,7 +917,7 @@ def test_ready_is_cheap_while_deferred_smoke_runs_and_ready_file_tracks_lifecycl
 def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
     """The first client request must not share decode batches with the smoke."""
 
-    from hipengine.server.api import _GenerationBatcher
+    from hipengine.server.batcher import _GenerationBatcher
 
     async def scenario() -> None:
         batcher = _GenerationBatcher(engine_factory=FakeLLM, batch_window_seconds=0.0)
@@ -863,7 +949,8 @@ def test_batcher_holds_client_work_behind_the_deferred_smoke(kind: str) -> None:
 
 
 def test_held_requests_count_toward_the_queue_bound() -> None:
-    from hipengine.server.api import OpenAIHTTPError, _GenerationBatcher
+    from hipengine.server.errors import GenerationQueueRefused, QueueRefusal
+    from hipengine.server.batcher import _GenerationBatcher
 
     async def scenario() -> None:
         batcher = _GenerationBatcher(
@@ -881,9 +968,9 @@ def test_held_requests_count_toward_the_queue_bound() -> None:
         held = [asyncio.create_task(batcher.submit((f"held {i}",), sampling)) for i in range(2)]
         await asyncio.sleep(0.02)
         assert batcher.queue_depth() == 2
-        with pytest.raises(OpenAIHTTPError) as refused:
+        with pytest.raises(GenerationQueueRefused) as refused:
             await batcher.submit(("extra",), sampling)
-        assert refused.value.status_code == 429
+        assert refused.value.refusal is QueueRefusal.FULL
         cancelled = held.pop()
         cancelled.cancel()
         await asyncio.gather(cancelled, return_exceptions=True)
@@ -948,7 +1035,7 @@ def test_held_request_is_refused_when_the_deferred_smoke_fails(extra: dict[str, 
 def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> None:
     """Logprob requests call the engine without the batcher and wait as well."""
 
-    from hipengine.server import api
+    from hipengine.server import engine_calls, generation_service
 
     entered, release, called = threading.Event(), threading.Event(), threading.Event()
     smoke_finished_first: list[bool] = []
@@ -961,7 +1048,7 @@ def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> No
             finished.set()
             return super().generate_speculative_mtp_detailed(prompts, sampling_params)
 
-    original = api._generate_detailed
+    original = engine_calls._generate_detailed
 
     async def recorded(engine, prompts, sampling):
         if sampling.logprobs:
@@ -969,7 +1056,7 @@ def test_direct_logprobs_request_waits_for_the_deferred_smoke(monkeypatch) -> No
             called.set()
         return await original(engine, prompts, sampling)
 
-    monkeypatch.setattr(api, "_generate_detailed", recorded)
+    monkeypatch.setattr(generation_service, "_generate_detailed", recorded)
     app = create_app(
         ServerConfig(
             model="fake-path",

@@ -16,8 +16,8 @@ from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToke
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.sampling import (
-    RowSamplingState, SamplingMode, plan_sampler, row_seed_for_index,
-    select_token, thinking_budget_state_from_params,
+    RowSamplingState, SamplingMode, plan_sampler, row_sampling_state,
+    select_token,
 )
 from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP, _RequestRetired
@@ -94,19 +94,7 @@ def _qwen4_exp_compact_step_kwargs() -> dict[str, bool]:
 def _sampling_state(request, prompt_ids, row_index=0):
     if not plan_sampler(request).uses_host_logits and request.grammar is None:
         return None
-    return RowSamplingState(
-        prompt_tokens=prompt_ids, seed=row_seed_for_index(request, row_index),
-        row_index=row_index, thinking_budget=thinking_budget_state_from_params(request),
-        stop_token_sequences=request.stop_token_sequences,
-        forced_tokens_pending=request.forced_tokens_pending,
-        forced_token_reason=request.forced_token_reason,
-        post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-        post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-        force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-        force_sequence_completion_reason=request.force_sequence_completion_reason,
-        json_object_close_forcing=request.json_object_close_forcing,
-        tool_call_constraint=request.tool_call_constraint,
-    )
+    return row_sampling_state(request, prompt_ids, row_index=row_index)
 
 
 def _native_grammar_eligible(request, grammar, sampling_state) -> bool:

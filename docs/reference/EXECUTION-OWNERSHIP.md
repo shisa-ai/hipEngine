@@ -95,7 +95,9 @@ The unit coverage for these items is
 (contained and refused prefill, grouped-prefill, decode and speculative
 failures, a committed cycle, cleanup failure, a simulated fatal device error and
 the service-level unhealthy report) plus the adapter verdicts in
-[`tests/test_unit_qwen35_gguf_mtp2_seam.py`](../../tests/test_unit_qwen35_gguf_mtp2_seam.py).
+[`tests/test_unit_qwen35_gguf_mtp2_seam.py`](../../tests/test_unit_qwen35_gguf_mtp2_seam.py)
+and the shared decision table in
+[`tests/test_unit_speculative_failure.py`](../../tests/test_unit_speculative_failure.py).
 
 This is fault-class and ownership coverage, not an allowlist of every exception
 message or workload permitted to run. Add a reproducer when a new failure is

@@ -239,10 +239,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     and len(fault_rows) == concurrency
                     and all(
                         int(row["specdec2_mtp2_recoverable_failures"]) == 1
-                        and row["specdec2_mtp2_failure_reasons"][0]
-                        == "postcommit_target_rebuild_ar_fallback"
-                        and "RuntimeError:injected SPECDEC2 readback failure"
-                        in row["specdec2_mtp2_failure_reasons"][1]
+                        # A replay near tie can record its own pair first.
+                        and any(
+                            category == "postcommit_target_rebuild_ar_fallback"
+                            and "RuntimeError:injected SPECDEC2 readback failure" in detail
+                            for category, detail in zip(
+                                row["specdec2_mtp2_failure_reasons"][0::2],
+                                row["specdec2_mtp2_failure_reasons"][1::2],
+                                strict=True,
+                            )
+                        )
                         and int(row["specdec2_mtp2_cycles"]) == 0
                         for row in fault_rows
                     )

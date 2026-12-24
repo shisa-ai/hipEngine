@@ -14,8 +14,11 @@ import pytest
 
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_MAX_BATCH_ROWS
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
-from hipengine.server import api as api_module
-from hipengine.server.api import _decode_capability_summary, _probe_decode_telemetry
+from hipengine.server import capability_report
+from hipengine.server.capability_report import (
+    _decode_capability_summary,
+    _probe_decode_telemetry,
+)
 
 
 class _Engine:
@@ -151,9 +154,9 @@ def test_summary_uses_the_shared_probe(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append(engine)
         return {"available": True, "decode": live}
 
-    monkeypatch.setattr(api_module, "_probe_decode_telemetry", fake_probe)
+    monkeypatch.setattr(capability_report, "_probe_decode_telemetry", fake_probe)
     engine = SimpleNamespace()
-    summary = api_module._decode_capability_summary(engine)
+    summary = capability_report._decode_capability_summary(engine)
 
     assert calls == [engine]
     assert summary["path"] == "qwen4exp_full_model_ar_batch"

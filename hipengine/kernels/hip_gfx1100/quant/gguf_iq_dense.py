@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from hipengine.core.build import build_hip
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipError, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 SOURCE = Path(__file__).with_suffix('.hip')
@@ -102,7 +102,7 @@ def launch_local32(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
                  waves, ctypes.c_void_p(stream))
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f'local32 dense IQ decode failed: {rt.error_string(err)}')
+        raise HipError(err, f'local32 dense IQ decode failed: {rt.error_string(err)}')
 
 
 def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
@@ -165,8 +165,8 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
                  waves, ctypes.c_void_p(stream))
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f'local32 dense IQ rows decode failed: {rt.error_string(err)}')
+        raise HipError(
+            err, f'local32 dense IQ rows decode failed: {rt.error_string(err)}')
 
 
 def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
@@ -207,7 +207,7 @@ def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
              ctypes.c_void_p(stream))
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f'local32 dense IQ dual decode failed: {rt.error_string(err)}')
+        raise HipError(err, f'local32 dense IQ dual decode failed: {rt.error_string(err)}')
 
 
 def _row_batch(rows):
@@ -301,7 +301,7 @@ def launch(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, *,
              _row_batch(rows) if row_batch is None else row_batch, stream)
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f'dense IQ launch failed: {rt.error_string(err)}')
+        raise HipError(err, f'dense IQ launch failed: {rt.error_string(err)}')
 
 
 def launch_local32_residual(x_ptr, qweight_ptr, residual_ptr, out_ptr, rows,
@@ -345,7 +345,7 @@ def launch_local32_residual(x_ptr, qweight_ptr, residual_ptr, out_ptr, rows,
              in_features, out_features, waves, ctypes.c_void_p(stream))
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f'local32 residual decode failed: {rt.error_string(err)}')
+        raise HipError(err, f'local32 residual decode failed: {rt.error_string(err)}')
 
 
 def launch_dense_residual(x_ptr, qweight_ptr, residual_ptr, out_ptr, rows,
@@ -384,7 +384,7 @@ def launch_dense_residual(x_ptr, qweight_ptr, residual_ptr, out_ptr, rows,
              in_features, out_features, QUANTS[quant], ctypes.c_void_p(stream))
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f'dense IQ residual launch failed: {rt.error_string(err)}')
+        raise HipError(err, f'dense IQ residual launch failed: {rt.error_string(err)}')
 
 
 def embedding(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size, *,
@@ -399,7 +399,7 @@ def embedding(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size
     fn.restype = ctypes.c_int
     err = fn(token_ids_ptr, qweight_ptr, out_ptr, rows, hidden_size, vocab_size, stream)
     if err:
-        raise RuntimeError(f'Q3_K embedding launch failed: {(runtime or get_hip_runtime()).error_string(err)}')
+        raise HipError(err, f'Q3_K embedding launch failed: {(runtime or get_hip_runtime()).error_string(err)}')
 
 
 def register_gguf_iq_dense_kernels(*, backend='hip_gfx1100', replace=True):

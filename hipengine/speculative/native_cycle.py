@@ -53,6 +53,21 @@ class NativeSpecCycleMode(IntEnum):
     TREE = 2
 
 
+class NativeSpecTargetCommitUncertainError(RuntimeError):
+    """A committing target graph was submitted but its result was never adopted.
+
+    The graph advances the target on the device, so the target may be ahead of a
+    host cursor that still looks canonical. ``graph_completed`` means the graph
+    retired before the failure, so the rollback snapshot it writes is whole.
+    ``target_restored`` is set by an owner that has put the target back.
+    """
+
+    def __init__(self, message: str, *, graph_completed: bool) -> None:
+        super().__init__(message)
+        self.graph_completed = bool(graph_completed)
+        self.target_restored = False
+
+
 class NativeSpecCycleStatus(IntEnum):
     """Lifecycle states shared by synchronous and future yielding launchers."""
 
@@ -1061,6 +1076,7 @@ def _validate_stage_dependencies(stages: NativeSpecCycleStage) -> None:
 
 
 __all__ = [
+    "NativeSpecTargetCommitUncertainError",
     "NATIVE_SPEC_CYCLE_ABI_VERSION",
     "FakeNativeSpecCycleLauncher",
     "NativeSpecCycleControl",

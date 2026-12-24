@@ -362,14 +362,14 @@ def test_solospec_cycle_full_acceptance_commits_final_row():
     result = updates[0]
     assert result["finished"] is True
     assert result["output_ids"] == [10, 11, 12, 13, 14]
-    assert result["accepted_draft_tokens"] == 4
-    assert result["proposed_draft_tokens"] == 4
+    assert result["diagnostics"]["accepted_draft_tokens"] == 4
+    assert result["diagnostics"]["proposed_draft_tokens"] == 4
     assert result["accepted_per_draft"] == 4.0
     assert result["mean_acceptance"] == 1.0
-    assert result["draft_s"] >= 0.0
-    assert result["verify_s"] >= 0.0
-    assert result["commit_s"] >= 0.0
-    assert result["draft_s"] + result["verify_s"] + result["commit_s"] <= result["elapsed_s"]
+    assert result["diagnostics"]["draft_s"] >= 0.0
+    assert result["diagnostics"]["verify_s"] >= 0.0
+    assert result["diagnostics"]["commit_s"] >= 0.0
+    assert result["diagnostics"]["draft_s"] + result["diagnostics"]["verify_s"] + result["diagnostics"]["commit_s"] <= result["elapsed_s"]
     assert result["finish_reason"] == "length"
     assert result["eos_token_id"] is None
     assert session.reset_calls == 1
@@ -412,7 +412,7 @@ def test_solospec_cycle_forced_rejection_at_first_and_middle():
     assert next(first_steps) is None
     first_updates = list(first_steps)
     assert first_updates[-1]["output_ids"] == [10, 11, 12]
-    assert first_updates[-1]["accepted_draft_tokens"] == 0
+    assert first_updates[-1]["diagnostics"]["accepted_draft_tokens"] == 0
     assert first_updates[-1]["draft_forwards"] == 3
     assert first.commits == [(0, 3), (0, 4), (0, 5)]
     assert [update["finished"] for update in first_updates] == [False, False, True]
@@ -433,7 +433,7 @@ def test_solospec_cycle_forced_rejection_at_first_and_middle():
     assert next(middle_steps) is None
     middle_updates = list(middle_steps)
     assert middle_updates[-1]["output_ids"] == [10, 11, 12, 13]
-    assert middle_updates[-1]["accepted_draft_tokens"] == 2
+    assert middle_updates[-1]["diagnostics"]["accepted_draft_tokens"] == 2
     assert middle_updates[-1]["draft_forwards"] == 2
     assert middle.commits == [(2, 5), (0, 6)]
     assert [update["finished"] for update in middle_updates] == [False, True]

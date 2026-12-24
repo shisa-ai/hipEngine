@@ -23,6 +23,7 @@ import numpy as np
 import hipengine.runtime.gguf_packed_decode_graph as packed_graph
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
 from hipengine.core.memory import DeviceBuffer
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 _BLOCK_TABLE_PTR = 0x401
 _FIRST_MALLOC_PTR = 0x700
@@ -265,7 +266,8 @@ def _capture(
             "use_gemv_decode": True,
             "_lm_head_threads": 128,
             "_lm_head_stage1_blocks": 970,
-            "_packed_decode_state_dirty": False,
+            "_packed_slots": PackedSlots(),
+            "has_deferred_packed_decode_state": False,
             "_prefill_token_buf": DeviceBuffer(0x1000, 16),
             "_bulk_prefill_scratch": object(),
             "_prefill_hidden_a": None,

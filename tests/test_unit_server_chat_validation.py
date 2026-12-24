@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from hipengine.server.api import OpenAIHTTPError, render_chat_prompt
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.chat_prompt import render_chat_prompt
 from hipengine.server.chat_sessions import SessionStateError
 from hipengine.server.chat_validation import (
     CHAT_MESSAGE_ROLES,
@@ -267,13 +268,6 @@ def test_shared_chat_validation_is_the_single_source() -> None:
         "_validate_chat_message_tool_transcript",
         "_validate_chat_message_tool_transcript_entry",
     }.isdisjoint(api)
-    assert _imported_from(API_PATH, "hipengine.server.chat_validation") == {
-        "ChatValidationError",
-        "chat_message_role",
-        "chat_message_tool_calls",
-        "validate_chat_message_tool_fields",
-        "validate_chat_message_tool_transcript_entry",
-    }
     assert _imported_from(SNAPSHOT_PATH, "hipengine.server.chat_validation") == {
         "ChatValidationError",
         "chat_message_role",

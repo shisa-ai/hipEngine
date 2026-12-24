@@ -1,0 +1,335 @@
+"""Qwen3.5 DFlash2 cycle: token accounting, tap appends and prompt windowing."""
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from hipengine.runtime.qwen35_gguf_runner import (
+    DFlash2HiddenCaptureTargets,
+    Qwen35GGUFResidentSession,
+)
+from hipengine.core.memory import DeviceBuffer
+from hipengine.speculative import dflash2_cycle as cycle
+
+
+def _case(monkeypatch, *, wrong_at, on_device=True):
+    """A target that always continues n -> n+1; draft ``wrong_at`` misses."""
+    appended, freed, allocated = [], [], []
+    native = NS(block_size=8, ctx_len=0, sliding_window=2048,
+                config=NS(target_layer_ids=(0, 2), mask_token_id=0))
+
+    def append(ptrs, rows, positions, *, tap_dtype):
+        assert len(ptrs) == 2 and list(positions) == list(range(native.ctx_len, native.ctx_len + rows))
+        appended.append((rows, tap_dtype))
+        native.ctx_len += rows
+
+    native.append_target_taps_device = append
+    native.reset_context = lambda: setattr(native, "ctx_len", 0)
+    native.skip_to = lambda position: setattr(native, "ctx_len", position)
+    session = NS(runner=NS(hidden_size=4), position=0, last_native_spec_target_submitted=on_device)
+    session.reset = lambda: setattr(session, "position", 0)
+
+    def prefill(ids, **kwargs):
+        session.position = len(ids)
+        return NS(token_id=100)
+
+    session.prefill = prefill
+    session._commit_verify_linear_state_row = lambda k, position: setattr(session, "position", position)
+
+    def propose(_session, _native, _ids, bonus, _runtime):
+        return [bonus + i + 1 if i != wrong_at else 9 for i in range(7)]
+
+    def verify(_session, tokens, **kwargs):
+        assert kwargs["capture_layer_output_hidden"] == [0, 2]
+        rows = len(tokens)
+        host = {layer: np.zeros((rows, 4), np.float32) for layer in (0, 2)}
+        return NS(token_ids=[tokens[0] + i + 1 for i in range(rows)],
+                  layer_output_hidden_device={0: 11, 2: 12} if on_device else None,
+                  layer_output_hidden=None if on_device else host)
+
+    def malloc(nbytes, runtime):
+        allocated.append(DeviceBuffer(1000 + len(allocated), nbytes))
+        return allocated[-1]
+
+    monkeypatch.setattr(cycle, "_propose", propose)
+    monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", verify)
+    monkeypatch.setattr(cycle, "malloc", malloc)
+    monkeypatch.setattr(cycle, "free", lambda buffer, runtime: freed.append(buffer))
+    monkeypatch.setattr(cycle, "copy_host_array_to_device", lambda *a, **k: None)
+    return session, native, appended, allocated, freed
+
+
+@pytest.mark.parametrize("on_device", [True, False])
+@pytest.mark.parametrize("wrong_at", [0, 3, 7])
+@pytest.mark.parametrize("budget", [1, 7])
+@pytest.mark.parametrize("limit", [0, 1, 20])
+def test_cycle_emits_the_target_sequence(monkeypatch, on_device, wrong_at, budget, limit):
+    session, native, appended, allocated, freed = _case(
+        monkeypatch, wrong_at=wrong_at, on_device=on_device)
+    result = cycle.run_dflash2_cycle(
+        session, native, prompt_ids=(1, 2, 3), max_new_tokens=limit,
+        runtime=NS(device_synchronize=lambda: None), candidate_budget=budget)
+    assert result["finished"] and result["output_ids"] == list(range(100, 100 + limit))
+    assert appended[0] == (3, "bf16")
+    assert all(dtype == "fp32" for _, dtype in appended[1:])
+    if limit:
+        accepted = result["diagnostics"]["accepted_draft_tokens"]
+        # Prefill supplies the first token; every block adds its accepted run plus one.
+        assert accepted + result["draft_forwards"] == limit - 1
+        # The final block needs no context: nothing drafts after it.
+        assert len(appended) == max(1, result["draft_forwards"])
+        assert session.position == 3 + limit - 1
+    assert freed and sorted(b.ptr for b in freed) == sorted(b.ptr for b in allocated)
+
+
+def test_confident_prefix_stops_where_the_whole_prefix_becomes_unlikely():
+    def rows(*confidence):
+        # Two candidates per row; the path takes the better one.
+        return np.log([[p, 1.0 - p] for p in confidence]) + 17.0
+
+    assert cycle._confident_prefix(rows(.99, .99, .99, .99, .99, .99, .99)) == 7
+    # 0.6 * 0.6 = 0.36 is kept; a third 0.6 gives 0.216.
+    assert cycle._confident_prefix(rows(.6, .6, .6, .99, .99, .99, .99)) == 2
+    # One draft is always verified, however unsure the selector is.
+    assert cycle._confident_prefix(np.zeros((7, 16))) == 1
+
+
+def test_cycle_accounts_for_blocks_of_different_lengths(monkeypatch):
+    session, native, appended, _, _ = _case(monkeypatch, wrong_at=7)
+    lengths, sizes = iter([2, 7, 1, 4, 7, 7]), []
+
+    def propose(_session, _native, _ids, bonus, _runtime):
+        sizes.append(next(lengths))
+        return [bonus + i + 1 for i in range(sizes[-1])]
+
+    monkeypatch.setattr(cycle, "_propose", propose)
+    result = cycle.run_dflash2_cycle(
+        session, native, prompt_ids=(1, 2, 3), max_new_tokens=19,
+        runtime=NS(device_synchronize=lambda: None), candidate_budget=7)
+    assert result["output_ids"] == list(range(100, 119))
+    assert sizes == [2, 7, 1, 4]
+    assert result["diagnostics"]["proposed_draft_tokens"] == 14
+    assert result["mean_acceptance"] == 1.0
+    assert [rows for rows, _ in appended[1:]] == [3, 8, 2]
+
+
+def test_long_prompt_captures_only_the_draft_window(monkeypatch):
+    session, native, appended, allocated, _ = _case(monkeypatch, wrong_at=0)
+    native.sliding_window = 5
+    seen = []
+    inner = session.prefill
+    session.prefill = lambda ids, **kw: (seen.append(kw["dflash2_capture"]), inner(ids, **kw))[1]
+    assert cycle._prefill_with_taps(
+        session, native, tuple(range(12)), [0, 2], NS(device_synchronize=lambda: None)).token_id == 100
+    assert (seen[0].start_row, seen[0].rows) == (7, 5)
+    assert {b.nbytes for b in allocated} == {5 * 4 * 2}
+    assert appended == [(5, "bf16")] and native.ctx_len == 12
+
+
+@pytest.mark.parametrize("start_row", [0, 3, 4, 7])
+def test_prefill_capture_clips_rows_before_the_window(start_row):
+    total, chunk = 10, 4
+    copies = []
+    runtime = NS(memcpy_async=lambda dst, src, nbytes, kind, stream: copies.append((dst, src, nbytes)))
+    targets = DFlash2HiddenCaptureTargets(
+        hidden_size=1, rows=total - start_row, start_row=start_row,
+        buffers={1: DeviceBuffer(5000, (total - start_row) * 2)})
+    for begin in range(0, total, chunk):
+        Qwen35GGUFResidentSession._capture_dflash2_prefill_taps(
+            None, layer_id=0, src_ptr=100 + begin * 2, chunk_start=begin,
+            chunk_rows=min(chunk, total - begin), targets=targets, runtime=runtime)
+    covered = {}
+    for dst, src, nbytes in copies:
+        for offset in range(0, nbytes, 2):
+            covered[(dst + offset - 5000) // 2] = (src + offset - 100) // 2
+    assert covered == {row - start_row: row for row in range(start_row, total)}
+
+
+VOCAB, EOS, CLOSE = 40, 39, 30
+
+
+class _Tokenizer:
+    eos_token_id = EOS
+
+    def decode(self, ids, **_):
+        return "".join(chr(97 + int(i) % 26) for i in ids)
+
+    def encode(self, text):
+        return [ord(c) - 97 for c in text]
+
+
+def _logits(history):
+    """Deterministic target law of the whole history."""
+    rng = np.random.default_rng([len(history), *history[-3:]])
+    return (rng.normal(size=VOCAB) * 2.0).astype(np.float32)
+
+
+def _request(**fields):
+    from hipengine.generation.registry import GenerationRequest
+
+    base = dict(prompts=((1, 2, 3),), max_tokens=40, temperature=0.0, top_p=1.0, ignore_eos=False)
+    return GenerationRequest(**{**base, **fields})
+
+
+def _ar_reference(request):
+    """The resident AR sampled loop, reduced to its selection and finish calls."""
+    from hipengine.generation import qwen35_gguf as ar
+
+    tokenizer, prompt = _Tokenizer(), [1, 2, 3]
+    params = ar._request_with_tokenizer_eos(request, tokenizer)
+    state = ar.row_sampling_state(params, prompt, row_index=0)
+    ids, samples = [], []
+    while True:
+        sample = ar._select_from_gguf_logits(
+            NS(logits=_logits(prompt + ids)), params, state, tokenizer)
+        ids.append(int(sample.token_id))
+        samples.append(sample)
+        ar._gguf_queue_json_object_close_if_needed(
+            state, tokenizer, ar._gguf_token_text(tokenizer, sample),
+            remaining_tokens=request.max_tokens - len(ids))
+        if len(ids) >= request.max_tokens or ar._gguf_finished(ids, tokenizer, request):
+            return ids, samples, ar._gguf_finish_details(ids, tokenizer, params, state)
+
+
+def _run_controlled(monkeypatch, request, accuracy):
+    from hipengine.generation.qwen35_gguf_dflash2 import TargetControl
+
+    session, native, *_ = _case(monkeypatch, wrong_at=7)
+    committed, block, reads = [1, 2, 3], [], []
+    rng = np.random.default_rng(5)
+    session.prefill = lambda ids, **kw: (
+        setattr(session, "position", len(ids)),
+        NS(token_id=int(np.argmax(_logits(list(ids)))), logits=_logits(list(ids))))[1]
+
+    def commit(row, position):
+        committed.extend(block[: row + 1])
+        assert position == len(committed)
+        session.position = position
+
+    session._commit_verify_linear_state_row = commit
+
+    def propose(_session, _native, _ids, root, _runtime):
+        history, drafts = committed + [root], []
+        for _ in range(7):
+            guess = int(np.argmax(_logits(history))) if rng.random() < accuracy else 5
+            drafts.append(guess)
+            history.append(guess)
+        return drafts
+
+    def verify(_session, tokens, **_):
+        block[:] = tokens
+        return NS(token_ids=[int(np.argmax(_logits(committed + block[: i + 1]))) for i in range(len(block))],
+                  layer_output_hidden_device={0: 11, 2: 12}, layer_output_hidden=None)
+
+    def read(_session, _verified, row, _runtime):
+        reads.append(row)
+        return _logits(committed + block[: row + 1])
+
+    monkeypatch.setattr(cycle, "_propose", propose)
+    monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target", verify)
+    monkeypatch.setattr(cycle, "_read_verify_logits", read)
+    control = TargetControl(request, (1, 2, 3), _Tokenizer())
+    result = None
+    for update in cycle.iter_dflash2_cycle(
+            session, native, prompt_ids=(1, 2, 3), max_new_tokens=request.max_tokens,
+            runtime=NS(device_synchronize=lambda: None), candidate_budget=7, control=control):
+        if update is not None:
+            result = control.annotate(update)
+    return result, reads
+
+
+THINK = dict(thinking_close_token_ids=(CLOSE, 31), thinking_hard_token_cap=12)
+CASES = {
+    "greedy": {},
+    "sampled": dict(temperature=0.8, seed=7),
+    "sampled_filters": dict(temperature=1.1, top_p=0.8, top_k=12, min_p=0.02, seed=3),
+    "penalties": dict(repetition_penalty=1.3, presence_penalty=0.4, frequency_penalty=0.2),
+    "bias_suppress": dict(logit_bias=((4, 3.0),), suppress_token_ids=(7, 8), min_tokens=20,
+                          eos_token_id=EOS),
+    "logprobs": dict(logprobs=True, top_logprobs=3),
+    "sampled_logprobs": dict(temperature=0.7, seed=1, logprobs=True, top_logprobs=2),
+    "stops": dict(stop_token_ids=(11, 12)),
+    "forced": dict(forced_tokens_pending=(9, 10, 11)),
+    "stop_sequence": dict(temperature=1.5, seed=4, stop_token_sequences=((5,), (6, 7))),
+    "ignore_eos": dict(temperature=1.5, seed=4, ignore_eos=True),
+}
+
+
+@pytest.mark.parametrize("accuracy", [0.0, 0.8, 1.0])
+@pytest.mark.parametrize("name", [*CASES, "thinking", "thinking_soft", "thinking_sampled"])
+def test_controlled_cycle_matches_autoregressive_selection(monkeypatch, name, accuracy):
+    fields = CASES.get(name)
+    if fields is None:
+        fields = {**THINK, **({"temperature": 0.9, "seed": 2} if name == "thinking_sampled" else {}),
+                  **({"thinking_soft_close_window": 6} if name == "thinking_soft" else {})}
+    request = _request(**fields)
+    ids, samples, details = _ar_reference(request)
+    result, _ = _run_controlled(monkeypatch, request, accuracy)
+    assert result["output_ids"] == ids
+    assert result["finish_details"].to_json_dict() == details.to_json_dict()
+    if request.logprobs:
+        assert [t.logprob for t in result["token_logprobs"]] == [s.logprob for s in samples]
+    else:
+        assert "token_logprobs" not in result
+
+
+def test_thinking_budget_reads_logits_only_when_a_processor_can_act(monkeypatch):
+    request = _request(ignore_eos=True, max_tokens=40, **THINK)
+    result, reads = _run_controlled(monkeypatch, request, 1.0)
+    # Two forced close tokens and any suppressed EOS; every other row is the raw argmax.
+    assert len(result["output_ids"]) == 40 and 2 <= len(reads) <= 5
+    assert CLOSE in result["output_ids"]
+
+
+def test_verify_logits_read_rejects_a_buffer_from_another_block(monkeypatch):
+    row = _logits([1])
+
+    def copy(pointer, source, nbytes, runtime):
+        assert source.ptr == 1000 + 2 * row.nbytes
+        import ctypes
+        ctypes.memmove(pointer, row.ctypes.data, nbytes)
+
+    monkeypatch.setattr(cycle, "copy_device_to_host", copy)
+    session = NS(runner=NS(vocab_size=VOCAB), _verify_logits_buf=DeviceBuffer(1000, 8 * row.nbytes))
+    top = int(np.argmax(row))
+    assert np.array_equal(cycle._read_verify_logits(session, NS(token_ids=[0, 0, top]), 2, None), row)
+    with pytest.raises(RuntimeError, match="do not match"):
+        cycle._read_verify_logits(session, NS(token_ids=[0, 0, (top + 1) % VOCAB]), 2, None)
+
+
+def _unloaded_provider(monkeypatch, *, drafter_hidden=16, **target):
+    from types import SimpleNamespace
+
+    from hipengine.generation.qwen35_gguf_dflash2 import Qwen35DFlash2TextProvider
+    from hipengine.loading import dflash, qwen35_gguf, safetensors
+    from hipengine.speculative.registry import SpeculativeProviderConfig
+
+    geometry = {"block_count": 64, "hidden_size": 16, "vocab_size": 100, "ssm_conv_kernel": 4, **target}
+    drafter = SimpleNamespace(
+        is_dflash2=True, architecture="DFlash2", block_size=8, num_target_layers=64,
+        hidden_size=drafter_hidden, target_hidden_size=target.get("declared_hidden", 16), vocab_size=100, target_layer_ids=(5, 61))
+    monkeypatch.setattr(safetensors, "load_weight_index", lambda path: None)
+    monkeypatch.setattr(
+        dflash, "validate_dflash_drafter_metadata", lambda *a, **k: SimpleNamespace(config=drafter))
+    monkeypatch.setattr(
+        qwen35_gguf, "qwen35_gguf_config_from_metadata", lambda info: SimpleNamespace(**geometry))
+    return Qwen35DFlash2TextProvider(
+        SimpleNamespace(weight_index=None, _prepared_max_sequence_length=4096),
+        SpeculativeProviderConfig(provider="dflash2", draft_model="unused", candidate_budget=7))
+
+
+@pytest.mark.parametrize("target", [
+    {"vocab_size": 101}, {"hidden_size": 32}, {"block_count": 40},
+    # The drafter's own width differs while its declared target width matches.
+    {"drafter_hidden": 32}, {"hidden_size": 32, "declared_hidden": 32},
+])
+def test_a_drafter_for_another_target_is_refused_before_its_weights_load(monkeypatch, target):
+    provider = _unloaded_provider(monkeypatch, **target)
+    for attempt in (provider._ensure_loaded, provider.capabilities):
+        with pytest.raises(ValueError, match="does not fit the target"):
+            attempt()
+
+
+def test_provider_declares_the_request_sizes_it_can_run(monkeypatch):
+    limits = _unloaded_provider(monkeypatch).capabilities()["request_limits"]
+    assert limits == {"min_prompt_tokens": 4, "workspace_tokens": 10, "max_context_tokens": 4096}

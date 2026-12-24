@@ -147,6 +147,7 @@ def _executor(*, max_requests: int = 2, runtime: _Runtime | None = None) -> obje
     executor._proposal_target_hidden = DeviceBuffer(0x2000, 5120 * 2 * max_requests)
     executor._proposal_results = DeviceBuffer(0x3000, 8 * 8 * max_requests)
     executor._proposal_history_hidden = DeviceBuffer(0x4000, 8 * 5120 * 2 * max_requests)
+    executor._proposal_tile_maxima = DeviceBuffer(0x4800, 8 * 64 * max_requests)
     executor._embedding_buf = DeviceBuffer(0x7000, 5120 * 2 * max_requests)
     executor._fusion_buf = DeviceBuffer(0x7100, 2 * 5120 * 2 * max_requests)
     executor._fused_buf = DeviceBuffer(0x7200, 5120 * 2 * max_requests)
@@ -194,7 +195,7 @@ def _capture_stub(executor: object, *, fail_first: bool = False) -> list[tuple[i
     calls: list[tuple[int, int]] = []
     remaining = {"failures": 1 if fail_first else 0}
 
-    def capture(request_id: int, slot: int, budget: int) -> _graph:
+    def capture(request_id: int, slot: int, budget: int, *, start: int = 0) -> _graph:
         calls.append((int(slot), int(budget)))
         if remaining["failures"] > 0:
             remaining["failures"] -= 1
@@ -209,7 +210,7 @@ def test_nextn_proposal_graph_schedule_drift_retires_old_capture() -> None:
     executor = _executor()
     seen = []
 
-    def capture(request_id, slot, budget, *, schedule):
+    def capture(request_id, slot, budget, *, schedule, start=0):
         seen.append(schedule)
         return _graph(slot, budget)
 
@@ -289,7 +290,7 @@ def test_nextn_proposal_graph_capture_failure_is_retryable() -> None:
 def test_nextn_proposal_graph_allocation_failure_keeps_route_reachable() -> None:
     executor = _executor()
 
-    def exhausted(request_id: int, slot: int, budget: int) -> _graph:
+    def exhausted(request_id: int, slot: int, budget: int, *, start: int = 0) -> _graph:
         raise MemoryError("hipMalloc failed for the proposal stream")
 
     executor._capture_exact_chain_graph = exhausted
@@ -467,7 +468,7 @@ def test_nextn_proposal_graph_drift_then_capture_failure_keeps_both_causes() -> 
 
     executor._token_buf = DeviceBuffer(0x9000, 8 * executor.max_requests)
 
-    def exhausted(request_id: int, slot: int, budget: int) -> _graph:
+    def exhausted(request_id: int, slot: int, budget: int, *, start: int = 0) -> _graph:
         raise MemoryError("hipMalloc failed for the proposal stream")
 
     executor._capture_exact_chain_graph = exhausted
@@ -678,7 +679,7 @@ def test_nextn_proposal_graph_reuses_after_the_capture_binds_its_library() -> No
     executor._proposal_graph_runtime_library = None
     calls: list[tuple[int, int]] = []
 
-    def capture(request_id: int, slot: int, budget: int) -> object:
+    def capture(request_id: int, slot: int, budget: int, *, start: int = 0) -> object:
         calls.append((int(slot), int(budget)))
         # The real capture builds the runtime state on its first call.
         executor._proposal_graph_runtime_library = object()
@@ -769,7 +770,7 @@ def test_nextn_partial_release_prevents_more_capture_allocations() -> None:
         completion_event=0xE000, capturing=False, slot=0, budget=1,
     )
     captures = []
-    executor._capture_exact_chain_graph = lambda *args: captures.append(args) or _graph(0, 1)
+    executor._capture_exact_chain_graph = lambda *args, **_: captures.append(args) or _graph(0, 1)
     for _ in range(10):
         assert executor._proposal_graph(0, 0, 1) is None
     assert captures == []

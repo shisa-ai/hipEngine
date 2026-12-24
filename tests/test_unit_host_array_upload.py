@@ -10,6 +10,7 @@ import pytest
 
 from hipengine.core import memory
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 
 QWEN4_EXP_AUXILIARY_UPLOAD_MODULES = (
@@ -1780,7 +1781,8 @@ def test_gguf_packed_decode_graph_capture_uploads_owning_inputs_in_order(
         host_token_embedding_enabled=False,
         kv_storage_dtype=DType.BF16,
         use_expert_sidecar=False,
-        _packed_decode_state_dirty=False,
+        _packed_slots=PackedSlots(),
+        has_deferred_packed_decode_state=False,
         _prefill_token_buf=memory.DeviceBuffer(0x1000, 16),
         _bulk_prefill_scratch=object(),
         _prefill_hidden_a=None,
@@ -1992,6 +1994,7 @@ def test_qwen4_exp_vision_encode_pair_uploads_owning_arrays_in_order(monkeypatch
         return memory.DeviceBuffer(ptr, nbytes)
 
     runner = object.__new__(mod.Qwen4ExpVisionRunner)
+    runner.resident = SimpleNamespace()
     runner.closed = False
     runner.runtime = runtime
     runner.config = SimpleNamespace(norm_epsilon=1e-6)

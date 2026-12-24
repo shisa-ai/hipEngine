@@ -1039,6 +1039,9 @@ class LLM:
 
         owner = generator if generator is not None else self._get_text_generator()
         target = _candidate_budget_owner(owner)
+        target.speculative_candidate_budget_is_default = (
+            self.speculative_candidate_budget_requested is None
+        )
         if self.speculative_candidate_budget_requested is not None:
             target.speculative_candidate_budget = int(
                 self.speculative_candidate_budget_requested

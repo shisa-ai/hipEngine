@@ -52,6 +52,7 @@ from hipengine.speculative import (
     TargetVerifyBufferSpec,
     TargetVerifyBuffers,
 )
+from hipengine.speculative.native_cycle import NativeSpecTargetCommitUncertainError
 from hipengine.speculative.prompt_prime import (
     PROMPT_PRIME_REFUSAL_FINISHED,
     PROMPT_PRIME_REFUSAL_NOT_CONTIGUOUS,
@@ -1231,6 +1232,10 @@ class _DMSStoreJournal:
             force_consumer_state=force_consumer_state,
         )
 
+    @property
+    def initial_state_captured(self) -> bool:
+        return bool(self.resident.initial_state_captured)
+
     def mark_initial_state_captured(self) -> None:
         self.resident.mark_initial_state_captured()
 
@@ -1628,6 +1633,11 @@ class Qwen35GGUFTransactionalVerifier:
                             raise
                         device_block = None
                 if device_block is not None:
+                    # The graph retired, so its rollback snapshot is whole. Say
+                    # so before any check below can fail: the restore skips a
+                    # snapshot nobody has marked.
+                    if self.journal.producer_capture_initial_state:
+                        self.journal.mark_initial_state_captured()
                     native_graph_submitted = bool(
                         self.target.last_native_spec_target_submitted
                     )
@@ -1728,8 +1738,6 @@ class Qwen35GGUFTransactionalVerifier:
                         raise RuntimeError("native GGUF N2 graph returned inconsistent visible tokens")
                     if int(device_block.end_position) != initial_position + len(expected_visible):
                         raise RuntimeError("native GGUF N2 graph returned an inconsistent cursor")
-                    if self.journal.producer_capture_initial_state:
-                        self.journal.mark_initial_state_captured()
                     native_device_accept_commit = True
                 else:
                     if stream or not bool(allow_graph):
@@ -1912,10 +1920,23 @@ class Qwen35GGUFTransactionalVerifier:
             )
             self._prepared = prepared
             return prepared
-        except Exception:
+        except Exception as error:
+            uncertain = (
+                error if isinstance(error, NativeSpecTargetCommitUncertainError) else None
+            )
+            if (
+                uncertain is not None
+                and uncertain.graph_completed
+                and self.journal.producer_capture_initial_state
+            ):
+                self.journal.mark_initial_state_captured()
             self.journal.restore_initial(stream=stream)
             self._publish_position(initial_position, stream=stream)
             self._synchronize(stream)
+            if uncertain is not None:
+                # Without a whole snapshot the restore above skipped the
+                # recurrent state, and the row must not continue from it.
+                uncertain.target_restored = bool(self.journal.initial_state_captured)
             raise
 
     def commit(

@@ -22,6 +22,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from tests.support.server_api_support import AUTOMATIC, EXPLICIT
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     GRAPH_KERNEL_TIME_HISTOGRAM_BUCKETS,
@@ -60,38 +61,52 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
+from hipengine.server.errors import (
+    GenerationQueueRefused,
     OpenAIHTTPError,
-    StartupFailure,
+    QueueRefusal,
+    SpeculationRefused,
+)
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.usage import _stream_speculative_mtp_metadata
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
+    _MTPDispatch,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -104,10 +119,12 @@ from tests.support.server_api_fakes import (
     RealizedGroupArtifactScopedSpeculativeMTPFakeLLM,
     ResidentSessionPromptFakeLLM,
     SpeculativeMTPFakeLLM,
+    _speculative_mtp_execution_block,
 )
 from tests.support.server_api_support import (
     _asgi_chat_post,
     _sse_payloads,
+    _test_static_eligibility,
 )
 
 
@@ -303,6 +320,247 @@ def test_mtp_circuit_breaker_opens_by_scope_and_restart_resets() -> None:
     assert restarted.is_open(scope) is False
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("counts", "clears"),
+    [
+        ({}, True),
+        ({"generated_draft_tokens": 0, "cycles": 0}, False),
+        ({"recoverable_failures": 1}, False),
+    ],
+    ids=["speculated", "never-drafted", "fell-back-to-ar"],
+)
+def test_only_a_working_mtp_request_clears_the_breaker_count(stream, counts, clears) -> None:
+    class Flaky(FailingSpeculativeMTPFakeLLM):
+        fail = True
+
+        def _output(self, kind):
+            return kind(text="ok", telemetry=GenerationTelemetry.from_decode_counts(
+                prompt_tokens=1, generated_tokens=1, row_index=0, phase="answer",
+                sampler_mode="greedy_fast", execution_path="test",
+                diagnostics={"specdec2_mtp2": {**_speculative_mtp_execution_block(), **counts}},
+            ))
+
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            if self.fail:
+                return super().generate_speculative_mtp_detailed(prompts, sampling_params)
+            return [self._output(GenerationOutput) for _ in prompts]
+
+        def stream_speculative_mtp_detailed(self, prompts, sampling_params):
+            if self.fail:
+                yield from super().stream_speculative_mtp_detailed(prompts, sampling_params)
+            yield self._output(GenerationStreamChunk)
+            yield GenerationStreamChunk(text="")  # no telemetry on the last chunk
+
+    async def run() -> None:
+        fake = Flaky()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        scope = breaker.scope(fake, ("prompt",))
+        other = (*scope[:3], "4096")
+        breaker.record_failure(other, RuntimeError("another prompt length"))
+
+        async def send() -> None:
+            args = (("prompt",), SamplingParams(max_tokens=2))
+            if stream:
+                async for _ in batcher.stream(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT):
+                    pass
+            else:
+                await batcher.submit(*args, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
+
+        for fail in (True, False, True):
+            fake.fail = fail
+            if fail:
+                with pytest.raises(RuntimeError, match="injected MTP"):
+                    await send()
+            else:
+                await send()
+        # Two failures around one success: consecutive only if it proved nothing.
+        assert breaker.is_open(scope) is (not clears)
+        counted = {tuple(row["scope"]): row["count"] for row in fake.mtp_circuit_breaker_state["failures"]}
+        assert counted == {scope: 1 if clears else 2, other: 1}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('blocked', [0, 1])
+def test_late_breaker_only_affects_its_queued_prompt_bucket(monkeypatch, explicit, blocked):
+    async def run():
+        fake = SpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ((7,) * 256, (8,) * 257)
+        dispatch = batcher._run
+        ready = asyncio.Event()
+
+        async def dispatch_pair():
+            await ready.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, '_run', dispatch_pair)
+        receipts = [_MTPDispatch(), _MTPDispatch()]
+
+        async def request(index):
+            return [chunk async for chunk in batcher.stream(
+                (prompts[index],), SamplingParams(max_tokens=3),
+                route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT if explicit else AUTOMATIC, mtp_dispatch=receipts[index],
+            )]
+
+        async with asyncio.timeout(5):
+            tasks = [asyncio.create_task(request(i)) for i in range(2)]
+            while batcher.queue_depth() < 2:
+                await asyncio.sleep(0)
+            breaker.record_failure(breaker.scope(fake, (prompts[blocked],)), RuntimeError('late'))
+            ready.set()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        peer = 1 - blocked
+        # The single-stream fake receives a flat sequence of token IDs.
+        assert [call[0] for call in fake.mtp_calls] == [tuple(map(str, prompts[peer]))]
+        assert isinstance(results[peer], list) and results[peer]
+        assert receipts[peer].stream_route == _SPECULATIVE_MTP_BATCH_ROUTE
+        if explicit:
+            assert isinstance(results[blocked], SpeculationRefused)
+            assert 'mtp_circuit_breaker_open' in str(results[blocked])
+            assert not fake.stream_calls
+        else:
+            assert isinstance(results[blocked], list) and results[blocked]
+            assert receipts[blocked].stream_route == 'default'
+            assert receipts[blocked].stream_decision['reason'] == 'mtp_circuit_breaker_open'
+
+    asyncio.run(run())
+
+
+def test_a_late_success_does_not_close_an_open_breaker() -> None:
+    breaker = _MTPCircuitBreaker(threshold=1)
+    scope = ("model", "backend", "production", "256")
+    breaker.record_failure(scope, RuntimeError("failed"))
+    working = GenerationOutput(text="ok", telemetry=GenerationTelemetry.from_decode_counts(
+        prompt_tokens=1, generated_tokens=1, row_index=0, phase="answer",
+        sampler_mode="greedy_fast", execution_path="test",
+        diagnostics={"specdec2_mtp2": _speculative_mtp_execution_block()},
+    ))
+    breaker.record_success(scope, (working,))
+    assert breaker.is_open(scope)
+    assert breaker.snapshot()["failures"][0]["count"] == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_retryable_mtp_admission_does_not_trip_breaker(stream: bool) -> None:
+    class BusyEngine(SpeculativeMTPFakeLLM):
+        def generate_speculative_mtp_detailed(self, prompts, sampling_params):
+            raise GenerationAdmissionRejected("KV pool full", resource="kv_pool")
+
+        stream_speculative_mtp_detailed = generate_speculative_mtp_detailed
+
+    async def run() -> None:
+        fake = BusyEngine()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        kwargs = dict(prompts=("prompt",), sampling=SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
+        with pytest.raises(GenerationAdmissionRejected):
+            if stream:
+                await anext(batcher.stream(**kwargs))
+            else:
+                await batcher.submit(**kwargs)
+        assert breaker.snapshot()["failures"] == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("controlled", [False, True])
+def test_stream_runtime_failure_counts_toward_shared_mtp_breaker(controlled: bool) -> None:
+    async def run() -> None:
+        fake = FailingSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = controlled
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ("prompt",)
+        sampling = SamplingParams(max_tokens=2)
+        with pytest.raises(RuntimeError, match="injected MTP"):
+            await batcher.submit(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
+        assert not breaker.is_open(breaker.scope(fake, prompts))
+        with pytest.raises(RuntimeError, match="injected MTP"):
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
+        assert breaker.is_open(breaker.scope(fake, prompts))
+        assert fake.mtp_circuit_breaker_state["state"] == "open"
+        with pytest.raises(SpeculationRefused, match="mtp_circuit_breaker_open"):
+            await anext(batcher.stream(prompts, sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT))
+        assert len(fake.mtp_calls) == 2
+
+    asyncio.run(run())
+
+
+def test_group_failure_counts_once_per_scope_for_every_stream_it_retires() -> None:
+    def failure():
+        return GenerationExecutionFailed(
+            phase="speculative_cycle", request_ids=(1, 2, 3), work_kind="decode",
+            mutation="partial", reason="RuntimeError: injected",
+        )
+
+    async def run() -> None:
+        class GroupFailure(SpeculativeMTPFakeLLM):
+            supports_controlled_streaming = True
+
+            def stream_speculative_mtp_detailed(self, prompt, sampling):
+                self.in_flight.wait(timeout=10)
+                raise self.failure
+                yield  # pragma: no cover - makes this a generator
+
+        fake = GroupFailure()
+        fake.in_flight = threading.Barrier(3)
+        breaker = _MTPCircuitBreaker(threshold=3)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+
+        async def stream() -> None:
+            with pytest.raises(GenerationExecutionFailed):
+                await anext(batcher.stream(
+                    ("prompt",), SamplingParams(max_tokens=2), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
+                ))
+
+        # The engine gives every retired row the same failure object.
+        for expected in (1, 2, 3):
+            fake.failure = failure()
+            await asyncio.gather(*(stream() for _ in range(3)))
+            assert [row["count"] for row in breaker.snapshot()["failures"]] == [expected]
+            assert breaker.is_open(breaker.scope(fake, ("prompt",))) is (expected == 3)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [GenerationCancelled, GenerationDeadlineExceeded, ValueError])
+def test_mtp_stream_request_errors_do_not_open_breaker(error) -> None:
+    class Interrupted(SpeculativeMTPFakeLLM):
+        def stream_speculative_mtp_detailed(self, prompt, sampling):
+            yield GenerationStreamChunk(text="partial")
+            raise error()
+
+    async def run() -> None:
+        fake = Interrupted()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        stream = batcher.stream(("prompt",), SamplingParams(), route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
+        assert (await anext(stream)).text == "partial"
+        with pytest.raises(error):
+            await anext(stream)
+        assert breaker.snapshot()["failures"] == []
+
+    asyncio.run(run())
+
+
 def test_generation_batcher_open_mtp_breaker_rejects_explicit_third_launch() -> None:
     async def run() -> None:
         fake = FailingSpeculativeMTPFakeLLM()
@@ -317,13 +575,13 @@ def test_generation_batcher_open_mtp_breaker_rejects_explicit_third_launch() -> 
                 await batcher.submit(
                     ("prompt",),
                     SamplingParams(max_tokens=2),
-                    route="speculative_mtp",
+                    route="speculative_mtp", intent=EXPLICIT,
                 )
-        with pytest.raises(OpenAIHTTPError, match="mtp_circuit_breaker_open"):
+        with pytest.raises(SpeculationRefused, match="mtp_circuit_breaker_open"):
             await batcher.submit(
                 ("prompt",),
                 SamplingParams(max_tokens=2),
-                route="speculative_mtp",
+                route="speculative_mtp", intent=EXPLICIT,
             )
 
         assert len(fake.mtp_calls) == 2
@@ -364,7 +622,7 @@ def test_open_mtp_breaker_rejects_explicit_request_and_reports_state() -> None:
     assert response.status_code == 503
     body = response.json()
     assert body["error"]["param"] == "speculative_mtp"
-    assert body["error"]["code"] == "engine_unavailable"
+    assert body["error"]["code"] == "speculation_unavailable"
     assert body["error"]["hipengine"]["speculative_mtp"]["reason"] == "mtp_circuit_breaker_open"
     assert body["error"]["hipengine"]["speculative_mtp"]["circuit_breaker"]["state"] == "open"
     assert fake.mtp_calls == []
@@ -404,11 +662,162 @@ def test_open_mtp_breaker_rejects_explicit_streaming_requests(endpoint: str) -> 
     assert response.status_code == 200
     payloads = _sse_payloads(response.text)
     error = next(item["error"] for item in payloads if item.get("error"))
-    assert error["code"] == "engine_unavailable"
+    assert error["code"] == "speculation_unavailable"
     assert "mtp_circuit_breaker_open" in error["message"]
     assert not any(item.get("choices", [{}])[0].get("text") for item in payloads if item.get("choices"))
     assert fake.mtp_calls == []
     assert fake.calls == []
+
+
+def _open_mtp_breaker_before_batcher_stream_submission(
+    app: Any,
+    fake: Any,
+) -> list[dict[str, Any]]:
+    """Open the MTP breaker after HTTP preparation, before queued dispatch.
+
+    The endpoint resolves its generation route during preparation and then
+    submits to ``generation_batcher.stream``. Opening the breaker inside that
+    submission, before the original batcher queues the request, reproduces a
+    breaker transition in the window between preparation and queued dispatch.
+    """
+
+    breaker = app.state.hipengine_mtp_circuit_breaker
+    batcher = app.state.hipengine_generation_batcher
+    original_stream = batcher.stream
+    prepared: list[dict[str, Any]] = []
+
+    async def open_breaker_then_stream(prompts, sampling, **kwargs):
+        scope = breaker.scope(fake, prompts)
+        prepared.append(
+            {
+                "scope": scope,
+                "route": kwargs.get("route"),
+                "route_decision": kwargs.get("route_decision"),
+            }
+        )
+        for index in range(breaker.threshold):
+            breaker.record_failure(
+                scope,
+                RuntimeError(f"late MTP failure {index}"),
+            )
+        assert breaker.is_open(scope) is True
+        async for chunk in original_stream(prompts, sampling, **kwargs):
+            yield chunk
+
+    batcher.stream = open_breaker_then_stream
+    return prepared
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize('controlled', [False, True])
+def test_streaming_automatic_mtp_late_breaker_reports_actual_fallback(
+    endpoint: str, controlled: bool,
+) -> None:
+    fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+    fake.supports_controlled_streaming = controlled
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            eager_load=False,
+            speculative_mtp_serving="enabled",
+            generation_batch_window_ms=0.0,
+        ),
+        llm=fake,
+    )
+    prepared = _open_mtp_breaker_before_batcher_stream_submission(app, fake)
+    payload = {
+        "model": "fake-model",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True, "include_hipengine": True},
+    }
+    if endpoint.endswith("chat/completions"):
+        payload["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        payload["prompt"] = "hello"
+
+    response = TestClient(app).post(endpoint, json=payload)
+
+    assert response.status_code == 200
+    payloads = _sse_payloads(response.text)
+    assert not any(item.get("error") for item in payloads)
+    assert len(prepared) == 1
+    assert prepared[0]["route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert prepared[0]["route_decision"]["request_mode"] == "automatic"
+    assert prepared[0]["route_decision"]["selected_route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    done = next(
+        item["choices"][0]
+        for item in payloads
+        if item.get("choices") and item["choices"][0].get("finish_reason")
+    )
+    hipengine = done["hipengine"]
+    assert hipengine["generation_shape"]["route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    decision = hipengine["generation_shape"]["route_decision"]
+    assert decision["selected_route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    assert decision["reason"] == "mtp_circuit_breaker_open"
+    assert decision["evidence"] == "circuit_breaker_scope_open"
+    assert hipengine["speculative_mtp"]["effective_route"] == _SPECULATIVE_MTP_DEFAULT_ROUTE
+    assert hipengine["speculative_mtp"]["used"] is False
+    assert hipengine["speculative_mtp"]["decision_reason"] == "mtp_circuit_breaker_open"
+    assert fake.mtp_calls == []
+    assert len(fake.stream_calls) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize('controlled', [False, True])
+def test_streaming_explicit_mtp_late_breaker_refuses(endpoint: str, controlled: bool) -> None:
+    fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+    fake.supports_controlled_streaming = controlled
+    app = create_app(
+        ServerConfig(
+            model="fake-path",
+            served_model_name="fake-model",
+            eager_load=False,
+            speculative_mtp_serving="enabled",
+            generation_batch_window_ms=0.0,
+        ),
+        llm=fake,
+    )
+    prepared = _open_mtp_breaker_before_batcher_stream_submission(app, fake)
+    payload = {
+        "model": "fake-model",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True, "include_hipengine": True},
+        "speculative_mtp": True,
+    }
+    if endpoint.endswith("chat/completions"):
+        payload["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        payload["prompt"] = "hello"
+
+    response = TestClient(app).post(endpoint, json=payload)
+
+    assert response.status_code == 200
+    payloads = _sse_payloads(response.text)
+    errors = [item["error"] for item in payloads if item.get("error")]
+    assert len(errors) == 1
+    error = errors[0]
+    assert error["code"] == "speculation_unavailable"
+    assert error["param"] == "speculative_mtp"
+    assert error["hipengine"]["speculative_mtp"]["reason"] == "mtp_circuit_breaker_open"
+    assert "mtp_circuit_breaker_open" in error["message"]
+    assert not any(
+        choice.get("text") or choice.get("delta", {}).get("content")
+        for item in payloads
+        if item.get("choices")
+        for choice in item["choices"]
+    )
+    assert len(prepared) == 1
+    assert prepared[0]["route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert prepared[0]["route_decision"]["request_mode"] == "explicit"
+    assert prepared[0]["route_decision"]["selected_route"] == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert fake.mtp_calls == []
+    assert fake.calls == []
+    assert fake.stream_calls == []
 
 
 def test_operator_mtp_rollback_rejects_new_explicit_requests_until_restart() -> None:
@@ -461,7 +870,7 @@ def test_generation_batcher_keeps_speculative_mtp_and_default_routes_separate() 
 
         default_result, mtp_result = await asyncio.gather(
             batcher.submit(("one",), sampling),
-            batcher.submit(("two", "three"), sampling, route="speculative_mtp"),
+            batcher.submit(("two", "three"), sampling, route="speculative_mtp", intent=EXPLICIT),
         )
 
         assert default_result == ["generated:one"]
@@ -485,8 +894,8 @@ def test_generation_batcher_coalesces_speculative_mtp_with_request_tokens() -> N
         )
 
         first, second = await asyncio.gather(
-            batcher.submit(("one",), first_sampling, route="speculative_mtp"),
-            batcher.submit(("two",), second_sampling, route="speculative_mtp"),
+            batcher.submit(("one",), first_sampling, route="speculative_mtp", intent=EXPLICIT),
+            batcher.submit(("two",), second_sampling, route="speculative_mtp", intent=EXPLICIT),
         )
 
         assert first == ["mtp:one"]
@@ -628,6 +1037,292 @@ def test_generation_batcher_default_zero_window_queues_without_lifetime_lock() -
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("unavailable", [None, "mtp_circuit_breaker_open", "mtp_operator_rollback"])
+def test_transitional_k0_checks_availability_before_stream_dispatch(explicit, unavailable):
+    async def run() -> None:
+        fake = SpeculativeMTPFakeLLM()
+        breaker = _MTPCircuitBreaker(threshold=1)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0, mtp_circuit_breaker=breaker,
+        )
+        prompts = ("hello",)
+        if unavailable == "mtp_operator_rollback":
+            breaker.disable_new_mtp(reason=unavailable)
+        elif unavailable:
+            breaker.record_failure(breaker.scope(fake, prompts), RuntimeError("failed"))
+        receipt = _MTPDispatch()
+        eligibility = _test_static_eligibility()
+        intent = EXPLICIT if explicit else AUTOMATIC
+        route, decision = _serving_plan_route_decision(
+            {"admitted": False, "reason": "physical_group_not_qualified",
+             "static_intent_allowed": True, "static_eligibility": eligibility.as_dict()},
+            intent=intent,
+            requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
+            group_rows=1, output_horizon_tokens=25,
+        )
+        assert route == "default" and decision["k0_class"] == "transitional_k0"
+        stream = batcher.stream(
+            prompts, SamplingParams(max_tokens=25), route=route,
+            route_decision=decision, intent=intent, mtp_dispatch=receipt,
+        )
+        if explicit and unavailable:
+            with pytest.raises(SpeculationRefused, match=unavailable):
+                await anext(stream)
+            assert not fake.mtp_calls and not fake.stream_calls
+            return
+        chunks = [chunk async for chunk in stream]
+        assert chunks
+        if not unavailable:
+            assert fake.mtp_calls[0][1].speculative_mtp_static_eligibility == eligibility
+            return
+        assert not fake.mtp_calls
+        assert fake.stream_calls[0][1].speculative_mtp_static_eligibility is None
+        meta = _stream_speculative_mtp_metadata(
+            route, None, route_decision=decision, mtp_dispatch=receipt,
+        )
+        assert meta["speculative_mtp"]["decision_reason"] == unavailable
+        assert not meta["speculative_mtp"]["used"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('reason', ['realized_mtp_plan_unavailable', 'physical_group_not_qualified'])
+def test_coalesced_streams_require_realized_admission(monkeypatch, explicit, reason):
+    async def run():
+        fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        original = fake._plan
+
+        def resolve(**kwargs):
+            plan = original(**kwargs)
+            if kwargs['realized_group_rows'] == 2:
+                if reason == 'realized_mtp_plan_unavailable':
+                    return None
+                plan.update(admitted=False, selected_route='default', reason=reason,
+                            selected_candidate_count=0, automatic_eligible=False,
+                            static_intent_allowed=False)
+            return plan
+
+        monkeypatch.setattr(fake, '_plan', resolve)
+        app = create_app(ServerConfig(
+            model='fake-path', served_model_name='fake-model', eager_load=False,
+            speculative_mtp_serving='enabled', generation_batch_window_ms=1,
+        ), llm=fake)
+        batcher = app.state.hipengine_generation_batcher
+        dispatch = batcher._run
+        paired = asyncio.Event()
+
+        async def dispatch_pair():
+            await paired.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, '_run', dispatch_pair)
+
+        async def request():
+            body = dict(model='fake-model', temperature=0, max_tokens=3, stream=True,
+                        messages=[{'role': 'user', 'content': 'hello'}],
+                        stream_options={'include_usage': True, 'include_hipengine': True})
+            if explicit:
+                body['speculative_mtp'] = True
+            frames = []
+            assert await _asgi_chat_post(app, body, on_body=frames.append) == 200
+            return _sse_payloads(b''.join(f.get('body', b'') for f in frames).decode())
+
+        async with asyncio.timeout(5):
+            tasks = [asyncio.create_task(request()) for _ in range(2)]
+            while batcher.queue_depth() < 2:
+                await asyncio.sleep(0)
+            paired.set()
+            results = await asyncio.gather(*tasks)
+        assert 2 in [call['realized_group_rows'] for call in fake.plan_calls]
+        if explicit:
+            # The pair is refused, never run on a singleton plan; each runs alone.
+            assert not fake.calls
+            assert [len(prompts) for prompts, _ in fake.mtp_calls] == [1, 1]
+            for frames in results:
+                assert not any('error' in frame for frame in frames)
+                done = next(c for frame in frames for c in frame.get('choices', []) if c.get('finish_reason'))
+                assert done['hipengine']['generation_shape']['route_decision']['realized_group_rows'] == 1
+        else:
+            assert not fake.mtp_calls
+            assert fake.plan_calls[-1]['realized_group_rows'] == 2
+            assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
+            for frames in results:
+                done = next(c for frame in frames for c in frame.get('choices', []) if c.get('finish_reason'))
+                decision = done['hipengine']['generation_shape']['route_decision']
+                assert decision['realized_group_rows'] == 2
+                assert decision['reason'] == reason
+                assert decision['selected_route'] == 'default'
+                assert not decision['static_intent_allowed']
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("order", [(True, False), (False, True), (True, True)])
+def test_coalesced_streams_report_individual_fallback_or_realized_plan(monkeypatch, order):
+    async def run():
+        fake = RealizedGroupArtifactScopedSpeculativeMTPFakeLLM()
+        fake.supports_controlled_streaming = False
+        app = create_app(ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+            speculative_mtp_serving="enabled", generation_batch_window_ms=1,
+        ), llm=fake)
+        if not all(order):
+            app.state.hipengine_mtp_circuit_breaker.disable_new_mtp(reason="mtp_operator_rollback")
+        # Hold the worker until both HTTP requests have reached the queue.
+        batcher = app.state.hipengine_generation_batcher
+        dispatch = batcher._run
+        paired = asyncio.Event()
+
+        async def dispatch_pair():
+            await paired.wait()
+            await dispatch()
+
+        monkeypatch.setattr(batcher, "_run", dispatch_pair)
+
+        async def request(automatic):
+            body = dict(model="fake-model", temperature=0, max_tokens=3, stream=True,
+                        messages=[{"role": "user", "content": "hello"}],
+                        stream_options={"include_usage": True, "include_hipengine": True})
+            if not automatic:
+                body["speculative_mtp"] = False
+            frames = []
+            assert await _asgi_chat_post(app, body, on_body=frames.append) == 200
+            rows = _sse_payloads(b"".join(f.get("body", b"") for f in frames).decode())
+            done = next(c for row in rows for c in row.get("choices", []) if c.get("finish_reason"))
+            return done["hipengine"]
+
+        tasks = []
+        async with asyncio.timeout(5):
+            for automatic in order:
+                tasks.append(asyncio.create_task(request(automatic)))
+                while batcher.queue_depth() < len(tasks):
+                    await asyncio.sleep(0)
+            paired.set()
+            results = await asyncio.gather(*tasks)
+        if all(order):
+            assert len(fake.mtp_calls) == 1 and len(fake.mtp_calls[0][0]) == 2
+            assert fake.plan_calls[-1]["realized_group_rows"] == 2
+            for result in results:
+                decision = result["generation_shape"]["route_decision"]
+                assert decision["realized_group_rows"] == 2
+                assert decision["reason"] == "qualified_automatic_c2_b3"
+                assert decision["request_mode"] == "automatic"
+        else:
+            assert not fake.mtp_calls
+            assert len(fake.calls) == 1 and len(fake.calls[0][0]) == 2
+            reasons = [r.get("speculative_mtp", {}).get("decision_reason") for r in results]
+            assert reasons == ["mtp_operator_rollback" if a else None for a in order]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('rollback', [False, True])
+@pytest.mark.parametrize('policy', ['hard', 'hint'])
+def test_coalesced_stream_receives_realized_mtp_dispatch(rollback: bool, policy: str) -> None:
+    async def run() -> None:
+        fake = SpeculativeMTPFakeLLM()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0.001,
+            mtp_circuit_breaker=breaker,
+        )
+        budget = dict(thinking_hard_token_cap=2, thinking_close_token_ids=(42, 43)) if policy == 'hint' else {}
+        sampling = SamplingParams(max_tokens=8, temperature=0.0, **budget)
+        receipt = _MTPDispatch()
+        route = _SPECULATIVE_MTP_BATCH_ROUTE
+        kwargs = dict(route=route, intent=AUTOMATIC, thinking_policy=policy)
+        if rollback:
+            breaker.disable_new_mtp(reason='mtp_operator_rollback')
+
+        async def collect():
+            return [chunk async for chunk in batcher.stream(
+                ('stream',), sampling, mtp_dispatch=receipt, **kwargs
+            )]
+
+        chunks, batch = await asyncio.gather(
+            collect(), batcher.submit(('batch',), sampling, **kwargs),
+        )
+        calls = fake.calls if rollback else fake.mtp_calls
+        assert len(calls) == 1 and set(calls[0][0]) == {'stream', 'batch'}
+        if policy == 'hint':
+            dispatched = calls[0][1]
+            assert dispatched.thinking_hard_token_cap == (2 if rollback else None)
+            assert dispatched.thinking_close_token_ids == ((42, 43) if rollback else ())
+        assert len(chunks) == len(batch) == 1
+        meta = _stream_speculative_mtp_metadata(
+            route, _coerce_generation_output(chunks[0]),
+            route_decision={"request_mode": "automatic"}, mtp_dispatch=receipt,
+        )
+        summary = meta['speculative_mtp']
+        if rollback:
+            assert meta['generation_shape']['route'] == 'default'
+            assert summary['decision_reason'] == 'mtp_operator_rollback'
+            assert not summary['used']
+        else:
+            assert summary['used']
+            assert summary['thinking_policy'] == policy
+            assert summary['thinking_controls'] == (
+                'prompt_hint_only' if policy == 'hint' else 'not_applicable'
+            )
+            assert chunks[0].telemetry is not None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_mtp_rollback_while_stream_waits_for_capacity(explicit: bool) -> None:
+    class HeldStream(SpeculativeMTPFakeLLM):
+        supports_controlled_streaming = True
+
+        def stream_detailed(self, prompt, sampling_params):
+            if prompt == 'held':
+                started.set()
+                assert release.wait(timeout=5)
+            yield GenerationStreamChunk(text=str(prompt))
+
+    started, release = threading.Event(), threading.Event()
+
+    async def run() -> None:
+        fake = HeldStream()
+        breaker = _MTPCircuitBreaker(threshold=2)
+        batcher = _GenerationBatcher(
+            engine_factory=lambda: fake, batch_window_seconds=0,
+            max_active_requests=1, mtp_circuit_breaker=breaker,
+        )
+        receipt = _MTPDispatch()
+
+        async def collect(prompt, **kwargs):
+            return [chunk.text async for chunk in batcher.stream(
+                (prompt,), SamplingParams(max_tokens=2), **kwargs
+            )]
+
+        held = asyncio.create_task(collect('held'))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            pending = asyncio.create_task(collect(
+                'waiting', route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT if explicit else AUTOMATIC, mtp_dispatch=receipt,
+            ))
+            await asyncio.sleep(0)
+            assert batcher.active_requests() == batcher.queue_depth() == 1
+            breaker.disable_new_mtp(reason='mtp_operator_rollback')
+        finally:
+            release.set()
+        assert await held == ['held']
+        if explicit:
+            with pytest.raises(SpeculationRefused, match='mtp_operator_rollback'):
+                await pending
+        else:
+            assert await pending == ['waiting']
+            assert receipt.stream_route == 'default'
+        assert fake.mtp_calls == []
+        assert batcher.active_requests() == batcher.queue_depth() == 0
+
+    asyncio.run(run())
+
+
 def test_generation_batcher_stream_uses_per_request_queue_and_coalesces() -> None:
     async def run() -> None:
         fake = FakeLLM()
@@ -756,10 +1451,9 @@ def test_generation_batcher_limits_controlled_stream_active_requests() -> None:
         assert batcher.active_requests() == 1
         assert batcher.queue_depth() == 1
         third = batcher.stream(("third",), sampling)
-        with pytest.raises(OpenAIHTTPError) as exc_info:
+        with pytest.raises(GenerationQueueRefused) as exc_info:
             await anext(third)
-        assert exc_info.value.status_code == 429
-        assert exc_info.value.code == "engine_busy"
+        assert exc_info.value.refusal is QueueRefusal.FULL
         assert fake.started["third"].is_set() is False
 
         fake.release["first"].set()
@@ -1153,37 +1847,13 @@ def test_generation_batcher_rejects_when_queue_cap_is_full() -> None:
             engine_factory=lambda: fake,
             batch_window_seconds=0.01,
             max_queue_size=1,
-            retry_after_seconds=2,
         )
 
         first = asyncio.create_task(batcher.submit(("one",), sampling))
         await asyncio.sleep(0)
-        with pytest.raises(OpenAIHTTPError) as exc_info:
-            await batcher.submit(
-                ("two",),
-                sampling,
-                error_extra={
-                    "hipengine": {
-                        "routing": {
-                            "reason": "engine_busy",
-                            "overload_source": "generation_queue_cap",
-                        }
-                    }
-                },
-            )
-
-        exc = exc_info.value
-        assert exc.status_code == 429
-        assert exc.code == "engine_busy"
-        assert exc.extra == {
-            "hipengine": {
-                "routing": {
-                    "reason": "engine_busy",
-                    "overload_source": "generation_queue_cap",
-                }
-            }
-        }
-        assert exc.headers == {"Retry-After": "2"}
+        with pytest.raises(GenerationQueueRefused) as exc_info:
+            await batcher.submit(("two",), sampling)
+        assert exc_info.value.refusal is QueueRefusal.FULL
         assert await first == ["generated:one"]
         assert fake.calls == [(("one",), sampling)]
 
@@ -1330,7 +2000,7 @@ def test_server_production_gguf_uses_backend_physical_mtp_route_limit() -> None:
                 batcher.submit(
                     (f"prompt-{index}",),
                     sampling,
-                    route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                    route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 )
                 for index in range(8)
             )
@@ -1392,7 +2062,7 @@ def test_generation_batcher_applies_mtp_route_group_limit() -> None:
 
         results = await asyncio.gather(
             *(
-                batcher.submit((f"prompt-{index}",), sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE)
+                batcher.submit((f"prompt-{index}",), sampling, route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT)
                 for index in range(8)
             )
         )
@@ -1436,7 +2106,7 @@ def test_generation_batcher_re_resolves_model_plan_at_realized_c2_before_mutatio
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    route=_SPECULATIVE_MTP_AUTO_ROUTE,
+                    route=_SPECULATIVE_MTP_AUTO_ROUTE, intent=AUTOMATIC,
                     route_decision=c1_plan,
                 )
                 for prompt in ("one", "two")
@@ -1477,7 +2147,7 @@ def test_generation_batcher_shape_separates_c8_queue_from_c4_verifier_groups() -
                     sampling,
                     detailed=True,
                     include_batch_metadata=True,
-                    route=_SPECULATIVE_MTP_BATCH_ROUTE,
+                    route=_SPECULATIVE_MTP_BATCH_ROUTE, intent=EXPLICIT,
                 )
                 for index in range(8)
             )

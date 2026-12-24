@@ -186,7 +186,8 @@ def test_qwen4_exp_mtp_provider_keeps_exact_target_output_and_trims_draft() -> N
     assert output.telemetry.diagnostics["proposed_draft_tokens"] == 4
     assert output.telemetry.diagnostics["accepted_draft_tokens"] == 3
     assert output.telemetry.diagnostics["draft_acceptance"] == 0.75
-    from hipengine.server.api import _mtp_response_summary, _mtp_accepted_rejected_counts
+    from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+    from hipengine.server.speculation_report import _mtp_response_summary
 
     summary = _mtp_response_summary("speculative_mtp", [output])
     assert summary["used"] is True

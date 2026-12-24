@@ -6,10 +6,13 @@ import os
 from types import SimpleNamespace
 
 import numpy as np
+from dataclasses import replace
+
 import pytest
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.hip import HipError
 from hipengine.core.memory import DeviceBuffer
 from hipengine.core.tensor import Tensor
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
@@ -17,6 +20,7 @@ from hipengine.generation.qwen35_gguf_mtp2_registry import (
     register_gguf_mtp2_adapter,
     unregister_gguf_mtp2_adapter,
 )
+from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.models.qwen35 import Qwen35GGUFModel, Qwen35MoeGGUFModel
 import hipengine.generation.qwen35_gguf_mtp2 as mtp2_module
 from hipengine.generation.qwen35_gguf_mtp2 import (
@@ -1688,6 +1692,17 @@ def test_gfx1100_capability_owns_one_c8_k3_frontier() -> None:
         )
     ) is True
 
+    # Only a lone greedy request at the default depth may draft further.
+    adapter.confident_extra_drafts = 2
+    assert adapter.capability(semantics).max_adaptive_candidates == 3
+    assert adapter.capability(semantics[:1]).max_adaptive_candidates == 5
+    bound = adapter._static_eligibility_by_request[request_ids[0]]
+    adapter._static_eligibility_by_request[request_ids[0]] = replace(bound, max_candidate_count=2)
+    adapter.physical_target_width_depths = ((1, 2),)
+    lowered = adapter.capability(semantics[:1])
+    assert lowered is not None
+    assert (lowered.max_candidates_per_request, lowered.max_adaptive_candidates) == (2, 2)
+
 
 def test_real_adapter_requires_ar_root_and_exact_prefill_hidden_rows() -> None:
     target = SimpleNamespace(
@@ -1910,6 +1925,318 @@ def test_physical_adapter_returns_device_candidate_graph_before_target(
     )
 
 
+def test_packed_proposal_failure_restores_every_checkpoint_and_keeps_failed_backup(
+    monkeypatch,
+) -> None:
+    """A multi-request proposal failure must not strand later provider backups."""
+
+    runtime_ptrs = iter((0x9000, 0xA000))
+    runtime = SimpleNamespace(
+        memcpy=lambda *args: None,
+        malloc=lambda nbytes: next(runtime_ptrs),
+        free=lambda ptr: None,
+    )
+    targets = tuple(
+        SimpleNamespace(
+            position=position,
+            _last_target_hidden_normalized=True,
+            last_target_hidden=Tensor.from_handle(
+                ptr, (1, 8), DType.BF16, Device("hip", 0)
+            ),
+            runtime=runtime,
+        )
+        for position, ptr in ((5, 0x1100), (8, 0x1200))
+    )
+    rows = tuple(
+        SimpleNamespace(
+            lease=SimpleNamespace(session=target),
+            slot=SimpleNamespace(
+                generated_ids=[token], seq_position=int(target.position)
+            ),
+            mtp2_proposal_batch_calls=0,
+            mtp2_proposal_physical_rows=[],
+            mtp2_candidate_device_handoffs=0,
+        )
+        for target, token in zip(targets, (100, 200), strict=True)
+    )
+    restores: list[str] = []
+    releases: list[str] = []
+    restore_error: list[RuntimeError | None] = [RuntimeError("restore failed")]
+
+    def restore(checkpoint: str) -> None:
+        restores.append(checkpoint)
+        if checkpoint == "checkpoint-10" and restore_error[0] is not None:
+            raise restore_error[0]
+
+    def fail_proposal(context, candidate_counts) -> None:
+        raise RuntimeError("proposal failed")
+
+    executor = SimpleNamespace(
+        hidden_size=8,
+        capture_request_checkpoint=lambda request_id: f"checkpoint-{request_id}",
+        restore_request_checkpoint=restore,
+        release_request_checkpoint=lambda checkpoint: releases.append(checkpoint),
+    )
+    provider = SimpleNamespace(
+        executor=executor,
+        propose_batch_device=fail_proposal,
+    )
+    owner = SimpleNamespace(
+        capacity=2,
+        _row=lambda request_id: rows[(10, 20).index(request_id)],
+        _flush_row_owner=lambda row: None,
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = owner
+    adapter._states = {
+        request_id: _MTP2RequestState(
+            request_id=request_id,
+            provider=provider,
+            provider_pool_key=None,
+            provider_group_key=(10, 20),
+            verifier=None,
+            root_hidden_buffer=SimpleNamespace(ptr=1),
+        )
+        for request_id in (10, 20)
+    }
+    monkeypatch.setattr(
+        mtp2_module,
+        "malloc",
+        lambda nbytes, runtime: SimpleNamespace(ptr=0x9000, nbytes=nbytes),
+    )
+    monkeypatch.setattr(mtp2_module, "free", lambda buffer, runtime: None)
+    plan = SimpleNamespace(
+        speculative_request_ids=(10, 20),
+        request_ids=(10, 20),
+        candidate_counts=(1, 2),
+        provider_key="nextn",
+        cycle_id=3,
+        resident_slots=(0, 1),
+    )
+    semantics = (
+        SpeculativeRequestSemantics(10, "greedy", "verify_chain", 6, 8),
+        SpeculativeRequestSemantics(20, "greedy", "verify_chain", 9, 8),
+    )
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        adapter.propose_batch(plan, semantics)
+
+    assert restores == ["checkpoint-10", "checkpoint-20"]
+    assert releases == ["checkpoint-20"]
+    failed = adapter._states[10]
+    peer = adapter._states[20]
+    assert failed.proposal_checkpoint == "checkpoint-10"
+    assert failed.proposal_checkpoint_restorable is True
+    assert peer.proposal_checkpoint is None
+    assert peer.proposal_checkpoint_restorable is False
+
+    restore_error[0] = None
+    adapter._restore_provider_checkpoint(failed)
+    assert restores == ["checkpoint-10", "checkpoint-20", "checkpoint-10"]
+    assert releases == ["checkpoint-20", "checkpoint-10"]
+    assert failed.proposal_checkpoint is None
+    assert failed.proposal_checkpoint_restorable is False
+
+
+def test_packed_provider_restore_failure_disables_fallback_and_drop_retries(
+    monkeypatch,
+) -> None:
+    """An unrestored packed provider must not permit AR fallback or skip restore."""
+
+    target = SimpleNamespace(
+        position=5,
+        _last_target_hidden_normalized=True,
+        _last_target_hidden_ptr=0,
+        last_target_hidden=Tensor.from_handle(
+            0x1100, (1, 8), DType.BF16, Device("hip", 0)
+        ),
+        runtime=SimpleNamespace(
+            memcpy=lambda *args: None,
+            malloc=lambda nbytes: 0x9000,
+            free=lambda ptr: None,
+        ),
+    )
+    row = SimpleNamespace(
+        request_id=10,
+        lease=SimpleNamespace(session=target),
+        slot=SimpleNamespace(generated_ids=[100], seq_position=5),
+        mtp2_proposal_batch_calls=0,
+        mtp2_proposal_physical_rows=[],
+        mtp2_candidate_device_handoffs=0,
+        mtp2_failure_reasons=[],
+        mtp2_recoverable_failures=0,
+    )
+    restores: list[str] = []
+    releases: list[str] = []
+    released_requests: list[int] = []
+    restore_error: list[RuntimeError | None] = [RuntimeError("restore failed")]
+
+    def restore(checkpoint: str) -> None:
+        restores.append(checkpoint)
+        if restore_error[0] is not None:
+            raise restore_error[0]
+
+    def fail_proposal(context, candidate_counts) -> None:
+        raise RuntimeError("proposal failed")
+
+    executor = SimpleNamespace(
+        hidden_size=8,
+        capture_request_checkpoint=lambda request_id: f"checkpoint-{request_id}",
+        restore_request_checkpoint=restore,
+        release_request_checkpoint=lambda checkpoint: releases.append(checkpoint),
+    )
+    provider = SimpleNamespace(
+        executor=executor,
+        propose_batch_device=fail_proposal,
+        release_request=lambda request_id: released_requests.append(request_id),
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = SimpleNamespace(
+        capacity=1,
+        _row=lambda request_id: row,
+        _flush_row_owner=lambda row: None,
+    )
+    adapter._states = {
+        10: _MTP2RequestState(
+            request_id=10,
+            provider=provider,
+            provider_pool_key=None,
+            provider_group_key=(10,),
+            verifier=None,
+            root_hidden_buffer=SimpleNamespace(ptr=1),
+        )
+    }
+    adapter._disabled_requests = set()
+    adapter._provider_groups = {}
+    adapter._streaming_refused_requests = set()
+    adapter._sampling_mode_by_request = {}
+    monkeypatch.setattr(
+        mtp2_module,
+        "malloc",
+        lambda nbytes, runtime: SimpleNamespace(ptr=0x9000, nbytes=nbytes),
+    )
+    monkeypatch.setattr(mtp2_module, "free", lambda buffer, runtime: None)
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:restore-failure",
+        speculative_request_ids=(10,),
+        request_ids=(10,),
+        candidate_counts=(1,),
+        provider_key="nextn",
+        cycle_id=3,
+        resident_slots=(0,),
+    )
+    semantics = (
+        SpeculativeRequestSemantics(10, "greedy", "verify_chain", 6, 8),
+    )
+
+    with pytest.raises(RuntimeError, match="restore failed"):
+        adapter.propose_batch(plan, semantics)
+
+    state = adapter._states[10]
+    assert restores == ["checkpoint-10"]
+    assert state.proposal_checkpoint == "checkpoint-10"
+    assert state.proposal_checkpoint_restorable is True
+    assert 10 in adapter._disabled_requests
+
+    assert adapter.recover_cycle_failure(plan, RuntimeError("cycle failed")) is False
+    assert "provider_restore_pending_ar_fallback_refused" in row.mtp2_failure_reasons
+    assert row.mtp2_recoverable_failures == 0
+    # Only this request is lost. A device fault still leaves the scope unproven.
+    assert adapter.containment_evidence(plan, RuntimeError("cycle failed")) == ("partial", (10,))
+    assert adapter.containment_evidence(plan, HipError(719, "copy")) is None
+
+    # A target rebuild that worked does not make the draft undo complete.
+    physical = mtp2_module._PhysicalTargetCommitError("commit failed")
+    physical.target_ids = (10,)
+    adapter.owner.restore_speculative_target_rows = lambda _plan: True
+    assert adapter.recover_cycle_failure(plan, physical) is False
+    assert adapter.containment_evidence(plan, physical) == ("partial", (10,))
+
+    restore_error[0] = None
+    adapter._drop_request(10, disable=True)
+    assert restores == ["checkpoint-10", "checkpoint-10"]
+    assert releases == ["checkpoint-10"]
+    assert released_requests == [10]
+    assert 10 not in adapter._states
+
+
+def test_packed_rollback_success_still_allows_precommit_ar_fallback(
+    monkeypatch,
+) -> None:
+    """Successful provider restore and drop must not look like a pending restore."""
+
+    target = SimpleNamespace(
+        position=5,
+        _last_target_hidden_normalized=True,
+        _last_target_hidden_ptr=0,
+        last_target_hidden=Tensor.from_handle(
+            0x1100, (1, 8), DType.BF16, Device("hip", 0)
+        ),
+        runtime=SimpleNamespace(memcpy=lambda *args: None),
+    )
+    row = SimpleNamespace(
+        request_id=10,
+        lease=SimpleNamespace(session=target),
+        slot=SimpleNamespace(generated_ids=[100], seq_position=5),
+        mtp2_failure_reasons=[],
+        mtp2_recoverable_failures=0,
+    )
+    restores: list[str] = []
+    releases: list[str] = []
+    released_requests: list[int] = []
+    executor = SimpleNamespace(
+        hidden_size=8,
+        restore_request_checkpoint=lambda checkpoint: restores.append(checkpoint),
+        release_request_checkpoint=lambda checkpoint: releases.append(checkpoint),
+    )
+    provider = SimpleNamespace(
+        executor=executor,
+        release_request=lambda request_id: released_requests.append(request_id),
+    )
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = SimpleNamespace(
+        capacity=1,
+        _row=lambda request_id: row,
+        _flush_row_owner=lambda row: None,
+    )
+    state = _MTP2RequestState(
+        request_id=10,
+        provider=provider,
+        provider_pool_key=None,
+        provider_group_key=(10,),
+        verifier=None,
+        root_hidden_buffer=SimpleNamespace(ptr=1),
+    )
+    state.proposal_checkpoint = "checkpoint-10"
+    state.proposal_checkpoint_restorable = True
+    adapter._states = {10: state}
+    adapter._disabled_requests = set()
+    adapter._provider_groups = {}
+    adapter._streaming_refused_requests = set()
+    adapter._sampling_mode_by_request = {}
+    monkeypatch.setattr(mtp2_module, "free", lambda buffer, runtime=None: None)
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:rollback-success",
+        speculative_request_ids=(10,),
+        request_ids=(10,),
+        candidate_counts=(1,),
+        provider_key="nextn",
+        cycle_id=3,
+        resident_slots=(0,),
+    )
+
+    adapter.rollback_cycle(plan, None, RuntimeError("cycle failed"))
+
+    assert restores == ["checkpoint-10"]
+    assert releases == ["checkpoint-10"]
+    assert released_requests == [10]
+    assert 10 in adapter._disabled_requests
+    assert 10 not in adapter._states
+    assert adapter.recover_cycle_failure(plan, RuntimeError("cycle failed")) is True
+    assert "precommit_failure_ar_fallback" in row.mtp2_failure_reasons
+    assert row.mtp2_recoverable_failures == 1
+
+
 @pytest.mark.parametrize("target_ready", [False, True])
 def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, monkeypatch) -> None:
     monkeypatch.setattr(Qwen35GGUFMTP2Adapter, "_target_graph_supported", lambda *args: target_ready)
@@ -1986,7 +2313,10 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
     assert state.proposal_device is None
 
 
-def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids() -> None:
+@pytest.mark.parametrize("extension_fails", [False, True])
+def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids(
+    monkeypatch, extension_fails,
+) -> None:
     target = SimpleNamespace(
         position=5,
         _last_target_hidden_normalized=True,
@@ -2021,7 +2351,7 @@ def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids
         executor=SimpleNamespace(
             hidden_size=8,
             capture_request_checkpoint=lambda request_id: "checkpoint",
-            restore_request_checkpoint=lambda checkpoint: None,
+            restore_request_checkpoint=lambda checkpoint: calls.append(("restore", checkpoint)),
             release_request_checkpoint=lambda checkpoint: None,
         ),
         launch_device_proposal=lambda context, candidate_budget: (
@@ -2056,10 +2386,24 @@ def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids
         speculative_request_ids=(10,),
         request_ids=(10,),
         candidate_counts=(2,),
+        max_candidate_counts=(2,),
         provider_key="nextn",
         cycle_id=3,
         resident_slots=(0,),
     )
+
+    if extension_fails:
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("extension failed")
+
+        monkeypatch.setattr(adapter, "_extend_confident_proposal", fail)
+        semantics = (SpeculativeRequestSemantics(10, "greedy", "verify_chain", 6, 8),)
+        with pytest.raises(RuntimeError, match="extension failed"):
+            adapter.propose_batch(plan, semantics)
+        assert calls == [("device", 2), ("restore", "checkpoint")]
+        # The restored state drafts again as if the failed cycle never ran.
+        monkeypatch.undo()
+        calls.clear()
 
     graph = adapter.propose_batch(
         plan,
@@ -2531,7 +2875,6 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
     owner.runner = SimpleNamespace(weights=weights, hidden_size=2)
     owner.runtime = runtime
     owner._verify_hidden_seed_buf = Buffer(0x1000, 6 * 8)
-    owner._packed_verify_max_written_positions = (0, 0)
     owner._verify_linear_state_row_pair = lambda layer_id: (
         Buffer(0x2000, 6 * 16),
         Buffer(0x3000, 6 * 32),
@@ -2624,7 +2967,6 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
             config=SimpleNamespace(layer_types=(runner_mod.FULL_ATTENTION,))
         )
     )
-    owner._packed_verify_max_written_positions = (0, 0)
     owner.runtime = SimpleNamespace()
     owner._copy_session_packed_kv_segments = (
         lambda session, packed_state, slot_index, layer_id, **kwargs: calls.append(
@@ -2791,6 +3133,16 @@ def test_adapter_recovers_only_precommit_failure_with_canonical_target_cursors()
 
     rows[20].lease.session.position = 10
     assert adapter.recover_cycle_failure(plan, RuntimeError("late")) is False
+
+    fault = HipError(719, "unspecified launch failure")
+    wrapped = RuntimeError("commit failed")
+    wrapped.__cause__ = fault
+    for cause in (fault, wrapped):
+        failure = _PhysicalTargetCommitError("device failure")
+        failure.__cause__ = cause
+        assert not adapter.recover_cycle_failure(plan, failure)
+        assert adapter.containment_evidence(plan, failure) is None
+    assert rebuilds == [plan]
 
 
 def test_model_runner_rebuilds_postcommit_targets_from_canonical_tokens() -> None:
@@ -2975,6 +3327,50 @@ def test_model_runner_postcommit_rebuild_stays_fail_closed_for_block_table_sessi
     assert calls == ["reset"]
 
 
+def test_adapter_recovers_postcommit_near_tie_token_mismatch_via_production_wrapper() -> None:
+    session = SimpleNamespace(position=5, reset=lambda: None)
+    row = SimpleNamespace(
+        request_id=7,
+        native_sampled=False,
+        prompt_ids=(1, 2),
+        slot=SimpleNamespace(
+            generated_ids=[101, 102],
+            prev_token=102,
+            seq_position=3,
+        ),
+        lease=SimpleNamespace(session=session),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    owner = SimpleNamespace(
+        prefill_batch_native=lambda prompts, **kwargs: (
+            setattr(session, "position", len(prompts[0]))
+            or SimpleNamespace(token_id=999)
+        ,),
+    )
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = {7: row}
+    runner._flush_rows = lambda rows: None
+    runner._packed_execution_owner = lambda selected: owner
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+
+    assert adapter.recover_cycle_failure(
+        plan,
+        _PhysicalTargetCommitError("selected target state may be committed"),
+    ) is True
+    assert row.slot.prev_token == 102
+    assert session.position == row.slot.seq_position == 3
+    assert row.mtp2_recoverable_failures == 1
+    assert row.mtp2_failure_reasons == [
+        "postcommit_replay_token_mismatch",
+        "replayed=999 kept=102",
+        "postcommit_target_rebuild_ar_fallback",
+        "_PhysicalTargetCommitError:selected target state may be committed",
+    ]
+
+
 @pytest.mark.parametrize("sampled", [False, True])
 def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampled) -> None:
     session = SimpleNamespace(position=5, reset=lambda: None)
@@ -2988,6 +3384,7 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
             seq_position=3,
         ),
         lease=SimpleNamespace(session=session),
+        mtp2_failure_reasons=[],
     )
     owner = SimpleNamespace(
         prefill_batch_native=lambda prompts, **kwargs: (
@@ -3000,12 +3397,695 @@ def test_model_runner_production_rebuild_keeps_scheduler_token_on_near_tie(sampl
     runner._flush_rows = lambda rows: None
     runner._packed_execution_owner = lambda selected: owner
 
-    assert runner.restore_speculative_target_request_ids(
-        (7,),
-        require_token_match=sampled,
-    ) is True
+    assert runner.restore_speculative_target_request_ids((7,)) is True
     assert row.slot.prev_token == 102
+    assert row.mtp2_failure_reasons == ([] if sampled else [
+        "postcommit_replay_token_mismatch", "replayed=999 kept=102",
+    ])
     assert session.position == row.slot.seq_position == 3
+
+
+@pytest.mark.parametrize(
+    ("failure", "retired"),
+    [
+        ("row_count", True),
+        ("cursor", True),
+        ("error", True),
+        ("refused", True),
+        ("unattested", False),
+        ("ownership", False),
+        ("wrapped_ownership", False),
+        ("foreign_lease", False),
+        ("device", False),
+        ("wrapped_device", False),
+        ("grouped_device", False),
+        ("hipblaslt", False),
+        ("sync_failed", False),
+    ],
+)
+def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure, retired) -> None:
+    """A failed rebuild ends its own rows; shared-state faults stay fatal."""
+    from hipengine.core.hipblaslt import HipblasLtError
+
+    synced = []
+
+    def synchronize():
+        synced.append(True)
+        if failure == "sync_failed":
+            raise HipError(719, "unspecified launch failure")
+
+    session = SimpleNamespace(
+        position=5, reset=lambda: None,
+        runtime=SimpleNamespace(device_synchronize=synchronize),
+    )
+    row = SimpleNamespace(
+        request_id=7,
+        native_sampled=False,
+        prompt_ids=(1, 2),
+        slot=SimpleNamespace(
+            generated_ids=[101, 102],
+            prev_token=102,
+            seq_position=3,
+        ),
+        lease=SimpleNamespace(session=session),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+
+    def prefill_batch_native(prompts, **kwargs):
+        session.position = len(prompts[0]) + (failure == "cursor")
+        if failure == "device":
+            raise HipError(719, "unspecified launch failure")
+        if failure == "wrapped_device":
+            try:
+                raise HipError(719, "unspecified launch failure")
+            except HipError:
+                raise RuntimeError("prefill failed")
+        if failure == "grouped_device":
+            raise ExceptionGroup("prefill failed", [HipError(719, "launch failure")])
+        if failure == "hipblaslt":
+            raise HipblasLtError(6, "hipblasLtMatmul")
+        if failure == "wrapped_ownership":
+            raise RuntimeError("prefill failed") from mtp2_module.TargetReplayOwnershipError("x")
+        if failure in {"error", "unattested", "sync_failed"}:
+            raise ValueError("prefill failed")
+        return (SimpleNamespace(token_id=102),) * (1 + (failure == "row_count"))
+
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = {7: row}
+    runner._flush_rows = lambda rows: None
+    runner._packed_execution_owner = lambda selected: SimpleNamespace(
+        prefill_batch_native=None if failure == "refused" else prefill_batch_native,
+    )
+    if failure == "ownership":
+        session.device_kv_allocation = object()
+        row.kv_allocation = object()
+        runner._kv_pool = object()
+    if failure == "foreign_lease":
+        # The page is live, but the pool leased it to another request.
+        session.device_kv_allocation = row.kv_allocation = SimpleNamespace(block_ids=(0,))
+        runner._kv_pool = SimpleNamespace(allocations={8: object()}, refcount=lambda block: 1)
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    runner._resolved_mtp2_adapter = lambda: adapter
+    runner._shared_runner = SimpleNamespace()
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+    runner._execution_speculative_plan = plan
+    error = _PhysicalTargetCommitError("selected target state may be committed")
+    if failure != "unattested":
+        error.target_ids = (7,)
+
+    assert adapter.recover_cycle_failure(plan, error) is False
+    contained = runner.contain_execution_failure(
+        error, phase="speculative_cycle", request_ids=(7, 8), work_kind="verify_chain",
+    )
+    assert row.mtp2_recoverable_failures == 0
+    category, detail = row.mtp2_failure_reasons
+    assert "_PhysicalTargetCommitError:selected target state may be committed" in detail
+    if retired:
+        assert contained.request_ids == (7,) and contained.mutation == "partial"
+        assert category == "postcommit_rebuild_failed"
+        assert synced == [True]
+        assert "target rebuild failed: " in contained.reason
+    elif failure == "sync_failed":
+        assert contained is None and synced == [True]
+    else:
+        assert contained is None and error.retire_ids == ()
+        assert category == "postcommit_failure_fatal"
+
+
+@pytest.mark.parametrize("fault", [None, "context", "rollback"])
+def test_rollback_failure_does_not_hide_an_uncertain_target_commit(fault) -> None:
+    """The host cursor still looks canonical, but the device state moved."""
+
+    row = SimpleNamespace(
+        slot=SimpleNamespace(seq_position=9),
+        lease=SimpleNamespace(session=SimpleNamespace(position=9)),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    rebuilds = []
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = SimpleNamespace(
+        _row=lambda request_id: row,
+        restore_speculative_target_rows=lambda plan: rebuilds.append(plan) or True,
+    )
+    plan = SimpleNamespace(speculative_request_ids=(7,))
+    commit = _PhysicalTargetCommitError("commit failed")
+    commit.target_ids = (7,)
+    if fault == "context":
+        commit.__context__ = HipError(719, "launch failure")
+    error = (HipError(719, "free failed") if fault == "rollback"
+             else RuntimeError("provider release failed"))
+    error.__context__ = commit
+
+    assert adapter.recover_cycle_failure(plan, error) is (fault is None)
+    assert rebuilds == ([plan] if fault is None else [])
+    assert adapter.containment_evidence(plan, error) is None
+
+
+@pytest.mark.parametrize("rebuild_succeeds", [True, False])
+def test_host_result_physical_commit_failure_takes_rebuild_or_retire_path(
+    rebuild_succeeds,
+) -> None:
+    """A host-result commit that fails mid-write is a physical commit failure."""
+
+    from dataclasses import replace
+
+    from hipengine.kvcache.backend import ResourceClaimSet
+    from hipengine.speculative import (
+        SpecK0Class,
+        SpecPlanReason,
+        SpecTransactionMode,
+    )
+
+    draft = DraftBatch(
+        request_ids=(10, 20),
+        candidate_tokens=(101, 201),
+        parent_positions=(5, 8),
+        draft_depths=(1, 1),
+        row_to_request=(10, 20),
+        tree_parents=(-1, -1),
+        active_mask=(True, True),
+    )
+    batch = TargetVerifyBatch.from_draft(
+        draft,
+        root_tokens=(100, 200),
+        root_positions=(5, 8),
+    )
+    targets = {
+        request_id: SimpleNamespace(position=position, runtime=SimpleNamespace())
+        for request_id, position in ((10, 5), (20, 8))
+    }
+    rows = {
+        request_id: SimpleNamespace(
+            request_id=request_id,
+            request=SimpleNamespace(
+                max_tokens=16,
+                ignore_eos=False,
+                eos_token_id=None,
+                min_tokens=0,
+                stop_token_ids=(),
+                stop_token_sequences=(),
+            ),
+            native_greedy=True,
+            native_sampler=False,
+            lease=SimpleNamespace(session=targets[request_id]),
+            slot=SimpleNamespace(
+                generated_ids=[100 if request_id == 10 else 200],
+                prev_token=100 if request_id == 10 else 200,
+                seq_position=5 if request_id == 10 else 8,
+                native_decode_steps=0,
+                done=False,
+            ),
+            mtp2_recoverable_failures=0,
+            mtp2_failure_reasons=[],
+            mtp2_target_batch_calls=0,
+            mtp2_target_physical_rows=[],
+            mtp2_target_pass_ms=[],
+            mtp2_target_pass_start_ns=[],
+            mtp2_target_pass_end_ns=[],
+        )
+        for request_id in (10, 20)
+    }
+    results = (
+        SimpleNamespace(request_id=10, token_ids=(101, 999)),
+        SimpleNamespace(request_id=20, token_ids=(201, 888)),
+    )
+    writes = []
+
+    class PackedOwner:
+        def verify_target_blocks_batch(
+            self, jobs, *, device_result, capture_prefill_gdn,
+        ):
+            assert device_result is False
+            assert capture_prefill_gdn is True
+            assert len(jobs) == 2
+            return results
+
+        def _commit_deferred_packed_verify_states_batch(
+            self,
+            target_results,
+            destination_sessions,
+            *,
+            accepted_counts,
+            accept_buffers,
+        ):
+            assert [result.request_id for result in target_results] == [10, 20]
+            assert accepted_counts == (1, 1)
+            # The first target write lands before the injected failure.
+            writes.append(int(destination_sessions[0].position))
+            destination_sessions[0].position = 6
+            raise RuntimeError("injected failure after first target write")
+
+    owner = PackedOwner()
+    rebuilds = []
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.generator = SimpleNamespace(
+        backend="hip_gfx1100",
+        execution_profile="production",
+        tokenizer=None,
+        model_plugin=None,
+    )
+    adapter.owner = SimpleNamespace(
+        _row=lambda request_id: rows[int(request_id)],
+        _packed_execution_owner=lambda target: owner,
+        restore_speculative_target_rows=(
+            lambda plan: rebuilds.append(plan) or rebuild_succeeds
+        ),
+    )
+    adapter._states = {
+        request_id: _MTP2RequestState(
+            request_id=request_id,
+            provider=SimpleNamespace(executor=SimpleNamespace()),
+            provider_pool_key=None,
+            provider_group_key=(10, 20),
+            verifier=None,
+            root_hidden_buffer=SimpleNamespace(ptr=request_id),
+        )
+        for request_id in (10, 20)
+    }
+    adapter._transaction_sequence = 0
+    adapter.physical_target_arithmetic = SimpleNamespace()
+    adapter._repair_provider_states_batch = lambda *args, **kwargs: None
+
+    def accept_on_device(
+        batch_arg, target_top1, remaining, *, transaction_id, runtime,
+    ):
+        accept = batch_arg.accept_from_top1(
+            target_top1,
+            transaction_id=transaction_id,
+            remaining_decode=remaining,
+        )
+        summary = replace(
+            TargetAcceptSummary.from_accept_result(batch_arg, accept),
+            transaction_id=int(transaction_id),
+        )
+        return summary, SimpleNamespace(
+            accepted_counts=Tensor.from_handle(
+                0xB000, (2,), DType.INT32, Device("hip", 0)
+            )
+        )
+
+    adapter._accept_target_batch_on_device = accept_on_device
+    plan = SimpleNamespace(
+        operation_id="specdec2-cycle:host-result-commit",
+        cycle_id=3,
+        request_ids=(10, 20),
+        speculative_request_ids=(10, 20),
+        resident_slots=(0, 1),
+        candidate_counts=(1, 1),
+        reasons=(SpecPlanReason.SPECULATIVE_QUALIFIED,) * 2,
+        k0_classes=(SpecK0Class.NOT_K0,) * 2,
+        proposal_widths=(1, 1),
+        target_row_decomposition=(2, 2),
+        target_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
+        provider_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
+    )
+    frontier = SimpleNamespace(
+        target_batch=batch,
+        request_ids=(10, 20),
+        root_tokens=(100, 200),
+        root_positions=(5, 8),
+    )
+    claims = ResourceClaimSet(claim_id=plan.operation_id)
+
+    with pytest.raises(_PhysicalTargetCommitError) as caught:
+        adapter._execute_target_frontier_batch(
+            plan,
+            frontier,
+            claims,
+            cancelled_request_ids=lambda: (),
+        )
+
+    error = caught.value
+    assert error.target_ids == (10, 20)
+    assert isinstance(error.__cause__, RuntimeError)
+    assert "injected failure after first target write" in str(error.__cause__)
+    assert writes == [5]
+    assert targets[10].position == 6
+
+    assert adapter.recover_cycle_failure(plan, error) is rebuild_succeeds
+    assert rebuilds == [plan]
+    for row in rows.values():
+        assert "precommit_failure_ar_fallback" not in row.mtp2_failure_reasons
+    if rebuild_succeeds:
+        assert all(row.mtp2_recoverable_failures == 1 for row in rows.values())
+        assert all(
+            "postcommit_target_rebuild_ar_fallback" in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+    else:
+        assert error.retire_ids == (10, 20)
+        assert all(row.mtp2_recoverable_failures == 0 for row in rows.values())
+        assert all(
+            "postcommit_rebuild_failed" in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+        assert adapter.containment_evidence(plan, error) == ("partial", (10, 20))
+
+
+_RECOVERY_PAGE_TOKENS = 256
+
+
+class _RecoveryPageSpySession:
+    """Session spy that records which pool pages a prefill/replay writes."""
+
+    def __init__(self, slot_id: int, *, next_token: int) -> None:
+        self.slot_id = int(slot_id)
+        self.next_token = int(next_token)
+        self.position = 0
+        self.device_kv_allocation = None
+        self.allocation = None
+        self.pool = None
+        self.row = None
+        self.writes: list[tuple[int, int, int, int]] = []
+        self.prefill_calls: list[tuple[tuple[int, ...], int, int]] = []
+        self.reset_calls = 0
+
+    def bind_device_kv_allocation(self, pool, allocation) -> None:
+        self.pool = pool
+        self.allocation = allocation
+        self.device_kv_allocation = allocation
+
+    def unbind_device_kv_allocation(self):
+        allocation = self.device_kv_allocation
+        self.device_kv_allocation = None
+        self.allocation = None
+        self.pool = None
+        return allocation
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.position = 0
+
+    def invalidate_device_kv_graphs(self):
+        return 0
+
+    def restore_replay_prefix(self, snapshot):
+        assert self.position == 0
+        assert self.device_kv_allocation.block_ids[:1] == snapshot.block_ids
+        self.position = snapshot.position
+
+    def _current_allocation(self):
+        allocation = self.device_kv_allocation
+        if allocation is None:
+            allocation = self.allocation
+        if allocation is None and self.row is not None:
+            allocation = getattr(self.row, "kv_allocation", None)
+        return allocation
+
+    def _record_writes(self, tokens: tuple[int, ...]) -> None:
+        allocation = self._current_allocation()
+        start = int(self.position)
+        end = start + len(tokens)
+        if allocation is not None and end > start:
+            block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
+            first_page = start // _RECOVERY_PAGE_TOKENS
+            last_page = (end - 1) // _RECOVERY_PAGE_TOKENS
+            for page in range(first_page, last_page + 1):
+                if page < len(block_ids):
+                    page_start = max(start, page * _RECOVERY_PAGE_TOKENS)
+                    page_end = min(end, (page + 1) * _RECOVERY_PAGE_TOKENS)
+                    self.writes.append(
+                        (self.slot_id, block_ids[page], page_start, page_end)
+                    )
+        self.position = end
+
+    def prefill(self, tokens, *, return_logits=False):
+        del return_logits
+        token_tuple = tuple(int(token) for token in tokens)
+        self.prefill_calls.append(
+            (token_tuple, int(self.position), int(self.position) + len(token_tuple))
+        )
+        self._record_writes(token_tuple)
+        return SimpleNamespace(token_id=self.next_token)
+
+    def prefill_batch_native(self, prompts, *, sessions, **kwargs):
+        del kwargs
+        results = []
+        for prompt, session in zip(prompts, sessions, strict=True):
+            token_tuple = tuple(int(token) for token in prompt)
+            session.prefill_calls.append(
+                (
+                    token_tuple,
+                    int(session.position),
+                    int(session.position) + len(token_tuple),
+                )
+            )
+            session._record_writes(token_tuple)
+            results.append(SimpleNamespace(token_id=session.next_token))
+        return tuple(results)
+
+
+def _make_recovery_pool() -> DeviceChunkedKVPool:
+    return DeviceChunkedKVPool(
+        page_bytes=4096,
+        initial_pages=4,
+        low_water_pages=4,
+        high_water_pages=8,
+        chunk_pages=4,
+        idle_grace_seconds=0.0,
+        allocate_chunk=lambda start, pages: {
+            "ptr": 0x20000000 + int(start) * 4096,
+            "pages": int(pages),
+        },
+        free_chunk=lambda backing: None,
+        page_pointer=lambda backing, local_page: (
+            int(backing["ptr"]) + int(local_page) * 4096
+        ),
+    )
+
+
+def _recovery_runner_and_adapter(rows):
+    runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._rows = rows
+    runner._kv_pool = rows[10].lease.session.pool
+    runner._prefix_state_snapshots = {}
+    runner._flush_rows = lambda selected: None
+    runner._packed_execution_owner = lambda session: session
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner = runner
+    return runner, adapter
+
+
+def _recovery_row(
+    request_id: int,
+    *,
+    prompt_ids: tuple[int, ...],
+    generated_ids: list[int],
+    prev_token: int,
+    seq_position: int,
+    session: _RecoveryPageSpySession,
+    allocation,
+    prefix_reused_tokens: int = 0,
+) -> SimpleNamespace:
+    row = SimpleNamespace(
+        request_id=int(request_id),
+        native_sampled=False,
+        prompt_ids=prompt_ids,
+        slot=SimpleNamespace(
+            generated_ids=list(generated_ids),
+            prev_token=int(prev_token),
+            seq_position=int(seq_position),
+        ),
+        lease=SimpleNamespace(session=session),
+        kv_allocation=allocation,
+        prefix_reused_tokens=int(prefix_reused_tokens),
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
+    )
+    session.row = row
+    return row
+
+
+@pytest.mark.parametrize("boundary", ["exact", "missing", "mismatched", "closed", "refused"])
+def test_physical_commit_recovery_does_not_replay_into_shared_prefix_pages(boundary) -> None:
+    """Physical recovery must not replay full history into a shared page.
+
+    Row 10 is the original owner of the shared prefix page. Row 20 borrows that
+    page, and the pool also retains it, so the page is held by a live peer
+    borrower and a retained cache reference. Recovery may rebuild or refuse,
+    but it must not write the shared page.
+    """
+    prefix = tuple(range(1, _RECOVERY_PAGE_TOKENS + 1))
+    pool = _make_recovery_pool()
+    sessions: tuple[_RecoveryPageSpySession, ...] = ()
+    retained_blocks: list[tuple[int, ...]] = []
+    try:
+        owner_allocation = pool.allocate(10, 2)
+        peer_allocation = pool.admit_with_shared_prefix(
+            20,
+            owner_allocation.block_ids[:1],
+            suffix_pages=1,
+        )
+        shared_page = int(owner_allocation.block_ids[0])
+        assert peer_allocation.reused_block_ids == (shared_page,)
+        assert peer_allocation.allocated_block_ids == (2,)
+        assert pool.refcount(shared_page) == 2
+        pool.retain_blocks((shared_page,))
+        retained_blocks.append((shared_page,))
+        assert pool.refcount(shared_page) == 3
+
+        sessions = (
+            _RecoveryPageSpySession(10, next_token=102),
+            _RecoveryPageSpySession(20, next_token=202),
+        )
+        sessions[0].bind_device_kv_allocation(pool, owner_allocation)
+        sessions[1].bind_device_kv_allocation(pool, peer_allocation)
+        rows = {
+            10: _recovery_row(
+                10,
+                prompt_ids=prefix,
+                generated_ids=[101, 102],
+                prev_token=102,
+                seq_position=257,
+                session=sessions[0],
+                allocation=owner_allocation,
+            ),
+            20: _recovery_row(
+                20,
+                prompt_ids=(*prefix, 901),
+                generated_ids=[201, 202],
+                prev_token=202,
+                seq_position=258,
+                session=sessions[1],
+                allocation=peer_allocation,
+                prefix_reused_tokens=_RECOVERY_PAGE_TOKENS,
+            ),
+        }
+        shared_blocks = {
+            block_id
+            for block_id in {*owner_allocation.block_ids, *peer_allocation.block_ids}
+            if pool.refcount(block_id) > 1
+        }
+        assert shared_blocks == {shared_page}
+
+        runner, adapter = _recovery_runner_and_adapter(rows)
+        if boundary != "missing":
+            snapshot = SimpleNamespace(
+                closed=boundary == "closed", position=256,
+                block_ids=(99,) if boundary == "mismatched" else (shared_page,),
+            )
+            runner._prefix_state_snapshots[prefix] = SimpleNamespace(snapshot=snapshot)
+        plan = SimpleNamespace(speculative_request_ids=(10, 20))
+        error = _PhysicalTargetCommitError("selected target state may be committed")
+        error.target_ids = plan.speculative_request_ids
+        if boundary == "refused":
+            def refuse(*args, **kwargs):
+                raise NotImplementedError("packed suffix unavailable")
+
+            sessions[0].prefill_batch_native = refuse
+        recovered = adapter.recover_cycle_failure(plan, error)
+
+        writes = [*sessions[0].writes, *sessions[1].writes]
+        shared_writes = [write for write in writes if write[1] in shared_blocks]
+        assert shared_writes == [], (
+            "physical commit recovery replayed into shared prefix pages: "
+            f"{shared_writes}"
+        )
+        assert pool.refcount(shared_page) == 3
+        assert recovered is (boundary == "exact")
+        assert all(row.mtp2_failure_reasons for row in rows.values())
+        if not recovered:
+            assert all(session.reset_calls == int(boundary == "refused") for session in sessions)
+            assert adapter.containment_evidence(plan, error) == ("partial", (10, 20))
+            runner._resolved_mtp2_adapter = lambda: adapter
+            runner._execution_speculative_plan = plan
+            runner._shared_runner = SimpleNamespace()
+            claim = dict(phase="speculative_cycle", request_ids=(10, 20, 30), work_kind="verify_chain")
+            assert runner.contain_execution_failure(error, **claim) is None
+            syncs = []
+            runtime = SimpleNamespace(device_synchronize=lambda: syncs.append(True))
+            for session in sessions:
+                session.runtime = runtime
+            failure = runner.contain_execution_failure(error, **claim)
+            assert failure.request_ids == (10, 20) and failure.mutation == "partial"
+            assert syncs == [True]
+        else:
+            assert writes == [(10, 1, 256, 257), (20, 2, 256, 258)]
+            assert all(
+                int(row.lease.session.position) == int(row.slot.seq_position)
+                for row in rows.values()
+            )
+    finally:
+        for session in sessions:
+            if session.device_kv_allocation is not None:
+                session.unbind_device_kv_allocation()
+        for block_ids in retained_blocks:
+            pool.release_blocks(block_ids)
+        for request_id in tuple(pool.allocations):
+            pool.release(request_id)
+        pool.close()
+
+
+def test_physical_commit_recovery_private_control_rebuilds_owned_pages() -> None:
+    """The same physical recovery path recovers when every page is private."""
+    prefix = tuple(range(1, _RECOVERY_PAGE_TOKENS + 1))
+    pool = _make_recovery_pool()
+    sessions: tuple[_RecoveryPageSpySession, ...] = ()
+    try:
+        owner_allocation = pool.allocate(10, 2)
+        peer_allocation = pool.allocate(20, 2)
+        assert set(owner_allocation.block_ids).isdisjoint(peer_allocation.block_ids)
+
+        sessions = (
+            _RecoveryPageSpySession(10, next_token=102),
+            _RecoveryPageSpySession(20, next_token=202),
+        )
+        sessions[0].bind_device_kv_allocation(pool, owner_allocation)
+        sessions[1].bind_device_kv_allocation(pool, peer_allocation)
+        rows = {
+            10: _recovery_row(
+                10,
+                prompt_ids=prefix,
+                generated_ids=[101, 102],
+                prev_token=102,
+                seq_position=257,
+                session=sessions[0],
+                allocation=owner_allocation,
+            ),
+            20: _recovery_row(
+                20,
+                prompt_ids=(*prefix, 901),
+                generated_ids=[201, 202],
+                prev_token=202,
+                seq_position=258,
+                session=sessions[1],
+                allocation=peer_allocation,
+            ),
+        }
+
+        _runner, adapter = _recovery_runner_and_adapter(rows)
+        plan = SimpleNamespace(speculative_request_ids=(10, 20))
+        assert adapter.recover_cycle_failure(
+            plan,
+            _PhysicalTargetCommitError("selected target state may be committed"),
+        ) is True
+        assert all(row.mtp2_recoverable_failures == 1 for row in rows.values())
+        assert all(
+            "_PhysicalTargetCommitError:selected target state may be committed"
+            in row.mtp2_failure_reasons
+            for row in rows.values()
+        )
+        assert all(
+            int(row.lease.session.position) == int(row.slot.seq_position)
+            for row in rows.values()
+        )
+        writes = [*sessions[0].writes, *sessions[1].writes]
+        assert writes, "private control recovery should rebuild its owned pages"
+        allocations_by_slot = {10: owner_allocation, 20: peer_allocation}
+        assert all(
+            block_id in set(allocations_by_slot[slot].block_ids)
+            for slot, block_id, _start, _end in writes
+        )
+    finally:
+        for session in sessions:
+            if session.device_kv_allocation is not None:
+                session.unbind_device_kv_allocation()
+        for request_id in tuple(pool.allocations):
+            pool.release(request_id)
+        pool.close()
 
 
 @pytest.mark.parametrize(

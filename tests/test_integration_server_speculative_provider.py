@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -667,3 +668,46 @@ def test_effective_int8_resident_kv_rejects_generic_speculation_with_valid_scale
     assert speculative["compatibility_guard"] == "raw_greedy_bf16_c1"
     assert fake.prepare_calls == 0
     assert fake.speculative_calls == []
+
+
+def test_startup_warms_the_configured_provider() -> None:
+    fake = _SpeculativeFakeLLM()
+    fake.generate = lambda prompts, sampling: ["warm" for _ in prompts]
+    config = _config(eager_load=True, startup_chat_smoke=True)
+    with TestClient(create_app(config, llm=fake)) as client:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            checks = client.get("/ready").json()["startup"]["checks"]
+            if checks["mtp_smoke"]["status"] != "pending" and checks["chat_smoke"]["status"] != "pending":
+                break
+            time.sleep(0.01)
+    assert checks["mtp_smoke"]["status"] == "passed"
+    assert checks["mtp_smoke"]["route"] == "speculative"
+    ((_, sampling),) = fake.speculative_calls
+    assert sampling.max_tokens == 8
+    assert not sampling.thinking_close_token_ids
+
+
+class _ProcessedFakeLLM(_SpeculativeFakeLLM):
+    @property
+    def speculative_capabilities(self) -> dict[str, Any]:
+        return {
+            **super().speculative_capabilities,
+            "processed_target_verification": True,
+            "supported_sampling_fields": ["temperature", "top_p", "seed", "logprobs"],
+        }
+
+
+def test_processed_provider_accepts_only_its_declared_sampling_controls() -> None:
+    fake = _ProcessedFakeLLM()
+    client = TestClient(create_app(_config(), llm=fake))
+    body = {"model": "fake-model", "prompt": "two", "max_tokens": 2, "speculative": True}
+
+    sampled = client.post("/v1/completions", json={**body, "temperature": 0.7, "top_p": 0.9, "seed": 3})
+    refused = client.post("/v1/completions", json={**body, "presence_penalty": 0.5})
+
+    assert sampled.status_code == 200
+    ((_, sampling),) = fake.speculative_calls
+    assert (sampling.temperature, sampling.top_p, sampling.seed) == (0.7, 0.9, 3)
+    assert refused.status_code == 400
+    assert refused.json()["error"]["hipengine"]["speculative"]["blockers"] == ["presence_penalty"]

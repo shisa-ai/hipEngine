@@ -191,7 +191,7 @@ def test_server_stream_uses_bounded_bridge_and_finalizes_on_disconnect(many, mon
     from types import SimpleNamespace
     from hipengine.generation import GenerationStreamChunk
     from hipengine import SamplingParams
-    from hipengine.server import api
+    from hipengine.server import engine_calls
 
     async def check():
         release = threading.Event()
@@ -205,12 +205,12 @@ def test_server_stream_uses_bounded_bridge_and_finalizes_on_disconnect(many, mon
             finally:
                 closed.set()
 
-        monkeypatch.setattr(api, "_STREAM_BRIDGE_POOL", StreamBridgePool(max_workers=1, buffer_size=1))
+        monkeypatch.setattr(engine_calls, "_STREAM_BRIDGE_POOL", StreamBridgePool(max_workers=1, buffer_size=1))
         if many:
-            monkeypatch.setattr(api, "_engine_stream_many_callable", lambda _: source)
-            stream = api._stream_engine_many(object(), ("a", "b"), SamplingParams())
+            monkeypatch.setattr(engine_calls, "_engine_stream_many_callable", lambda _: source)
+            stream = engine_calls._stream_engine_many(object(), ("a", "b"), SamplingParams())
         else:
-            stream = api._stream_engine_text(SimpleNamespace(stream_detailed=source), "a", SamplingParams())
+            stream = engine_calls._stream_engine_text(SimpleNamespace(stream_detailed=source), "a", SamplingParams())
         try:
             assert (await asyncio.wait_for(anext(stream), 1)).text == "ready"
         finally:

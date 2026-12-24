@@ -40,6 +40,7 @@ from hipengine.runtime.qwen35_gguf_runner import (
     _GGUFResumablePrefillState,
     _plan_packed_ar_prefill_chunks,
 )
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 from tests.test_unit_qwen35_gguf_prefill_scratch_liveness import (
     _fake_dense_qwen36_runner,
@@ -299,7 +300,7 @@ def _resumable_owner(
             rows=int(rows),
             for_chunk=lambda *a, **k: SimpleNamespace(retained_key_cache=None),
         ),
-        _packed_decode_state_dirty=False,
+        _packed_slots=PackedSlots(),
         use_wmma_prefill=False,
         use_gemv_decode=False,
         _release_int8_prefill_oracle_buffers=lambda: None,

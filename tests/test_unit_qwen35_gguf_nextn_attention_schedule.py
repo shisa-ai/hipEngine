@@ -80,6 +80,8 @@ def test_capture_uses_each_depth_cap_and_restores_host_metadata(monkeypatch):
     obj._proposal_target_hidden = DeviceBuffer(400, 16)
     obj._proposal_results = DeviceBuffer(500, 56)
     obj._proposal_history_hidden = DeviceBuffer(600, 112)
+    obj._proposal_tile_maxima = DeviceBuffer(900, 7 * 16)
+    obj._lm_head_top1_block_values = DeviceBuffer(1100, 16)
     obj._token_buf = DeviceBuffer(700, 8)
     obj._proposal_graph_runtime_library = object()
     events = iter((4, 5))

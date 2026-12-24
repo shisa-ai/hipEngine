@@ -11,7 +11,7 @@ import numpy as np
 from hipengine.core.build import build_hip, plan_hip_build
 from hipengine.core.build import BuildArtifact
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kvcache.spans import KVLiveSpans
 
 _SOURCE = Path(__file__).with_name("surya_ops.hip")
@@ -469,4 +469,5 @@ def _fn(library: ctypes.CDLL, symbol: str, argtypes: list) -> ctypes._FuncPtr:
 
 def _check(err: int, runtime: HipRuntime, what: str) -> None:
     if err != 0:
-        raise RuntimeError(f"{what} failed: {err} ({runtime.last_error_message() if hasattr(runtime, 'last_error_message') else 'see hipGetLastError'})")
+        detail = runtime.error_string(err) if hasattr(runtime, "error_string") else "see hipGetLastError"
+        raise HipError(err, f"{what} failed: {detail}")

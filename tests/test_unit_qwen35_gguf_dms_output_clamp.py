@@ -76,7 +76,7 @@ def test_engine_loop_asks_for_a_per_prompt_limit_when_offered() -> None:
 
 
 def test_banner_announces_the_clamp() -> None:
-    from hipengine.server.api import _dms_output_limit_text
+    from hipengine.server.startup import _dms_output_limit_text
 
     generator = _generator()
     text = _dms_output_limit_text(SimpleNamespace(dms_output_token_cap=generator.dms_output_token_cap), 229_376)

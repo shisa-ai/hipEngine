@@ -30,6 +30,7 @@ def test_chunk_scope_uses_runner_choice_and_restores(monkeypatch, published, sta
     owner = SimpleNamespace(
         raw_prefill_policy=module.RawPrefillPolicy(32, raw_variant),
         q8_wave_scale_prefill=published, max_sequence_length=4096,
+        config=SimpleNamespace(layer_types=()),
         prefill_chunk_size=1024, position=0, reset=lambda: None,
         _prefill_chunk=chunk, _q8_mmq_prefill_context=nullcontext,
         _wide_f16_activation_context=nullcontext,

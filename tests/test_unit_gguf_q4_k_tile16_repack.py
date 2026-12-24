@@ -15,6 +15,7 @@ from hipengine.quant.gguf_q4_k import (
     GGUF_Q4_K_TILE16_QMICRO_META_OFFSET,
     GGUF_Q4_K_TILE16_QMICRO_Q_OFFSET,
     interleave_gguf_q4_k_tile16_dual,
+    quantize_gguf_q4_k,
     repack_gguf_q4_k_pack8,
     repack_gguf_q4_k_tile16,
     repack_gguf_q4_k_tile16_lite,
@@ -312,3 +313,28 @@ def test_q4_k_pack8_repack_matches_scalar_reference_across_row_chunk() -> None:
     np.testing.assert_array_equal(packed.qweight.view(np.uint8), expected_qweight.view(np.uint8))
     np.testing.assert_array_equal(packed.scales.view(np.uint8), expected_scales.view(np.uint8))
     np.testing.assert_array_equal(packed.mins.view(np.uint8), expected_mins.view(np.uint8))
+
+
+@pytest.mark.parametrize("offset", [0.0, 0.3, -0.3])
+def test_quantize_q4_k_reconstructs_the_weight(offset):
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    rng = np.random.default_rng(5)
+    weight = (rng.standard_normal((300, 512)) * 0.02 + offset * 0.02).astype(np.float32)
+    raw = quantize_gguf_q4_k(weight)
+    assert raw.shape == (300, 2 * GGUF_Q4_K_BLOCK_BYTES) and raw.dtype == np.uint8
+    decoded = dequantize_gguf_data(raw, GGMLQuantizationType.Q4_K)
+    error = np.sqrt(np.mean((decoded - weight) ** 2) / np.mean(weight ** 2))
+    assert error < 0.09
+    assert repack_gguf_q4_k_tile16(raw[None, :288]).tiles.shape[1] == 18
+
+
+def test_quantize_q4_k_handles_flat_blocks_and_rejects_bad_shapes():
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    weight = np.zeros((3, 256), dtype=np.float32)
+    weight[1], weight[2] = 0.5, -0.5
+    decoded = dequantize_gguf_data(quantize_gguf_q4_k(weight), GGMLQuantizationType.Q4_K)
+    np.testing.assert_allclose(decoded, weight, atol=2e-3)
+    with pytest.raises(ValueError, match="Q4_K needs"):
+        quantize_gguf_q4_k(np.zeros((2, 128), dtype=np.float32))

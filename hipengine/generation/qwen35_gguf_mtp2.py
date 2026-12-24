@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import os
 import sys
@@ -50,6 +51,17 @@ from hipengine.generation.sampling import (
     constraint_skips_token_text,
     logprobs_requested,
     speculative_sampling_mode,
+)
+from hipengine.generation.speculative_failure import (
+    CycleFailure,
+    SharedPrefixReplayUnavailable,
+    TargetReplayOwnershipError,
+    _PhysicalTargetCommitError,
+    assess_cycle_failure,
+    error_chain,
+    has_device_fault,
+    physical_commit_failure,
+    record_failure_reason,
 )
 from hipengine.speculative.accounting import (
     PRIMING_SOURCE_ABSENT,
@@ -146,6 +158,13 @@ from hipengine.speculative.transaction import (
 # Preserve the incumbent C4 allocation floor. Wider production owners round
 # their real K+1 frontier up to the backend's admitted row multiple.
 _PHYSICAL_ACCEPT_MIN_ROWS = 24
+
+
+# A lone greedy request whose planned drafts look right drafts this many more.
+CONFIDENT_EXTRA_DRAFTS = 2
+# Lowest probability of the whole planned chain that earns them. The estimate runs
+# high (see ``read_proposal_confidence``); measured in ``mtp-confident-extension``.
+CONFIDENT_CHAIN_PROBABILITY = 0.6
 
 
 def sampled_route_qualified_for(generator: Any) -> bool:
@@ -330,6 +349,10 @@ class _MTP2RequestState:
     proposal_device: Qwen35GGUFNextNDeviceProposal | None = None
     proposal_device_batch: Qwen35GGUFNextNBatchDeviceProposal | None = None
     sampled_accept_plan: "_DeviceSampledAcceptPlan | None" = None
+    # Host sampled-accept draws run on a private clone so the row's live
+    # sampler stream advances only when the target commits. The clone stays
+    # here until adoption and is dropped on rollback, cancel, or failure.
+    pending_sampling_accept: Any | None = None
     device_chain_prepare_error: str | None = None
 
 
@@ -397,10 +420,6 @@ class _C1ShadowAdapterState:
     resource_bundle: Mapping[str, Any]
 
 
-class _PhysicalTargetCommitError(RuntimeError):
-    """Target state may be committed; AR fallback requires canonical rebuild."""
-
-
 def _row_eos_token_id(row: Any, tokenizer: Any = None) -> int | None:
     for source in (getattr(row, "sampling_request", None), row.request, tokenizer):
         eos = getattr(source, "eos_token_id", None)
@@ -418,6 +437,8 @@ def _commit_eager_cycle_row(
     plan_reason: Any | None,
     target_position: int,
     eos_token_id: int | None = None,
+    tokenizer: Any | None = None,
+    host_draw_counts: Sequence[int] | None = None,
 ) -> bool:
     """Commit one eager cycle's visible tokens and attribute their execution mode.
 
@@ -433,8 +454,16 @@ def _commit_eager_cycle_row(
     committed_position = len(row.slot.generated_ids)
     sampling_state = getattr(row, "sampling_state", None)
     if sampling_state is not None:
-        for token in tokens:
-            sampling_state.observe(token)
+        observer = None
+        if sampling_state.has_token_text_constraint:
+            _, observer = _packed_constraint_callbacks(row, tokenizer)
+        observe_published_tokens(
+            sampling_state, tokens, forced_positions=None, observe_text=observer,
+        )
+        if host_draw_counts is not None:
+            # A finish rule may have shortened the verified prefix.
+            for _ in range(host_draw_counts[len(tokens) - 1]):
+                sampling_state.random_unit()
     row.slot.generated_ids.extend(tokens)
     row.slot.prev_token = int(tokens[-1])
     row.slot.seq_position = int(target_position)
@@ -774,9 +803,9 @@ def _constraint_text_observer(
     once, so each row has to see the text of the tokens before it, exactly as one
     autoregressive step per token would.
 
-    ``depth`` is the number of tokens published before the row's own token, so
-    ``remaining_decode - depth - 1`` is the same budget the autoregressive route
-    compares the closing suffix against. Returns ``None`` when no tokenizer is
+    Draft walks report the child's one-based depth, while publication reports
+    the token's zero-based index. Both need the budget after this token.
+    Returns ``None`` when no tokenizer is
     available, which leaves the walk a pure token walk.
     """
 
@@ -788,14 +817,30 @@ def _constraint_text_observer(
             # The autoregressive route observes no text for an EOS token under a
             # constraint. The rule is shared so the two routes cannot drift.
             return
+        consumed = int(depth) if drafted else int(depth) + 1
         state.observe_selected_token_text(
             token_text_for_id(int(token_id)),
-            remaining_tokens=max(0, int(remaining_decode) - int(depth) - 1),
+            remaining_tokens=max(0, int(remaining_decode) - consumed),
             encode_text=encode_text,
             drafted=bool(drafted),
         )
 
     return observe_text
+
+
+def _packed_constraint_callbacks(row, tokenizer):
+    """Use the same request-local text and remaining budget for verify and commit."""
+    if tokenizer is None:
+        raise RuntimeError("packed text constraints require a tokenizer")
+    params = row.sampling_request
+
+    def decode(token):
+        return tokenizer.decode([int(token)])
+
+    return decode, _constraint_text_observer(
+        params, token_text_for_id=decode, encode_text=tokenizer.encode,
+        remaining_decode=int(params.max_tokens) - len(row.slot.generated_ids),
+    )
 
 
 class Qwen35GGUFMTP2Adapter:
@@ -816,6 +861,13 @@ class Qwen35GGUFMTP2Adapter:
         self.enabled = bool(enabled)
         self.target_verify_mode = str(target_verify_mode)
         self.candidate_budget = int(candidate_budget)
+        # An operator's depth is exact; only the default may grow.
+        self.confident_extra_drafts = (
+            CONFIDENT_EXTRA_DRAFTS
+            if getattr(self.generator, "speculative_candidate_budget_is_default", False)
+            and self.candidate_budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH
+            else 0
+        )
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"
@@ -939,6 +991,12 @@ class Qwen35GGUFMTP2Adapter:
         self._cycle_repair_hidden: Tensor | None = None
         self._cycle_workspace_shape: tuple[int, int] | None = None
         validate_staged_target_adapter(self)
+
+    @property
+    def max_singleton_drafts(self) -> int:
+        """Most drafts one cycle of a lone request may verify."""
+
+        return self.candidate_budget + int(getattr(self, "confident_extra_drafts", 0))
 
     def _physical_request_capacity(self) -> int:
         """Return the widest physical group this owner may form."""
@@ -1867,14 +1925,14 @@ class Qwen35GGUFMTP2Adapter:
                 verifier = (
                     Qwen35GGUFTransactionalVerifier(
                         target,
-                        max_candidate_budget=self.candidate_budget,
+                        max_candidate_budget=self.max_singleton_drafts,
                         quant=self.quant,
                         target_verify_mode=_target_verify_mode_for_context(
                             self.target_verify_mode,
                             backend=self.generator.backend,
                             target=target,
                             end_position=(
-                                len(row.prompt_ids) + self.candidate_budget + 1
+                                len(row.prompt_ids) + self.max_singleton_drafts + 1
                             ),
                         ),
                         capture_prefill_gdn=True,
@@ -2821,7 +2879,15 @@ class Qwen35GGUFMTP2Adapter:
         )
         profile = str(getattr(self.generator, "execution_profile", None) or "legacy_exact")
         max_requests = physical_max_requests
-        max_frontier_rows = max_requests * (max_candidate_count + 1)
+        max_adaptive = max_candidate_count
+        if (
+            len(semantics) == 1
+            and max_candidate_count == self.candidate_budget
+            and not self._sampled_route_request(semantics[0].request_id)
+        ):
+            # A request bounded below the default depth keeps its bound.
+            max_adaptive = self.max_singleton_drafts
+        max_frontier_rows = max(max_requests * (max_candidate_count + 1), max_adaptive + 1)
         group_width = len(semantics)
         listed_proposal_widths = [
             width
@@ -2876,6 +2942,7 @@ class Qwen35GGUFMTP2Adapter:
             ),
             max_requests=max_requests,
             max_candidates_per_request=max_candidate_count,
+            max_adaptive_candidates=max_adaptive,
             max_frontier_rows=max_frontier_rows,
             proposal_widths=proposal_widths,
             target_row_buckets=tuple(range(2, max_frontier_rows + 1)),
@@ -3279,9 +3346,10 @@ class Qwen35GGUFMTP2Adapter:
         self,
         plan: SpecRequestPlan,
     ) -> Mapping[str, ResourceClaimSet]:
-        rows = int(plan.logical_frontier_rows)
-        candidates = int(sum(plan.candidate_counts))
+        # Reserve for the deepest chain admitted, not only the planned one.
+        candidates = int(sum(plan.max_candidate_counts))
         requests = len(plan.request_ids)
+        rows = requests + candidates
         return {
             "target": ResourceClaimSet.from_mapping(
                 f"{plan.operation_id}:target",
@@ -3356,14 +3424,14 @@ class Qwen35GGUFMTP2Adapter:
         target = row.lease.session
         state.verifier = Qwen35GGUFTransactionalVerifier(
             target,
-            max_candidate_budget=self.candidate_budget,
+            max_candidate_budget=self.max_singleton_drafts,
             quant=self.quant,
             target_verify_mode=_target_verify_mode_for_context(
                 self.target_verify_mode,
                 backend=self.generator.backend,
                 target=target,
                 end_position=(
-                    int(target.position) + self.candidate_budget + 1
+                    int(target.position) + self.max_singleton_drafts + 1
                 ),
             ),
             capture_prefill_gdn=True,
@@ -3449,6 +3517,7 @@ class Qwen35GGUFMTP2Adapter:
             hidden_size=hidden_size,
         )
         journal: SpeculativeStateJournal | None = None
+        captured_states: list[_MTP2RequestState] = []
         try:
             seeds: list[Tensor] = []
             for index, target in enumerate(targets):
@@ -3489,6 +3558,12 @@ class Qwen35GGUFMTP2Adapter:
                     checkpoints[request_id] = executor.capture_request_checkpoint(
                         request_id
                     )
+                    # Publish the backup on the state before the proposal mutates
+                    # anything. A failed proposal must keep every captured backup
+                    # reachable for rollback and retry.
+                    state.proposal_checkpoint = checkpoints[request_id]
+                    state.proposal_checkpoint_restorable = True
+                    captured_states.append(state)
                     continue
                 checkpoints[request_id] = journal.capture(
                     "provider",
@@ -3502,6 +3577,7 @@ class Qwen35GGUFMTP2Adapter:
                 # failure must not leave the device backup unreachable.
                 state.proposal_checkpoint = checkpoints[request_id]
                 state.proposal_checkpoint_restorable = True
+                captured_states.append(state)
             proposal_started = time.perf_counter()
             device_draft = None
             device_proposal = None
@@ -3543,6 +3619,15 @@ class Qwen35GGUFMTP2Adapter:
                         context,
                         candidate_budget=budgets[0],
                     )
+                    if device_proposal is not None and not sampled_route:
+                        device_proposal = self._extend_confident_proposal(
+                            states[0],
+                            targets[0],
+                            device_proposal,
+                            max_drafts=plan.max_candidate_counts[0],
+                            remaining_decode=remaining_by_id[ids[0]],
+                        )
+                        budgets = (int(device_proposal.budget),)
                 if device_proposal is None:
                     draft = states[0].provider.propose(
                         context,
@@ -3590,10 +3675,11 @@ class Qwen35GGUFMTP2Adapter:
                 # request keeps no half-published proposal staging.
                 self._rollback_state_journal(states[0])
                 raise
-            for request_id, checkpoint in locals().get("checkpoints", {}).items():
-                state = self._states[request_id]
-                state.provider.executor.restore_request_checkpoint(checkpoint)
-                state.provider.executor.release_request_checkpoint(checkpoint)
+            # The packed route has no adapter-level journal, so restore every
+            # captured provider backup explicitly. A failed restore keeps that
+            # state's backup published and restorable for a later retry while
+            # the remaining requests are still restored.
+            self._restore_provider_checkpoints(captured_states)
             raise
         if device_draft is None and device_proposal is None:
             assert draft is not None
@@ -3692,6 +3778,45 @@ class Qwen35GGUFMTP2Adapter:
             mode=draft_mode,
             provider_metadata=draft_metadata,
         )
+
+    def _extend_confident_proposal(
+        self,
+        state: _MTP2RequestState,
+        target: Any,
+        proposal: Any,
+        *,
+        max_drafts: int,
+        remaining_decode: int,
+    ) -> Any:
+        """Draft further when the planned drafts are likely to be accepted.
+
+        A row costs the verifier little next to the pass itself, so a promising
+        chain is worth lengthening. The longer target graph is captured once per
+        session; without it, or without room, the planned proposal stands.
+        """
+
+        extra = int(getattr(self, "confident_extra_drafts", 0))
+        budget = int(proposal.budget) + extra
+        # The planner admits the longer chain, or not: it knows the room left.
+        if not extra or budget > int(max_drafts):
+            return proposal
+        verifier = state.verifier
+        if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
+            if verifier.last_device_proposal_fallback_reason != "target_graph_not_cached":
+                return proposal
+            target.prepare_native_spec_target_graph(
+                (int(proposal.root_token), *((0,) * budget)),
+                request_id=state.request_id,
+                capture_prefill_gdn=True,
+            )
+            if not verifier.device_proposal_ready(budget, remaining_decode=remaining_decode):
+                return proposal
+        executor = state.provider.executor
+        last_token, probability = executor.read_proposal_confidence(proposal)
+        if probability < CONFIDENT_CHAIN_PROBABILITY:
+            return proposal
+        return executor.extend_device_proposal(
+            proposal, last_token=last_token, extra=extra) or proposal
 
     def execute_target_frontier(
         self,
@@ -3864,7 +3989,10 @@ class Qwen35GGUFMTP2Adapter:
                 ),
                 allow_graph=(
                     (not sampled_route or sampled_device_plan is not None)
-                    and int(batch.candidate_count) == int(self.candidate_budget)
+                    and (
+                        device_proposal is not None
+                        or int(batch.candidate_count) == int(self.candidate_budget)
+                    )
                 ),
             )
             target_finished_ns = time.perf_counter_ns()
@@ -4006,6 +4134,7 @@ class Qwen35GGUFMTP2Adapter:
                 row.mtp2_device_accept_calls += 1
             state.verifier.finish(prepared)
             cycle_profile_finished_ns = time.perf_counter_ns()
+            self._adopt_sampling_accept_state(row, state)
             # The target published its commit. Drop this cycle's undo before any
             # post-commit work can fail: a later exception must never roll back
             # state the scheduler is about to be told is committed.
@@ -4100,6 +4229,11 @@ class Qwen35GGUFMTP2Adapter:
                 if bool(getattr(row, "native_sampler", False)):
                     row.full_vocab_logits_d2h = sampled_logit_readback_bytes > 0
                     row.logits_d2h_bytes = sampled_logit_readback_bytes
+            # From here the row is ahead of the scheduler. A later failure must
+            # retire it: AR fallback would drop these tokens from the stream.
+            note_commit = getattr(self.owner, "note_execution_commit", None)
+            if callable(note_commit):
+                note_commit(rid)
             slot.generated_ids.extend(output_ids)
             slot.prev_token = int(output_ids[-1])
             slot.seq_position = int(target.position)
@@ -4187,7 +4321,8 @@ class Qwen35GGUFMTP2Adapter:
         The verifier produced one logits row per verified prefix; each row is
         processed against its own drafted history and coupled against the
         drafted chain with ``min(1, p/q)`` plus residual resampling, drawing from
-        the row's live sampler stream.
+        a private clone of the row's sampler stream. The live stream advances
+        only when the cycle commits.
 
         The second element is per-row logprob metadata for the rows the native
         sampler selected from, or ``None`` when the request asked for no logprobs
@@ -4295,12 +4430,16 @@ class Qwen35GGUFMTP2Adapter:
                 else None
             )
             return TargetAcceptSummary.from_accept_result(batch, accepted), row_metadata, None
+        # Draw from a private clone so cancellation, rollback or a failure
+        # before commit leaves the live sampler stream and draw count
+        # untouched. The clone is adopted only after the target commits.
+        accept_state = sampling_state.clone()
         summary = sampled_accept_summary(
             batch,
             prepared.target_logits,
-            {int(batch.request_ids[0]): sampling_state},
+            {int(batch.request_ids[0]): accept_state},
             params_for=lambda request_id: params,
-            draws=sampling_state.random_unit,
+            draws=accept_state.random_unit,
             token_text_for_id=token_text_for_id,
             transaction_id=int(transaction_id),
             remaining_decode=(int(remaining_decode),),
@@ -4308,11 +4447,16 @@ class Qwen35GGUFMTP2Adapter:
         )
         forced_ids = row_forced_token_ids(
             batch,
-            {int(batch.request_ids[0]): sampling_state},
+            {int(batch.request_ids[0]): accept_state},
             # The same walk the summary's own laws came from: a row's override is
             # what the text walk queued for it.
             observe_text=observe_text,
         )
+        states = getattr(self, "_states", None)
+        if states is not None:
+            state = states.get(int(batch.request_ids[0]))
+            if state is not None:
+                state.pending_sampling_accept = accept_state
         return summary, None, forced_ids
 
     def _cycle_token_logprobs(
@@ -4393,6 +4537,8 @@ class Qwen35GGUFMTP2Adapter:
                         int(t) for t in tokenizer.encode(str(text))
                     ),
                     remaining_decode=int(remaining_decode),
+                    # Scoring reconstructs draft prefixes, including rejected rows.
+                    drafted=True,
                 )
             ),
         )
@@ -5142,8 +5288,8 @@ class Qwen35GGUFMTP2Adapter:
             )
         return cache[key]
 
-    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id):
-        """Replace packed target IDs with request-owned draws before any commit."""
+    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id) -> dict[int, list[int]]:
+        """Select packed IDs and return cumulative host draws per reachable prefix."""
         from hipengine.runtime.native_sampler import _needs_processors
         from hipengine.generation.mtp_sampled_accept import row_prefix_states
         from hipengine.speculative.interfaces import TargetVerifyBatch
@@ -5156,6 +5302,7 @@ class Qwen35GGUFMTP2Adapter:
             raise ValueError("packed sampling request/transaction identities differ")
         vocab = int(owner.runner.vocab_size)
         logits = owner._verify_logits_buf
+        host_draw_counts: dict[int, list[int]] = {}
         for result, row in zip(results, rows, strict=True):
             if not getattr(row, "native_sampled", getattr(row, "native_sampler", False)):
                 continue
@@ -5190,17 +5337,17 @@ class Qwen35GGUFMTP2Adapter:
             tokens = np.empty(result.rows, dtype=np.int64)
             copy_device_to_host(host_array_ptr(tokens), DeviceBuffer(
                 result.input_token_ids.ptr, tokens.nbytes), runtime=owner.runtime)
-            local = TargetVerifyBatch(
-                request_ids=(row.request_id,), tokens=tuple(int(t) for t in tokens),
-                positions=tuple(range(result.start_position, result.start_position + result.rows)),
-                row_to_request=(row.request_id,) * result.rows,
-                parent_rows=(-1, *range(result.rows - 1)), root_rows=(0,),
-                candidate_rows=tuple(range(1, result.rows)),
-                draft_depths=tuple(range(result.rows)), active_mask=(True,) * result.rows,
-            )
-            prefixes = row_prefix_states(local, {row.request_id: state})
             selected = []
             if row.native_sampler:
+                local = TargetVerifyBatch(
+                    request_ids=(row.request_id,), tokens=tuple(int(t) for t in tokens),
+                    positions=tuple(range(result.start_position, result.start_position + result.rows)),
+                    row_to_request=(row.request_id,) * result.rows,
+                    parent_rows=(-1, *range(result.rows - 1)), root_rows=(0,),
+                    candidate_rows=tuple(range(1, result.rows)),
+                    draft_depths=tuple(range(result.rows)), active_mask=(True,) * result.rows,
+                )
+                prefixes = row_prefix_states(local, {row.request_id: state})
                 workspace = owner._native_sampler()
                 for index, prefix in enumerate(prefixes):
                     selected.append(workspace.sample(ptr + index * vocab * 4, params, prefix).token_id)
@@ -5212,10 +5359,26 @@ class Qwen35GGUFMTP2Adapter:
                 host_logits = np.empty((result.rows, vocab), dtype=np.float32)
                 copy_device_to_host(host_array_ptr(host_logits), DeviceBuffer(
                     ptr, host_logits.nbytes), runtime=owner.runtime)
-                for index, prefix in enumerate(prefixes):
-                    for _ in range(index):
-                        prefix.random_unit()
-                    selected.append(select_token(host_logits[index], params, prefix).token_id)
+                decode = observer = None
+                if state.has_token_text_constraint:
+                    decode, observer = _packed_constraint_callbacks(row, self.generator.tokenizer)
+                # Follow the reachable chain on one private sampler. select_token
+                # consumes no draw for forced tokens or deterministic selections.
+                prefix = state.clone()
+                counts = host_draw_counts[row.request_id] = []
+                for index in range(result.rows):
+                    if index and selected[-1] != tokens[index]:
+                        # The chain ends at the first mismatch. Never sample a
+                        # rejected prefix or validate its pending forced tokens.
+                        selected.extend([0] * (result.rows - index))
+                        break
+                    token = select_token(
+                        host_logits[index], params, prefix, token_text_for_id=decode,
+                    ).token_id
+                    selected.append(token)
+                    counts.append(prefix.rng_draw_count - state.rng_draw_count)
+                    if observer is not None:
+                        observer(prefix, token, index)
                 row.full_vocab_logits_d2h = True
                 row.logits_d2h_bytes = host_logits.nbytes
             selected = np.asarray(selected, dtype=np.int32)
@@ -5225,6 +5388,8 @@ class Qwen35GGUFMTP2Adapter:
                 selected.nbytes,
                 runtime=owner.runtime,
             )
+
+        return host_draw_counts
 
     def _execute_target_frontier_batch(
         self,
@@ -5291,8 +5456,7 @@ class Qwen35GGUFMTP2Adapter:
         )
         cancelled = tuple(int(value) for value in cancelled_request_ids())
         if cancelled:
-            for state in states:
-                self._restore_provider_checkpoint(state)
+            self._restore_provider_checkpoints(states)
             return SpecCycleResult(
                 stage=SpecCycleStage.CANCELLED,
                 transaction=replace(
@@ -5456,10 +5620,11 @@ class Qwen35GGUFMTP2Adapter:
             row.mtp2_target_pass_end_ns.append(int(target_finished_ns))
         if len(results) != len(ids):
             raise RuntimeError("physical target verifier returned wrong result count")
+        host_draw_counts = {}
         if any(self._sampled_route_request(rid) for rid in ids):
             if not device_result:
                 raise RuntimeError("sampled physical verification requires resident device results")
-            self._sample_packed_target_rows(
+            host_draw_counts = self._sample_packed_target_rows(
                 owner, results, rows, transaction_id=transaction_id,
             )
         candidate_readback_seconds = 0.0
@@ -5499,8 +5664,7 @@ class Qwen35GGUFMTP2Adapter:
             cancelled = tuple(int(value) for value in cancelled_request_ids())
             if cancelled:
                 targets[0].runtime.device_synchronize()
-                for state in states:
-                    self._restore_provider_checkpoint(state)
+                self._restore_provider_checkpoints(states)
                 return SpecCycleResult(
                     stage=SpecCycleStage.CANCELLED,
                     transaction=replace(
@@ -5588,6 +5752,7 @@ class Qwen35GGUFMTP2Adapter:
                 ):
                     next_position = int(summary_position) + 1
                     target._position = next_position
+                    owner.record_packed_commit(target, next_position)
                     target.scratch.position_host[0] = next_position
                     target.scratch.context_host[0] = next_position + 1
                 accept = AcceptResult(
@@ -5620,10 +5785,12 @@ class Qwen35GGUFMTP2Adapter:
                     time.perf_counter() - provider_update_started
                 )
             except BaseException as error:
-                raise _PhysicalTargetCommitError(
+                failure = _PhysicalTargetCommitError(
                     "physical target selected commit path failed: "
                     f"{type(error).__name__}:{error}"
-                ) from error
+                )
+                failure.target_ids = ids
+                raise failure from error
         else:
             assert batch is not None
             target_top1 = [0] * batch.rows
@@ -5704,8 +5871,7 @@ class Qwen35GGUFMTP2Adapter:
             )
             cancelled = tuple(int(value) for value in cancelled_request_ids())
             if cancelled:
-                for state in states:
-                    self._restore_provider_checkpoint(state)
+                self._restore_provider_checkpoints(states)
                 return SpecCycleResult(
                     stage=SpecCycleStage.CANCELLED,
                     transaction=replace(
@@ -5726,15 +5892,25 @@ class Qwen35GGUFMTP2Adapter:
                     "physical target owner has no batch selected-state commit"
                 )
             commit_started = time.perf_counter()
-            commit_contract = commit_batch(
-                results,
-                targets,
-                accepted_counts=gpu_summary.accepted_counts,
-                accept_buffers=accept_buffers,
-            )
-            commit_seconds = time.perf_counter() - commit_started
-            if int(commit_contract.get("requests", 0)) != len(ids):
-                raise RuntimeError("physical selected-state commit omitted requests")
+            try:
+                commit_contract = commit_batch(
+                    results,
+                    targets,
+                    accepted_counts=gpu_summary.accepted_counts,
+                    accept_buffers=accept_buffers,
+                )
+                commit_seconds = time.perf_counter() - commit_started
+                if int(commit_contract.get("requests", 0)) != len(ids):
+                    raise RuntimeError(
+                        "physical selected-state commit omitted requests"
+                    )
+            except BaseException as error:
+                failure = _PhysicalTargetCommitError(
+                    "physical target selected commit path failed: "
+                    f"{type(error).__name__}:{error}"
+                )
+                failure.target_ids = ids
+                raise failure from error
         cycle_profile_finished_ns = time.perf_counter_ns()
         for row in rows:
             row.mtp2_device_accept_calls += 1
@@ -5767,6 +5943,11 @@ class Qwen35GGUFMTP2Adapter:
                     f"next={next_token} remaining={remaining[index]} "
                     f"summary={gpu_summary!r}"
                 )
+            if callable(note_commit):
+                # Mark before publishing: this row's target is committed, and a
+                # failure after its tokens land cannot fall back to
+                # autoregressive decoding without losing them.
+                note_commit(int(request_id))
             eos_finished = _commit_eager_cycle_row(
                 row,
                 visible=visible,
@@ -5777,15 +5958,9 @@ class Qwen35GGUFMTP2Adapter:
                 plan_reason=plan.reasons[plan.request_ids.index(request_id)],
                 target_position=int(target.position),
                 eos_token_id=_row_eos_token_id(row, getattr(self.generator, "tokenizer", None)),
+                tokenizer=getattr(self.generator, "tokenizer", None),
+                host_draw_counts=host_draw_counts.get(request_id),
             )
-            if self._sampled_route_request(request_id) and not row.native_sampler:
-                for _ in visible:
-                    row.sampling_state.random_unit()
-            if callable(note_commit):
-                # This row's visible tokens and cursor are committed, so a
-                # later failure in this cycle cannot fall back to
-                # autoregressive decoding without losing them.
-                note_commit(int(request_id))
             finish_reasons.append("eos" if eos_finished else None)
             row.mtp2_proposal_ms += float(states[index].last_proposal_seconds) * 1000.0
             row.mtp2_target_ms += float(target_seconds) * 1000.0
@@ -6272,6 +6447,28 @@ class Qwen35GGUFMTP2Adapter:
         state.state_journal = SpeculativeStateJournal()
         return state.state_journal
 
+    @staticmethod
+    def _adopt_sampling_accept_state(row: Any, state: _MTP2RequestState) -> None:
+        """Advance the live sampler stream to the cycle's accepted draws.
+
+        Host sampled acceptance draws from a clone so a cycle that cancels or
+        rolls back cannot advance committed RNG state. Adoption copies the
+        clone's exact generator state and draw count onto the live row state
+        only once the target commit is published.
+        """
+
+        pending = state.pending_sampling_accept
+        if pending is None:
+            return
+        state.pending_sampling_accept = None
+        sampling_state = getattr(row, "sampling_state", None)
+        if sampling_state is None:
+            return
+        sampling_state._rng.bit_generator.state = deepcopy(
+            pending._rng.bit_generator.state
+        )
+        sampling_state.rng_draw_count = pending.rng_draw_count
+
     def _commit_state_journal(self, state: _MTP2RequestState) -> None:
         """Drop this cycle's undo after the target published its commit.
 
@@ -6283,6 +6480,7 @@ class Qwen35GGUFMTP2Adapter:
         """
 
         journal = state.state_journal
+        state.pending_sampling_accept = None
         if journal is None:
             return
         journal.commit()
@@ -6305,6 +6503,7 @@ class Qwen35GGUFMTP2Adapter:
         never re-run a restore that already succeeded.
         """
 
+        state.pending_sampling_accept = None
         journal = state.state_journal
         if journal is None:
             return
@@ -6323,18 +6522,54 @@ class Qwen35GGUFMTP2Adapter:
         the containment path, and the cycle it belongs to either committed --
         where a restore would undo published state -- or rolled back already.
         Only its outstanding release remains, so that is all this does.
+
+        A failed restore leaves both the checkpoint and its restorable flag in
+        place so a retry can reach the only backup; retirement happens only
+        after the restore returns, before the release is attempted.
         """
 
         checkpoint = state.proposal_checkpoint
         if checkpoint is None:
             state.proposal_checkpoint_restorable = False
             return
-        try:
-            if state.proposal_checkpoint_restorable:
+        if state.proposal_checkpoint_restorable:
+            try:
                 state.provider.executor.restore_request_checkpoint(checkpoint)
-        finally:
+            except BaseException:
+                # An unrestored provider backup makes this request unsafe to plan
+                # again. Keep the state registered with its backup and flag so a
+                # later drop or explicit retry can restore it.
+                disabled = getattr(self, "_disabled_requests", None)
+                if disabled is not None:
+                    disabled.add(int(state.request_id))
+                raise
             state.proposal_checkpoint_restorable = False
-            self._release_provider_checkpoint(state)
+        self._release_provider_checkpoint(state)
+
+    def _restore_provider_checkpoints(
+        self, states: Sequence[_MTP2RequestState]
+    ) -> None:
+        """Restore every provider backup, then surface any failures.
+
+        A multi-request rollback must not skip later states when one restore
+        raises: each state's backup is independent, and leaving one unreachable
+        would turn a retryable failure into a lost backup. A single failure
+        keeps its original exception; multiple failures are grouped.
+        """
+
+        failures: list[BaseException] = []
+        for state in states:
+            try:
+                self._restore_provider_checkpoint(state)
+            except BaseException as error:
+                failures.append(error)
+        if not failures:
+            return
+        if len(failures) == 1:
+            raise failures[0]
+        raise BaseExceptionGroup(
+            "GGUF MTP2 provider checkpoint restore failed", failures
+        )
 
     def _release_provider_checkpoint(self, state: _MTP2RequestState) -> None:
         """Release the backup and clear the proposal staging it protected.
@@ -6362,15 +6597,38 @@ class Qwen35GGUFMTP2Adapter:
         error: BaseException,
     ) -> None:
         del candidate_graph, error
+        failures: list[BaseException] = []
         for request_id in plan.speculative_request_ids:
-            state = self._states.get(int(request_id))
+            rid = int(request_id)
+            state = self._states.get(rid)
+            restore_failed = False
             if state is not None and state.state_journal is None:
                 # The packed routes capture no adapter-level target undo, so
                 # their containment still restores the provider directly. A
                 # request holding a journal is restored by ``_drop_request``,
                 # which owns the single rollback attempt for a torn-down cycle.
-                self._restore_provider_checkpoint(state)
-            self._drop_request(int(request_id), disable=True)
+                try:
+                    self._restore_provider_checkpoint(state)
+                except BaseException as failure:
+                    restore_failed = True
+                    failures.append(failure)
+            if restore_failed:
+                # Keep the state registered with its backup and restorable flag
+                # so a retry can reach the failed restore; dropping it would
+                # release the only handle to a live device backup. Disabling it
+                # also keeps planning and AR fallback away from unrestored state.
+                disabled = getattr(self, "_disabled_requests", None)
+                if disabled is not None:
+                    disabled.add(rid)
+                continue
+            try:
+                self._drop_request(rid, disable=True)
+            except BaseException as failure:
+                failures.append(failure)
+        if failures:
+            if len(failures) == 1:
+                raise failures[0]
+            raise BaseExceptionGroup("GGUF MTP2 cycle rollback failed", failures)
 
     def recover_cycle_failure(
         self,
@@ -6393,102 +6651,106 @@ class Qwen35GGUFMTP2Adapter:
         )
         if not rows:
             return False
-        if isinstance(error, _PhysicalTargetCommitError):
+        # Rollback runs first and can fail too. Its error must not hide a commit
+        # that already moved the target: the cursors alone still look canonical.
+        physical = physical_commit_failure(error)
+        if physical is not None:
+            if physical is not error:
+                reason = f"{reason}; commit={type(physical).__name__}:{physical}"
             rebuild = getattr(
                 self.owner,
                 "restore_speculative_target_rows",
                 None,
             )
-            if not callable(rebuild) or not bool(rebuild(plan)):
-                for row in rows:
-                    row.mtp2_failure_reasons.extend(
-                        ("postcommit_failure_fatal", reason)
+            category = "postcommit_rebuild_failed"
+            retirable = not has_device_fault(error)
+            restored = False
+            if retirable:
+                try:
+                    restored = callable(rebuild) and bool(rebuild(plan))
+                    if not restored:
+                        physical.rebuild_failure = "target replay was refused"
+                except Exception as rebuild_error:
+                    if isinstance(rebuild_error, SharedPrefixReplayUnavailable):
+                        category = "shared_prefix_replay_unavailable"
+                    physical.rebuild_failure = f"{type(rebuild_error).__name__}: {rebuild_error}"
+                    # Device faults and broken page ownership can affect peers.
+                    retirable = not has_device_fault(rebuild_error) and not any(
+                        isinstance(item, TargetReplayOwnershipError)
+                        for item in error_chain(rebuild_error)
                     )
+            if not restored:
+                if physical.rebuild_failure is not None:
+                    reason = f"{reason}; rebuild={physical.rebuild_failure}"
+                # Only the physical executor can attest to the target group.
+                # The runner must still prove device completion before retirement.
+                if retirable and physical.target_ids == tuple(plan.speculative_request_ids):
+                    physical.retire_ids = physical.target_ids
+                else:
+                    category = "postcommit_failure_fatal"
+                record_failure_reason(rows, category, reason)
                 return False
-            for row in rows:
-                row.mtp2_recoverable_failures += 1
-                row.mtp2_failure_reasons.extend(
-                    ("postcommit_target_rebuild_ar_fallback", reason)
+            if self._pending_provider_restore(plan):
+                # The rebuild restored the target, but the draft undo failed.
+                physical.retire_ids = tuple(plan.speculative_request_ids)
+                record_failure_reason(
+                    rows, "provider_restore_pending_ar_fallback_refused", reason
                 )
-            return True
-        committed = self._committed_request_ids(plan)
-        if committed:
-            # A row of this cycle already published its committed tokens and
-            # advanced its cursor, so the outer scheduler is behind it.  An
-            # autoregressive fallback would decode from the advanced position
-            # and drop the committed tokens from the client stream; containment
-            # retires exactly those rows instead.
-            for row in rows:
-                row.mtp2_failure_reasons.extend(
-                    ("postcommit_eager_commit_ar_fallback_refused", reason)
-                )
-            return False
-        for row in rows:
-            if row.slot is None or row.lease is None:
                 return False
-            if int(row.lease.session.position) != int(row.slot.seq_position):
-                return False
-        for row in rows:
-            row.mtp2_recoverable_failures += 1
-            row.mtp2_failure_reasons.extend(
-                ("precommit_failure_ar_fallback", reason)
+            record_failure_reason(
+                rows, "postcommit_target_rebuild_ar_fallback", reason, recovered=True
             )
+            return True
+        refusal = self._assess_cycle_failure(plan, error).fallback_refusal
+        if refusal is not None:
+            record_failure_reason(rows, refusal, reason)
+            return False
+        record_failure_reason(rows, "precommit_failure_ar_fallback", reason, recovered=True)
         return True
 
-    def _committed_request_ids(self, plan: SpecRequestPlan) -> tuple[int, ...]:
-        """Rows of this cycle whose canonical commit the owner already recorded."""
+    def _assess_cycle_failure(self, plan: SpecRequestPlan, error: BaseException) -> CycleFailure:
+        return assess_cycle_failure(
+            self.owner, plan, error, pending_undo=self._pending_provider_restore
+        )
 
-        committed = getattr(self.owner, "execution_committed_request_ids", None)
-        recorded = (
-            frozenset() if not callable(committed) else frozenset(committed())
-        )
-        if not recorded:
-            return ()
-        return tuple(
-            int(request_id)
-            for request_id in plan.speculative_request_ids
-            if int(request_id) in recorded
-        )
+    def _pending_provider_restore(self, plan: SpecRequestPlan) -> tuple[int, ...]:
+        """Cycle requests whose undo has not completed yet."""
+
+        states = getattr(self, "_states", {})
+        pending: list[int] = []
+        for request_id in plan.speculative_request_ids:
+            state = states.get(int(request_id))
+            if state is not None and (
+                state.state_journal is not None
+                or (
+                    state.proposal_checkpoint is not None
+                    and state.proposal_checkpoint_restorable
+                )
+            ):
+                pending.append(int(request_id))
+        return tuple(pending)
 
     def containment_evidence(
         self,
         plan: SpecRequestPlan,
         error: BaseException,
     ) -> tuple[str, tuple[int, ...]] | None:
-        """Mutation class and retirable rows for a failed speculative cycle.
+        """Mutation class and retirable rows for a failed speculative cycle."""
 
-        Returns ``("committed", rows)`` when this cycle recorded a canonical
-        commit before the failure, ``("partial", rows)`` when no commit was
-        recorded but rows cannot be proven canonical (their device cursor moved
-        past the slot record, or their lease is unreachable), and ``None`` when
-        the mutation window stays unresolved: a ``_PhysicalTargetCommitError``
-        may or may not have landed its physical commit, and a cycle whose rows
-        are all canonical is recovery's business, not containment's.
-        """
-
-        if isinstance(error, _PhysicalTargetCommitError):
-            return None
-        committed = self._committed_request_ids(plan)
-        retirable: list[int] = []
-        for request_id in plan.speculative_request_ids:
-            rid = int(request_id)
-            if rid in committed:
-                continue
-            row = self.owner._row(rid)
-            if row is None or row.slot is None or row.lease is None:
-                retirable.append(rid)
-                continue
-            if int(row.lease.session.position) != int(row.slot.seq_position):
-                retirable.append(rid)
-        if not committed and not retirable:
-            return None
-        rows = (*committed, *retirable)
-        return ("committed" if committed else "partial", rows)
+        return self._assess_cycle_failure(plan, error).containment()
 
     def release_request(self, request_id: int) -> None:
         rid = int(request_id)
         if rid in self._prompt_streaming_sinks:
             self._abort_prompt_streaming((rid,), stream=0)
+        state = self._states.get(rid)
+        if state is not None:
+            # The request is leaving and the provider resets its slot, so an
+            # undo that failed earlier has nothing left to protect. Retrying it
+            # here could only fail again, with every other request's service at
+            # stake. An open target transaction is closed by its verifier.
+            state.state_journal = None
+            state.proposal_checkpoint_restorable = False
         self._drop_request(rid, disable=False)
         self._intents.pop(rid, None)
         getattr(self, "_static_eligibility_by_request", {}).pop(rid, None)
@@ -6835,13 +7097,13 @@ class Qwen35GGUFMTP2Adapter:
             target._last_target_hidden_normalized = True
             verifier = Qwen35GGUFTransactionalVerifier(
                 target,
-                max_candidate_budget=self.candidate_budget,
+                max_candidate_budget=self.max_singleton_drafts,
                 quant=self.quant,
                 target_verify_mode=_target_verify_mode_for_context(
                     self.target_verify_mode,
                     backend=self.generator.backend,
                     target=target,
-                    end_position=len(row.prompt_ids) + self.candidate_budget + 1,
+                    end_position=len(row.prompt_ids) + self.max_singleton_drafts + 1,
                 ),
                 capture_prefill_gdn=True,
             )
@@ -7077,8 +7339,14 @@ class Qwen35GGUFMTP2Adapter:
             # request has not released yet, turning a transient failure into a
             # leaked or corrupted request.
             try:
+                state.pending_sampling_accept = None
                 if state.state_journal is not None:
                     self._rollback_state_journal(state)
+                else:
+                    # A packed request may still hold an un-restored provider
+                    # backup. Restore it before releasing; a failed restore
+                    # keeps the state and backup reachable for a retry.
+                    self._restore_provider_checkpoint(state)
                 self._release_provider_checkpoint(state)
                 self._release_request_owners(rid, state)
             except BaseException:

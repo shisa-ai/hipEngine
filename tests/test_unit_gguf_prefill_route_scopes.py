@@ -131,7 +131,7 @@ def test_ordinary_prefill_executes_inside_common_scope(monkeypatch, fail):
 def test_packed_prefill_common_scope_is_inside_guards_and_before_release(monkeypatch, fail):
     session = object.__new__(runner.Qwen35GGUFResidentSession)
     events = []
-    session._packed_decode_state_dirty = True
+    session._packed_slots.deferred_layout = object()
     session._invalidate_live_packed_decode_graphs = lambda: events.append("invalidate")
     session.flush_packed_decode_state = lambda **kwargs: events.append("flush") or True
     session._release_int8_prefill_oracles_after_call = lambda sessions: events.append("release")

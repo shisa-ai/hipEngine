@@ -25,15 +25,24 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 
 class _FakeOwner:
     """A packed-decode owner that records how many times it was flushed."""
 
     def __init__(self, *, sessions: tuple[object, ...] = (), dirty: bool = True) -> None:
-        self._packed_decode_sessions = tuple(sessions)
-        self._packed_decode_state_dirty = bool(dirty)
+        self.slots = PackedSlots()
+        self.slots.hold(
+            sessions,
+            (1,) * len(sessions),
+            linear_current=True,
+            deferred_layout=object() if dirty else None,
+        )
         self.flush_count = 0
+
+    def packed_decode_continues(self, sessions: tuple[object, ...]) -> bool:
+        return self.slots.deferred and self.slots.holds(sessions)
 
     def flush_packed_decode_state(self) -> None:
         self.flush_count += 1
@@ -156,7 +165,7 @@ def test_owner_without_a_flush_hook_is_still_detached() -> None:
     """A partial owner object must not strand the slot reference."""
 
     sessions = (object(),)
-    owner = SimpleNamespace(_packed_decode_sessions=sessions, _packed_decode_state_dirty=False)
+    owner = SimpleNamespace()
     chunk = [_slot(sessions[0], owner)]
 
     _generator()._flush_ar_packed_decode_owners_if_chunk_changed(chunk)
@@ -164,12 +173,12 @@ def test_owner_without_a_flush_hook_is_still_detached() -> None:
     assert chunk[0].packed_decode_owner is None
 
 
-def test_owner_missing_the_dirty_flag_is_not_treated_as_steady_state() -> None:
+def test_owner_that_cannot_say_it_continues_is_not_treated_as_steady_state() -> None:
     """Absent bookkeeping defaults to flush, never to silent reuse."""
 
     sessions = (object(),)
     owner = _FakeOwner(sessions=sessions)
-    del owner._packed_decode_state_dirty
+    owner.packed_decode_continues = None
     chunk = [_slot(sessions[0], owner)]
 
     _generator()._flush_ar_packed_decode_owners_if_chunk_changed(chunk)

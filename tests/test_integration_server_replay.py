@@ -60,38 +60,45 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -193,6 +200,30 @@ def test_replay_artifacts_are_default_off_for_agentic_result_failures(
     assert choice["finish_details"] == expected_finish_details
     assert choice["message"] == {"role": "assistant", "content": ""}
     assert not replay_dir.exists()
+
+
+def test_stream_replay_omits_prompt_in_backend_exception(tmp_path) -> None:
+    secret = "private prompt echoed by backend"
+
+    class FailingLLM(FakeLLM):
+        def stream_detailed(self, prompt, sampling_params):
+            raise RuntimeError(f"backend failed on {secret}")
+
+    app = create_app(
+        ServerConfig(
+            model="fake-path", served_model_name="fake-model", eager_load=False,
+            replay_dir=str(tmp_path), replay_redaction="hash",
+        ),
+        llm=FailingLLM(),
+    )
+    response = TestClient(app).post(
+        "/v1/completions", json={"model": "fake-model", "prompt": secret, "stream": True},
+    )
+    error = _sse_payloads(response.text)[-1]["error"]
+    assert error["code"] == "generation_failed"
+    artifact, serialized = _load_single_replay_artifact(tmp_path)
+    assert artifact["error"]["code"] == "generation_failed"
+    assert secret not in serialized
 
 
 def test_replay_artifact_captures_streaming_completion_deadline_error(tmp_path) -> None:

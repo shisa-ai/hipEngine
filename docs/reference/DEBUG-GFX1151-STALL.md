@@ -5,13 +5,13 @@ owns: Open gfx1151 128K prefill no-progress signature, eliminated hypotheses, an
 # Debugging the gfx1151 128K prefill stall
 
 **Status:** open, reproducible, intermittent; opt-in layer-drain containment qualified<br>
-**Last updated:** 2026-08-04<br>
+**Last updated:** 2026-12-24<br>
 **Primary platform:** Framework Desktop, Ryzen AI MAX+ 395 / Radeon 8060S
 (`gfx1151`)<br>
 **Current publication decision:** hipEngine GGUF rows through 64K are retained;
 the default repeated-128K row is blocked, while explicit layer drain is a
 qualified slower containment path.<br>
-**Dedicated upstream issue:** [ROCm/ROCm#6437](https://github.com/ROCm/ROCm/issues/6437)<br>
+**Dedicated upstream issue:** [ROCm/TheRock#9243](https://github.com/ROCm/TheRock/issues/9243) (moved from ROCm/ROCm#6437)<br>
 **Immutable reproducer:** [`rocm-6437-reproducer-v1`](https://github.com/shisa-ai/hipEngine/tree/rocm-6437-reproducer-v1) (`a7b4fe4b213c5afcbe1be2b13cb33464f251a06e`)<br>
 **Redacted evidence bundle:** [public gist](https://gist.github.com/lhl/dcdc0eb2e7a8f1bede6088130c383f72)
 
@@ -103,6 +103,60 @@ processes complete all **12/12** prefills with finite logits, exact token 9707,
 normal telemetry, graph-replay decode, and full allocation recovery. This
 qualifies an explicit slower containment path; it does not fix the underlying
 stack issue, make layer drain the default, or unblock the default 128K row.
+
+## Fast reproduction with short prompts (24 December 2026)
+
+A stall with the same outward signature now appears in ordinary serving, within
+minutes and with prompts of about 80 tokens. Start here: earlier work needed
+128K runs. That it is the same defect is likely, not proven.
+
+Host: ZBook, gfx1151, kernel `7.3.0-5-cachyos`, `sched_policy=0`, `uni_mes=1`,
+`cwsr_enable=1`. Qwen3.8-27B Q4_K_M:
+
+```bash
+hipengine serve --model /models/gguf/Qwen3.8-27B-Q4_K_M.gguf --served-model-name m \
+  --max-context-tokens 2048 --max-active-requests 4 --speculative-mtp-serving enabled
+python3 scripts/repro_gfx1151_serving_stall.py --model m
+```
+
+A stalled request never returns. The engine thread waits in `device_synchronize`
+or a device-to-host copy during a packed prefill, power sits at 38-45 W, and the
+server ignores SIGTERM. Kill it with SIGKILL.
+
+| Setting | Rounds stalled | Longest clean round |
+| --- | --- | --- |
+| Defaults, plain and MTP mixed | 5 of 6 | 271 s |
+| Defaults, plain only | 8 of 8 | |
+| `HIPENGINE_GGUF_GDN_PREFILL_MODE=chain` only | 1 of 2 | 171 s |
+| `HIPENGINE_GGUF_LINEAR_ATTN_CONV_PREFILL_MODE=baseline` only | 2 of 3 | 170 s |
+| `HIPENGINE_GGUF_PREFILL_DEVICE_METADATA=0` only | 1 of 1 | |
+| All three together | 0 of 2 | 271 s |
+| Host wait before every packed-prefill layer | 0 of 1 | 171 s |
+| `HSA_ENABLE_INTERRUPT=0` | 1 of 2 | 120 s |
+
+What this shows:
+
+- It predates the packed-slot work: `d97993d0f` stalled in 3 of 3 mixed rounds.
+- MTP is not needed, and no single one of the three selectors prevents it.
+- It is not the lost completion interrupt of
+  [TheRock#9261](https://github.com/ROCm/TheRock/issues/9261), which
+  `HSA_ENABLE_INTERRUPT=0` cures.
+- Two fresh servers stalled on their first request, each soon after another
+  stall. The GPU may stay degraded, so rounds are not independent. Reset or
+  reboot between rounds before trusting a comparison.
+
+Next steps, in order:
+
+1. Repeat the last four rows with a GPU reset between rounds, at least five
+   rounds each. The clean rows are only one or two rounds.
+2. Cap the GPU clock at 2,000 MHz (needs root).
+   [TheRock#10703](https://github.com/ROCm/TheRock/issues/10703) reports shader
+   hangs on another HIP engine at stock clocks and none with that cap.
+3. If waiting per layer holds, find the last layer to finish without it, then
+   wait only around one layer type. Packed prefill has no such option today:
+   `prefill_queue_drain` covers only the single-session path.
+4. Capture waves and the queue with `umr` during a stall, and add the short
+   reproducer to TheRock#9243.
 
 ## User-visible impact and scope
 

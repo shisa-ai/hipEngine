@@ -12,7 +12,7 @@ from tests._rocm_guard import hip_runtime_available
 from hipengine.speculative import native_cycle_graph  # noqa: F401
 
 
-@pytest.mark.parametrize("method", ["eagle4", "dspine"])
+@pytest.mark.parametrize("method", ["eagle4", "dspine", "dflash2"])
 def test_public_feature_provider_reuses_target_and_matches_ar(method):
     if not hip_runtime_available():
         pytest.skip("HIP runtime unavailable")
@@ -20,6 +20,7 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
     drafter_env = {
         "eagle4": "HIPENGINE_TEST_EAGLE4_DRAFTER",
         "dspine": "HIPENGINE_TEST_DSPINE_DRAFTER",
+        "dflash2": "HIPENGINE_TEST_DFLASH2_DRAFTER",
     }[method]
     drafter = os.environ.get(drafter_env)
     if not model or not drafter or not Path(model).is_file() or not Path(drafter).is_dir():
@@ -49,6 +50,34 @@ def test_public_feature_provider_reuses_target_and_matches_ar(method):
             assert chunks[-1].generated_token_ids == ar.generated_token_ids
             assert chunks[-1].telemetry.diagnostics["target_session_reused"] is True
             assert sum(chunk.finish_details is not None for chunk in chunks) == 1
+        if method == "dflash2":
+            # Greedy control matches AR. A sampled draw can fall on a boundary that
+            # single-row and block verification round differently, so it must repeat.
+            close = tuple(llm._get_text_generator().tokenize("</think>"))
+            for temperature in (0.0, 0.7):
+                controlled = SamplingParams(
+                    temperature=temperature, top_p=0.95, seed=11, max_tokens=33, ignore_eos=True,
+                    thinking_close_token_ids=close, thinking_hard_token_cap=12)
+                route = (llm.generate_detailed if temperature == 0.0
+                         else llm.generate_speculative_detailed)
+                want = route([prompt], controlled)[0]
+                got = llm.generate_speculative_detailed([prompt], controlled)[0]
+                assert got.generated_token_ids == want.generated_token_ids
+                assert got.finish_details == want.finish_details
+                assert got.finish_details.reasoning_tokens == 12 + len(close)
+            # A following turn resumes after the previous reply and answers as a cold run does.
+            encode = llm._get_text_generator().tokenize
+            native = llm._get_text_generator()._speculative_provider._native
+            turn = tuple(encode("List the planets and one fact about each. " * 12))
+            reply = llm.generate_speculative_detailed([turn], params)[0].generated_token_ids
+            turn = turn + tuple(reply) + tuple(encode("\nNow name the largest one."))
+            resumed = llm.generate_speculative_detailed([turn], params)[0]
+            cache = resumed.telemetry.diagnostics["prefix_cache"]
+            assert cache["reused_tokens"] == len(turn) - len(encode("\nNow name the largest one.")) - 1
+            native.prefix_cache.clear()
+            cold = llm.generate_speculative_detailed([turn], params)[0]
+            assert cold.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+            assert resumed.generated_token_ids == cold.generated_token_ids
         # Closing the public iterator must retire its service child, even though
         # the target and draft caches remain available for subsequent requests.
         stream = llm.stream_speculative_detailed("Write a detailed story about a cat.",

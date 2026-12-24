@@ -672,9 +672,9 @@ fully vectorized at first:
 | --- | --- | --- |
 | Public API | `hipengine/llm.py::SamplingParams`, `_generation_request` | Add canonical fields and validation. |
 | Generation request | `hipengine/generation/registry.py::GenerationRequest` | Mirror canonical fields; keep dataclass torch-free. |
-| Server schema | `hipengine/server/api.py` request models | Add fields, validate extras, reject unsupported parameters explicitly. |
-| Server batching key | `hipengine/server/api.py::_sampling_key` | Include all sampler fields that affect output. |
-| Row seeds | `hipengine/server/api.py::_row_seeds_for_request`, scheduler seed derivation | Keep deterministic and align with `RowSamplingState`. |
+| Server schema | `hipengine/server/schemas.py` request models | Add fields, validate extras, reject unsupported parameters explicitly. |
+| Server batching key | `hipengine/server/batcher.py::_sampling_key` | Covers every `SamplingParams` field by default; name the ones to ignore. |
+| Row seeds | `hipengine/server/engine_calls.py::_row_seeds_for_request`, scheduler seed derivation | Keep deterministic and align with `RowSamplingState`. |
 | PARO guards | `hipengine/generation/qwen35_paro.py` | Replace greedy-only rejection with sampler planning; keep greedy graph path. |
 | GGUF guards | `hipengine/generation/qwen35_gguf.py` | Follow shared sampler extraction after PARO path is green. |
 | PARO projection | `hipengine/runtime/qwen35_paro_runner.py` | Split logits projection from argmax selection. |

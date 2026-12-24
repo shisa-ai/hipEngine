@@ -53,6 +53,7 @@ from hipengine.speculative.dflash2_drafter import (
 )
 from hipengine.speculative.dflash2_native import (
     DFlash2NativeDrafter,
+    _from_bf16_bits,
     _to_bf16_bits,
 )
 from hipengine.runtime.gguf_linear import (
@@ -163,7 +164,7 @@ def _capture_taps_host(
         raw = np.empty(rows * hidden_size, dtype=np.uint16)
         copy_device_to_host(host_array_ptr(raw), buf, runtime=runtime)
         taps[:, depth_index * hidden_size : (depth_index + 1) * hidden_size] = (
-            raw.view(np.float16).astype(np.float32).reshape(rows, hidden_size)
+            _from_bf16_bits(raw).reshape(rows, hidden_size)
         )
     return taps
 
@@ -381,6 +382,13 @@ def _run_dflash2_cycle_batch(
         recall_at1: list[int] = []
         recall_at16: list[int] = []
         recall_unary: list[int] = []
+        stage_s = dict.fromkeys(("draft", "head_select", "verify", "commit", "append"), 0.0)
+
+        def mark(name: str, since: float) -> float:
+            now = time.perf_counter()
+            stage_s[name] += now - since
+            return now
+
         t_decode = time.perf_counter()
         while produced_total < max_new_tokens:
             t_cycle = time.perf_counter()
@@ -392,6 +400,7 @@ def _run_dflash2_cycle_batch(
             positions = np.arange(0, ctx_len + drafter.block_size, dtype=np.int64)
             draft_ptr = drafter.forward(_to_bf16_bits(noise), positions)
             drafter.runtime.device_synchronize()
+            t_stage = mark("draft", t_cycle)
             if _draft_logits_q6_head(
                 session, drafter, draft_ptr, draft_rows, runtime=runtime
             ):
@@ -412,6 +421,7 @@ def _run_dflash2_cycle_batch(
             unary = cands[:, 0]  # top-1 of on-device top-16 == global argmax (no full-logit host copy)
             drafts = [int(token) for token in path[:n_drafts]]
             # --- batched chain verify (B+1 rows in one bulk pass) --------
+            t_stage = mark("head_select", t_stage)
             start_pos = int(session.position)
             block_inputs = [bonus] + drafts
             bres = session.verify_target_block(
@@ -421,6 +431,7 @@ def _run_dflash2_cycle_batch(
                 capture_linear_state_rows=True,
                 defer_linear_state_commit=True,
             )
+            t_stage = mark("verify", t_stage)
             target_rows = [int(t) for t in bres.token_ids]
             # acceptance: draft j accepted iff draft_j == target_rows[j]
             max_accept = max_new_tokens - produced_total  # total rows this cycle
@@ -436,6 +447,7 @@ def _run_dflash2_cycle_batch(
                 k += 1
             # commit accepted rows (0..k) via the last accepted row's state
             session._commit_verify_linear_state_row(k, position=start_pos + k + 1)
+            t_stage = mark("commit", t_stage)
             bonus = int(target_rows[k])
             produced = k + 1
             # accepted token list: bonus + accepted drafts
@@ -454,6 +466,8 @@ def _run_dflash2_cycle_batch(
                 proj_new = npd.project_target_hidden(new_concat)
                 append_pos = np.arange(ctx_len, ctx_len + produced, dtype=np.int32)
                 drafter.append_projected_rows(_to_bf16_bits(proj_new), append_pos)
+                drafter.runtime.device_synchronize()
+            mark("append", t_stage)
             output_ids.extend(accept)
             produced_total += produced
             acceptance_lengths.append(produced)
@@ -491,6 +505,9 @@ def _run_dflash2_cycle_batch(
             "decode_s": decode_s,
             "tokens_per_s": produced_total / decode_s if decode_s else 0.0,
             "mean_cycle_s": float(np.mean(cycle_times)) if cycle_times else 0.0,
+            "stage_ms_per_cycle": {
+                name: 1000.0 * value / n_cycles for name, value in stage_s.items()
+            } if n_cycles else {},
         }
     finally:
         for buf in buffers.values():

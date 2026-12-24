@@ -5,10 +5,16 @@ import pytest
 
 from hipengine import SamplingParams
 from hipengine.server import ServerConfig
-from hipengine.server.api import (
-    OpenAIHTTPError, _speculative_mtp_capability,
-    _speculative_mtp_route_for_request, _speculative_provider_capability,
-    _speculative_provider_route_for_request, _resolve_realized_generation_route,
+from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
+from hipengine.server.speculation_report import (
+    _speculative_mtp_capability,
+    _speculative_provider_capability,
+)
+from hipengine.server.speculation_intent import SpeculationIntent, _speculation_intent
+from hipengine.server.speculation_routing import (
+    _speculative_mtp_route_for_request,
+    _speculative_provider_route_for_request,
+    _resolve_realized_generation_route,
 )
 from hipengine.server.schemas import CompletionRequest
 from tests.test_unit_qwen4exp_mtp_resident_sampling import driver
@@ -51,10 +57,11 @@ def config(**kw):
 
 def route(engine, sampling, spelling='speculative'):
     req = CompletionRequest(model='target', prompt='one', **{spelling: True})
+    intent = _speculation_intent(config(), req, engine=engine)
     if spelling == 'speculative':
-        return _speculative_provider_route_for_request(config(), req, engine=engine,
-                                                       sampling=sampling, prompt_count=1)
-    return _speculative_mtp_route_for_request(config(), req, engine=engine, sampling=sampling)
+        return _speculative_provider_route_for_request(config(), intent, engine=engine,
+                                                       sampling=sampling, prompts=('one',))
+    return _speculative_mtp_route_for_request(config(), intent, engine=engine, sampling=sampling)
 
 
 @pytest.mark.parametrize('spelling', ['speculative', 'speculative_mtp'])
@@ -79,19 +86,20 @@ def test_admit_only_provider_declared_sampling(engine, spelling, controls):
 @pytest.mark.parametrize('controls,blocker', [
     (dict(resident_session_key='session'), 'resident_session_key'),
 ])
-def test_unsupported_controls_remain_early_errors_or_named_fallback(engine, controls, blocker):
+def test_unsupported_controls_are_refused_and_named(engine, controls, blocker):
     sampling = SamplingParams(temperature=.8, logprobs=True, **controls)
-    with pytest.raises(OpenAIHTTPError) as caught:
+    with pytest.raises(SpeculationRefused) as caught:
         route(engine, sampling)
-    detail = caught.value.extra['hipengine']['speculative']
-    assert caught.value.status_code == 400
+    detail = caught.value.detail
+    assert caught.value.refusal is SpeculationRefusal.INVALID
     assert blocker in detail['blockers']
     assert 'temperature' not in detail['blockers']
     assert 'logprobs' not in detail['blockers']
     assert detail['compatibility_guard'] == 'target_distribution_bf16_c1'
-    selected = route(engine, sampling, 'speculative_mtp')
-    assert selected == 'speculative_mtp_k0'
-    _, decision = _resolve_realized_generation_route(selected, group_rows=1,
+    with pytest.raises(SpeculationRefused, match=blocker):
+        route(engine, sampling, 'speculative_mtp')
+    # A request that did not ask for speculation is answered without it.
+    _, decision = _resolve_realized_generation_route('speculative_mtp_k0', intent=SpeculationIntent(), group_rows=1,
                                                       sampling=sampling, engine=engine)
     assert blocker in decision['sampling_blockers']
     assert 'temperature' not in decision['sampling_blockers']
@@ -105,10 +113,11 @@ def test_unsupported_controls_remain_early_errors_or_named_fallback(engine, cont
 def test_withdrawing_one_control_restores_only_its_guard(engine, controls, field):
     caps = engine.speculative_capabilities
     caps['supported_sampling_fields'] = [item for item in caps['supported_sampling_fields'] if item != field]
-    with pytest.raises(OpenAIHTTPError) as caught:
+    with pytest.raises(SpeculationRefused) as caught:
         route(engine, SamplingParams(temperature=.8, **controls))
-    assert caught.value.extra['hipengine']['speculative']['blockers'] == [field]
-    assert route(engine, SamplingParams(temperature=.8, **controls), 'speculative_mtp') == 'speculative_mtp_k0'
+    assert caught.value.detail['blockers'] == [field]
+    with pytest.raises(SpeculationRefused, match=field):
+        route(engine, SamplingParams(temperature=.8, **controls), 'speculative_mtp')
 
 
 def test_sampling_capabilities_match_admission_and_do_not_promote_automatic(engine):
@@ -125,22 +134,21 @@ def test_sampling_capabilities_match_admission_and_do_not_promote_automatic(engi
     assert 'thinking_budget' not in explicit['incompatible_fields']
     assert 'grammar' in explicit['supported_sampling_fields']
     assert 'sampled' in explicit['allowed_execution_modes']
-    req = CompletionRequest(model='target', prompt='one')
     assert _speculative_mtp_route_for_request(config(speculative_mtp_serving='enabled'),
-        req, engine=engine, sampling=SamplingParams(temperature=.8)) == 'speculative_mtp_k0'
+        SpeculationIntent(), engine=engine, sampling=SamplingParams(temperature=.8)) == 'speculative_mtp_k0'
 
 
 def test_boolean_processed_capability_alone_does_not_disable_guards(engine):
     engine.speculative_capabilities = {'processed_target_verification': True}
-    with pytest.raises(OpenAIHTTPError):
+    with pytest.raises(SpeculationRefused):
         route(engine, SamplingParams(temperature=.8, logprobs=True))
 
 
 def test_legacy_provider_guards_stay_raw_greedy(engine):
     engine.speculative_capabilities = {'processed_target_verification': False}
-    with pytest.raises(OpenAIHTTPError) as caught:
+    with pytest.raises(SpeculationRefused) as caught:
         route(engine, SamplingParams(temperature=.8, logprobs=True, top_k=2))
-    detail = caught.value.extra['hipengine']['speculative']
+    detail = caught.value.detail
     assert set(detail['blockers']) == {'temperature', 'logprobs', 'top_k'}
     assert detail['compatibility_guard'] == 'raw_greedy_bf16_c1'
     # Existing generic providers own stop-token handling; do not change that contract.

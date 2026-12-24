@@ -195,6 +195,9 @@ def run_full_attention_prefill_attn_rows(
     values stay unchanged. ``None`` projects every row.
     """
 
+    # Crosses: attention -> KV placement. The direct cache view assumes
+    # contiguous BF16 rows; gapped slots must supply block-table spans and
+    # gather buffers or select the legal paged fallback.
     cast_library = selectors.cast_library()
     kv_write_library = selectors.paged_kv_write_library()
     gguf_rmsnorm_bf16_f32_weight(
@@ -458,7 +461,9 @@ def run_full_attention_prefill_attn_rows(
         and not force_native_attention
         and not direct_int8_prefill
         and threshold > 0
-        and rows >= threshold
+        # The native kernel's cost grows with the attended context, so a short
+        # chunk late in a long prompt needs AOTriton as much as a long one.
+        and start + rows >= threshold
         and policy.aotriton_prefill_allowed(backend)
     )
     paged_attn_library = selectors.paged_attn_decode_library()

@@ -17,7 +17,7 @@ from hipengine.execution_profiles import (
 from hipengine.generation import GenerationRequest, register_text_generator
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.server.__main__ import build_parser
-from hipengine.server.api import ServerConfig
+from hipengine.server.config import ServerConfig
 
 
 def _selection(variant: str, fallback: str) -> VariantSelection:

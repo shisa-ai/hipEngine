@@ -468,8 +468,8 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             print(
                 f"solospec cycle prompt={prompt_index} "
                 f"tokens={result['output_ids']} cycles={result['draft_forwards']} "
-                f"accepted={result['accepted_draft_tokens']}/"
-                f"{result['proposed_draft_tokens']} finish={result['finish_reason']} "
+                f"accepted={result['diagnostics']['accepted_draft_tokens']}/"
+                f"{result['diagnostics']['proposed_draft_tokens']} finish={result['finish_reason']} "
                 f"eos={result['eos_token_id']}"
             )
             assert result["finished"] is True
@@ -514,7 +514,7 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             mask_token_id=MASK_TOKEN_ID,
         )
         assert full["output_ids"] == ar[:6]
-        assert full["accepted_draft_tokens"] == width - 1
+        assert full["diagnostics"]["accepted_draft_tokens"] == width - 1
         assert full["draft_forwards"] == 1
         assert full["finish_reason"] == "length"
         assert commits == [(width - 1, start_pos + width)]
@@ -543,7 +543,7 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             mask_token_id=MASK_TOKEN_ID,
         )
         assert first["output_ids"] == ar[:4]
-        assert first["accepted_draft_tokens"] == 0
+        assert first["diagnostics"]["accepted_draft_tokens"] == 0
         assert first["draft_forwards"] == 4
         assert first["finish_reason"] == "length"
         assert commits == [(0, start_pos + i + 1) for i in range(4)]
@@ -576,7 +576,7 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             mask_token_id=MASK_TOKEN_ID,
         )
         assert middle["output_ids"] == ar[:4]
-        assert middle["accepted_draft_tokens"] == 2
+        assert middle["diagnostics"]["accepted_draft_tokens"] == 2
         assert middle["draft_forwards"] == 2
         assert middle["finish_reason"] == "length"
         assert commits == [(2, start_pos + 3), (0, start_pos + 4)]

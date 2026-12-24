@@ -15,7 +15,7 @@ from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.ctypes_cache import signed_kernel_fn
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_iq4_q4_pair.hip")
@@ -140,8 +140,8 @@ def gguf_iq4_q4_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"IQ4_XS/Q4_K pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"IQ4_XS/Q4_K pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -192,8 +192,8 @@ def gguf_q4_iq4_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"Q4_K/IQ4_XS pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"Q4_K/IQ4_XS pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -272,8 +272,8 @@ def gguf_iq4_q5_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"IQ4_XS/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"IQ4_XS/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -325,8 +325,8 @@ def gguf_q4_q5_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"Q4_K/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"Q4_K/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -379,8 +379,8 @@ def gguf_q5_q4_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"Q5_K/Q4_K pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"Q5_K/Q4_K pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -433,8 +433,8 @@ def gguf_iq4nl_q5_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"IQ4_NL/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"IQ4_NL/Q5_K pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 
@@ -482,8 +482,8 @@ def gguf_iq4nl_nl_pair_silu_bf16_bf16_out(
     )
     if err:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(
-            f"IQ4_NL/IQ4_NL pair + SiLU decode failed: {rt.error_string(err)}"
+        raise HipError(
+            err, f"IQ4_NL/IQ4_NL pair + SiLU decode failed: {rt.error_string(err)}"
         )
 
 

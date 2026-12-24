@@ -8,12 +8,13 @@ from hipengine.generation.registry import GenerationRequest
 from hipengine.speculative.registry import SpeculativeProviderConfig
 
 
-@pytest.fixture(params=["eagle4", "dspine"])
+@pytest.fixture(params=["eagle4", "dspine", "dflash2"])
 def provider_case(request, monkeypatch):
     import importlib
     method = request.param
     module = importlib.import_module(f"hipengine.generation.qwen35_gguf_{method}")
-    cls = getattr(module, "Qwen35EAGLE4TextProvider" if method == "eagle4" else "Qwen35DSpineTextProvider")
+    cls = getattr(module, {"eagle4": "Qwen35EAGLE4TextProvider", "dspine": "Qwen35DSpineTextProvider",
+                           "dflash2": "Qwen35DFlash2TextProvider"}[method])
     calls = []
     runner = object()
     session = SimpleNamespace(runtime=object())
@@ -37,7 +38,7 @@ def provider_case(request, monkeypatch):
     )
     obj = cls(target, SpeculativeProviderConfig(provider=method, draft_model="unused", candidate_budget=3))
     obj._loaded = True
-    obj._config = {"block_size": 16}
+    obj._config = SimpleNamespace(block_size=8) if method == "dflash2" else {"block_size": 16}
     obj._weights = {}
     obj._nd = object()
     obj._token_embd = obj._head = object()
@@ -136,3 +137,51 @@ def test_generator_closes_attached_provider_before_shared_weights():
     owner.close()
     assert events == ["provider", "runner"]
     assert owner._speculative_provider is None
+
+
+def test_unpinned_context_follows_the_provider_policy(provider_case):
+    obj, calls, _ = provider_case
+    obj.target._prepared_max_sequence_length = None
+    obj._native.max_context_len = 1 << 20
+    for length in (2, 900, 5000, 9000, 40):
+        obj._prepare_request = lambda request, length=length: tuple([1] * length)
+        obj.generate_detailed(req())
+    sizes = [value["max_sequence_length"] for name, value in calls if name == "scope"]
+    if obj.provider_name == "dflash2":
+        assert sizes == [8192, 8192, 8192, 16384, 16384]
+    else:  # these providers allocate what each request needs
+        workspace = obj._workspace_tokens()
+        assert sizes == [n + 2 + workspace for n in (2, 900, 5000, 9000, 40)]
+
+
+def test_request_longer_than_the_pinned_context_is_refused(provider_case):
+    obj, calls, _ = provider_case
+    obj._prepare_request = lambda request: tuple([1] * 256)
+    with pytest.raises(ValueError, match="target context capacity"):
+        obj.generate_detailed(req())
+    assert not any(name == "scope" for name, _ in calls)
+
+
+@pytest.mark.parametrize("reason, kept", [("disconnect", True), ("cancel", True), ("error", False)])
+def test_abandoned_request_keeps_the_loaded_drafter(provider_case, reason, kept):
+    obj, calls, _ = provider_case
+    native = obj._native
+    child = obj.create_child(req())
+    child.advance()
+    child.close(reason=reason)
+    assert (obj._native is native) is kept
+    assert (("draft_close",) in calls) is not kept
+
+
+def test_cancellation_seen_by_the_child_keeps_the_loaded_drafter(provider_case):
+    from dataclasses import replace
+    from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
+    obj, calls, _ = provider_case
+    obj._cycle_steps = lambda *args: (None for _ in range(2))
+    native, token = obj._native, GenerationCancellationToken()
+    child = obj.create_child(replace(req(), cancellation_token=token))
+    child.advance()
+    token.cancel()
+    with pytest.raises(GenerationCancelled):
+        child.advance()
+    assert obj._native is native and ("draft_close",) not in calls

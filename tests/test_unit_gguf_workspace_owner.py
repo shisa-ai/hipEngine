@@ -6,6 +6,7 @@ import pytest
 from hipengine.runtime.qwen35_gguf_workspace import (
     PackedWorkspaceOwner, StandalonePackedBackingLease, allocate_private_packed_backing,
 )
+from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
 
 
 def test_standalone_backing_close_retries_only_unreleased_buffers():
@@ -92,7 +93,9 @@ def test_workspace_owner_counts_unique_buffers_and_releases_charges_after_storag
         verify_state=state,
         verify_scratch=SimpleNamespace(buffers=(), full_attn_split_growth_buffers=(extra,)),
         ar_attention_workspace=SimpleNamespace(buffers=()),
-        decode_sessions=(object(),), decode_state_dirty=True,
+        slots=PackedSlots(
+            sessions=(object(),), kv_rows=(4,), linear_current=True, deferred_layout=object(),
+        ),
     )
     assert owner.nbytes() == 48
     runtime = SimpleNamespace(device_synchronize=lambda: events.append(('sync',)))
@@ -101,7 +104,7 @@ def test_workspace_owner_counts_unique_buffers_and_releases_charges_after_storag
     assert owner.nbytes() == 0
     assert owner.verify_state is None and owner.verify_scratch is None
     assert owner.ar_attention_workspace is None
-    assert owner.decode_sessions == () and not owner.decode_state_dirty
+    assert owner.slots == PackedSlots()
 
 
 def test_workspace_owner_retry_does_not_repeat_completed_workspace_release():

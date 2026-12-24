@@ -25,6 +25,14 @@ HIPBLAS_STATUS_SUCCESS = 0
 FAST_ALGORITHM_INDEX = 4
 
 
+class HipblasLtError(RuntimeError):
+    """Raised when a hipBLASLt call returns a non-success status."""
+
+    def __init__(self, code: int, label: str):
+        self.code = int(code)
+        super().__init__(f"{label} failed with hipBLASLt status {int(code)}")
+
+
 class HipblasLtAlgo(ctypes.Structure):
     _fields_ = (
         ("data", ctypes.c_uint8 * 16),
@@ -97,7 +105,7 @@ class HipblasLt:
     @staticmethod
     def _check(code: int, label: str) -> None:
         if int(code) != HIPBLAS_STATUS_SUCCESS:
-            raise RuntimeError(f"{label} failed with hipBLAS status {int(code)}")
+            raise HipblasLtError(int(code), label)
 
     def version(self) -> int | None:
         """Return the loaded hipBLASLt library version (for example 100500)."""
@@ -502,6 +510,7 @@ class HipblasLtProblem:
 __all__ = [
     "HipblasLt",
     "HipblasLtAlgo",
+    "HipblasLtError",
     "HipblasLtHeuristicResult",
     "HipblasLtProblem",
 ]

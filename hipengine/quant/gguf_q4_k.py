@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import numpy as np
@@ -541,6 +543,77 @@ def _write_q4_k_qmicro_records(
     records[..., 0] = words.astype(np.uint8)
     records[..., 1] = (words >> np.uint32(8)).astype(np.uint8)
     records[..., 2] = (words >> np.uint32(16)).astype(np.uint8)
+
+
+def _quantize_q4_k_rows(weight: np.ndarray) -> np.ndarray:
+    """Quantize ``[rows, in]`` FP32 weights to raw Q4_K bytes."""
+
+    rows = weight.shape[0]
+    x = weight.reshape(-1, GGUF_Q4_K_SUBBLOCK)
+    low = np.minimum(x.min(axis=1), 0.0)
+    high = x.max(axis=1)
+    full = np.maximum(high - low, 1e-12) / 15.0
+    center = (high + low) / 2.0
+    sum_x = x.sum(axis=1)
+    best = np.full(len(x), np.inf, dtype=np.float32)
+    scale, minimum = full.copy(), low.copy()
+    # Try the full range and two clipped ones; refit scale and minimum by least
+    # squares to the rounded codes and keep the smallest squared error.
+    for shrink in (1.0, 0.92, 0.84):
+        step = full * np.float32(shrink)
+        start = low if shrink == 1.0 else np.minimum(center - 7.5 * step, 0.0)
+        code = np.clip(np.rint((x - start[:, None]) / step[:, None]), 0, 15)
+        sum_q = code.sum(axis=1)
+        sum_qq = np.einsum("ij,ij->i", code, code)
+        sum_xq = np.einsum("ij,ij->i", x, code)
+        det = GGUF_Q4_K_SUBBLOCK * sum_qq - sum_q * sum_q
+        fit = (GGUF_Q4_K_SUBBLOCK * sum_xq - sum_q * sum_x) / np.where(det > 0, det, 1.0)
+        offset = (sum_x - fit * sum_q) / GGUF_Q4_K_SUBBLOCK
+        # The format stores a non-positive minimum.
+        fit = np.where(offset > 0, sum_xq / np.maximum(sum_qq, 1.0), fit)
+        offset = np.minimum(offset, 0.0)
+        fit = np.maximum(fit, 1e-12)
+        error = ((code * fit[:, None] + offset[:, None] - x) ** 2).sum(axis=1)
+        better = error < best
+        best[better], scale[better], minimum[better] = error[better], fit[better], offset[better]
+
+    scale = scale.reshape(-1, GGUF_Q4_K_SUBBLOCKS)
+    minimum = -minimum.reshape(-1, GGUF_Q4_K_SUBBLOCKS)
+    d = (scale.max(axis=1, keepdims=True) / 63.0).astype(np.float16)
+    dmin = (minimum.max(axis=1, keepdims=True) / 63.0).astype(np.float16)
+    d32, dmin32 = d.astype(np.float32), dmin.astype(np.float32)
+    ls = np.clip(np.rint(scale / np.where(d32 > 0, d32, 1.0)), 0, 63).astype(np.uint8)
+    lm = np.clip(np.rint(minimum / np.where(dmin32 > 0, dmin32, 1.0)), 0, 63).astype(np.uint8)
+    step = (d32 * ls).reshape(-1, 1)
+    code = np.clip(
+        np.rint((x + (dmin32 * lm).reshape(-1, 1)) / np.where(step > 0, step, 1.0)), 0, 15
+    ).astype(np.uint8).reshape(-1, GGUF_Q4_K_SUBBLOCKS // 2, 2, GGUF_Q4_K_SUBBLOCK)
+
+    raw = np.empty((len(d), GGUF_Q4_K_BLOCK_BYTES), dtype=np.uint8)
+    raw[:, 0:2], raw[:, 2:4] = d.view(np.uint8), dmin.view(np.uint8)
+    raw[:, 4:8] = ls[:, :4] | ((ls[:, 4:] & 0x30) << 2)
+    raw[:, 8:12] = lm[:, :4] | ((lm[:, 4:] & 0x30) << 2)
+    raw[:, 12:16] = (ls[:, 4:] & 0x0F) | ((lm[:, 4:] & 0x0F) << 4)
+    raw[:, 16:] = (code[:, :, 0] | (code[:, :, 1] << 4)).reshape(len(d), -1)
+    return raw.reshape(rows, -1)
+
+
+def quantize_gguf_q4_k(weight: Any) -> np.ndarray:
+    """Quantize a dense ``[out, in]`` weight to raw GGUF Q4_K row bytes.
+
+    For weights the engine owns, such as drafter layers. It fits each 32-value
+    subblock by plain least squares, without llama.cpp's importance weighting.
+    """
+
+    weight = np.asarray(weight)
+    if weight.ndim != 2 or weight.shape[1] % QK_K:
+        raise ValueError(f"Q4_K needs a rank-2 weight with in % {QK_K} == 0, got {weight.shape}")
+    # NumPy releases the GIL here, and small slices keep the temporaries in cache.
+    starts = range(0, weight.shape[0], 256)
+    with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+        return np.concatenate(list(pool.map(
+            lambda at: _quantize_q4_k_rows(np.ascontiguousarray(weight[at:at + 256], dtype=np.float32)),
+            starts)))
 
 
 def repack_gguf_q4_k_tile16(raw_qweight: Any, *, column_major: bool = False) -> GGUFQ4KTile16:
@@ -1642,6 +1715,7 @@ __all__ = [
     "pack_gguf_q4_k_mmq_tile16_preview",
     "pack_q8_1_mmq_ds4_from_bf16",
     "repack_gguf_q4_k_pack8",
+    "quantize_gguf_q4_k",
     "repack_gguf_q4_k_tile16",
     "repack_gguf_q4_k_tile16_lite",
     "repack_gguf_q4_k_tile16_qmicro",

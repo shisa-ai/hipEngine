@@ -156,11 +156,10 @@ def test_solospec_provider_borrows_target_session_and_reuses_lora_state(
             finished=True,
             mean_acceptance=0.5,
             graph_verify_cycles=0,
-            accepted_draft_tokens=4,
-            proposed_draft_tokens=7,
-            draft_s=0.2,
-            verify_s=0.7,
-            commit_s=0.05,
+            diagnostics=dict(
+                accepted_draft_tokens=4, proposed_draft_tokens=7,
+                draft_s=0.2, verify_s=0.7, commit_s=0.05,
+            ),
             finish_reason="length",
             eos_token_id=None,
         )

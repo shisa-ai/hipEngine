@@ -161,7 +161,7 @@ def _patch_full_attention_primitives(monkeypatch):
     )
     monkeypatch.setattr(qwen_runtime, "qwen35_write_paged_kv_mixed_value_bf16_spans", record("kv_write"))
     monkeypatch.setattr(qwen_runtime, "qwen35_write_paged_kv_int8_per_token_head_spans", record("kv_write_int8"))
-    monkeypatch.setattr(qwen_runtime, "qwen35_paged_attn_decode_int8_gqa_splitk_gate_bf16_spans", record("split_k_int8_gate"))
+    monkeypatch.setattr(qwen_runtime, "qwen35_paged_attn_decode_int8_wmma_gqa_splitk_gate_bf16_spans", record("split_k_int8_gate"))
     monkeypatch.setattr(
         qwen_runtime,
         "qwen35_paged_full_attn_decode_split_k_gqa_gate_bf16_spans",

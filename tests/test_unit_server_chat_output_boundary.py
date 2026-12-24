@@ -39,7 +39,6 @@ from hipengine.server import chat_output
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "chat_output.py"
-API_PATH = REPO_ROOT / "hipengine" / "server" / "api.py"
 
 CALL_ID = re.compile(r"call_[0-9a-f]{24}")
 
@@ -104,23 +103,6 @@ MOVED_NAMES = (
 # Owner-internal implementation detail; never imported from ``api``.
 OWNER_ONLY_NAMES = ("_XML_FUNCTION_ENVELOPE_RE", "_XML_PARAMETER_RE")
 
-# The subset ``hipengine.server.api`` imports for its own request handling.
-# Result-policy consumers import the remaining parser helpers from this module
-# directly.
-API_APPLICATION_NAMES = (
-    "_ParsedChatOutput",
-    "_ParsedToolCall",
-    "_ReasoningSplitter",
-    "_TOOL_CALL_END_MARKER",
-    "_TOOL_CALL_START_MARKER",
-    "_classify_chat_length_phase",
-    "_parse_chat_tool_calls",
-    "_split_reasoning",
-    "_strip_chat_terminal_markers",
-    "_tool_arguments_json",
-    "_xml_parameter_is_string_typed",
-)
-
 # The parser helpers the extracted result-policy owner imports directly.
 RESULT_POLICY_NAMES = ("_find_marker", "_valid_tool_call_blocks")
 
@@ -152,7 +134,7 @@ AST_HASHES = {
     "_is_incomplete_duplicate_tool_prefix_control_residue": "cdc960280aaaba5d",
     "_json_schema_resolves_to_string": "28d4aee2fa0d2f5d",
     "_looks_like_partial_json": "db29cbfd7f4b898b",
-    "_parse_chat_tool_calls": "4499bf74b1707bd3",
+    "_parse_chat_tool_calls": "fdf97ea3f410aa1c",
     "_parsed_tool_call_from_block_body": "cb2955b4f42969a5",
     "_parsed_tool_call_from_function_xml": "217503da9a0deaec",
     "_parsed_tool_call_from_json": "7decb5f64b554148",
@@ -282,30 +264,6 @@ def test_owner_module_defines_every_moved_symbol() -> None:
 def test_owner_ast_matches_pre_move_api_ast(name: str, expected: str) -> None:
     node = _top_level_nodes(MODULE_PATH)[name]
     assert _ast_hash(node) == expected
-
-
-def test_api_imports_the_parser_names_its_application_uses() -> None:
-    tree = ast.parse(API_PATH.read_text(encoding="utf-8"))
-    imported: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "hipengine.server.chat_output":
-            imported.update(alias.name for alias in node.names)
-    assert imported == set(API_APPLICATION_NAMES)
-    assert imported <= set(MOVED_NAMES)
-
-    defined = {
-        name
-        for name, node in _top_level_nodes(API_PATH).items()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign))
-    }
-    assert defined.isdisjoint(set(MOVED_NAMES) | set(OWNER_ONLY_NAMES))
-
-
-@pytest.mark.parametrize("name", API_APPLICATION_NAMES)
-def test_api_reexports_the_identical_object(name: str) -> None:
-    import hipengine.server.api as api
-
-    assert getattr(api, name) is getattr(chat_output, name)
 
 
 def test_result_policy_imports_the_parser_names_its_application_uses() -> None:
@@ -1049,3 +1007,15 @@ def test_tool_call_name_prefix_text_oracle(name: str, expected: str) -> None:
 def test_partial_json_and_unclosed_tool_call_helpers(text, partial, unclosed) -> None:
     assert chat_output._looks_like_partial_json(text) is partial
     assert chat_output._has_unclosed_tool_call(text) is unclosed
+
+
+@pytest.mark.parametrize("tools, bare_allowed, is_call", [
+    (None, True, False), (TOOLS, False, False), (TOOLS, True, True)])
+def test_bare_json_answer_is_a_tool_call_only_when_tools_allow_it(tools, bare_allowed, is_call):
+    from hipengine.server.tool_results import _parse_chat_tool_calls_for_engine
+
+    text = '{"name": "Alice", "age": 30}'
+    parsed = _parse_chat_tool_calls_for_engine(
+        None, text, tools=tools, allow_bare_json_tools=bare_allowed)
+    assert bool(parsed.tool_calls) is is_call
+    assert parsed.text == ("" if is_call else text)

@@ -921,6 +921,7 @@ class Qwen35GGUFNextNExecutor:
         self._proposal_target_hidden: DeviceBuffer | None = None
         self._proposal_results: DeviceBuffer | None = None
         self._proposal_results_host: np.ndarray | None = None
+        self._proposal_tile_maxima: DeviceBuffer | None = None
         if self._lm_head_top1_kernel is not None:
             self._proposal_target_hidden = malloc(hidden_bytes, runtime=self.runtime)
             self._proposal_results = malloc(
@@ -930,6 +931,12 @@ class Qwen35GGUFNextNExecutor:
             self._proposal_results_host = np.empty(
                 (self.max_requests, _NEXTN_TOP1_RESULT_CAPACITY),
                 dtype=_NEXTN_TOP1_RESULT_DTYPE,
+            )
+            # One row of per-tile maxima per draft: enough to estimate a draft's
+            # probability without reading its whole vocabulary row.
+            self._proposal_tile_maxima = malloc(
+                self.max_requests * _NEXTN_TOP1_RESULT_CAPACITY * self._lm_head_top1_block_values.nbytes,
+                runtime=self.runtime,
             )
             self._proposal_graph_last_status = "ready"
         else:
@@ -961,6 +968,7 @@ class Qwen35GGUFNextNExecutor:
                 self._lm_head_top1_result,
                 self._proposal_target_hidden,
                 self._proposal_results,
+                self._proposal_tile_maxima,
                 *self._provider_root_state_snapshots,
             )
             if buffer is not None
@@ -1024,6 +1032,9 @@ class Qwen35GGUFNextNExecutor:
         }
         block_nbytes = (score_vocab // 8) * DType.FP32.itemsize
         self._lm_head_top1_block_values = malloc(block_nbytes, runtime=self.runtime)
+        # Kernels with wider tiles fill only a prefix; the rest must never count.
+        unused = np.full((block_nbytes // DType.FP32.itemsize,), -np.inf, dtype=np.float32)
+        copy_host_array_to_device(self._lm_head_top1_block_values, unused, runtime=self.runtime)
         self._lm_head_top1_block_indices = malloc(block_nbytes, runtime=self.runtime)
         self._lm_head_top1_result = malloc(DType.INT32.itemsize + DType.FP32.itemsize, runtime=self.runtime)
         self._lm_head_top1_kernel = kernel
@@ -2146,8 +2157,12 @@ class Qwen35GGUFNextNExecutor:
         budget: int,
         *,
         schedule: tuple | None = None,
+        start: int = 0,
     ) -> _Qwen35GGUFNextNProposalGraph:
-        """Capture a greedy chain with an eager-equivalent attention schedule."""
+        """Capture a greedy chain with an eager-equivalent attention schedule.
+
+        ``start`` continues a proposal that already holds that many drafts.
+        """
 
         if self.weights is None or self._proposal_target_hidden is None or self._proposal_results is None:
             raise RuntimeError("GGUF NextN proposal graph storage is unavailable")
@@ -2175,8 +2190,12 @@ class Qwen35GGUFNextNExecutor:
         token_ptr = self._token_buf.ptr + slot * DType.INT64.itemsize
         result_base = (
             self._proposal_results.ptr
-            + slot * _NEXTN_TOP1_RESULT_CAPACITY * _NEXTN_TOP1_RESULT_NBYTES
+            + (slot * _NEXTN_TOP1_RESULT_CAPACITY + int(start)) * _NEXTN_TOP1_RESULT_NBYTES
         )
+        first_row = slot * _NEXTN_TOP1_RESULT_CAPACITY + int(start)
+        if start:
+            target_hidden_ptr = self._proposal_history_hidden.ptr + (first_row - 1) * hidden_nbytes
+        tiles_nbytes = int(self._lm_head_top1_block_values.nbytes)
         try:
             runtime.device_synchronize()
             runtime.stream_begin_capture(stream)
@@ -2216,8 +2235,15 @@ class Qwen35GGUFNextNExecutor:
                     stream=stream,
                 ):
                     raise RuntimeError("GGUF NextN exact top-1 graph route became unavailable")
+                runtime.memcpy_async(
+                    self._proposal_tile_maxima.ptr + (first_row + depth) * tiles_nbytes,
+                    self._lm_head_top1_block_values.ptr,
+                    tiles_nbytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                    stream,
+                )
                 hidden_row_ptr = self._proposal_history_hidden.ptr + (
-                    slot * _NEXTN_TOP1_RESULT_CAPACITY + depth
+                    first_row + depth
                 ) * hidden_nbytes
                 runtime.memcpy_async(
                     hidden_row_ptr,
@@ -2282,7 +2308,16 @@ class Qwen35GGUFNextNExecutor:
             slot_scratch.position_host[0] = prior_position
             slot_scratch.context_host[0] = prior_context
 
-    def _proposal_graph_binding(self, *, slot: int, budget: int, schedule: tuple = ()) -> SpecGraphBinding:
+    @staticmethod
+    def _proposal_graph_key(slot: int, budget: int, start: int = 0) -> tuple[int, ...]:
+        """Name a captured chain; one that continues a proposal also names its offset."""
+
+        key = (int(slot), int(budget))
+        return (*key, int(start)) if start else key
+
+    def _proposal_graph_binding(
+        self, *, slot: int, budget: int, schedule: tuple = (), start: int = 0,
+    ) -> SpecGraphBinding:
         """Fingerprint every allocation the captured chain dereferences.
 
         The capture records kernels, so a pointer it reads is baked into the
@@ -2310,6 +2345,7 @@ class Qwen35GGUFNextNExecutor:
             "proposal_target_hidden": int(self._proposal_target_hidden.ptr),
             "proposal_results": int(self._proposal_results.ptr),
             "proposal_history_hidden": int(self._proposal_history_hidden.ptr),
+            "proposal_tile_maxima": int(self._proposal_tile_maxima.ptr),
         }
         for name in (
             "_lm_head_top1_block_values",
@@ -2341,7 +2377,7 @@ class Qwen35GGUFNextNExecutor:
                     for name, allocation in allocations.items():
                         addresses[f"weights.{label}.{name}"] = int(allocation.tensor.ptr)
         return SpecGraphBinding.build(
-            bucket=(int(slot), int(budget)),
+            bucket=self._proposal_graph_key(slot, budget, start),
             addresses=addresses,
             configuration=(
                 int(self.hidden_size),
@@ -2430,11 +2466,13 @@ class Qwen35GGUFNextNExecutor:
         budget: int,
         *,
         schedule: tuple | None = None,
+        start: int = 0,
     ) -> _Qwen35GGUFNextNProposalGraph | None:
         """Return the cached chain for this binding, capturing when it drifted."""
 
-        key = (int(slot), int(budget))
-        binding = self._proposal_graph_binding(slot=slot, budget=budget, schedule=schedule or ())
+        key = self._proposal_graph_key(slot, budget, start)
+        binding = self._proposal_graph_binding(
+            slot=slot, budget=budget, schedule=schedule or (), start=start)
         graph, reason = self._proposal_graphs.acquire(key, binding)
         if graph is not None:
             return graph
@@ -2455,7 +2493,7 @@ class Qwen35GGUFNextNExecutor:
             binding,
             lambda: self._capture_exact_chain_graph(request_id, slot, budget, **(
                 {"schedule": schedule} if schedule is not None else {}
-            )),
+            ), start=int(start)),
             self._close_proposal_graph,
         )
         if graph is None:
@@ -2477,8 +2515,13 @@ class Qwen35GGUFNextNExecutor:
         *,
         candidate_budget: int,
         cached_only: bool,
+        start: int = 0,
     ) -> Qwen35GGUFNextNDeviceProposal | None:
-        """Launch one graph chain and leave its top-1 rows device-resident."""
+        """Launch one graph chain and leave its top-1 rows device-resident.
+
+        With ``start``, ``token_id`` and ``position`` are those of the last draft
+        already held, and the result describes only the added rows.
+        """
 
         budget = int(candidate_budget)
         if (
@@ -2498,11 +2541,12 @@ class Qwen35GGUFNextNExecutor:
             # A cached-only launch must still reject a drifted binding; the
             # capture path is deliberately not entered on this route.
             graph, _reason = self._proposal_graphs.acquire(
-                (int(slot), budget),
-                self._proposal_graph_binding(slot=slot, budget=budget, schedule=schedule),
+                self._proposal_graph_key(slot, budget, start),
+                self._proposal_graph_binding(
+                    slot=slot, budget=budget, schedule=schedule, start=start),
             )
         else:
-            graph = self._proposal_graph(request_id, slot, budget, schedule=schedule)
+            graph = self._proposal_graph(request_id, slot, budget, schedule=schedule, start=start)
         if graph is None:
             self._proposal_graph_last_status = "device_handoff_cache_miss"
             return None
@@ -2511,7 +2555,7 @@ class Qwen35GGUFNextNExecutor:
         token_ptr = self._token_buf.ptr + slot * DType.INT64.itemsize
         result_ptr = (
             self._proposal_results.ptr
-            + slot * _NEXTN_TOP1_RESULT_CAPACITY * _NEXTN_TOP1_RESULT_NBYTES
+            + (slot * _NEXTN_TOP1_RESULT_CAPACITY + int(start)) * _NEXTN_TOP1_RESULT_NBYTES
         )
         slot_scratch = self.scratch.for_slot(slot, span_role="decode")
         self._token_host[slot] = int(token_id)
@@ -2525,7 +2569,7 @@ class Qwen35GGUFNextNExecutor:
         # stream reads it. Order even an aliased seed before graph replay.
         runtime.event_record(graph.seed_ready_event, 0)
         runtime.stream_wait_event(stream, graph.seed_ready_event)
-        if int(target_hidden.ptr) != int(target_hidden_ptr):
+        if not start and int(target_hidden.ptr) != int(target_hidden_ptr):
             runtime.memcpy_async(
                 target_hidden_ptr,
                 target_hidden.ptr,
@@ -2552,7 +2596,7 @@ class Qwen35GGUFNextNExecutor:
         runtime.event_record(graph.completion_event, stream)
         final_hidden_ptr = self._final_hidden_buf.ptr + slot * hidden_nbytes
         hidden_rows_ptr = self._proposal_history_hidden.ptr + (
-            slot * _NEXTN_TOP1_RESULT_CAPACITY
+            slot * _NEXTN_TOP1_RESULT_CAPACITY + int(start)
         ) * hidden_nbytes
         slot_scratch.position_host[0] = int(position) + budget - 1
         slot_scratch.context_host[0] = int(position) + budget
@@ -2624,6 +2668,49 @@ class Qwen35GGUFNextNExecutor:
             target_hidden,
             candidate_budget=int(candidate_budget),
             cached_only=True,
+        )
+
+    def read_proposal_confidence(self, proposal: Qwen35GGUFNextNDeviceProposal) -> tuple[int, float]:
+        """Wait for a proposal; return its last token and the probability of the chain.
+
+        Each draft's probability uses the largest score of every vocabulary tile
+        in place of all scores, so it is a slight overestimate.
+        """
+
+        slot = self._slot(proposal.request_id)
+        assert self._proposal_results_host is not None and self._proposal_tile_maxima is not None
+        rows = self._proposal_results_host[slot, : proposal.budget]
+        tiles_nbytes = int(self._lm_head_top1_block_values.nbytes)
+        maxima = np.empty((proposal.budget, tiles_nbytes // DType.FP32.itemsize), dtype=np.float32)
+        for host, device_ptr in (
+            (rows, proposal.result_ptr),
+            (maxima, self._proposal_tile_maxima.ptr + slot * _NEXTN_TOP1_RESULT_CAPACITY * tiles_nbytes),
+        ):
+            self.runtime.memcpy_async(
+                host_array_ptr(host), device_ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST, proposal.stream)
+        self.runtime.stream_synchronize(proposal.stream)
+        log_probability = -np.log(np.exp(maxima - rows["value"][:, None]).sum(axis=1)).sum()
+        return int(rows["token"][-1]), float(np.exp(log_probability))
+
+    def extend_device_proposal(
+        self, proposal: Qwen35GGUFNextNDeviceProposal, *, last_token: int, extra: int,
+    ) -> Qwen35GGUFNextNDeviceProposal | None:
+        """Continue a finished proposal by ``extra`` drafts through a cached graph."""
+
+        added = self._launch_graph_chain_device(
+            proposal.request_id, int(last_token), proposal.root_position + proposal.budget,
+            proposal.final_hidden, candidate_budget=int(extra), cached_only=False,
+            start=proposal.budget,
+        )
+        if added is None:
+            return None
+        budget = proposal.budget + int(extra)
+        return replace(
+            added, root_token=proposal.root_token, root_position=proposal.root_position,
+            budget=budget, result_ptr=proposal.result_ptr,
+            result_nbytes=budget * _NEXTN_TOP1_RESULT_NBYTES,
+            hidden_rows=Tensor.from_handle(
+                proposal.hidden_rows.ptr, (budget, self.hidden_size), DType.BF16, Device("hip", 0)),
         )
 
     def materialize_device_proposal(

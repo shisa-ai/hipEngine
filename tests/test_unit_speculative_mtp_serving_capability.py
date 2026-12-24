@@ -9,11 +9,8 @@ from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 from hipengine.llm import LLM
 from hipengine.models.kv_capabilities import ModelArtifactIdentity
 from hipengine.models.qwen35 import Qwen35GGUFModel, Qwen35MoeGGUFModel
-from hipengine.server.api import (
-    ServerConfig,
-    _log_pretty_startup_summary,
-    _speculation_startup_text,
-)
+from hipengine.server.config import ServerConfig
+from hipengine.server.startup import _log_pretty_startup_summary, _speculation_startup_text
 from hipengine.speculative.serving import (
     STRUCTURAL_REJECTION_AXES,
     SpeculativeMTPServingEvidence,
@@ -892,19 +889,28 @@ def test_serving_budget_prefers_the_published_owner_depth(
 
 
 def test_gfx1151_moe_automatic_ar_keeps_explicit_mtp_capability():
-    from hipengine.server.api import _serving_plan_route_decision
+    from hipengine.server.speculation_intent import SpeculationIntent
+    from hipengine.server.speculation_routing import _serving_plan_route_decision
 
     plugin = Qwen35MoeGGUFModel()
     key = _key(candidate_budget=2, resident_capacity=4, artifact_sha256=None,
                artifact_execution_fingerprint=None, content_verified=False)
-    plan = plugin.resolve_speculative_mtp_serving_plan(key=key).as_dict()
-    assert plan["admitted"] and not plan["automatic_eligible"]
-    for requested, expected in (("speculative_mtp_auto", "default"),
-                                ("speculative_mtp", "speculative_mtp")):
-        route, _ = _serving_plan_route_decision(
-            plan, requested_route=requested, group_rows=1, output_horizon_tokens=128,
+    # Enabled serving uses the same route for implicit and explicit requests.
+    for mode, requested, expected in (
+        ("automatic", "speculative_mtp_auto", "default"),
+        ("automatic", "speculative_mtp", "default"),
+        ("explicit", "speculative_mtp", "speculative_mtp"),
+    ):
+        plan = plugin.resolve_speculative_mtp_serving_plan(
+            key=key, request_mode=mode,
+        ).as_dict()
+        assert plan["request_mode"] == mode
+        assert plan["admitted"] and not plan["automatic_eligible"]
+        route, decision = _serving_plan_route_decision(
+            plan, intent=SpeculationIntent(mtp=mode == "explicit" or None), requested_route=requested, group_rows=1, output_horizon_tokens=128,
         )
         assert route == expected
+        assert decision["static_intent_allowed"] is (mode == "explicit")
 
 
 def test_qwen36_moe_production_c1_k2_plan_is_exact_automatic_scope() -> None:

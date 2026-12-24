@@ -257,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
     from fastapi.testclient import TestClient
 
     from hipengine import LLM
-    from hipengine.server.api import ServerConfig, create_app
+    from hipengine.server.api import create_app
+    from hipengine.server.config import ServerConfig
 
     _install_probes()
     served_model = "qwen38-lease-probe"

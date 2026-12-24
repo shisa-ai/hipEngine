@@ -1,0 +1,70 @@
+# earlier	later	set	note
+978b21694	fadc3a08c	tuned	split -> cancelled/unadmitted halves (R5,R6)
+5dec49c46	fadc3a08c	tuned	key fixed once -> key still incomplete (R1)
+8f4f1ee12	c255bc8ec	tuned	image usage -> two reasoning counts (R7)
+75216bf5e	978b21694	tuned	plan at width -> 501
+106389693	88ab4042d	tuned	bucket key -> lost batching
+3ac1b8e01	91ead6bba	tuned	shared relax -> tool phase lost
+747c9a947	475ac277b	tuned	stream failures counted -> not consecutive
+747c9a947	fdcecee0d	tuned	stream failures counted -> double count
+6860c597a	27aa1f944	tuned	HipError at launch -> hipBLASLt untyped
+6860c597a	fdcecee0d	tuned	HipError at launch -> native graph untyped
+27aa1f944	26da1fb97	tuned	typed hipBLASLt -> fault check misses it
+b2e801cb5	20b4cfea7	tuned	device faults visible -> fallback ignores them
+742ebf03e	2ca7f5fc1	tuned	one slot view -> borrowed teardown
+03596cd9c	d9a7645e8	tuned	flush before reset -> scatter rewrites shared
+7fbe0203d	e0104a260	tuned	draft constraints -> rng draws
+aeb5066c7	13ee3ee06	tuned	retire failed group -> single rows
+aeb5066c7	37856bde5	tuned	retire failed group -> shared pages
+29fac2efe	b0e1f080f	tuned	rollback preserves -> AR fallback lost
+83261689e	b0e1f080f	tuned	refuse fallback pending -> AR fallback lost
+99c30255c	3e2087b6d	tuned	uncertain commits -> draft restores
+b27a82a4c	75216bf5e	tuned	replan streams -> plan reuse
+7a237e4eb	10b6606bc	untuned	refactor: finish explicit GGUF -> fix: respect projection input capability
+ccb65a3e3	8e686ad46	untuned	fix: preserve model-default EO -> fix: preserve speculative control finish
+3681d6819	f577dd1c9	untuned	feat: route explicitly qualifi -> fix: keep multi-request C1-qualified bat
+27ce98adf	00be12fc1	untuned	fix: drain MoE resident slab f -> fix: drain MoE slab accounting release a
+24baa2bad	7fc8b5195	untuned	refactor: resolve target rowti -> fix: preserve unified arithmetic plan in
+a1ed25ee6	c12d1dde4	untuned	fix: prefill a cache miss tail -> fix: reuse MTP prefixes first cached by
+2afb609e3	100852068	untuned	fix: find exact Surya vision c -> fix: classify Surya vision budget reject
+2cb4cb406	31a6acac6	untuned	perf: multi-column GDN prefill -> fix: the promoted GDN tile16 binding was
+0bade0208	549f1cd8c	untuned	fix: bind verifier Q4 rowtile  -> fix: bind recurrent state allocation to
+42a61ad7e	fb85a0f6d	untuned	perf: screen production Q4 R36 -> fix: evaluate production Q4 rowtiles at
+d63d1790c	c80604951	untuned	feat: pad physical C2 target g -> fix: free target pad scratch on adapter
+cf2402aa3	4673a4361	untuned	refactor: add owned packed dec -> fix: forward resident decode selection t
+a46aaf6e3	b202bbf7b	untuned	docs: close fixed dispatch-cac -> fix: record staged-F32 engagement after
+1ae96ce44	6624191ab	untuned	fix: retire stale PARO scratch -> fix: retire remaining PARO scratch views
+adf95e277	e57d0a2e9	untuned	fix: P4 allocator fall-through -> fix: allocator regression + withdrawn cw
+31a6acac6	1f7f245ed	untuned	fix: the promoted GDN tile16 b -> fix: the q4_k_m production manifest decl
+6805b0fbb	abbf1c6c7	untuned	fix: give multimodal answers t -> fix: keep concurrent MTP requests from k
+571c00dc7	dad33fcce	untuned	feat: export the packed-prefil -> fix: the P6e service harness never enabl
+ef4a79afa	e9cfd990c	untuned	fix: schedule Flash-Next MTP w -> fix: bind Flash-Next thinking budgets to
+b0b00907d	26674f631	untuned	docs: retain direct greedy MTP -> fix: limit INT8 diagnostic override to r
+da8df8d0a	7e6f66691	untuned	fix: preserve hard thinking po -> fix: buffer HTTP stop requests before pu
+3d96ed8e5	7f3137aa9	untuned	refactor: move dense Q4 compar -> fix: validate default Laguna F16 range b
+ff467660c	7058131ff	untuned	refactor: replace head-major p -> fix: reserve rounded per-slot gapped gat
+9bc0a0d79	bb5f87442	untuned	fix: qualify packed C1 target  -> fix: preserve explicit native C1 ownersh
+dacba2a22	d51414ab9	untuned	perf: remove rejected mixed R8 -> fix: route two-wave Q4 through physical
+552d89666	568cef697	untuned	feat: price bounded scratch pr -> fix: price contiguous head-major scratch
+a7a4252f1	1d9b1e7d3	untuned	docs: reconcile retired router -> fix: name nonpersistent router counter o
+198828a97	34e149039	untuned	refactor: bind Qwen4Exp WMMA l -> fix: isolate WMMA execution scopes and r
+763e59ad9	458684c29	untuned	fix: release prompt claim afte -> fix: roll back provisional prompt provid
+25ef66b27	1e8665c22	untuned	refactor: confine packed works -> fix: grow compatible storage for confine
+b612abc14	de8b537cd	untuned	refactor: plan prefix-bounded  -> fix: return pooled blocks after admissio
+2a021a573	4886d4445	untuned	refactor: own GGUF graph and n -> fix: admit implemented tail-four KV grap
+f6a43be5a	69ed416d7	untuned	fix: complete the MTP accept p -> fix: make MTP staging teardown failure-s
+60aaf3c73	143ed391a	untuned	perf: promote corrected physic -> fix: route two-wave Q4 through physical
+b3547b042	20834a542	untuned	refactor: bind router producer -> fix: preserve mixed telemetry on termina
+2d8b8b1f4	324183a03	untuned	perf: pipeline the exact Q8 co -> fix: restore the recovery-flag invariant
+520928e5c	42f729b19	untuned	docs: reconcile staged long ve -> fix: honor caller-owned Q5 planar worksp
+70174e5cf	1eb87ec55	untuned	fix: drain speculative admissi -> fix: drain staged speculative admission
+57f881bd1	4c5fa02cc	untuned	kernel: add selected-vocabular -> fix: route selected draft head through p
+8ce0622a6	e208417fb	untuned	feat: add full-model N-row bat -> fix: enforce batch runner ownership and
+d79d71003	0dc53cf26	untuned	perf: route Qwen4Exp short den -> fix: keep short dense route out of produ
+25ef66b27	b09f230c6	untuned	refactor: confine packed works -> fix: replace mixed packed growth with a
+4a58b05f7	603d91ffe	untuned	refactor: remove test-only pre -> fix: roll back GGUF resident startup acq
+0bd9ae7c3	d09c26931	untuned	feat: find the Flash-Next MTP  -> fix: rotate Flash-Next prefill chunks so
+31d6a7361	ba3ae53aa	untuned	fix: drain target prefix owner -> fix: drain every prefix entry during fai
+c21f97266	392d20a60	untuned	fix: bound dense Llama prompts -> fix: default the dense Llama context to
+79b4bb6eb	906bd9852	untuned	fix: preflight optional head-m -> fix: keep optional scratch memory pricin
+ddfa8c42b	a812f162b	untuned	feat: qualify scoped Qwen4Exp  -> fix: establish F16 Q5_1 down 16-row tile

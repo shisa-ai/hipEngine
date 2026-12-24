@@ -13,7 +13,7 @@ Status by area (2026-12-22):
 | Model-native reasoning controls | Implemented. Fixes from live probes and review: Qwen3.x template-opened `<think>` split (`48890ecbc`), JSON-object forcing inside open reasoning (`c44046545`), omission equal to the default level (`73ea92b15`), binary on budget (`8cf5c7eb5`) and its effort aliases (`b48d0b16b`), `allow_unbounded` as a cap modifier only (`8932bb020`), off-mechanism capability report (`2e24e9eef`) |
 | Qwen4 live controls and route comparison | Probe and task battery done; ordinary prompts keep `greedy_speculative_mtp`, JSON keeps `grammar_greedy`. Published benchmark rows not rerun |
 | Qwen3.6 budget consistency | Done: omission, `enable_thinking: true`, `on`/`enable`/`enabled`/`true` and explicit `high` install the same budget |
-| Qwen3.6 deterministic generation | Open, separate P1 (handed off): output depends on radix prefix-cache history; trigger identified, mechanism unconfirmed; see [Qwen3.6 history-dependent output](#qwen36-history-dependent-output) |
+| Qwen3.6 deterministic generation | Fixed for the reported radix-cache history reproducer; see [Qwen3.6 history-dependent output](#qwen36-history-dependent-output) |
 | Inkling 2 Mini | Channel parsing (`c71c6f82f`), off by template plus token suppression (`5aa3699fa`), native message grammar for JSON, choice, regex and tools (`98d0ac6fa`, `acfde764f`). Speculative (DSpark) grammar is refused explicitly |
 | Muse 1.0 | Live mapping established as an engine-supported scale |
 | NemoChonk | Live behavior and task battery checked; historical MTP rows remain at `low` |
@@ -891,17 +891,17 @@ UD-Q4_K_M, greedy, `max_tokens` 8192; artifact
   token 0 and up to 0.16 within 24 tokens, while on a fresh server 24 and 8192
   are bit-identical.
 
-Trigger identified, mechanism unconfirmed. The leading hypothesis is that a
-request with a large reservation lays out or schedules its KV differently once
-cache pages are pinned, which changes the arithmetic. The exact KV placement
-or kernel schedule has not been observed, and state corruption has not been
-excluded. This breaks same-schedule determinism: one request's greedy output
-depends on what the server served before. It is open as a separate P1
-investigation, handed to another machine on 2026-12-22. Until it is fixed,
-identity comparisons on a radix-cache server must run each arm on a fresh
-server or compare within one cache state.
+**Resolution.** Evicting a retained prefix left a gap in the next allocation.
+For short prompts, that gap selected a different prefill executor even on a
+cache miss. `a78dbe62f` made the executor independent of placement when a
+BF16 gather is available. Related fixes removed scratch overlap, waited for
+startup smoke before publishing readiness, and aligned the processed-argmax
+miss tail with packed prefill on hits. In the [follow-up replay](../../benchmarks/results/2026-12-22-gfx1151-prefix-history-determinism.json),
+no probe fingerprint changed and all five full outputs matched between
+default and `high`. This comparison holds the schedule fixed; it does not
+establish identity across different decode batch widths.
 
-Qwen3.8-27B (same generator family) shows the same dependence on its JSON
+Before these fixes, Qwen3.8-27B (same generator family) showed the same dependence on its JSON
 path: fresh-server probes on two code versions agree on all 49 rows, while
 the JSON rows of an earlier run on a server with prior requests differ
 (still valid, different numbers and lengths).

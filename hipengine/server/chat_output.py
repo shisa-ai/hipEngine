@@ -346,6 +346,7 @@ def _parse_chat_tool_calls(
     text: str,
     *,
     tools: Sequence[Mapping[str, Any]] | None = None,
+    allow_bare_json: bool = True,
 ) -> _ParsedChatOutput:
     calls: list[_ParsedToolCall] = []
     text_parts: list[str] = []
@@ -355,7 +356,7 @@ def _parse_chat_tool_calls(
         calls.append(block.parsed)
         last_end = block.end
     text_parts.append(text[last_end:])
-    if not calls:
+    if not calls and allow_bare_json:
         stripped = text.strip()
         parsed = _parsed_tool_call_from_json(stripped, raw_text=stripped)
         if parsed is not None:
