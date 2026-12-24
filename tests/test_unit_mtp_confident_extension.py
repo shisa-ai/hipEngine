@@ -70,12 +70,42 @@ def test_the_longer_target_graph_is_captured_on_first_use():
     {"extra": 0},                                              # operator-set depth
     {"drafted": 2},                                            # the plan was cut short
     {"reasons": ["remaining_decode"]},                         # no room to verify five
-    {"reasons": ["target_graph_not_cached", "capture_failed"]},
+    {"reasons": ["target_graph_not_cached", None, "capture_failed"]},
 ])
 def test_the_planned_proposal_stands_without_reading_it_back(kwargs):
     drafted, calls = _extend(0.99, **kwargs)
     assert drafted == kwargs.get("drafted", 3)
     assert ("read",) not in calls
+
+
+@pytest.mark.parametrize("probability", [0.9, 0.1])
+def test_the_drafted_chain_keeps_a_graph_when_the_longer_capture_closes_it(probability):
+    """Growing the verifier's buffers closes every live graph, also the one in use."""
+
+    graphs = {3}
+
+    class Verifier:
+        def device_proposal_ready(self, budget, *, remaining_decode):
+            self.last_device_proposal_fallback_reason = (
+                None if budget in graphs else "target_graph_not_cached")
+            return budget in graphs
+
+    def capture(ids, **_):
+        if len(ids) == 6 and 5 not in graphs:
+            graphs.clear()
+        graphs.add(len(ids) - 1)
+
+    adapter = object.__new__(mtp2.Qwen35GGUFMTP2Adapter)
+    adapter.candidate_budget, adapter.confident_extra_drafts = 3, 2
+    executor = SimpleNamespace(
+        read_proposal_confidence=lambda p: (77, probability),
+        extend_device_proposal=lambda p, **_: replace(p, budget=5, result_nbytes=40, hidden_rows=None))
+    result = adapter._extend_confident_proposal(
+        SimpleNamespace(request_id=0, verifier=Verifier(), provider=SimpleNamespace(executor=executor)),
+        SimpleNamespace(prepare_native_spec_target_graph=capture),
+        _proposal(), max_drafts=5, remaining_decode=50)
+    assert result.budget == (5 if probability > 0.6 else 3)
+    assert result.budget in graphs
 
 
 def test_a_failed_extension_keeps_the_planned_drafts():
