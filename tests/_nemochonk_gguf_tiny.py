@@ -34,6 +34,11 @@ def tiny_metadata() -> dict:
     return {"general.architecture": "mistral-large5", **{f"mistral-large5.{k}": v for k, v in arch.items()}}
 
 
+def short(values) -> np.ndarray:
+    """FP32 values that BF16 represents, as the release's router and convolution weights."""
+    return (np.asarray(values, "<f4").view("<u4") & 0xFFFF0000).view("<f4")
+
+
 def packed(rng, kind: int, rows: int, width: int) -> np.ndarray:
     """Random stored rows whose decoded values are near 1 / sqrt(width)."""
     layout = quant_layout(kind)
@@ -85,7 +90,7 @@ def tiny_tensors(metadata: dict, seed: int = 0) -> tuple[dict, dict]:
             value = rng.normal(0, shape[-1] ** -0.5, shape).astype("<f4")
             put(name, BF16, shape, (value.view("<u4") >> 16).astype("<u2"))
         elif "gate_inp" in name:
-            put(name, F32, shape, rng.normal(0, shape[-1] ** -0.5, shape).astype("<f4"))
+            put(name, F32, shape, short(rng.normal(0, shape[-1] ** -0.5, shape)))
         else:
             put(name, U27_1, shape, packed(rng, U27_1, *shape))
             rotated[name] = block_of(name)
@@ -93,7 +98,7 @@ def tiny_tensors(metadata: dict, seed: int = 0) -> tuple[dict, dict]:
         stem = f"blk.{block.index}."
         if block.is_gdp:
             shape = (spec.gdp_conv_dim, spec.gdp_conv_kernel)
-            put(stem + "ssm_conv1d.weight", F32, shape, rng.normal(0, 0.6, shape).astype("<f4"))
+            put(stem + "ssm_conv1d.weight", F32, shape, short(rng.normal(0, 0.6, shape)))
         if not block.is_moe:
             continue
         for projection, stack in EXPERT_STACKS.items():
@@ -141,9 +146,10 @@ def write_gguf(path: Path, metadata: dict, tensors: dict) -> None:
     path.write_bytes(bytes(head) + bytes(-len(head) % 32) + bytes(body))
 
 
-def write_tiny_nemochonk_gguf(folder: Path, *, seed: int = 0, drop: str | None = None) -> Path:
+def write_tiny_nemochonk_gguf(folder: Path, *, seed: int = 0, drop: str | None = None, **settings) -> Path:
+    """``settings`` replace architecture values, with ``__`` for a dot."""
     folder.mkdir(parents=True, exist_ok=True)
-    metadata = tiny_metadata()
+    metadata = tiny_metadata() | {f"mistral-large5.{k.replace('__', '.')}": v for k, v in settings.items()}
     tensors, rotated = tiny_tensors(metadata, seed)
     tensors.pop(drop, None)
     signs = np.random.default_rng(seed + 1).choice([-1, 1], sum(WIDTHS))

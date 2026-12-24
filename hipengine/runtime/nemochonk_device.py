@@ -1427,6 +1427,14 @@ class NemochonkDeviceWeights:
     def w8_for(self, weight_ptr: int) -> tuple[int, int] | None:
         return self._w8_by_bf16_ptr.get(int(weight_ptr))
 
+    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
+        """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
+        return False
+
+    def packed_experts(self, block, ws, tokens) -> bool:
+        """Weighted expert outputs into ``pair_accum``, if this block's experts are in a packed format."""
+        return False
+
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
 
@@ -2019,8 +2027,6 @@ class NemochonkDeviceRunner:
         kv_page_size: int = 16,
         kv_pool_pages: int | None = None,
     ) -> None:
-        if spec.gdp_decay_lower_bound is not None:
-            raise NemochonkDeviceError("the GDP kernels have no decay lower bound")
         self.spec = spec
         self.weights = weights
         self.runtime = weights.runtime
@@ -2063,6 +2069,9 @@ class NemochonkDeviceRunner:
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
+        self._decay_min = (
+            float("-inf") if spec.gdp_decay_lower_bound is None else spec.gdp_decay_lower_bound
+        )
         self._w8_max_rows = 4
         self._lowp_expand_ptr = 0
         self._lowp_expand_bytes = 0
@@ -2847,6 +2856,8 @@ class NemochonkDeviceRunner:
         return True
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        if self.weights.packed_product(x, weight, out, rows, in_features, out_features):
+            return
         lowp = self.weights.lowp_for(weight)
         if (
             lowp is not None
@@ -3909,6 +3920,7 @@ class NemochonkDeviceRunner:
                     decay_beta_rows,
                     state_snap if save_snapshots else 0,
                     tokens if save_snapshots else 0,
+                    self._decay_min,
                 )
                 if (
                     tokens >= self.GDP_PREFILL_MIN_TOKENS
@@ -4057,10 +4069,6 @@ class NemochonkDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr(f"b{b}.expert_w1")
-                bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                bank_w2 = w.ptr(f"b{b}.expert_w2")
-                bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
                 bias_ptr = (
                     w.ptr(f"b{b}.router_bias")
                     if spec.use_load_balancing_bias
@@ -4080,7 +4088,15 @@ class NemochonkDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                packed = w.packed_experts(b, self.ws, tokens)
+                if not packed:
+                    bank_w1 = w.ptr(f"b{b}.expert_w1")
+                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
+                    bank_w2 = w.ptr(f"b{b}.expert_w2")
+                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                if packed:
+                    pass
+                elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -4694,6 +4710,7 @@ class NemochonkDeviceRunner:
                         decay_beta_rows,
                         state_snap if save_snapshots else 0,
                         rows if save_snapshots else 0,
+                        self._decay_min,
                     )
                     if (
                         rows >= self.GDP_PREFILL_MIN_TOKENS
@@ -4852,10 +4869,6 @@ class NemochonkDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr(f"b{b}.expert_w1")
-                bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                bank_w2 = w.ptr(f"b{b}.expert_w2")
-                bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
                 bias_ptr = (
                     w.ptr(f"b{b}.router_bias")
                     if spec.use_load_balancing_bias
@@ -4881,7 +4894,15 @@ class NemochonkDeviceRunner:
                     # equal to grouped MoE.
                     use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                packed = w.packed_experts(b, self.ws, total_tokens)
+                if not packed:
+                    bank_w1 = w.ptr(f"b{b}.expert_w1")
+                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
+                    bank_w2 = w.ptr(f"b{b}.expert_w2")
+                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                if packed:
+                    pass
+                elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,

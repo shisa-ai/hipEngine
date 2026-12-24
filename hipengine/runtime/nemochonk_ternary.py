@@ -1,0 +1,264 @@
+"""Device weights of a ternary NemoChonk GGUF for ``NemochonkDeviceRunner``.
+
+Attention, dense, shared and expert matrices stay in their packed GGUF formats.
+Weights the release stores as BF16 values, and the Q6_K embedding and output
+head, are uploaded as BF16.
+"""
+from __future__ import annotations
+
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import numpy as np
+
+from hipengine.core.hip import HipMemcpyKind
+from hipengine.kernels.hip_gfx1151 import ternary_g128
+from hipengine.loading.nemochonk import float32_to_bf16_bits
+from hipengine.loading.nemochonk_gguf import EXPERT_STACKS, NemochonkGGUFWeights
+from hipengine.quant.gguf import dequantize_gguf_data
+from hipengine.runtime.nemochonk_device import NemochonkDeviceError, NemochonkDeviceWeights, _pread_into
+
+# Rows of a packed product per launch; experts run this many tokens at a time.
+_ROWS = 16
+_UPLOAD_BYTES = 64 << 20
+
+
+@dataclass(frozen=True)
+class _Matrix:
+    kind: int
+    signs: int
+    block: int
+
+
+@dataclass(frozen=True)
+class _Tier:
+    kind: int
+    weight: int
+    scale: int
+    id_map: int
+
+
+@dataclass(frozen=True)
+class _Experts:
+    signs: int
+    block: int
+    tiers: tuple[_Tier, ...]
+
+
+class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
+    """Uploads ``NemochonkGGUFWeights`` and runs its packed products."""
+
+    def __init__(self, host: NemochonkGGUFWeights, *, target_arch: str = "gfx1151", runtime=None, allocator=None,
+                 progress: bool = False) -> None:
+        self.host = host
+        self._matrices: dict[int, _Matrix] = {}
+        self._experts: dict[int, dict[str, _Experts]] = {}
+        self._signs: dict[int, int] = {}
+        super().__init__(host.spec, host, target_arch=target_arch, runtime=runtime, allocator=allocator,
+                         progress=progress)
+
+    # -- loading -----------------------------------------------------------
+    def _load(self) -> None:
+        started = time.perf_counter()
+        spec, names = self.spec, self.host.names
+        self.library = ternary_g128.build_ternary_g128()
+        self._staging = self.runtime.host_malloc(_UPLOAD_BYTES)
+        self._files: dict[object, int] = {}
+        try:
+            for width, signs in self.host.rotations.signs.items():
+                self._signs[width] = self._put(f"signs.{width}", np.asarray(signs, np.int8))
+            self._put_bf16("embed", "model.embed_tokens.weight")
+            self._put_bf16("lm_head", "lm_head.weight")
+            self._put_f32("final_norm", "model.norm.weight")
+            self._put_f32("final_read", "model.wide_residual_readout.read_logit")
+            for block in spec.blocks:
+                self._load_block(block, names)
+        finally:
+            self.runtime.host_free(self._staging)
+            for fd in self._files.values():
+                os.close(fd)
+            self._files.clear()
+        width = max(spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts, spec.hidden_size,
+                    spec.q_width, spec.gdp_output_dim, spec.expert_latent_dim)
+        pairs = _ROWS * spec.num_experts_per_tok
+        self._staged = self._alloc("ternary.staged", max(
+            _ROWS * ternary_g128.staged_bytes(width), pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
+        self._hidden = self._alloc("ternary.hidden", pairs * spec.expert_hidden_dim * 4)
+        self.load_seconds = time.perf_counter() - started
+
+    def _load_block(self, block, names) -> None:
+        spec, b, model = self.spec, block.index, f"model.layers.{block.index}"
+        attn, mlp = f"{model}.self_attn", f"{model}.mlp"
+
+        def wide(short: str, owner: str) -> None:
+            for leaf, key in (("read_logit", "read"), ("write_logit", "write"), ("retention_logit", "ret")):
+                self._put_f32(f"b{b}.{short}_{key}", f"{model}.{owner}.{leaf}")
+
+        self._put_f32(f"b{b}.input_norm", f"{model}.input_layernorm.weight")
+        wide("attn", "attention_wide_residual")
+        if block.is_gdp:
+            self._put_packed(f"b{b}.gdp_in_proj", [f"{attn}.{part}.weight" for part in ("wq", "wk", "wv", "wo_gate")])
+            self._put_packed(f"b{b}.gdp_o_proj", [f"{attn}.o_proj.weight"])
+            self._put_bf16(f"b{b}.gdp_conv_w", *(f"{attn}.{part}_conv1d.weight" for part in "qkv"))
+            self._put_bf16(f"b{b}.gdp_decay_beta", f"{attn}.w_decay.weight", f"{attn}.w_beta.weight")
+            for key, leaf in (("gdp_o_norm", "o_norm.weight"), ("gdp_a_log", "A_log"), ("gdp_dt_bias", "dt_bias")):
+                self._put_f32(f"b{b}.{key}", f"{attn}.{leaf}")
+        else:
+            self._put_packed(f"b{b}.qkv", [f"{attn}.{part}.weight" for part in ("wq", "wk", "wv")])
+            self._put_packed(f"b{b}.attn_o_proj", [f"{attn}.o_proj.weight"])
+        if block.has_indexer:
+            idx = f"{attn}.indexer"
+            for key, leaf in (("q_norm_w", "q_input_norm.weight"), ("q_norm_b", "q_input_norm.bias"),
+                              ("k_norm_w", "k_norm.weight"), ("k_norm_b", "k_norm.bias")):
+                self._put_f32(f"b{b}.idx_{key}", f"{idx}.{leaf}")
+            self._put_bf16(f"b{b}.idx_wq_b", f"{idx}.wq_b.weight")
+            self._put_bf16(f"b{b}.idx_wk_weights", f"{idx}.wk.weight", f"{idx}.weights_proj.weight")
+        if not block.has_ffn:
+            return
+        self._put_f32(f"b{b}.post_norm", f"{model}.post_attention_layernorm.weight")
+        wide("ffn", "ffn_wide_residual")
+        if not block.is_moe:
+            self._put_packed(f"b{b}.ffn_w1", [f"{mlp}.w1.weight"])
+            self._put_packed(f"b{b}.ffn_w2", [f"{mlp}.w2.weight"])
+            return
+        self._put_f32(f"b{b}.shortcut_norm", f"{mlp}.shortcut_norm.weight")
+        self._put_f32(f"b{b}.shortcut_read", f"{mlp}.shortcut_wide_residual.read_logit")
+        self._put_f32(f"b{b}.router_bias", f"{mlp}.router_biases")
+        self._put_f32(f"b{b}.routed_norm", f"{mlp}.routed_expert_norm.weight")
+        self._put_bf16(f"b{b}.gate_w", f"{mlp}.gate.weight")
+        for key, leaf in (("routed_down", "routed_expert_down_proj"), ("routed_up", "routed_expert_up_proj"),
+                          ("shared_w1", "shared_experts.w1"), ("shared_w2", "shared_experts.w2")):
+            self._put_packed(f"b{b}.{key}", [f"{mlp}.{leaf}.weight"])
+        self._experts[b] = {projection: self._put_experts(b, projection) for projection in EXPERT_STACKS}
+
+    def _put(self, key: str, values: np.ndarray) -> int:
+        values = np.ascontiguousarray(values)
+        ptr = self._alloc(key, values.nbytes)
+        self.runtime.memcpy(ptr, values.ctypes.data, values.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    def _put_f32(self, key: str, name: str) -> int:
+        values = np.asarray(self.host[name], np.float32)
+        if key.endswith("router_bias"):
+            self.host_f32[key] = values.copy()
+        return self._put(key, values.reshape(-1))
+
+    def _put_bf16(self, key: str, *names: str) -> int:
+        """Upload matrices stacked by row. Only the embedding and head may round."""
+        if key in ("embed", "lm_head"):
+            return self._put_rounded(key, self.host.names[names[0]])
+        values = np.concatenate([self.host[name] for name in names])
+        if (np.ascontiguousarray(values, "<f4").view("<u4") & 0xFFFF).any():
+            raise NemochonkDeviceError(f"{names[0]} does not hold BF16 values")
+        return self._put(key, float32_to_bf16_bits(values))
+
+    def _put_rounded(self, key: str, name: str) -> int:
+        raw, info = self.host.storage(name), self.host.tensors[name][1]
+        if name in self.host.rotations.blocks:
+            raise NemochonkDeviceError(f"rotated {name} is not supported")
+        rows, width = info.shape
+        ptr, step = self._alloc(key, rows * width * 2), 2048
+
+        def decode(at: int) -> tuple[int, np.ndarray]:
+            values = dequantize_gguf_data(np.asarray(raw[at:at + step]), info.ggml_type)
+            return at, np.ascontiguousarray(float32_to_bf16_bits(np.asarray(values, np.float32)))
+
+        with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+            for at, bits in pool.map(decode, range(0, rows, step)):
+                self.runtime.memcpy(ptr + at * width * 2, bits.ctypes.data, bits.nbytes,
+                                    HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    def _copy(self, name: str, dst: int) -> int:
+        path, info = self.host.tensors[name]
+        fd = self._files.get(path)
+        if fd is None:
+            fd = self._files[path] = os.open(path, os.O_RDONLY)
+        for done in range(0, info.nbytes, _UPLOAD_BYTES):
+            count = min(_UPLOAD_BYTES, info.nbytes - done)
+            _pread_into(fd, self._staging, count, info.data_offset + done)
+            self.runtime.memcpy(dst + done, self._staging, count, HipMemcpyKind.HOST_TO_DEVICE)
+        # The device copy is the only one needed; two would not fit in memory.
+        os.posix_fadvise(fd, info.data_offset, info.nbytes, os.POSIX_FADV_DONTNEED)
+        return info.nbytes
+
+    def _rotation(self, names: list[str], width: int) -> tuple[int, int]:
+        blocks = {self.host.rotations.blocks.get(name, 0) for name in names}
+        if len(blocks) != 1:
+            raise NemochonkDeviceError(f"{names[0]} and its neighbours are rotated differently")
+        block = blocks.pop()
+        return (self._signs[width], block) if block else (0, 512)
+
+    def _put_packed(self, key: str, runtime_names: list[str]) -> int:
+        names = [self.host.names[name] for name in runtime_names]
+        infos = [self.host.tensors[name][1] for name in names]
+        kinds = {info.ggml_type for info in infos}
+        if len(kinds) != 1 or not kinds <= ternary_g128.FORMATS:
+            raise NemochonkDeviceError(f"no packed product for {names[0]} ({infos[0].ggml_type_name})")
+        ptr = self._alloc(key, sum(info.nbytes for info in infos))
+        done = 0
+        for name in names:
+            done += self._copy(name, ptr + done)
+        self._matrices[ptr] = _Matrix(kinds.pop(), *self._rotation(names, infos[0].shape[-1]))
+        return ptr
+
+    def _put_experts(self, b: int, projection: str) -> _Experts:
+        in_high, rows = self.host.expert_tiers(b, projection)
+        tiers, names = [], []
+        for high in (False, True):
+            member = in_high == high
+            if not member.any():
+                continue
+            weight, scale = self.host.expert_stack(b, projection, high)
+            info = self.host.tensors[weight][1]
+            if info.ggml_type not in ternary_g128.FORMATS:
+                raise NemochonkDeviceError(f"no packed product for {weight} ({info.ggml_type_name})")
+            key = f"b{b}.{projection}.{'hi' if high else 'lo'}"
+            ptr = self._alloc(key, info.nbytes)
+            self._copy(weight, ptr)
+            tiers.append(_Tier(info.ggml_type, ptr, self._put(f"{key}.scale", self.host.storage(scale)),
+                               self._put(f"{key}.map", np.where(member, rows, -1).astype(np.int32))))
+            names.append(weight)
+        return _Experts(*self._rotation(names, self.host.expert_shape(projection)[1]), tuple(tiers))
+
+    # -- products ----------------------------------------------------------
+    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
+        matrix = self._matrices.get(weight)
+        if matrix is None:
+            return False
+        options = dict(library=self.library, runtime=self.runtime)
+        for at in range(0, rows, _ROWS):
+            count = min(_ROWS, rows - at)
+            ternary_g128.ternary_stage(x + at * in_features * 2, matrix.signs, self._staged, count, in_features,
+                                       matrix.block, bf16=True, **options)
+            ternary_g128.ternary_product(matrix.kind, self._staged, weight, out + at * out_features * 2,
+                                         out_features, in_features, jobs=count, bf16_out=True, **options)
+        return True
+
+    def packed_experts(self, block, ws, tokens) -> bool:
+        experts, spec = self._experts[block], self.spec
+        routes, latent, inner = spec.num_experts_per_tok, spec.expert_latent_dim, spec.expert_hidden_dim
+        options = dict(library=self.library, runtime=self.runtime)
+        up, down = experts["w1"], experts["w2"]
+        for at in range(0, tokens, _ROWS):
+            count = min(_ROWS, tokens - at)
+            pairs, first = count * routes, at * routes
+            ids = ws["router_ids"] + first * 4
+            ternary_g128.ternary_stage(ws["routed_in"] + at * latent * 2, up.signs, self._staged, count, latent,
+                                       up.block, bf16=True, **options)
+            for tier in up.tiers:
+                ternary_g128.ternary_product(
+                    tier.kind, self._staged, tier.weight, self._hidden, inner, latent, row_scale=tier.scale, ids=ids,
+                    id_map=tier.id_map, jobs=pairs, jobs_per_x=routes, clamp=spec.activation_clamp_scale, **options)
+            ternary_g128.ternary_stage(self._hidden, down.signs, self._staged, pairs, inner, down.block, **options)
+            for tier in down.tiers:
+                ternary_g128.ternary_product(
+                    tier.kind, self._staged, tier.weight, ws["pair_accum"] + first * latent * 4, latent, inner,
+                    row_scale=tier.scale, ids=ids, id_map=tier.id_map, job_weight=ws["router_weights"] + first * 4,
+                    jobs=pairs, **options)
+        return True
+
+
+__all__ = ["NemochonkTernaryDeviceWeights"]

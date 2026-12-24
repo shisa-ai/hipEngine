@@ -99,8 +99,8 @@ def test_product(kind, n, k, block):
         full = rotate_input(x.astype("f8"), signs, block)
         for per_job in (True, False):
             out = d.up(np.full((5, n), GUARD))
-            d.k.ternary_product(kind, staged, w, out, n, k, row_scale=s, ids=i, jobs=4, x_per_job=per_job,
-                                **d.opts)
+            d.k.ternary_product(kind, staged, w, out, n, k, row_scale=s, ids=i, jobs=4,
+                                jobs_per_x=1 if per_job else 4, **d.opts)
             y = d.read(out, (5, n))
             assert (y[[1, 4]] == GUARD).all()
             for j in (0, 2, 3):
@@ -123,6 +123,31 @@ def test_a_plain_product_needs_no_ids_or_row_scale():
         y = d.read(out, (2, 200))
     ref = dense[0] @ x[0]
     assert (y[1] == GUARD).all() and np.linalg.norm(y[0] - ref) <= 9e-3 * np.linalg.norm(ref)
+
+
+def test_routed_output_modes():
+    """Tier maps, job weights, the activation, and BF16 input and output."""
+    rng = np.random.default_rng(8)
+    n, k = 200, 1536
+    raw, dense = matrices(rng, T3_2, 3, n, k)
+    x = (rng.standard_normal((2, k)).astype("<f4").view("<u4") >> 16).astype("<u2")
+    values = (x.astype("<u4") << 16).view("<f4").astype("f8")
+    ids, id_map, weight = np.int32([4, 0, 2, 1]), np.int32([1, -1, 2, -1, 0]), np.float32([0.5, 2, 1, 3])
+    with Device() as d:
+        staged = _alloc((2, d.k.staged_bytes(k)), np.uint8, d.rt, d.owned)
+        d.k.ternary_stage(d.up(x), 0, staged, 2, k, 512, bf16=True, **d.opts)
+        common = dict(ids=d.up(ids), id_map=d.up(id_map), jobs=4, jobs_per_x=2, **d.opts)
+        w, relu, half = d.up(raw), d.up(np.full((4, n), GUARD)), d.up(np.full((4, n), 7, "<u2"))
+        d.k.ternary_product(T3_2, staged, w, relu, n, k, clamp=16., **common)
+        d.k.ternary_product(T3_2, staged, w, half, n, k, job_weight=d.up(weight), bf16_out=True, **common)
+        relu, half = d.read(relu, (4, n)), d.read(half, (4, n), np.uint16)
+    assert (relu[3] == GUARD).all() and (half[3] == 7).all()
+    for j in range(3):
+        y = dense[id_map[ids[j]]] @ values[j // 2]
+        ref = np.maximum(16 * np.tanh(y / 16), 0) ** 2
+        assert np.linalg.norm(relu[j] - ref) <= 2e-2 * np.linalg.norm(ref)
+        got = (half[j].astype("<u4") << 16).view("<f4")
+        assert np.linalg.norm(got - y * weight[j]) <= 1e-2 * np.linalg.norm(y * weight[j])
 
 
 def test_bad_shapes_are_refused():

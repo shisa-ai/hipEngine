@@ -923,7 +923,7 @@ __global__ void nemochonk_gdp_recurrence_bf16_kernel(const uint16_t* convolved, 
                                                      const float* dt_bias, float* state, uint16_t* out, int tokens,
                                                      int v_heads, int qk_dim, int v_dim, int householder,
                                                      int decay_stride, int beta_stride,
-                                                     float* state_snapshots, int snapshot_tokens) {
+                                                     float* state_snapshots, int snapshot_tokens, float decay_min) {
   const int head = blockIdx.x;
   const int tid = threadIdx.x;
   __shared__ float state_s[NEMO_GDP_MAX_V * NEMO_GDP_MAX_QK];
@@ -960,7 +960,7 @@ __global__ void nemochonk_gdp_recurrence_bf16_kernel(const uint16_t* convolved, 
     const float qscale = rsqrtf(qtotal + 1e-6f) * qk_scale;
     for (int j = tid; j < qk_dim; j += blockDim.x) q_norm[j] *= qscale;
     const float decay_logit = bf16_to_f32(decay_logits[static_cast<int64_t>(t) * decay_stride + head]);
-    const float decay = expf(a * softplusf_n(decay_logit + dtb));
+    const float decay = expf(fmaxf(a * softplusf_n(decay_logit + dtb), decay_min));
     __syncthreads();
     for (int h = 0; h < householder; ++h) {
       float ksum = 0.0f;
@@ -1023,7 +1023,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_bf16_kernel(
     const uint16_t* convolved, const uint16_t* decay_logits, const uint16_t* beta_logits,
     const float* a_log, const float* dt_bias, float* state, uint16_t* out, int tokens,
     int v_heads, int qk_dim, int v_dim, int householder, int decay_stride, int beta_stride,
-    float* state_snapshots, int snapshot_tokens) {
+    float* state_snapshots, int snapshot_tokens, float decay_min) {
   __shared__ float q_norm[NEMO_GDP_MAX_QK];
   __shared__ float k_norm[NEMO_GDP_PREFILL_MAX_HOUSEHOLDER][NEMO_GDP_MAX_QK];
   __shared__ float beta_s[NEMO_GDP_PREFILL_MAX_HOUSEHOLDER];
@@ -1092,7 +1092,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_bf16_kernel(
     } else if (warp == NEMO_GDP_PREFILL_WARPS - 1 && lane == 0) {
       const float decay_logit =
           bf16_to_f32(decay_logits[static_cast<int64_t>(t) * decay_stride + head]);
-      decay_s = expf(a * softplusf_n(decay_logit + dtb));
+      decay_s = expf(fmaxf(a * softplusf_n(decay_logit + dtb), decay_min));
       for (int h = 0; h < householder; ++h) {
         beta_s[h] = sigmoidf_n(bf16_to_f32(
             beta_logits[static_cast<int64_t>(t) * beta_stride + head * householder + h]));
@@ -1216,7 +1216,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
     int decay_stride,
     int beta_stride,
     float* __restrict__ state_snapshots,
-    int snapshot_tokens) {
+    int snapshot_tokens, float decay_min) {
   constexpr int kQK = 128;
   constexpr int kLanesPerRow = LANES;
   constexpr int kKeysPerLane = kQK / kLanesPerRow;
@@ -1318,7 +1318,7 @@ __global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
       s_v[lds][warp][h][lane] = r.v[h];
     }
     if (lane == 0) {
-      s_decay[lds][warp] = expf(a * softplusf_n(r.decay_logit + dtb));
+      s_decay[lds][warp] = expf(fmaxf(a * softplusf_n(r.decay_logit + dtb), decay_min));
 #pragma unroll
       for (int h = 0; h < HOUSEHOLDER; ++h) {
         s_beta[lds][warp][h] = sigmoidf_n(r.beta_logits[h]);
@@ -6108,7 +6108,7 @@ extern "C" int hipengine_nemochonk_gdp_conv_bf16(const uint16_t* mixed, const ui
 extern "C" int hipengine_nemochonk_gdp_recurrence_bf16(
     const uint16_t* convolved, const uint16_t* decay_logits, const uint16_t* beta_logits, const float* a_log,
     const float* dt_bias, float* state, uint16_t* out, int tokens, int v_heads, int qk_dim, int v_dim,
-    int householder, int decay_stride, int beta_stride, float* state_snapshots, int snapshot_tokens,
+    int householder, int decay_stride, int beta_stride, float* state_snapshots, int snapshot_tokens, float decay_min,
     hipStream_t stream) {
   if (tokens <= 0 || v_heads <= 0 || qk_dim <= 0 || qk_dim > NEMO_GDP_MAX_QK || v_dim <= 0 ||
       v_dim > NEMO_GDP_MAX_V || householder <= 0 || decay_stride < v_heads ||
@@ -6117,14 +6117,14 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_bf16(
   }
   NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_bf16_kernel, v_heads, NEMO_GDP_MAX_V, convolved, decay_logits,
                  beta_logits, a_log, dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, householder,
-                 decay_stride, beta_stride, state_snapshots, snapshot_tokens);
+                 decay_stride, beta_stride, state_snapshots, snapshot_tokens, decay_min);
 }
 
 extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
     const uint16_t* convolved, const uint16_t* decay_logits, const uint16_t* beta_logits,
     const float* a_log, const float* dt_bias, float* state, uint16_t* out, int tokens,
     int v_heads, int qk_dim, int v_dim, int householder, int decay_stride, int beta_stride,
-    float* state_snapshots, int snapshot_tokens, hipStream_t stream) {
+    float* state_snapshots, int snapshot_tokens, float decay_min, hipStream_t stream) {
   if (tokens <= 0 || v_heads <= 0 || qk_dim <= 0 || qk_dim > NEMO_GDP_MAX_QK ||
       v_dim <= 0 || v_dim > NEMO_GDP_MAX_V || householder <= 0 ||
       householder > NEMO_GDP_PREFILL_MAX_HOUSEHOLDER || decay_stride < v_heads ||
@@ -6142,7 +6142,7 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
         dim3(static_cast<unsigned>(v_heads), static_cast<unsigned>(gy)),           \
         dim3(128), 0, stream, convolved, decay_logits, beta_logits, a_log,         \
         dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, decay_stride,         \
-        beta_stride, state_snapshots, snapshot_tokens);                            \
+        beta_stride, state_snapshots, snapshot_tokens, decay_min);                            \
     return static_cast<int>(hipGetLastError());                                    \
   } while (0)
     switch (householder) {
@@ -6163,25 +6163,25 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
     NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<4>, blocks, threads,
                    convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
                    v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-                   state_snapshots, snapshot_tokens);
+                   state_snapshots, snapshot_tokens, decay_min);
   }
   if (elems == 3) {
     NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<3>, blocks, threads,
                    convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
                    v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-                   state_snapshots, snapshot_tokens);
+                   state_snapshots, snapshot_tokens, decay_min);
   }
   if (elems == 2) {
     NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<2>, blocks, threads,
                    convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
                    v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-                   state_snapshots, snapshot_tokens);
+                   state_snapshots, snapshot_tokens, decay_min);
   }
   if (elems == 1) {
     NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<1>, blocks, threads,
                    convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
                    v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-                   state_snapshots, snapshot_tokens);
+                   state_snapshots, snapshot_tokens, decay_min);
   }
   return static_cast<int>(hipErrorInvalidValue);
 }

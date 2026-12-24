@@ -42,6 +42,12 @@ __device__ __forceinline__ void add_trits(const uint8_t* qs, const uint8_t* qh, 
   d[7] += m * (odd_bytes(xx * 243u, sh * hi) - 3u * odd_bytes(xx * 81u, sh * lo));
 }
 
+__device__ __forceinline__ float bf16_to_f32(uint16_t v) { return __uint_as_float(uint32_t(v) << 16); }
+__device__ __forceinline__ uint16_t f32_to_bf16(float f) {
+  const uint32_t u = __float_as_uint(f);
+  return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 __device__ __forceinline__ float grid(uint32_t k) { return k ? exp2f((int(k) - 328) * (1.f / 32)) : 0.f; }
 
 // kGroup: 128-weight groups per block. digits() leaves code + kOffset in the lanes.
@@ -77,15 +83,18 @@ struct U27_1 {
 __host__ __device__ __forceinline__ size_t staged_bytes(int k) { return size_t(k) + k / kSub * 4 + k / 32 * 4; }
 
 template <int kBlock>
-__global__ void stage_kernel(const float* __restrict__ x, const int8_t* __restrict__ signs, uint8_t* __restrict__ out,
+__global__ void stage_kernel(const void* __restrict__ x, int bf16, const int8_t* __restrict__ signs, uint8_t* __restrict__ out,
                              int k) {
   // One rotation block per group; every thread holds kBlock / 128 values per pass.
   __shared__ float s[kBlock];
   const int block = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
-  const float* in = x + size_t(row) * k + size_t(block) * kBlock;
+  const size_t at = size_t(row) * k + size_t(block) * kBlock;
+  const auto in = [&](int i) {
+    return bf16 ? bf16_to_f32(static_cast<const uint16_t*>(x)[at + i]) : static_cast<const float*>(x)[at + i];
+  };
   const int8_t* sg = signs ? signs + size_t(block) * kBlock : nullptr;
   const float norm = signs ? (kBlock == 512 ? 0.044194173824159216f : 0.03125f) : 1.f;
-  for (int i = t; i < kBlock; i += kSub) s[i] = sg ? in[i] * sg[i] : in[i];
+  for (int i = t; i < kBlock; i += kSub) s[i] = sg ? in(i) * sg[i] : in(i);
   __syncthreads();
   if (signs) {
     for (int h = 1; h < kBlock; h <<= 1) {
@@ -135,14 +144,18 @@ __global__ void stage_kernel(const float* __restrict__ x, const int8_t* __restri
   }
 }
 
-// Jobs are (matrix, input row) pairs: ids[j] picks the matrix (negative: skip), input row j or 0.
+// Job j multiplies input row j / jobs_per_x by matrix map[ids[j]]; no map means ids[j], no ids matrix 0, and a
+// negative matrix skips the job. The result is times row_scale and then job_weight.
+enum Output { kF32 = 0, kBf16 = 1, kClampedRelu2 = 2 };
+
 template <typename F>
 __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
                                const float* __restrict__ row_scale, const int32_t* __restrict__ ids,
-                               float* __restrict__ out, int n, int k, int x_per_job) {
-  const int job = blockIdx.y, id = ids ? ids[job] : 0;
+                               const int32_t* __restrict__ map, const float* __restrict__ job_weight,
+                               void* __restrict__ out, int n, int k, int jobs_per_x, int mode, float clamp) {
+  const int job = blockIdx.y, id = !ids ? 0 : map ? map[ids[job]] : ids[job];
   if (id < 0) return;
-  const uint8_t* act = x + (x_per_job ? staged_bytes(k) * job : 0);
+  const uint8_t* act = x + staged_bytes(k) * (job / jobs_per_x);
   const uint32_t* q = reinterpret_cast<const uint32_t*>(act);
   const float* xs = reinterpret_cast<const float*>(act + k);
   const int32_t* sums = reinterpret_cast<const int32_t*>(act + k + k / kSub * 4);
@@ -167,39 +180,58 @@ __global__ void product_kernel(const uint8_t* __restrict__ x, const uint8_t* __r
   if (threadIdx.x & 31 || row >= n) return;
   acc = 0;
   for (int i = 0; i < 32; ++i) acc += part[threadIdx.x + i];
-  out[size_t(job) * n + row] = row_scale ? acc * row_scale[size_t(id) * n + row] : acc;
+  if (row_scale) acc *= row_scale[size_t(id) * n + row];
+  if (job_weight) acc *= job_weight[job];
+  if (mode == kClampedRelu2) {
+    acc = clamp * tanhf(acc / clamp);
+    acc = acc > 0 ? acc * acc : 0.f;
+  }
+  const size_t at = size_t(job) * n + row;
+  if (mode == kBf16) static_cast<uint16_t*>(out)[at] = f32_to_bf16(acc);
+  else static_cast<float*>(out)[at] = acc;
 }
 
 template <typename F>
-void launch(const void* x, const void* w, const void* row_scale, const void* ids, void* out, int n, int k, int jobs,
-            int x_per_job, hipStream_t stream) {
+void launch(const void* x, const void* w, const void* row_scale, const void* ids, const void* map,
+            const void* job_weight, void* out, int n, int k, int jobs, int jobs_per_x, int mode, float clamp,
+            hipStream_t stream) {
   const dim3 grid_size((n + kThreads / 32 - 1) / (kThreads / 32), jobs);
   product_kernel<F><<<grid_size, kThreads, 0, stream>>>(
       static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale),
-      static_cast<const int32_t*>(ids), static_cast<float*>(out), n, k, x_per_job);
+      static_cast<const int32_t*>(ids), static_cast<const int32_t*>(map), static_cast<const float*>(job_weight), out,
+      n, k, jobs_per_x, mode, clamp);
 }
 
 }  // namespace
 
 extern "C" int hipengine_ternary_stage(const void* x, const void* signs, void* out, int rows, int k, int block,
-                                       hipStream_t stream) {
+                                       int bf16, hipStream_t stream) {
   if (!x || !out || rows < 1 || k < 1 || (block != 512 && block != 1024) || k % block) return hipErrorInvalidValue;
   const dim3 grid_size(k / block, rows);
-  auto* xp = static_cast<const float*>(x);
   auto* sp = static_cast<const int8_t*>(signs);
   auto* op = static_cast<uint8_t*>(out);
-  if (block == 512) stage_kernel<512><<<grid_size, 128, 0, stream>>>(xp, sp, op, k);
-  else stage_kernel<1024><<<grid_size, 128, 0, stream>>>(xp, sp, op, k);
+  if (block == 512) stage_kernel<512><<<grid_size, 128, 0, stream>>>(x, bf16, sp, op, k);
+  else stage_kernel<1024><<<grid_size, 128, 0, stream>>>(x, bf16, sp, op, k);
   return hipGetLastError();
 }
 
 extern "C" int hipengine_ternary_product(int type, const void* x, const void* w, const void* row_scale,
-                                         const void* ids, void* out, int n, int k, int jobs, int x_per_job,
-                                         hipStream_t stream) {
-  if (!x || !w || !out || n < 1 || k < 1 || jobs < 1 || (!ids && jobs != 1)) return hipErrorInvalidValue;
-  if (type == 67 && k % 512 == 0) launch<T3_2>(x, w, row_scale, ids, out, n, k, jobs, x_per_job, stream);
-  else if (type == 73 && k % 256 == 0) launch<U9_2>(x, w, row_scale, ids, out, n, k, jobs, x_per_job, stream);
-  else if (type == 66 && k % 128 == 0) launch<U27_1>(x, w, row_scale, ids, out, n, k, jobs, x_per_job, stream);
-  else return hipErrorInvalidValue;
-  return hipGetLastError();
+                                         const void* ids, const void* map, const void* job_weight, void* out, int n,
+                                         int k, int jobs, int jobs_per_x, int mode, float clamp, hipStream_t stream) {
+  if (!x || !w || !out || n < 1 || k < 1 || jobs < 1 || jobs_per_x < 1 || mode < kF32 || mode > kClampedRelu2 ||
+      (mode == kClampedRelu2 && !(clamp > 0)) || (map && !ids)) {
+    return hipErrorInvalidValue;
+  }
+  const auto run = [&](auto format) {
+    using F = decltype(format);
+    if (k % (kSub * F::kGroup)) return int(hipErrorInvalidValue);
+    launch<F>(x, w, row_scale, ids, map, job_weight, out, n, k, jobs, jobs_per_x, mode, clamp, stream);
+    return int(hipGetLastError());
+  };
+  switch (type) {
+    case 66: return run(U27_1{});
+    case 67: return run(T3_2{});
+    case 73: return run(U9_2{});
+    default: return hipErrorInvalidValue;
+  }
 }
