@@ -33,7 +33,8 @@ __device__ __forceinline__ Trits fetch(const uint8_t* qs, const uint8_t* qh, int
   return {word(qs + 4 * c), half(qs + 16 + 2 * c), qh[c >> 1]};
 }
 
-__device__ __forceinline__ uint32_t mul24(uint32_t a, uint32_t b) { return (a & 0xFFFFFFu) * (b & 0xFFFFFFu); }  // full rate
+// Runs at full rate, unlike a 32-bit multiply.
+__device__ __forceinline__ uint32_t mul24(uint32_t a, uint32_t b) { return (a & 0xFFFFFFu) * (b & 0xFFFFFFu); }
 // v - 3 * (v << 8): from [P0, P1, P2, P3] to digits P(j) - 3 P(j-1).
 __device__ __forceinline__ uint32_t digits4(uint32_t v) { return v - ((v + (v << 1)) << 8); }
 
@@ -299,14 +300,18 @@ using i32x8 = int __attribute__((ext_vector_type(8)));
 using i32x4 = int __attribute__((ext_vector_type(4)));
 
 // One tile: 32 * kDown activation rows by 64 * kAcross output rows. Each wave multiplies 32 by 64 of them.
+constexpr int panel_shared(int down, int across) { return (32 * down + 64 * across) * 9 / 2; }
+
 template <typename F, int kDown, int kAcross>
-__device__ __forceinline__ void panel(const uint8_t* x, const uint8_t* w, const float* row_scale, const Tiles& t,
-                                      int matrix, int first, int end, int column, void* out, int n, int k, int mode,
-                                      float clamp) {
+__device__ __forceinline__ void panel(i32x4* shared, const uint8_t* x, const uint8_t* w, const float* row_scale,
+                                      const Tiles& t, int matrix, int first, int end, int column, void* out, int n,
+                                      int k, int mode, float clamp) {
   constexpr int kRows = 32 * kDown, kCols = 64 * kAcross, kSize = 32 * kDown * kAcross;
   constexpr int kEach = kCols > kSize ? kCols / kSize : 1;  // weight rows unpacked per thread
-  __shared__ i32x4 sx[2][2][kRows], sw[2][2][kCols];
-  __shared__ float x_scale[2][kRows], w_scale[2][kCols];
+  auto* sx = reinterpret_cast<i32x4(*)[2][kRows]>(shared);
+  auto* sw = reinterpret_cast<i32x4(*)[2][kCols]>(shared + 4 * kRows);
+  auto* x_scale = reinterpret_cast<float(*)[kRows]>(shared + 4 * (kRows + kCols));
+  auto* w_scale = reinterpret_cast<float(*)[kCols]>(x_scale + 2);
   const int id = threadIdx.x, lane = id & 31, wave = id / 32, col0 = column * kCols;
   const size_t row_bytes = size_t(k / (kSub * F::kGroup)) * F::kBytes;
   const int x_at = min(first + id, end - 1);
@@ -457,12 +462,13 @@ template <typename F>
 __global__ __launch_bounds__(256) void dense_panel_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                           Tiles t, void* __restrict__ out, int n, int k, int mode,
                                                           float clamp) {
-  panel<F, 4, 2>(x, w, nullptr, t, 0, blockIdx.y * 128, min(int(blockIdx.y + 1) * 128, t.rows), blockIdx.x, out, n, k,
-                 mode, clamp);
+  __shared__ i32x4 shared[panel_shared(4, 2)];
+  const int first = blockIdx.y * 128;
+  panel<F, 4, 2>(shared, x, w, nullptr, t, 0, first, min(first + 128, t.rows), blockIdx.x, out, n, k, mode, clamp);
 }
 
 template <typename F>
-__global__ __launch_bounds__(128) void routed_panel_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
+__global__ __launch_bounds__(256) void routed_panel_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                            const float* __restrict__ row_scale, Tiles t,
                                                            void* __restrict__ out, int n, int k, int mode,
                                                            float clamp) {
@@ -470,9 +476,16 @@ __global__ __launch_bounds__(128) void routed_panel_kernel(const uint8_t* __rest
   if (tile >= *t.total) return;
   const int matrix = t.map ? t.map[t.expert[tile]] : t.expert[tile], first = t.start[tile], count = t.count[tile];
   if (matrix < 0 || count < 1) return;
-  if (count > 32) panel<F, 2, 2>(x, w, row_scale, t, matrix, first, first + count, column, out, n, k, mode, clamp);
-  else if (column * 256 < n)
-    panel<F, 1, 4>(x, w, row_scale, t, matrix, first, first + count, column, out, n, k, mode, clamp);
+  // Fewer rows leave waves for more output columns.
+  const int end = first + count;
+  __shared__ i32x4 shared[panel_shared(1, 8)];  // the largest of the three
+  if (count > 64) panel<F, 4, 2>(shared, x, w, row_scale, t, matrix, first, end, column, out, n, k, mode, clamp);
+  else if (count > 32) {
+    if (column * 256 >= n) return;
+    panel<F, 2, 4>(shared, x, w, row_scale, t, matrix, first, end, column, out, n, k, mode, clamp);
+  } else if (column * 512 < n) {
+    panel<F, 1, 8>(shared, x, w, row_scale, t, matrix, first, end, column, out, n, k, mode, clamp);
+  }
 }
 
 template <typename F>
@@ -541,7 +554,7 @@ extern "C" int hipengine_ternary_dense_panel(int type, const void* x, const void
   });
 }
 
-// Routed prompt product over tiles of at most 64 rows, as sorted by expert.
+// Routed prompt product over tiles of at most 128 rows, as sorted by expert.
 extern "C" int hipengine_ternary_routed_panel(int type, const void* x, const void* w, const void* row_scale,
                                               const int32_t* map, const int32_t* expert, const int32_t* start,
                                               const int32_t* count, const int32_t* total, const int32_t* x_row,
@@ -553,7 +566,7 @@ extern "C" int hipengine_ternary_routed_panel(int type, const void* x, const voi
   }
   return with_format(type, k, [&](auto format) {
     const Tiles t{expert, start, count, total, map, x_row, out_row, row_weight, 0};
-    routed_panel_kernel<decltype(format)><<<dim3((n + 127) / 128, max_tiles), 128, 0, stream>>>(
+    routed_panel_kernel<decltype(format)><<<dim3((n + 127) / 128, max_tiles), 256, 0, stream>>>(
         static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale), t, out,
         n, k, mode, clamp);
   });

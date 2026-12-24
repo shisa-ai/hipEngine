@@ -61,7 +61,7 @@ def ternary_routed_panel(ggml_type, x, weights, out, n, k, *, tiles, max_tiles, 
     """Products of rows sorted by expert.
 
     ``tiles`` is ``(expert, start, count, total)``: device tables of runs of at
-    most 64 sorted rows, and their number. ``x_row`` and ``out_row`` map a sorted
+    most 128 sorted rows, and their number. ``x_row`` and ``out_row`` map a sorted
     row to its activations and output row (null: itself).
     """
     _call('hipengine_ternary_routed_panel', (_I,) + (_P,) * 12 + (_I,) * 4 + (ctypes.c_float,),

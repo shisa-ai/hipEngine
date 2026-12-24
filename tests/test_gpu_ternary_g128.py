@@ -194,12 +194,13 @@ def test_expanded_bf16_product(kind, n, k, block, rows):
     assert np.linalg.norm(y - ref) <= 4e-3 * np.linalg.norm(ref)
 
 
-@pytest.mark.parametrize("kind,n,k,block", [(T3_2, 130, 1536, 512), (U9_2, 64, 7168, 1024)])
+@pytest.mark.parametrize("kind,n,k,block", [(T3_2, 650, 1536, 512), (U9_2, 64, 7168, 1024)])
 def test_routed_panel(kind, n, k, block):
     """Tiles of every group size, an expert of the other tier, and unused tile slots."""
     rng = np.random.default_rng(k)
     raw, dense = matrices(rng, kind, 3, n, k)
-    counts, experts, id_map = [64, 5, 9, 31, 8, 40, 17], [4, 4, 0, 2, 3, 0, 4], np.int32([1, 0, 0, -1, 2])
+    counts, experts = [64, 5, 9, 32, 33, 8, 128, 65, 17], [4, 4, 0, 2, 1, 3, 0, 1, 4]
+    id_map = np.int32([1, 0, 0, -1, 2])
     starts, pairs = np.cumsum([0] + counts[:-1]), sum(counts)
     sources, x_row, out_row = 20, rng.integers(0, 20, pairs), rng.permutation(pairs)
     weight, row_scale = rng.uniform(0.1, 1, pairs).astype("f4"), rng.uniform(0.5, 2, (3, n)).astype("f4")
@@ -208,7 +209,7 @@ def test_routed_panel(kind, n, k, block):
         exact = staged_values(d, staged, sources, k)
         table = [d.up(np.int32(list(v) + [0, 1])) for v in (experts, starts, counts)] + [d.up(np.int32([len(counts)]))]
         out, relu = d.up(np.full((pairs + 1, n), GUARD)), d.up(np.full((pairs, n), GUARD))
-        common = dict(tiles=table, max_tiles=9, row_scale=d.up(row_scale), id_map=d.up(id_map),
+        common = dict(tiles=table, max_tiles=len(counts) + 2, row_scale=d.up(row_scale), id_map=d.up(id_map),
                       x_row=d.up(x_row.astype("i4")), out_row=d.up(out_row.astype("i4")), **d.opts)
         w = d.up(raw)
         d.k.ternary_routed_panel(kind, staged, w, out, n, k, row_weight=d.up(weight), **common)

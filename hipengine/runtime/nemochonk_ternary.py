@@ -32,7 +32,7 @@ _MAX_BATCH = 4096
 _ROUTED_TOKENS = 16
 # Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
 _BF16_ROWS = 1024
-_TILE_ROWS = 64
+_TILE_ROWS = 128
 # Up to this many rows of logits, the Q6_K head is faster than its BF16 expansion on gfx1151.
 _Q6_K_ROWS = 4
 _UPLOAD_BYTES = 64 << 20
