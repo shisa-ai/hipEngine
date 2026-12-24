@@ -237,3 +237,14 @@ def test_bad_shapes_are_refused():
                 d.k.ternary_product(kind, p, p, p, 4, k, **d.opts)
         with pytest.raises(Exception, match="(?i)invalid"):
             d.k.ternary_stage(p, 0, p, 1, 768, 512, **d.opts)
+
+
+def test_products_are_registered_per_format():
+    import hipengine.kernels.hip_gfx1151  # noqa: F401
+    from hipengine.kernels.hip_gfx1151 import ternary_g128
+    from hipengine.kernels.registry import resolve
+
+    for kind, quant in ternary_g128.QUANT_NAMES.items():
+        for variant, launch in ternary_g128.VARIANTS.items():
+            kernel = resolve(backend="hip_gfx1151", layer="linear", quant=quant, variant=variant)
+            assert (kernel.func, kernel.args) == (launch, (kind,))

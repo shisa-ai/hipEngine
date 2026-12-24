@@ -2476,6 +2476,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
             register(key, launcher, replace=replace)
 
     # Hy4.1 Flash routed experts: INT4 group-128 codes with BF16 scales.
+    from functools import partial
+
+    from hipengine.kernels.hip_gfx1151 import ternary_g128
+
+    for ggml_type, quant in ternary_g128.QUANT_NAMES.items():
+        for variant, launch in ternary_g128.VARIANTS.items():
+            key = KernelKey(_capability("BACKEND"), "linear", quant, variant)
+            if replace or not is_registered(key):
+                register(key, partial(launch, ggml_type), replace=replace)
     from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
         int4_g128_gate_up, int4_g128_gemm, int4_g128_selected, int4_g128_selected_shared,
     )

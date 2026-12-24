@@ -9,7 +9,8 @@ from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 
 _P, _I = ctypes.c_void_p, ctypes.c_int
-FORMATS = frozenset((66, 67, 73))  # U27_1, T3_2, U9_2
+QUANT_NAMES = {66: "gguf_u27_1", 67: "gguf_t3_2", 73: "gguf_u9_2"}
+FORMATS = frozenset(QUANT_NAMES)
 
 
 def build_ternary_g128():
@@ -50,7 +51,7 @@ def ternary_product(ggml_type, x, weights, out, n, k, *, row_scale=0, ids=0, id_
 
 def ternary_dense_panel(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,
                         runtime=None):
-    """``out[r] = W x[r]`` for many staged rows, 256 per weight read."""
+    """``out[r] = W x[r]`` for many staged rows, 128 per weight read."""
     _call('hipengine_ternary_dense_panel', (_I,) + (_P,) * 3 + (_I,) * 4 + (ctypes.c_float,),
           (int(ggml_type), x, weights, out, rows, n, k, int(bf16_out) | 2 * bool(clamp), clamp),
           stream, library, runtime)
@@ -79,3 +80,11 @@ def ternary_expand_panel(ggml_type, weights, out, n, k, *, stream=0, library=Non
     """Unpack ``[n, k]`` weights to the BF16 weight panels of the same product; ``n`` in multiples of 128."""
     _call('hipengine_ternary_expand_panel', (_I, _P, _P, _I, _I), (int(ggml_type), weights, out, n, k),
           stream, library, runtime)
+
+
+VARIANTS = {
+    "selected_gemv_i8_f32": ternary_product,
+    "dense_i8_wmma_prefill_f32": ternary_dense_panel,
+    "grouped_i8_wmma_prefill_f32": ternary_routed_panel,
+    "expand_bf16_panel": ternary_expand_panel,
+}
