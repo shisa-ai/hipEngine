@@ -85,6 +85,7 @@ from hipengine.speculative.accounting import (
     record_speculative_outputs,
     speculative_output_accounting,
 )
+from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
 from hipengine.speculative.registry import (
     QUANT_AGNOSTIC,
     SpeculativeProviderCapabilities,
@@ -176,6 +177,16 @@ class Gemma4MTPTextProvider:
     """MTP with a batched verify and exact speculative accept on the backbone's logits."""
 
     provider_name = _PROVIDER
+    # What ``Gemma4Sampler`` and the shared finish rule apply to every verified row.
+    # The generator's own check refuses forced queues and structured decoding. A
+    # session key is accepted without reuse, as on the autoregressive route.
+    controls = ControlSupport((
+        "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
+        "logit_bias", "repetition_penalty", "presence_penalty", "frequency_penalty",
+        "suppress_token_ids", "ignore_eos", "logprobs", "top_logprobs",
+        "stop_token_ids", "stop_token_sequences", "min_tokens", "eos_token_id",
+        "thinking_budget", SESSION_CONTROL,
+    ), processed=True)
 
     def __init__(
         self,
@@ -271,6 +282,9 @@ class Gemma4MTPTextProvider:
             "candidate_budget": self.candidate_budget,
             "streaming_mode": "buffered_public",
             "verify_equivalence": self._verify_equivalence(),
+            **self.controls.as_capabilities(),
+            "compatibility_guard": "target_distribution_bf16",
+            "sampling_algorithm": "exact_sampled_accept",
         }
 
     def _verify_equivalence(self) -> str:

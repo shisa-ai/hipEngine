@@ -236,7 +236,11 @@ Rules:
 - a provider cannot publish tokens, await a client, or run repeated cycles;
 - provider and target state updates share one transaction verdict; and
 - unsupported combinations fail before launch or choose `K=0` with a stable
-  typed reason.
+  typed reason; and
+- a provider declares the request controls it honors once, as a
+  `ControlSupport` in `hipengine/generation/speculative_controls.py`. Its own
+  request check, its published capabilities and server admission all read that
+  declaration. A control it does not declare is refused by name, never ignored.
 
 ### 4.4 AR as K=0
 

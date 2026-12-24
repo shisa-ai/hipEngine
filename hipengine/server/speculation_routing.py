@@ -56,7 +56,7 @@ from hipengine.server.engine_probes import (
     _kv_capability_provenance,
     _mtp_provider_verifies_thinking_budget,
     _provider_is_automatic,
-    _provider_supported_sampling_fields,
+    _provider_control_support,
 )
 from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
 from hipengine.server.prompt_tokens import _prompt_token_count
@@ -838,29 +838,15 @@ class _MTPCircuitBreaker:
 def _provider_speculative_sampling_blockers(
     engine: Any | None, sampling: SamplingParams, *, generic: bool = False,
 ) -> tuple[str, ...]:
-    """Extend raw verification only by the loaded provider's declared controls.
+    """Name the requested controls the loaded provider does not declare.
 
-    Legacy generic providers own stop filtering. Processed providers must
-    explicitly declare it; accepting temperature does not imply support for
-    structured decoding, thinking budgets, sessions, or alternate EOS.
+    This is the rule the provider applies to a direct request. Accepting
+    temperature does not imply support for structured decoding, thinking budgets,
+    sessions, or alternate EOS.
     """
 
-    capabilities = _engine_speculative_capabilities(engine)
-    supported = _provider_supported_sampling_fields(capabilities)
-    processed = capabilities.get("processed_target_verification") is True
-    blockers = list(speculative_mtp_sampling_blockers(sampling))
-    if generic and not processed:
-        blockers = [field for field in blockers if field not in {"stop_token_ids", "stop_token_sequences"}]
-    if generic or processed:
-        for field, default in (("top_p", 1.0), ("top_k", 0), ("min_p", 0.0)):
-            if getattr(sampling, field) != default:
-                blockers.append(field)
-    if processed:
-        if sampling.grammar is not None:
-            blockers.append("grammar")
-        if sampling.resident_session_key:
-            blockers.append("resident_session_key")
-    return tuple(dict.fromkeys(field for field in blockers if field not in supported))
+    support = _provider_control_support(_engine_speculative_capabilities(engine), generic=generic)
+    return support.unsupported(sampling)
 
 
 def _speculative_mtp_route_for_request(
@@ -1181,7 +1167,7 @@ def _speculative_provider_route_for_request(
                 "or no room for its draft workspace within the context"
                 if set(blockers) <= {"prompt_tokens", "max_tokens"}
                 else "speculative provider does not support the requested controls for BF16 c=1 generation"
-                if _provider_supported_sampling_fields(capabilities)
+                if _provider_control_support(capabilities, generic=True).processed
                 else "speculative provider requires raw greedy BF16 c=1 generation"
             ),
             param="speculative",

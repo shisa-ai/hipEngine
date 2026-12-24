@@ -325,7 +325,7 @@ def test_iter_generate_is_lazy_until_the_first_step() -> None:
 def test_iter_generate_rejects_session_reuse_before_model_work():
     provider, target, draft = _provider()
     iterator = provider.iter_generate((1, 2), _request(resident_session_key="reuse-not-supported"))
-    with pytest.raises(NotImplementedError, match="resident session"):
+    with pytest.raises(NotImplementedError, match="resident_session_key"):
         next(iterator)
     assert target.runner.prefill_calls == draft.prime_calls == 0
 

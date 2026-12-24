@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from functools import partial
 from types import MappingProxyType
 
+from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.models.inkling2_mini import INKLING2_GGUF
 from hipengine.runtime.inkling2_dspark_gguf import open_inkling2_dspark_gguf
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
@@ -11,6 +12,14 @@ from hipengine.speculative.registry import SpeculativeProviderKey, register_spec
 
 class Inkling2DSparkProvider:
     provider_name = "dspark"
+    # Every verified row is drawn by the target's own ``select_token`` call. The
+    # target's request check also refuses the controls missing here.
+    controls = ControlSupport((
+        "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
+        "logit_bias", "repetition_penalty", "presence_penalty", "frequency_penalty",
+        "suppress_token_ids", "ignore_eos", "stop_token_ids", "stop_token_sequences",
+        "min_tokens", "eos_token_id",
+    ), processed=True)
 
     def __init__(self, target, draft, owner):
         self._target = target
@@ -18,6 +27,7 @@ class Inkling2DSparkProvider:
         self._owner = owner
 
     def generate_detailed(self, request):
+        self.controls.require(request, provider="Inkling DSpark")
         return list(self._target._generate_batch(request, drafter=self._draft))
 
     def stream_detailed(self, request):
@@ -25,7 +35,10 @@ class Inkling2DSparkProvider:
 
     def capabilities(self):
         return {"provider": self.provider_name, "candidate_budget": self._draft.cfg["block_size"] - 1,
-                "verification": "serial_target", "streaming": False}
+                "verification": "serial_target", "streaming": False,
+                **self.controls.as_capabilities(),
+                "compatibility_guard": "target_distribution_c1",
+                "sampling_algorithm": "target_draw_match_deterministic_draft"}
 
     def close(self):
         self._owner.close()

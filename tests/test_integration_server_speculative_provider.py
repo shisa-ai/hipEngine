@@ -255,9 +255,9 @@ def test_chat_streaming_explicit_request_uses_provider_stream() -> None:
     ("request_update", "expected_blocker"),
     [
         ({"temperature": 0.2}, "temperature"),
-        ({"top_p": 0.9}, "top_p"),
-        ({"top_k": 2}, "top_k"),
-        ({"min_p": 0.1}, "min_p"),
+        ({"temperature": 0.2, "top_p": 0.9}, "top_p"),
+        ({"temperature": 0.2, "top_k": 2}, "top_k"),
+        ({"temperature": 0.2, "min_p": 0.1}, "min_p"),
         ({"logit_bias": {"10": 1.0}}, "logit_bias"),
         ({"ignore_eos": True}, "ignore_eos"),
         ({"eos_token_id": 2}, "eos_token_id"),
@@ -289,6 +289,18 @@ def test_explicit_provider_rejects_unsupported_request_before_prepare(
     assert fake.prepare_calls == 0
     assert fake.ar_calls == []
     assert fake.speculative_calls == []
+
+
+def test_filters_that_cannot_change_a_greedy_token_do_not_block_the_provider() -> None:
+    """Clients send these by default; at temperature 0 the best token always survives them."""
+
+    fake = _SpeculativeFakeLLM()
+    response = TestClient(create_app(_config(), llm=fake)).post("/v1/completions", json={
+        "model": "fake-model", "prompt": "one", "max_tokens": 2, "speculative": True,
+        "temperature": 0.0, "top_p": 0.9, "top_k": 2, "min_p": 0.1,
+    })
+    assert response.status_code == 200
+    assert len(fake.speculative_calls) == 1 and fake.ar_calls == []
 
 
 def test_chat_provider_rejects_sampling_before_target_prepare() -> None:

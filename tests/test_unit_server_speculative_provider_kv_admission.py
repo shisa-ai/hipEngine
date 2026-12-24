@@ -233,9 +233,9 @@ def test_unqualified_tail4_storage_control_stays_rejected() -> None:
     ("request_update", "expected_blocker"),
     [
         ({"temperature": 0.2}, "temperature"),
-        ({"top_k": 2}, "top_k"),
-        ({"top_p": 0.5}, "top_p"),
-        ({"min_p": 0.1}, "min_p"),
+        ({"temperature": 0.2, "top_k": 2}, "top_k"),
+        ({"temperature": 0.2, "top_p": 0.5}, "top_p"),
+        ({"temperature": 0.2, "min_p": 0.1}, "min_p"),
         ({"n": 2}, "c"),
     ],
 )

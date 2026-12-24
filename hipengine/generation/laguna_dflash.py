@@ -32,7 +32,7 @@ from hipengine.generation.registry import (
     GenerationStreamChunk,
     GenerationTelemetry,
 )
-from hipengine.generation.sampling import speculative_mtp_sampling_blockers
+from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
 from hipengine.speculative.laguna_dflash import (
     LagunaDFlashResidentCycle,
     LagunaDFlashResidentDrafter,
@@ -108,6 +108,8 @@ class LagunaDFlashTextProvider:
     """Pinned, explicit-only B4 DFlash owner for one Laguna target generator."""
 
     provider_name = "dflash"
+    # A session key is accepted but never reuses state: every request prefills.
+    controls = ControlSupport(("stop_token_ids", "stop_token_sequences", SESSION_CONTROL))
 
     def __init__(
         self,
@@ -151,7 +153,7 @@ class LagunaDFlashTextProvider:
             "streaming_compatible": True,
             "candidate_budget": LAGUNA_DFLASH_CANDIDATE_BUDGET,
             "exactness_mode": "target_corrected_greedy",
-            "processed_target_verification": False,
+            **self.controls.as_capabilities(),
             "target": {
                 "model": "poolside/Laguna-S-2.1-GGUF",
                 "sha256": LAGUNA_DFLASH_TARGET_SHA256,
@@ -331,24 +333,13 @@ class LagunaDFlashTextProvider:
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
         self._check_open()
-        blockers = [
-            blocker
-            for blocker in speculative_mtp_sampling_blockers(request)
-            if blocker not in {"stop_token_ids", "stop_token_sequences"}
-        ]
-        if request.top_p != 1.0:
-            blockers.append("top_p")
-        if request.top_k != 0:
-            blockers.append("top_k")
-        if request.min_p != 0.0:
-            blockers.append("min_p")
+        blockers = list(self.controls.unsupported(request))
         if request.kv_storage not in {"auto", "bf16"}:
             blockers.append("kv_storage")
         if request.kv_scale_dtype != "fp16":
             blockers.append("kv_scale_dtype")
         if request.kv_scale_granularity != "per_token_head":
             blockers.append("kv_scale_granularity")
-        blockers = list(dict.fromkeys(blockers))
         if blockers:
             raise NotImplementedError(
                 "Laguna DFlash supports raw greedy BF16 c=1 only; "

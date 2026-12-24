@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from hipengine import SamplingParams
 from hipengine.generation import PromptInput
+from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
 
 if TYPE_CHECKING:
     from hipengine.server.config import ServerConfig
@@ -157,13 +158,22 @@ def _provider_is_automatic(engine: Any | None) -> bool:
     )
 
 
-def _provider_supported_sampling_fields(capabilities: Mapping[str, Any]) -> frozenset[str]:
-    """A processed-verifier flag alone cannot remove a request's guards."""
+# A provider that publishes no declaration owns stop filtering and nothing else.
+_UNDECLARED_PROVIDER_CONTROLS = ControlSupport(
+    ("stop_token_ids", "stop_token_sequences", SESSION_CONTROL))
+# The model's own MTP route applies its controls in the shared engine loop.
+_UNDECLARED_MTP_CONTROLS = ControlSupport((SESSION_CONTROL,))
 
-    fields = capabilities.get("supported_sampling_fields")
-    if capabilities.get("processed_target_verification") is not True or not isinstance(fields, (list, tuple)):
-        return frozenset()
-    return frozenset(field for field in fields if isinstance(field, str))
+
+def _provider_control_support(
+    capabilities: Mapping[str, Any], *, generic: bool = False,
+) -> ControlSupport:
+    """The controls the loaded provider declares, read by the provider's own rule."""
+
+    return ControlSupport.from_capabilities(
+        capabilities,
+        undeclared=_UNDECLARED_PROVIDER_CONTROLS if generic else _UNDECLARED_MTP_CONTROLS,
+    )
 
 
 def _engine_speculative_mtp_callable(engine: Any | None) -> Callable[[tuple[str, ...], SamplingParams], Any] | None:
@@ -232,7 +242,7 @@ def _mtp_provider_verifies_thinking_budget(engine: Any | None) -> bool:
         raw = getattr(engine, name, None) if engine is not None else None
         capabilities = raw() if callable(raw) else raw
         if isinstance(capabilities, Mapping) and "thinking_budget" in (
-            _provider_supported_sampling_fields(capabilities)
+            _provider_control_support(capabilities).fields
         ):
             return True
     return False

@@ -26,6 +26,10 @@ from hipengine.generation.registry import (
     TokenLogprob,
 )
 from hipengine.generation.sampling import RowSamplingState, plan_sampler
+from hipengine.generation.speculative_controls import (
+    TARGET_DISTRIBUTION_CONTROLS,
+    ControlSupport,
+)
 from hipengine.loading.gguf import GGUFReader, discover_gguf_files
 from hipengine.loading.qwen4_exp_mtp_gguf import build_qwen4_exp_mtp_gguf_map
 from hipengine.loading.qwen4_exp_mtp_materialize import (
@@ -93,6 +97,7 @@ class Qwen4ExpMTPTextProvider:
     """
 
     provider_name = _PROVIDER
+    controls = ControlSupport((*TARGET_DISTRIBUTION_CONTROLS, "grammar"), processed=True)
     supports_grammar = True
 
     def __init__(
@@ -195,27 +200,16 @@ class Qwen4ExpMTPTextProvider:
             "context_limit": int(self.draft.max_sequence_length),
             "streaming_mode": "committed_tokens",
             "resident_streaming_mode": "committed_tokens",
-            "processed_target_verification": True,
+            **self.controls.as_capabilities(),
             "compatibility_guard": "target_distribution_bf16_c1",
             "sampling_algorithm": "target_draw_match_deterministic_draft",
-            "supported_sampling_fields": [
-                "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
-                "logit_bias", "repetition_penalty", "presence_penalty",
-                "frequency_penalty", "suppress_token_ids", "ignore_eos",
-                "logprobs", "top_logprobs", "stop_token_ids", "stop_token_sequences",
-                "min_tokens", "eos_token_id", "grammar", "thinking_budget",
-                "forced_tokens_pending", "post_thinking_forced_tokens_pending",
-                "force_sequence_completion_token_sequences", "json_object_close_forcing",
-                "tool_call_constraint",
-            ],
         }
 
     def _validate_sampling(self, request: GenerationRequest) -> None:
         plan_sampler(request)  # Validate before any model work, including max_tokens=0.
         if request.row_seeds and len(request.row_seeds) != len(request.prompts):
             raise ValueError("row_seeds must have one entry per prompt")
-        if request.resident_session_key:
-            raise NotImplementedError("Qwen4Exp MTP does not yet support resident session reuse")
+        self.controls.require(request, provider="Qwen4Exp MTP")
 
     def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:
         self._require_open()

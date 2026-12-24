@@ -375,6 +375,8 @@ def test_laguna_dflash_provider_binds_identities_and_reports_rejected_economics(
         "candidate_budget": 4,
         "exactness_mode": "target_corrected_greedy",
         "processed_target_verification": False,
+        "supported_sampling_fields": [
+            "stop_token_ids", "stop_token_sequences", "resident_session_key"],
         "target": {
             "model": "poolside/Laguna-S-2.1-GGUF",
             "sha256": LAGUNA_DFLASH_TARGET_SHA256,

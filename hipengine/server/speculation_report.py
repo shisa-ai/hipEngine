@@ -24,7 +24,7 @@ from hipengine.server.engine_probes import (
     _engine_supports_speculative_mtp,
     _engine_supports_speculative_streaming,
     _provider_is_automatic,
-    _provider_supported_sampling_fields,
+    _provider_control_support,
 )
 from hipengine.server.mtp_accounting import (
     _mtp_counted_int,
@@ -96,8 +96,9 @@ def _speculative_mtp_capability(config: ServerConfig, *, engine: Any | None = No
     if not serving_route:
         return payload
     provider = _engine_speculative_capabilities(engine)
-    supported_fields = _provider_supported_sampling_fields(provider)
-    if supported_fields:
+    support = _provider_control_support(provider)
+    supported_fields = support.fields
+    if support.processed and supported_fields:
         payload.update({
             "processed_target_verification": True,
             "compatibility_guard": provider.get("compatibility_guard", "provider_sampling_fields"),

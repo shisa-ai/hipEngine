@@ -18,8 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.feature_draft import FeatureDraftTextProvider, raw_greedy_blockers
+from hipengine.generation.feature_draft import FeatureDraftTextProvider
 from hipengine.generation.registry import GenerationRequest
+from hipengine.generation.speculative_controls import (
+    FINISH_RULE_CONTROLS,
+    SESSION_CONTROL,
+    ControlSupport,
+)
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -33,6 +38,8 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
     """DSpine owner for one Qwen3.5/3.8 GGUF target generator."""
 
     provider_name = "dspine"
+    # A session key changes nothing here: the target reuses by prefix, not by key.
+    controls = ControlSupport((*FINISH_RULE_CONTROLS, SESSION_CONTROL))
     execution_path = QWEN35_DSPINE_EXECUTION_PATH
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
@@ -88,6 +95,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
             "exactness_mode": "target_corrected_greedy",
             "execution_path": QWEN35_DSPINE_EXECUTION_PATH,
             "sampling": "greedy_only",
+            **self.controls.as_capabilities(),
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
@@ -96,14 +104,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
         raise_if_generation_deadline_expired(request)
         if len(request.prompts) != 1:
             raise ValueError("Qwen3.5 DSpine serves one prompt per request")
-        if request.temperature > 0.0:
-            raise NotImplementedError(
-                "Qwen3.5 DSpine bring-up implements greedy (temperature=0); "
-                "sampled speculative acceptance is not implemented"
-            )
-        blockers = raw_greedy_blockers(request)
-        if blockers:
-            raise NotImplementedError("Qwen3.5 DSpine does not implement: " + ", ".join(blockers))
+        self.controls.require(request, provider="Qwen3.5 DSpine")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")

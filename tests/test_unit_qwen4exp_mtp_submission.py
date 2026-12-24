@@ -229,7 +229,7 @@ def test_two_mtp_rows_have_distinct_target_and_draft_owners(monkeypatch):
 def test_unimplemented_mtp_controls_reject_before_model_work(controls):
     driver, target, draft = _driver()
     try:
-        with pytest.raises(NotImplementedError, match="resident session"):
+        with pytest.raises(NotImplementedError, match="resident_session_key"):
             driver.submit_speculative_detailed(replace(_request(), **controls))
         assert not target.chunks and not draft.chunks
         assert driver._runner.active_request_ids == ()

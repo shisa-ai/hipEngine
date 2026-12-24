@@ -46,7 +46,9 @@ def _post(client, stream=False, **body):
     ({}, "spec"), ({"temperature": 0.6}, "spec"), ({"speculative": True}, "spec"),
     # Opting out, and controls the provider does not declare, decode as usual.
     ({"speculative": False}, "ar"), ({"speculative": {"enabled": False}}, "ar"),
-    ({"logit_bias": {"10": 1.0}}, "ar"), ({"top_k": 3}, "ar"),
+    ({"logit_bias": {"10": 1.0}}, "ar"), ({"temperature": 0.6, "top_k": 3}, "ar"),
+    # A filter alone cannot change a greedy token.
+    ({"top_k": 3}, "spec"),
 ])
 def test_ordinary_request_uses_an_idle_automatic_provider(stream, body, route):
     with TestClient(create_app(_config(), llm=_Automatic())) as client:

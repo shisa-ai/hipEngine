@@ -10,20 +10,8 @@ from hipengine.generation.deadline import (
     raise_if_generation_deadline_expired,
 )
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
-from hipengine.generation.sampling import speculative_mtp_sampling_blockers
 from hipengine.kernels.backends import hip_target_arch_environment
 from hipengine.speculative.streaming import trim_speculative_output
-
-
-# ``trim_speculative_output`` applies these to the verified tokens.
-_FINISH_RULE_FIELDS = frozenset(
-    {"ignore_eos", "eos_token_id", "stop_token_ids", "stop_token_sequences"})
-
-
-def raw_greedy_blockers(request):
-    """Name the controls of ``request`` that a raw-argmax verifier would ignore."""
-    return [field for field in speculative_mtp_sampling_blockers(request)
-            if field not in _FINISH_RULE_FIELDS]
 
 
 class FeatureDraftTextProvider:

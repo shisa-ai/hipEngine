@@ -30,6 +30,10 @@ from hipengine.generation.sampling import (
     plan_sampler,
     row_sampling_state,
 )
+from hipengine.generation.speculative_controls import (
+    TARGET_DISTRIBUTION_CONTROLS,
+    ControlSupport,
+)
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -124,6 +128,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
     """DFlash2 owner for one Qwen3.5/3.8 GGUF target generator."""
 
     provider_name = "dflash2"
+    controls = ControlSupport(TARGET_DISTRIBUTION_CONTROLS, processed=True)
     execution_path = QWEN35_DFLASH2_EXECUTION_PATH
     # Large enough that a 2048-token draft window already has its full K/V ring.
     _min_context = 8192
@@ -229,20 +234,10 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             "candidate_budget": self.candidate_budget,
             "exactness_mode": "target_corrected",
             "execution_path": QWEN35_DFLASH2_EXECUTION_PATH,
-            "processed_target_verification": True,
+            **self.controls.as_capabilities(),
             "compatibility_guard": "target_distribution_bf16_c1",
             "sampling_algorithm": "target_draw_match_deterministic_draft",
             "request_limits": self._request_limits(),
-            "supported_sampling_fields": [
-                "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
-                "logit_bias", "repetition_penalty", "presence_penalty",
-                "frequency_penalty", "suppress_token_ids", "ignore_eos",
-                "logprobs", "top_logprobs", "stop_token_ids", "stop_token_sequences",
-                "min_tokens", "eos_token_id", "thinking_budget",
-                "forced_tokens_pending", "post_thinking_forced_tokens_pending",
-                "force_sequence_completion_token_sequences", "json_object_close_forcing",
-                "tool_call_constraint",
-            ],
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
@@ -251,10 +246,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         raise_if_generation_deadline_expired(request)
         if len(request.prompts) != 1:
             raise ValueError("Qwen3.5 DFlash2 serves one prompt per request")
-        if request.grammar is not None:
-            raise NotImplementedError("Qwen3.5 DFlash2 does not implement grammar-constrained decoding")
-        if request.resident_session_key:
-            raise NotImplementedError("Qwen3.5 DFlash2 does not implement resident session reuse")
+        self.controls.require(request, provider="Qwen3.5 DFlash2")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")
