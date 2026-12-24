@@ -147,8 +147,8 @@ def test_session_keeps_prefix_pool_when_close_needs_retry():
 def test_clone_does_not_publish_boundary_when_packed_flush_fails():
     session = _minimal_session()
     session._position = 17
-    session._packed_slots.deferred_layout = object()
-    session.flush_packed_decode_state = lambda: False
+    session._packed_slots.hold((session,), (17,), linear_current=True, deferred_layout=object())
+    session.flush_packed_decode_state = lambda *, stream: False
     published = []
     session._set_full_attention_position_device = lambda *args, **kwargs: published.append(args)
     with pytest.raises(RuntimeError, match="could not flush"):

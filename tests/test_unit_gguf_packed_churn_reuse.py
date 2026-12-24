@@ -398,3 +398,84 @@ def test_scalar_execution_first_collects_its_deferred_packed_results(
         (object(),), (256,), linear_current=True, deferred_layout=object()
     )
     session._use_own_state(stream=0)
+
+
+def test_verified_rows_cannot_be_committed_once_the_slots_changed_hands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The commit would copy another request's rows into this session."""
+
+    owner, session, _layout, packed_state, _kv, _fused = _sync_fixture(monkeypatch)
+    _verify_sync(owner, session, packed_state, start_position=256)
+    left = SimpleNamespace(claim=owner._packed_slots.claim)
+    owner._require_verified_rows(left)
+
+    # Accepting one row's drafts and resetting an unrelated session change nothing here.
+    owner.record_packed_commit(session, 258)
+    owner._packed_slots.release(object())
+    owner._require_verified_rows(left)
+
+    _verify_sync(owner, session, packed_state, start_position=256)
+    with pytest.raises(RuntimeError, match="overwritten before their commit"):
+        owner._require_verified_rows(left)
+
+
+@pytest.mark.parametrize("work", ("slot_reset", "state_clone", "recurrent_copy"))
+def test_other_rows_results_keep_waiting_while_one_session_works_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, work: str,
+) -> None:
+    owner, session, _layout, _packed, _kv, _fused = _sync_fixture(monkeypatch)
+    session.__dict__["_packed_ws_state"] = owner._packed_workspace_state()
+    session.runtime = SimpleNamespace()
+    session.scratch.zero_states = lambda runtime, *, stream=0, set_position=False: None
+    session._target_scratch_owner = session.scratch
+    session._reset_current_slot_only = True
+    session._set_full_attention_position_device = lambda position, *, stream=0: None
+    flushes = []
+
+    def flush(*, stream=0):
+        flushes.append(stream)
+        owner._packed_slots.deferred_layout = None
+        return True
+
+    session.flush_packed_decode_state = flush
+
+    def run() -> None:
+        if work == "slot_reset":
+            session.reset(stream=3)
+        elif work == "state_clone":
+            session._commit_prefix_state_clone(256, stream=3)
+        else:
+            monkeypatch.setattr(
+                gguf_runner.RecurrentStateCopy, "capture", lambda *a, **k: "copy")
+            assert session.capture_recurrent_state() == "copy"
+
+    others = (object(), object())
+    waiting = object()
+    owner._packed_slots.hold(others, (5, 7), linear_current=True, deferred_layout=waiting)
+    run()
+    assert flushes == []
+    assert owner._packed_slots.deferred_layout is waiting
+    assert owner._packed_slots.holds(others)
+
+    owner._packed_slots.hold(
+        (others[0], session), (5, 256), linear_current=True, deferred_layout=waiting)
+    run()
+    assert len(flushes) == 1
+
+
+@pytest.mark.parametrize("continues", (True, False))
+def test_only_the_same_group_keeps_its_graphs_and_waiting_results(
+    monkeypatch: pytest.MonkeyPatch, continues: bool,
+) -> None:
+    owner, session, _layout, _packed, _kv, _fused = _sync_fixture(monkeypatch)
+    events = []
+    owner._invalidate_live_packed_decode_graphs = lambda: events.append("close graphs")
+    owner.flush_packed_decode_state = lambda *, stream=0: events.append("flush") or True
+    group = (session, object())
+    owner._packed_slots.hold(group, (5, 7), linear_current=True, deferred_layout=object())
+
+    owner._take_packed_slots(
+        "decode", stream=0, continues=group if continues else tuple(reversed(group)))
+
+    assert events == ([] if continues else ["close graphs", "flush"])

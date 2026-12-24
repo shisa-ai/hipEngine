@@ -68,12 +68,20 @@ class PackedSlots:
     linear_current: bool = False
     # Layout of a decode whose packed results the sessions do not have yet.
     deferred_layout: object | None = None
+    # Counts changes of contents. Rows left here for a later commit remember it.
+    claim: int = field(default=0, compare=False)
 
     @property
     def deferred(self) -> bool:
         return self.deferred_layout is not None
 
+    def waits_for(self, session: object) -> bool:
+        """Results of ``session`` exist only here."""
+
+        return self.deferred and any(held is session for held in self.sessions)
+
     def forget(self) -> None:
+        self.claim += 1
         self.sessions = ()
         self.kv_rows = ()
         self.linear_current = False
@@ -86,6 +94,7 @@ class PackedSlots:
         self.kv_rows = tuple(int(rows) for rows in kv_rows)
         if len(self.kv_rows) != len(self.sessions):
             raise ValueError("packed slots need one KV row count per session")
+        self.claim += 1
         self.linear_current = bool(linear_current)
         self.deferred_layout = deferred_layout
 

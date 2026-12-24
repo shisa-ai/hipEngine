@@ -500,9 +500,7 @@ def capture_qwen35_gguf_packed_decode_graph(
     try:
         # The graph reads and writes only the packed copy, so start from sessions
         # that are complete. A deferred layout must not outlive its last step.
-        if owner.has_deferred_packed_decode_state:
-            if not owner.flush_packed_decode_state(stream=stream):
-                raise RuntimeError("packed graph capture could not flush deferred state")
+        owner._flush_packed_decode_before("packed graph capture", stream=stream)
         imported_slot_indices = owner._sync_packed_decode_initial_state(
             physical_session_tuple,
             layout,

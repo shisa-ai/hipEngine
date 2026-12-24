@@ -203,7 +203,7 @@ def test_gguf_resident_reset_invalidates_packed_state_metadata(monkeypatch) -> N
     ]
     # Deferred packed decode state is scattered back before the shared
     # bookkeeping is cleared (other resident rows may still need it).
-    assert flush_calls == [0]
+    assert flush_calls == [7]
     assert session.position == 0
     assert session._hidden_seed_fp32_populated is False
     assert session._last_pre_output_norm_hidden is None
@@ -232,12 +232,13 @@ def test_gguf_resident_reset_flushes_packed_state_before_clearing_slot(monkeypat
     session._reset_current_slot_only = True
     session.runtime = SimpleNamespace(name="runtime")
     session._position = 17
-    session._packed_slots.deferred_layout = object()
+    session._packed_slots.hold((session,), (17,), linear_current=True, deferred_layout=object())
 
     def fake_flush(self, *, stream: int = 0):
         events.append("flush")
         # Scatter writes the recorded cursor and state back into this session.
         self._position = 99
+        self._packed_slots.deferred_layout = None
         return True
 
     session.flush_packed_decode_state = MethodType(fake_flush, session)
@@ -267,7 +268,7 @@ def test_gguf_resident_reset_leaves_slot_intact_when_packed_flush_fails(monkeypa
     session._reset_current_slot_only = True
     session.runtime = SimpleNamespace(name="runtime")
     session._position = 17
-    session._packed_slots.deferred_layout = object()
+    session._packed_slots.hold((session,), (17,), linear_current=True, deferred_layout=object())
 
     def fake_flush(self, *, stream: int = 0):
         raise RuntimeError("flush failed")

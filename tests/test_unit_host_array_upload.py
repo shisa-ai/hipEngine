@@ -1782,7 +1782,7 @@ def test_gguf_packed_decode_graph_capture_uploads_owning_inputs_in_order(
         kv_storage_dtype=DType.BF16,
         use_expert_sidecar=False,
         _packed_slots=PackedSlots(),
-        has_deferred_packed_decode_state=False,
+        _flush_packed_decode_before=lambda work, *, stream: None,
         _prefill_token_buf=memory.DeviceBuffer(0x1000, 16),
         _bulk_prefill_scratch=object(),
         _prefill_hidden_a=None,

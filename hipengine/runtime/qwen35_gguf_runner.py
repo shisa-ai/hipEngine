@@ -2245,6 +2245,8 @@ class _GGUFPackedVerifyDeferredState:
     row_end: int
     start_position: int
     end_position: int
+    # ``PackedSlots.claim`` when the rows were left there.
+    claim: int
 
 
 def _build_gguf_packed_verify_layout(
@@ -16220,8 +16222,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix snapshot requires a positive 256-token-aligned boundary")
         if boundary >= int(self.scratch.max_positions):
             raise ValueError("GGUF prefix snapshot boundary leaves no continuation capacity")
-        if self._packed_slots.deferred:
-            raise RuntimeError("GGUF prefix snapshot source has unflushed packed state")
+        self._use_own_state("prefix snapshot", stream=stream)
         allocation = self._device_kv_allocation
         if allocation is None:
             raise RuntimeError("GGUF prefix snapshot requires bound device KV")
@@ -16327,7 +16328,7 @@ class Qwen35GGUFResidentSession:
             return False
         if int(self.position) != chunk_start:
             return False
-        if self._packed_slots.deferred:
+        if self._packed_slots.waits_for(self):
             return False
         allocation = self._device_kv_allocation
         if allocation is None:
@@ -16481,12 +16482,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix snapshot clone requires matching KV storage dtype")
         if snapshot.kv_storage_layout != self.kv_storage_layout:
             raise ValueError("GGUF prefix snapshot clone requires matching KV storage layout")
-        if int(self.position) != 0:
-            raise ValueError("GGUF prefix clone destination must be reset")
-        if self._packed_slots.deferred:
-            raise RuntimeError("GGUF prefix clone destination has unflushed packed state")
-        if graph_lifetime_of(self).blocks_kv_rebind():
-            raise RuntimeError("GGUF prefix clone destination still owns live graphs")
+        self._require_reset_destination("prefix clone")
         allocation = self._device_kv_allocation
         if allocation is None:
             raise RuntimeError("GGUF prefix snapshot clone requires bound device KV")
@@ -16607,16 +16603,8 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF current-state clone requires matching KV dtype")
         if self.kv_storage_layout != source.kv_storage_layout:
             raise ValueError("GGUF current-state clone requires matching KV layout")
-        if int(self.position) != 0:
-            raise ValueError("GGUF current-state clone destination must be reset")
-        if source._packed_slots.deferred:
-            raise RuntimeError("GGUF current-state clone source has unflushed state")
-        if self._packed_slots.deferred:
-            raise RuntimeError("GGUF current-state clone destination has unflushed state")
-        if graph_lifetime_of(self).blocks_kv_rebind():
-            raise RuntimeError(
-                "GGUF current-state clone destination still owns live graphs"
-            )
+        self._require_reset_destination("current-state clone")
+        source._use_own_state("current-state clone", stream=stream)
         source_allocation = source._device_kv_allocation
         destination_allocation = self._device_kv_allocation
         if source_allocation is None or destination_allocation is None:
@@ -16798,14 +16786,8 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix clone requires matching KV storage dtype")
         if self.kv_storage_layout != source.kv_storage_layout:
             raise ValueError("GGUF prefix clone requires matching KV storage layout")
-        if int(self.position) != 0:
-            raise ValueError("GGUF prefix clone destination must be reset")
-        if source._packed_slots.deferred:
-            raise RuntimeError("GGUF prefix clone source has unflushed packed state")
-        if self._packed_slots.deferred:
-            raise RuntimeError("GGUF prefix clone destination has unflushed packed state")
-        if graph_lifetime_of(self).blocks_kv_rebind():
-            raise RuntimeError("GGUF prefix clone destination still owns live graphs")
+        self._require_reset_destination("prefix clone")
+        source._use_own_state("prefix clone", stream=stream)
 
         source_allocation = source._device_kv_allocation
         destination_allocation = self._device_kv_allocation
@@ -16876,16 +16858,19 @@ class Qwen35GGUFResidentSession:
         self._commit_prefix_state_clone(boundary, stream=int(stream))
         return copied_bytes
 
+    def _require_reset_destination(self, work: str) -> None:
+        """A clone replaces everything this session holds, so nothing may be left."""
+
+        if int(self.position) != 0:
+            raise ValueError(f"GGUF {work} destination must be reset")
+        if self._packed_slots.waits_for(self):
+            raise RuntimeError(f"GGUF {work} destination has unflushed packed state")
+        if graph_lifetime_of(self).blocks_kv_rebind():
+            raise RuntimeError(f"GGUF {work} destination still owns live graphs")
+
     def _commit_prefix_state_clone(self, boundary: int, *, stream: int) -> None:
-        # Slot-local clone must not discard owner-wide deferred packed decode
-        # state that other in-flight rows still need: scatter it back to the
-        # recorded sessions first, then clear the shared bookkeeping.
-        if self._packed_slots.deferred:
-            if not self.flush_packed_decode_state():
-                raise RuntimeError(
-                    "GGUF slot state clone could not flush deferred packed"
-                    " decode state owned by other resident rows"
-                )
+        # A flush writes the recorded cursor, so it must come before the new one.
+        self._use_own_state("state clone", stream=stream)
         self._set_full_attention_position_device(int(boundary), stream=int(stream))
         self._position = int(boundary)
         self._hidden_seed_fp32_populated = False
@@ -18452,17 +18437,13 @@ class Qwen35GGUFResidentSession:
         if self.scratch is None or self._target_scratch_owner is None:
             raise RuntimeError("GGUF resident session is closed")
         runtime = self.runtime or get_hip_runtime()
-        # Slot-local reset must not discard owner-wide deferred packed decode
-        # state that other in-flight rows still need: scatter it back to the
-        # recorded sessions before mutating this slot or clearing bookkeeping.
-        # A scatter also writes the recorded cursor back into its sessions, so
+        # A flush also writes the recorded cursor back into its sessions, so
         # flushing after the reset could restore stale state into this slot.
-        if self._packed_slots.deferred:
-            if not self.flush_packed_decode_state():
-                raise RuntimeError(
-                    "GGUF slot reset could not flush deferred packed decode"
-                    " state owned by other resident rows"
-                )
+        # Other rows' waiting results outlast the reset of one slot.
+        if self._reset_current_slot_only:
+            self._use_own_state("slot reset", stream=stream)
+        else:
+            self._flush_packed_decode_before("reset", stream=stream)
         if self._reset_current_slot_only:
             self.scratch.zero_states(runtime, stream=stream, set_position=False)
             self._set_full_attention_position_device(0, stream=stream)
@@ -18598,8 +18579,7 @@ class Qwen35GGUFResidentSession:
     def capture_recurrent_state(self) -> RecurrentStateCopy:
         """Return an owned copy of the recurrent states at the current position."""
 
-        if self._packed_slots.deferred:
-            raise RuntimeError("GGUF recurrent state copy has unflushed packed state")
+        self._use_own_state("recurrent state copy", stream=0)
         return RecurrentStateCopy.capture(
             self._state_storage().canonical.linear(),
             position=self.position,
@@ -23604,18 +23584,7 @@ class Qwen35GGUFResidentSession:
         """Run bounded packed prefill and release every transient BF16 oracle."""
 
         session_tuple = (self,) if sessions is None else tuple(sessions)
-        # Decode graphs bind and mutate the shared private slots. Prefill is a
-        # different occupant of those same slots, so an old graph must not
-        # survive the overwrite and later replay against prefill-owned state.
-        # Close binding graphs first, then scatter the last synchronized graph
-        # state back to its sessions before the prefill reuses the workspace.
-        self._invalidate_live_packed_decode_graphs()
-        if self._packed_slots.deferred:
-            if not self.flush_packed_decode_state(stream=stream):
-                raise RuntimeError(
-                    "packed prefill could not flush deferred packed decode"
-                    " state before reusing the packed workspace slots"
-                )
+        self._take_packed_slots("packed prefill", stream=stream)
         try:
             # Keep the common prefill route owner inside graph/flush guards.
             # Verification never enters this prompt-only scope; ordinary-only
@@ -23704,41 +23673,6 @@ class Qwen35GGUFResidentSession:
             # later single-chunk call, which would read an unwritten pair.
             session._int8_prefill_oracle_per_layer = False
 
-    def prefill_batch_native_layer_outer_segment(
-        self,
-        state: _GGUFResumablePrefillState,
-        *,
-        layer_budget: int | None = None,
-        stream: int = 0,
-    ) -> list[Qwen35GGUFNextTokenProbeResult | None] | _GGUFResumablePrefillState:
-        """Run one bounded segment of a suspended layer-outer INT8 prefill.
-
-        P6 (roadmap F5) public entry. It carries the same guards as the
-        one-shot ``prefill_batch_native``: packed decode graphs are
-        invalidated before the packed workspace is reused, deferred packed
-        decode state is flushed first, and every transient BF16 prefill oracle
-        is released (with the while-live peak captured) on the way out - so a
-        segment boundary is a real yield point with no prefill scratch left
-        owned by the suspended request beyond its hidden planes, its direct
-        INT8 K/V, and the checkpoint itself.
-        """
-
-        if self._packed_slots.deferred:
-            if not self.flush_packed_decode_state(stream=stream):
-                raise RuntimeError(
-                    "resumable packed prefill could not flush deferred packed"
-                    " decode state before reusing the packed workspace slots"
-                )
-        try:
-            with bulk_prefill_ffn_session():
-                return self._prefill_batch_native_layer_outer_segment_guarded(
-                    state,
-                    layer_budget=layer_budget,
-                    stream=stream,
-                )
-        finally:
-            self._release_int8_prefill_oracles_after_call(tuple(state.sessions))
-
     def prefill_batch_native_layer_outer_resumable(
         self,
         prompt_token_ids: (
@@ -23804,13 +23738,7 @@ class Qwen35GGUFResidentSession:
                 raise NotImplementedError(
                     "resumable layer-outer prefill requires a multi-round prompt"
                 )
-        self._invalidate_live_packed_decode_graphs()
-        if self._packed_slots.deferred:
-            if not self.flush_packed_decode_state(stream=stream):
-                raise RuntimeError(
-                    "resumable packed prefill could not flush deferred packed"
-                    " decode state before reusing the packed workspace slots"
-                )
+        self._take_packed_slots("resumable packed prefill", stream=stream)
         try:
             with self._prefill_route_sessions(multiple_sequences=len(session_tuple) > 1):
                 if state is not None:
@@ -27661,12 +27589,7 @@ class Qwen35GGUFResidentSession:
             # Genuine growth (never shrink): graphs must not bind the buffers
             # we are about to free, and deferred decode state must be
             # scattered back to the slot sessions first.
-            self._invalidate_live_packed_decode_graphs()
-            if self._packed_slots.deferred:
-                if not self.flush_packed_decode_state(stream=stream):
-                    raise RuntimeError(
-                        "cannot resize packed workspace before deferred state is scattered"
-                    )
+            self._take_packed_slots("packed workspace growth", stream=stream)
             self._free_packed_verify_workspace(runtime=runtime)
         (
             union_slots,
@@ -27953,10 +27876,7 @@ class Qwen35GGUFResidentSession:
     ) -> None:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
-        # A graph recorded over these slots must not replay on what follows.
-        self._invalidate_live_packed_decode_graphs()
-        self._flush_packed_decode_before("verification", stream=stream)
-        slots = self._packed_slots
+        slots = self._take_packed_slots("verification", stream=stream)
         cfg = self.runner.weights.config
         fuse_linear_state = self._fused_packed_verify_initial_state_transfer_enabled()
         linear_copies: list[tuple[int, int, int, int, int, int]] = []
@@ -28261,13 +28181,9 @@ class Qwen35GGUFResidentSession:
     ) -> tuple[int, ...]:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
-        slots = self._packed_slots
-        if not slots.holds(sessions):
-            # A graph recorded over these slots must not replay on what follows.
-            self._invalidate_live_packed_decode_graphs()
-        if not slots.holds(sessions) or (copy_linear_state != slots.linear_current):
-            # Another group's results wait in these slots, or this pass reads
-            # the Conv/GDN state from the side that is behind.
+        slots = self._take_packed_slots("packed decode", stream=stream, continues=sessions)
+        if copy_linear_state != slots.linear_current:
+            # This pass reads the Conv/GDN state from the side that is behind.
             self._flush_packed_decode_before("packed decode", stream=stream)
         cfg = self.runner.weights.config
         imported_slot_indices: list[int] = []
@@ -28695,11 +28611,33 @@ class Qwen35GGUFResidentSession:
         self._packed_slots.forget()
         return True
 
-    def _use_own_state(self, *, stream: int) -> None:
-        """Collect packed results before a pass that works on this session's state."""
+    def _take_packed_slots(
+        self, work: str, *, stream: int, continues: Sequence[object] | None = None,
+    ) -> PackedSlots:
+        """Make the shared slots available to ``work``, which will overwrite them.
 
-        if any(held is self for held in self._packed_slots.sessions):
-            self._flush_packed_decode_before("scalar execution", stream=stream)
+        A graph recorded over the slots must not replay on what follows, and results
+        waiting there go to their sessions. A group that ``continues`` in its own
+        slots keeps both.
+        """
+
+        slots = self._packed_slots
+        if continues is None or not slots.holds(continues):
+            self._invalidate_live_packed_decode_graphs()
+            self._flush_packed_decode_before(work, stream=stream)
+        return slots
+
+    def _use_own_state(self, work: str = "scalar execution", *, stream: int) -> None:
+        """Complete this session's own state before ``work`` reads or replaces it."""
+
+        if self._packed_slots.waits_for(self):
+            self._flush_packed_decode_before(work, stream=stream)
+
+    def _require_verified_rows(self, deferred: object) -> None:
+        """The slots must still hold the rows a verification left for this commit."""
+
+        if deferred.claim != self._packed_slots.claim:
+            raise RuntimeError("packed verifier rows were overwritten before their commit")
 
     def _flush_packed_decode_before(self, work: str, *, stream: int) -> None:
         if self._packed_slots.deferred and not self.flush_packed_decode_state(stream=stream):
@@ -28800,6 +28738,7 @@ class Qwen35GGUFResidentSession:
                         row_end=row_end,
                         start_position=start_position,
                         end_position=start_position + rows,
+                        claim=self._packed_slots.claim,
                     ),
                 )
             )
@@ -28843,6 +28782,7 @@ class Qwen35GGUFResidentSession:
                     row_end=row_end,
                     start_position=start_position,
                     end_position=end_position,
+                    claim=self._packed_slots.claim,
                 )
             session._ensure_verify_block_buffers(slot_rows, runtime=runtime)
             if linear_state_rows_captured and not defer_state_scatter:
@@ -29427,6 +29367,7 @@ class Qwen35GGUFResidentSession:
                 shared_packed_state = packed_state
             elif packed_state is not shared_packed_state:
                 raise RuntimeError("physical commit rows do not share packed target state")
+            self._require_verified_rows(deferred)
             if session.runner is not self.runner or session.scratch is None:
                 raise RuntimeError("packed selected-state destination is incompatible")
             rows = int(result.rows)
@@ -29529,6 +29470,7 @@ class Qwen35GGUFResidentSession:
                 shared_packed_state = packed_state
             elif packed_state is not shared_packed_state:
                 raise RuntimeError("physical commit rows do not share packed target state")
+            self._require_verified_rows(deferred)
             row_start = int(getattr(deferred, "row_start"))
             row_end = int(getattr(deferred, "row_end"))
             slot_index = int(getattr(deferred, "slot_index"))
@@ -29674,6 +29616,7 @@ class Qwen35GGUFResidentSession:
         packed_state = getattr(deferred_state, "packed_state", None)
         if not isinstance(packed_state, _GGUFPackedTargetState):
             raise RuntimeError("deferred packed verifier state is invalid")
+        self._require_verified_rows(deferred_state)
         row_start = int(getattr(deferred_state, "row_start"))
         row_end = int(getattr(deferred_state, "row_end"))
         slot_index = int(getattr(deferred_state, "slot_index"))

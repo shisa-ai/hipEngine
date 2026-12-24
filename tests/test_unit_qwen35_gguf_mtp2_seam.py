@@ -2911,6 +2911,7 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
+                claim=0,
                 row_start=0,
                 row_end=3,
                 slot_index=0,
@@ -2922,6 +2923,7 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
+                claim=0,
                 row_start=3,
                 row_end=6,
                 slot_index=1,
@@ -3047,6 +3049,7 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
+                claim=0,
                 slot_index=index,
                 row_start=index * 3,
                 row_end=index * 3 + 3,
