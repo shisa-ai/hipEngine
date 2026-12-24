@@ -81,7 +81,7 @@ def test_live_node_uses_isolation_instead_of_skipping_original_body():
     assert "run_context_crossing_isolated()" in ast.unparse(node)
     assert not any(isinstance(mark, ast.Call) and ast.unparse(mark.func) == "pytest.mark.skip" for mark in node.decorator_list)
     body = functions["_run_dense_mtp_context_crossing"]
-    assert "range(1018)" in ast.unparse(body)
+    assert "tokens[:1018]" in ast.unparse(body)
     assert "candidate_budget=3" in ast.unparse(body)
     assert "target.reset()" in ast.unparse(body)
     assert "_DENSE_MODEL" in ast.unparse(body)
