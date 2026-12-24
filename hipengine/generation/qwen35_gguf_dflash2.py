@@ -173,6 +173,11 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             errors = validate_dflash_drafter_against_gguf_target(
                 config, num_target_layers=target.block_count,
                 hidden_size=target.hidden_size, vocab_size=target.vocab_size)
+            if config.hidden_size != target.hidden_size:
+                # The drafter runs on the target's own embedding rows and LM head.
+                errors += (
+                    f"hidden_size {config.hidden_size} does not match GGUF hidden_size "
+                    f"{target.hidden_size}",)
             if errors:
                 raise ValueError("DFlash2 drafter does not fit the target: " + "; ".join(errors))
             if self.candidate_budget > int(config.block_size) - 1:

@@ -297,7 +297,7 @@ def test_verify_logits_read_rejects_a_buffer_from_another_block(monkeypatch):
         cycle._read_verify_logits(session, NS(token_ids=[0, 0, (top + 1) % VOCAB]), 2, None)
 
 
-def _unloaded_provider(monkeypatch, **target):
+def _unloaded_provider(monkeypatch, *, drafter_hidden=16, **target):
     from types import SimpleNamespace
 
     from hipengine.generation.qwen35_gguf_dflash2 import Qwen35DFlash2TextProvider
@@ -307,7 +307,7 @@ def _unloaded_provider(monkeypatch, **target):
     geometry = {"block_count": 64, "hidden_size": 16, "vocab_size": 100, "ssm_conv_kernel": 4, **target}
     drafter = SimpleNamespace(
         is_dflash2=True, architecture="DFlash2", block_size=8, num_target_layers=64,
-        target_hidden_size=16, vocab_size=100, target_layer_ids=(5, 61))
+        hidden_size=drafter_hidden, target_hidden_size=target.get("declared_hidden", 16), vocab_size=100, target_layer_ids=(5, 61))
     monkeypatch.setattr(safetensors, "load_weight_index", lambda path: None)
     monkeypatch.setattr(
         dflash, "validate_dflash_drafter_metadata", lambda *a, **k: SimpleNamespace(config=drafter))
@@ -318,7 +318,11 @@ def _unloaded_provider(monkeypatch, **target):
         SpeculativeProviderConfig(provider="dflash2", draft_model="unused", candidate_budget=7))
 
 
-@pytest.mark.parametrize("target", [{"vocab_size": 101}, {"hidden_size": 32}, {"block_count": 40}])
+@pytest.mark.parametrize("target", [
+    {"vocab_size": 101}, {"hidden_size": 32}, {"block_count": 40},
+    # The drafter's own width differs while its declared target width matches.
+    {"drafter_hidden": 32}, {"hidden_size": 32, "declared_hidden": 32},
+])
 def test_a_drafter_for_another_target_is_refused_before_its_weights_load(monkeypatch, target):
     provider = _unloaded_provider(monkeypatch, **target)
     for attempt in (provider._ensure_loaded, provider.capabilities):
