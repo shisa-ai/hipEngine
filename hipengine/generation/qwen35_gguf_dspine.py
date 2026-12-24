@@ -13,6 +13,7 @@ and prompt-prefix reuse are not implemented.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
         self._loaded = False
         self._closed = False
         self._native = None
+        self._config = None
         self.last_load_seconds: float | None = None
         self.last_decode_seconds: float | None = None
         self._init_request_owner()
@@ -94,6 +96,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
             "execution_path": QWEN35_DSPINE_EXECUTION_PATH,
             "sampling": "greedy_only",
             **self.controls.as_capabilities(),
+            "request_limits": self._request_limits(),
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
@@ -108,8 +111,14 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
             raise ValueError("the prompt produced no token ids")
         return tuple(int(t) for t in prompt_ids)
 
+    def _drafter_config(self) -> dict[str, Any]:
+        """Read the drafter's declared geometry without its weights."""
+        if self._config is None:
+            self._config = json.loads((self.draft_model / "config.json").read_text())
+        return self._config
+
     def _workspace_tokens(self):
-        return int(self._config["block_size"]) + 2
+        return int(self._drafter_config()["block_size"]) + 2
 
     def _make_native(self, session, max_seq):
         from hipengine.runtime.dspine import DSpineNativeDrafter

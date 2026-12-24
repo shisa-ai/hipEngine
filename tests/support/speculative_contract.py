@@ -275,6 +275,7 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
     generator._speculative_provider = provider
     provider._loaded = True
     provider._weights = {}
+    monkeypatch.setattr(provider, "_target_config", lambda: NS(ssm_conv_kernel=4))
     cycle = import_module(f"hipengine.speculative.{method}_cycle")
     monkeypatch.setattr(cycle, "verify_qwen35_gguf_native_b2_target",
                         lambda owner, tokens, **kwargs: owner.verify(tokens, **kwargs))
@@ -283,7 +284,6 @@ def _qwen35(monkeypatch, method: str, class_name: str) -> Case:
                 config=NS(target_layer_ids=(0,)))
     if method == "dflash2":
         provider._config = NS(block_size=BUDGET + 1)
-        monkeypatch.setattr(provider, "_target_config", lambda: NS(ssm_conv_kernel=4))
         monkeypatch.setattr(cycle, "malloc", lambda *a, **k: NS(ptr=1))
         monkeypatch.setattr(cycle, "free", lambda *a, **k: None)
         monkeypatch.setattr(cycle, "_append_verified_taps", lambda *a: None)

@@ -23,6 +23,7 @@ from hipengine.server.speculation_routing import (
     _provider_speculative_sampling_blockers,
     _resolve_realized_generation_route,
 )
+from hipengine.speculative.registry import SpeculativeProviderConfig
 from tests.support.server_api_fakes import PromptPreparingFakeLLM
 from tests.support.speculative_contract import (
     BUDGET,
@@ -163,3 +164,34 @@ def test_the_capability_report_lists_exactly_the_declaration(engine):
     assert not declared & set(report.get("incompatible_fields", ()))
     if engine.case.route == "speculative_mtp":
         assert set(CONTROLS) - declared <= {*report["incompatible_fields"], *declared}
+
+
+FEATURE_DRAFTERS = ("Qwen35DFlash2TextProvider", "Qwen35EAGLE4TextProvider", "Qwen35DSpineTextProvider")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prompt,max_tokens,blocker", [
+    ([1, 2], 4, "prompt_tokens"), ([1, 2, 3, 4], 256 - 6, "max_tokens")])
+@pytest.mark.parametrize("name", FEATURE_DRAFTERS)
+def test_a_size_the_draft_route_cannot_run_is_refused_before_it_starts(
+        monkeypatch, tmp_path, name, prompt, max_tokens, blocker, stream):
+    """Admission names the limit; the provider never sees the request."""
+
+    engine = Engine(CASES[name](monkeypatch, tmp_path))
+    response = _post(engine, "logit_bias" if name == FEATURE_DRAFTERS[0] else "ignore_eos",
+                     prompt=prompt, max_tokens=max_tokens, stream=stream, speculative=True)
+    assert not engine.drafted and not engine.case.drafts.calls
+    assert "request size does not fit the speculative provider" in response.text
+    if not stream:  # The server reports a stream's refusal inside the stream.
+        assert response.status_code == 400
+        assert response.json()["error"]["hipengine"]["speculative"]["blockers"] == [blocker]
+
+
+def test_dspine_reads_its_limits_without_loading_weights(monkeypatch, tmp_path):
+    case = CASES["Qwen35DSpineTextProvider"](monkeypatch, tmp_path)
+    (tmp_path / "config.json").write_text('{"block_size": 16}')
+    provider = type(case.provider)(case.generator, SpeculativeProviderConfig("dspine", str(tmp_path), BUDGET))
+    monkeypatch.setattr(provider, "_target_config", case.provider._target_config)
+    monkeypatch.setattr(provider, "_ensure_loaded", lambda: pytest.fail("loaded the drafter"))
+    assert provider.capabilities()["request_limits"] == {
+        "min_prompt_tokens": 4, "workspace_tokens": 18, "max_context_tokens": 256}

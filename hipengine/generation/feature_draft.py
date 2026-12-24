@@ -21,6 +21,21 @@ class FeatureDraftTextProvider:
         self._lock = threading.RLock()
         self._active_children = set()
 
+    def _target_config(self):
+        from hipengine.loading.qwen35_gguf import qwen35_gguf_config_from_metadata
+
+        return qwen35_gguf_config_from_metadata(self.target.weight_index)
+
+    def _request_limits(self) -> dict[str, int | None]:
+        """Sizes a request must have to run here; the server refuses or reroutes others."""
+        return {
+            # Prompt taps come from bulk prefill, which needs one full Conv window.
+            "min_prompt_tokens": int(self._target_config().ssm_conv_kernel),
+            # Rows needed past the prompt and the longest reply.
+            "workspace_tokens": self._workspace_tokens(),
+            "max_context_tokens": getattr(self.target, "_prepared_max_sequence_length", None),
+        }
+
     def _request_context(self, required):
         """Return the context to allocate for a request needing ``required`` tokens."""
         limit = getattr(self.target, "_prepared_max_sequence_length", None) or required

@@ -150,11 +150,6 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         self.last_decode_seconds: float | None = None
         self._init_request_owner()
 
-    def _target_config(self):
-        from hipengine.loading.qwen35_gguf import qwen35_gguf_config_from_metadata
-
-        return qwen35_gguf_config_from_metadata(self.target.weight_index)
-
     def _drafter_config(self):
         """Read the drafter's declared geometry and pair it with the target, without weights."""
         if self._config is None:
@@ -198,16 +193,6 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         self._weights = load_dflash2_numpy_weights(load_weight_index(self.draft_model))
         self._loaded = True
         self.last_load_seconds = time.perf_counter() - started
-
-    def _request_limits(self) -> dict[str, int | None]:
-        """Sizes a request must have to run here; the server refuses or reroutes others."""
-        return {
-            # Prompt taps come from bulk prefill, which needs one full Conv window.
-            "min_prompt_tokens": int(self._target_config().ssm_conv_kernel),
-            # Rows needed past the prompt and the longest reply.
-            "workspace_tokens": self._workspace_tokens(),
-            "max_context_tokens": getattr(self.target, "_prepared_max_sequence_length", None),
-        }
 
     def _request_context(self, required: int) -> int:
         """Return a context shared across requests, so sessions pool and drafts persist.

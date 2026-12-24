@@ -77,6 +77,7 @@ class Qwen35EAGLE4TextProvider(FeatureDraftTextProvider):
             "execution_path": QWEN35_EAGLE4_EXECUTION_PATH,
             "sampling": "greedy_only",
             **self.controls.as_capabilities(),
+            "request_limits": self._request_limits(),
         }
 
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
