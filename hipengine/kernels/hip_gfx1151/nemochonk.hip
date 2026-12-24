@@ -2723,6 +2723,18 @@ __global__ void nemochonk_indexer_k_norm_append_fp8_paged_kernel(
   if (threadIdx.x == 0) scales[row] = scale;
 }
 
+// Four E4M3 codes as floats. The shifted magnitude is a float (or denormal) 2^120 times too small, so this is exact.
+__device__ __forceinline__ void e4m3x4_to_f32(uint32_t codes, float* out) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t code = codes >> (8 * i);
+    out[i] = __uint_as_float(((code & 0x80u) << 24) | ((code & 0x7Fu) << 20)) * 0x1p120f;
+  }
+}
+
+// Keys scored by one workgroup.
+#define NEMO_SCORE_KEYS 1024
+
 __global__ void nemochonk_indexer_score_fp8_paged_kernel(
     const uint16_t* q, const uint8_t* k_cache, const float* k_scales,
     const uint16_t* weights, float* out, int tokens, int start_pos, int n_heads,
@@ -2763,18 +2775,29 @@ __global__ void nemochonk_indexer_score_fp8_paged_kernel(
   __syncthreads();
   float* orow = out + static_cast<int64_t>(t) * capacity;
   if (p >= live) return;
-  for (int s = tid; s <= p; s += blockDim.x) {
+  const int first = blockIdx.y * NEMO_SCORE_KEYS;
+  const int end = first + NEMO_SCORE_KEYS < p + 1 ? first + NEMO_SCORE_KEYS : p + 1;
+  for (int s = first + tid; s < end; s += blockDim.x) {
     const int64_t row = nemochonk_paged_row(block_table, s, block_shift, max_blocks);
     if (row < 0) continue;
     const uint8_t* krow = k_cache + row * head_dim;
     const float kscale = k_scales[row];
     float dots[16];
     for (int h = 0; h < n_heads; ++h) dots[h] = 0.0f;
-    for (int d = 0; d < head_dim; ++d) {
-      const float kv = e4m3_to_f32(krow[d]);
+    int d = 0;
+    for (; d + 4 <= head_dim; d += 4) {
+      uint32_t codes;
+      float kv[4];
+      __builtin_memcpy(&codes, krow + d, 4);
+      e4m3x4_to_f32(codes, kv);
       for (int h = 0; h < n_heads; ++h) {
-        dots[h] = fmaf(q_s[h * head_dim + d], kv, dots[h]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dots[h] = fmaf(q_s[h * head_dim + d + i], kv[i], dots[h]);
       }
+    }
+    for (; d < head_dim; ++d) {
+      const float kv = e4m3_to_f32(krow[d]);
+      for (int h = 0; h < n_heads; ++h) dots[h] = fmaf(q_s[h * head_dim + d], kv, dots[h]);
     }
     float score = 0.0f;
     for (int h = 0; h < n_heads; ++h) {
@@ -3788,26 +3811,24 @@ __global__ void nemochonk_mqa_sparse_attention_fp8_paged_kernel(
   const int t = blockIdx.x;
   const int h = blockIdx.y;
   const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
   __shared__ float q_s[NEMO_HEAD_MAX];
   __shared__ float probs[NEMO_MAX_KEYS];
-  __shared__ int32_t idx_s[NEMO_MAX_KEYS];
+  __shared__ int32_t row_s[NEMO_MAX_KEYS];  // cache row of each selected key, or -1
   __shared__ float partial[33];
   (void)nemochonk_live_count(live_counts);
   const int blocks = (head_dim + 127) / 128;
   const uint16_t* qrow = q + (static_cast<int64_t>(t) * num_heads + h) * head_dim;
   for (int d = tid; d < head_dim; d += blockDim.x) q_s[d] = bf16_to_f32(qrow[d]);
   for (int i = tid; i < topk; i += blockDim.x) {
-    idx_s[i] = indices[static_cast<int64_t>(t) * topk + i];
+    const int idx = indices[static_cast<int64_t>(t) * topk + i];
+    row_s[i] = static_cast<int32_t>(nemochonk_paged_row(block_table, idx, block_shift, max_blocks));
   }
   __syncthreads();
   float local_max = -INFINITY;
   for (int i = tid; i < topk; i += blockDim.x) {
-    const int idx = idx_s[i];
-    if (idx < 0) {
-      probs[i] = -INFINITY;
-      continue;
-    }
-    const int64_t row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
+    const int64_t row = row_s[i];
     if (row < 0) {
       probs[i] = -INFINITY;
       continue;
@@ -3819,7 +3840,14 @@ __global__ void nemochonk_mqa_sparse_attention_fp8_paged_kernel(
       const int start = b * 128;
       const int end = start + 128 < head_dim ? start + 128 : head_dim;
       float part = 0.0f;
-      for (int d = start; d < end; ++d) part += q_s[d] * e4m3_to_f32(krow[d]);
+      for (int d = start; d < end; d += 4) {
+        uint32_t codes;
+        float kv[4];
+        __builtin_memcpy(&codes, krow + d, 4);
+        e4m3x4_to_f32(codes, kv);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) part += q_s[d + c] * kv[c];
+      }
       dot += part * ksc[b];
     }
     const float logit = dot * scale;
@@ -3829,7 +3857,7 @@ __global__ void nemochonk_mqa_sparse_attention_fp8_paged_kernel(
   const float max_value = block_max(local_max, partial);
   float local_sum = 0.0f;
   for (int i = tid; i < topk; i += blockDim.x) {
-    if (idx_s[i] < 0) {
+    if (row_s[i] < 0) {
       probs[i] = 0.0f;
       continue;
     }
@@ -3840,22 +3868,47 @@ __global__ void nemochonk_mqa_sparse_attention_fp8_paged_kernel(
   const float sum_value = block_sum(local_sum, partial);
   const float inv = 1.0f / sum_value;
   for (int i = tid; i < topk; i += blockDim.x) {
-    if (idx_s[i] >= 0) probs[i] *= inv;
+    if (row_s[i] >= 0) probs[i] *= inv;
   }
   __syncthreads();
-  uint16_t* orow = out + (static_cast<int64_t>(t) * num_heads + h) * head_dim;
-  for (int d = tid; d < head_dim; d += blockDim.x) {
-    const int blk = d >> 7;
-    float acc = 0.0f;
-    for (int i = 0; i < topk; ++i) {
-      const int idx = idx_s[i];
-      if (idx < 0) continue;
-      const int64_t row = nemochonk_paged_row(block_table, idx, block_shift, max_blocks);
-      if (row < 0) continue;
-      const float vs = v_scales[row * blocks + blk];
-      acc += probs[i] * vs * e4m3_to_f32(v_cache[row * head_dim + d]);
+  // A wave sums 32 output columns; its lanes split the keys.
+  const int col0 = warp * 32, cols = head_dim - col0 < 32 ? head_dim - col0 : 32;
+  if (cols <= 0) return;
+  float acc[32] = {};
+  for (int i = lane; i < topk; i += 32) {
+    const int64_t row = row_s[i];
+    if (row < 0) continue;
+    const float p = probs[i] * v_scales[row * blocks + (col0 >> 7)];
+    const uint8_t* from = v_cache + row * head_dim + col0;
+    uint32_t codes[8] = {};
+    if (cols == 32) {
+      __builtin_memcpy(codes, from, 32);
+    } else {
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (4 * w < cols) __builtin_memcpy(&codes[w], from + 4 * w, 4);
+      }
     }
-    orow[d] = f32_to_bf16(acc);
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      float v[4];
+      e4m3x4_to_f32(codes[w], v);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[4 * w + c] += p * v[c];
+    }
+  }
+  // Each step halves the columns a lane holds, until lane c has the sum of column c.
+#pragma unroll
+  for (int half = 16; half > 0; half >>= 1) {
+    const bool upper = lane & half;
+#pragma unroll
+    for (int c = 0; c < half; ++c) {
+      const float keep = upper ? acc[c + half] : acc[c], give = upper ? acc[c] : acc[c + half];
+      acc[c] = keep + __shfl_xor(give, half, NEMO_WAVE);
+    }
+  }
+  if (lane < cols) {
+    out[(static_cast<int64_t>(t) * num_heads + h) * head_dim + col0 + lane] = f32_to_bf16(acc[0]);
   }
 }
 
@@ -6600,7 +6653,8 @@ extern "C" int hipengine_nemochonk_indexer_score_fp8_paged(
       block_table == nullptr || live_counts == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_1D(nemochonk_indexer_score_fp8_paged_kernel, tokens, NEMO_BLOCK,
+  const int groups = (start_pos + tokens + NEMO_SCORE_KEYS - 1) / NEMO_SCORE_KEYS;
+  NEMO_LAUNCH_2D(nemochonk_indexer_score_fp8_paged_kernel, tokens, groups, NEMO_BLOCK,
                  q, k_cache, k_scales, weights, out, tokens, start_pos, n_heads,
                  head_dim, capacity, weights_scale, amax_floor, block_table,
                  live_counts, block_shift, max_blocks);
@@ -6764,7 +6818,7 @@ extern "C" int hipengine_nemochonk_mqa_sparse_attention_fp8_paged(
     uint16_t* out, int tokens, int num_heads, int head_dim, int topk, float scale,
     const int32_t* block_table, const int64_t* live_counts, int block_shift,
     int max_blocks, hipStream_t stream) {
-  if (tokens <= 0 || num_heads <= 0 || head_dim <= 0 || head_dim > NEMO_HEAD_MAX ||
+  if (tokens <= 0 || num_heads <= 0 || head_dim <= 0 || head_dim > NEMO_HEAD_MAX || head_dim % 4 != 0 ||
       topk <= 0 || topk > NEMO_MAX_KEYS || block_shift < 0 || block_shift > 30 ||
       max_blocks <= 0 || q == nullptr || k_cache == nullptr || v_cache == nullptr ||
       k_scales == nullptr || v_scales == nullptr || indices == nullptr ||

@@ -429,8 +429,9 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse(heads):
         allocator.free_all()
 
 
-@pytest.mark.parametrize("heads", [4, 8])
-def test_index_panel_scores_match_the_generic_scorer(heads):
+@pytest.mark.parametrize("heads,start,pages", [(4, 40, 5), (8, 40, 5), (8, 2300, 150)])
+def test_index_panel_scores_match_the_generic_scorer(heads, start, pages):
+    """The last case has more keys than one workgroup of the generic scorer takes."""
     from hipengine.core.device import Device
     from hipengine.core.dtype import DType
     from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
@@ -454,7 +455,7 @@ def test_index_panel_scores_match_the_generic_scorer(heads):
 
     try:
         rng = np.random.default_rng(heads)
-        rows, start, page, pages, dim = 21, 40, 16, 5, 128
+        rows, page, dim = 21, 16, 128
         capacity, live = page * pages, start + rows
         codes, scales = quantize_e4m3_blocks(rng.standard_normal((capacity, dim)).astype(np.float32), dim)
         table = upload(rng.permutation(pages).astype(np.int32))
@@ -490,6 +491,77 @@ def test_index_panel_scores_match_the_generic_scorer(heads):
             assert found[0, row, :seen].max() > 0
             np.testing.assert_allclose(found[1, row, :seen], found[0, row, :seen], rtol=1e-4, atol=1e-6)
             assert np.isneginf(found[1, row, seen:live]).all()
+    finally:
+        allocator.free_all()
+
+
+@pytest.mark.parametrize("head_dim,topk,heads", [(256, 2048, 4), (128, 100, 3), (44, 33, 2)])
+def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
+    """Selected keys in shuffled pages, with unused slots."""
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    try:
+        rng = np.random.default_rng(head_dim)
+        rows, page, pages, blocks = 2, 16, 160, (head_dim + 127) // 128
+        live, scale = page * pages, head_dim**-0.5
+        table = rng.permutation(pages).astype(np.int32)
+        cache, values = [], []
+        for _ in range(2):
+            x = rng.standard_normal((live, head_dim)).astype(np.float32)
+            parts = [quantize_e4m3_blocks(x[:, b * 128:(b + 1) * 128], 128) for b in range(blocks)]
+            codes = np.concatenate([part[0].reshape(live, -1) for part in parts], 1).astype(np.uint8)
+            scales = np.stack([part[1].reshape(live) for part in parts], 1).astype(np.float32)
+            exponent, mantissa = (codes >> 3) & 15, (codes & 7).astype(np.float64)
+            exact = np.where(exponent == 0, mantissa * 2.0**-9, (1 + mantissa / 8) * 2.0 ** (exponent.astype(int) - 7))
+            exact = np.where(codes & 0x80, -exact, exact) * np.repeat(scales, 128, 1)[:, :head_dim]
+            assert np.abs(exact - x).max() < 0.3
+            cache.append((upload(codes), upload(scales)))
+            values.append(exact)
+        index = np.stack([rng.permutation(live)[:topk] for _ in range(rows)]).astype(np.int32)
+        index[1, rng.permutation(topk)[: topk // 3]] = -1
+        q = float32_to_bf16_bits(rng.standard_normal((rows, heads, head_dim)).astype(np.float32))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(upload(table), (pages,), DType.INT32, device),
+            live_counts=Tensor.from_handle(upload(np.array([live], np.int64)), (1,), DType.INT64, device),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        out = upload(np.zeros_like(q))
+        (keys, key_scales), (vals, val_scales) = cache
+        glue.mqa_sparse_attention_fp8_paged(
+            upload(q), keys, vals, key_scales, val_scales, upload(index), out, rows, heads, head_dim, topk, scale,
+            spans, 4, pages)
+        runtime.stream_synchronize(0)
+        found = np.empty_like(q)
+        runtime.memcpy(found.ctypes.data, out, found.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        found = (found.astype(np.uint32) << 16).view(np.float32)
+        q = (q.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+        for row in range(rows):
+            chosen = index[row][index[row] >= 0]
+            physical = table[chosen // page] * page + chosen % page
+            logits = q[row] @ values[0][physical].T * scale
+            weights = np.exp(logits - logits.max(1, keepdims=True))
+            expected = weights / weights.sum(1, keepdims=True) @ values[1][physical]
+            assert np.linalg.norm(found[row] - expected) <= 3e-3 * np.linalg.norm(expected)
     finally:
         allocator.free_all()
 
