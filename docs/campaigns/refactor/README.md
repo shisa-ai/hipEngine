@@ -4,13 +4,13 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E was reopened by review and its [work order](#what-the-review-of-e-found) is done, awaiting the reviewer. F is next. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E is complete; the reviewer approved its [second round](#what-the-review-of-e-found). F is under way. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
 | Campaign | Start when | First change | Done when |
 | --- | --- | --- | --- |
-| **E. Provider controls** | [Done, in review](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
+| **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
 | **F. Decode grouping** | Now. Only its performance step waits for the packed-slot profile | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
 | **G. Speculative recovery** | F's trace shows recovery is the next cost, or a recovery defect appears | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | F's trace shows slot hand-over is the next cost | Two named operations replace 15 direct checks of deferred state | A new execution path cannot forget to collect deferred writes |
@@ -90,9 +90,9 @@ The review kept the implementation and asked for proof that each declaration is 
 
 A contract test runs all ten providers against every control: a declared control must change the result as plain decoding does, and any other must be refused by name, directly and over HTTP. [Where each fact lives](../../reference/SPECDEC2.md#where-each-fact-lives) records the remaining capability types, reservations and execution paths.
 
-Checked on real weights: Qwen3.8-27B MTP, and DSpine's size limits through `hipengine serve`. The Muse, Inkling, Laguna, EAGLE-4 and Gemma 4 changes are checked on CPU only.
+Checked on real weights: Qwen3.8-27B with MTP and DFlash2, and DSpine's size limits, through `hipengine serve`. Every other provider is checked on CPU only, because its weights are not on this host.
 
-Plain decoding on Qwen GGUF and Gemma 4 still accepts `resident_session_key` in a direct call and ignores it. The server does not send it there.
+Plain decoding on Qwen GGUF and Gemma 4 still accepts `resident_session_key` in a direct call and ignores it. The server does not send it there. [I](#i-which-generation-steps-the-model-families-repeat) covers it.
 
 #### E baseline
 
@@ -165,7 +165,7 @@ Give the verifier's logits buffer the same treatment. E made a stale read fail (
 
 Trace the same seeded request through direct, streaming and resident generation in `generation/qwen35_gguf.py`, then in Gemma 4 or NemoChonk. Mark where construction, capacity, session acquisition, preparation, execution and result assembly are decided more than once. Include a failure during preparation and one after generation.
 
-E already found three cases. Muse decided its end tokens separately on each route. Inkling's generator did not pass on what its provider declared. The request sizes existed for DFlash2 but not for the two providers that share its base class. Look for a common cause before proposing a structure. A new family must not have to implement Qwen's recurrent state, draft alignment or numerical schedules to reuse lifecycle handling.
+E already found three cases. Muse decided its end tokens separately on each route. Inkling's generator did not pass on what its provider declared. The request sizes existed for DFlash2 but not for the two providers that share its base class. A fourth is open: a direct call on plain Qwen GGUF or Gemma 4 accepts `resident_session_key` and ignores it. Look for a common cause before proposing a structure. A new family must not have to implement Qwen's recurrent state, draft alignment or numerical schedules to reuse lifecycle handling.
 
 ### J. Survey the shared-state classes
 
