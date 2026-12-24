@@ -20,7 +20,8 @@ from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
-from hipengine.runtime.hy4_weights import Hy4Weights
+from hipengine.quant.gguf import GGMLQuantizationType as Q
+from hipengine.runtime.hy4_weights import Hy4Weights, RoutedDecode
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
 
 
@@ -77,12 +78,11 @@ class Hy4GGUFGenerator:
     server_plain_ar_max_active_requests = 1
 
     def __init__(self, *, model_path, weight_index, backend, max_sequence_length=None):
-        self.model = build_hy4_map(hy4_shards(Path(model_path), weight_index))
+        self.model, self.tokenizer = self._open_model(Path(model_path), weight_index)
         self.backend = backend
         self.context_length = self.model.config.context
         self.max_sequence_length = min(self.context_length, 4096) if max_sequence_length is None else max_sequence_length
         self._check_capacity(self.max_sequence_length)
-        self.tokenizer = Hy4GGUFTokenizer.from_gguf_info(weight_index)
         self._lock = RLock()
         self.runner = Hy4ForcingRunner(self)
         self._owner = None
@@ -90,6 +90,33 @@ class Hy4GGUFGenerator:
         self._fast_prefill = False
         self._fast_decode = False
         self._fast_routes = False
+
+    @staticmethod
+    def _open_model(model_path, weight_index):
+        return build_hy4_map(hy4_shards(model_path, weight_index)), Hy4GGUFTokenizer.from_gguf_info(weight_index)
+
+    def _open_engram(self):
+        path, tensor = self.model.weights[ENGRAM_TABLE]
+        return EngramRowReader(path, tensor, self.model.config.engram)
+
+    def _bind_expert_prefill(self, weights):
+        """Switch the routed experts to one FP16 activation part per superblock."""
+        from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
+        from hipengine.kernels.registry import resolve
+
+        if weights._expert_super is not None:
+            weights._expert_super_library = build_hy4_expert_super(single_part=True)
+            weights._expert_super = resolve(
+                backend=self.backend, layer='linear', quant='gguf_q4_k', variant='single_part_superblock_f32')
+            weights._expert_gate_up = resolve(
+                backend=self.backend, layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
+
+    def _bind_expert_decode(self, weights):
+        from hipengine.kernels.registry import resolve
+
+        weights._decode_dot4[Q.Q4_K] = RoutedDecode(
+            resolve(backend=self.backend, layer='linear', quant='gguf_q4_k', variant=_ROUTED_DECODE),
+            weights._expert_i8_library, lambda k: k == 1536)
 
     def tokenize(self, text):
         return tuple(self.tokenizer.encode(text))
@@ -172,27 +199,18 @@ class Hy4GGUFGenerator:
             self._check_capacity(capacity)
             if self._owner is None:
                 with ExitStack() as owner:
-                    path, tensor = self.model.weights[ENGRAM_TABLE]
-                    self.engram = owner.enter_context(EngramRowReader(path, tensor, self.model.config.engram))
+                    self.engram = owner.enter_context(self._open_engram())
                     self.weights = Hy4Weights(self.model, self.backend)
                     owner.callback(self.weights.close)
                     if self._fast_prefill:
-                        from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
                         from hipengine.kernels.registry import resolve
 
-                        if self.weights._expert_super is not None:
-                            self.weights._expert_super_library = build_hy4_expert_super(single_part=True)
-                            self.weights._expert_super = resolve(
-                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant='single_part_superblock_f32')
-                            self.weights._expert_gate_up = resolve(
-                                backend=self.backend, layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
-
+                        self._bind_expert_prefill(self.weights)
                         self.weights._dense_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
                         self.weights._dense_panel_planes = 1
                         if self._fast_routes:
-                            self.weights._decode_q4 = resolve(
-                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant=_ROUTED_DECODE)
+                            self._bind_expert_decode(self.weights)
                         if self._fast_decode:
                             self.weights._decode_panel = resolve(
                                 backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
@@ -373,14 +391,23 @@ def _bind_fast_prefill(generator, resolution):
     generator._fast_routes = _ROUTED_DECODE in variants
 
 
-def register_hy4_profiles():
-    """Production and fast share the matrix attention prefill and decode plan."""
+def register_hy4_profiles(identity=None, *, factory=make_hy4_gfx1151, experts=None, routes=None):
+    """Production and fast share the matrix attention prefill and decode plan.
+
+    ``experts`` is the expert quant and its (layer, production variant, strict
+    variant) prefill rows; ``routes`` is its (production, strict) decode pair.
+    """
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
     )
 
-    identity = dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    identity = identity or dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    expert_quant, expert_variants = experts or ('gguf_q4_k', (
+        ('linear', 'single_part_superblock_f32', 'grouped_superblock_wmma_prefill_f32_f32'),
+        ('moe_gate_up', 'single_part_swiglu_f32', 'grouped_superblock_swiglu_f32'),
+    ))
+    routed, raw_routes = routes or (_ROUTED_DECODE, _RAW_ROUTES)
     existing = set(registered_runtime_profile_keys())
     for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
         if RuntimeProfileKey(**identity, profile=profile) in existing:
@@ -392,23 +419,19 @@ def register_hy4_profiles():
                                 _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
         scores = VariantSelection('attention_score', 'prefill', _HALF_SCORE if fast else 'strided_fp32',
                                   'strided_fp32' if fast else None, registry_quant='fp32')
-        experts = tuple(
+        prefill_experts = tuple(
             VariantSelection(layer, 'expert_prefill', single if fast else strict,
-                             strict if fast else None, registry_quant='gguf_q4_k')
-            for layer, single, strict in (
-                ('linear', 'single_part_superblock_f32', 'grouped_superblock_wmma_prefill_f32_f32'),
-                ('moe_gate_up', 'single_part_swiglu_f32', 'grouped_superblock_swiglu_f32'),
-            )
+                             strict if fast else None, registry_quant=expert_quant)
+            for layer, single, strict in expert_variants
         )
         decode = VariantSelection('linear', 'dense_decode',
                                   _DECODE_PANEL if fast else _RAW_DECODE,
                                   _RAW_DECODE if fast else None, registry_quant='gguf_q8_0')
-        routes = VariantSelection('linear', 'expert_decode',
-                                  _ROUTED_DECODE if fast else _RAW_ROUTES,
-                                  _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
+        decode_routes = VariantSelection('linear', 'expert_decode', routed if fast else raw_routes,
+                                         raw_routes if fast else None, registry_quant=expert_quant)
         value = VariantSelection('attention_value', 'prefill', _HALF_VALUE if fast else 'full_strided_solution',
                                  'full_strided_solution' if fast else None, registry_quant='fp32')
-        selections = (selection, head, scores, value, *experts, decode, routes)
+        selections = (selection, head, scores, value, *prefill_experts, decode, decode_routes)
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
             selections=selections, kv_policy='latent_fp32', graph_policy='eager',
-            factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))
+            factory=factory, binder=_bind_fast_prefill if fast else None))

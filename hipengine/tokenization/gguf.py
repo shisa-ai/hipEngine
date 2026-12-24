@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import codecs
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import ClassVar
 
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers
@@ -550,6 +552,32 @@ class Hy4GGUFTokenizer(Qwen35GGUFTokenizer):
             eos_token_id=_optional_int(m.get("tokenizer.ggml.eos_token_id")),
             padding_token_id=_optional_int(m.get("tokenizer.ggml.padding_token_id")),
             chat_template=str(m.get("tokenizer.chat_template", "")),
+        )
+
+    @classmethod
+    def from_pretrained_files(cls, model_path: Path) -> "Hy4GGUFTokenizer":
+        """Load ``tokenizer.json``, ``chat_template.jinja`` and the stop token of an HF checkpoint."""
+        data = json.loads((model_path / "tokenizer.json").read_text(encoding="utf-8"))
+        # Compare the patterns with newlines escaped and quotes bare, however they were serialized.
+        splits = [str(p["pattern"].get("Regex")).replace("\r", r"\r").replace("\n", r"\n")
+                  for p in (data.get("pre_tokenizer") or {}).get("pretokenizers", ()) if p["type"] == "Split"]
+        if data["model"]["type"] != "BPE" or splits != [p.replace(r'\"', '"') for p in _HY4_SPLITS]:
+            raise ValueError("tokenizer.json is not a Hy4 byte-BPE tokenizer")
+        by_id = {i: (token, 1) for token, i in data["model"]["vocab"].items()}
+        for added in data["added_tokens"]:
+            by_id[added["id"]] = added["content"], 3 if added["special"] else 4  # GGUF CONTROL / USER_DEFINED.
+        if sorted(by_id) != list(range(len(by_id))):
+            raise ValueError("tokenizer.json token IDs are not contiguous")
+        merges = [m if isinstance(m, str) else " ".join(m) for m in data["model"]["merges"]]
+        generation = json.loads((model_path / "generation_config.json").read_text(encoding="utf-8"))
+        eos = generation["eos_token_id"]
+        if not isinstance(eos, int):
+            raise ValueError("Hy4 needs one eos_token_id in generation_config.json")
+        return cls(
+            tokens=tuple(by_id[i][0] for i in range(len(by_id))), merges=tuple(merges),
+            token_types=tuple(by_id[i][1] for i in range(len(by_id))), eos_token_id=eos,
+            padding_token_id=_optional_int(generation.get("pad_token_id")),
+            chat_template=(model_path / "chat_template.jinja").read_text(encoding="utf-8"),
         )
 
 

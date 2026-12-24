@@ -11,7 +11,6 @@ Requests beyond the supported sort width use ``Hy4Session``.
 from __future__ import annotations
 
 import ctypes
-import os
 
 import numpy as np
 
@@ -23,6 +22,7 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     hy4_build_query,
     hy4_decode_query_key,
     hy4_copy_rows,
+    hy4_embed_bf16,
     hy4_embed_q8_0,
     hy4_decode_attention,
     hy4_engram_delta,
@@ -41,16 +41,17 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     rope_tables,
 )
 from hipengine.quant.gguf import GGMLQuantizationType as Q
+from hipengine.quant.int4_g128 import INT4_G128
 from hipengine.loading.hy4_engram import engram_prefetch_tasks
 from hipengine.loading.row_prefetch import ChunkRowPrefetcher
 from hipengine.runtime.hy4_attention import strided_attention
-from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _expert_pair_map
+from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _LINEAR_KEYS, _expert_pair_map
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
+from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
 _ALIGN = 256
-_COPY_BYTES = 8 << 20
 # One request-local pinned buffer. Large Engram uploads can span multiple fills.
 _UPLOAD_BYTES = 4 << 20
 # Prefill chunks below this many rows keep the pair-rows expert path. Measured on
@@ -58,6 +59,8 @@ _UPLOAD_BYTES = 4 << 20
 # pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
 # 512). Evidence: benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json.
 _GROUPED_MIN_ROWS = 32
+
+_EMBED = {Q.Q8_0: hy4_embed_q8_0, Q.BF16: hy4_embed_bf16}
 
 _LAYER_CONSTANTS = (
     "attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight",
@@ -87,8 +90,11 @@ def sparse_limit(cfg) -> int:
 
 def missing_capability(weights, cfg) -> str | None:
     """Name the kernel the device forward lacks, or None when it can run."""
-    if not weights._selected or Q.Q4_K not in weights._selected:
-        return "selected gguf_q4_k expert projections"
+    lacking = [_LINEAR_KEYS[codec][1] for codec in weights.expert_codecs if codec not in weights._selected]
+    if lacking:
+        return f"selected {', '.join(sorted(lacking))} expert projections"
+    if weights.embedding_codec not in _EMBED:
+        return f"token embedding gather for {weights.embedding_codec}"
     if weights._routed_sum is None:
         return "hy4_routed_sum"
     if weights._head_pairs is None:
@@ -132,13 +138,7 @@ class Hy4DeviceConstants:
             # Token embeddings are file-backed for the host path; the device gathers them.
             _, tensor = weights._embedding
             self.embedding = runtime.malloc(tensor.nbytes)
-            for offset in range(0, tensor.nbytes, _COPY_BYTES):
-                size = min(_COPY_BYTES, tensor.nbytes - offset)
-                data = os.pread(weights._embedding_fd, size, tensor.data_offset + offset)
-                if len(data) != size:
-                    raise EOFError("short Hy4 token embedding read")
-                runtime.memcpy(self.embedding + offset, np.frombuffer(data, dtype=np.uint8).ctypes.data, size,
-                               MemcpyKind.HOST_TO_DEVICE)
+            weights.upload_embedding(self.embedding)
         except BaseException:
             self.close()
             raise
@@ -247,6 +247,7 @@ class Hy4DeviceSession:
                 scratch = max(scratch, value_scratch_bytes(rows, heads, c.kv_rank, self.capacity))
             other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
+        self._grouped_experts = {}
         if self.w._expert_grouped_i8 is not None:
             # Scratch for the grouped expert path: tiles of 16 compact rows, at
             # most routes // 16 + experts of them per chunk. A chunk that needs
@@ -255,6 +256,8 @@ class Hy4DeviceSession:
             self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
             width = max(c.latent, c.expert_ff)
             rmax, blocks = self._expert_rows_max, c.latent // 32
+            # Tiles of 16 compact rows are planned per expert codec.
+            self._grouped_experts[Q.Q4_K] = self._experts_grouped
             float_bytes.update({
                 "eg_c": rmax * c.expert_ff, "eu_c": rmax * c.expert_ff, "act_c": rmax * c.expert_ff,
                 "exp_da": rmax * blocks * EXPERT_I8_PLANES, "exp_xs": rmax * blocks,
@@ -268,6 +271,15 @@ class Hy4DeviceSession:
                 "exp_tc": self._expert_tiles_max * 4,
                 "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
             })
+        if getattr(self.w, "_g128_gemm", None) is not None:
+            self._expert_tiles_max = routes // EXPERT_TILE + c.experts + 2
+            rmax = self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
+            width = max(c.latent, c.expert_ff)
+            self._grouped_experts[INT4_G128.name] = self._experts_g128
+            float_bytes.update(act_c=rmax * c.expert_ff, exp_da=rmax * (width // 256))
+            other_bytes.update(exp_planes=2 * rmax * width, exp_te=self._expert_tiles_max * 4,
+                               exp_tr=self._expert_tiles_max * 4, exp_tc=self._expert_tiles_max * 4,
+                               exp_rr=rmax * 4, exp_rs=rmax * 4, exp_rm=rmax * 4)
         self._dense_plan_ready = False
         self._head_plans = {}
         self._head_plan_uploaded = None
@@ -492,10 +504,10 @@ class Hy4DeviceSession:
 
     def _decode_launch(self, qtype, n, k, rows):
         """Borrow idle projection scratch for shared or route-specific inputs."""
-        dot = getattr(self.w, '_decode_q4', None)
-        if (dot is not None and qtype == Q.Q4_K and k == 1536
-                and self._bytes.get('head_planes', 0) >= rows * 48 * 36):
-            return dot, dict(library=self.w._expert_i8_library, scratch=self._buf['head_planes'])
+        dot = getattr(self.w, '_decode_dot4', {}).get(qtype)
+        if (dot is not None and dot.supports(k)
+                and self._bytes.get('head_planes', 0) >= rows * (k // 32) * 36):
+            return dot.launch, dict(library=dot.library, scratch=self._buf['head_planes'])
         if qtype == Q.Q4_K and n % 8 == 0 and self.w._decode_wavecol is not None:
             return self.w._decode_wavecol, {}
         return self.w._selected_launch(qtype, n), {}
@@ -538,7 +550,8 @@ class Hy4DeviceSession:
         c, buf = self.cfg, self._buf
         count, pos0 = len(tokens), self.position
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
-        hy4_embed_q8_0(self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden, runtime=self.runtime)
+        _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
+                                       runtime=self.runtime)
         prefetch = None
         if count > 1 and c.engram.layers:
             tasks = engram_prefetch_tasks(
@@ -745,9 +758,7 @@ class Hy4DeviceSession:
         else:
             gemm, stage = w._expert_grouped_i8, hy4_expert_stage_i8
             opts = dict(runtime=runtime, library=w._expert_i8_library, planes_n=EXPERT_I8_PLANES)
-        for name, key in (("exp_te", "tile_expert"), ("exp_tr", "tile_row0"), ("exp_tc", "tile_cnt"),
-                          ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
-            self._stage(plan[key], buf[name])
+        self._stage_expert_plan(plan)
         rows, tiles = plan["rows"], plan["tiles"]
         planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
         te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
@@ -764,6 +775,29 @@ class Hy4DeviceSession:
         if w._expert_super is not None and ids.shape[0] == HY4_PREFILL_ROWS:
             opts['pair_tiles'] = True
         gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
+        return True
+
+    def _stage_expert_plan(self, plan):
+        for name, key in (("exp_te", "tile_expert"), ("exp_tr", "tile_row0"), ("exp_tc", "tile_cnt"),
+                          ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
+            self._stage(plan[key], self._buf[name])
+
+    def _experts_g128(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
+        """``_experts_grouped`` for INT4 group-128 weights: no sums, one activation part."""
+        w, buf = self.w, self._buf
+        plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
+        if plan is None or k % 256 or n % 256:
+            return False
+        self._stage_expert_plan(plan)
+        rows, tiles = plan["rows"], plan["tiles"]
+        parts, scale, act = buf["exp_planes"], buf["exp_da"], buf["act_c"]
+        te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
+        opts = dict(runtime=self.runtime, library=self._library(INT4_G128.name))
+        int4_g128_stage(buf["z"], buf["exp_rs"], buf["exp_rm"], parts, scale, rows, k, **opts)
+        w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, tr, tc, act, rows, n, k, tiles,
+                        self.cfg.clamps[layer], **opts)
+        int4_g128_stage(act, None, buf["exp_rm"], parts, scale, rows, n, **opts)
+        w._g128_gemm(parts, scale, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
         return True
 
     def _feedforward(self, i, count, decode):
@@ -800,9 +834,10 @@ class Hy4DeviceSession:
                 self._synchronize()
                 ids = np.empty(routes, dtype=np.int64)
                 runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                run_grouped = self._grouped_experts.get(gate_q) if gate_q == down_q else None
                 grouped = (
-                    w._expert_grouped_i8 is not None and count >= _GROUPED_MIN_ROWS
-                    and self._experts_grouped(i, ids.reshape(count, c.top_k), gate_ptr, up_ptr, down_ptr, n, k)
+                    run_grouped is not None and count >= _GROUPED_MIN_ROWS
+                    and run_grouped(i, ids.reshape(count, c.top_k), gate_ptr, up_ptr, down_ptr, n, k)
                 )
                 if not grouped:
                     launch, gate_opts = self._stage_routes(gate_q, n, ids.reshape(count, c.top_k))
@@ -815,7 +850,7 @@ class Hy4DeviceSession:
                         down_indices = buf["ids"]
             if not grouped:
                 gate_opts = {'library': self._library(gate_q), **gate_opts}
-                if decode and launch is getattr(w, '_decode_q4', None):
+                if decode and 'scratch' in gate_opts:
                     launch(buf['z'], gate_indices, gate_ptr, buf['act'], count, routes, experts, k, n,
                            up=up_ptr, limit=c.clamps[i], runtime=runtime, **gate_opts)
                 else:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from typing import Callable, NamedTuple
 
 import numpy as np
 
@@ -17,6 +18,7 @@ from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
 from hipengine.loading.hy4_gguf import Hy4ModelMap
 from hipengine.quant.gguf import GGMLQuantizationType as Q, dequantize_gguf_data, numpy_storage_dtype
+from hipengine.quant.int4_g128 import INT4_G128
 
 
 # All three leaves preserve FP32 activations and accumulators. On gfx1151,
@@ -25,6 +27,8 @@ _LINEAR_KEYS = {
     Q.Q8_0: ("linear", "gguf_q8_0", "gemv_f32_f32_out"),
     Q.Q4_K: ("linear", "gguf_q4_k", "gemv_f32_f32_out"),
     Q.BF16: ("dense_gemv", "bf16", "f32_hidden_f32_out"),
+    # Routed experts only: the selected projection is also the single-matrix one.
+    INT4_G128.name: ("linear", "int4_g128", "selected_gemv_f32_f32_out"),
 }
 _DENSE_TILES = {
     (Q.Q8_0, False): "pack8_gemv_f32_f32_out",
@@ -73,13 +77,25 @@ def _placement(sizes: list[int]) -> tuple[list[int], list[int]]:
     return owners, placement
 
 
+def _codec(tensor):
+    """The GGML type of a GGUF tensor, or the declared codec of a converted one."""
+    codec = getattr(tensor, "codec", None)
+    return Q(tensor.ggml_type) if codec is None else codec
+
+
+def _build_g128_library():
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import build_int4_g128_expert
+
+    return build_int4_g128_expert()
+
+
 def _is_device_linear(tensor) -> bool:
     # Auxiliary vectors/matrices are read by the host math, not by GEMV.
     host_suffixes = (
         ".engram_gate.weight", ".engram_hc_scale.weight", ".engram_kv_b.weight",
         ".engram_lookup_norm.weight", ".indexer_compressor_ape.weight",
     )
-    return len(tensor.shape) >= 2 and tensor.ggml_type in _LINEAR_KEYS and not tensor.name.endswith(host_suffixes)
+    return len(tensor.shape) >= 2 and _codec(tensor) in _LINEAR_KEYS and not tensor.name.endswith(host_suffixes)
 
 
 def _expert_pair_map(ids: np.ndarray) -> np.ndarray:
@@ -94,6 +110,14 @@ def _expert_pair_map(ids: np.ndarray) -> np.ndarray:
     next_pos = np.minimum(first + 1, flat.size - 1)
     partner = np.where((next_pos > first) & (sorted_ids[first] == sorted_ids[next_pos]), order[next_pos], -1)
     return np.column_stack((sorted_ids[first], order[first], partner)).astype(np.int32)
+
+
+class RoutedDecode(NamedTuple):
+    """Selected projection with staged int8 activations, for the widths it supports."""
+
+    launch: Callable
+    library: object
+    supports: Callable[[int], bool]
 
 
 class Hy4Weights:
@@ -111,6 +135,9 @@ class Hy4Weights:
         self._dense_tiles = {}
         self._selected = {}
         self._selected_tiles = {}
+        # Bound by the production and fast profiles, keyed by expert codec.
+        self._decode_dot4: dict[object, RoutedDecode] = {}
+        self._g128_gemm = self._g128_gate_up = None
         self._closed = False
         affinity = getattr(os, 'sched_getaffinity', None)
         self._threaded_router = (len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)) >= 4
@@ -119,7 +146,7 @@ class Hy4Weights:
         for name, (_, tensor) in model.weights.items():
             if name == ENGRAM_TABLE or name == "token_embd.weight":
                 continue
-            qtype = Q(tensor.ggml_type)
+            qtype = _codec(tensor)
             if _is_device_linear(tensor):
                 gpu_refs.append(tensor)
                 if qtype not in self._launch:
@@ -263,7 +290,8 @@ class Hy4Weights:
             from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv
             from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import build_gguf_q4_k_gemv
 
-            builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv}
+            builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv,
+                        INT4_G128.name: _build_g128_library}
             self._libraries = {qtype: builders[qtype]() for qtype in self._launch}
             if self._attn_mul is not None:
                 from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import build_mtp_nextn
@@ -287,6 +315,9 @@ class Hy4Weights:
                 arenas: dict[int, DeviceMemoryArena] = {}
                 for name, (path, tensor) in model.weights.items():
                     if name == ENGRAM_TABLE:
+                        continue
+                    if getattr(tensor, "chunks", None) is not None:
+                        self._load_converted(name, path, tensor, owner_index, arenas, capacities)
                         continue
                     if path not in fd_by_path:
                         fd_by_path[path] = os.open(path, os.O_RDONLY)
@@ -326,9 +357,10 @@ class Hy4Weights:
                 self._route_weights = self._io.allocate(route_weight_bytes).ptr
             if self._attn_factor_count:
                 self._attn_factor = self._io.allocate(4 * self._attn_factor_count).ptr
-            path, _ = self._embedding
-            self._embedding_fd = os.open(path, os.O_RDONLY)
-            self._owned.callback(os.close, self._embedding_fd)
+            path, tensor = self._embedding
+            if getattr(tensor, "row", None) is None:
+                self._embedding_fd = os.open(path, os.O_RDONLY)
+                self._owned.callback(os.close, self._embedding_fd)
             if self._dense_panel_gemm is not None:
                 self._prepare_weight_panels(per_head=False)
             if self._head_panel_gemm is not None:
@@ -336,6 +368,55 @@ class Hy4Weights:
         except BaseException:
             self.close()
             raise
+
+    def _load_converted(self, name, path, tensor, owner_index, arenas, capacities):
+        """Load a tensor whose bytes are produced in order by its checkpoint."""
+        if name == "token_embd.weight":
+            self._embedding = path, tensor
+            return
+        if name not in owner_index:
+            if tensor.codec is not Q.F32:
+                raise ValueError(f"Hy4 host operand {name} must be FP32")
+            self._host[name] = tensor.payload().view("<f4").reshape(tensor.shape)
+            return
+        idx = owner_index[name]
+        if idx not in arenas:
+            arenas[idx] = self._arena(capacities[idx])
+        buffer = arenas[idx].allocate(tensor.nbytes)
+        self._device[name] = (buffer.ptr, tensor.shape, tensor.codec, tensor.nbytes)
+        self.upload_chunks(tensor, buffer.ptr)
+
+    def upload_chunks(self, tensor, ptr):
+        done = 0
+        for chunk in tensor.chunks():
+            if done + chunk.nbytes > tensor.nbytes:
+                raise ValueError(f"{tensor.name}: converted payload exceeds {tensor.nbytes} bytes")
+            self.runtime.memcpy(ptr + done, chunk.ctypes.data, chunk.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            done += chunk.nbytes
+        if done != tensor.nbytes:
+            raise EOFError(f"{tensor.name}: converted payload has {done} of {tensor.nbytes} bytes")
+
+    def upload_embedding(self, ptr):
+        """Copy the whole token table to the device."""
+        _, tensor = self._embedding
+        if getattr(tensor, "chunks", None) is not None:
+            self.upload_chunks(tensor, ptr)
+            return
+        for offset in range(0, tensor.nbytes, _COPY_BYTES):
+            size = min(_COPY_BYTES, tensor.nbytes - offset)
+            data = os.pread(self._embedding_fd, size, tensor.data_offset + offset)
+            if len(data) != size:
+                raise EOFError("short Hy4 token embedding read")
+            self.runtime.memcpy(ptr + offset, np.frombuffer(data, dtype=np.uint8).ctypes.data, size,
+                                MemcpyKind.HOST_TO_DEVICE)
+
+    @property
+    def embedding_codec(self):
+        return _codec(self._embedding[1])
+
+    @property
+    def expert_codecs(self):
+        return {codec for name, (_, _, codec, _) in self._device.items() if name.endswith("_exps.weight")}
 
     def _prepare_weight_panels(self, *, per_head):
         """Create optional prefill copies; raw pointers remain valid for every fallback."""
@@ -397,6 +478,8 @@ class Hy4Weights:
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         path, tensor = self._embedding
+        if getattr(tensor, "row", None) is not None:
+            return tensor.row(token)
         size = tensor.nbytes // tensor.shape[0]
         data = os.pread(self._embedding_fd, size, tensor.data_offset + token * size)
         if len(data) != size:

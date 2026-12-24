@@ -4,7 +4,7 @@ The runtime consumes the tensor names and shapes of ``Hy4Config.expected_shapes`
 This module maps the published safetensors onto them:
 
 * routed experts keep their INT4 group-128 codes and BF16 scales;
-* the output projection keeps BF16;
+* the token embedding and output projection keep BF16;
 * FP8 (E4M3 with 128x128 BF16 block scales) and BF16 projections become Q8_0,
   the storage every tuned dense kernel reads;
 * small operands become FP32;
@@ -93,6 +93,7 @@ class Hy4Tensor:
     codec: Any
     nbytes: int
     chunks: Callable[[], Iterator[np.ndarray]] = field(repr=False, compare=False)
+    row: Callable[[int], np.ndarray] | None = field(default=None, repr=False, compare=False)  # One FP32 row.
 
     def payload(self) -> np.ndarray:
         return np.concatenate([np.asarray(c).view(np.uint8).reshape(-1) for c in self.chunks()])
@@ -488,10 +489,11 @@ def _tensor(name: str, shape: tuple[int, ...], cfg: Hy4Config, src: _Source) -> 
         elif suffix not in _LAYER:
             raise Hy4CheckpointError(f"no checkpoint mapping for {name}")
     slot = src.slot(stored, shape)
-    if name == "output.weight":
+    if name in ("output.weight", "token_embd.weight"):
         if slot.dtype != "BF16":
-            raise Hy4CheckpointError("the Hy4 output projection must be BF16")
-        return Hy4Tensor(name, shape, Q.BF16, slot.nbytes, lambda: iter((src.files.read(slot),)))
+            raise Hy4CheckpointError(f"{stored} must be BF16")
+        return Hy4Tensor(name, shape, Q.BF16, slot.nbytes, lambda: iter((src.files.read(slot),)),
+                         lambda i: src.rows(stored, i, i + 1)[0])
     if len(shape) == 1 or _FP32.search(name):
         return _fp32(name, shape, lambda: src.rows(stored))
     return _q8(name, shape, lambda lo, hi: src.rows(stored, lo, hi), shape[0])
