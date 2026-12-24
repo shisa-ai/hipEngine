@@ -76,7 +76,7 @@ def test_public_generation_capacity_cancel_refill(hip_test_target_arch, capacity
                 patch.setattr(runner_module, "_lease_packed_workspace_growth", lambda *a, **kw: None)
                 state, _ = owner._ensure_packed_verify_workspace(
                     slot_count=capacity, rows=capacity,
-                    max_sequence_length=context, runtime=owner.runtime,
+                    max_sequence_length=context, runtime=owner.runtime, continues=None,
                 )
             assert state.kv_backing_kind == "private"
             assert runner._kv_pool.private_workspace_bytes > 0

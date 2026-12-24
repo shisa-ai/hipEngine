@@ -182,7 +182,7 @@ def test_verify_workspace_growth_invalidates_the_live_graph(session) -> None:
         slot_count=1,
         rows=before_rows + GROWTH_ROWS_MARGIN,
         max_sequence_length=GROWTH_MAX_SEQUENCE,
-        runtime=_runtime(session),
+        runtime=_runtime(session), continues=None,
     )
 
     assert int(session._packed_verify_scratch.rows) > before_rows, (

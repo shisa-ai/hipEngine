@@ -107,7 +107,7 @@ def test_packed_workspace_interleave_is_alloc_stable(monkeypatch) -> None:
     runtime = SimpleNamespace()
 
     owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=128, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=128, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert len(recorder.state_allocations) == 1
     assert len(recorder.scratch_allocations) == 1
@@ -115,13 +115,13 @@ def test_packed_workspace_interleave_is_alloc_stable(monkeypatch) -> None:
     # Decode-shaped request, then prefill-shaped again, several cycles.
     for _ in range(3):
         owner._ensure_packed_verify_workspace(
-            slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime
+            slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
         )
         owner._ensure_packed_verify_workspace(
-            slot_count=2, rows=2, max_sequence_length=1024, runtime=runtime
+            slot_count=2, rows=2, max_sequence_length=1024, runtime=runtime, continues=None
         )
         owner._ensure_packed_verify_workspace(
-            slot_count=1, rows=128, max_sequence_length=1024, runtime=runtime
+            slot_count=1, rows=128, max_sequence_length=1024, runtime=runtime, continues=None
         )
 
     assert len(recorder.state_allocations) == 1, "packed state must not be reallocated"
@@ -138,17 +138,17 @@ def test_packed_workspace_growth_keeps_union_geometry(monkeypatch) -> None:
     runtime = SimpleNamespace()
 
     owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     grown_state, grown_scratch = owner._ensure_packed_verify_workspace(
-        slot_count=8, rows=128, max_sequence_length=1024, runtime=runtime
+        slot_count=8, rows=128, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert int(grown_state.slot_count) >= 8
     assert int(grown_scratch.rows) >= 128
     assert int(grown_scratch.gdn_segment_capacity) >= 8
 
     reused_state, reused_scratch = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert reused_state is grown_state, "workspace must not shrink back"
     assert reused_scratch is grown_scratch
@@ -165,7 +165,7 @@ def test_packed_workspace_long_packed_prefill_covers_total_rows(monkeypatch) -> 
         slot_count=2,
         rows=4096,
         max_sequence_length=1024,
-        runtime=SimpleNamespace(),
+        runtime=SimpleNamespace(), continues=None,
     )
 
     assert int(scratch.rows) >= 4096
@@ -185,7 +185,7 @@ def test_packed_workspace_first_allocation_covers_declared_cap(monkeypatch) -> N
     owner = _make_owner(recorder)
 
     owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=SimpleNamespace()
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=SimpleNamespace(), continues=None
     )
     assert int(recorder.state_allocations[0].slot_count) == 4
     assert int(recorder.scratch_allocations[0].gdn_segment_capacity) == 4
@@ -200,7 +200,7 @@ def test_packed_workspace_growth_invalidates_live_graph_first(monkeypatch) -> No
     runtime = SimpleNamespace()
 
     owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     graph = SimpleNamespace(closed=False)
     graph.close = lambda: setattr(graph, "closed", True)
@@ -209,12 +209,12 @@ def test_packed_workspace_growth_invalidates_live_graph_first(monkeypatch) -> No
     # Growth beyond the default union capacity closes the binding graph and
     # proceeds (the scheduler re-captures); it never frees while it is open.
     state, _ = owner._ensure_packed_verify_workspace(
-        slot_count=16, rows=128, max_sequence_length=1024, runtime=runtime
+        slot_count=16, rows=128, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert graph.closed is True
     assert int(state.slot_count) >= 16
     reused_state, _ = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert reused_state is state
 
@@ -223,7 +223,7 @@ def test_packed_workspace_growth_invalidates_live_graph_first(monkeypatch) -> No
     owner._graph_lifetime().register(uncloseable)
     with pytest.raises(RuntimeError, match="close"):
         owner._ensure_packed_verify_workspace(
-            slot_count=64, rows=128, max_sequence_length=1024, runtime=runtime
+            slot_count=64, rows=128, max_sequence_length=1024, runtime=runtime, continues=None
         )
     assert uncloseable.closed is False
 
@@ -239,26 +239,11 @@ def test_slot_views_delegate_packed_workspace_to_batch_owner(monkeypatch) -> Non
 
     original_ensure = gguf_runner.Qwen35GGUFResidentSession._ensure_packed_verify_workspace
 
-    def owner_ensure(
-        self,
-        *,
-        slot_count,
-        rows,
-        max_sequence_length,
-        runtime,
-        stream=0,
-        require_kv_planes=True,
-    ):
+    def owner_ensure(self, *, slot_count, rows, max_sequence_length, **options):
         delegated.append((int(slot_count), int(rows), int(max_sequence_length)))
         return original_ensure(
-            self,
-            slot_count=slot_count,
-            rows=rows,
-            max_sequence_length=max_sequence_length,
-            runtime=runtime,
-            stream=stream,
-            require_kv_planes=require_kv_planes,
-        )
+            self, slot_count=slot_count, rows=rows, max_sequence_length=max_sequence_length,
+            **options)
 
     owner._ensure_packed_verify_workspace = MethodType(owner_ensure, owner)
     view = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
@@ -273,7 +258,7 @@ def test_slot_views_delegate_packed_workspace_to_batch_owner(monkeypatch) -> Non
     view._resident_batch_owner = owner
 
     view._ensure_packed_verify_workspace(
-        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
 
     assert delegated == [(4, 4, 1024)], "slot views must delegate to the batch owner"
@@ -427,7 +412,7 @@ def test_packed_workspace_nbytes_counts_split_growth_owners(monkeypatch) -> None
     owner = _make_owner(recorder)
     runtime = SimpleNamespace()
     owner._ensure_packed_verify_workspace(
-        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     scratch = owner._packed_verify_scratch
     if scratch is None:
@@ -463,7 +448,7 @@ def test_packed_workspace_owner_bytes_dedupes_shared_views(monkeypatch) -> None:
     owner = _make_owner(recorder)
     runtime = SimpleNamespace()
     owner._ensure_packed_verify_workspace(
-        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     if owner._packed_verify_scratch is None:
         pytest.skip("workspace allocation is not available on this host")
@@ -499,10 +484,10 @@ def test_packed_workspace_owner_inventory_independent_allocations(monkeypatch) -
     second = _make_owner(recorder)
     runtime = SimpleNamespace()
     first._ensure_packed_verify_workspace(
-        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     second._ensure_packed_verify_workspace(
-        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=2, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     if first._packed_verify_scratch is None or second._packed_verify_scratch is None:
         pytest.skip("workspace allocation is not available on this host")
@@ -705,7 +690,7 @@ def test_ensure_packed_workspace_upgrades_unleased_for_plane_consumers(
             rows=8,
             max_sequence_length=4096,
             runtime=runtime,
-            require_kv_planes=True,
+            require_kv_planes=True, continues=None,
         )
     assert state.kv_backing_kind == "pool_lease"
 
@@ -916,7 +901,7 @@ def test_real_ensure_upgrades_unleased_for_plane_consumers(monkeypatch) -> None:
         rows=8,
         max_sequence_length=1024,
         runtime=runtime_arg,
-        require_kv_planes=False,
+        require_kv_planes=False, continues=None,
     )
     assert state.kv_backing_kind == "unleased"
 
@@ -925,7 +910,7 @@ def test_real_ensure_upgrades_unleased_for_plane_consumers(monkeypatch) -> None:
         rows=8,
         max_sequence_length=1024,
         runtime=runtime_arg,
-        require_kv_planes=True,
+        require_kv_planes=True, continues=None,
     )
     assert upgraded.kv_backing_kind == "pool_lease"
     assert upgraded.page_ids == (0, 1, 2, 3)
@@ -1016,14 +1001,14 @@ def test_wide_short_state_does_not_bloat_a_narrow_long_request(monkeypatch) -> N
 
     # A short-context round opens the full C4 capacity floor.
     owner._ensure_packed_verify_workspace(
-        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert int(recorder.state_allocations[0].slot_count) == 4
 
     # The long-context round that forces a resize must size to one live slot,
     # not retain the four-slot short-context width (a 4x KV bloat).
     state, _scratch = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime
+        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime, continues=None
     )
     assert len(recorder.state_allocations) == 2
     assert int(state.slot_count) == 1
@@ -1039,10 +1024,10 @@ def test_long_narrow_state_is_reused_by_smaller_shapes(monkeypatch) -> None:
     runtime = SimpleNamespace()
 
     long_state, long_scratch = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime
+        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime, continues=None
     )
     reused_state, reused_scratch = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=1, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     assert reused_state is long_state
     assert reused_scratch is long_scratch
@@ -1060,7 +1045,7 @@ def test_wide_to_narrow_long_resize_is_lifecycle_safe(monkeypatch) -> None:
     events: list[str] = []
 
     owner._ensure_packed_verify_workspace(
-        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime
+        slot_count=4, rows=4, max_sequence_length=1024, runtime=runtime, continues=None
     )
     graph = SimpleNamespace(closed=False)
     graph.close = lambda: (events.append("graph-close"), setattr(graph, "closed", True))
@@ -1082,7 +1067,7 @@ def test_wide_to_narrow_long_resize_is_lifecycle_safe(monkeypatch) -> None:
     owner._free_packed_verify_workspace = MethodType(recording_free, owner)
 
     state, _scratch = owner._ensure_packed_verify_workspace(
-        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime
+        slot_count=1, rows=8, max_sequence_length=12544, runtime=runtime, continues=None
     )
 
     assert events == ["graph-close", "flush", "free"]
@@ -1679,3 +1664,31 @@ def test_engine_close_releases_the_owner_workspace_before_the_pool(monkeypatch) 
     assert order[-1] == "generator_close"
     assert runner._kv_pool is None
     assert pool.private_workspace_bytes == 0
+
+
+@pytest.mark.parametrize("route", ("another group", "same group", "same group grows"))
+def test_fetching_the_slot_buffers_takes_the_slots(monkeypatch, route) -> None:
+    """No route can hold the buffers while another request's results wait in them."""
+
+    recorder = _AllocRecorder(monkeypatch)
+    recorder.install()
+    owner = _make_owner(recorder)
+    runtime = SimpleNamespace()
+    size = dict(slot_count=2, rows=2, max_sequence_length=1024, runtime=runtime)
+    owner._ensure_packed_verify_workspace(**size, continues=None)
+    events = []
+
+    def flush(*, stream=0):
+        events.append(("flush", stream))
+        owner._packed_slots.deferred_layout = None
+        return True
+
+    owner.flush_packed_decode_state = flush
+    owner._invalidate_live_packed_decode_graphs = lambda: events.append("close graphs")
+    group = (object(), object())
+    owner._packed_slots.hold(group, (5, 7), linear_current=True, deferred_layout=object())
+    if route == "same group grows":
+        size["max_sequence_length"] = 8192
+    owner._ensure_packed_verify_workspace(
+        **size, stream=3, continues=(object(), object()) if route == "another group" else group)
+    assert events == ([] if route == "same group" else ["close graphs", ("flush", 3)])

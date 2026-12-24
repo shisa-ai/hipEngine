@@ -113,7 +113,7 @@ def test_grow_reclaim_and_close_leave_no_orphaned_allocations() -> None:
                     slot_count=1,
                     rows=GROWTH_ROWS,
                     max_sequence_length=GROWTH_MAX_SEQUENCE,
-                    runtime=target.runtime,
+                    runtime=target.runtime, continues=None,
                 )
                 scratch = target._packed_verify_scratch
                 assert scratch is not None, "the packed prefill left no verifier scratch"
@@ -137,7 +137,7 @@ def test_grow_reclaim_and_close_leave_no_orphaned_allocations() -> None:
                     slot_count=1,
                     rows=rows_before + GROWTH_ROWS_MARGIN,
                     max_sequence_length=GROWTH_MAX_SEQUENCE,
-                    runtime=target.runtime,
+                    runtime=target.runtime, continues=None,
                 )
                 assert int(target._packed_verify_scratch.rows) > rows_before, (
                     "the requested growth did not widen the packed workspace"

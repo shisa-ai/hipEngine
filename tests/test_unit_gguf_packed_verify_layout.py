@@ -1460,7 +1460,7 @@ def test_gguf_packed_workspace_resize_scatters_deferred_decode_state_first(
         rows=1,
         max_sequence_length=1280,
         runtime=runtime,
-        stream=7,
+        stream=7, continues=None,
     )
 
     assert (state, scratch) == (new_state, new_scratch)

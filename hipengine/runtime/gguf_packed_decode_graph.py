@@ -484,6 +484,7 @@ def capture_qwen35_gguf_packed_decode_graph(
         rows=rows,
         max_sequence_length=slot_capacity,
         runtime=runtime,
+        continues=physical_session_tuple,
     )
     layout = _rebind_packed_verify_layout_pages(layout, packed_state)
     device_block_table = _packed_graph_block_table_is_device_rebuildable(layout)

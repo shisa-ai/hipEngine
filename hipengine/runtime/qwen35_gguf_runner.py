@@ -21174,6 +21174,8 @@ class Qwen35GGUFResidentSession:
             rows=rows,
             max_sequence_length=slot_capacity,
             runtime=runtime,
+            continues=None,
+            stream=stream,
         )
         layout = _rebind_packed_verify_layout_pages(layout, packed_state)
         linear_state_owner: object = packed_state
@@ -24297,7 +24299,7 @@ class Qwen35GGUFResidentSession:
             "max_sequence_length": max(1024, max_live_count),
         }
         packed_state, packed_scratch_base = self._ensure_packed_verify_workspace(
-            **workspace, runtime=runtime, require_kv_planes=False,
+            **workspace, runtime=runtime, continues=None, stream=stream, require_kv_planes=False,
         )
         # The shared oracle key is sound here: within one layer, its chunks
         # run back-to-back and positions never overlap across rounds.
@@ -24484,7 +24486,8 @@ class Qwen35GGUFResidentSession:
             state.in_place_planes = None
         elif state.scratch is not None:
             packed_state, packed_scratch_base = self._ensure_packed_verify_workspace(
-                **state.workspace, runtime=runtime, stream=stream, require_kv_planes=False,
+                **state.workspace, runtime=runtime, continues=None, stream=stream,
+                require_kv_planes=False,
             )
             state.packed_state = packed_state
             state.packed_scratch_base = packed_scratch_base
@@ -25111,6 +25114,8 @@ class Qwen35GGUFResidentSession:
             rows=rows,
             max_sequence_length=slot_capacity,
             runtime=runtime,
+            continues=None,
+            stream=stream,
             # Slot-local slabs never read the packed KV planes (attention
             # goes through each session's request-owned KV); non-slot-local
             # slabs require the pool lease and reallocate with it.
@@ -25901,6 +25906,7 @@ class Qwen35GGUFResidentSession:
             rows=rows,
             max_sequence_length=slot_capacity,
             runtime=runtime,
+            continues=(session,),
             stream=stream,
         )
         layout = _rebind_packed_verify_layout_pages(layout, packed_state)
@@ -26026,6 +26032,7 @@ class Qwen35GGUFResidentSession:
             rows=rows,
             max_sequence_length=slot_capacity,
             runtime=runtime,
+            continues=session_tuple,
             stream=stream,
         )
         layout = _rebind_packed_verify_layout_pages(layout, packed_state)
@@ -26293,6 +26300,7 @@ class Qwen35GGUFResidentSession:
             rows=rows,
             max_sequence_length=slot_capacity,
             runtime=runtime,
+            continues=physical_session_tuple,
             stream=stream,
         )
         layout = _rebind_packed_verify_layout_pages(layout, packed_state)
@@ -27518,9 +27526,17 @@ class Qwen35GGUFResidentSession:
         rows: int,
         max_sequence_length: int,
         runtime: HipRuntime,
+        continues: Sequence[object] | None,
         stream: int = 0,
         require_kv_planes: bool = True,
     ) -> tuple[_GGUFPackedTargetState, object]:
+        """Return the shared slot buffers, taken over for the caller to write.
+
+        This is the only way to reach them, so no route can overwrite results that
+        wait in the slots. ``continues`` names the sessions that go on in their own
+        slots, or is None.
+        """
+
         delegate = getattr(self, "_resident_batch_owner", None)
         if delegate is not None and delegate is not self:
             state, scratch = delegate._ensure_packed_verify_workspace(
@@ -27528,6 +27544,7 @@ class Qwen35GGUFResidentSession:
                 rows=rows,
                 max_sequence_length=max_sequence_length,
                 runtime=runtime,
+                continues=continues,
                 stream=stream,
                 require_kv_planes=require_kv_planes,
             )
@@ -27562,11 +27579,14 @@ class Qwen35GGUFResidentSession:
             and int(self._packed_verify_scratch.max_positions) >= max_sequence_length
             and int(self._packed_verify_scratch.gdn_segment_capacity) >= slot_count
         )
-        if not state_ready or not scratch_ready:
-            # Genuine growth (never shrink): graphs must not bind the buffers
-            # we are about to free, and deferred decode state must be
-            # scattered back to the slot sessions first.
-            self._take_packed_slots("packed workspace growth", stream=stream)
+        grows = not state_ready or not scratch_ready
+        # Growth (never shrink) frees the buffers, so not even a continuing group
+        # can keep its graphs and waiting results there.
+        self._take_packed_slots(
+            "packed workspace growth" if grows else "packed execution",
+            stream=stream, continues=None if grows else continues,
+        )
+        if grows:
             self._free_packed_verify_workspace(runtime=runtime)
         (
             union_slots,
