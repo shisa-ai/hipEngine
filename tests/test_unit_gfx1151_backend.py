@@ -492,8 +492,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "moe_gate_up", "gguf_q4_k", "single_part_swiglu_f32"),
         *(KernelKey("hip_gfx1151", "linear", quant, variant)
           for quant in ("gguf_u27_1", "gguf_t3_2", "gguf_u9_2")
-          for variant in ("selected_gemv_i8_f32", "dense_i8_wmma_prefill_f32", "grouped_i8_wmma_prefill_f32",
-                          "expand_bf16_panel")),
+          for variant in ("selected_gemv_i8_f32", "dense_rows_i8_f32", "dense_i8_wmma_prefill_f32",
+                          "grouped_i8_wmma_prefill_f32", "expand_bf16_panel")),
         KernelKey("hip_gfx1151", "linear", "int4_g128", "selected_gemv_f32_f32_out"),
         KernelKey("hip_gfx1151", "linear", "int4_g128", "selected_dot4_decode_f32"),
         KernelKey("hip_gfx1151", "linear", "int4_g128", "selected_dot4_shared_rows_f32"),

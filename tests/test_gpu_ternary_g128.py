@@ -172,6 +172,25 @@ def test_dense_panel(kind, n, k, block, rows):
     assert (abs(y[:rows] - exact @ dense[0].T) <= 2e-6 * (abs(exact) @ abs(dense[0]).T) + 1e-30).all()
 
 
+@pytest.mark.parametrize("kind,n,k,block", [
+    (U27_1, 130, 5632, 512), (U27_1, 5, 2560, 512), (T3_2, 33, 1536, 512), (U9_2, 129, 7168, 1024)])
+@pytest.mark.parametrize("rows", range(2, 9))
+def test_dense_rows(kind, n, k, block, rows):
+    rng = np.random.default_rng(rows)
+    raw, dense = matrices(rng, kind, 1, n, k)
+    with Device() as d:
+        staged = d.stage(rng.standard_normal((rows, k)), rng.choice([-1, 1], k), block)
+        exact = staged_values(d, staged, rows, k)
+        out = d.up(np.full((rows + 1, n), GUARD))
+        d.k.ternary_dense_rows(kind, staged, d.up(raw), out, rows, n, k, **d.opts)
+        y = d.read(out, (rows + 1, n))
+        for bad in (1, 9):
+            with pytest.raises(Exception):
+                d.k.ternary_dense_rows(kind, staged, d.up(raw), out, bad, n, k, **d.opts)
+    assert (y[rows] == GUARD).all()
+    assert (abs(y[:rows] - exact @ dense[0].T) <= 2e-6 * (abs(exact) @ abs(dense[0]).T) + 1e-30).all()
+
+
 @pytest.mark.parametrize("rows", [1, 128, 300])
 @pytest.mark.parametrize("kind,n,k,block", [(U27_1, 256, 2560, 512), (T3_2, 128, 1536, 512), (U9_2, 128, 7168, 1024)])
 def test_expanded_bf16_product(kind, n, k, block, rows):

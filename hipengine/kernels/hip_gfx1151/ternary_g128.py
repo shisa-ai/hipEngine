@@ -49,6 +49,14 @@ def ternary_product(ggml_type, x, weights, out, n, k, *, row_scale=0, ids=0, id_
            jobs_per_x, mode, clamp), stream, library, runtime)
 
 
+def ternary_dense_rows(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,
+                       runtime=None):
+    """``out[r] = W x[r]`` for 2 to 8 staged rows, which share each unpacked weight."""
+    _call('hipengine_ternary_dense_rows', (_I,) + (_P,) * 3 + (_I,) * 4 + (ctypes.c_float,),
+          (int(ggml_type), x, weights, out, rows, n, k, int(bf16_out) | 2 * bool(clamp), clamp),
+          stream, library, runtime)
+
+
 def ternary_dense_panel(ggml_type, x, weights, out, rows, n, k, *, bf16_out=False, clamp=0., stream=0, library=None,
                         runtime=None):
     """``out[r] = W x[r]`` for many staged rows, 128 per weight read."""
@@ -84,6 +92,7 @@ def ternary_expand_panel(ggml_type, weights, out, n, k, *, stream=0, library=Non
 
 VARIANTS = {
     "selected_gemv_i8_f32": ternary_product,
+    "dense_rows_i8_f32": ternary_dense_rows,
     "dense_i8_wmma_prefill_f32": ternary_dense_panel,
     "grouped_i8_wmma_prefill_f32": ternary_routed_panel,
     "expand_bf16_panel": ternary_expand_panel,

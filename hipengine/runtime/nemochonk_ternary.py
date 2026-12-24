@@ -33,6 +33,7 @@ _MAX_BATCH = 4096
 _ROUTED_TOKENS = 32
 # Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
 _BF16_ROWS = 1024
+_DENSE_ROWS = 8  # up to here a product that unpacks each weight once beats the matrix unit
 _TILE_ROWS = 128
 _UPLOAD_BYTES = 64 << 20
 
@@ -299,6 +300,9 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         if rows == 1:
             ternary_g128.ternary_product(matrix.kind, self._staged, weight, out, out_features, in_features,
                                          bf16_out=True, **options)
+        elif rows <= _DENSE_ROWS:
+            ternary_g128.ternary_dense_rows(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
+                                            bf16_out=True, **options)
         else:
             ternary_g128.ternary_dense_panel(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
                                              bf16_out=True, **options)
