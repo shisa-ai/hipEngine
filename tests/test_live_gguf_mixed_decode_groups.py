@@ -121,7 +121,27 @@ def test_automatic_speculation_beside_plain_requests(client) -> None:
     assert _overlap(replies[0], replies[2])
 
 
-def test_neighbours_do_not_spoil_a_rows_drafts(client) -> None:
+@pytest.fixture
+def ran(monkeypatch) -> list[tuple[bool, tuple[int, ...]]]:
+    """Every group the engine runs, in order: whether it drafts, and its rows.
+
+    Requests that overlap at the client may still run one after another in the server.
+    """
+
+    from hipengine.generation.engine_loop import ResidentEngineLoop
+
+    groups: list[tuple[bool, tuple[int, ...]]] = []
+    run = ResidentEngineLoop._run_decode_group
+
+    def record(loop, group):
+        groups.append((group.drafts, tuple(group.work.request_ids)))
+        return run(loop, group)
+
+    monkeypatch.setattr(ResidentEngineLoop, "_run_decode_group", record)
+    return groups
+
+
+def test_neighbours_do_not_spoil_a_rows_drafts(client, ran) -> None:
     """The target rejects a bad draft, so wrong drafter input only shows in what is accepted."""
 
     topics = ("how tides work", "why bread rises", "how a bicycle stays upright", "what makes glaciers move")
@@ -134,20 +154,28 @@ def test_neighbours_do_not_spoil_a_rows_drafts(client) -> None:
                 "prompt": f"Explain in plain words {topic}, step by step, with one example.\n\n",
             })
             assert response.status_code == 200, response.text
-            return int((response.json()["hipengine"].get("speculative_mtp") or {}).get("accepted_draft_tokens") or 0)
+            report = response.json()["hipengine"].get("speculative_mtp") or {}
+            assert (int(report.get("draft_cycles") or 0) > 0) == mtp, report
+            return int(report.get("accepted_draft_tokens") or 0)
 
+        ran.clear()
         with ThreadPoolExecutor(len(jobs)) as pool:
             return list(pool.map(ask, jobs))
 
     alone = [accepted([(topic, True)])[0] for topic in topics]
     assert min(alone) >= 8, "the prompts must be ones the drafter can help with"
-    for jobs in (
-        [(topic, True) for topic in topics[:2]],
-        [(topic, True) for topic in topics],
-        [*((topic, True) for topic in topics[:2]), *((topic, False) for topic in topics[2:])],
-    ):
-        for got, best, (_topic, mtp) in zip(accepted(jobs), alone[:len(jobs)], jobs, strict=True):
+    for drafting, plain in ((2, 0), (4, 0), (2, 2)):
+        jobs = [(topic, index < drafting) for index, topic in enumerate(topics[:drafting + plain])]
+        for got, best, (_topic, mtp) in zip(accepted(jobs), alone, jobs, strict=False):
             assert not mtp or got >= 0.7 * best, (jobs, got, best)
+        # The rows start and finish at slightly different ticks; in between they must share cycles.
+        cycles = [index for index, (drafts, _) in enumerate(ran) if drafts]
+        shared = [index for index in cycles if len(ran[index][1]) == drafting]
+        assert len(shared) > len(cycles) / 2, ran
+        if plain:
+            beside = [index for index in shared if ran[index + 1:index + 2]
+                      and not ran[index + 1][0] and len(ran[index + 1][1]) == plain]
+            assert len(beside) > len(cycles) / 2, ran
 
 
 def test_members_leave_and_others_take_their_slots(client) -> None:
