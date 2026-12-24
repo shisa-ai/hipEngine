@@ -24,8 +24,9 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
 from hipengine.runtime.hy4_attention import strided_attention
 from hipengine.runtime.hy4_device import _EMBED, Hy4DeviceSession
 
-# Cost of one more verified row, relative to a draft plus a one-row verify pass.
-ROW_COST = 0.2
+# Cost of one more verified row, relative to a draft plus a one-row verify pass:
+# 6.5 ms over 60.4 ms on Strix Halo. A constant keeps the schedule deterministic.
+ROW_COST = 0.11
 
 
 def verify_rows(confidence, limit: int, row_cost: float = ROW_COST) -> int:

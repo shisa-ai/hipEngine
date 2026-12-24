@@ -3,8 +3,8 @@
 
     python3 scripts/hy41_bench.py --model <checkpoint dir> --output report.json
 
-``--depths 0`` renders each fixture row as one chat turn; a positive depth
-repeats its text to exactly that many tokens. Arms alternate order by repeat.
+``--depths 0`` renders each fixture row as one chat turn; a positive depth adds
+unrelated notes to reach about that many tokens. Arms alternate order by repeat.
 """
 from __future__ import annotations
 
@@ -26,12 +26,32 @@ from hipengine import LLM, SamplingParams  # noqa: E402
 ARMS = ("draft", "plain")
 
 
-def make_prompt(generator, messages, depth):
-    if not depth:
-        return generator.tokenize(generator.render_chat_prompt(messages))
-    text = "\n".join(m["content"] for m in messages) + "\n\n"
-    unit = generator.tokenize(text)
-    return generator.tokenize(text * (depth // max(1, len(unit)) + 2))[:depth]
+def background(case):
+    """Distinct prose, code and Japanese text from the repo's fixtures, without the case's own answer."""
+    prompts = ROOT / "benchmarks/prompts"
+    rows = [json.loads(line) for name in ("quality-gate-gold-v1", "qwen4exp-natural-long-tasks-v1")
+            for line in (prompts / f"{name}.jsonl").read_text().splitlines() if line.strip()]
+    return "\n\n".join(r.get("gold") or r["messages"][-1]["content"] for r in rows if r["id"] != case)
+
+
+def make_prompt(generator, messages, depth, case=""):
+    """One chat turn; a positive depth puts unrelated notes before the question.
+
+    Repeating the question instead would make the model repeat it too, which a
+    drafter predicts almost perfectly.
+    """
+    turn = generator.tokenize(generator.render_chat_prompt(messages))
+    if depth <= len(turn):
+        if depth:
+            raise ValueError(f"{case} alone is {len(turn)} tokens")
+        return turn
+    notes = generator.tokenize(background(case))
+    if len(turn) + len(notes) < depth:
+        raise ValueError(f"the fixtures hold {len(notes)} tokens of notes, too few for {depth}")
+    text = generator.detokenize(notes[:depth - len(turn)]).rstrip("\ufffd")
+    *head, last = messages
+    last = {**last, "content": f"Unrelated notes:\n\n{text}\n\nEnd of notes. {last['content']}"}
+    return generator.tokenize(generator.render_chat_prompt([*head, last]))
 
 
 class Clock:
@@ -121,7 +141,7 @@ def main(argv=None):
                 if names and case["id"] not in names:
                     continue
                 for depth in (int(d) for d in args.depths.split(",")):
-                    prompt, rows = make_prompt(generator, case["messages"], depth), []
+                    prompt, rows = make_prompt(generator, case["messages"], depth, case["id"]), []
                     for repeat in range(args.repeats):
                         rows += [run(llm, generator, clock, prompt, args.outputs, arm)
                                  for arm in (arms if repeat % 2 == 0 else arms[::-1])]
