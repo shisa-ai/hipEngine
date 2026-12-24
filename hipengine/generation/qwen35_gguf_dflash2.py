@@ -131,6 +131,8 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
 
     provider_name = "dflash2"
     execution_path = QWEN35_DFLASH2_EXECUTION_PATH
+    # Large enough that a 2048-token draft window already has its full K/V ring.
+    _min_context = 8192
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         if str(config.provider) != self.provider_name:
@@ -142,38 +144,78 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         self._loaded = False
         self._closed = False
         self._native = None
+        self._config = None
+        self._context_capacity = 0
         self.last_load_seconds: float | None = None
         self.last_decode_seconds: float | None = None
         self._init_request_owner()
 
+    def _target_config(self):
+        from hipengine.loading.qwen35_gguf import qwen35_gguf_config_from_metadata
+
+        return qwen35_gguf_config_from_metadata(self.target.weight_index)
+
+    def _drafter_config(self):
+        """Read the drafter's declared geometry and pair it with the target, without weights."""
+        if self._config is None:
+            from hipengine.loading.dflash import (
+                validate_dflash_drafter_against_gguf_target,
+                validate_dflash_drafter_metadata,
+            )
+            from hipengine.loading.safetensors import load_weight_index
+
+            config = validate_dflash_drafter_metadata(
+                load_weight_index(self.draft_model), raise_on_error=True).config
+            if not config.is_dflash2:
+                raise ValueError(
+                    f"dflash2 provider needs a DFlash2 drafter, got {config.architecture}")
+            target = self._target_config()
+            errors = validate_dflash_drafter_against_gguf_target(
+                config, num_target_layers=target.block_count,
+                hidden_size=target.hidden_size, vocab_size=target.vocab_size)
+            if errors:
+                raise ValueError("DFlash2 drafter does not fit the target: " + "; ".join(errors))
+            if self.candidate_budget > int(config.block_size) - 1:
+                raise ValueError(
+                    f"candidate budget {self.candidate_budget} exceeds trained block capacity "
+                    f"{int(config.block_size) - 1}")
+            self._config = config
+        return self._config
+
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
-        from hipengine.loading.dflash import validate_dflash_drafter_metadata
         from hipengine.loading.safetensors import load_weight_index
         from hipengine.speculative.dflash2_drafter import load_dflash2_numpy_weights
 
         started = time.perf_counter()
-        index = load_weight_index(self.draft_model)
-        config = validate_dflash_drafter_metadata(index, raise_on_error=True).config
-        if not config.is_dflash2:
-            raise ValueError(f"dflash2 provider needs a DFlash2 drafter, got {config.architecture}")
-        metadata = self.target.weight_index.metadata
-        hidden = int(metadata.get("qwen35.embedding_length", 0) or 0)
-        depth = int(metadata.get("qwen35.block_count", 0) or 0)
-        if hidden and hidden != int(config.target_hidden_size):
-            raise ValueError(
-                f"DFlash2 draft target hidden {config.target_hidden_size} does not match target {hidden}")
-        if depth and max(config.target_layer_ids) >= depth:
-            raise ValueError(f"DFlash2 tap layers {config.target_layer_ids} exceed target depth {depth}")
-        if self.candidate_budget > int(config.block_size) - 1:
-            raise ValueError(
-                f"candidate budget {self.candidate_budget} exceeds trained block capacity "
-                f"{int(config.block_size) - 1}")
-        self._config = config
-        self._weights = load_dflash2_numpy_weights(index)
+        self._drafter_config()
+        self._weights = load_dflash2_numpy_weights(load_weight_index(self.draft_model))
         self._loaded = True
         self.last_load_seconds = time.perf_counter() - started
+
+    def _request_limits(self) -> dict[str, int | None]:
+        """Sizes a request must have to run here; the server refuses or reroutes others."""
+        return {
+            # Prompt taps come from bulk prefill, which needs one full Conv window.
+            "min_prompt_tokens": int(self._target_config().ssm_conv_kernel),
+            # Rows needed past the prompt and the longest reply.
+            "workspace_tokens": self._workspace_tokens(),
+            "max_context_tokens": getattr(self.target, "_prepared_max_sequence_length", None),
+        }
+
+    def _request_context(self, required: int) -> int:
+        """Return a context shared across requests, so sessions pool and drafts persist.
+
+        Capacity only grows, by doubling: one session size per request length
+        would allocate a new target session (and drafter) for each of them.
+        """
+        limit = super()._request_context(required)
+        if required > self._context_capacity:
+            capacity = max(self._min_context, 1 << (int(required) - 1).bit_length())
+            prepared = getattr(self.target, "_prepared_max_sequence_length", None)
+            self._context_capacity = min(capacity, limit) if prepared else capacity
+        return self._context_capacity
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -191,6 +233,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
             "processed_target_verification": True,
             "compatibility_guard": "target_distribution_bf16_c1",
             "sampling_algorithm": "target_draw_match_deterministic_draft",
+            "request_limits": self._request_limits(),
             "supported_sampling_fields": [
                 "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
                 "logit_bias", "repetition_penalty", "presence_penalty",
@@ -219,7 +262,7 @@ class Qwen35DFlash2TextProvider(FeatureDraftTextProvider):
         return tuple(int(token) for token in prompt_ids)
 
     def _workspace_tokens(self) -> int:
-        return int(self._config.block_size) + 2
+        return int(self._drafter_config().block_size) + 2
 
     def _make_native(self, session, max_seq):
         from hipengine.speculative.dflash2_native import DFlash2NativeDrafter

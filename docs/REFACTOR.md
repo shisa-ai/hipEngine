@@ -2026,3 +2026,30 @@ eager visit bit for bit there too. On that host the graph is worth 1.41 to 1.46 
 ([bench](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-wave-attention-bench-fast-graph.json)). The model still holds one
 recorded graph: a session switch re-records it, and the lockstep path that serves several streams
 at once does not use it. Remove the flag when no profile selects an eager resident decode.
+
+### R0537 — Shared Qwen GGUF token-selection and finish owner
+
+Owner: `hipengine/generation/qwen35_gguf_dflash2.py`.
+
+Scope: `TargetControl` applies the autoregressive route's own selection and finish rules, but
+reaches them as private helpers of `hipengine/generation/qwen35_gguf.py` and rebuilds the sampler
+telemetry dictionary itself. A sampling field added to the autoregressive route can be missed here.
+
+Done when: one small Qwen GGUF module owns token selection, finish details and sampler telemetry,
+and both the autoregressive route and `TargetControl` call it.
+**Clearing action:** move the helpers, then run `tests/test_unit_qwen35_dflash2_cycle.py`,
+`tests/test_unit_sampling.py` and a sampled and a tool-call request through `hipengine serve`.
+
+### R0538 — Verifier-published logits for DFlash2 sampling
+
+Owner: `hipengine/speculative/dflash2_cycle.py`.
+
+Scope: `_read_verify_logits` reads the session's shared `_verify_logits_buf` and checks only that
+its argmax matches the verified token. Two distributions can share an argmax, so this does not
+prove that the row belongs to the block. No stale read has been observed: nothing runs between the
+verify pass and the read.
+
+Done when: the verify result carries a logits view that is valid only for its own block, and the
+cycle no longer names the session's buffer.
+**Clearing action:** publish the view from `verify_qwen35_gguf_native_b2_target`, then compare
+sampled tokens with autoregressive decoding at the same seed on GPU.

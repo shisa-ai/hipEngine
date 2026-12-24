@@ -139,7 +139,7 @@ def test_generator_closes_attached_provider_before_shared_weights():
     assert owner._speculative_provider is None
 
 
-def test_unpinned_context_is_shared_across_request_lengths(provider_case):
+def test_unpinned_context_follows_the_provider_policy(provider_case):
     obj, calls, _ = provider_case
     obj.target._prepared_max_sequence_length = None
     obj._native.max_context_len = 1 << 20
@@ -147,7 +147,11 @@ def test_unpinned_context_is_shared_across_request_lengths(provider_case):
         obj._prepare_request = lambda request, length=length: tuple([1] * length)
         obj.generate_detailed(req())
     sizes = [value["max_sequence_length"] for name, value in calls if name == "scope"]
-    assert sizes == [8192, 8192, 8192, 16384, 16384]
+    if obj.provider_name == "dflash2":
+        assert sizes == [8192, 8192, 8192, 16384, 16384]
+    else:  # these providers allocate what each request needs
+        workspace = obj._workspace_tokens()
+        assert sizes == [n + 2 + workspace for n in (2, 900, 5000, 9000, 40)]
 
 
 def test_request_longer_than_the_pinned_context_is_refused(provider_case):

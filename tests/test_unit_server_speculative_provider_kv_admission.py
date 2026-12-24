@@ -109,7 +109,7 @@ def _route(
         engine=engine,
         sampling=sampling if sampling is not None else _sampling_for(config, request),
         # The endpoints expand `n` into rows before they choose a route.
-        prompt_count=request.n or 1,
+        prompts=("one",) * (request.n or 1),
     )
 
 

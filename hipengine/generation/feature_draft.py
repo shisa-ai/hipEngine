@@ -17,27 +17,16 @@ from hipengine.speculative.streaming import trim_speculative_output
 class FeatureDraftTextProvider:
     """Share immutable weights; lease mutable target and drafter state per request."""
 
-    # Large enough that a 2048-token draft window already has its full K/V ring.
-    _min_context = 8192
-
     def _init_request_owner(self):
         self._lock = threading.RLock()
         self._active_children = set()
-        self._context_capacity = 0
 
     def _request_context(self, required):
-        """Return a context shared across requests, so sessions pool and drafts persist.
-
-        Capacity only grows, by doubling: one session size per request length
-        would allocate a new target session (and drafter) for each of them.
-        """
-        limit = getattr(self.target, "_prepared_max_sequence_length", None)
-        if limit and required > limit:
+        """Return the context to allocate for a request needing ``required`` tokens."""
+        limit = getattr(self.target, "_prepared_max_sequence_length", None) or required
+        if required > limit:
             raise ValueError("request and draft workspace exceed target context capacity")
-        if required > self._context_capacity:
-            capacity = max(self._min_context, 1 << (int(required) - 1).bit_length())
-            self._context_capacity = min(capacity, int(limit)) if limit else capacity
-        return self._context_capacity
+        return int(limit)
 
     def create_child(self, request):
         # Admission does not tokenize, allocate, or execute model work.

@@ -60,7 +60,7 @@ def route(engine, sampling, spelling='speculative'):
     intent = _speculation_intent(config(), req, engine=engine)
     if spelling == 'speculative':
         return _speculative_provider_route_for_request(config(), intent, engine=engine,
-                                                       sampling=sampling, prompt_count=1)
+                                                       sampling=sampling, prompts=('one',))
     return _speculative_mtp_route_for_request(config(), intent, engine=engine, sampling=sampling)
 
 

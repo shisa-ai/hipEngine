@@ -122,3 +122,31 @@ def test_only_a_request_that_did_not_name_the_provider_gives_it_up(provider, act
     intent = SpeculationIntent(provider=provider)
     dispatch = _DispatchRoute("speculative", None, intent).beside(active)
     assert (dispatch.route, dispatch.intent) == (route, intent)
+
+
+class _Sized(_Automatic):
+    @property
+    def speculative_capabilities(self):
+        return {**super().speculative_capabilities, "request_limits": {
+            "min_prompt_tokens": 4, "workspace_tokens": 10, "max_context_tokens": 64}}
+
+    def count_tokens(self, text):
+        return len(text)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("length", "max_tokens", "fits"), [
+    (1, 8, False), (3, 8, False), (4, 8, True), (20, 8, True),
+    (46, 8, True), (47, 8, False),  # 64 less the reply and ten workspace rows
+])
+def test_a_request_the_provider_has_no_room_for_decodes_as_usual(stream, length, max_tokens, fits):
+    fake = _Sized()
+    with TestClient(create_app(_config(), llm=fake)) as client:
+        text, _ = _post(client, stream, prompt="x" * length, max_tokens=max_tokens)
+        assert text.startswith("spec:" if fits else "ar:")
+        named = client.post("/v1/completions", json={
+            "model": "fake-model", "prompt": "x" * length, "max_tokens": max_tokens,
+            "speculative": True})
+    assert named.status_code == (200 if fits else 400), named.text
+    if not fits:
+        assert "request size does not fit" in named.json()["error"]["message"]

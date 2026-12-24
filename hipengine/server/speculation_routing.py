@@ -59,6 +59,7 @@ from hipengine.server.engine_probes import (
     _provider_supported_sampling_fields,
 )
 from hipengine.server.errors import SpeculationRefusal, SpeculationRefused
+from hipengine.server.prompt_tokens import _prompt_token_count
 from hipengine.server.mtp_accounting import _mtp_counted_int, _mtp_execution_accounting
 from hipengine.server.speculation_intent import SpeculationIntent
 from hipengine.speculative.policy import (
@@ -1072,10 +1073,38 @@ def _require_configured_candidate_budget(
     return effective if requested is None else requested
 
 
-def _speculative_provider_blockers(
-    engine: Any | None, sampling: SamplingParams, *, prompt_count: int,
+def _provider_size_blockers(
+    config: ServerConfig,
+    engine: Any | None,
+    sampling: SamplingParams,
+    prompts: Sequence[PromptInput],
 ) -> list[str]:
-    """Name the controls of one request that the loaded provider cannot serve."""
+    """Compare a request's size with the ``request_limits`` its provider declares."""
+
+    limits = _engine_speculative_capabilities(engine).get("request_limits")
+    if not limits:
+        return []
+    capacity = limits.get("max_context_tokens") or config.max_context_tokens
+    workspace = int(limits.get("workspace_tokens") or 0)
+    blockers = []
+    for prompt in prompts:
+        tokens = _prompt_token_count(engine, prompt)
+        # Zero means the engine cannot count this prompt ahead of generation.
+        if 0 < tokens < int(limits.get("min_prompt_tokens") or 0):
+            blockers.append("prompt_tokens")
+        if capacity and tokens + int(sampling.max_tokens) + workspace > int(capacity):
+            blockers.append("max_tokens")
+    return blockers
+
+
+def _speculative_provider_blockers(
+    config: ServerConfig,
+    engine: Any | None,
+    sampling: SamplingParams,
+    *,
+    prompts: Sequence[PromptInput],
+) -> list[str]:
+    """Name what about one request the loaded provider cannot serve."""
 
     blockers = list(_provider_speculative_sampling_blockers(engine, sampling, generic=True))
     if str(sampling.kv_storage) not in {"auto", "bf16"}:
@@ -1091,8 +1120,9 @@ def _speculative_provider_blockers(
             blockers.append("kv_scale_dtype")
         if str(sampling.kv_scale_granularity) != "per_token_head":
             blockers.append("kv_scale_granularity")
-    if int(prompt_count) != 1:
+    if len(prompts) != 1:
         blockers.append("c")
+    blockers.extend(_provider_size_blockers(config, engine, sampling, prompts))
     return list(dict.fromkeys(blockers))
 
 
@@ -1102,7 +1132,7 @@ def _speculative_provider_route_for_request(
     *,
     engine: Any | None,
     sampling: SamplingParams,
-    prompt_count: int,
+    prompts: Sequence[PromptInput],
     stream: bool = False,
 ) -> str | None:
     """Return the provider route, or ``None`` for the model's other routes.
@@ -1119,7 +1149,7 @@ def _speculative_provider_route_for_request(
         and _provider_is_automatic(engine)
     ):
         servable = not _speculative_provider_blockers(
-            engine, sampling, prompt_count=prompt_count,
+            config, engine, sampling, prompts=prompts,
         ) and (not stream or _engine_supports_speculative_streaming(engine))
         return _SPECULATIVE_PROVIDER_ROUTE if servable else None
     if not intent.provider:
@@ -1142,12 +1172,15 @@ def _speculative_provider_route_for_request(
     candidate_budget = _require_configured_candidate_budget(config, intent, engine=engine)
     capabilities = _engine_speculative_capabilities(engine)
     guard = capabilities.get("compatibility_guard", "raw_greedy_bf16_c1")
-    blockers = _speculative_provider_blockers(engine, sampling, prompt_count=prompt_count)
+    blockers = _speculative_provider_blockers(config, engine, sampling, prompts=prompts)
     if blockers:
         raise SpeculationRefused(
             SpeculationRefusal.INVALID,
             (
-                "speculative provider does not support the requested controls for BF16 c=1 generation"
+                "request size does not fit the speculative provider: too few prompt tokens, "
+                "or no room for its draft workspace within the context"
+                if set(blockers) <= {"prompt_tokens", "max_tokens"}
+                else "speculative provider does not support the requested controls for BF16 c=1 generation"
                 if _provider_supported_sampling_fields(capabilities)
                 else "speculative provider requires raw greedy BF16 c=1 generation"
             ),
@@ -1157,6 +1190,8 @@ def _speculative_provider_route_for_request(
                 "candidate_budget": candidate_budget,
                 "blockers": blockers,
                 "compatibility_guard": guard,
+                **({"request_limits": capabilities["request_limits"]}
+                   if capabilities.get("request_limits") else {}),
             },
         )
     if not _engine_supports_speculative(engine):
@@ -1252,7 +1287,7 @@ def _generation_route_for_request(
         intent,
         engine=engine,
         sampling=sampling,
-        prompt_count=len(prompts),
+        prompts=prompts,
         stream=stream,
     )
     if provider_route is not None:

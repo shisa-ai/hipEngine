@@ -295,3 +295,37 @@ def test_verify_logits_read_rejects_a_buffer_from_another_block(monkeypatch):
     assert np.array_equal(cycle._read_verify_logits(session, NS(token_ids=[0, 0, top]), 2, None), row)
     with pytest.raises(RuntimeError, match="do not match"):
         cycle._read_verify_logits(session, NS(token_ids=[0, 0, (top + 1) % VOCAB]), 2, None)
+
+
+def _unloaded_provider(monkeypatch, **target):
+    from types import SimpleNamespace
+
+    from hipengine.generation.qwen35_gguf_dflash2 import Qwen35DFlash2TextProvider
+    from hipengine.loading import dflash, qwen35_gguf, safetensors
+    from hipengine.speculative.registry import SpeculativeProviderConfig
+
+    geometry = {"block_count": 64, "hidden_size": 16, "vocab_size": 100, "ssm_conv_kernel": 4, **target}
+    drafter = SimpleNamespace(
+        is_dflash2=True, architecture="DFlash2", block_size=8, num_target_layers=64,
+        target_hidden_size=16, vocab_size=100, target_layer_ids=(5, 61))
+    monkeypatch.setattr(safetensors, "load_weight_index", lambda path: None)
+    monkeypatch.setattr(
+        dflash, "validate_dflash_drafter_metadata", lambda *a, **k: SimpleNamespace(config=drafter))
+    monkeypatch.setattr(
+        qwen35_gguf, "qwen35_gguf_config_from_metadata", lambda info: SimpleNamespace(**geometry))
+    return Qwen35DFlash2TextProvider(
+        SimpleNamespace(weight_index=None, _prepared_max_sequence_length=4096),
+        SpeculativeProviderConfig(provider="dflash2", draft_model="unused", candidate_budget=7))
+
+
+@pytest.mark.parametrize("target", [{"vocab_size": 101}, {"hidden_size": 32}, {"block_count": 40}])
+def test_a_drafter_for_another_target_is_refused_before_its_weights_load(monkeypatch, target):
+    provider = _unloaded_provider(monkeypatch, **target)
+    for attempt in (provider._ensure_loaded, provider.capabilities):
+        with pytest.raises(ValueError, match="does not fit the target"):
+            attempt()
+
+
+def test_provider_declares_the_request_sizes_it_can_run(monkeypatch):
+    limits = _unloaded_provider(monkeypatch).capabilities()["request_limits"]
+    assert limits == {"min_prompt_tokens": 4, "workspace_tokens": 10, "max_context_tokens": 4096}
