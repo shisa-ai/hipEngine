@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import json
 
@@ -20,18 +21,133 @@ class MistralV15ToolOutput:
     invalid_blocks: tuple[str, ...] = ()
 
 
+class MistralV15ToolStream:
+    """Answer text and ``[TOOL_CALLS]name[ARGS]{json}`` calls while the model writes them.
+
+    Yields ``(field, tool_index, name, text)``. Thinking has been split off
+    before. At anything it does not expect it says no more, and ``buffered`` leaves
+    the rest to ``MistralV15ToolParser.parse`` over the finished output.
+    """
+
+    _CALL, _ARGS, _EOS = "[TOOL_CALLS]", "[ARGS]", "</s>"
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self.names = frozenset(names)
+        self.pending = ""
+        self.state = "text"
+        self.index = -1
+        self.content = ""
+        self._space = ""
+        self._gave_up = False
+        self._depth = 0
+        self._quoted = self._escaped = False
+
+    @property
+    def buffered(self) -> bool:
+        return self._gave_up or self.state == "name"
+
+    def feed(self, text: str) -> Iterator[tuple[str, int, str, str]]:
+        self.pending += text
+        while self.pending and not self._gave_up:
+            if self.state == "text":
+                start = self.pending.find(self._CALL)
+                if start < 0:
+                    yield from self._say(self.pending[: self._settled(self.pending)])
+                    return
+                yield from self._say(self.pending[: self._settled(self.pending[:start])])
+                # Space before a call stays pending: it counts only if text follows the call.
+                space = self.pending[: self.pending.find(self._CALL)]
+                self.pending = self.pending[len(space) + len(self._CALL) :]
+                self._space, self.state = space, "name"
+            elif self.state == "name":
+                header, marker, rest = self.pending.partition(self._ARGS)
+                if not marker:
+                    self._gave_up = self._CALL in header
+                    return
+                rest = rest.lstrip()
+                name = header.partition("[CALL_ID]")[0].strip()
+                if name not in self.names or (rest and rest[0] != "{"):
+                    self._gave_up = True
+                    return
+                if not rest:
+                    return
+                self.index += 1
+                self.pending, self.state = rest, "arguments"
+                yield "tool", self.index, name, ""
+            else:
+                end = self._object_end()
+                fragment = self.pending if end is None else self.pending[:end]
+                self.pending = self.pending[len(fragment) :]
+                if end is not None:
+                    self.pending, self.state = self._space + self.pending, "text"
+                yield "tool", self.index, "", fragment
+
+    def finish(self) -> Iterator[tuple[str, int, str, str]]:
+        """Send held-back text, without the space and end marker the parser strips."""
+
+        text = self.pending
+        while text != (shorter := text.rstrip().removesuffix(self._EOS)):
+            text = shorter
+        self.pending = ""
+        yield from self._say(text)
+
+    def _say(self, text: str) -> Iterator[tuple[str, int, str, str]]:
+        self.pending = self.pending[len(text) :]
+        if not self.content:
+            text = text.lstrip()
+        if text:
+            self.content += text
+            yield "content", -1, "", text
+
+    def _settled(self, text: str) -> int:
+        """Length of the part of ``text`` that no later output can take back."""
+
+        end = len(text)
+        while True:
+            for marker in (self._CALL, self._EOS):
+                held = max(
+                    (n for n in range(1, min(len(marker), end) + 1) if marker.startswith(text[end - n : end])),
+                    default=0,
+                )
+                end -= held
+            shorter = len(text[:end].rstrip())
+            if shorter == end:
+                return end
+            end = shorter
+
+    def _object_end(self) -> int | None:
+        for position, character in enumerate(self.pending):
+            if self._escaped:
+                self._escaped = False
+            elif self._quoted:
+                self._escaped = character == "\\"
+                self._quoted = character != '"'
+            elif character == '"':
+                self._quoted = True
+            elif character in "{[":
+                self._depth += 1
+            elif character in "}]":
+                self._depth -= 1
+                if not self._depth:
+                    return position + 1
+        return None
+
+
 class MistralV15ToolParser:
     """Parse ``[THINK]`` reasoning and ``[TOOL_CALLS]name[ARGS]{json}`` calls."""
 
     name = "mistral_v15_tool_calls"
     requires_declared_tools = False
+    # Even plain replies need this parser once complete. ``tool_stream`` sends them live before that.
     buffer_chat_stream = True
+    reasoning_tags = ("[THINK]", "[/THINK]")
+    tool_stream = MistralV15ToolStream
     capabilities = {
         "parser": name,
         "format": "mistral_v15_tool_calls",
         "strict_malformed_blocks_rejected": True,
         "json_compatibility": False,
-        "streaming_validation": "buffer_then_emit",
+        "streaming_validation": "live_json_argument_fragments",
         "strict_decoding_scope": "mistral_v15_tool_calls_with_special_markers",
         "required_tool_start_forcing_scope": "grammar_mask",
         "specific_tool_name_prefix_forcing_scope": "grammar_mask",
@@ -172,4 +288,5 @@ __all__ = [
     "MistralV15ToolCall",
     "MistralV15ToolOutput",
     "MistralV15ToolParser",
+    "MistralV15ToolStream",
 ]

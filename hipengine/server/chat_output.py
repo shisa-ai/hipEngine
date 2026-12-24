@@ -66,7 +66,12 @@ _REASONING_CLOSE_TAGS = ("</think>", "<channel|>", "</think:opensource>")
 class _ReasoningSplitter:
     """Incrementally split thinking tags, including prompt-opened reasoning."""
 
-    def __init__(self, *, initially_open: bool = False) -> None:
+    def __init__(
+        self, *, initially_open: bool = False, model_tags: tuple[str, str] | None = None,
+    ) -> None:
+        opening, closing = ((), ()) if model_tags is None else ((model_tags[0],), (model_tags[1],))
+        self._open_tags = _REASONING_OPEN_TAGS + opening
+        self._close_tags = _REASONING_CLOSE_TAGS + closing
         self._buffer = ""
         self._buffer_start = 0
         self._input_length = 0
@@ -114,7 +119,7 @@ class _ReasoningSplitter:
             markers = tuple(
                 (self._buffer.find(tag), tag, next_state)
                 for tags, next_state in (
-                    (_REASONING_OPEN_TAGS, True), (_REASONING_CLOSE_TAGS, False)
+                    (self._open_tags, True), (self._close_tags, False)
                 )
                 for tag in tags
             )
@@ -133,7 +138,7 @@ class _ReasoningSplitter:
                 break
             keep = max(
                 _tag_suffix_len(self._buffer, tag)
-                for tag in (*_REASONING_OPEN_TAGS, *_REASONING_CLOSE_TAGS)
+                for tag in (*self._open_tags, *self._close_tags)
             )
             # A terminal marker can straddle stream chunks. Hold both partial
             # and complete trailing markers until finish_parts can strip them;

@@ -26,7 +26,11 @@ from hipengine.server.chat_media_endpoint import ChatMediaEndpoint
 from hipengine.server.chat_prompt import _reasoning_initially_open_for_prompt
 from hipengine.server.chat_sessions import ChatSessionStore, ContinuationRecord, SessionStateError
 from hipengine.server.chat_stream import live_chat_events, live_row_events, replayed_choice_events
-from hipengine.server.config import ServerConfig, _served_generation_surfaces
+from hipengine.server.config import (
+    ServerConfig,
+    _model_chat_protocol_target,
+    _served_generation_surfaces,
+)
 from hipengine.server.continuation_handles import ContinuationHandles
 from hipengine.server.continuations import (
     _resident_chat_session_key,
@@ -307,9 +311,11 @@ class ChatEndpoint:
             lifecycle=turn.lifecycle, request=request, raw_request=turn.raw_request,
             prompts=turn.rows,
         )
+        parser = getattr(_model_chat_protocol_target(self._engine), "chat_tool_parser", None)
         live_logprobs = (
             bool(request.logprobs)
             and not request.tools
+            and not getattr(parser, "buffer_chat_stream", False)
             and _engine_supports_stream_logprobs(self._engine)
         )
         needs_buffering = (

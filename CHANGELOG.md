@@ -17,6 +17,10 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   others do not need. Requests that do not fit yet wait in the queue.
 - **Faster NemoChonk prompts when serving.** With several request slots, a prompt
   now runs in large steps unless another request is generating.
+- **Live NemoChonk chat.** Streamed chat replies now send reasoning, text and
+  tool-call arguments as they are generated. They used to arrive in one piece at the
+  end. Streamed `logprobs` were missing for NemoChonk, Gemma 4, Muse Glimmer and
+  Inkling 2 chat; they are now sent with the complete reply.
 
 ## v0.12.0 - 2026-12-24
 

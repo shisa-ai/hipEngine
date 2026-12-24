@@ -81,7 +81,7 @@ No task battery has been run on this checkpoint.
 ## Limits
 
 - **Longest real prompt tested:** 44,848 tokens. The model is published for 1M.
-- **Streaming:** chat replies arrive in one piece when they are complete.
-  `/v1/completions` streams as text is generated.
+- **Streaming:** chat replies with `logprobs` arrive in one piece when they are
+  complete. Without it, reasoning, text and tool arguments arrive as generated.
 - **Images and drafting:** the GGUF has no vision tower or draft head.
 - **Hardware:** `gfx1151` only.

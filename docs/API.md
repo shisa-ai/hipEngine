@@ -588,7 +588,9 @@ hipengine serve --model /models/NemoChonk-Nano-95B-A7B-Preview \
 ```
 
 For text chat, use `/v1/chat/completions`. The server separates reasoning
-from answer text and parses Mistral v15 tool calls. For streamed tools,
+from answer text and parses Mistral v15 tool calls. Streamed replies send
+reasoning, text and tool-call arguments as they are generated; with `logprobs`
+they are sent when complete. For streamed tools,
 wait for the completed call before executing it. Send tool results back
 with the matching `tool_call_id`.
 

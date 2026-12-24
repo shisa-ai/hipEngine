@@ -109,7 +109,8 @@ RESULT_POLICY_NAMES = ("_find_marker", "_valid_tool_call_blocks")
 # First 16 digits of ``ast_fingerprint(node)``, captured from
 # ``hipengine/server/api.py`` before the move. The two XML envelope entries
 # were re-pinned after the move by the streaming/final XML parity fix, which
-# accepts compact envelopes and rejects duplicate parameters.
+# accepts compact envelopes and rejects duplicate parameters. ``_ReasoningSplitter``
+# was re-pinned when it learned a model's own thinking tags.
 AST_HASHES = {
     "_CHAT_TEMPLATE_RESIDUE_MARKERS": "cdb982e8bdfac41b",
     "_CHAT_TEMPLATE_RESIDUE_ROLES": "c95b7d583eed8a80",
@@ -120,7 +121,7 @@ AST_HASHES = {
     "_REASONING_OPEN_TAGS": "66aae667698f141e",
     "_ReasoningPart": "14f0b6fbf165bd98",
     "_ReasoningSplit": "6755e243003296ca",
-    "_ReasoningSplitter": "a67a573ee3e0ce62",
+    "_ReasoningSplitter": "125c2219f61c9514",
     "_TOOL_CALL_END_MARKER": "07e6d0f329e35148",
     "_TOOL_CALL_START_MARKER": "11794d34ec537426",
     "_ToolCallBlock": "d3ed65b566004f7a",
