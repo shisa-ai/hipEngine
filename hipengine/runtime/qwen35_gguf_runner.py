@@ -156,7 +156,7 @@ from hipengine.runtime.memory_admission import (
     price_memory_admission,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
-from hipengine.runtime.verify_logits import VerifiedLogits, invalidate_verify_logits
+from hipengine.runtime.verify_logits import VerifiedLogits
 from hipengine.kernels.hip_gfx1100.attention import (
     aotriton_attn_fwd_compact_varlen,
     aotriton_attn_fwd_v3_compact_varlen,
@@ -13935,14 +13935,13 @@ class Qwen35GGUFResidentSession:
     _verify_token_counter_i64 = resident_state_field("block", "token_counter")
     _verify_block_rows_capacity = resident_state_field("block", "rows")
     _verify_hidden_seed_rows_populated = resident_state_field("block", "populated")
-    _verify_logits_buf: object | None = field(default=None, init=False)
-    _verify_logits_writes: int = field(default=0, init=False)
-    _verify_lm_block_values: object | None = field(default=None, init=False)
-    _verify_lm_block_indices_i32: object | None = field(default=None, init=False)
-    _verify_lm_out_indices_i32: object | None = field(default=None, init=False)
-    _verify_lm_out_values: object | None = field(default=None, init=False)
-    _verify_lm_q8_1: object | None = field(default=None, init=False)
-    _verify_lm_rows_capacity: int = field(default=0, init=False)
+    _verify_logits_buf = resident_state_field("head", "logits")
+    _verify_lm_block_values = resident_state_field("head", "block_values")
+    _verify_lm_block_indices_i32 = resident_state_field("head", "block_indices")
+    _verify_lm_out_indices_i32 = resident_state_field("head", "out_indices")
+    _verify_lm_out_values = resident_state_field("head", "out_values")
+    _verify_lm_q8_1 = resident_state_field("head", "q8_1")
+    _verify_lm_rows_capacity = resident_state_field("head", "rows")
     _verify_hidden_f32_a = resident_state_field("block", "hidden_a")
     _verify_hidden_f32_b = resident_state_field("block", "hidden_b")
     _verify_conv_out_f32 = resident_state_field("block", "conv_out")
@@ -15880,31 +15879,9 @@ class Qwen35GGUFResidentSession:
         view._int8_prefill_oracle_buffers = {}
         view._gapped_slot_block_table_cache = None
         view._gapped_head_major_cache = None
-        view._linear_state_snapshot_backups = ()
         # Packed prefill/verify may grow slot-local result buffers after this
-        # view is created. Never inherit the owner's pointers: the owner closes
-        # its own buffers, while _close_resident_slot_view_buffers closes these.
-        view._verify_hidden_seed_buf = None
-        view._verify_hidden_f32_a = None
-        view._verify_hidden_f32_b = None
-        view._verify_conv_out_f32 = None
-        view._verify_token_ids_i64 = None
-        view._verify_token_counter_i64 = None
-        view._verify_block_rows_capacity = 0
-        view._verify_hidden_seed_rows_populated = 0
-        view._verify_logits_buf = None
-        view._verify_lm_block_values = None
-        view._verify_lm_block_indices_i32 = None
-        view._verify_lm_out_indices_i32 = None
-        view._verify_lm_out_values = None
-        view._verify_lm_q8_1 = None
-        view._verify_lm_rows_capacity = 0
-        view._verify_linear_conv_state_rows = ()
-        view._verify_linear_recurrent_state_rows = ()
-        view._verify_linear_state_rows_capacity = 0
-        view._verify_linear_conv_initial_snapshots = ()
-        view._verify_linear_recurrent_initial_snapshots = ()
-        view._verify_linear_initial_snapshot_users = 0
+        # view is created. Those in the fresh storage above start empty; the
+        # rest must not inherit the owner's pointers, which the owner closes.
         view._verify_linear_state_src_conv_table_buf = None
         view._verify_linear_state_src_recurrent_table_buf = None
         view._verify_linear_state_dst_conv_table_buf = None
@@ -29968,8 +29945,13 @@ class Qwen35GGUFResidentSession:
         rows = int(rows)
         if rows <= 0:
             raise ValueError("verify lm-head rows must be positive")
-        if rows <= int(self._verify_lm_rows_capacity):
+        head = self._state_storage().head
+        if rows <= int(head.rows):
             return
+        stage1_blocks = int(self._lm_head_stage1_blocks)
+        vocab_size = int(self.runner.vocab_size if self.runner is not None else 0)
+        if stage1_blocks <= 0 or vocab_size <= 0:
+            raise RuntimeError("GGUF verifier lm-head buffers require initialized session state")
         # Growth frees buffers that live decode graphs may still bind (the
         # token/index planes are replay targets). Invalidate binding graphs
         # first and let the scheduler re-capture, mirroring the packed
@@ -29978,29 +29960,11 @@ class Qwen35GGUFResidentSession:
         synchronize = getattr(runtime, "device_synchronize", None)
         if callable(synchronize):
             synchronize()
-        invalidate_verify_logits(self)
-        for buffer in (
-            self._verify_lm_out_values,
-            self._verify_lm_out_indices_i32,
-            self._verify_lm_block_indices_i32,
-            self._verify_lm_block_values,
-            self._verify_lm_q8_1,
-            self._verify_logits_buf,
-        ):
-            if buffer is not None:
-                free(buffer, runtime=runtime)
-        stage1_blocks = int(self._lm_head_stage1_blocks)
-        vocab_size = int(self.runner.vocab_size if self.runner is not None else 0)
-        if stage1_blocks <= 0 or vocab_size <= 0:
-            raise RuntimeError("GGUF verifier lm-head buffers require initialized session state")
-        self._verify_logits_buf = malloc(rows * vocab_size * DType.FP32.itemsize, runtime=runtime)
-        block_capacity = max(stage1_blocks, vocab_size)
-        self._verify_lm_block_values = malloc(rows * block_capacity * DType.FP32.itemsize, runtime=runtime)
-        self._verify_lm_block_indices_i32 = malloc(rows * block_capacity * DType.INT32.itemsize, runtime=runtime)
-        self._verify_lm_out_indices_i32 = malloc(rows * DType.INT32.itemsize, runtime=runtime)
-        self._verify_lm_out_values = malloc(rows * DType.FP32.itemsize, runtime=runtime)
-        self._verify_lm_q8_1 = malloc(_q8_1_workspace_bytes(rows, self.runner.hidden_size), runtime=runtime)
-        self._verify_lm_rows_capacity = rows
+        head.ensure(
+            rows=rows, vocab_size=vocab_size, block_capacity=max(stage1_blocks, vocab_size),
+            q8_1_bytes=_q8_1_workspace_bytes(rows, self.runner.hidden_size),
+            memory=StateMemory(runtime, malloc, free),
+        )
 
     def _proposal_lm_head_rowtile(
         self,
@@ -30309,15 +30273,15 @@ class Qwen35GGUFResidentSession:
                 "non-dp4a verifier lm-head fallback expects BF16 hidden rows, "
                 f"got {activation_dtype!r}"
             )
-        invalidate_verify_logits(self)
+        logits = self._state_storage().head.for_writing()
         rowtile = self._verify_lm_head_rowtile_chunked(
-            hidden_ptr, self._verify_logits_buf.ptr, rows, stream=stream, runtime=runtime
+            hidden_ptr, logits.ptr, rows, stream=stream, runtime=runtime
         )
         if not rowtile:
             launch_gguf_linear(
                 self.runner.weights.root("lm_head"),
                 hidden_ptr,
-                self._verify_logits_buf.ptr,
+                logits.ptr,
                 rows=rows,
                 in_features=self.runner.hidden_size,
                 out_features=self.runner.vocab_size,
@@ -30330,7 +30294,7 @@ class Qwen35GGUFResidentSession:
         )
         self._last_packed_sampler_decode_path = "argmax_i32_rows"
         argmax_f32_rows_i32(
-            self._verify_logits_buf.ptr,
+            logits.ptr,
             self._verify_lm_block_values.ptr,
             self._verify_lm_block_indices_i32.ptr,
             self._verify_lm_out_indices_i32.ptr,
@@ -31067,18 +31031,7 @@ class Qwen35GGUFResidentSession:
         state.initial.close(memory)
         state.linear_rows.close(memory)
         state.block.close(memory)
-        memory.free_all((
-            self._verify_logits_buf, self._verify_lm_q8_1,
-            self._verify_lm_block_values, self._verify_lm_block_indices_i32,
-            self._verify_lm_out_indices_i32, self._verify_lm_out_values,
-        ))
-        self._verify_lm_out_values = None
-        self._verify_lm_out_indices_i32 = None
-        self._verify_lm_block_indices_i32 = None
-        self._verify_lm_block_values = None
-        self._verify_lm_q8_1 = None
-        self._verify_logits_buf = None
-        self._verify_lm_rows_capacity = 0
+        state.head.close(memory)
 
     def _close_prefill_fullgemm_workspace(self) -> None:
         owner = self._prefill_fullgemm_workspace
@@ -31295,27 +31248,9 @@ class Qwen35GGUFResidentSession:
                 record(label, error)
 
         memory = StateMemory(runtime, malloc, best_effort_release)
-        for name in ("rollback", "initial", "linear_rows", "block"):
+        for name in ("rollback", "initial", "linear_rows", "block", "head"):
             section = getattr(state, name)
             attempt(f"state-{name}", lambda s=section: s.close(memory))
-        verify_buffers = (
-            self.__dict__.get("_verify_logits_buf"),
-            self.__dict__.get("_verify_lm_q8_1"),
-            self.__dict__.get("_verify_lm_block_values"),
-            self.__dict__.get("_verify_lm_block_indices_i32"),
-            self.__dict__.get("_verify_lm_out_indices_i32"),
-            self.__dict__.get("_verify_lm_out_values"),
-        )
-        attempt("verify-lm-buffers", lambda: memory.free_all(verify_buffers))
-        for name in (
-            "_verify_logits_buf",
-            "_verify_lm_q8_1",
-            "_verify_lm_block_values",
-            "_verify_lm_block_indices_i32",
-            "_verify_lm_out_indices_i32",
-            "_verify_lm_out_values",
-        ):
-            self.__dict__[name] = None
         attempt(
             "packed-verify-workspace",
             lambda: self._free_packed_verify_workspace(runtime=runtime),

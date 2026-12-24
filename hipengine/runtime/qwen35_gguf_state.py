@@ -143,6 +143,60 @@ class VerifyBlockStorage:
 
 
 @dataclass
+class VerifyHeadStorage:
+    """LM-head output of the last verified block: its logits and top tokens.
+
+    A block's rows last until the next write. A reader that comes back later keeps
+    the value of ``writes`` from its own block and compares it.
+    """
+
+    logits: object | None = None
+    q8_1: object | None = None
+    block_values: object | None = None
+    block_indices: object | None = None
+    out_indices: object | None = None
+    out_values: object | None = None
+    rows: int = 0
+    writes: int = 0
+
+    @property
+    def buffers(self) -> tuple:
+        return (self.logits, self.q8_1, self.block_values, self.block_indices,
+                self.out_indices, self.out_values)
+
+    def _publish(self, buffers, rows: int) -> None:
+        (self.logits, self.q8_1, self.block_values, self.block_indices,
+         self.out_indices, self.out_values) = buffers
+        self.rows = int(rows)
+        self.writes += 1
+
+    def for_writing(self) -> object | None:
+        """Hand out the logits buffer for one write, ending the last block's rows."""
+        self.writes += 1
+        return self.logits
+
+    def ensure(self, *, rows: int, vocab_size: int, block_capacity: int,
+               q8_1_bytes: int, memory: StateMemory) -> None:
+        rows = int(rows)
+        if rows <= self.rows:
+            return
+        new = memory.allocate_all((
+            rows * int(vocab_size) * DType.FP32.itemsize, int(q8_1_bytes),
+            rows * int(block_capacity) * DType.FP32.itemsize,
+            rows * int(block_capacity) * DType.INT32.itemsize,
+            rows * DType.INT32.itemsize, rows * DType.FP32.itemsize,
+        ))
+        previous = self.buffers
+        self._publish(new, rows)
+        memory.free_all(previous)
+
+    def close(self, memory: StateMemory) -> None:
+        previous = self.buffers
+        self._publish((None,) * 6, 0)
+        memory.free_all(previous)
+
+
+@dataclass
 class LinearStateStorage:
     """Paired provisional rows or producer-owned initial-state snapshots."""
 
@@ -266,6 +320,7 @@ class ResidentStateStorage:
 
     canonical: CanonicalResidentState = field(default_factory=CanonicalResidentState)
     block: VerifyBlockStorage = field(default_factory=VerifyBlockStorage)
+    head: VerifyHeadStorage = field(default_factory=VerifyHeadStorage)
     linear_rows: LinearStateStorage = field(default_factory=LinearStateStorage)
     initial: LinearStateStorage = field(default_factory=LinearStateStorage)
     rollback: LinearRollbackStorage = field(default_factory=LinearRollbackStorage)

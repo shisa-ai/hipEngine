@@ -30,7 +30,6 @@ from hipengine.kernels.registry import resolve
 from hipengine.quant.gguf import bf16_to_float32
 from hipengine.runtime.gguf_packed_manifest import build_packed_decode_execution_manifest
 from hipengine.runtime.qwen35_gguf_graph_lifetime import graph_lifetime_of
-from hipengine.runtime.verify_logits import invalidate_verify_logits
 
 
 def _sha256_json(payload: Any) -> str:
@@ -935,7 +934,7 @@ class Qwen35GGUFPackedDecodeGraph:
             raise RuntimeError("packed decode graph slots were reused by other work")
         launches = steps // self.steps_per_replay
         if launches:
-            invalidate_verify_logits(self.owner)
+            self.owner._state_storage().head.for_writing()
         for _ in range(launches):
             if self.submission is None:
                 self.owner.runtime.graph_launch(self.graph_exec, self.stream)

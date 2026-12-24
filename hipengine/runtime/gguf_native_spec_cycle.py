@@ -48,7 +48,7 @@ from hipengine.runtime.native_sampler import NativeSamplerChainWorkspace
 from hipengine.kernels.registry import resolve
 from hipengine.kvcache import KVLiveSpans
 from hipengine.runtime.qwen35_gguf_graph_lifetime import graph_lifetime_of
-from hipengine.runtime.verify_logits import VerifiedLogits, invalidate_verify_logits
+from hipengine.runtime.verify_logits import VerifiedLogits
 from hipengine.runtime.workspace import RuntimeWorkspace
 from hipengine.speculative.buffers import TargetVerifyBufferOwner, TargetVerifyBufferSpec
 from hipengine.speculative.interfaces import (
@@ -1561,7 +1561,8 @@ class Qwen35GGUFNativeB2TargetGraph:
 
         submit_start = time.perf_counter()
         self.launch_phase = "submitted"
-        invalidate_verify_logits(self.session)
+        # The graph writes the logits at the address it was captured with.
+        self.session._state_storage().head.for_writing()
         result = self.launcher.launch(control)
         self.session.last_native_spec_target_submit_ms = (
             time.perf_counter() - submit_start

@@ -1,35 +1,72 @@
 """A verified block's logits rows are readable only until the next LM-head write."""
 from __future__ import annotations
 
+import ctypes
 from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
 from hipengine.core.memory import DeviceBuffer
-from hipengine.runtime.verify_logits import VerifiedLogits, invalidate_verify_logits
+from hipengine.runtime import verify_logits
+from hipengine.runtime.qwen35_gguf_state import ResidentStateStorage, StateMemory
+from hipengine.runtime.verify_logits import VerifiedLogits
 
 VOCAB = 16
 
 
+class _Heap:
+    """Host memory that remembers which allocations are live."""
+
+    def __init__(self, room=None):
+        self.live, self.room = {}, room
+
+    def allocate(self, nbytes, *, runtime):
+        if self.room is not None and len(self.live) >= self.room:
+            raise MemoryError("device memory is full")
+        store = np.zeros(nbytes, np.uint8)
+        self.live[store.ctypes.data] = store
+        return DeviceBuffer(store.ctypes.data, nbytes)
+
+    def release(self, buffer, *, runtime):
+        del self.live[buffer.ptr]
+
+    @property
+    def memory(self):
+        return StateMemory(None, self.allocate, self.release)
+
+
 @pytest.fixture
-def session(monkeypatch):
-    import ctypes
+def heap(monkeypatch):
+    heap = _Heap()
 
-    from hipengine.runtime import verify_logits
+    def copy(host, source, nbytes, runtime):
+        assert any(start <= source.ptr and source.ptr + nbytes <= start + store.nbytes
+                   for start, store in heap.live.items()), "read of freed memory"
+        ctypes.memmove(host, source.ptr, nbytes)
 
-    monkeypatch.setattr(
-        verify_logits, "copy_device_to_host",
-        lambda host, source, nbytes, runtime: ctypes.memmove(host, source.ptr, nbytes))
-    store = np.zeros((8, VOCAB), np.float32)
-    return NS(runner=NS(vocab_size=VOCAB), store=store,
-              _verify_logits_buf=DeviceBuffer(store.ctypes.data, store.nbytes))
+    monkeypatch.setattr(verify_logits, "copy_device_to_host", copy)
+    return heap
+
+
+def _grow(session, heap, rows):
+    session._state_storage().head.ensure(
+        rows=rows, vocab_size=VOCAB, block_capacity=VOCAB, q8_1_bytes=8, memory=heap.memory)
+
+
+@pytest.fixture
+def session(heap):
+    storage = ResidentStateStorage()
+    session = NS(runner=NS(vocab_size=VOCAB), _state_storage=lambda: storage)
+    _grow(session, heap, 4)
+    return session
 
 
 def _write(session, *rows):
-    """One LM-head write, as every writer does it: retire old views, then write."""
-    invalidate_verify_logits(session)
-    session.store[: len(rows)] = rows
+    """One LM-head write: ask the owner for the buffer, then fill it."""
+    buffer = session._state_storage().head.for_writing()
+    data = np.stack(rows).astype(np.float32)
+    ctypes.memmove(buffer.ptr, data.ctypes.data, data.nbytes)
     return VerifiedLogits.of_latest_write(session, [int(np.argmax(row)) for row in rows])
 
 
@@ -55,16 +92,38 @@ def test_a_later_block_with_the_same_winners_retires_the_view(session):
     assert fresh.read(0, runtime=None)[9] == 4.0
 
 
-def test_growth_or_close_retires_the_view(session):
+def test_a_view_does_not_outlive_a_larger_buffer_or_teardown(session, heap):
     view = _write(session, _row(3, 1))
-    session._verify_logits_buf = None
+    _grow(session, heap, 3)  # Already fits: nothing is replaced.
+    assert view.read(0, runtime=None)[1] == 4.0
+    _grow(session, heap, 6)
+    with pytest.raises(RuntimeError, match="overwritten"):
+        view.read(0, runtime=None)
+
+    view = _write(session, _row(3, 1))
+    session._state_storage().head.close(heap.memory)
+    with pytest.raises(RuntimeError, match="overwritten"):
+        view.read(0, runtime=None)
+    assert heap.live == {}
+    # A session that is used again starts new counts from where the old ones ended.
+    _grow(session, heap, 4)
     with pytest.raises(RuntimeError, match="overwritten"):
         view.read(0, runtime=None)
 
 
-def test_a_writer_that_does_not_retire_views_is_still_caught(session):
+def test_growth_that_does_not_fit_leaves_the_old_buffers_in_use(session, heap):
     view = _write(session, _row(3, 1))
-    session.store[0] = _row(5, 1)
+    heap.room = len(heap.live) + 2
+    with pytest.raises(MemoryError):
+        _grow(session, heap, 6)
+    assert session._state_storage().head.rows == 4 and len(heap.live) == 6
+    assert view.read(0, runtime=None)[1] == 4.0
+
+
+def test_a_writer_that_bypasses_the_owner_is_still_caught(session):
+    view = _write(session, _row(3, 1))
+    data = _row(5, 1)
+    ctypes.memmove(session._state_storage().head.logits.ptr, data.ctypes.data, data.nbytes)
     with pytest.raises(RuntimeError, match="do not match"):
         view.read(0, runtime=None)
 

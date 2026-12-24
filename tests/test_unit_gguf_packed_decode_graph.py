@@ -17,7 +17,9 @@ from hipengine.runtime.qwen35_gguf_graph_lifetime import (
     graph_lifetime_of,
 )
 from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+from hipengine.runtime.qwen35_gguf_state import ResidentStateStorage
 from hipengine.runtime.qwen35_gguf_workspace import PackedSlots
+from hipengine.runtime.verify_logits import VerifiedLogits
 
 
 def _buffer(ptr: int):
@@ -346,8 +348,12 @@ def test_packed_decode_graph_replays_and_closes_registered_submission(monkeypatc
         )
         for _ in range(2)
     )
+    storage = ResidentStateStorage()
+    storage.head.logits = DeviceBuffer(0xC000, 64)
     owner = SimpleNamespace(
         runtime=runtime,
+        runner=SimpleNamespace(vocab_size=8),
+        _state_storage=lambda: storage,
         _graph_lifetime=Qwen35GGUFGraphLifetime(),
         _packed_slots=PackedSlots(),
         last_packed_execution_manifest=None,
@@ -392,7 +398,12 @@ def test_packed_decode_graph_replays_and_closes_registered_submission(monkeypatc
     graph_lifetime_of(owner).register(graph)
     monkeypatch.setattr(packed_graph, "_final_transition_layout", lambda _graph: "layout")
 
+    verified = VerifiedLogits.of_latest_write(owner, (3, 4))
     graph.replay(1)
+
+    # The replay wrote its own rows over the ones this view was made for.
+    with pytest.raises(RuntimeError, match="overwritten"):
+        verified.read(0, runtime=runtime)
 
     assert owner._packed_slots == PackedSlots(
         sessions=sessions, kv_rows=(6, 6), linear_current=True, deferred_layout="layout",
