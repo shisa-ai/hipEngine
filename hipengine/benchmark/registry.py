@@ -865,7 +865,8 @@ def import_rates_records(
             "notes": "",
         }
         if 'decode_steps' in data:
-            record['mode'] = {'packed': 'DSpark', 'muse': 'DFlash2', 'gemma': 'Assistant'}.get(key, 'MTP')
+            record['mode'] = {'packed': 'DSpark', 'muse': 'DFlash2', 'gemma': 'Assistant',
+                              'dense-dflash2': 'DFlash2'}.get(key, 'MTP')
         if entry.get('dirty') or data.get('dirty'):
             record["notes"] = "artifact recorded a dirty worktree"
         records.append(record)
