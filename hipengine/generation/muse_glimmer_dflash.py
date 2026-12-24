@@ -33,6 +33,7 @@ from hipengine.generation.registry import (
 )
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
+from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -69,6 +70,10 @@ class MuseGlimmerDFlashTextProvider:
     """DFlash owner for one Muse Glimmer target generator."""
 
     provider_name = "dflash"
+    # The cycle ends on EOS and stop ids and otherwise emits the target's argmax.
+    # A session key is accepted; reuse follows the resident session's prefix.
+    controls = ControlSupport(
+        ("ignore_eos", "eos_token_id", "stop_token_ids", SESSION_CONTROL))
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         if str(config.provider) != self.provider_name:
@@ -209,6 +214,7 @@ class MuseGlimmerDFlashTextProvider:
             "exactness_mode": "target_corrected_greedy",
             "execution_path": MUSE_GLIMMER_DFLASH_EXECUTION_PATH,
             "sampling": "greedy_only",
+            **self.controls.as_capabilities(),
         }
 
     def close(self) -> None:
@@ -223,24 +229,7 @@ class MuseGlimmerDFlashTextProvider:
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:
         if len(request.prompts) != 1:
             raise ValueError("Muse Glimmer DFlash serves one prompt per request")
-        if request.temperature > 0.0:
-            raise NotImplementedError(
-                "Muse Glimmer DFlash bring-up implements greedy (temperature=0); "
-                "sampled speculative acceptance is not implemented"
-            )
-        blockers = []
-        if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
-        if request.stop_token_sequences:
-            blockers.append("multi-token stop sequences")
-        if request.forced_tokens_pending or request.post_thinking_forced_tokens_pending:
-            blockers.append("forced-token queues")
-        if blockers:
-            raise NotImplementedError(
-                "Muse Glimmer DFlash does not implement: " + ", ".join(blockers)
-            )
+        self.controls.require(request, provider="Muse Glimmer DFlash")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")
