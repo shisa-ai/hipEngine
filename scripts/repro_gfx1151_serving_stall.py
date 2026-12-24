@@ -2,7 +2,8 @@
 """Reproduce the gfx1151 prefill stall through a running ``hipengine serve``.
 
 Sends short plain completions, one or four at a time, until one never returns.
-See docs/reference/DEBUG-GFX1151-STALL.md for the server command and results.
+See docs/reference/DEBUG-GFX1151-SERVING-STALL.md and
+DEBUG-GFX1151-STALL.md for the server command, capture, and results.
 """
 from __future__ import annotations
 

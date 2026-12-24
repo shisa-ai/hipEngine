@@ -1,0 +1,445 @@
+---
+status: current
+owns: Open gfx1151 short-prompt serving no-progress stall: reproduction, KFD/AQL evidence, and cross-machine handoff.
+---
+# Debugging the gfx1151 short-prompt serving stall
+
+**Status:** open, reproducible; one stall captured with a frozen active HQD and decoded AQL head, then later drained without a logged reset<br>
+**Last updated:** 2026-12-24<br>
+**Capture host:** Framework Desktop, Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), kernel `7.3.8-1-cachyos`, MES `0x96`<br>
+**Reproducer:** [`scripts/repro_gfx1151_serving_stall.py`](../../scripts/repro_gfx1151_serving_stall.py), commit `3ae7621d1`<br>
+**Companion 128K record:** [`DEBUG-GFX1151-STALL.md`](DEBUG-GFX1151-STALL.md)<br>
+**Upstream issues:** [ROCm/TheRock#9243](https://github.com/ROCm/TheRock/issues/9243) (gfx1151 umbrella); [ROCm/TheRock#9306](https://github.com/ROCm/TheRock/issues/9306) (closest frozen-HQD report)<br>
+**Compact artifact:** [`benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json`](../../benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json)
+
+This document is the handoff for the short-prompt serving stall seen on
+gfx1151. It records the reproduction, the exact capture, what the KFD hardware
+queue and AQL ring actually contained, what is still unknown, and what another
+machine should run to confirm or reject the same behavior. The older 128K
+prefill record is in [`DEBUG-GFX1151-STALL.md`](DEBUG-GFX1151-STALL.md); this
+document does not replace it.
+
+> **Evidence boundary:** the capture proves that a real, active 1 MiB AQL
+> queue held an unretired kernel dispatch with no reported hardware error for
+> more than two minutes. It does **not** yet distinguish a stuck shader/wave
+> from a CP/MES queue-service stall, does not prove the named kernel is faulty,
+> and does not identify the cause of the later drain.
+
+## Executive summary
+
+On 2026-12-24, the short-prompt reproducer was run against a fresh server on
+gfx1151. Seed 11 completed cleanly (940 requests, 270 s). Seed 12 stalled after
+250 requests (71 s).
+
+At the stall:
+
+- the engine thread was blocked in `device_synchronize` during a packed
+  prefill;
+- `rocm-smi` reported **100% GPU use, 2.9 GHz, 47.012 W**;
+- KFD reported zero faults, page-ins, page-outs, and evictions; `rls` said
+  `No active runlist`;
+- two KFD `hqds` snapshots more than two minutes apart were **byte-identical**;
+- the active non-empty queue was **CP Pipe 1 Queue 2**, a 1 MiB AQL queue:
+  - `ACTIVE=1`, `PQ_EMPTY=0`, `CP_HQD_ERROR=0`, `DEQUEUE_REQUEST=0`;
+  - `rptr=0xd1a0`, `wptr=0x1b91410` (dwords);
+  - **1063 unread AQL packets** modulo the 1 MiB ring;
+- a live read of the AQL ring found all slots before the head `INVALID` except
+  one still-valid packet immediately before the hardware read pointer. That
+  packet is a kernel dispatch for
+  `gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false, 3, 1, __fp16>`
+  (grid `20480x2`, workgroup `32x1`, 95 VGPR, 31 SGPR, wave32, no LDS or
+  private storage);
+- the hardware read pointer itself points at a
+  `gguf_cast_bf16_to_f16_kernel` dispatch; 1063 valid packets (1060 kernel
+  dispatches and 3 `BARRIER_AND` packets) follow;
+- the exposed MES event log was byte-identical across the stall, matching the
+  July 128K behavior;
+- more than seven hours later the same process was idle, its server answered
+  `/health`, and its queue had drained. No amdgpu reset or fault was logged.
+  The recovery time and trigger are unknown.
+
+The strongest new lead is the **named unretired head dispatch**. The next work
+is to separate a shader/wave hang in that dispatch from a CP/MES queue-service
+stall, and to test whether the queue-count and GFXOFF workarounds reported in
+TheRock#9306 affect this gfx1151 stall.
+
+## Environment at capture
+
+Record the exact values on every machine; the companion fast-reproduction
+section records another host at `7.3.0-5-cachyos`, while this capture host
+reports the following.
+
+| Field | Value |
+| --- | --- |
+| System | Framework Desktop (AMD Ryzen AI Max 300 Series) |
+| GPU | AMD Radeon 8060S Graphics, Strix Halo, `gfx1151`, PCI `0000:c2:00.0` |
+| Kernel | `7.3.8-1-cachyos` |
+| MES / MES KIQ / MEC / RLC / SMC firmware | `0x96` / `0x75` / `0x24` / `0x11530506` / `0x0a640600` |
+| HIP / compiler | HIP `7.17.26434-0000000`, clang `24.0.0git bdc35841c97f` |
+| `amdgpu` parameters | `sched_policy=0`, `uni_mes=1`, `cwsr_enable=1`, `mes_log_enable=1`, `gpu_recovery=1`, `send_sigterm=1` |
+| Model | `/models/gguf/Qwen3.8-27B-Q4_K_M.gguf`, 17,106,775,008 bytes, `gguf_q4_k_m` |
+| hipEngine | commit `3ae7621d1` (detached HEAD at capture) |
+| Environment | `HIPENGINE_HIP_ARCH=gfx1151`; `GPU_MAX_HW_QUEUES`, `HSA_*`, and `GPU_*` unset |
+
+## Reproduction
+
+### Server
+
+```bash
+export HIPENGINE_HIP_ARCH=gfx1151
+hipengine serve --model /models/gguf/Qwen3.8-27B-Q4_K_M.gguf \
+  --served-model-name pilot --host 127.0.0.1 --port 18741 \
+  --max-context-tokens 2048 --speculative-mtp-serving enabled \
+  --max-active-requests 4
+```
+
+Wait for `/ready` (or `/health`) before starting the loop.
+
+### Loop
+
+```bash
+for s in 11 12 13 14; do
+  python3 scripts/repro_gfx1151_serving_stall.py --model pilot \
+    --url http://127.0.0.1:18741 --seconds 270 --seed $s || break
+done
+```
+
+The script sends plain 2-token completions with prompts of roughly 80 tokens,
+one or four at a time. `STALL` means a request received no answer for 40 s.
+The committed script stalled after 145 requests (67 s) on the original zbook
+run; earlier versions varied between 0 and 145 s. In this capture, seed 11 was
+clean and seed 12 stalled.
+
+Observed in this capture:
+
+```text
+CLEAN 940 requests, 270 s
+STALL after 250 requests, 71 s
+```
+
+The server logged five `REQUEST_FAILED ... status=499 ... request cancelled`
+lines after the client timed out. The server process remained alive and
+ignored SIGTERM as described in the companion document; use SIGKILL when
+stopping a stalled server.
+
+### Important run hygiene
+
+- Two fresh servers stalled on their first request soon after another stall in
+  the earlier work. The GPU may stay degraded. Reset or reboot between rounds
+  before trusting a comparison.
+- Capture the first stall promptly. The stall in this capture later drained on
+  its own (or after some unknown event); do not wait hours before sampling.
+- Do not kill the process until after the first two HQD snapshots and the
+  process/queue state are saved. Capture the MES log after termination as a
+  separate, controlled sample.
+
+## Host and GPU state at stall
+
+`py-spy dump --pid 45560` showed the engine thread (`46465`) active in:
+
+```text
+device_synchronize (hipengine/core/hip.py:514)
+_read_target_block_row_tokens (hipengine/runtime/qwen35_gguf_runner.py:30320)
+_prefill_batch_native_single_slab (hipengine/runtime/qwen35_gguf_runner.py:25554)
+_prefill_batch_native_impl (hipengine/runtime/qwen35_gguf_runner.py:23937)
+prefill_batch_native (hipengine/runtime/qwen35_gguf_runner.py:23544)
+_prefill_native_row (hipengine/generation/qwen35_gguf.py:11938)
+prefill_batch (hipengine/generation/qwen35_gguf.py:11042)
+_run_prefill (hipengine/generation/engine_loop.py:3171)
+_tick_once (hipengine/generation/engine_loop.py:2870)
+tick (hipengine/generation/engine_loop.py:2753)
+poll (hipengine/generation/engine_loop.py:2743)
+poll (hipengine/generation/engine_loop.py:1209)
+_drive (hipengine/generation/engine_service.py:1092)
+```
+
+So the host was waiting on the GPU stream, not deadlocked in a Python lock.
+The kernel-side thread stacks showed the other worker threads waiting in
+futex or `kfd_wait_on_events`; the active engine thread's kernel stack was
+empty in that sample.
+
+Measured at the stall:
+
+- `rocm-smi`: sclk 2900 MHz, GPU use 100%, package power 47.012 W;
+- `/sys/class/kfd/kfd/proc/45560/counters_9254`: faults 0, page_in 0,
+  page_out 0, evicted_ms 0;
+- `/sys/kernel/debug/kfd/rls`: `Node 1, gpu_id 2426: No active runlist`;
+- filtered kernel journal: no amdgpu/KFD fault, timeout, or reset.
+
+The GPU was therefore reporting busy at high clock while making no visible
+progress on the request.
+
+## KFD HQD capture and decode
+
+### Capture commands
+
+```bash
+out=~/gfx1151-debug/serving-stall-$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$out"
+
+sudo timeout 10 cat /sys/kernel/debug/kfd/hqds >"$out/kfd-hqds.txt"
+sudo timeout 10 cat /sys/kernel/debug/kfd/mqds >"$out/kfd-mqds.txt"
+sudo timeout 10 cat /sys/kernel/debug/kfd/rls  >"$out/kfd-rls.txt"
+sudo timeout 10 cat /sys/kernel/debug/dri/0000:c2:00.0/amdgpu_mes_event_log \
+  >"$out/mes-event-log.txt"
+sudo timeout 10 cat /sys/kernel/debug/dri/0000:c2:00.0/amdgpu_fence_info \
+  >"$out/amdgpu-fence-info.txt"
+sudo timeout 10 cat /sys/kernel/debug/dri/0000:c2:00.0/amdgpu_vm_info \
+  >"$out/amdgpu-vm-info.txt"
+rocm-smi --showuse --showpower >"$out/rocm-smi.txt" 2>&1
+sudo /path/to/py-spy dump --pid "$PID" >"$out/pyspy.txt" 2>&1
+```
+
+Capture `hqds` a second time after at least 30-60 seconds and compare the
+files byte-for-byte. `hqds` reads hardware registers and may perturb the
+queue; take it once the stall is established, and treat a changed state after
+the read with suspicion.
+
+### Register map used
+
+The decode follows the mainline gfx11 HQD dump order from
+`CP_MQD_BASE_ADDR` through `CP_HQD_PQ_WPTR_HI` (56 registers) and the gfx1151
+`gc_11_5_0` CP offsets. KFD uses a four-bit AQL write-pointer shift, and the
+queue size field in `CP_HQD_PQ_CONTROL` encodes the ring size in dwords as
+`2 << QUEUE_SIZE`. AQL packets are 64 bytes (16 dwords).
+
+At the stall, three active compute queues were present:
+
+| HQD | Ring | State |
+| --- | --- | --- |
+| Inst 0, CP Pipe 0, Queue 2 | 4 KiB | active, `rptr=wptr=0x350`, `PQ_EMPTY=1`, error 0 |
+| **Inst 0, CP Pipe 1, Queue 2** | **1 MiB** | **active, non-empty, `rptr=0xd1a0`, `wptr=0x1b91410`, `PQ_EMPTY=0`, error 0, dequeue 0** |
+| Inst 0, CP Pipe 2, Queue 2 | 1 MiB | active, `rptr=wptr=0xa00`, `PQ_EMPTY=1`, error 0 |
+
+Stalled queue details:
+
+- ring base address: `0x00007f68ac200000`;
+- `CP_HQD_PQ_CONTROL=0x18084511` (queue size field 17 → 1 MiB);
+- `CP_HQD_PQ_DOORBELL_CONTROL=0xe000400a` (doorbell enabled);
+- `CP_HQD_PERSISTENT_STATE=0x40005501` (bit 31 **clear**);
+- `CP_HQD_AQL_CONTROL=1`;
+- `CP_HQD_PQ_RPTR=0xd1a0` dwords;
+- `CP_HQD_PQ_WPTR_LO=0x1b91410` dwords (WPTR is a monotonic dword counter, so
+  compare modulo the queue size: `0x1b91410 mod 0x40000 = 0x11410`);
+- gap: `(0x11410 - 0xd1a0) mod 0x40000 = 0x4270` dwords = 17,008 dwords =
+  68,032 bytes = **1063 AQL packets**.
+
+The two HQD snapshots had identical SHA-256:
+
+```text
+01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a
+```
+
+## AQL ring decode
+
+### How the ring was read
+
+The 1 MiB queue is mapped into PID 45560 at CPU/GPU virtual address
+`0x7f68ac200000` (`rw-s /dev/dri/renderD128` in `/proc/45560/maps`). The ring
+was copied through `/proc/45560/mem` and decoded as 64-byte HSA packets:
+
+- header low byte `2`: kernel dispatch;
+- header low byte `3`: `BARRIER_AND`;
+- header low byte `1`: `INVALID`.
+
+Kernel objects in the packets were mapped to names by finding the containing
+code-object ELF mapping, parsing its AMDGPU note metadata
+(`amdhsa.kernels`), locating the 64-byte kernel descriptor table (the entries
+match the metadata kernarg sizes), and matching the packet's `kernel_object`
+address to the descriptor address. This is reproducible from the saved ELF
+images and ring dump; see the evidence directory below.
+
+### What was in the ring
+
+The hardware read pointer is at slot 3354 (byte offset `0x34680` in the ring).
+All slots before slot 3353 were `INVALID`. Slot 3353 was still valid:
+
+| Field | Value |
+| --- | --- |
+| Slot | 3353 (byte offset `0x34640`) |
+| Header | `0x0b02` (kernel dispatch) |
+| Kernel object | `0x00007f6889421940` |
+| Kernel | `gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false, 3, 1, __fp16>` |
+| Symbol | `_ZN12_GLOBAL__N_142gguf_q4_t16_dense_wmma_prefill_bf16_kernelILb0ELi3ELi1EDF16_EEvPKT2_PKhPtlll` |
+| Grid | `20480 x 2 x 1` workitems |
+| Workgroup | `32 x 1 x 1` |
+| Group segment | 0 bytes |
+| Private segment | 0 bytes per workitem |
+| Kernarg segment | 48 bytes |
+| VGPR / SGPR / wave | 95 / 31 / wave32 |
+| Max flat workgroup | 32 |
+
+The packet at the read pointer (slot 3354, byte offset `0x34680`) is:
+
+| Field | Value |
+| --- | --- |
+| Kernel object | `0x00007f69bcaeb300` |
+| Kernel | `gguf_cast_bf16_to_f16_kernel` |
+| Symbol | `_Z28gguf_cast_bf16_to_f16_kernelPKtPDF16_l` |
+| Grid | `48128 x 1 x 1` |
+| Workgroup | `256 x 1 x 1` |
+
+From the read pointer through the write pointer there were **1063 valid
+packets**:
+
+- 1060 kernel dispatches;
+- 3 `BARRIER_AND` packets at indices 619, 748, and 1062 relative to the read
+  pointer, with dependency-signal handles
+  `0x00007f69be7ffa00`, `0x00007f69be7fcf80`, and `0x00007f69be7ead00`.
+
+The barrier signal values were not sampled at the stall.
+
+### Interpretation and its boundary
+
+The hardware read pointer points at the next unread slot (3354). Slot 3353 is
+the only still-valid slot behind it, which is consistent with a dispatch that
+the CP fetched but did not retire. Under that reading, the **first unretired
+dispatch is the q4_t16 dense WMMA prefill kernel**; the cast kernel at the read
+pointer is next in line. If the hardware RPTR convention differs from the HSA
+read-index convention, the cast kernel is the pending head instead. This
+distinction should be confirmed with AMD or with a wave/register capture.
+
+This is the first capture in this investigation that names the unretired
+kernel dispatch. It does not show whether the kernel's waves are still
+executing, whether a wave is stuck, or whether the CP never dispatched it.
+
+## MES event log
+
+The exposed MES event log (`amdgpu_mes_event_log`) was byte-identical in the
+two stall snapshots:
+
+```text
+da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb
+```
+
+This matches the July 128K behavior: the log does not change while the queue
+is stalled, then changes around process teardown. The log remains undecoded.
+A later snapshot after the recovery/other-process activity had hash
+`9af83f08b3f8ddf86e1d16bdadeb3266e7e0afbd456125944ef49c595b42b690`, but that
+was not a controlled post-termination capture and should not be treated as a
+teardown observation.
+
+## Recovery observation
+
+More than seven hours after the capture, PID 45560 was still alive but idle:
+
+- the engine thread was waiting on its queue rather than in
+  `device_synchronize`;
+- the server answered `/health` with 200;
+- all of PID 45560's compute queues had `rptr == wptr` and were empty;
+- no new completion was logged for PID 45560;
+- a separate process (PID 777837, a hipEngine DFlash2 server on port 8123) had
+  started about a minute earlier and was using the GPU;
+- no amdgpu reset or fault appeared in the kernel log.
+
+The recovery time and trigger are unknown. This is important for collaborators:
+do not assume the stalled queue is permanent, and do not wait to capture it.
+
+## Working hypotheses and next experiments
+
+| Hypothesis | Current evidence | Next discriminating test |
+| --- | --- | --- |
+| CP/MES queue-service stall (queue active, no waves) | HQD active/non-empty with valid packets, error 0, frozen >2 min; GPU 100%/47 W | Capture MEC pipe busy state and waves (`umr` or equivalent) during a fresh stall; test GFXOFF off and queue-count caps |
+| Stuck shader/wave in the named q4_t16 dense WMMA prefill kernel | Named unretired head dispatch; no wave state captured | Read waves/PC/SPI status at stall; test kernel variant or input/shape that avoids that dispatch; compare with layer-drain behavior |
+| Barrier/signal dependency problem | Three `BARRIER_AND` packets are queued behind the head; their signal values were not captured | Capture the dependency signal values at stall; check whether the head kernel is waiting on a signal or the queue is waiting on a barrier |
+| Multi-queue / oversubscription / cross-HQD interaction | Process had two 1 MiB queues and one 4 KiB queue; TheRock#9306 reports queue-count and GFXOFF workarounds | Run matched rounds with `GPU_MAX_HW_QUEUES=1` and `2`, and with GFXOFF disabled, resetting the GPU between rounds |
+| Firmware/kernel regression | TheRock#9306 reports firmware/version sensitivity; this host is on MES `0x96`, kernel `7.3.8-1-cachyos` | Repeat the same reproducer on zbook and the EPYC machine with exact firmware/kernel recording; compare stall rates and HQD state |
+
+Additional observations from TheRock#9306:
+
+- their stuck HQDs had `CP_HQD_PERSISTENT_STATE` bit 31 set; this capture's
+  stalled HQD had bit 31 clear;
+- no `Runlist is getting oversubscribed` line was logged during this capture;
+- their report separates a GFXOFF-related class from a barrier-signal
+  over-decrement class; neither is proven to be the gfx1151 cause.
+
+## Cross-machine collaboration plan
+
+Use the same commit (`3ae7621d1` or later `main` containing
+`scripts/repro_gfx1151_serving_stall.py`) and record every difference in
+kernel, firmware, HIP, GPU architecture, model file, and queue configuration.
+
+### ZBook
+
+1. Record `uname -r`, GPU arch, MES/MES KIQ/MEC/RLC/SMC firmware, HIP/clang
+   version, `amdgpu` parameters, `GPU_MAX_HW_QUEUES`, and the exact model file
+   size and path.
+2. Run the server and loop above with a fresh process and, if possible, a
+   fresh GPU reset. Do not reuse a server that has already stalled.
+3. At the first stall, capture the state listed below before killing the
+   process. Save the two `hqds` snapshots and the AQL ring.
+4. If the stall is rare or does not reproduce, try the matched queue-count
+   (`GPU_MAX_HW_QUEUES=1`, `2`) and GFXOFF-off arms with resets between
+   rounds, and record the stall rate per arm rather than a single run.
+5. Report whether the stalled HQD has the same `CP_HQD_PERSISTENT_STATE` bit
+   31 state, whether the head packet is the same q4_t16 dense WMMA prefill
+   kernel, and whether `CP_HQD_PQ_RPTR` is one slot ahead of the last valid
+   packet.
+
+### EPYC machine
+
+The EPYC machine may have a different GPU architecture or firmware. Record
+the architecture and whether the same kernel path and queue layout are used.
+If the architecture differs, the capture still matters as a comparison point,
+but label it separately rather than assuming the same defect.
+
+### Capture checklist
+
+For a stalled PID, save at least:
+
+- `kfd-hqds.txt` and `kfd-hqds-2.txt` (30-60 s apart, byte-compared);
+- `kfd-mqds.txt`, `kfd-rls.txt`, `/sys/class/kfd/kfd/proc/<pid>/...`;
+- `/proc/<pid>/maps`, `/proc/<pid>/status`, `/proc/<pid>/task/*/stack`;
+- `py-spy dump --pid <pid>` (or an equivalent Python stack dump);
+- the AQL ring dump from `/proc/<pid>/mem` at the stalled queue base (1 MiB);
+- the code-object ELF mappings needed to map `kernel_object` addresses;
+- `amdgpu_mes_event_log` before and after termination;
+- `rocm-smi --showuse --showpower`, `amdgpu_fence_info`, `amdgpu_vm_info`;
+- filtered `dmesg`/journal and the server log;
+- exact command line and environment.
+
+Then send the small text files, hashes, and the decoded HQD/AQL summary. Do
+not commit raw memory dumps, model weights, or full process memory.
+
+## Evidence locations
+
+- Compact artifact:
+  [`benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json`](../../benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json)
+- Local raw capture (not in git):
+  `~/gfx1151-debug/2026-12-24-serving-stall-seed12/`
+  - `kfd-hqds.txt`, `kfd-hqds-2.txt` (identical),
+    `kfd-hqds-3.txt` (later recovery/other-process observation);
+  - `kfd-mqds.txt`, `kfd-rls.txt`, `kfd_proc.txt`;
+  - `mes_event_log.txt`, `mes_event_log-2.txt`, `mes_event_log-3.txt`;
+  - `pyspy.txt`, `process_stacks.txt`, `journal.txt`;
+  - `rocm_smi.txt`, `server_tail.txt`, `server_exact.log`;
+  - `aql-queue.bin`, `elf-7f6889400000.so`, `elf-7f69bcae0000.so`;
+  - `README.md`, `SHA256SUMS`.
+
+Key hashes:
+
+```text
+kfd-hqds.txt     01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a
+kfd-hqds-2.txt   01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a
+mes_event_log.txt    da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb
+mes_event_log-2.txt  da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb
+```
+
+## Open questions for AMD and collaborators
+
+1. On gfx1151/MES `0x96`, what is the exact relationship between
+   `CP_HQD_PQ_RPTR` and the HSA read index when one packet slot behind the
+   pointer remains valid? Is the still-valid slot the in-flight dispatch?
+2. Can AMD confirm the gfx1151 HQD decode and the AQL packet at slot 3353?
+3. Why does no user-queue hangcheck, timeout, recovery, or autonomous SIGTERM
+   fire while the queue is active and non-empty with `CP_HQD_ERROR=0`?
+4. What is the safe, low-perturbation way to capture waves, MEC pipe busy
+   state, and the last retired packet on gfx1151 (`umr` or debugfs)?
+5. Is `gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false, 3, 1, __fp16>` a
+   known trigger on any gfx11 configuration, or is it only the packet that
+   happened to be at the head?
+6. Do the TheRock#9306 workarounds (`GPU_MAX_HW_QUEUES=2`, GFXOFF off) affect
+   this gfx1151 serving stall? Does the persistent-state bit 31 difference
+   separate two hang classes?
+7. What does the undecoded `amdgpu_mes_event_log` say, and why is it unchanged
+   during the stall but changed after teardown in the July capture?
