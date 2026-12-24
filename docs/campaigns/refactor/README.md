@@ -4,14 +4,14 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E is complete; the reviewer approved its [second round](#what-the-review-of-e-found). F is under way. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E and F are complete. The reviewer approved E's [second round](#what-the-review-of-e-found); F has not been reviewed yet. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
 | Campaign | Start when | First change | Done when |
 | --- | --- | --- | --- |
 | **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
-| **F. Decode grouping** | Now. Only its performance step waits for the packed-slot profile | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
+| **F. Decode grouping** | [Complete](#what-f-changed) | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
 | **G. Speculative recovery** | F's trace shows recovery is the next cost, or a recovery defect appears | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | F's trace shows slot hand-over is the next cost | Two named operations replace 15 direct checks of deferred state | A new execution path cannot forget to collect deferred writes |
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
@@ -110,7 +110,7 @@ The bounds separate healthy from broken. Verified Conv and recurrent states diff
 
 F has two parts. The ownership part needs no measurement: which rows form a group, who admits them, and what happens when one is refused, cancelled or arrives late. Steps 1 and 2 do that and keep today's groups.
 
-The performance part (step 3) needs a profile of the packed slots before a design is chosen. On Qwen3.8-27B, two groups of two took 14.2 s where one group of four took 9.9 s ([what it costs](#what-it-costs)). That gap has not been attributed. Run one group of four, two alternating pairs and the same pairs in series with matched requests. Record state imports and writebacks, graph captures and replays, queue wait, time to first token, inter-token latency, throughput and peak memory.
+The performance part (step 3) needed a profile of the packed slots before a design was chosen. On Qwen3.8-27B, two groups of two took 14.2 s where one group of four took 9.9 s ([what it costs](#what-it-costs)). The rule was fixed before the profile ran:
 
 | If the profile shows | Step 3 |
 | --- | --- |
@@ -118,7 +118,7 @@ The performance part (step 3) needs a profile of the packed slots before a desig
 | Copies and recapture dominate, and rows are not compatible | Groups are assigned to a workspace; a second one is charged against context capacity |
 | Lost batching or waiting dominates | Nothing more; keep the function from step 2 |
 
-Steps 1 and 2 are done. `plan_decode_groups` in `generation/decode_groups.py` returns the groups of a tick, in order, with a reason per row; `ResidentEngineLoop._run_decode` runs them. It replaced four functions that each split the tick after their own capability query. `test_unit_decode_groups.py` holds the table of groups.
+All three steps are done. `plan_decode_groups` in `generation/decode_groups.py` returns the groups of a tick, in order, with a reason per row; `ResidentEngineLoop._run_decode` runs them. It replaced four functions that each split the tick after their own capability query. `test_unit_decode_groups.py` holds the table of groups.
 
 Steps:
 
@@ -130,9 +130,35 @@ The scheduler still owns ready rows and slot identity; the runner still confirms
 
 Tests to start from: `test_integration_generation_batch_scheduler.py`, `test_unit_specdec2_engine_frontier.py`, `test_live_gguf_mixed_decode_groups.py`.
 
+#### What F changed
+
+| Step | Commit | Result |
+| --- | --- | --- |
+| Table of groups | `b767c9e6a` | Each case checks which rows ran, that each ran once, and what each client received |
+| One planner | `d39edf895` | Same groups and tokens as before in 12,273 random runs, except after an injected cycle failure, which now regroups only its own rows. A row is reported and prepared once, not once per attempt |
+| Width limit | `d00987289` | The limit also applies to drafting rows beside a plain row, which could lose their drafts |
+| One plain batch | `862553281` | Rows that do not draft share one batch per tick, each with a reason |
+| Verify graph | `051272ac3` | Capturing a longer graph no longer ends drafting for the request |
+| Drafter input | `bb81d71bd` | Each slot keeps its own last hidden row |
+
+The last one was found by the step 3 profile and matters most. All slots wrote their last hidden row to one address, and the drafter read it a cycle later. In a group of MTP rows all but one drafted from another row's state; beside a plain row all of them did. The target rejects bad drafts, so the text stayed right and no test failed. Qwen3.8-27B through the server, 64 tokens per request, medians of three runs before and two after:
+
+| Workload | Before | After |
+| --- | --- | --- |
+| Four MTP requests | 14.05 s | 7.95 s |
+| Two MTP and two plain | 18.20 s | 12.18 s |
+| The same pairs in series | 14.65 s | 12.34 s |
+| Four plain requests | 10.11 s | 10.05 s |
+
+**Step 3 result: nothing more.** With the drafter fixed, alternating the pairs takes 0.99 of the time of running them in series. A step costs the same either way: 212 against 209 ms for the MTP pair, 105 against 104 ms for the plain pair. So copies and recapture are not the cost; the rest of the gap to one group of four is lost batching.
+
+One option is left for a decision, not started: put the plain rows in the MTP pair's verify pass. Going from a pair to four MTP rows adds 8 target rows and 113 ms, so two plain rows should add about 30 ms where their own step takes 105 ms. That is a projection from step times, not a measurement.
+
 ### G. One recovery decision after a failed cycle
 
 `speculative_failure.py:CycleFailure` already answers whether requests may continue. Three adapters still wrap it in their own policy (`recover_cycle_failure` in the dense, mixture-of-experts and PARO MTP adapters). They differ in whether they report an unfinished undo, record a reason, or disable the row. Start by checking whether the mixture-of-experts adapter, which reports no unfinished undo, can leave one.
+
+Also decide how long a request stays off drafting. The dense adapter turns it off for the rest of the request after any recovered failure, even one raised before anything launched. `051272ac3` fixed one such case, a verify graph closed by a longer one. The text was right and the failure was in the response diagnostics, but nothing checked them, so the lost drafts went unnoticed.
 
 Steps: write a table test over failure point × adapter; move the decision, the recorded reason and row retirement to the shared module; leave undo mechanics in the adapters. Fail before submission, after a write, during undo and after partial publication. Check a surviving peer, the next random draw, the next token and service health. Tests: `test_unit_uncertain_target_commit.py`, `test_unit_mtp_sampled_concurrency.py`.
 
@@ -276,6 +302,8 @@ The 35B model accepts the MTP setting but runs no MTP cycles, so its MTP rows ar
 
 The old code gave wrong text for two groups at once, so it is no reference there. Compared with running the same groups one after the other on the fixed code, medians of three:
 
+These figures predate `bb81d71bd`, so drafts were mostly wrong in every group of two or more MTP rows; [F has newer ones](#what-f-changed).
+
 | Two groups together | 27B | 35B |
 | --- | --- | --- |
 | 2 plain + 1 MTP | 0.91 of the time | 0.79 |
@@ -303,7 +331,7 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 
 **Outcome.** No restructuring, but real lifecycle gaps. Image generation drove the whole model between the steps of resident text; it now waits for an idle engine (`d97993d0f`). That fix had two defects of its own, found in review and fixed in `0f4ed6ba5`: waiting work escaped `command_queue_size`, and an image ran after its caller had timed out. A command is now claimed once, by the driver that starts it or the caller that leaves. A second review found that a command moving to the held list briefly gave up its place in the queue; it now keeps one reservation until it runs or is dropped.
 
-Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. F's performance step starts with a profile of it.
+Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. F's profile found the switch itself nearly free; what remains is lost batching.
 
 ## Starting and closing a campaign
 
