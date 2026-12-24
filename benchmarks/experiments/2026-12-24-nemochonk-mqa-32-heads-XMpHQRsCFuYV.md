@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Sparse MQA prefill | Run the 16-head matrix-unit attention once per group of 16 heads | 32 heads, 4096 tokens, top-k 2048: 189.0 -> 20.1 ms per layer | pass (attention parity test at 16 and 32 heads) | kept | `hipengine/kernels/hip_gfx1151/nemochonk.hip`
