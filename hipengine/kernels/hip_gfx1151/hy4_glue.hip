@@ -498,18 +498,23 @@ __global__ void hy4_history_scores(const float4* query, const float* weights, co
     const float dot = warp_sum(q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w);
     score += fmaxf(dot, 0.f) * weights[t * 16 + h];
   }
-  if (!lane) scores[t * groups + g] = score;
+  if (!lane) scores[(int64_t)t * groups + g] = score;
 }
 
 // Descending score, ascending original position for ties. Padding sorts last.
-template<int N>
+// Histories beyond one sort run in two passes: each part of 4,096 groups keeps
+// its best 511 in the row's own output, then a merge sorts those candidates.
+constexpr int kHy4Context = 131072, kHy4Kept = 511, kHy4Part = 4096;
+template<int N, bool Merge = false>
 __global__ void hy4_history_sort(const float* scores, int* active, int pos, int groups) {
   __shared__ float value[N];
   __shared__ int index[N];
-  const int t = blockIdx.x, complete = (pos + t) / 4;
+  const int t = blockIdx.x, complete = (pos + t) / 4, part = blockIdx.y;
+  const int candidates = Merge ? (groups + kHy4Part - 1) / kHy4Part * kHy4Kept : 0;
   for (int i = threadIdx.x; i < N; i += blockDim.x) {
-    value[i] = i < complete ? scores[t * groups + i] : -INFINITY;
-    index[i] = i;
+    const int g = !Merge ? part * kHy4Part + i : i < candidates ? active[(int64_t)t * groups + i] : 0x7fffffff;
+    value[i] = g < complete ? scores[(int64_t)t * groups + g] : -INFINITY;
+    index[i] = g;
   }
   __syncthreads();
   for (int size = 2; size <= N; size *= 2) {
@@ -525,12 +530,13 @@ __global__ void hy4_history_sort(const float* scores, int* active, int pos, int 
       __syncthreads();
     }
   }
-  for (int i = threadIdx.x; i < 511; i += blockDim.x) active[t * groups + i] = index[i];
+  int* target = active + (int64_t)t * groups + part * kHy4Kept;
+  for (int i = threadIdx.x; i < kHy4Kept; i += blockDim.x) target[i] = index[i];
 }
 
 extern "C" int hipengine_hy4_history(const float4* query, const float* weights, const float4* pools,
                                      float* scores, int* active, int pos, int count, hipStream_t stream) {
-  if (pos < 0 || count < 1 || count > 16384 || pos > 16384 - count || pos + count <= 2048)
+  if (pos < 0 || count < 1 || count > 16384 || pos > kHy4Context - count || pos + count <= 2048)
     return hipErrorInvalidValue;
   const int groups = (pos + count - 1) / 4;
   hy4_history_scores<<<dim3((groups + 7) / 8, count), 256, 0, stream>>>(query, weights, pools, scores, pos, groups);
@@ -539,31 +545,41 @@ extern "C" int hipengine_hy4_history(const float4* query, const float* weights, 
   if (groups <= 512) hy4_history_sort<512><<<count, 256, 0, stream>>>(scores, active, pos, groups);
   else if (groups <= 1024) hy4_history_sort<1024><<<count, 256, 0, stream>>>(scores, active, pos, groups);
   else if (groups <= 2048) hy4_history_sort<2048><<<count, 256, 0, stream>>>(scores, active, pos, groups);
-  else hy4_history_sort<4096><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  else if (groups <= kHy4Part) hy4_history_sort<kHy4Part><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  else {
+    const int parts = (groups + kHy4Part - 1) / kHy4Part;
+    hy4_history_sort<kHy4Part><<<dim3(count, parts), 256, 0, stream>>>(scores, active, pos, groups);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    hy4_history_sort<kHy4Part, true><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  }
   return hipGetLastError();
 }
 
-__global__ void hy4_mask_history(float* scores, const int* active, int pos, int count) {
-  __shared__ unsigned char keep[4096];
+__global__ void hy4_mask_history(float* scores, const int* active, int pos, int count, int stride) {
+  __shared__ unsigned keep[kHy4Context / 4 / 32];
   const int t = blockIdx.x % count, seq = pos + count, complete = (pos + t) / 4;
   const int tid = threadIdx.x;
   if (complete >= 512) {
-    for (int g = tid; g < complete; g += blockDim.x) keep[g] = 0;
+    for (int w = tid; w <= complete / 32; w += blockDim.x) keep[w] = 0;
     __syncthreads();
-    for (int i = tid; i < 511; i += blockDim.x) keep[active[t * ((seq - 1) / 4) + i]] = 1;
+    for (int i = tid; i < kHy4Kept; i += blockDim.x) {
+      const int g = active[(int64_t)t * stride + i];
+      atomicOr(keep + g / 32, 1u << (g % 32));
+    }
     __syncthreads();
   }
   for (int s = tid; s < seq; s += blockDim.x) {
-    if (s > pos + t || (complete >= 512 && s / 4 < complete && !keep[s / 4]))
+    if (s > pos + t || (complete >= 512 && s / 4 < complete && !(keep[s / 128] >> (s / 4 % 32) & 1)))
       scores[(int64_t)blockIdx.x * seq + s] = -INFINITY;
   }
 }
 
 extern "C" int hipengine_hy4_mask_history(float* scores, const int* active, int pos, int count, int heads,
-                                          hipStream_t stream) {
-  if (pos < 0 || count < 1 || count > 16384 || pos > 16384 - count || heads <= 0 || heads > 65535)
+                                          int stride, hipStream_t stream) {
+  if (pos < 0 || count < 1 || count > 16384 || pos > kHy4Context - count || heads <= 0 || heads > 65535 || stride < 0)
     return hipErrorInvalidValue;
-  hy4_mask_history<<<heads * count, 256, 0, stream>>>(scores, active, pos, count);
+  hy4_mask_history<<<heads * count, 256, 0, stream>>>(scores, active, pos, count, stride);
   return hipGetLastError();
 }
 
@@ -576,7 +592,7 @@ __global__ void hy4_gather_history(const float4* keys, const int* active, float4
 
 extern "C" int hipengine_hy4_gather_history(const float4* keys, const int* active, float4* compact, int pos,
                                             hipStream_t stream) {
-  if (pos < 2048 || pos >= 16384) return hipErrorInvalidValue;
+  if (pos < 2048 || pos >= kHy4Context) return hipErrorInvalidValue;
   hy4_gather_history<<<2045 + (pos & 3), 128, 0, stream>>>(keys, active, compact, pos);
   return hipGetLastError();
 }
@@ -640,10 +656,104 @@ extern "C" __global__ void hy4_embed_q8_0_f32(const unsigned char* __restrict__ 
   }
 }
 
+// x[t, h, :] = table[token[t]] for a BF16 table.
+extern "C" __global__ void hy4_embed_bf16_f32(const unsigned short* __restrict__ table, const int* __restrict__ tokens,
+                                              float* __restrict__ x, int hc, int hidden) {
+  const int t = blockIdx.x;
+  const unsigned short* row = table + (int64_t)tokens[t] * hidden;
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float value = __uint_as_float((unsigned)row[i] << 16);
+    for (int h = 0; h < hc; ++h) x[(t * (int64_t)hc + h) * hidden + i] = value;
+  }
+}
+
 extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float* __restrict__ b,
                                        float* __restrict__ out, int64_t count) {
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) out[i] = a[i] + b[i];
+}
+
+struct Hy4Eight { float4 lo, hi; };
+__device__ __forceinline__ Hy4Eight hy4_eight(const uint4* w, int64_t at) {  // BF16
+  const uint4 v = w[at];
+  const auto even = [](unsigned u) { return __uint_as_float(u << 16); };
+  const auto odd = [](unsigned u) { return __uint_as_float(u & 0xFFFF0000u); };
+  return {{even(v.x), odd(v.x), even(v.y), odd(v.y)}, {even(v.z), odd(v.z), even(v.w), odd(v.w)}};
+}
+__device__ __forceinline__ Hy4Eight hy4_eight(const float4* w, int64_t at) { return {w[2 * at], w[2 * at + 1]}; }
+
+// out[r, c] = sum_i w[c, i] * x[r, i] for a BF16 or FP32 matrix and R rows that share
+// every weight read. One wave serves C outputs, 256 inputs at a time;
+// narrow matrices use fewer outputs per wave to fill the device.
+template <int R, int C, typename W>
+__global__ void hy4_shared_rows(const float4* __restrict__ x, const W* __restrict__ w, float* __restrict__ out,
+                                int n, int k) {
+  const int lane = threadIdx.x & 31, col = (blockIdx.x * 4 + threadIdx.x / 32) * C;
+  if (col >= n) return;
+  float sum[C][R] = {};
+  for (int b = 0; b < k / 256; ++b) {
+    const int at = b * 32 + lane;
+    float4 lo[R], hi[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      lo[r] = x[r * (k / 4) + 2 * at];
+      hi[r] = x[r * (k / 4) + 2 * at + 1];
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const Hy4Eight v = hy4_eight(w, (int64_t)(col + c) * (k / 8) + at);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        float s = sum[c][r];
+        s = fmaf(v.lo.x, lo[r].x, s);
+        s = fmaf(v.lo.y, lo[r].y, s);
+        s = fmaf(v.lo.z, lo[r].z, s);
+        s = fmaf(v.lo.w, lo[r].w, s);
+        s = fmaf(v.hi.x, hi[r].x, s);
+        s = fmaf(v.hi.y, hi[r].y, s);
+        s = fmaf(v.hi.z, hi[r].z, s);
+        sum[c][r] = fmaf(v.hi.w, hi[r].w, s);
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float total = warp_sum(sum[c][r]);
+      if (!lane) out[(int64_t)r * n + col + c] = total;
+    }
+  }
+}
+
+// x += w * y elementwise.
+extern "C" __global__ void hy4_muladd_f32(float* __restrict__ x, const float* __restrict__ w,
+                                          const float* __restrict__ y, int64_t count) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) x[i] = x[i] + w[i] * y[i];
+}
+
+// Best (logits + scale * delta) of each vocabulary tile, then of all tiles. The
+// lowest index wins a tie, as in np.argmax.
+constexpr int kArgTile = 2048;
+__device__ __forceinline__ void hy4_better(float& v, int& i, float w, int j) {
+  if (w > v || (w == v && j < i)) { v = w; i = j; }
+}
+__global__ void hy4_argmax_tiles(const float* __restrict__ logits, const float* __restrict__ delta, float scale,
+                                 float2* __restrict__ best, int vocab) {
+  float v = -INFINITY;
+  int at = 0x7fffffff;
+  for (int i = blockIdx.x * kArgTile + threadIdx.x; i < min(vocab, (int)(blockIdx.x + 1) * kArgTile); i += blockDim.x)
+    hy4_better(v, at, logits[i] + scale * delta[i], i);
+  for (int m = 16; m; m >>= 1) hy4_better(v, at, __shfl_xor(v, m, 32), __shfl_xor(at, m, 32));
+  if (!(threadIdx.x & 31)) best[blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32] = {v, __uint_as_float(at)};
+}
+__global__ void hy4_argmax_merge(const float2* __restrict__ best, int* __restrict__ token, int count) {
+  float v = -INFINITY;
+  int at = 0x7fffffff;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) hy4_better(v, at, best[i].x, (int)__float_as_uint(best[i].y));
+  for (int m = 16; m; m >>= 1) hy4_better(v, at, __shfl_xor(v, m, 32), __shfl_xor(at, m, 32));
+  if (!threadIdx.x) *token = at;
 }
 
 // Copy `rows` rows of `width` floats between row strides (compacts a strided slice).
@@ -796,6 +906,45 @@ extern "C" int hipengine_hy4_embed_q8_0_f32(const unsigned char* table, const in
                                             int hc, int hidden, hipStream_t stream) {
   if (count <= 0 || hc <= 0 || hidden <= 0 || hidden % 32) return static_cast<int>(hipErrorInvalidValue);
   HY4_LAUNCH_1D(hy4_embed_q8_0_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
+}
+
+extern "C" int hipengine_hy4_bf16_rows_f32(const float* x, const uint16_t* w, float* out, int rows, int n, int k,
+                                           hipStream_t stream) {
+  if (!x || !w || !out || rows < 1 || rows > 8 || n <= 0 || n % 8 || k <= 0 || k % 256)
+    return static_cast<int>(hipErrorInvalidValue);
+  const float4* in = reinterpret_cast<const float4*>(x);
+  const uint4* weights = reinterpret_cast<const uint4*>(w);
+  switch (rows) {
+#define HY4_ROWS(R) \
+  case R: hy4_shared_rows<R, 8><<<(n + 31) / 32, 128, 0, stream>>>(in, weights, out, n, k); break;
+    HY4_ROWS(1) HY4_ROWS(2) HY4_ROWS(3) HY4_ROWS(4) HY4_ROWS(5) HY4_ROWS(6) HY4_ROWS(7) HY4_ROWS(8)
+#undef HY4_ROWS
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_hy4_muladd_f32(float* x, const float* w, const float* y, int64_t count, hipStream_t stream) {
+  if (count <= 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_muladd_f32, (count + HY4_BLOCK - 1) / HY4_BLOCK, HY4_BLOCK, x, w, y, count);
+}
+
+// scratch holds two floats per 64 vocabulary entries.
+extern "C" int hipengine_hy4_argmax_sum_f32(const float* logits, const float* delta, float scale, float* scratch,
+                                            int* token, int vocab, hipStream_t stream) {
+  if (!logits || !delta || !scratch || !token || vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
+  const int tiles = (vocab + kArgTile - 1) / kArgTile;
+  float2* best = reinterpret_cast<float2*>(scratch);
+  hy4_argmax_tiles<<<tiles, 256, 0, stream>>>(logits, delta, scale, best, vocab);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  hy4_argmax_merge<<<1, 32, 0, stream>>>(best, token, tiles * 8);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_hy4_embed_bf16_f32(const unsigned short* table, const int* tokens, float* x, int count,
+                                            int hc, int hidden, hipStream_t stream) {
+  if (count <= 0 || hc <= 0 || hidden <= 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_embed_bf16_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
 }
 
 extern "C" int hipengine_hy4_add_f32(const float* a, const float* b, float* out, int64_t count,
@@ -1213,6 +1362,17 @@ extern "C" int hipengine_hy4_f32_gemv_f32(const float* x, const float* w, float*
                                           hipStream_t stream) {
   if (rows <= 0 || rows > HY4_ROWS_MAX || k <= 0 || n <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows > 1 && rows <= 8 && k % 256 == 0 && n % 8 == 0) {
+    const float4* in = reinterpret_cast<const float4*>(x);
+    const float4* weights = reinterpret_cast<const float4*>(w);
+    switch (rows) {
+#define HY4_ROWS(R) \
+  case R: hy4_shared_rows<R, 2><<<(n + 7) / 8, 128, 0, stream>>>(in, weights, out, n, k); break;
+      HY4_ROWS(2) HY4_ROWS(3) HY4_ROWS(4) HY4_ROWS(5) HY4_ROWS(6) HY4_ROWS(7) HY4_ROWS(8)
+#undef HY4_ROWS
+    }
+    return static_cast<int>(hipGetLastError());
   }
   if (k % 4 == 0 && rows * k <= HY4_ROWS_MAX * HY4_GEMV_TILE) {
     HY4_LAUNCH_1D(hy4_f32_gemv_kernel<true>, (n + 7) / 8, HY4_BLOCK, x, w, out, rows, k, n);

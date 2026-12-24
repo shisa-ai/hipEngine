@@ -88,6 +88,7 @@ from hipengine.quant.gguf_t16 import (
     unpack_gguf_q6_k_tile16,
     unpack_gguf_q8_0_tile16,
 )
+from hipengine.quant.int4_g128 import INT4_G128, Int4G128Quant
 from hipengine.quant.maple_ternary import MAPLE_TERNARY2, MapleTernary2Quant
 from hipengine.quant.w4_paro import W4_PARO, W4ParoQuant
 from hipengine.quant.w8a16 import (
@@ -108,6 +109,8 @@ from hipengine.quant.registry import (
 )
 
 __all__ = [
+    "INT4_G128",
+    "Int4G128Quant",
     "BF16",
     "BF16Quant",
     "DuplicateQuantError",

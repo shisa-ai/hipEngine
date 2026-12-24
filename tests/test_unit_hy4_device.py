@@ -115,7 +115,9 @@ def test_sparse_device_capacity_tracks_supported_geometry():
 
     cfg = SimpleNamespace(context=65536, index_top_k=2048, pool=4, index_heads=16, index_key=128,
                           kv_rank=512, rope=64, indexed=(True, False), sliding=(False, True), window=512)
-    assert sparse_limit(cfg) == 16384
+    assert sparse_limit(cfg) == 65536
+    cfg.context = 1 << 20
+    assert sparse_limit(cfg) == 131072
     cfg.context = 8704
     assert sparse_limit(cfg) == 8704
     cfg.pool = 2

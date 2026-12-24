@@ -367,6 +367,24 @@ def test_embedding_gather_matches_dequantize():
     _release(runtime, raw_ptr, ids_ptr, x_ptr)
 
 
+def test_bf16_embedding_gather_is_exact():
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_embed_bf16
+
+    runtime = get_hip_runtime()
+    vocab, hidden, hc = 19, 200, 4  # Hidden is neither a power of two nor a workgroup multiple.
+    table = _rng().standard_normal((vocab, hidden)).astype("<f4").view("<u4") >> 16
+    token_ids = np.array([3, 0, 18, 7, 3], dtype=np.int32)
+    x = np.full((len(token_ids), hc, hidden), np.nan, np.float32)
+    raw_ptr, _ = _upload(table.astype("<u2"), runtime)
+    ids_ptr, _ = _upload(token_ids, runtime)
+    x_ptr, _ = _upload(x, runtime)
+    hy4_embed_bf16(raw_ptr, ids_ptr, x_ptr, len(token_ids), hc, hidden, runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    np.testing.assert_array_equal(actual.view("u4"), np.repeat((table << 16)[token_ids][:, None], hc, axis=1))
+    _release(runtime, raw_ptr, ids_ptr, x_ptr)
+
+
 # -------------------------------------------------------------- softmax
 
 def _softmax_reference(scores, sinks, positions, window, rows, scale):
@@ -471,20 +489,67 @@ def test_hy4_half_scores(tokens, product):
             ptrs.append(_upload(array, runtime)[0])
         q, k, out, scratch = ptrs
         rectangles = list(_score_rectangles(tokens, seq, 0, 0))
-        getattr(hy4_value, product)(get_rocblas(), q, k, out, tokens, heads, dim, seq, rectangles, scratch, runtime)
+        getattr(hy4_value, product)(get_rocblas(), q, k, out, tokens, heads, dim, seq, rectangles, scratch, runtime,
+                                    view=(0, 0, 0))
         got = _download(out, scores.shape, np.float32, runtime)
         ref = query.astype(np.float64).transpose(1, 0, 2) @ keys.astype(np.float64).T
-        for start, count, prefix in rectangles:
-            rest = np.s_[:, start:start + count, prefix:]
-            assert np.isnan(got[rest]).all()
-            got[rest] = ref[rest] = 0
-        assert np.isfinite(got).all()
+        # Future keys may be skipped, never the causal ones.
+        future = np.broadcast_to(np.arange(seq) > np.arange(tokens)[:, None], got.shape)
+        assert np.isfinite(got[~future]).all()
+        got[future] = ref[future] = 0
         delta = got - ref
         rel = np.linalg.norm(delta) / np.linalg.norm(ref)
         print(tokens, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
         assert rel <= 2e-3
     finally:
         _release(runtime, *ptrs)
+
+
+@pytest.mark.parametrize('tokens,pos0,window,ring', [
+    (512, 0, 512, 1023), (512, 512, 512, 1023), (512, 513, 512, 1023), (512, 4096, 512, 1023),
+    (300, 1000, 512, 1023), (129, 895, 512, 1023), (128, 777, 100, 640), (512, 1536, 512, 1024),
+    (100, 924, 512, 1023), (8, 1020, 512, 1023), (2, 5000, 512, 519), (512, 0, 0, 0), (512, 1536, 0, 0),
+    (200, 77, 0, 0),
+])
+def test_hidden_tiles_never_reach_the_result(tokens, pos0, window, ring):
+    """Score, softmax and value kernels against float64 with every unwritten score poisoned."""
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.rocblas import get_rocblas
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, value_scratch_bytes, wmma_scores
+    from hipengine.runtime.hy4_attention import strided_attention
+
+    rt, rng = get_hip_runtime(), _rng()
+    heads, dim, rank = 3, 576, 512
+    end = pos0 + tokens
+    seq = min(end, ring) if ring else end
+    query = rng.standard_normal((tokens, heads, dim), dtype=np.float32)
+    keys = rng.standard_normal((seq, dim), dtype=np.float32)
+    sinks = rng.standard_normal(heads).astype(np.float32)
+    scale = float(np.float32(1 / np.sqrt(dim)))
+    slots = np.arange(seq)
+    where = end - 1 - (end - 1 - slots) % ring if ring and end > ring else slots
+    target = np.arange(pos0, end)[:, None]
+    seen = (where <= target) & ((target - where < window) if window else True)
+    ref = query.astype(np.float64).transpose(1, 0, 2) @ keys.astype(np.float64).T * scale
+    ref = np.where(seen, ref, -np.inf)
+    top = np.maximum(ref.max(axis=-1, keepdims=True), sinks[:, None, None])
+    prob = np.exp(ref - top)
+    prob /= prob.sum(axis=-1, keepdims=True) + np.exp(sinks[:, None, None] - top)
+    ref = (prob @ keys[:, :rank].astype(np.float64)).transpose(1, 0, 2)
+    ptrs = []
+    try:
+        for array in (query, keys, np.full((heads, tokens, seq), np.nan, np.float32), sinks,
+                      np.full((tokens, heads, rank), np.nan, np.float32)):
+            ptrs.append(_upload(array, rt)[0])
+        ptrs.append(rt.malloc(max(value_scratch_bytes(tokens, heads, rank, seq), 2 * dim * (tokens * heads + seq))))
+        q, k, s, sink, v, scratch = ptrs
+        strided_attention(get_rocblas(), q, k, s, v, sink, tokens, heads, dim, rank, seq, pos0, window, ring, scale,
+                          runtime=rt, value_product=half_values, score_product=wmma_scores, score_scratch=scratch)
+        got = _download(v, ref.shape, np.float32, rt)
+        assert np.isfinite(got).all()
+        assert np.linalg.norm(got - ref) <= 2e-3 * np.linalg.norm(ref)
+    finally:
+        _release(rt, *ptrs)
 
 
 @pytest.mark.parametrize("tokens,pos0,ring", [(9, 141, 0), (128, 0, 128), (193, 11, 0), (129, 150, 256)])
@@ -679,7 +744,8 @@ def test_sparse_history_score_precision(count):
         _release(rt, *ptrs)
 
 
-@pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1)])
+@pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1), (16385, 1), (16390, 7),
+                                       (40001, 3), (131071, 1)])
 def test_sparse_history_selection(pos, count):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.cpu_reference.hy4 import selected_positions

@@ -79,6 +79,21 @@ def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, pair=None, stream=0, l
     (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, n, k, second, other, m, stream))
 
 
+def hy4_decode_panel_q8_rows(x, packed, scratch, out, rows, n, k, *, pair=None, stream=0, library=None, runtime=None):
+    """``hy4_decode_panel_q8`` for 2 to 8 rows that share every weight read; 20 scratch bytes per 16 inputs."""
+    second, other, m = (None, None, 0) if pair is None else pair
+    args = (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 3 + (ctypes.c_void_p,) * 2 + (ctypes.c_int, ctypes.c_void_p)
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_panel_q8_rows', args, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, rows, n, k, second, other, m, stream))
+
+
+def hy4_decode_heads_q8_rows(x, packed, scratch, out, rows, heads, k, n, *, stream=0, library=None, runtime=None):
+    """Per-head projection of [rows, heads, k] by head panels [heads, n, k], for up to 8 rows."""
+    args = (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_heads_q8_rows', args, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, rows, heads, n, k, stream))
+
+
 def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None):
     """Pack one resident Q8 matrix; complete panels occupy exactly the raw byte count."""
     fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_pack_dense_panel', _PACK_ARGS, ctypes.c_int)

@@ -38,7 +38,9 @@ def test_device_session_matches_host_session_and_public_route(monkeypatch):
     from hipengine.runtime.hy4_runner import Hy4Session
     from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS
 
-    llm = LLM(MODEL, backend='hip_gfx1151', max_sequence_length=320, max_active_requests=1)
+    # Production uses FP16 attention and int8 activations; only strict mirrors the FP32 host path.
+    llm = LLM(MODEL, backend='hip_gfx1151', max_sequence_length=320, max_active_requests=1,
+              execution_profile='strict')
     try:
         llm.prepare()
         generator = llm._get_text_generator()

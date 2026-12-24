@@ -1,0 +1,102 @@
+"""Hy4.1 vision kernels and encoder against float64."""
+from __future__ import annotations
+
+from contextlib import closing
+
+import numpy as np
+import pytest
+
+from hipengine.kernels.cpu_reference import hy4_vision as reference
+from hipengine.loading.hy4_vision import Hy4Vision, Hy4VisionConfig, preprocess_image
+from tests._rocm_guard import hip_runtime_available
+from tests.test_gpu_hy4_expert_i8 import _alloc, _download, _upload
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+GUARD = np.float32(-97013.5)
+
+
+class Device:
+    def __enter__(self):
+        from hipengine.core.hip import get_hip_runtime
+
+        self.rt, self.owned = get_hip_runtime(), []
+        return self
+
+    def __exit__(self, *_):
+        from hipengine.core.memory import free
+
+        for a in reversed(self.owned):
+            free(a, runtime=self.rt)
+
+    def up(self, a):
+        return _upload(np.ascontiguousarray(a), self.rt, self.owned)
+
+    def alloc(self, count, dtype=np.float32):
+        return _alloc((count,), dtype, self.rt, self.owned)
+
+    def guarded(self, rows, n):
+        return self.up(np.full((rows + 1, n), GUARD, np.float32))
+
+    def read(self, p, rows, n):
+        self.rt.stream_synchronize(0)
+        y = _download(p, (rows + 1, n), np.float32, self.rt)
+        assert (y[rows] == GUARD).all()
+        return y[:rows]
+
+
+def rel_l2(y, ref):
+    assert np.isfinite(y).all()
+    return np.linalg.norm(y - ref) / np.linalg.norm(ref)
+
+
+@pytest.mark.parametrize("rows,width,out,gelu", [(1, 16, 3, False), (129, 1152, 4304, True), (500, 4304, 1152, False),
+                                                 (7, 4608, 3072, True), (4096, 1152, 1152, False)])
+def test_linear(rows, width, out, gelu):
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
+
+    rng = np.random.default_rng(rows)
+    x, bias = rng.standard_normal((rows, width), "f4"), rng.standard_normal(out, "f4")
+    w = rng.standard_normal((out, width), "f4") / np.float32(width ** .5)
+    with Device() as d:
+        packed, y = d.alloc(out * width, np.float16), d.guarded(rows, out)
+        k.vision_pack(d.up(w), packed, out, width, runtime=d.rt)
+        k.vision_linear(d.up(x), packed, d.up(bias), y, d.alloc(rows * width, np.float16), rows, width, out, gelu=gelu,
+                        runtime=d.rt)
+        got = d.read(y, rows, out)
+    ref = x.astype("f8") @ w.astype("f8").T + bias
+    assert rel_l2(got, reference.gelu(ref) if gelu else ref) < 1e-3
+
+
+@pytest.mark.parametrize("tokens,gain", [(1, 1), (7, 1), (15, 1), (33, 4), (127, 1), (128, 1), (129, 4), (4096, 1), (1100, 2), (1100, 8)])
+def test_attention(tokens, gain):
+    """``gain`` sharpens the softmax."""
+    from hipengine.kernels.hip_gfx1151.vision import hy4_vision as k
+
+    rng = np.random.default_rng(tokens)
+    q, key, v = (rng.standard_normal((tokens, 16 * 72), "f4") for _ in range(3))
+    q *= np.float32(gain)
+    if tokens > 1000:  # Peaks far above anything in the key blocks the first sweep samples.
+        key[[40, 700]] = q[[5, 900]] * 3
+    with Device() as d:
+        out = d.guarded(tokens, 16 * 72)
+        k.vision_attention(d.up(q), d.up(key), d.up(v), out, d.alloc(k.attention_scratch_bytes(tokens, 16), np.uint8),
+                           tokens, 16, 72, runtime=d.rt)
+        got = d.read(out, tokens, 16 * 72)
+    assert rel_l2(got, reference.attention(*(a.astype("f8") for a in (q, key, v)), 16)) < 2e-3
+
+
+def test_encoder_matches_the_reference():
+    c = Hy4VisionConfig(3, 144, 208, 2, 16, 2, 32, 96, 1e-5, 60)
+    rng = np.random.default_rng(0)
+    weights = {name: rng.standard_normal(shape).astype("f4") * np.float32(np.prod(shape[1:]) ** -.5 if shape[1:] else .5)
+               for name, shape in c.shapes().items()}
+    from hipengine.runtime.hy4_vision import Hy4VisionRunner
+
+    tower = Hy4Vision(c, weights.__getitem__)
+    with closing(Hy4VisionRunner(tower, "hip_gfx1151")) as runner:
+        for shape in ((32, 32), (500, 730), (1100, 940)):
+            image = preprocess_image(rng.integers(0, 256, (*shape, 3), dtype=np.uint8), c)
+            got = runner.encode(image)
+            assert got.shape == (image.rows(c.merge), c.out_hidden)
+            assert rel_l2(got, reference.forward(tower, image, dtype=np.float64)) < 2e-3
+            np.testing.assert_array_equal(got, runner.encode(image))

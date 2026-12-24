@@ -33,6 +33,7 @@ class EngramLayout:
     multipliers: np.ndarray
     bucket_sizes: np.ndarray
     bucket_offsets: np.ndarray
+    masked_tokens: tuple[int, ...] = ()  # Own no n-gram, but still hash as history.
 
     @property
     def columns(self) -> int:
@@ -119,6 +120,8 @@ class EngramLayout:
             decoded.append(compressed)
         previous, current = decoded
         valid = current >= 0
+        if self.masked_tokens:
+            valid &= ~np.isin(np.asarray(tokens), self.masked_tokens)
         window = np.concatenate((np.full(self.ngram_size - 1 - len(previous), -1), previous, current))
         window = np.where(window >= 0, window, self.pad_id).astype(np.uint64)
         mult = self.multipliers[module]

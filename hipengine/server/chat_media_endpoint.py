@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from hipengine import SamplingParams
 from hipengine.generation import GenerationOutput
 from hipengine.server.chat_output import _ParsedChatOutput
-from hipengine.server.chat_prompt import _render_chat_prompt_for_request
+from hipengine.server.chat_prompt import _reasoning_initially_open_for_prompt, _render_chat_prompt_for_request
 from hipengine.server.config import ServerConfig, _model_chat_protocol_target
 from hipengine.server.continuations import _session_cache_action
 from hipengine.server.errors import OpenAIHTTPError
@@ -263,11 +263,11 @@ class ChatMediaEndpoint:
         text, finish_reason, matched_stop = _apply_stop(detail.text, request.stop)
         server_stop = text != detail.text
         finish_reason = _finish_reason_for_output(detail, finish_reason, server_stop=server_stop)
-        # The multimodal renderer ends its prompt with a bare assistant turn and
-        # does not pre-fill the thinking marker, so the model emits `<think`
-        # itself. The splitter must therefore start in content state and open
-        # reasoning when it sees that marker.
-        parsed = _ParsedChatOutput(text=text, tool_calls=(), reasoning_initially_open=False)
+        # Most multimodal renderers end with a bare assistant turn and the model
+        # emits its thinking marker itself. Others, like Hy4.1, open the block
+        # in the prompt, so the output starts inside it.
+        initially_open = _reasoning_initially_open_for_prompt(engine, prompt)
+        parsed = _ParsedChatOutput(text=text, tool_calls=(), reasoning_initially_open=initially_open)
         parser = getattr(_model_chat_protocol_target(engine), "chat_tool_parser", None)
         if getattr(parser, "buffer_chat_stream", False):
             parsed = _parse_chat_tool_calls_for_engine(engine, text, tools=None)

@@ -169,10 +169,13 @@ def hy4_sparse_history(query, weights, pools, scores, active, pos, count, *, run
             (query, weights, pools, scores, active, pos, count), runtime)
 
 
-def hy4_sparse_mask(scores, active, pos, count, heads, *, runtime=None):
-    """Exclude unselected and future positions before prefill sink softmax."""
-    _launch(_fn(None, 'hipengine_hy4_mask_history', (_V,) * 2 + (_I,) * 3),
-            (scores, active, pos, count, heads), runtime)
+def hy4_sparse_mask(scores, active, pos, count, heads, *, stride=None, runtime=None):
+    """Exclude unselected and future positions before prefill sink softmax.
+
+    ``stride`` is the row pitch of ``active`` when these rows are part of a longer selection.
+    """
+    _launch(_fn(None, 'hipengine_hy4_mask_history', (_V,) * 2 + (_I,) * 4),
+            (scores, active, pos, count, heads, (pos + count - 1) // 4 if stride is None else stride), runtime)
 
 
 def hy4_sparse_gather(keys, active, compact, pos, *, runtime=None):
@@ -193,9 +196,31 @@ def hy4_embed_q8_0(table, tokens, x, count, hc, hidden, *, stream=0, library=Non
             (table, tokens, x, count, hc, hidden), runtime)
 
 
+def hy4_embed_bf16(table, tokens, x, count, hc, hidden, *, stream=0, library=None, runtime=None):
+    """x[t, h] = table[tokens[t]] for every stream h, from a BF16 table."""
+    _launch(_fn(library, 'hipengine_hy4_embed_bf16_f32', (_V, _V, _V, _I, _I, _I)),
+            (table, tokens, x, count, hc, hidden), runtime)
+
+
 def hy4_add(a, b, out, count, *, stream=0, library=None, runtime=None):
     """out = a + b."""
     _launch(_fn(library, 'hipengine_hy4_add_f32', (_V, _V, _V, _I64)), (a, b, out, count), runtime)
+
+
+def hy4_bf16_rows(x, w, out, rows, k, n, *, stream=0, library=None, runtime=None):
+    """out[r] = w @ x[r] for a BF16 matrix [n, k] and up to 8 rows that share every weight read."""
+    _launch(_fn(library, 'hipengine_hy4_bf16_rows_f32', (_V, _V, _V, _I, _I, _I)), (x, w, out, rows, n, k), runtime)
+
+
+def hy4_muladd(x, w, y, count, *, stream=0, library=None, runtime=None):
+    """x += w * y."""
+    _launch(_fn(library, 'hipengine_hy4_muladd_f32', (_V, _V, _V, _I64)), (x, w, y, count), runtime)
+
+
+def hy4_argmax_sum(logits, delta, scale, scratch, token, vocab, *, stream=0, library=None, runtime=None):
+    """token[0] = argmax(logits + scale * delta) as int32; scratch holds vocab / 32 + 64 floats."""
+    _launch(_fn(library, 'hipengine_hy4_argmax_sum_f32', (_V, _V, _F, _V, _V, _I)),
+            (logits, delta, scale, scratch, token, vocab), runtime)
 
 
 def hy4_copy_rows(src, src_stride, dst, dst_stride, rows, width, *, stream=0, library=None, runtime=None):

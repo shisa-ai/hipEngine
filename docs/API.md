@@ -628,7 +628,10 @@ for prompt attention, with FP16 inputs and FP32 accumulation. `strict` uses
 FP32 products. Both store the latent cache in FP32. Engram offload does not
 offload the expert weights. Greedy output is not necessarily identical to
 llama.cpp: the two runtimes use different projection arithmetic. The
-implementation does not include speculative drafting or vision.
+GGUF route does not include speculative drafting or vision.
+
+[Hy4.1 Flash INT4](model-cards/MODEL-HY4.1-FLASH.md) runs from its published
+safetensors directory instead, with its drafter and image input.
 
 `hipengine serve` supports [tool calling](#tool-calling), JSON schema, regex
 and choice output on Hy4, with reasoning on or off. All of them are enforced
