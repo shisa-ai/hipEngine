@@ -156,7 +156,7 @@ inference: no capture shows which event is lost. It also explains the creeping
 capture below, whose progress came from our own wave reads.
 
 **In hipEngine.** `hipengine/core/gpu_stall.py` does this automatically. Every
-HIP call that blocks on the GPU is guarded; when one has blocked for 2 s, a
+`HipRuntime` call that waits for the GPU is guarded; when one has blocked for 2 s, a
 background thread remaps the process's compute queues, and repeats every 2 s
 until the call returns. It is always on when the host has a gfx1151 and does
 nothing elsewhere. It steps aside, with a warning, if `HSA_CU_MASK` or
@@ -171,6 +171,37 @@ event:
 GPU wait exceeded 2.0 s; remapped 3 compute queue(s) in case of a gfx1151 queue stall
 GPU wait finished 287 ms after the queue remap
 ```
+
+If no queue could be remapped, the log says `queue remap failed` with the reason,
+and later `GPU wait finished after N s without a successful queue remap`.
+
+The guarded calls were chosen by measurement, because the HIP header documents a
+wait for only some of them. Each call was timed behind a 0.5 s kernel (HIP
+7.17.26434):
+
+| HIP call | Waits for the GPU |
+| --- | --- |
+| `hipDeviceSynchronize`, `hipStreamSynchronize`, `hipEventSynchronize` | yes |
+| `hipFree`, `hipHostFree`, `hipHostUnregister` | yes, even for memory the work does not use |
+| `hipStreamDestroy` | yes, while the stream has work |
+| `hipMemcpy` | yes, for work on the default stream |
+| `hipMemcpyAsync` | yes, for pageable host memory: any read back from the GPU, and uploads of 32 MiB but not 4 KiB |
+| `hipMemset` | yes, for host memory and unaligned device ranges |
+| Kernel and graph launches, `hipMemsetAsync` | only when the queue is full |
+
+With the guard's limit set to 0.1 s, every call marked yes triggered remaps, and the
+interrupted kernel's output was correct after 5 remaps each. The guard costs
+0.36 us per call on gfx1151 and 0.09 us elsewhere.
+`tests/test_unit_gpu_stall.py` fails when a new HIP call is added to `HipRuntime`
+without being classified.
+
+Three waits are not guarded:
+
+- A launch into a full queue. The queue holds 16,384 packets. The captures of
+  stalled queues had 32, 528 and 1,063 pending.
+- `hipFree` inside `gemma4_attention_tiled.hip` and `eagle4.hip`, which release
+  scratch buffers.
+- HIP's own cleanup at process exit, which runs after Python has stopped.
 
 **Settings tried as prevention.** Two interleaved 20 s runs each, counting
 stalls freed by the rescue:

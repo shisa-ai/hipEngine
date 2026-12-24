@@ -104,7 +104,9 @@ class HipRuntime:
     """Loaded HIP runtime library with typed entry points."""
 
     library: ctypes.CDLL
-    # Wraps every call that blocks on the GPU; see hipengine/core/gpu_stall.py.
+    # Wraps every call that can block on the GPU; see hipengine/core/gpu_stall.py. Which calls block
+    # was measured with work pending, because the HIP header does not say so for most of them.
+    # tests/test_unit_gpu_stall.py fails when a new HIP call is neither guarded nor listed there.
     stall_guard: StallGuard = field(default_factory=StallGuard, repr=False, compare=False)
     _zero_free_devices: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -136,7 +138,8 @@ class HipRuntime:
 
     def host_free(self, ptr: int) -> None:
         """Release storage allocated by host_malloc, after its last transfer."""
-        self.check(self.library.hipHostFree(ctypes.c_void_p(ptr)))
+        with self.stall_guard:
+            self.check(self.library.hipHostFree(ctypes.c_void_p(ptr)))
 
     def host_register(self, ptr: int, nbytes: int, *, flags: int = 0) -> None:
         """Page-lock a host range and optionally map it into the device address space."""
@@ -156,7 +159,8 @@ class HipRuntime:
     def host_unregister(self, ptr: int) -> None:
         if ptr <= 0:
             raise ValueError("ptr must be positive")
-        self.check(self.library.hipHostUnregister(ctypes.c_void_p(ptr)))
+        with self.stall_guard:
+            self.check(self.library.hipHostUnregister(ctypes.c_void_p(ptr)))
 
     def host_get_device_pointer(self, ptr: int, *, flags: int = 0) -> int:
         """Return the device-visible address for a registered mapped host range."""
@@ -188,20 +192,22 @@ class HipRuntime:
     def memcpy_async(self, dst: int, src: int, nbytes: int, kind: HipMemcpyKind | int, stream: int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
-        self.check(
-            self.library.hipMemcpyAsync(
-                ctypes.c_void_p(dst),
-                ctypes.c_void_p(src),
-                ctypes.c_size_t(nbytes),
-                int(kind),
-                ctypes.c_void_p(stream),
+        with self.stall_guard:  # blocks for pageable host memory
+            self.check(
+                self.library.hipMemcpyAsync(
+                    ctypes.c_void_p(dst),
+                    ctypes.c_void_p(src),
+                    ctypes.c_size_t(nbytes),
+                    int(kind),
+                    ctypes.c_void_p(stream),
+                )
             )
-        )
 
     def memset(self, dst: int, value: int, nbytes: int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
-        self.check(self.library.hipMemset(ctypes.c_void_p(dst), ctypes.c_int(value), ctypes.c_size_t(nbytes)))
+        with self.stall_guard:  # blocks for host memory and unaligned device ranges
+            self.check(self.library.hipMemset(ctypes.c_void_p(dst), ctypes.c_int(value), ctypes.c_size_t(nbytes)))
 
     def memset_async(self, dst: int, value: int, nbytes: int, stream: int) -> None:
         if nbytes < 0:
@@ -284,7 +290,8 @@ class HipRuntime:
         return 0 if stream.value is None else int(stream.value)
 
     def stream_destroy(self, stream: int) -> None:
-        self.check(self.library.hipStreamDestroy(ctypes.c_void_p(stream)))
+        with self.stall_guard:  # blocks while the stream has work
+            self.check(self.library.hipStreamDestroy(ctypes.c_void_p(stream)))
 
     def stream_synchronize(self, stream: int) -> None:
         with self.stall_guard:

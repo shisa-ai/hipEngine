@@ -74,6 +74,18 @@ def remap_compute_queues(
     return remapped
 
 
+class _Wait:
+    """One thread's blocked call."""
+
+    __slots__ = ("attempted", "depth", "remapped", "started")
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.attempted = 0.0
+        self.remapped = 0.0  # last successful remap
+        self.depth = 1
+
+
 class StallGuard:
     """Context manager around calls that block until the GPU finishes.
 
@@ -91,21 +103,32 @@ class StallGuard:
             gpu_ids = frozenset()
         self._remap = remap or (lambda: remap_compute_queues(gpu_ids))
         self.active = bool(remap or gpu_ids)
-        self._waits: dict[int, list[float]] = {}  # thread id -> [started, last remap or 0]
+        self._waits: dict[int, _Wait] = {}  # by thread id
         self._thread: threading.Thread | None = None
         self._start = threading.Lock()
 
     def __enter__(self) -> None:
         if self.active:
-            self._waits[threading.get_ident()] = [time.monotonic(), 0.0]
+            wait = self._waits.get(threading.get_ident())
+            if wait:  # a finalizer freed a buffer inside another guarded call
+                wait.depth += 1
+                return
+            self._waits[threading.get_ident()] = _Wait()
             if self._thread is None:
                 self._launch()
 
     def __exit__(self, *_: object) -> None:
         if self.active:
-            wait = self._waits.pop(threading.get_ident(), None)
-            if wait and wait[1]:
-                _LOG.warning("GPU wait finished %.0f ms after the queue remap", 1000 * (time.monotonic() - wait[1]))
+            wait = self._waits[threading.get_ident()]
+            wait.depth -= 1
+            if wait.depth:
+                return
+            del self._waits[threading.get_ident()]
+            now = time.monotonic()
+            if wait.remapped:
+                _LOG.warning("GPU wait finished %.0f ms after the queue remap", 1000 * (now - wait.remapped))
+            elif wait.attempted:
+                _LOG.warning("GPU wait finished after %.1f s without a successful queue remap", now - wait.started)
 
     def _launch(self) -> None:
         with self._start:
@@ -117,16 +140,23 @@ class StallGuard:
         while True:
             time.sleep(self.limit_s / 8)
             now = time.monotonic()
-            late = [wait for wait in list(self._waits.values()) if now - max(wait) >= self.limit_s]
+            late = [wait for wait in list(self._waits.values())
+                    if now - max(wait.started, wait.attempted) >= self.limit_s]
             if not late:
                 continue
-            for wait in late:
-                wait[1] = time.monotonic()
+            previous = [wait.remapped for wait in late]
+            for wait in late:  # set first: the wait can end as soon as a queue is remapped
+                wait.attempted = wait.remapped = time.monotonic()
+            blocked = now - min(wait.started for wait in late)
             try:
-                count = self._remap()
+                count, reason = self._remap(), "no compute queue was remapped"
             except OSError as error:
-                _LOG.error("GPU wait exceeded %.1f s and the queue remap failed: %s", self.limit_s, error)
+                count, reason = 0, str(error)
+            if count:
+                self.remaps += 1
+                _LOG.warning("GPU wait exceeded %.1f s; remapped %d compute queue(s) in case of a gfx1151 queue stall",
+                             blocked, count)
                 continue
-            self.remaps += 1
-            _LOG.warning("GPU wait exceeded %.1f s; remapped %d compute queue(s) in case of a gfx1151 queue stall",
-                         now - min(wait[0] for wait in late), count)
+            for wait, before in zip(late, previous, strict=True):
+                wait.remapped = before
+            _LOG.error("GPU wait exceeded %.1f s and the queue remap failed: %s", blocked, reason)

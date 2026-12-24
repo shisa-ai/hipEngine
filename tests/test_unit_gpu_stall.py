@@ -2,16 +2,55 @@
 
 from __future__ import annotations
 
+import ast
 import ctypes
+import inspect
 import logging
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from hipengine.core import gpu_stall
 from hipengine.core.gpu_stall import StallGuard, gfx1151_gpu_ids, remap_compute_queues
+from hipengine.core.hip import HipMemcpyKind, HipRuntime
+from hipengine.speculative.native_cycle_graph import NativeSpecTargetGraphLauncher
+
+# HIP calls that wait for the GPU, with a runtime call that reaches each. Measured on gfx1151 with
+# HIP 7.17.26434 by timing each call behind a 0.5 s kernel.
+BLOCKS = {
+    "hipDeviceSynchronize": lambda rt: rt.device_synchronize(),
+    "hipEventSynchronize": lambda rt: rt.event_synchronize(1),
+    "hipFree": lambda rt: rt.free(1),
+    "hipHostFree": lambda rt: rt.host_free(1),
+    "hipHostUnregister": lambda rt: rt.host_unregister(1),
+    "hipMemcpy": lambda rt: rt.memcpy(1, 2, 4, HipMemcpyKind.HOST_TO_DEVICE),
+    "hipMemcpyAsync": lambda rt: rt.memcpy_async(1, 2, 4, HipMemcpyKind.DEVICE_TO_HOST, 3),
+    "hipMemset": lambda rt: rt.memset(1, 0, 4),
+    "hipStreamDestroy": lambda rt: rt.stream_destroy(1),
+    "hipStreamSynchronize": lambda rt: rt.stream_synchronize(1),
+}
+# Calls that returned at once behind the same kernel. hipGraphLaunch and hipMemsetAsync, like every
+# kernel launch, do block when the 16,384-packet queue is full.
+RETURNS = {
+    "hipDeviceGetStreamPriorityRange", "hipEventDestroy", "hipEventQuery", "hipEventRecord",
+    "hipGraphDestroy", "hipGraphExecDestroy", "hipGraphInstantiate", "hipGraphLaunch",
+    "hipHostGetDevicePointer", "hipHostMalloc", "hipHostRegister", "hipMalloc", "hipMemGetInfo",
+    "hipMemsetAsync", "hipStreamBeginCapture", "hipStreamCreateWithFlags",
+    "hipStreamCreateWithPriority", "hipStreamEndCapture", "hipStreamIsCapturing",
+    "hipStreamWaitEvent",
+}
+# Not timed: these only read or create host-side state.
+HOST_ONLY = {"hipEventCreateWithFlags", "hipEventElapsedTime", "hipGetErrorString"}
+
+
+def _until(condition, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.005)
 
 
 def _node(root, name, version, gpu_id):
@@ -114,6 +153,45 @@ def test_failed_remap_keeps_the_guard_running(caplog):
     assert "queue remap failed" in caplog.text
 
 
+@pytest.mark.parametrize("failure", [OSError(13, "Permission denied"), 0])
+def test_a_failed_remap_is_never_reported_as_a_remap(caplog, failure):
+    caplog.set_level(logging.WARNING)
+    attempted = threading.Event()
+
+    def remap():
+        attempted.set()
+        if isinstance(failure, OSError):
+            raise failure
+        return failure  # every queue was refused, or there was none
+
+    guard = StallGuard(limit_s=0.05, remap=remap)
+    with guard:
+        assert attempted.wait(5)
+        _until(lambda: "queue remap failed" in caplog.text)
+    assert guard.remaps == 0
+    assert "after the queue remap" not in caplog.text
+    assert "without a successful queue remap" in caplog.text
+
+
+def test_a_failed_retry_keeps_the_earlier_remap(caplog):
+    caplog.set_level(logging.WARNING)
+    results = [1, 0]
+
+    with StallGuard(limit_s=0.05, remap=lambda: results.pop(0) if results else 0):
+        _until(lambda: "queue remap failed" in caplog.text)
+    assert "after the queue remap" in caplog.text
+
+
+def test_a_nested_call_keeps_the_outer_wait_guarded():
+    remapped = threading.Event()
+    guard = StallGuard(limit_s=0.05, remap=lambda: remapped.set() or 1)
+    with guard:
+        with guard:  # what a finalizer does when it frees a buffer
+            pass
+        assert remapped.wait(5)
+    assert not guard._waits
+
+
 @pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"])
 def test_user_cu_mask_is_left_alone(monkeypatch, caplog, name):
     monkeypatch.setattr(gpu_stall, "gfx1151_gpu_ids", lambda: frozenset({1}))
@@ -128,3 +206,55 @@ def test_inactive_without_gfx1151(monkeypatch):
     with guard:
         pass
     assert not guard.active and guard._thread is None
+
+
+def _guarded_runtime(during):
+    """A runtime whose HIP calls run ``during(guard)`` instead of reaching a GPU."""
+
+    guard = StallGuard(limit_s=60, remap=lambda: 1)
+    called = []
+
+    class Library:
+        def __getattr__(self, name):
+            return lambda *_: called.append((name, during(guard))) or 0
+
+    return HipRuntime(Library(), stall_guard=guard), called
+
+
+@pytest.mark.parametrize("name", sorted(BLOCKS))
+def test_every_blocking_call_runs_inside_the_guard(name):
+    runtime, called = _guarded_runtime(lambda guard: threading.get_ident() in guard._waits)
+    BLOCKS[name](runtime)
+    assert called == [(name, True)]
+    assert not runtime.stall_guard._waits
+
+
+def test_a_blocking_call_that_fails_leaves_the_guard():
+    guard = StallGuard(limit_s=60, remap=lambda: 1)
+    library = SimpleNamespace(hipHostFree=lambda _: 1, hipGetErrorString=lambda _: b"invalid")
+    with pytest.raises(RuntimeError):
+        HipRuntime(library, stall_guard=guard).host_free(1)
+    assert not guard._waits
+
+
+def test_every_hip_call_in_the_runtime_is_classified():
+    tree = ast.parse(inspect.getsource(HipRuntime))
+    called = {node.func.attr for node in ast.walk(tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr.startswith("hip")}
+    known = set(BLOCKS) | RETURNS | HOST_ONLY
+    assert called - known == set(), "time these behind a long kernel, then guard or list them"
+    assert known - called == set(), "no longer called"
+
+
+def test_the_native_graph_launcher_runs_inside_the_guard():
+    guard = StallGuard(limit_s=60, remap=lambda: 1)
+    launcher = object.__new__(NativeSpecTargetGraphLauncher)
+    launcher._runtime = SimpleNamespace(stall_guard=guard)
+    launcher._graph_exec = launcher._graph_launch_fn = launcher._stream_synchronize_fn = 1
+    launcher._kind = "test"
+    held = []
+    launcher._fn = lambda *_: held.append(threading.get_ident() in guard._waits) or 1
+    with pytest.raises(RuntimeError, match="rejected"):
+        launcher._invoke(ctypes.c_int())
+    assert held == [True] and not guard._waits
