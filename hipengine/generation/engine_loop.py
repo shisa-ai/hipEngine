@@ -44,11 +44,7 @@ from hipengine.generation.registry import (
     GenerationStreamChunk,
     TextGenerator,
 )
-from hipengine.generation.sampling import (
-    sampler_fast_path_blockers,
-    speculative_mtp_sampling_blockers,
-    supports_sampled_speculative_mtp,
-)
+from hipengine.generation.sampling import speculative_sampling_mode
 from hipengine.speculative.frontier import (
     CandidateGraph,
     SpeculativeCapability,
@@ -128,29 +124,21 @@ def _terminal_failure_request_ids(
 
 
 def _speculative_sampling_mode(runner, request_id, params):
-    blockers = speculative_mtp_sampling_blockers(params)
-    if bool(getattr(params, "ignore_eos", False)) and set(blockers) <= {"eos_token_id", "ignore_eos"}:
-        supports_ignore = getattr(runner, "speculative_ignore_eos_supported", None)
-        if callable(supports_ignore) and supports_ignore(int(request_id)):
-            return "greedy"
-    if blockers == ("eos_token_id",):
-        supports_eos = getattr(runner, "speculative_eos_supported", None)
-        if callable(supports_eos) and supports_eos(int(request_id)):
-            return "greedy"
-    if blockers and sampler_fast_path_blockers(params) and supports_sampled_speculative_mtp(params):
-        # Temperature and the other servable processors: the adapter's sampled
-        # route accepts the verified chain by min(1, p/q) instead of raw argmax.
-        # It is admitted only when the capability advertises the mode, which is
-        # itself gated on a qualified evidence row. The fast-path check keeps a
-        # request whose only open fields are finish-rule fields unqualified
-        # rather than labelling it sampled for a temperature it does not have.
-        # A provider that serves the same requests through its own processed
-        # verifier declares that here, so the shared label cannot claim a
-        # min(1, p/q) route it does not implement.
-        declared = getattr(runner, "speculative_sampled_mode_supported", None)
-        if declared is None or bool(declared):
-            return "sampled"
-    return "processed" if blockers else "greedy"
+    """Classify a live request by what its own runner declares it can do."""
+
+    def declares(name):
+        hook = getattr(runner, name, None)
+        return callable(hook) and bool(hook(int(request_id)))
+
+    # A provider that serves sampled requests through its own processed verifier
+    # says so here, so the shared label cannot claim a min(1, p/q) route.
+    sampled = getattr(runner, "speculative_sampled_mode_supported", None)
+    return speculative_sampling_mode(
+        params,
+        eos_supported=lambda: declares("speculative_eos_supported"),
+        ignore_eos_supported=lambda: declares("speculative_ignore_eos_supported"),
+        sampled_supported=sampled is None or bool(sampled),
+    )
 
 
 @dataclass(frozen=True, slots=True)

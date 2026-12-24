@@ -1018,21 +1018,20 @@ def speculative_serving_sampling_mode(params: Any) -> str:
     the autoregressive path at admission instead of being served inaccurately.
     """
 
-    blockers = speculative_mtp_sampling_blockers(params)
-    # Ignoring EOS only relaxes completion; it does not process logits or
-    # change raw argmax. Keep actual EOS handling and logit processors subject
-    # to their existing capability checks.
-    if not blockers or blockers == ("ignore_eos",):
-        return "greedy_fast"
-    if sampler_fast_path_blockers(params) and supports_sampled_speculative_mtp(params):
-        # A request that actually samples (temperature, penalties, filters) is the
-        # sampled route's case. An EOS-only request keeps its previous
-        # unqualified mode rather than being newly admitted to the greedy route.
-        return "sampled"
-    return "processed_argmax"
+    # An explicit EOS id keeps its unqualified mode: whether the greedy route can
+    # finish on it depends on the runner, which is not known here.
+    mode = speculative_sampling_mode(
+        params, ignore_eos_supported=getattr(params, "eos_token_id", None) is None)
+    return {"greedy": "greedy_fast", "sampled": "sampled", "processed": "processed_argmax"}[mode]
 
 
-def speculative_sampling_mode(params: Any, *, eos_supported: bool = False) -> str:
+def speculative_sampling_mode(
+    params: Any,
+    *,
+    eos_supported: bool | Callable[[], bool] = False,
+    ignore_eos_supported: bool | Callable[[], bool] = False,
+    sampled_supported: bool = True,
+) -> str:
     """Return the sampling mode the speculative planner and adapter agree on.
 
     ``"greedy"`` is today's raw-argmax route, ``"sampled"`` is the exact sampled
@@ -1040,14 +1039,29 @@ def speculative_sampling_mode(params: Any, *, eos_supported: bool = False) -> st
     collects every request neither route can serve exactly. The mode is the
     vocabulary of ``SpeculativeRequestSemantics.sampling_mode`` and of the
     evidence rows' ``sampling_modes``, so both sides read one decision.
+
+    The flags are what the runner of this request can do: finish on an explicit
+    EOS, ignore EOS, and run the exact sampled route. The EOS flags may be
+    callables, which are asked only when the answer depends on them.
     """
+
+    def allowed(flag: bool | Callable[[], bool]) -> bool:
+        return bool(flag() if callable(flag) else flag)
 
     blockers = speculative_mtp_sampling_blockers(params)
     if not blockers:
         return "greedy"
-    if blockers == ("eos_token_id",) and eos_supported:
+    if "ignore_eos" in blockers and set(blockers) <= {"eos_token_id", "ignore_eos"}:
+        # Ignoring EOS only relaxes completion; the raw argmax is unchanged.
+        if allowed(ignore_eos_supported):
+            return "greedy"
+    if blockers == ("eos_token_id",) and allowed(eos_supported):
         return "greedy"
-    if sampler_fast_path_blockers(params) and supports_sampled_speculative_mtp(params):
+    if (
+        sampled_supported
+        and sampler_fast_path_blockers(params)
+        and supports_sampled_speculative_mtp(params)
+    ):
         # A request that actually samples is the sampled route's case. A request
         # whose only open fields are finish-rule fields still cannot use the
         # greedy route, so it stays unqualified rather than being labelled
