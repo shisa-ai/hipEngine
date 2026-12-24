@@ -67,8 +67,8 @@ TheRock#9306 affect this gfx1151 stall.
 
 This is the shortest path to the problem and the best mitigation so far. Every
 number here was measured on zbook with
-`scripts/repro_gfx1151_stall_kernels.cpp`; the recovery has not been tried in
-hipEngine or on another host yet.
+`scripts/repro_gfx1151_stall_kernels.cpp`. Nothing here has been repeated on
+another host yet.
 
 **Trigger.** The captured Q4 dense WMMA prefill sequence with random weights,
 in bursts of 12 launches separated by random 0-100 ms host pauses:
@@ -82,12 +82,20 @@ Pauses matter: millions of back-to-back launches, and runs with pauses up to
 3 ms, did not stall except twice on a process's first burst.
 
 **Recovery.** `AMDKFD_IOC_SET_CU_MASK` with an all-ones mask makes KFD unmap
-and remap a queue. A process may call it on its own queues without root. In
-39 of 39 stalls the pending work then finished, in 1-5 ms where timed, with no
-GPU reset and no driver message. For the 13 rescues made after the output check
-was made sensitive, the burst was replayed from the same random inputs and the
-16 MiB of output was bit-identical each time. With one launch deliberately
-dropped from the replay, the check reported a difference 3 times out of 3.
+and remap a queue. A process may call it on its own queues without root. In a
+soak of 30 fresh processes it freed 83 of 83 stalls on the first attempt, with no
+GPU reset. After a rescue the tool replays the burst from the same random inputs
+and compares 16 MiB of output; no replay has differed. With one launch
+deliberately dropped from the replay, the check reported a difference 3 times out
+of 3.
+
+**One remap is not always enough, so repeat it.** Forcing a remap whenever a burst
+had run for 4 ms, which is mostly healthy work, left the queue stopped twice in
+about 900 remaps. The first time the tool tried only once and the queue stayed
+stopped. After the tool was changed to retry, a second remap freed the other one,
+and all 567 replays in that run matched. One earlier 20 s run also hung with no
+output and was killed. A single failed remap would explain it, but its log was not
+kept.
 
 **What else does and does not free a stalled queue:**
 
@@ -97,17 +105,46 @@ dropped from the replay, the check reported a difference 3 times out of 3.
 | Reading `GRBM_STATUS`, dumping HQDs | none |
 | Reading KFD `cu_occupancy`; running another GPU process | none (one stall) |
 | Reading waves through debugfs (`SQ_IND_INDEX`) | queue advances in 7 of 7: it drained in 4, and in 3 it stopped again and a VMID 0 page fault was logged |
-| KFD queue remap | drains, 39 of 39 |
+| KFD queue remap | drains; 83 of 83 on the first attempt in the soak |
 
 So the queue, its waves and its data are intact, and the rest of the GPU keeps
 working. That fits a lost wake-up in or near the shader sequencer. This is an
 inference: no capture shows which event is lost. It also explains the creeping
 capture below, whose progress came from our own wave reads.
 
-**Settings that do not prevent it** (each still stalled at least once with the
-trigger): GFXOFF disabled, all graphics clock gating disabled
-(`profile_peak`), clocks pinned (`high`), instruction prefetch off, and waiting
-for the GPU after every launch.
+**In hipEngine.** `hipengine/core/gpu_stall.py` does this automatically. Every
+HIP call that blocks on the GPU is guarded; when one has blocked for 2 s, a
+background thread remaps the process's compute queues, and repeats every 2 s
+until the call returns. It is always on when the host has a gfx1151 and does
+nothing elsewhere. It steps aside, with a warning, if `HSA_CU_MASK` or
+`ROC_GLOBAL_CU_MASK` is set, because the remap would overwrite that mask. A
+false alarm on long healthy work costs a save and restore, and the repeat covers
+the rare remap that leaves the queue stopped. On the real server a 600 s stock
+workload (seed 400) finished all 1,585 requests with one rescue; two of three
+complete stock rounds without the guard had stalled for good. The log shows each
+event:
+
+```text
+GPU wait exceeded 2.0 s; remapped 3 compute queue(s) in case of a gfx1151 queue stall
+GPU wait finished 287 ms after the queue remap
+```
+
+**Settings tried as prevention.** Two interleaved 20 s runs each, counting
+stalls freed by the rescue:
+
+| Setting | Stalls / bursts |
+| --- | ---: |
+| Stock | 10 / 582 |
+| All graphics clock gating off (`power_dpm_force_performance_level=profile_peak`, needs root) | 0 / 723 |
+| Second queue launching one tiny workgroup every 1 ms | 4 / 669 |
+| Instruction prefetch off | 16 / 531 |
+| Waiting for the GPU after every launch | 14 / 536 |
+| `GPU_MAX_HW_QUEUES=1` | 18 / 506 |
+| GFXOFF disabled | 19 / 506 |
+
+Clock gating off is the only clear effect (one-sided p = 0.0003). It is not a
+guarantee: it stalled once in an earlier 10 s run. The rest are no better than
+stock, or not clearly so. Pinning the clocks (`high`) also stalled.
 
 ## ZBook replication and wave capture (24 December 2026)
 
@@ -179,8 +216,8 @@ busy with no client. MODE2 cleared it.
 | stock | 301 | STALL | 530 | 209 s |
 | instruction prefetch off | 300 | clean | 1603 | 600 s |
 
-One clean prefetch-off round is **not** evidence of a fix: at this stock stall
-rate, a stock round would also survive 600 s a meaningful fraction of the time.
+The clean prefetch-off round was chance: the rate comparison above shows no
+benefit.
 
 ### A killed stall can leave the GPU degraded
 

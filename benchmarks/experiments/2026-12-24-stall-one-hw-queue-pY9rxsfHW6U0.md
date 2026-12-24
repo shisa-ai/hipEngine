@@ -1,0 +1,1 @@
+2026-12-24 | gfx1151 zbook Radeon 8060S, kernel 7.4.0-2 | Compute queue stall | `GPU_MAX_HW_QUEUES=1` | 18 stalls / 506 bursts | n/a | reject: no better than stock | `scripts/run_gfx1151_kernel_trials.py --passes 2`, model-free Q4 WMMA prefill bursts with 0-100 ms pauses, 2 x 20 s per arm, interleaved; stock 10 stalls / 582 bursts; `docs/reference/DEBUG-GFX1151-SERVING-STALL.md`

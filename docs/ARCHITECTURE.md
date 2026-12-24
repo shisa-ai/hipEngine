@@ -97,7 +97,7 @@ callers rather than inferring ownership from the filename.
 | KV storage and retention | Pools, leases, live spans, payload layouts, retention state, prefix references and reclamation | Attention computation and public queues | `hipengine/kvcache/`; [KV/DMS integration](reference/KV-DMS-INTEGRATION.md) |
 | Speculative decoding | Candidate/frontier contracts, cycle accounting, shared checkpoint/graph ownership and capability-bounded depth | Provider arithmetic, hidden alignment and target-state copy/restore | `hipengine/speculative/`; [shared consumers](reference/SHARED-SPECULATIVE-OPTIMIZATION.md), [SPECDEC2](reference/SPECDEC2.md) |
 | Sampling and finish | Per-request sampling history/randomness, constraints, stop/EOS and output accounting | Model logits and device implementations | `hipengine/generation/sampling.py`, `hipengine/generation/finish.py`, `hipengine/speculative/sampling.py` |
-| Device/core | Device buffers, streams, graph primitives, copies and compiler/build interfaces | Model policy and request admission | `hipengine/core/`; [testing contracts](TESTING.md) |
+| Device/core | Device buffers, streams, graph primitives, copies, compiler/build interfaces and recovery of stalled gfx1151 queues | Model policy and request admission | `hipengine/core/`; stall recovery in `hipengine/core/gpu_stall.py`; [testing contracts](TESTING.md) |
 
 The shared engine does not replace HTTP backpressure: the transport can reject or
 queue clients while the scheduler separately admits device work. Conversely,

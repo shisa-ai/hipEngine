@@ -35,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -94,10 +95,17 @@ struct Options { double seconds = 60, limit = 12; int pref = -1, groups = 0, cop
 std::atomic<uint64_t> launches{0}, bursts{0};
 std::atomic<bool> done{false}, stalled{false};
 std::atomic<int> rescues{0}, mismatches{0};
-struct Progress { std::atomic<int64_t> since_us{0}; };  // when the current GPU work started; 0 = none pending
-Progress progress[16];
+struct Progress { std::atomic<int64_t> since_us{0}; std::atomic<const char*> what{""}; };
+Progress progress[17];  // one per submitting thread; the last is main's setup. since_us is 0 when nothing is pending
 
 int64_t now_us() { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(); }
+
+// Marks GPU work as pending for the watchdog while in scope.
+struct Watched {
+  Progress& slot;
+  Watched(int index, const char* what) : slot(progress[index]) { slot.what = what; slot.since_us = now_us(); }
+  ~Watched() { slot.since_us = 0; }
+};
 
 // Setting a queue's CU mask makes KFD unmap it (saving its waves) and map it again. The mask is
 // all ones, so nothing else changes. Needs no privilege: a process may do this to its own queues.
@@ -123,32 +131,39 @@ int remap_queues() {
 }
 
 // Runs beside the submitting threads, so it also sees hangs inside blocking HIP calls.
-void watch(double limit, bool rescue, int queues, Clock::time_point start) {
+void watch(double limit, bool rescue, Clock::time_point start) {
   while (!done) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    for (int q = 0; q < queues; ++q) {
+    for (int q = 0; q < 17; ++q) {
       const int64_t since = progress[q].since_us;
       if (!since || now_us() - since < limit * 1e6) continue;
+      const char* what = progress[q].what;
       const double onset = std::chrono::duration<double>(Clock::now() - start).count() - limit;
       if (!rescue) {
         stalled = true;
-        printf("STALL pid %d queue %d after %.1f s, %lu bursts, %lu launches\n", getpid(), q, onset, bursts.load(), launches.load());
+        printf("STALL pid %d queue %d after %.1f s, %lu bursts, %lu launches, in %s\n", getpid(), q, onset, bursts.load(), launches.load(), what);
         fflush(stdout);
         return;
       }
-      const auto began = Clock::now();
-      const int remapped = remap_queues();
-      while (!done && progress[q].since_us == since && Clock::now() - began < std::chrono::seconds(10))
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      // A remapped queue can stall again, so keep trying: each attempt gets 500 ms, 20 at most.
+      int attempts = 0, remapped = 0;
+      auto began = Clock::now();
+      while (!done && progress[q].since_us == since && attempts < 20) {
+        ++attempts;
+        began = Clock::now();
+        remapped = remap_queues();
+        while (!done && progress[q].since_us == since && Clock::now() - began < std::chrono::milliseconds(500))
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
       const double took = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
       if (progress[q].since_us == since) {
         stalled = true;
-        printf("STALL pid %d queue %d after %.1f s: remapping %d queues did NOT free it\n", getpid(), q, onset, remapped);
+        printf("STALL pid %d queue %d after %.1f s: %d remaps of %d queues did NOT free it, in %s\n", getpid(), q, onset, attempts, remapped, what);
         fflush(stdout);
         return;
       }
       ++rescues;
-      printf("rescued queue %d: stalled at %.1f s, %d queues remapped, work finished %.1f ms later\n", q, onset, remapped, took);
+      printf("rescued queue %d: stalled at %.1f s in %s, %d queues remapped, attempts %d, work finished %.1f ms later\n", q, onset, what, remapped, attempts, took);
       fflush(stdout);
     }
   }
@@ -160,6 +175,7 @@ void drive(const Options& opt, int queue, const std::vector<hipFunction_t>& deco
   std::mt19937_64 rng(opt.seed * 1000 + queue);
   constexpr size_t kAct = 32u << 20, kUsed = 2u << 20;  // each launch touches at most 2 MiB of an activation buffer
   char* act; float* norm; hipStream_t stream;
+  auto setup = std::make_unique<Watched>(queue, "thread setup");
   CHECK(hipMalloc(&act, 8 * kAct));
   std::vector<uint16_t> values(8 * kAct / 2);
   for (auto& v : values) v = 0x3c00 | (rng() & 0x81ff);  // small signed bf16 values
@@ -173,6 +189,7 @@ void drive(const Options& opt, int queue, const std::vector<hipFunction_t>& deco
   CHECK(hipMalloc(&norm, 1 << 20));
   CHECK(hipMemsetD32(norm, 0x3f800000, 1 << 18));
   CHECK(hipStreamCreate(&stream));
+  setup.reset();
   auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
   while (!done && since(start) < opt.seconds) {
     const bool pre = opt.mode == "prefill" || (opt.mode == "mix" && rng() % 3 == 0);
@@ -226,20 +243,15 @@ void drive(const Options& opt, int queue, const std::vector<hipFunction_t>& deco
       for (int k = 0; k < 8; ++k) CHECK(hipMemcpyWithStream(&out[k * kUsed], act + k * kAct, kUsed, hipMemcpyDeviceToHost, stream));
     };
     const int before = rescues;
-    progress[queue].since_us = now_us();
-    submit(false);
-    progress[queue].since_us = 0;
+    { Watched w(queue, "a burst"); submit(false); }
     if (stalled) return;
     ++bursts;
     if (opt.rescue) {
       std::this_thread::sleep_for(std::chrono::microseconds(200));  // let the watchdog count a rescue
       if (rescues != before) {
-        read_back(first);
+        { Watched w(queue, "the readback after a rescue"); read_back(first); }
         rng = draws;
-        progress[queue].since_us = now_us();
-        submit(true);
-        progress[queue].since_us = 0;
-        read_back(second);
+        { Watched w(queue, "a replay"); submit(true); read_back(second); }
         size_t nan = 0;  // a check on data that has collapsed to NaN would prove nothing
         std::vector<bool> seen(65536);
         for (size_t v = 0; v < first.size(); v += 2) {
@@ -301,13 +313,15 @@ int main(int argc, char** argv) {
     fprintf(stderr, "--layers, --copies and --queues (at most 16) must be at least 1, --burst nonzero\n");
     return 2;
   }
+  const auto start = Clock::now();
+  std::thread watchdog(watch, opt.limit, opt.rescue != 0, start);
   const char* dir = getenv("STALL_HSACO_DIR");
   std::vector<hipFunction_t> decode, prefill;
   std::vector<std::vector<char>> images;
   int patched = 0;
   for (const char* name : {"gemv.hsaco", "ops.hsaco", "prefill.hsaco"}) {
     std::ifstream file(std::string(dir ? dir : ".") + "/" + name, std::ios::binary);
-    if (!file) { fprintf(stderr, "missing %s\n", name); return 2; }
+    if (!file) { fprintf(stderr, "missing %s\n", name); _exit(2); }
     images.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     if (opt.pref >= 0) patched += set_prefetch(images.back(), opt.pref);
   }
@@ -324,15 +338,17 @@ int main(int argc, char** argv) {
   for (auto& x : noise) x = rng() & 0x3fff3fff;  // finite fp16 scales, busy bit patterns
   char* weights;
   CHECK(hipMalloc(&weights, kSet * opt.layers));
-  for (int l = 0; l < opt.layers; ++l) CHECK(hipMemcpy(weights + kSet * l, noise.data(), kSet, hipMemcpyHostToDevice));
+  for (int l = 0; l < opt.layers; ++l) {
+    Watched w(16, "a weight upload");
+    CHECK(hipMemcpy(weights + kSet * l, noise.data(), kSet, hipMemcpyHostToDevice));
+  }
   printf("pref=%s (%d descriptors rewritten) mode=%s groups=%d copies=%d queues=%d layers=%d burst=%d gap=%d\n",
          opt.pref < 0 ? "asis" : std::to_string(opt.pref).c_str(), patched, opt.mode.c_str(), opt.groups, opt.copies, opt.queues, opt.layers, opt.burst, opt.gap);
   fflush(stdout);
-  const auto start = Clock::now();
+  const auto began = Clock::now();
   std::vector<std::thread> threads;
   for (int q = 0; q < opt.queues; ++q)
-    threads.emplace_back(drive, std::cref(opt), q, std::cref(decode), std::cref(prefill), weights, kSet, start);
-  std::thread watchdog(watch, opt.limit, opt.rescue != 0, opt.queues, start);
+    threads.emplace_back(drive, std::cref(opt), q, std::cref(decode), std::cref(prefill), weights, kSet, began);
   std::thread alive;
   if (opt.keepalive) alive = std::thread(keep_alive, opt.keepalive, decode[4]);
   for (auto& t : threads) t.join();
@@ -341,6 +357,6 @@ int main(int argc, char** argv) {
   watchdog.join();
   if (stalled) pause();  // stay for the capture tools; the caller kills it
   if (opt.rescue) printf("%d rescues, %d replays differed\n", rescues.load(), mismatches.load());
-  printf("CLEAN %.0f s, %lu bursts, %lu launches\n", std::chrono::duration<double>(Clock::now() - start).count(), bursts.load(), launches.load());
+  printf("CLEAN %.0f s, %lu bursts, %lu launches\n", std::chrono::duration<double>(Clock::now() - began).count(), bursts.load(), launches.load());
   return 0;
 }
