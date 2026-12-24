@@ -63,6 +63,7 @@ from hipengine.speculative.transaction import (
     SpecCycleResult,
     SpecCycleStage,
     compose_speculative_claims,
+    require_claims_cover,
 )
 
 PREFILL_DECODE_POLICIES = ("protect_decode", "protect_ttft", "fair", "token_budget")
@@ -4011,7 +4012,11 @@ class ResidentEngineLoop:
                 raise ValueError("candidate graph request_ids must match plan")
             if candidate_graph.resident_slots != plan.resident_slots:
                 raise ValueError("candidate graph resident_slots must match plan")
-            plan = plan.with_candidate_counts(candidate_graph.candidate_counts)
+            if candidate_graph.candidate_counts != plan.candidate_counts:
+                # The provider chose another depth; it must fit what was reserved.
+                plan = plan.with_candidate_counts(candidate_graph.candidate_counts)
+                require_claims_cover(complete_claims, compose_speculative_claims(
+                    plan.operation_id, component_claims(plan)))
             root_tokens: list[int] = []
             root_positions: list[int] = []
             for request_id in plan.request_ids:

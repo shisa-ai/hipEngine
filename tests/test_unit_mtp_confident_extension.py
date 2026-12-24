@@ -147,3 +147,18 @@ def test_only_the_default_depth_may_grow(monkeypatch, default, budget, extra):
         SimpleNamespace(generator=generator, capacity=1), enabled=True,
         target_verify_mode="native", candidate_budget=budget)
     assert adapter.max_singleton_drafts == budget + extra
+
+
+@pytest.mark.parametrize(("counts", "extra", "rows"), [
+    ((3,), 2, (6, 5)),      # a lone full-depth chain may grow
+    ((3,), 0, (4, 3)),
+    ((2,), 2, (3, 2)),      # already cut short
+    ((3, 3), 2, (8, 6)),    # a group never grows
+])
+def test_claims_reserve_the_longest_chain_the_cycle_may_verify(counts, extra, rows):
+    adapter = object.__new__(mtp2.Qwen35GGUFMTP2Adapter)
+    adapter.candidate_budget, adapter.confident_extra_drafts = 3, extra
+    adapter._max_physical_requests = lambda: 4
+    claims = adapter.component_claims(_plan(counts))
+    assert claims["target"].units_by_pool() == {"gguf_mtp2.target_rows": rows[0]}
+    assert claims["provider"].units_by_pool() == {"gguf_mtp2.provider_rows": rows[1]}

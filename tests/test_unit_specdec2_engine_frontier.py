@@ -12,7 +12,7 @@ from hipengine.speculative import (
     TargetFrontier,
 )
 from tests.test_unit_specdec2_engine_loop import _CycleRunner
-from hipengine.generation.engine_loop import ResidentEngineLoop
+from hipengine.generation.engine_loop import GenerationExecutionFailed, ResidentEngineLoop
 
 
 class _StagedCycleRunner(_CycleRunner):
@@ -185,6 +185,64 @@ def test_engine_drives_claims_proposal_and_frontier_before_target_commit() -> No
     assert frontier.target_batch is not None
     assert frontier.target_batch.tokens == (10, 1, 2)
     assert loop.completed[request_id].generated_tokens == (1, 2, 8000)
+
+
+class _GrowingRunner(_StagedCycleRunner):
+    """Drafts one more than planned, having reserved ``spare`` rows for that."""
+
+    def __init__(self, *, spare: int) -> None:
+        super().__init__()
+        self.spare = spare
+        self.rollbacks: list[BaseException] = []
+
+    def speculative_capability(self, request_semantics):
+        # Any row count fits one target pass; only that pass can change width.
+        return replace(
+            super().speculative_capability(request_semantics),
+            target_row_buckets=tuple(range(1, 17)))
+
+    def speculative_component_claims(self, plan):
+        claims = super().speculative_component_claims(plan)
+        spare = self.spare if plan.candidate_counts == (2,) else 0
+        return {
+            name: replace(part, claims=tuple(
+                replace(claim, units=claim.units + (spare if name != "transient" else 0))
+                for claim in part.claims))
+            for name, part in claims.items()
+        }
+
+    def propose_speculative_batch(self, plan, request_semantics, *, stream=None):
+        return super().propose_speculative_batch(
+            plan.with_candidate_counts((3,)), request_semantics, stream=stream)
+
+    def rollback_speculative_cycle(self, plan, candidate_graph, error):
+        self.rollbacks.append(error)
+
+
+def test_a_longer_chain_runs_within_its_reservation() -> None:
+    runner = _GrowingRunner(spare=1)
+    loop = ResidentEngineLoop(runner, capacity=2, prefill_chunk_size=8)
+    loop.submit_speculative([10], max_new_tokens=6, desired_candidate_count=2)
+
+    loop.poll(max_ticks=2)
+
+    assert runner.last_frontier is not None
+    assert runner.last_frontier.logical_rows == 4
+    assert runner.last_complete_claims.units_by_pool()["fake.target"] == 4
+    assert not runner.rollbacks and runner.active_claims is None
+
+
+def test_a_chain_longer_than_its_reservation_never_reaches_the_target() -> None:
+    runner = _GrowingRunner(spare=0)
+    loop = ResidentEngineLoop(runner, capacity=2, prefill_chunk_size=8)
+    loop.submit_speculative([10], max_new_tokens=6, desired_candidate_count=2)
+
+    with pytest.raises(GenerationExecutionFailed, match="needs 3 fake.provider but reserved 2"):
+        loop.poll(max_ticks=2)
+
+    assert "target" not in runner.stage_order
+    assert len(runner.rollbacks) == 1
+    assert runner.active_claims is None
 
 
 def test_recoverable_target_failure_falls_back_to_ar_without_killing_driver() -> None:

@@ -3337,8 +3337,14 @@ class Qwen35GGUFMTP2Adapter:
         self,
         plan: SpecRequestPlan,
     ) -> Mapping[str, ResourceClaimSet]:
-        rows = int(plan.logical_frontier_rows)
-        candidates = int(sum(plan.candidate_counts))
+        # ``_extend_confident_proposal`` may lengthen a lone full-depth chain.
+        growth = (
+            int(getattr(self, "confident_extra_drafts", 0))
+            if tuple(plan.candidate_counts) == (self.candidate_budget,)
+            else 0
+        )
+        rows = int(plan.logical_frontier_rows) + growth
+        candidates = int(sum(plan.candidate_counts)) + growth
         requests = len(plan.request_ids)
         return {
             "target": ResourceClaimSet.from_mapping(
