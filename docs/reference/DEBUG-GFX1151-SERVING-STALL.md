@@ -4,7 +4,7 @@ owns: Open gfx1151 short-prompt serving no-progress stall: reproduction, KFD/AQL
 ---
 # Debugging the gfx1151 short-prompt serving stall
 
-**Status:** open; reproduced on two machines. On zbook the queue head is held by hung shader waves, not by an unserviced queue<br>
+**Status:** open; reproduced on two machines, and without a model or server in about 2 s. An unprivileged KFD queue remap frees the stalled queue<br>
 **Last updated:** 2026-12-24<br>
 **Capture host:** Framework Desktop, Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), kernel `7.3.8-1-cachyos`, MES `0x96`<br>
 **Reproducer:** [`scripts/repro_gfx1151_serving_stall.py`](../../scripts/repro_gfx1151_serving_stall.py), commit `3ae7621d1`<br>
@@ -63,6 +63,52 @@ is to separate a shader/wave hang in that dispatch from a CP/MES queue-service
 stall, and to test whether the queue-count and GFXOFF workarounds reported in
 TheRock#9306 affect this gfx1151 stall.
 
+## Model-free reproducer and recovery (24 December 2026, zbook)
+
+This is the shortest path to the problem and the best mitigation so far. Every
+number here was measured on zbook with
+`scripts/repro_gfx1151_stall_kernels.cpp`; the recovery has not been tried in
+hipEngine or on another host yet.
+
+**Trigger.** The captured Q4 dense WMMA prefill sequence with random weights,
+in bursts of 12 launches separated by random 0-100 ms host pauses:
+
+```bash
+./stall_kernels --mode prefill --copies 32 --burst 4 --gap 100000 --limit 1             # stalls
+./stall_kernels --mode prefill --copies 32 --burst 4 --gap 100000 --limit 1 --rescue 1  # stalls, and recovers
+```
+
+Pauses matter: millions of back-to-back launches, and runs with pauses up to
+3 ms, did not stall except twice on a process's first burst.
+
+**Recovery.** `AMDKFD_IOC_SET_CU_MASK` with an all-ones mask makes KFD unmap
+and remap a queue. A process may call it on its own queues without root. In
+39 of 39 stalls the pending work then finished, in 1-5 ms where timed, with no
+GPU reset and no driver message. For the 13 rescues made after the output check
+was made sensitive, the burst was replayed from the same random inputs and the
+16 MiB of output was bit-identical each time. With one launch deliberately
+dropped from the replay, the check reported a difference 3 times out of 3.
+
+**What else does and does not free a stalled queue:**
+
+| Action on a stalled queue | Effect |
+| --- | --- |
+| Waiting (up to 3 minutes) | none |
+| Reading `GRBM_STATUS`, dumping HQDs | none |
+| Reading KFD `cu_occupancy`; running another GPU process | none (one stall) |
+| Reading waves through debugfs (`SQ_IND_INDEX`) | queue advances in 7 of 7: it drained in 4, and in 3 it stopped again and a VMID 0 page fault was logged |
+| KFD queue remap | drains, 39 of 39 |
+
+So the queue, its waves and its data are intact, and the rest of the GPU keeps
+working. That fits a lost wake-up in or near the shader sequencer. This is an
+inference: no capture shows which event is lost. It also explains the creeping
+capture below, whose progress came from our own wave reads.
+
+**Settings that do not prevent it** (each still stalled at least once with the
+trigger): GFXOFF disabled, all graphics clock gating disabled
+(`profile_peak`), clocks pinned (`high`), instruction prefetch off, and waiting
+for the GPU after every launch.
+
 ## ZBook replication and wave capture (24 December 2026)
 
 Host: HP ZBook Ultra G1a, `gfx1151`, kernel `7.4.0-2-cachyos`, booted the same
@@ -116,7 +162,8 @@ So a stall is not always one lost wave. Either the queue advances only when
 something disturbs it, such as our own register reads, or it runs orders of
 magnitude too slowly. `scripts/nudge_gfx1151_stall.py` separates the two: it
 follows the read pointer from process memory, without touching a register, and
-then adds one kind of register read at a time. It has not yet run on a stall.
+then adds one kind of register read at a time. On later stalls it showed that
+the wave reads were what moved the queue.
 
 Killing this server logged `MES failed to respond to msg=REMOVE_QUEUE`, then
 `msg=SUSPEND`, then `failed to wait on hqd deactivate`, and left the GPU 100%
@@ -149,7 +196,7 @@ Of three killed stalls, two left the GPU busy and one did not.
 
 ```bash
 ls /sys/class/kfd/kfd/proc/                        # must be empty
-cat /sys/class/drm/card1/device/gpu_busy_percent   # must fall below 10
+cat /sys/bus/pci/devices/<pci-address>/gpu_busy_percent   # must fall below 10
 sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise reset; affects every GPU client
 ```
 
@@ -172,7 +219,11 @@ sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise re
 # after a stall; read-only, about 6 s
 sudo python3 scripts/capture_gfx1151_stall.py PID OUTDIR [--umr UMR_CHECKOUT]
 
-# mitigation A/B: fresh server per round, clean-GPU check, capture on stall
+# mitigation rates without a model; stalls are freed and counted (build steps are in the .cpp)
+python3 scripts/run_gfx1151_kernel_trials.py --out DIR --bin DIR_WITH_BINARY --passes 2 \
+  --arm stock --arm 'pref0 --pref 0' --arm 'keepalive --keepalive 1000'
+
+# mitigation A/B on the real server: fresh server per round, clean-GPU check, capture on stall
 python3 scripts/run_gfx1151_stall_arms.py --out DIR --rounds 3 --seconds 600 \
   --arm default --arm gfxoff-off,gfxoff=0 --arm q1,GPU_MAX_HW_QUEUES=1
 
@@ -186,7 +237,10 @@ python3 scripts/patch_kernel_inst_pref.py OUT_CACHE
 ./stall_kernels --seconds 60 [--pref 0]
 ```
 
-The runner needs passwordless sudo and a host with no other GPU user.
+The runners need passwordless sudo and a host with no other GPU user. All tools
+pick the only gfx1151 by default; pass `--pci` on a host with several GPUs. The
+capture also saves the MES event log, which exists only when the driver was
+loaded with `mes_log_enable=1`.
 
 ## Environment at capture
 
@@ -421,8 +475,9 @@ the only still-valid slot behind it, which is consistent with a dispatch that
 the CP fetched but did not retire. Under that reading, the **first unretired
 dispatch is the q4_t16 dense WMMA prefill kernel**; the cast kernel at the read
 pointer is next in line. If the hardware RPTR convention differs from the HSA
-read-index convention, the cast kernel is the pending head instead. This
-distinction should be confirmed with AMD or with a wave/register capture.
+read-index convention, the cast kernel is the pending head instead. The zbook
+wave capture settles this: the resident waves belong to the slot just behind
+the read pointer, so that slot is the in-flight dispatch.
 
 This is the first capture in this investigation that names the unretired
 kernel dispatch. It does not show whether the kernel's waves are still
@@ -465,7 +520,7 @@ do not assume the stalled queue is permanent, and do not wait to capture it.
 | Hypothesis | Current evidence | Next discriminating test |
 | --- | --- | --- |
 | CP/MES queue-service stall (queue active, no waves) | **Rejected on zbook:** waves of the head dispatch are resident and frozen. Not checked on the Framework host | Run `capture_gfx1151_stall.py` on a Framework stall |
-| Hung wave waiting on an SQC request | One zbook capture: one wave with two unreturned scalar loads, one with no first instruction | More captures; `INST_PREF_SIZE=0` arm |
+| Lost wake-up in or near the shader sequencer | Two captures with a wave that never ran its first instruction and one stopped near a scalar-load wait; wave reads and a queue remap both free the queue | AMD to identify the lost event |
 | Fault in one named kernel | **Weakened:** the head was a Q4 WMMA prefill kernel on one host and a Q5 decode GEMV on the other | Compare heads across more captures |
 | Barrier/signal dependency problem | Three `BARRIER_AND` packets are queued behind the head; their signal values were not captured | Capture the dependency signal values at stall; check whether the head kernel is waiting on a signal or the queue is waiting on a barrier |
 | Multi-queue / oversubscription / cross-HQD interaction | Process had two 1 MiB queues and one 4 KiB queue; TheRock#9306 reports queue-count and GFXOFF workarounds | Run matched rounds with `GPU_MAX_HW_QUEUES=1` and `2`, and with GFXOFF disabled, resetting the GPU between rounds |
@@ -474,7 +529,8 @@ do not assume the stalled queue is permanent, and do not wait to capture it.
 Additional observations from TheRock#9306:
 
 - their stuck HQDs had `CP_HQD_PERSISTENT_STATE` bit 31 set; this capture's
-  stalled HQD had bit 31 clear;
+  stalled HQD had bit 31 clear. That bit is `DISP_ACTIVE` and does not separate
+  the two classes; resident waves do;
 - no `Runlist is getting oversubscribed` line was logged during this capture;
 - their report separates a GFXOFF-related class from a barrier-signal
   over-decrement class; neither is proven to be the gfx1151 cause.
@@ -556,6 +612,7 @@ mes_event_log-2.txt  da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9b
 1. On gfx1151/MES `0x96`, what is the exact relationship between
    `CP_HQD_PQ_RPTR` and the HSA read index when one packet slot behind the
    pointer remains valid? Is the still-valid slot the in-flight dispatch?
+   **Answered on zbook: yes**, its waves are the resident ones.
 2. Can AMD confirm the gfx1151 HQD decode and the AQL packet at slot 3353?
 3. Why does no user-queue hangcheck, timeout, recovery, or autonomous SIGTERM
    fire while the queue is active and non-empty with `CP_HQD_ERROR=0`?
@@ -565,7 +622,7 @@ mes_event_log-2.txt  da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9b
    known trigger on any gfx11 configuration, or is it only the packet that
    happened to be at the head?
 6. Do the TheRock#9306 workarounds (`GPU_MAX_HW_QUEUES=2`, GFXOFF off) affect
-   this gfx1151 serving stall? Does the persistent-state bit 31 difference
-   separate two hang classes?
+   this gfx1151 serving stall? **Answered on zbook: no** for both. Bit 31 of
+   the persistent state is `DISP_ACTIVE` and does not separate hang classes.
 7. What does the undecoded `amdgpu_mes_event_log` say, and why is it unchanged
    during the stall but changed after teardown in the July capture?

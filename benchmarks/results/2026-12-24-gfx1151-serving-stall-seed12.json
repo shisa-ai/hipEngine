@@ -229,6 +229,10 @@
     "therock_9243": "Dedicated gfx1151 128K stall issue; same outward no-progress family, not proven identical.",
     "therock_9306": "gfx1030/gfx1201 reports a frozen-HQD signature with active HQDs, valid pending AQL packets, no error, and no waves; workarounds reported include GPU_MAX_HW_QUEUES=2 and disabling GFXOFF. Its stuck HQDs had CP_HQD_PERSISTENT_STATE bit31 set; this capture's stalled HQD had bit31 clear. No Runlist oversubscription line was logged in this capture. Not yet established as the same defect."
   },
+  "corrections": [
+    "persistent_state_bit31 is DISP_ACTIVE. It reads both 0 and 1 during healthy work, so it does not separate this stall from TheRock#9306.",
+    "A later zbook wave capture showed that the packet just behind the read pointer is the in-flight dispatch, and that this class has resident waves, unlike TheRock#9306."
+  ],
   "evidence_boundary": "This capture proves an active, non-empty 1 MiB AQL queue with an unretired head dispatch and no reported error, frozen for more than two minutes, plus a named head kernel. It does not prove whether the cause is a stuck shader/wave or a CP/MES queue-service stall, does not prove the named kernel faulty, and does not establish that the later drain was caused by any specific event.",
   "source_hashes": {
     "kfd-hqds.txt": "01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a",

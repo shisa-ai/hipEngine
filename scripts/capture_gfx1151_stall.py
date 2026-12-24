@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Capture a stalled gfx1151 process: HQDs, AQL ring, live waves, status registers.
 
-usage: sudo python3 scripts/capture_gfx1151_stall.py PID OUTDIR [--gap 5] [--umr PATH/TO/umr/checkout]
+usage: sudo python3 scripts/capture_gfx1151_stall.py PID OUTDIR [--gap 5] [--pci 0000:c3:00.0] [--umr PATH/TO/umr/checkout]
 
 Everything is sampled twice so "frozen" is measured. It never halts waves, resets the
 GPU or signals the process, but it does read SQ and CP registers: run it only after a
 stall, never on a round you want to count, because the reads may perturb launching waves.
 Fields that read zero (EXEC, MODE, GPR_ALLOC) mean the wave was busy, not uninitialised.
+The *_identical fields in summary.json cover only this PID's queues; waves cannot be
+attributed, so check other_gpu_processes is empty before trusting the wave fields.
 See docs/reference/DEBUG-GFX1151-SERVING-STALL.md.
 """
 from __future__ import annotations
@@ -35,11 +37,55 @@ MQD_CONTROL HQ_STATUS1 HQ_CONTROL1 EOP_BASE EOP_BASE_HI EOP_CONTROL EOP_RPTR EOP
 CTX_SAVE_BASE_HI CTX_SAVE_CONTROL CNTL_STACK_OFFSET CNTL_STACK_SIZE WG_STATE_OFFSET CTX_SAVE_SIZE GDS ERROR
 EOP_WPTR_MEM AQL_CONTROL PQ_WPTR_LO PQ_WPTR_HI""".split()
 WAVE = "TYPE STATUS PC_LO PC_HI EXEC_LO EXEC_HI HW_ID1 HW_ID2 GPR_ALLOC LDS_ALLOC TRAPSTS IB_STS IB_STS2 IB_DBG1 M0 MODE".split()
-DBG = next(p for p in Path("/sys/kernel/debug/dri").glob("*/amdgpu_wave")).parent
+KFD = Path("/sys/class/kfd/kfd")
+DBG = GPU = None  # set by select()
+
+
+def gpus():
+    """{pci address: {arch, gpu_id, engines, arrays, wgps}} for every GPU KFD knows."""
+    found = {}
+    for node in (KFD / "topology/nodes").iterdir():
+        props = {k: int(v) for k, v in (line.split() for line in (node / "properties").read_text().splitlines())}
+        version, where = props["gfx_target_version"], props["location_id"]
+        if version:
+            arrays = max(1, props["simd_arrays_per_engine"])
+            found[f"{props['domain']:04x}:{where >> 8 & 255:02x}:{where >> 3 & 31:02x}.{where & 7}"] = {
+                "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "gpu_id": int((node / "gpu_id").read_text()),
+                "engines": props["array_count"] // arrays, "arrays": arrays, "wgps": props["cu_per_simd_array"] // 2}
+    return found
+
+
+def select(pci=None):
+    """Point this module at one GPU: the given PCI address, or the only gfx1151."""
+    global DBG, GPU
+    found = gpus()
+    names = [pci] if pci else [name for name, gpu in found.items() if gpu["arch"] == "gfx1151"]
+    if len(names) != 1 or names[0] not in found:
+        raise SystemExit("pass --pci with one of: " + ", ".join(f"{name} ({gpu['arch']})" for name, gpu in found.items()))
+    GPU = found[names[0]] | {"pci": names[0]}
+    if not GPU["arch"].startswith("gfx11"):
+        raise SystemExit(f"{names[0]} is {GPU['arch']}: only the gfx11 wave and HQD layouts are decoded here")
+    DBG = Path("/sys/kernel/debug/dri") / names[0]
+    return GPU
+
+
+def queue_bases(pid):
+    """Ring base addresses of PID's compute queues, with each queue's saved HQD registers."""
+    out, owner = {}, None
+    for block in re.split(r"\n(?=Process |\s+Compute queue)", Path("/sys/kernel/debug/kfd/mqds").read_text()):
+        head = re.match(r"Process (\d+)", block)
+        owner = int(head[1]) if head else owner
+        words = [int(x, 16) for line in re.findall(r"^\s+[0-9a-f]+: (.*)$", block, re.M) for x in line.split()]
+        if owner == pid and "Compute queue" in block and len(words) >= 184:
+            hqd = words[128:184]  # the MQD keeps the HQD registers in dump order from dword 128
+            out[(hqd[9] << 32 | hqd[8]) << 8] = hqd
+    return out
 
 
 def hqds():
     text = Path("/sys/kernel/debug/kfd/hqds").read_text()
+    parts = re.split(r"(?m)^(?=Node \d+, gpu_id )", text)
+    text = next((p for p in parts if re.match(rf"Node \d+, gpu_id {GPU['gpu_id']:x}:", p)), text)
     out, name, vals = [], None, []
     for line in text.splitlines() + [" Inst 9, CP Pipe 9, Queue 9"]:
         m = re.search(r"CP Pipe (\d+), Queue (\d+)", line)
@@ -54,9 +100,9 @@ def hqds():
 
 def waves():
     found, fd = [], os.open(DBG / "amdgpu_wave", os.O_RDONLY)
-    for se in range(2):
-        for sh in range(2):
-            for wgp in range(5):
+    for se in range(GPU["engines"]):
+        for sh in range(GPU["arrays"]):
+            for wgp in range(GPU["wgps"]):
                 for simd in range(4):
                     for wave in range(16):
                         pos = se << 7 | sh << 15 | (wgp << 2 | simd) << 23 | wave << 31
@@ -81,7 +127,13 @@ class Mem:
             return b""
 
     def symbols(self, addr):
-        """(base, [(value, size, name)]) for the loaded code object holding addr."""
+        """(base, [(value, size, name)]) for the loaded code object holding addr, or None."""
+        try:
+            return self.parse(addr)
+        except (KeyError, ValueError, struct.error):  # unusual ELF: callers fall back to the raw address
+            return None
+
+    def parse(self, addr):
         page = addr & ~0xFFF
         for _ in range(16384):
             if page in self.elfs:
@@ -122,6 +174,8 @@ class Mem:
 
 
 def packet(mem, raw):
+    if len(raw) < 64:
+        return {"type": "UNREADABLE"}
     head = struct.unpack_from("<H", raw)[0]
     kind = head & 0xFF
     out = {"header": hex(head), "type": {1: "INVALID", 2: "DISPATCH", 3: "BARRIER_AND", 5: "BARRIER_OR", 0: "VENDOR"}.get(kind, kind)}
@@ -145,14 +199,21 @@ def main():
     ap.add_argument("pid", type=int)
     ap.add_argument("out", type=Path)
     ap.add_argument("--gap", type=float, default=5)
+    ap.add_argument("--pci", help="GPU to capture; default: the only gfx1151")
     ap.add_argument("--umr", type=Path, help="built umr checkout; adds GRBM/CP/SPI status registers")
     beside = Path(sys.executable).with_name("py-spy")  # sudo's PATH usually lacks the env's bin
     ap.add_argument("--py-spy", default=shutil.which("py-spy") or (str(beside) if beside.exists() else None))
     a = ap.parse_args()
+    gpu = select(a.pci)
     a.out.mkdir(parents=True, exist_ok=True)
-    mem, summary = Mem(a.pid), {"pid": a.pid, "snaps": []}
+    others = [p.name for p in (KFD / "proc").iterdir() if p.name != str(a.pid)]
+    mem, summary = Mem(a.pid), {"pid": a.pid, "gpu": gpu, "other_gpu_processes": others, "snaps": []}
+    owned = queue_bases(a.pid)
     side = {"maps.txt": ["cat", f"/proc/{a.pid}/maps"], "dmesg.txt": ["dmesg", "-T"],
-            "mqds.txt": ["cat", "/sys/kernel/debug/kfd/mqds"], "rls.txt": ["cat", "/sys/kernel/debug/kfd/rls"]}
+            "mqds.txt": ["cat", "/sys/kernel/debug/kfd/mqds"], "rls.txt": ["cat", "/sys/kernel/debug/kfd/rls"],
+            "kfd-proc.txt": ["grep", "-r", "", str(KFD / f"proc/{a.pid}")]}
+    # the MES log needs amdgpu.mes_log_enable=1; its file then holds the error text instead
+    side |= {f"{name}.txt": ["cat", str(DBG / f"amdgpu_{name}")] for name in ("mes_event_log", "fence_info", "vm_info")}
     if a.py_spy:
         side["pyspy.txt"] = [a.py_spy, "dump", "--pid", str(a.pid)]
     procs = [subprocess.Popen(cmd, stdout=open(a.out / name, "wb"), stderr=subprocess.STDOUT) for name, cmd in side.items()]
@@ -172,10 +233,11 @@ def main():
             if q["ACTIVE"] & 1 and q["VMID"]:
                 size = 2 << (q["PQ_CONTROL"] & 63)
                 pend = ((q["PQ_WPTR_LO"] - q["PQ_RPTR"]) % size) // 16
-                snap["queues"][name] = {k: hex(q[k]) for k in ("PQ_RPTR", "PQ_WPTR_LO", "PERSISTENT_STATE", "HQ_STATUS0",
+                base = (q["PQ_BASE_HI"] << 32 | q["PQ_BASE"]) << 8
+                snap["queues"][name] = {"owned": base in owned} | {k: hex(q[k]) for k in ("PQ_RPTR", "PQ_WPTR_LO", "PERSISTENT_STATE", "HQ_STATUS0",
                     "IQ_TIMER", "EOP_RPTR", "EOP_WPTR", "ERROR", "DEQUEUE_REQUEST", "CNTL_STACK_OFFSET", "DOORBELL")} | {"pending": pend}
-                if n == 1 and pend:
-                    base, slots = (q["PQ_BASE_HI"] << 32 | q["PQ_BASE"]) << 8, size // 16
+                if n == 1 and pend and base in owned:  # another process's ring is not in this one's memory
+                    slots = size // 16
                     ring = mem.read(base, size * 4)
                     (a.out / f"ring-{name}.bin").write_bytes(ring)
                     head = q["PQ_RPTR"] // 16 % slots
@@ -194,11 +256,18 @@ def main():
             blob += chunk
         (a.out / f"code-{base:x}.elf").write_bytes(blob)
     for p in procs:
-        p.wait(timeout=30)
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # one blocked log must not lose the rest
+            p.kill()
+            summary.setdefault("timed_out", []).append(p.args)
     s1, s2 = summary["snaps"]
     w1, w2 = (json.loads((a.out / f"waves-{n}.json").read_text()) for n in (1, 2))
-    summary["hqds_identical"] = (a.out / "hqds-1.txt").read_bytes() == (a.out / "hqds-2.txt").read_bytes()
-    summary["wave_pcs_identical"] = {w["loc"]: w["PC"] for w in w1} == {w["loc"]: w["PC"] for w in w2}
+    ours = [{name: {k: v for k, v in q.items() if k not in ("packets", "head_slot")} for name, q in s["queues"].items() if q["owned"]}
+            for s in (s1, s2)]
+    summary["hqds_identical"] = bool(ours[0]) and ours[0] == ours[1]
+    same = lambda *keys: bool(w1) and {w["loc"]: [w[k] for k in keys] for w in w1} == {w["loc"]: [w[k] for k in keys] for w in w2}
+    summary["wave_pcs_identical"], summary["waves_identical"] = same("PC"), same("PC", "STATUS", "IB_STS", "TRAPSTS")
     (a.out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
 

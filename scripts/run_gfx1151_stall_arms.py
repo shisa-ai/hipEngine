@@ -27,9 +27,18 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DEVICE = next(p.parent for p in Path("/sys/class/drm").glob("card*/device/pp_od_clk_voltage"))
-HWMON = next((DEVICE / "hwmon").glob("hwmon*"))
-DEBUGFS = f"/sys/kernel/debug/dri/{DEVICE.resolve().name}"
+sys.path.insert(0, str(REPO / "scripts"))
+import capture_gfx1151_stall as capture  # noqa: E402
+
+DEVICE = HWMON = DEBUGFS = None  # set by use_gpu()
+
+
+def use_gpu(pci: str | None) -> None:
+    """Select the GPU by PCI address, or the only gfx1151."""
+    global DEVICE, HWMON, DEBUGFS
+    DEVICE = Path("/sys/bus/pci/devices") / capture.select(pci)["pci"]
+    HWMON = next((DEVICE / "hwmon").glob("hwmon*"))
+    DEBUGFS = str(capture.DBG)
 
 
 def sudo(*cmd: str, data: bytes | None = None) -> bytes:
@@ -54,7 +63,16 @@ def set_gfxoff(allowed: int) -> None:
 
 
 def clients() -> list[str]:
-    return [p.name for p in Path("/sys/class/kfd/kfd/proc").iterdir()]
+    """Processes using this GPU. With several GPUs, those that hold no queue on it do not count."""
+    here, only = str(capture.GPU["gpu_id"]), len(capture.gpus()) == 1
+    return [p.name for p in Path("/sys/class/kfd/kfd/proc").iterdir()
+            if only or here in [read(q) for q in p.glob("queues/*/gpuid")]]
+
+
+def max_sclk() -> int:
+    """Highest MHz the clock table currently allows."""
+    table = read(DEVICE / "pp_od_clk_voltage").split("OD_SCLK:")[1].split("OD_")[0]
+    return max(int(x) for x in re.findall(r"(\d+)\s*Mhz", table, re.I))
 
 
 def idle(seconds: float = 8) -> bool:
@@ -98,10 +116,10 @@ def telemetry(path: Path, stop: threading.Event) -> None:
 
 
 def probe(every: float, path: Path, stop: threading.Event) -> None:
-    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import capture_gfx1151_stall as c\n"
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import capture_gfx1151_stall as c; c.select(sys.argv[3])\n"
             "while True:\n    c.hqds(); print(time.time(), len(c.waves()), flush=True); time.sleep(float(sys.argv[2]))")
     with path.open("wb") as log:
-        child = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code, str(REPO / "scripts"), str(every)],
+        child = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code, str(REPO / "scripts"), str(every), capture.GPU["pci"]],
                                  stdout=log, stderr=subprocess.STDOUT)
         stop.wait()
         sudo("kill", str(child.pid))
@@ -123,6 +141,15 @@ def wait_ready(server: subprocess.Popen, port: int, limit: float) -> float:
     raise SystemExit(f"server not ready after {limit:.0f} s")
 
 
+def nudge(pid: int, out: Path, *options: str) -> list[dict]:
+    """Run the nudge test and keep its output. Never raises: the capture after it matters more."""
+    command = ["sudo", "-n", "timeout", "120", sys.executable, str(REPO / "scripts/nudge_gfx1151_stall.py"), str(pid),
+               "--pci", capture.GPU["pci"], *options]
+    done = subprocess.run(command, capture_output=True, text=True)
+    (out / "nudge.jsonl").write_text(done.stdout + done.stderr)
+    return [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{") and line.endswith("}")]
+
+
 def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
     name, *pairs = spec.split(",")
     settings = dict(p.split("=", 1) for p in pairs)
@@ -140,7 +167,7 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
             set_sclk(int(sclk))
         if gfxoff is not None:
             set_gfxoff(int(gfxoff))
-        env = os.environ | {"HIPENGINE_HIP_ARCH": "gfx1151"} | settings
+        env = {"HIPENGINE_HIP_ARCH": capture.GPU["arch"]} | os.environ | settings
         with (out / "server.log").open("wb") as log:
             server = subprocess.Popen(
                 [sys.executable, "-c", "import sys; from hipengine.cli import main; sys.exit(main())", "serve",
@@ -153,26 +180,23 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
             threading.Thread(target=probe, args=(float(every), out / "probe.log", stop), daemon=True).start()
         traffic = subprocess.run(
             [sys.executable, str(REPO / "scripts/repro_gfx1151_serving_stall.py"), "--model", "pilot", "--url",
-             f"http://127.0.0.1:{args.port}", "--seconds", str(args.seconds), "--timeout", "12", "--seed", str(seed)],
+             f"http://127.0.0.1:{args.port}", "--seconds", str(args.seconds), "--timeout", str(args.timeout), "--seed", str(seed)],
             capture_output=True, text=True)
         match = re.search(r"(STALL|CLEAN)\D+(\d+) requests, (\d+) s", traffic.stdout)
         if not match:
             raise SystemExit(f"traffic failed, round is void:\n{traffic.stdout}{traffic.stderr}")
         row = {"arm": name, "spec": spec, "seed": seed, "result": match[1], "requests": int(match[2]),
                "seconds": int(match[3]), "ready_s": round(ready), "gpu_reset_before": was_reset,
-               "kernel": os.uname().release, "sclk_table": read(DEVICE / "pp_od_clk_voltage").split()[4], "epoch": int(time.time())}
+               "kernel": os.uname().release, "max_sclk_mhz": max_sclk(), "timeout_s": args.timeout, "epoch": int(time.time())}
         stop.set()
         with (args.out / "results.jsonl").open("a") as results:  # keep the outcome even if capture fails
             results.write(json.dumps(row) + "\n")
         if match[1] == "STALL" and args.nudge:  # before the capture, whose own reads may restart the queue
-            nudged = subprocess.run(["sudo", "-n", sys.executable, str(REPO / "scripts/nudge_gfx1151_stall.py"), str(server.pid)],
-                                    capture_output=True, text=True)
-            (out / "nudge.jsonl").write_text(nudged.stdout + nudged.stderr)
-            row["nudge"] = [json.loads(x) for x in nudged.stdout.splitlines()]
+            row["nudge"] = nudge(server.pid, out)
         if match[1] == "STALL" and not args.no_capture:
             umr = ["--umr", str(args.umr)] if args.umr else []
             command = ["sudo", "-n", sys.executable, str(REPO / "scripts/capture_gfx1151_stall.py"), str(server.pid),
-                       str(out / "capture"), *umr]
+                       str(out / "capture"), "--pci", capture.GPU["pci"], *umr]
             captured = subprocess.run(command, capture_output=True, text=True)
             if captured.returncode:
                 pid, server = server.pid, None  # leave the stall alive: it is the evidence
@@ -192,6 +216,9 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
             set_gfxoff(1)
     time.sleep(1)
     row["dmesg"] = [re.sub(r"^\[[^]]*\]\s*", "", x)[:160] for x in dmesg()[before:]][:12]
+    log = subprocess.run(["sudo", "-n", "cat", f"{DEBUGFS}/amdgpu_mes_event_log"], capture_output=True)
+    if log.returncode == 0:  # present only with amdgpu.mes_log_enable=1; teardown is what changes it
+        (out / "mes-after-kill.txt").write_bytes(log.stdout)
     row["busy_after_kill"] = not idle(6)  # True: the kill left waves on the GPU
     (out / "result.json").write_text(json.dumps(row, indent=1))
     return row
@@ -206,11 +233,14 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--model", default="/models/gguf/Qwen3.8-27B-Q4_K_M.gguf")
     parser.add_argument("--port", type=int, default=18741)
+    parser.add_argument("--timeout", type=float, default=12, help="seconds without an answer that count as a stall")
+    parser.add_argument("--pci", help="GPU to use; default: the only gfx1151")
     parser.add_argument("--umr", type=Path)
     parser.add_argument("--no-capture", action="store_true")
     parser.add_argument("--nudge", action="store_true", help="on a stall, first test whether register reads restart the queue")
     args = parser.parse_args()
     args.out = args.out.resolve()
+    use_gpu(args.pci)
     for number in range(args.rounds):
         for index, spec in enumerate(args.arm):
             row = run_round(args, spec, args.seed + number * len(args.arm) + index)
