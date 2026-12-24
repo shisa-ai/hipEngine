@@ -102,7 +102,6 @@ from hipengine.speculative.provider import (
 )
 from hipengine.speculative.registry import (
     SpeculativeProviderBudgetAmbiguousError,
-    SpeculativeProviderCapabilities,
     SpeculativeProviderConfig,
     SpeculativeProviderFactory,
     SpeculativeProviderKey,
@@ -261,7 +260,6 @@ __all__ = [
     "AdaptiveBudgetConfig",
     "AdaptiveDepthConfig",
     "SpeculativeProviderBudgetAmbiguousError",
-    "SpeculativeProviderCapabilities",
     "SpeculativeProviderConfig",
     "SpeculativeProviderFactory",
     "SpeculativeProviderKey",

@@ -2,70 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
-from hipengine.speculative import TargetVerifyBatch, compose_speculative_claims
+from hipengine.speculative import TargetVerifyBatch
 from hipengine.speculative.generic import TreeDraftRequest, compile_tree_draft
 from hipengine.speculative.registry import (
-    SpeculativeProviderCapabilities,
     SpeculativeProviderKey,
     register_speculative_provider,
     resolve_speculative_provider,
 )
-
-
-def test_provider_capabilities_explicitly_advertise_chain_tree_and_ownership() -> None:
-    attached = SpeculativeProviderCapabilities(
-        provider_name="nextn",
-        artifact_fingerprint="sha256:nextn",
-        attachment_mode="model_attached",
-        supported_modes=("verify_chain",),
-        max_verifier_rows=8,
-        transaction_mode="journal",
-        provider_state_key="shared_target_hidden",
-        provider_kv_key="shared_target_kv",
-        fixed_transaction_units=(("spec.results", 2),),
-        per_candidate_units=(("spec.rows", 1),),
-        strict_fallback="target_ar",
-    )
-    independent = SpeculativeProviderCapabilities(
-        provider_name="dflash",
-        artifact_fingerprint="sha256:dflash",
-        attachment_mode="independent",
-        supported_modes=("verify_chain", "verify_tree"),
-        max_verifier_rows=16,
-        transaction_mode="journal",
-        provider_state_key="dflash_state_bf16",
-        provider_kv_key="dflash_kv_bf16",
-        fixed_transaction_units=(("provider.state", 4),),
-        per_candidate_units=(("provider.kv", 2), ("spec.rows", 1)),
-        strict_fallback="target_ar",
-    )
-
-    assert attached.supports("verify_chain")
-    assert attached.supports("verify_tree") is False
-    with pytest.raises(NotImplementedError, match="verify_tree"):
-        attached.require_mode("verify_tree")
-    claims = independent.resource_claims(
-        request_id=7, candidate_rows=5, claim_id="provider:7"
-    )
-    assert claims.units_by_pool() == {
-        "provider.kv": 10,
-        "provider.state": 4,
-        "spec.rows": 5,
-    }
-    assert all(claim.lifetime is ClaimLifetime.TRANSACTION for claim in claims.claims)
-    combined = compose_speculative_claims(
-        "cycle:7",
-        {
-            "provider": claims,
-            "target": ResourceClaimSet.from_mapping(
-                "target:7", {"target.txn": 8}, request_id=7,
-                lifetime=ClaimLifetime.TRANSACTION,
-            ),
-        },
-    )
-    assert combined.request_id == 7
-    assert combined.units_by_pool()["provider.kv"] == 10
 
 
 def test_generic_provider_registry_resolves_attached_and_independent_plugins() -> None:

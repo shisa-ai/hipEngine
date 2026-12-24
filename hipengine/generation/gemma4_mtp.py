@@ -88,7 +88,6 @@ from hipengine.speculative.accounting import (
 from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.registry import (
     QUANT_AGNOSTIC,
-    SpeculativeProviderCapabilities,
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
     register_speculative_provider,
@@ -255,28 +254,14 @@ class Gemma4MTPTextProvider:
         return self._drafter
 
     def capabilities(self) -> dict[str, Any]:
-        row = SpeculativeProviderCapabilities(
-            provider_name=self.provider_name,
-            artifact_fingerprint="model_attached_sidecar",
-            attachment_mode="model_attached",
-            supported_modes=("verify_chain",),
-            # The verify forwards the sampled token plus every draft.
-            max_verifier_rows=self.candidate_budget + 1,
-            transaction_mode="batched_exact_target_verify",
-            provider_state_key="gemma4_mtp_assistant_state",
-            provider_kv_key="gemma4_mtp_assistant_kv",
-            fixed_transaction_units=(("gemma4_mtp.request", 1),),
-            per_candidate_units=(("gemma4_mtp.candidate", 1),),
-            strict_fallback="target_ar",
-        )
         return {
-            "provider_name": row.provider_name,
-            "artifact_fingerprint": row.artifact_fingerprint,
-            "attachment_mode": row.attachment_mode,
-            "supported_modes": list(row.supported_modes),
-            "max_verifier_rows": row.max_verifier_rows,
-            "transaction_mode": row.transaction_mode,
-            "strict_fallback": row.strict_fallback,
+            "provider_name": self.provider_name,
+            "attachment_mode": "model_attached",
+            "supported_modes": ["verify_chain"],
+            # The verify forwards the sampled token plus every draft.
+            "max_verifier_rows": self.candidate_budget + 1,
+            "transaction_mode": "batched_exact_target_verify",
+            "strict_fallback": "target_ar",
             "candidate_budget": self.candidate_budget,
             "streaming_mode": "buffered_public",
             "verify_equivalence": self._verify_equivalence(),

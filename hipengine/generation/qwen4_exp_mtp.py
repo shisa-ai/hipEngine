@@ -44,14 +44,12 @@ from hipengine.speculative.accounting import (
     speculative_output_accounting,
 )
 from hipengine.speculative.registry import (
-    SpeculativeProviderCapabilities,
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
     register_speculative_provider,
 )
 
 _PROVIDER = "qwen4_exp_mtp"
-_SIDECAR_SHA256 = "9db03a687670608286e99b563fcc86d0ee76c8dd863f64b2afc0b54eb0eb975d"
 # The depth an omitted caller gets. The adapter accepts 1..4; the registration
 # carries this default so server capability reads need no load.
 _DEFAULT_CANDIDATE_BUDGET = 4
@@ -175,27 +173,14 @@ class Qwen4ExpMTPTextProvider:
         begin(self._draft_special_ids)
 
     def capabilities(self) -> dict[str, Any]:
-        row = SpeculativeProviderCapabilities(
-            provider_name=self.provider_name,
-            artifact_fingerprint=_SIDECAR_SHA256,
-            attachment_mode="model_attached",
-            supported_modes=("verify_chain",),
-            max_verifier_rows=4,
-            transaction_mode="serial_exact_target_verify",
-            provider_state_key="qwen4exp_mtp_dense_state",
-            provider_kv_key="qwen4exp_mtp_dense_kv",
-            fixed_transaction_units=(("qwen4exp_mtp.request", 1),),
-            per_candidate_units=(("qwen4exp_mtp.candidate", 1),),
-            strict_fallback="target_ar",
-        )
         return {
-            "provider_name": row.provider_name,
-            "artifact_fingerprint": row.artifact_fingerprint,
-            "attachment_mode": row.attachment_mode,
-            "supported_modes": list(row.supported_modes),
-            "max_verifier_rows": row.max_verifier_rows,
-            "transaction_mode": row.transaction_mode,
-            "strict_fallback": row.strict_fallback,
+            "provider_name": self.provider_name,
+            "attachment_mode": "model_attached",
+            "supported_modes": ["verify_chain"],
+            # The verify forwards the sampled token plus every draft.
+            "max_verifier_rows": self.candidate_budget + 1,
+            "transaction_mode": "serial_exact_target_verify",
+            "strict_fallback": "target_ar",
             "candidate_budget": self.candidate_budget,
             "context_limit": int(self.draft.max_sequence_length),
             "streaming_mode": "committed_tokens",
