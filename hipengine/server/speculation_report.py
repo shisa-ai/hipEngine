@@ -16,6 +16,7 @@ from hipengine.generation import (
     SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS,
     SPECULATIVE_MTP_INCOMPATIBLE_FIELDS,
 )
+from hipengine.generation.speculative_controls import SESSION_CONTROL
 from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
     _configured_provider_is_loaded,
@@ -108,9 +109,9 @@ def _speculative_mtp_capability(config: ServerConfig, *, engine: Any | None = No
                 ["sampled"] if "temperature" in supported_fields else []
             ),
             "incompatible_fields": [
-                field for field in SPECULATIVE_MTP_INCOMPATIBLE_FIELDS
+                field for field in (*SPECULATIVE_MTP_INCOMPATIBLE_FIELDS, "grammar", SESSION_CONTROL)
                 if field not in supported_fields
-            ] + ["grammar", "resident_session_key"],
+            ],
             "incompatible_conditions": {
                 field: condition for field, condition in SPECULATIVE_MTP_INCOMPATIBLE_CONDITIONS.items()
                 if field not in supported_fields

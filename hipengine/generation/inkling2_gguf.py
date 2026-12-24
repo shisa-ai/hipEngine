@@ -220,6 +220,9 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         self._owned.callback(provider.close)
         self._draft_provider = provider
 
+    def speculative_capabilities(self):
+        return {} if self._draft_provider is None else self._draft_provider.capabilities()
+
     def generate_speculative_mtp_detailed(self, request):
         if self._draft_provider is None:
             raise NotImplementedError("Inkling GGUF DSpark requires a compatible draft_model GGUF sidecar")
