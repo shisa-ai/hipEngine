@@ -114,3 +114,25 @@ def test_server_answers_an_image_request(model):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["hipengine"]["multimodal"] and body["usage"]["prompt_tokens"] == 8 + 18 + 8
+
+
+def test_server_separates_reasoning_the_prompt_opened(model, tmp_path):
+    """A template that opens the thinking block leaves no opening marker in the output."""
+    from fastapi.testclient import TestClient
+
+    from hipengine.chat.hy4 import HY4_THINK_OPEN
+    from hipengine.server import ServerConfig, create_app
+
+    for item in model.iterdir():
+        if item.name != "chat_template.jinja":
+            (tmp_path / item.name).symlink_to(item)
+    template = (model / "chat_template.jinja").read_text()
+    (tmp_path / "chat_template.jinja").write_text(template + HY4_THINK_OPEN)
+    content = [{"type": "image_url", "image_url": {"url": png(picture(0))}}, {"type": "text", "text": "what"}]
+    with TestClient(create_app(ServerConfig(model=str(tmp_path), served_model_name="hy41",
+                                            max_context_tokens=1024))) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "hy41", "messages": [{"role": "user", "content": content}], "max_tokens": 6, "temperature": 0})
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert message["reasoning_content"] and not message["content"]
