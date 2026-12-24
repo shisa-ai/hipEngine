@@ -189,6 +189,14 @@ Clock gating off is the only clear effect (one-sided p = 0.0003). It is not a
 guarantee: it stalled once in an earlier 10 s run. The rest are no better than
 stock, or not clearly so. Pinning the clocks (`high`) also stalled.
 
+**Capping the GPU clock at 2,000 MHz lowers the rate but does not prevent the
+stall.** TheRock#10703 reports that this cap stops page faults on another
+gfx1151 machine. With the single-file reproducer, interleaved, it gave 3 stalls
+in 2,367 bursts against 20 in 3,836 uncapped (one-sided p = 0.0083). The
+uncapped runs are 10 / 2,226 at stock settings and 10 / 1,610 in manual mode with
+the stock 2,900 MHz limit, so manual mode is not the cause. Whether the two
+reports share a cause is not known.
+
 ## ZBook replication and wave capture (24 December 2026)
 
 Host: HP ZBook Ultra G1a, `gfx1151`, kernel `7.4.0-2-cachyos`, booted the same
