@@ -1813,10 +1813,11 @@ class _GGUFResumablePrefillState:
     The hidden planes are dedicated session buffers
     (``_prefill_hidden_a``/``_prefill_hidden_b``); the ping-pong phase is
     ``next_layer % 2`` because each completed layer swaps the planes once.
-    ``chunk_plans`` and ``packed_state`` are session-owned and stable across
-    the suspension, so they are referenced rather than rebuilt - rebuilding
-    from ``session.position`` after a poll could drift if any other owner
-    touched the session.
+    ``chunk_plans`` is session-owned and stable across the suspension, so it is
+    referenced rather than rebuilt - rebuilding from ``session.position`` after
+    a poll could drift if any other owner touched the session. The packed
+    workspace is shared: other work may replace it while the prefill is
+    suspended, so each resume asks for ``workspace`` again.
     """
 
     prompts: tuple[tuple[int, ...], ...]
@@ -1824,6 +1825,7 @@ class _GGUFResumablePrefillState:
     chunk_plans: list[dict]
     packed_state: object
     packed_scratch_base: object
+    workspace: dict[str, int]
     layer_types: tuple[str, ...]
     next_layer: int
     total_rows: int
@@ -1951,7 +1953,9 @@ class _GGUFResumablePrefillScratch:
         runtime.memcpy_async(
             destination.ptr,
             source.ptr,
-            int(destination.nbytes),
+            # The shared workspace may have more slots now than when this was
+            # saved, or fewer. This prefill's own slots come first in both.
+            min(int(destination.nbytes), int(source.nbytes)),
             HipMemcpyKind.DEVICE_TO_DEVICE,
             int(stream),
         )
@@ -24381,13 +24385,13 @@ class Qwen35GGUFResidentSession:
                 }
             )
             global_row_base += int(chunk_layout.rows)
-        max_chunk_rows = max(int(entry["layout"].rows) for entry in chunk_plans)
+        workspace = {
+            "slot_count": len(session_tuple),
+            "rows": max(int(entry["layout"].rows) for entry in chunk_plans),
+            "max_sequence_length": max(1024, max_live_count),
+        }
         packed_state, packed_scratch_base = self._ensure_packed_verify_workspace(
-            slot_count=len(session_tuple),
-            rows=max_chunk_rows,
-            max_sequence_length=max(1024, max_live_count),
-            runtime=runtime,
-            require_kv_planes=False,
+            **workspace, runtime=runtime, require_kv_planes=False,
         )
         # The shared oracle key is sound here: within one layer, its chunks
         # run back-to-back and positions never overlap across rounds.
@@ -24455,6 +24459,7 @@ class Qwen35GGUFResidentSession:
             chunk_plans=chunk_plans,
             packed_state=packed_state,
             packed_scratch_base=packed_scratch_base,
+            workspace=workspace,
             layer_types=tuple(
                 str(layer_type)
                 for layer_type in self.runner.weights.config.layer_types
@@ -24572,6 +24577,15 @@ class Qwen35GGUFResidentSession:
                 )
             state.in_place_planes = None
         elif state.scratch is not None:
+            packed_state, packed_scratch_base = self._ensure_packed_verify_workspace(
+                **state.workspace, runtime=runtime, stream=stream, require_kv_planes=False,
+            )
+            state.packed_state = packed_state
+            state.packed_scratch_base = packed_scratch_base
+            # The restore overwrites the Conv/GDN states of whoever held these slots.
+            self._packed_slots.hold(
+                session_tuple, (0,) * len(session_tuple), linear_current=False,
+            )
             self._ensure_bulk_prefill_hidden_capacity(
                 int(state.total_rows),
                 runtime=runtime,

@@ -728,6 +728,7 @@ def test_resumable_layer_outer_segment_grows_before_restoring(monkeypatch) -> No
         chunk_plans=[],
         packed_state=SimpleNamespace(),
         packed_scratch_base=None,
+        workspace={},
         layer_types=("full_attention", "linear_attention"),
         next_layer=1,
         total_rows=2_048,
@@ -737,6 +738,7 @@ def test_resumable_layer_outer_segment_grows_before_restoring(monkeypatch) -> No
         ),
     )
     calls = _probe_growth(session, [])
+    session._ensure_packed_verify_workspace = lambda **kwargs: (SimpleNamespace(), None)
 
     with pytest.raises(_GrowthProbe):
         session._prefill_batch_native_layer_outer_segment(state)

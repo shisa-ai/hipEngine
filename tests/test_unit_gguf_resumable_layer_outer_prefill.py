@@ -652,6 +652,7 @@ def test_budget_spreads_layers_over_remaining_polls(
                 chunk_plans=[],
                 packed_state=None,
                 packed_scratch_base=None,
+                workspace={},
                 layer_types=tuple(_LAYER_TYPES),
                 next_layer=0,
                 total_rows=len(prompt),
@@ -701,7 +702,7 @@ def test_wiring_suspends_in_place_only_for_a_single_slot_server(
         seen.append(kwargs)
         return _GGUFResumablePrefillState(
             prompts=((1,),), sessions=(owner,), chunk_plans=[], packed_state=None,
-            packed_scratch_base=None, layer_types=tuple(_LAYER_TYPES), next_layer=1,
+            packed_scratch_base=None, workspace={}, layer_types=tuple(_LAYER_TYPES), next_layer=1,
             total_rows=1,
         )
 
@@ -855,6 +856,61 @@ def test_resume_restores_suspended_state_before_layers(
     )
     assert saved > 0
     assert _layers_run(recorder) == [3, 4]
+
+
+@pytest.mark.parametrize("slots", [1, 4])
+def test_resume_uses_the_workspace_that_replaced_its_own(
+    monkeypatch: pytest.MonkeyPatch, slots: int,
+) -> None:
+    """A decode group between two segments frees the workspace and takes the slots."""
+
+    recorder = _Recorder()
+    owner = _resumable_owner(monkeypatch, recorder)
+    prompt = tuple(range(32))
+    state = owner._prefill_batch_native_layer_outer(
+        (prompt,), sessions=(owner,), chunks=_prompt_rounds(prompt, rows=8), layer_budget=3,
+    )
+    first = {
+        int(buffer.ptr)
+        for buffer in (*state.packed_state.layer_conv_states, *state.packed_state.layer_recurrent_states)
+        if buffer is not None
+    }
+
+    def states(base: int, nbytes: int):
+        return tuple(
+            SimpleNamespace(ptr=base + 0x100 * index, nbytes=nbytes * slots)
+            if layer == LINEAR_ATTENTION else None
+            for index, layer in enumerate(_LAYER_TYPES)
+        )
+
+    replacement = SimpleNamespace(
+        slot_count=slots, layer_conv_states=states(0xC0000, 4096),
+        layer_recurrent_states=states(0xD0000, 8192),
+    )
+    asked: list[dict] = []
+    monkeypatch.setattr(
+        Qwen35GGUFResidentSession, "_ensure_packed_verify_workspace",
+        lambda self, **kwargs: (asked.append(kwargs), (replacement, state.packed_scratch_base))[1],
+    )
+    decoding = (object(), object())
+    owner._packed_slots.hold(decoding, (5, 7), linear_current=True)
+    recorder.copies.clear()
+
+    owner._prefill_batch_native_layer_outer(
+        None, sessions=None, chunks=None, resume_state=state, layer_budget=2,
+    )
+
+    assert [(call["slot_count"], call["rows"], call["max_sequence_length"]) for call in asked] == [
+        (1, 8, 1024)]
+    touched = {address for dst, src, _ in recorder.copies for address in (dst, src)}
+    assert not touched & first, "the resumed prefill used the workspace that was freed"
+    # The saved copy holds one slot, whatever the new workspace holds.
+    assert {n for dst, _, n in recorder.copies if 0xC0000 <= dst < 0xD0000} == {4096}
+    assert {n for dst, _, n in recorder.copies if 0xD0000 <= dst < 0xE0000} == {8192}
+    # The decode group must import its own Conv/GDN states again.
+    slots_now = owner._packed_slots
+    assert slots_now.holds((owner,))
+    assert not any(slots_now.linear_held(0, session, 5) for session in decoding)
 
 
 @pytest.mark.parametrize("budget, plane", [(2, "_prefill_hidden_a"), (3, "_prefill_hidden_b")])
