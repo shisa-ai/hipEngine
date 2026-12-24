@@ -175,9 +175,8 @@ def test_explicit_evidence_admission_takes_the_declared_group_width():
         automatic.as_dict()["static_eligibility"]
     )
     assert automatic.evidence_key == explicit.evidence_key
-    # Automatic policy stays with the measured width; only an explicit request
-    # may form the wider group the declaration covers.
-    assert automatic_eligibility.max_realized_group_rows == 1
+    # The row now records groups of up to four, so automatic requests match.
+    assert automatic_eligibility.max_realized_group_rows == 4
     assert automatic_eligibility.max_candidate_count == 3
 
 

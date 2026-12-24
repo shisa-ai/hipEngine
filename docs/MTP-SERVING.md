@@ -81,7 +81,7 @@ two, or three. Sampled requests and wider groups are refused by name.
 | --- | --- | --- | --- | --- | --- |
 | gfx1100 | bf16 | C1 K≤7; group C2–C8 K≤3 | greedy_fast, sampled | Qwen3.6 Q4_K_M: C1/K3, C2/K2 (dual-promotion rows); Qwen3.8: **no automatic cells** (withdrawn, see below) | all declared cells, incl. Qwen3.8 C2/K2–K3 and C8/K3 rows |
 | gfx1100 | int8_per_token_head | C1 K≤7; group C2–C4 K≤3 | greedy_fast, sampled | declaration-scoped (no rows of its own) | yes |
-| gfx1151 | bf16 | C1 K≤7; group C2–C4 K≤3 | greedy_fast, sampled | Qwen3.8 strict C1/K3 (natural25, 1.6445× AR) and cap4-realized C1; **sampled C1–C4/K3** | yes, incl. production C1/C2 rows (explicit-only) |
+| gfx1151 | bf16 | C1 K≤7; group C2–C4 K≤3 | greedy_fast, sampled | Qwen3.8 C1–C4/K3, greedy and sampled | yes |
 | gfx1151 | int8_per_token_head | C1 K≤7; group C2–C4 K≤3 | greedy_fast, sampled | declaration-scoped | yes |
 
 Sampled admission on dense is storage-blind and keyed on the artifact's
@@ -98,6 +98,13 @@ task re-validates on current head — see
 [`QWEN38-27B-GFX1100-CONCURRENCY2-BETTER-MTP.md`](campaigns/QWEN38-27B-GFX1100-CONCURRENCY2-BETTER-MTP.md)
 and the S5/S6 closure in [`SPECDEC2.md`](reference/SPECDEC2.md). gfx1151 is
 governed separately and retains its automatic keys above.
+
+**Qwen3.8 gfx1151 automatic groups.** Default requests draft alone and in groups
+of up to four. Through the server with 64-token replies to 24 different prompts,
+groups of 2, 3 and 4 ran 1.35, 1.12 and 1.18 times as fast as the same requests
+decoding plainly; groups with a long prompt came out about even
+([measurement](../benchmarks/experiments/2026-12-25-automatic-mtp-width-2-4-4yznqoq4rezD.md)).
+More than four at once decode plainly.
 
 ### MoE Qwen (Qwen3.6 GGUF, `Qwen35MoeGGUFModel`)
 

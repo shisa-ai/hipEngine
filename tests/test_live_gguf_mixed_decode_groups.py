@@ -141,6 +141,12 @@ def ran(monkeypatch) -> list[tuple[bool, tuple[int, ...]]]:
     return groups
 
 
+@pytest.mark.parametrize("rows", [2, 3, 4])
+def test_automatic_requests_draft_together(client, ran, rows) -> None:
+    _run(client, [(seed, True, 0.0) for seed in range(rows)], automatic=True)
+    assert any(drafts and len(ids) == rows for drafts, ids in ran), ran
+
+
 def test_neighbours_do_not_spoil_a_rows_drafts(client, ran) -> None:
     """The target rejects a bad draft, so wrong drafter input only shows in what is accepted."""
 

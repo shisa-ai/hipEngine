@@ -114,7 +114,7 @@ def test_w7900_c1_fails_closed_until_packed_target_is_qualified(budget, capacity
     assert decision.selected_candidate_count == 0
 
 
-def test_qwen38_q4km_strict_c1_b3_capacity4_realized_singleton_is_automatic() -> None:
+def test_qwen38_q4km_capacity4_request_may_join_an_automatic_group_of_four() -> None:
     decision = resolve_speculative_mtp_serving_plan(
         Qwen35GGUFModel().speculative_mtp_serving_evidence,
         key=_key(resident_capacity=4),
@@ -123,12 +123,12 @@ def test_qwen38_q4km_strict_c1_b3_capacity4_realized_singleton_is_automatic() ->
     assert decision.admitted is True
     assert decision.selected_route == "speculative_mtp"
     assert decision.selected_candidate_count == 3
-    assert decision.reason == "qualified_automatic_realized_singleton_c1_b3"
+    assert decision.reason == "qualified_automatic_c1_c4_b3"
     assert decision.automatic_eligible is True
     assert decision.strict_fallback_key == "gguf_target_ar"
     assert decision.static_eligibility.state is SpeculativeMTPStaticState.SPECULATIVE_CAPABLE
     assert decision.static_eligibility.max_candidate_count == 3
-    assert decision.static_eligibility.max_realized_group_rows == 1
+    assert decision.static_eligibility.max_realized_group_rows == 4
     assert "realized_group_rows" not in decision.static_eligibility.as_dict()
     assert decision.as_dict()["static_eligibility"]["eligible"] is True
 
@@ -252,7 +252,7 @@ def test_sampled_serving_rows_resolve_c1_c4_and_default_depth(width) -> None:
     ) == 3
 
 
-def test_qwen38_q4km_production_c2_k3_d24_is_explicit_after_ar_rebase() -> None:
+def test_qwen38_q4km_production_c2_k3_is_automatic() -> None:
     evidence = Qwen35GGUFModel().speculative_mtp_serving_evidence
     key = _key(
         realized_group_rows=2,
@@ -271,14 +271,14 @@ def test_qwen38_q4km_production_c2_k3_d24_is_explicit_after_ar_rebase() -> None:
 
     assert singleton.admitted is True
     assert singleton.automatic_eligible is True
-    assert singleton.static_eligibility.max_realized_group_rows == 1
-    assert singleton.reason == "qualified_automatic_realized_singleton_c1_b3"
+    assert singleton.static_eligibility.max_realized_group_rows == 4
+    assert singleton.reason == "qualified_automatic_c1_c4_b3"
     assert decision.admitted is True
     assert decision.selected_route == "speculative_mtp"
     assert decision.selected_candidate_count == 3
-    assert decision.reason == "diagnostic_production_c2_after_ar_rebase"
-    assert decision.automatic_eligible is False
-    assert decision.static_eligibility.max_realized_group_rows == 2
+    assert decision.reason == "qualified_automatic_c2_c4_k3"
+    assert decision.automatic_eligible is True
+    assert decision.static_eligibility.max_realized_group_rows == 4
     assert decision.strict_fallback_key == "gguf_target_ar"
     assert deeper.admitted is False
     assert deeper.reason == "candidate_budget_unmeasured"

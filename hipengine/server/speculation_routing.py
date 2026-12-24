@@ -87,8 +87,7 @@ class _SpeculativeMTPRouteReason(str, Enum):
 
 # Why automatic intent is withheld at a width whose cell executes.
 #
-# Two independent causes have been recorded here, and only the second is what a
-# live c2 overlap actually reports today.
+# Causes recorded here:
 #
 # 1. The INT8 static width bound. A singleton INT8 request selected the C1
 #    declaration (`gguf_dense_int8_native_chain`, depth 7, one row) and carried
@@ -100,16 +99,10 @@ class _SpeculativeMTPRouteReason(str, Enum):
 #    width selects, so an unlisted wider cell still fails closed.
 #
 # 2. The storage a sweep actually runs. `scripts/gguf_mtp_c1c8_server_bench.py`
-#    builds `LLM` and `ServerConfig` without a KV storage selector and has never
-#    contained one, so it runs the product default; `/ready` reports
-#    `effective_kv_storage: bf16` for that construction, and a realized width-2
-#    automatic overlap resolves the retained BF16 row
-#    `qwen38-q4km-gfx1151-production-bf16-c2-k3-d24`, whose
-#    `automatic_eligible` is false and whose reason is
-#    `diagnostic_production_c2_after_ar_rebase`. That is a promotion decision on
-#    a measured cell -- the explicit arm of the same sweep engages it at 25.75
-#    tok/s against its own AR baseline's 10.79 -- so the route that lifts it is
-#    that row's promotion, not a code change here.
+#    builds `LLM` and `ServerConfig` without a KV storage selector, so it runs
+#    the product default; `/ready` reports `effective_kv_storage: bf16` for that
+#    construction. BF16 requests resolve the rows in `hipengine/models/qwen35.py`,
+#    which admit automatic groups of up to four since 2026-12-25.
 #
 # A request that wants the INT8 cell has to reach a server whose `/ready`
 # reports `effective_kv_storage: int8_per_token_head` (the CLI route,

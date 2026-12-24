@@ -269,8 +269,12 @@ _QWEN38_Q4KM_MTP_SERVING_EVIDENCE = (
         resident_capacity=4,
         candidate_budget=3,
         sampling_modes=("greedy_fast",),
-        reason="qualified_automatic_realized_singleton_c1_b3",
+        reason="qualified_automatic_c1_c4_b3",
+        # A row that starts alone may join a group: MTP beat plain decoding at
+        # two, three and four different prompts together.
+        max_realized_group_rows=4,
         evidence_artifacts=(
+            "benchmarks/experiments/2026-12-25-automatic-mtp-width-2-4-4yznqoq4rezD.md",
             "benchmarks/results/2026-08-26-gfx1151-qwen38-q4km-mtp-serving-s4-auto.json",
             "benchmarks/results/2026-08-26-gfx1151-qwen38-q4km-mtp-serving-s5-closure.json",
             "benchmarks/results/2026-08-27-gfx1151-qwen38-realized-singleton-auto.json",
@@ -297,14 +301,16 @@ _QWEN38_Q4KM_MTP_SERVING_EVIDENCE = (
         resident_capacity=4,
         candidate_budget=3,
         sampling_modes=("greedy_fast",),
-        reason="diagnostic_production_c2_after_ar_rebase",
+        reason="qualified_automatic_c2_c4_k3",
+        max_realized_group_rows=4,
         evidence_artifacts=(
+            "benchmarks/experiments/2026-12-25-automatic-mtp-width-2-4-4yznqoq4rezD.md",
             "benchmarks/results/2026-08-28-gfx1151-qwen38-c2-production-q4-rowtile-retained.json",
             "benchmarks/results/2026-08-27-gfx1151-qwen38-dynamic-admission-d3-lifecycle.json",
             "benchmarks/results/2026-08-29-gfx1151-qwen38-mtp-e0-current-baseline.json",
         ),
         strict_fallback_key="gguf_target_ar",
-        automatic_eligible=False,
+        automatic_eligible=True,
     ),
     SpeculativeMTPServingEvidence(
         evidence_key="qwen38-q4km-gfx1100-production-bf16-c2-k2-d24",
