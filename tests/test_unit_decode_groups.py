@@ -99,6 +99,8 @@ class _Bench:
         self.last = {rid: route for route, ids in self.runner.steps for rid in ids}
         published = [rid for plan in self.runner.plans for rid in plan.request_ids]
         assert len(published) == len(set(published)), "a row was reported in two groups"
+        if any(self.loop._speculative_candidate_counts.get(rid) for rid in ran):
+            assert set(ran) <= set(published), "a row ran without a reason"
         prepared = [rid for ids, _ in self.runner.k0_prepares for rid in ids]
         assert len(prepared) == len(set(prepared)), "a row was prepared twice"
         assert all(self.last[rid] == "plain" for rid in prepared), "a drafting row was prepared to stop"
@@ -141,7 +143,7 @@ class _Bench:
     ("MMM", 2, 2, "[MM]+[M]"),
     ("MMMMM", 2, 2, "[MM]+[MM]+[M]"),
     ("MM", 1, 1, "[M]+[M]"),
-    ("MxM", 2, 2, "[M]+x+[M]"),
+    ("MxM", 2, 2, "[M]+[M]+x"),
     ("MMMq", 2, 2, "[MM]+[M]+q"),
     # A limit of zero means: no cycles for this group.
     ("M", 8, 0, "[M]"),
@@ -152,11 +154,14 @@ class _Bench:
     ("MMMp", 8, 2, "[MM]+[M]+p"),
     ("MMp", 1, 1, "[M]+[M]+p"),
     ("MxMp", 1, 1, "[M]+[M]+xp"),
-    ("MMp", 8, 0, "MM+p"),
-    # Today's gap. Plain rows that could share one batch run in several.
-    ("xxp", 8, 0, "xx+p"),
-    ("xxp", 8, 1, "x+x+p"),
-    ("xxx", 8, 2, "xx+x"),
+    ("MMp", 8, 0, "MMp"),
+    # Whatever the reason, the rows that do not draft share one plain batch.
+    ("xxp", 8, 0, "xxp"),
+    ("xxp", 8, 1, "xxp"),
+    ("xxx", 8, 2, "xxx"),
+    ("xMxMp", 2, 2, "[MM]+xxp"),
+    ("jjqp", 8, None, "[jj]+qp"),
+    ("Mjj", 8, 1, "[M]+jj"),
 ])
 def test_groups_of_one_tick(rows, together, width, groups) -> None:
     bench = _Bench(together=together, width=width)

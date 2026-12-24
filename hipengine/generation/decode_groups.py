@@ -26,8 +26,7 @@ from hipengine.speculative.provider import SpeculativeRequestSemantics
 class DecodeGroup:
     """Rows of one physical step, and the plan that says why each drafts or not.
 
-    ``plan`` is ``None`` when there is nothing to report: no row of the tick asked
-    for drafts, or the runner keeps the whole group out of speculation.
+    ``plan`` is ``None`` only when no row of the tick asked for drafts.
     """
 
     work: WorkItem
@@ -81,44 +80,43 @@ class _Tick:
         }
         self.semantics = {rid: describe(rid) for rid in ids}
         self.ids = ids
-        self.split_by_peer = False
 
     # ---------------------------------------------------------------- grouping
 
     def groups(self) -> tuple[DecodeGroup, ...]:
+        """The cycles of this tick, then every remaining row in one plain batch."""
+
+        parts = self._parts()
+        plain = tuple(group for group in parts if not group.drafts)
+        if len(plain) > 1:
+            left = {rid for group in plain for rid in group.work.request_ids}
+            plain = (self._plain(tuple(rid for rid in self.ids if rid in left), *plain),)
+        return (*(group for group in parts if group.drafts), *plain)
+
+    def _parts(self) -> tuple[DecodeGroup, ...]:
         drafting = tuple(rid for rid in self.ids if self.wants[rid])
         if len(drafting) == len(self.ids):
-            bounded = self._bounded(self.ids)
-            if bounded is not None:
-                return bounded
-        groups = self._serve(self.ids)
-        if (any(group.drafts for group in groups) or not drafting
-                or len(drafting) == len(self.ids) or self.split_by_peer):
-            return groups
+            return self._offer(self.ids)
+        parts = self._serve(self.ids)
+        if not drafting or any(group.drafts for group in parts):
+            return parts
         # The provider refused the group as a whole, and some rows never wanted
         # drafts. Offer it the rows that do.
-        served = self._bounded(drafting)
-        if served is None:
-            served = self._serve(drafting)
-            if not any(group.drafts for group in served):
-                return (self._plain(self.ids, *groups, *served),)
-        elif served[0].plan is None:
-            # Kept out of speculation, but the refusal above still explains the rows.
-            served = (self._plain(drafting, *groups),)
-        return (*served, self._plain(tuple(rid for rid in self.ids if not self.wants[rid])))
+        offered = self._offer(drafting)
+        if not any(group.drafts for group in offered):
+            return parts
+        return (*offered, self._plain(tuple(rid for rid in self.ids if not self.wants[rid])))
 
-    def _bounded(self, ids: tuple[int, ...]) -> tuple[DecodeGroup, ...] | None:
-        """Split rows that all draft by the runner's width limit, if they exceed it."""
+    def _offer(self, ids: tuple[int, ...]) -> tuple[DecodeGroup, ...]:
+        """Offer drafting rows in groups no wider than one draft cycle may be."""
 
         limit = getattr(self.runner, "speculative_partition_max_requests", None)
-        if len(ids) < 2 or not callable(limit):
-            return None
-        width = int(limit(self._subset(ids)))
-        if width <= 0:
-            # Zero means this group must not draft at all, not "do not split".
-            return (DecodeGroup(self._subset(ids)),)
-        if len(ids) <= width:
-            return None
+        width = len(ids)
+        if width > 1 and callable(limit):
+            width = int(limit(self._subset(ids)))
+            if width <= 0:
+                # Zero means this group must not draft at all, not "do not split".
+                return (self._plain(ids),)
         return tuple(
             group
             for start in range(0, len(ids), width)
@@ -132,29 +130,22 @@ class _Tick:
         if whole.drafts:
             return (whole,)
         if self.singleton_cycles:
-            alone = [group for rid in ids if self._serves_alone(rid)
-                     for group in (self._decide((rid,)),) if group.drafts]
-            if alone:
-                served = {rid for group in alone for rid in group.work.request_ids}
-                rest = tuple(rid for rid in ids if rid not in served)
-                return (*alone, *((self._plain(rest, whole),) if rest else ()))
-            return (whole,)
+            alone = tuple(
+                group for rid in ids if self._serves_alone(rid)
+                for group in (self._decide((rid,)),) if group.drafts)
+            served = {rid for group in alone for rid in group.work.request_ids}
+            rest = tuple(rid for rid in ids if rid not in served)
+            return (*alone, *((self._plain(rest, whole),) if rest else ()))
         if whole.capability is None and len(ids) > 1:
             # The provider serves one shape, so one row it cannot serve refuses the
             # whole group. A group it refuses although it serves every row alone is
             # too wide instead; splitting that measured slower than decoding plainly.
             able = tuple(rid for rid in ids if self._serves_alone(rid))
             if able and len(able) < len(ids):
-                self.split_by_peer = True
-                parts = (
-                    *(self._bounded(able) or (self._decide(able),)),
-                    self._decide(tuple(rid for rid in ids if rid not in able)),
+                return (
+                    *self._offer(able),
+                    *self._offer(tuple(rid for rid in ids if rid not in able)),
                 )
-                if any(part.drafts for part in parts):
-                    return tuple(sorted(parts, key=lambda part: not part.drafts))
-                if len(parts) == 2 and parts[0].plan is not None:
-                    return (self._plain(ids, *parts),)
-                return parts
         return (whole,)
 
     # ----------------------------------------------------------------- queries
