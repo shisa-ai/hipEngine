@@ -15,7 +15,7 @@ from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("dense_f16_gemm.hip")
@@ -126,7 +126,7 @@ def _make(weight_dtype: str):
             ctypes.c_void_p(stream),
         )
         if err != HIP_SUCCESS:
-            raise RuntimeError(f"{launch_symbol} failed: {active.error_string(err)}")
+            raise HipError(err, f"{launch_symbol} failed: {active.error_string(err)}")
 
     gemm.__name__ = f"dense_f16_gemm_f32_{weight_dtype}w_f32_out"
     return gemm
@@ -172,7 +172,7 @@ def _make_hilo(act_dtype: str, weight_dtype: str):
             ctypes.c_void_p(stream),
         )
         if err != HIP_SUCCESS:
-            raise RuntimeError(f"{symbol} failed: {active.error_string(err)}")
+            raise HipError(err, f"{symbol} failed: {active.error_string(err)}")
 
     gemm.__name__ = f"dense_bf16_hilo_gemm_{act_dtype}h_{weight_dtype}w_f32_out"
     return gemm

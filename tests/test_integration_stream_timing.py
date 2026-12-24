@@ -2,7 +2,7 @@
 import json
 
 from hipengine.generation.registry import FinishDetails, GenerationStreamChunk
-from hipengine.server import api, stream_events
+from hipengine.server import sse, stream_events
 from hipengine.server.chat_output import _ParsedChatOutput
 
 
@@ -56,7 +56,7 @@ def test_complete_backend_chunk_split_into_channels_is_still_buffered(monkeypatc
 def test_precomputed_chat_fragments_do_not_claim_model_decode_rate():
     tracker = stream_events.StreamTimingTracker.start()
     accounting = stream_events.StreamTokenAccounting(lambda text: len(text))
-    events = list(api._chat_stream_parsed(
+    events = list(sse._chat_stream_parsed(
         "id", 0, "model", _ParsedChatOutput("<think>why</think>yes", ()), "stop",
         token_accounting=accounting, include_hipengine=True, stream_started_at=tracker))
     payloads = [json.loads(event.removeprefix("data: ").strip()) for event in events]

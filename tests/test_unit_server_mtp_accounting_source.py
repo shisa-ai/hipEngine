@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.server.api import _mtp_draft_counts
+from hipengine.server.mtp_accounting import _mtp_draft_counts
 
 
 @pytest.mark.parametrize('telemetry', [

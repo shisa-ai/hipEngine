@@ -125,6 +125,8 @@ DENSE_PROJECTION_STEMS: tuple[str, ...] = (
     "dense_wide_kernel",
     "q8_0_dense_wide_bf16_kernel",
     "q8_0_dense_wide_residual_kernel",
+    "q8_0_dense_wide_streamk_partial_kernel",
+    "q8_0_dense_wide_streamk_reduce_kernel",
     "q8_0_dense_split64x128_kernel",
     "gguf_q8_0_prefill_wmma",
     "gguf_q8_0_prefill_dual_wmma",

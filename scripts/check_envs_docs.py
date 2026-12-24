@@ -45,7 +45,7 @@ CONST_DEF = re.compile(
 ENV_ACCESS = re.compile(
     r"(?:os\.environ(?:\.get)?|os\.getenv|environ\.get|getenv|setdefault"
     r"|os\.environ\.pop)\s*\(\s*(?:\"([A-Z0-9_]+)\"|'([A-Z0-9_]+)'"
-    r"|([A-Za-z_][A-Za-z0-9_]*))"
+    r"|([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\())"  # ``setdefault(id(x), ...)`` names no constant.
 )
 ENV_INDEX = re.compile(
     r"os\.environ\[\s*(?:\"([A-Z0-9_]+)\"|'([A-Z0-9_]+)'|([A-Za-z_][A-Za-z0-9_]*))\s*\]"

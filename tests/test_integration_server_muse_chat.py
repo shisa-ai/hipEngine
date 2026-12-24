@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from hipengine.chat.muse_glimmer import MuseGlimmerReasoningParser, MuseGlimmerToolParser
 from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 
 
 class MuseEngine:

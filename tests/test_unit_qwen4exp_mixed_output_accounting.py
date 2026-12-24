@@ -24,7 +24,7 @@ from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
 from hipengine.generation.qwen4_exp_serving_mtp import _RequestRetired
 from hipengine.generation.registry import GenerationOutput
 from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetResult
-from hipengine.server.api import _mtp_response_summary
+from hipengine.server.speculation_report import _mtp_response_summary
 from hipengine.speculative import SpecCycleStage
 from tests.test_unit_qwen4exp_serving_mixed import _cycle_fixture
 

@@ -7,9 +7,14 @@ pytest.importorskip('fastapi')
 from fastapi.testclient import TestClient
 
 from hipengine.generation.registry import GenerationOutput, GenerationStreamChunk, TokenLogprob
-from hipengine.server.api import (
-    ServerConfig, create_app, _chat_logprobs, _chat_visible_content_logprobs,
-    _completion_logprobs, _coerce_token_logprobs, _stream_token_logprobs_for_text_span,
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
+from hipengine.server.engine_calls import _coerce_token_logprobs
+from hipengine.server.logprob_payloads import (
+    _chat_logprobs,
+    _chat_visible_content_logprobs,
+    _completion_logprobs,
+    _stream_token_logprobs_for_text_span,
     _trim_token_logprobs,
 )
 from hipengine.server.chat_output import _strip_chat_terminal_markers

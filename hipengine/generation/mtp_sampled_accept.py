@@ -293,7 +293,7 @@ def observe_published_tokens(
     state: RowSamplingState,
     published: Sequence[int],
     *,
-    forced_positions: Sequence[bool],
+    forced_positions: Sequence[bool] | None,
     observe_text: Callable[[RowSamplingState, int, int], None] | None = None,
 ) -> None:
     """Observe a cycle's published tokens into the request's live sampler state.
@@ -312,8 +312,10 @@ def observe_published_tokens(
     drained the ones the earlier positions spent.
     """
 
-    flags = tuple(bool(flag) for flag in forced_positions)
-    if len(flags) != len(published):
+    # Packed verification returns selected IDs rather than a forced-position
+    # mask. In that case the live queue determines which overrides are due.
+    flags = None if forced_positions is None else tuple(bool(flag) for flag in forced_positions)
+    if flags is not None and len(flags) != len(published):
         raise ValueError(
             f"forced_positions {len(flags)} must align with the "
             f"{len(published)} published tokens"
@@ -321,7 +323,8 @@ def observe_published_tokens(
     for index, token in enumerate(published):
         emitted = int(token)
         state.prepare_for_selection()
-        if flags[index]:
+        forced_here = state.has_forced_tokens if flags is None else flags[index]
+        if forced_here:
             forced = state.pop_forced_token()
             if forced != emitted:
                 raise RuntimeError(
@@ -394,6 +397,14 @@ def sampled_accept_summary(
     for row in range(batch.rows):
         request_id = int(batch.row_to_request[row])
         row_state = prefix_states[row]
+        parent = int(batch.parent_rows[row])
+        if parent >= 0 and row_state.has_token_text_constraint:
+            # A permissive structural tracker can accept text that the strict
+            # parent law excluded. No descendant of that edge is reachable.
+            law = targets[parent]
+            if law is None or law.probability(int(batch.tokens[row])) == 0.0:
+                targets.append(None)
+                continue
         if row_state.token_text_constraint_invalid:
             # The draft token this row was advanced by violates a text-keyed
             # constraint, so no token can follow it and the row has no law. It is

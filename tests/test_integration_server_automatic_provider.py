@@ -107,7 +107,18 @@ def test_request_arriving_during_a_draft_joins_the_ordinary_batch(first_stream, 
     (_SpeculativeFakeLLM(), 'dflash (per request, "speculative": true)'),
 ])
 def test_startup_banner_names_the_provider(fake, text):
-    from hipengine.server.api import _speculation_startup_text
+    from hipengine.server.startup import _speculation_startup_text
 
     assert _speculation_startup_text(
         _config(), capability={"serving_route": False}, budget={}, engine=fake) == text
+
+
+@pytest.mark.parametrize(("provider", "active", "route"), [
+    (None, 0, "speculative"), (None, 1, "default"), (True, 1, "speculative")])
+def test_only_a_request_that_did_not_name_the_provider_gives_it_up(provider, active, route):
+    from hipengine.server.speculation_intent import SpeculationIntent
+    from hipengine.server.speculation_routing import _DispatchRoute
+
+    intent = SpeculationIntent(provider=provider)
+    dispatch = _DispatchRoute("speculative", None, intent).beside(active)
+    assert (dispatch.route, dispatch.intent) == (route, intent)

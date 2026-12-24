@@ -25,7 +25,8 @@ from hipengine.generation.registry import (
     GenerationOutput,
     GenerationTelemetry,
 )
-from hipengine.server.api import _coerce_generation_output, _usage
+from hipengine.server.engine_calls import _coerce_generation_output
+from hipengine.server.usage import _usage
 
 
 class _WordCountingEngine:

@@ -10,11 +10,11 @@ where that split is decided. Its route-selection branches were covered by
 not:
 
 - a server with ``speculative_mtp_serving="off"`` raises
-  ``OpenAIHTTPError(400, code="unsupported_parameter")`` for an explicit
+  ``SpeculationRefusal.INVALID`` (HTTP 400 ``unsupported_parameter``) for an explicit
   request;
 - an engine that cannot run MTP raises
-  ``OpenAIHTTPError(501, error_type="unsupported_feature",
-  code="unsupported_feature")`` for an explicit request.
+  ``SpeculationRefusal.UNSUPPORTED`` (HTTP 501 ``unsupported_feature``) for an
+  explicit request.
 
 In both conditions an automatic request returns the default (autoregressive)
 route instead, and a client that asked for ``speculative_mtp: false`` gets AR
@@ -30,8 +30,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.server.api import (
-    OpenAIHTTPError,
+from hipengine.server.error_payloads import _speculation_refused_http_error
+from hipengine.server.errors import SpeculationRefused
+from hipengine.server.speculation_intent import SpeculationIntent
+from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _speculative_mtp_route_for_request,
 )
@@ -39,7 +41,6 @@ from hipengine.server.api import (
 from tests.test_unit_speculative_sampling_modes import (
     _params,
     _serving_engine,
-    _serving_request,
     _server_config,
 )
 
@@ -47,7 +48,7 @@ from tests.test_unit_speculative_sampling_modes import (
 def _route(*, mode: str, explicit, engine, sampling=None) -> str:
     return _speculative_mtp_route_for_request(
         _server_config(speculative_mtp_serving=mode),
-        _serving_request(explicit),
+        SpeculationIntent(mtp=explicit),
         engine=engine,
         sampling=_params() if sampling is None else sampling,
     )
@@ -65,10 +66,10 @@ def _incapable_engine():
 def test_explicit_request_is_refused_by_name_when_serving_is_off() -> None:
     """A disabled server names the parameter instead of quietly serving AR."""
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(mode="off", explicit=True, engine=_serving_engine("greedy_fast"))
 
-    error = excinfo.value
+    error = _speculation_refused_http_error(excinfo.value)
     assert error.status_code == 400
     assert error.code == "unsupported_parameter"
     assert error.param == "speculative_mtp"
@@ -78,10 +79,11 @@ def test_explicit_request_is_refused_by_name_when_serving_is_off() -> None:
 def test_explicit_request_is_refused_by_name_when_the_engine_cannot_run_mtp() -> None:
     """An incapable engine names the capability instead of quietly serving AR."""
 
-    with pytest.raises(OpenAIHTTPError) as excinfo:
+    with pytest.raises(SpeculationRefused) as excinfo:
         _route(mode="auto", explicit=True, engine=_incapable_engine())
 
-    error = excinfo.value
+    assert not excinfo.value.fewer_rows_may_run
+    error = _speculation_refused_http_error(excinfo.value)
     assert error.status_code == 501
     assert error.code == "unsupported_feature"
     assert error.error_type == "unsupported_feature"
@@ -143,9 +145,9 @@ def test_explicit_request_never_silently_degrades_to_ar() -> None:
     of the failure directly.
     """
 
-    for mode, engine in (
-        ("off", _serving_engine("greedy_fast")),
-        ("auto", _incapable_engine()),
+    for mode, engine, refusal in (
+        ("off", _serving_engine("greedy_fast"), SpeculationRefused),
+        ("auto", _incapable_engine(), SpeculationRefused),
     ):
-        with pytest.raises(OpenAIHTTPError):
+        with pytest.raises(refusal):
             _route(mode=mode, explicit=True, engine=engine)

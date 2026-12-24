@@ -355,6 +355,285 @@ def _hip_available() -> bool:
 _PRODUCTION_MODEL = Path("/models/gguf/Qwen3.8-27B-Q4_K_S.gguf")
 
 
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_bulk_prefill_writes_only_leased_pages(monkeypatch) -> None:
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host
+    from hipengine.kvcache.pool import backing_pages, contiguous_backing_page
+    from hipengine.runtime import qwen35_gguf_full_attention_bulk as bulk
+
+    launches = []
+    original_write = bulk.qwen35_write_paged_kv_mixed_value_bf16_prompt_spans
+
+    def record_write(key_ptr, value_ptr, key_cache_ptr, value_cache_ptr, spans, *args, **kwargs):
+        launches.append((int(key_cache_ptr), int(value_cache_ptr), spans))
+        return original_write(
+            key_ptr, value_ptr, key_cache_ptr, value_cache_ptr, spans, *args, **kwargs
+        )
+
+    monkeypatch.setattr(
+        bulk, "qwen35_write_paged_kv_mixed_value_bf16_prompt_spans", record_write
+    )
+
+    prompt = np.random.RandomState(20261222).randint(16, 248000, size=512).tolist()
+    with Qwen35GGUFResidentSession(
+        _PRODUCTION_MODEL, max_sequence_length=768, defer_kv_allocation=True,
+        use_wmma_prefill=True, use_gemv_decode=True,
+    ) as session:
+        pool = session.create_global_device_kv_pool(page_capacity=5, generation=1)
+
+        def run(expected_pages):
+            allocation = pool.allocate(9, 2)
+            try:
+                assert allocation.block_ids == expected_pages
+                session.bind_device_kv_allocation(pool, allocation)
+                backing = allocation.backing
+                planes = [
+                    next(buf for buf in buffers if buf is not None)
+                    for buffers in (backing.full_key_caches, backing.full_value_caches)
+                ]
+                for plane in planes:
+                    session.runtime.memset(plane.ptr, 0, plane.nbytes)
+                launches.clear()
+                result = session.prefill(prompt, use_bulk=True, return_logits=True)
+                for plane in planes:
+                    host = np.empty(plane.nbytes, dtype=np.uint8)
+                    copy_device_to_host(host.ctypes.data, plane, runtime=session.runtime)
+                    written = host.reshape(backing.pages, -1).any(axis=1)
+                    assert tuple(np.flatnonzero(written)) == expected_pages
+                assert launches, "no actual KV-write launch was observed"
+                plane_ranges = tuple(
+                    (
+                        int(key.ptr),
+                        int(key.ptr) + int(key.nbytes),
+                        int(value.ptr),
+                        int(value.ptr) + int(value.nbytes),
+                    )
+                    for key, value in zip(
+                        backing.full_key_caches,
+                        backing.full_value_caches,
+                        strict=True,
+                    )
+                    if key is not None and value is not None
+                )
+                assert plane_ranges
+                base_row = contiguous_backing_page(allocation)
+                local_pages = np.asarray(backing_pages(allocation), dtype=np.int32)
+                for key_cache_ptr, value_cache_ptr, spans in launches:
+                    assert any(
+                        key_start <= key_cache_ptr < key_end
+                        and value_start <= value_cache_ptr < value_end
+                        for key_start, key_end, value_start, value_end in plane_ranges
+                    ), "KV write launched outside the leased backing planes"
+                    if base_row is None:
+                        table = spans.base_offsets
+                        host = np.empty(table.numel, dtype=np.int32)
+                        copy_device_to_host(
+                            host.ctypes.data,
+                            DeviceBuffer(table.ptr, host.nbytes),
+                            runtime=session.runtime,
+                        )
+                        np.testing.assert_array_equal(
+                            host.reshape(table.shape)[0], local_pages
+                        )
+                assert result.logits.size and np.isfinite(result.logits).all()
+                return result.logits.copy()
+            finally:
+                if session.device_kv_allocation is allocation:
+                    session.unbind_device_kv_allocation()
+                pool.release(9)
+
+        try:
+            baseline = run((0, 1))
+            pool.allocate(1, 1)  # A different live request owns page zero.
+            np.testing.assert_array_equal(baseline, run((1, 2)))
+            pool.allocate(2, 1)
+            pool.allocate(3, 1)
+            pool.release(2)  # Leave a hole between two live allocations.
+            np.testing.assert_array_equal(baseline, run((1, 3)))
+        finally:
+            for request_id in pool.allocations:
+                pool.release(request_id)
+            pool.close()
+
+
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_shared_prefix_suffix_preserves_attention_across_placements(monkeypatch) -> None:
+    """Move only the private page while extending the same long prompt."""
+    from hipengine.core.memory import copy_device_to_host
+
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    prompt = np.random.RandomState(20261222).randint(16, 248000, size=576).tolist()
+    monkeypatch.setenv("HIPENGINE_GGUF_GAPPED_GATHER", "1")
+    options = dict(
+        max_sequence_length=768, defer_kv_allocation=True,
+        use_wmma_prefill=True, use_gemv_decode=True,
+    )
+    with (
+        Qwen35GGUFResidentSession(_PRODUCTION_MODEL, **options) as source,
+        Qwen35GGUFResidentSession(_PRODUCTION_MODEL, shared_runner=source.runner, **options) as peer,
+    ):
+        pool = source.create_device_kv_pool(
+            initial_pages=5, low_water_pages=5, high_water_pages=5,
+            chunk_pages=5, idle_grace_seconds=0.0,
+        )
+        leases = []
+        try:
+            leases.append(pool.allocate(1, 1))  # Shift the shared prefix off page zero.
+            prefix = pool.allocate(2, 2)
+            leases.append(prefix)
+            source.bind_device_kv_allocation(pool, prefix)
+            source.prefill_batch_native([prompt[:512]], sessions=[source], full_prompt_lengths=[512])
+            assert source.position == 512
+            assert source.last_packed_prefill_plan["device_kv_contiguous_base_rows"] == [256]
+            launch = type(source.runner)._run_full_attention_prefill_layer_aotriton
+            routes = []
+
+            def observe(runner, *args, **kwargs):
+                assert kwargs["aotriton_min_tokens"] == 1
+                return launch(runner, *args, **kwargs, route_sink=routes)
+
+            monkeypatch.setattr(type(source.runner), "_run_full_attention_prefill_layer_aotriton", observe)
+            observations = []
+            def prefix_bytes():
+                planes = []
+                for buffers in (prefix.backing.full_key_caches, prefix.backing.full_value_caches):
+                    plane = next(buf for buf in buffers if buf is not None)
+                    host = np.empty(plane.nbytes, dtype=np.uint8)
+                    copy_device_to_host(host.ctypes.data, plane, runtime=source.runtime)
+                    planes.append(host.reshape(prefix.backing.pages, -1)[1:3].tobytes())
+                return planes
+
+            original = prefix_bytes()
+            for request_id in (3, 4):
+                # Hold both forks for a mixed batch after the single-slot controls.
+                allocation = pool.fork_copy_on_write(
+                    request_id, prefix.block_ids, suffix_pages=1, first_divergent_token=512,
+                )
+                leases.append(allocation)
+                assert allocation.block_ids == (1, 2, request_id)
+                peer.bind_device_kv_allocation(pool, allocation)
+                try:
+                    peer.reset()
+                    assert peer.clone_prefix_state_from(source, position=512) > 0
+                    routes.clear()
+                    result, = peer.prefill_batch_native(
+                        [prompt[512:]], sessions=[peer], full_prompt_lengths=[len(prompt)],
+                        return_logits=True,
+                    )
+                    assert peer.position == len(prompt)
+                    plan = peer.last_packed_prefill_plan
+                    assert plan["device_kv_contiguous_base_rows"] == ([256] if request_id == 3 else [None])
+                    assert plan["gapped_gather_slots"] == ([] if request_id == 3 else [0])
+                    assert plan["chunk_rows"] == [64]
+                    assert routes and result.logits.size and np.isfinite(result.logits).all()
+                    observations.append((tuple(routes), result.token_id, result.logits.copy()))
+                finally:
+                    peer.unbind_device_kv_allocation()
+            assert observations[0][:2] == observations[1][:2]
+            np.testing.assert_array_equal(observations[0][2], observations[1][2])
+            assert prefix_bytes() == original
+
+            # Keep token order fixed while swapping the contiguous and gapped leases.
+            suffixes = [prompt[512:], prompt[512:][::-1]]
+            with Qwen35GGUFResidentSession(
+                _PRODUCTION_MODEL, shared_runner=source.runner, **options,
+            ) as other:
+                sessions = (peer, other)
+                mixed = []
+                for gap in (1, 0):
+                    forks = leases[-2:] if gap else leases[-2:][::-1]
+                    try:
+                        for slot, fork in zip(sessions, forks, strict=True):
+                            slot.bind_device_kv_allocation(pool, fork)
+                            slot.reset()
+                            assert slot.clone_prefix_state_from(source, position=512) > 0
+                        routes.clear()
+                        results = peer.prefill_batch_native(
+                            suffixes, sessions=sessions, full_prompt_lengths=[576, 576],
+                            return_logits=True,
+                        )
+                        assert peer.last_packed_prefill_plan["gapped_gather_slots"] == [gap]
+                        assert tuple(routes) == observations[0][0] * 2
+                        assert prefix_bytes() == original
+                        assert all(slot.position == 576 for slot in sessions)
+                        logits = np.stack([result.logits for result in results])
+                        assert logits.shape[0] == 2 and np.isfinite(logits).all()
+                        assert not np.array_equal(logits[0], logits[1])
+                        mixed.append(logits)
+                    finally:
+                        for slot in sessions:
+                            if slot.device_kv_allocation is not None:
+                                slot.unbind_device_kv_allocation()
+                np.testing.assert_array_equal(*mixed)
+        finally:
+            if source.device_kv_allocation is not None:
+                source.unbind_device_kv_allocation()
+            for lease in reversed(leases):
+                pool.release(lease.request_id)
+            pool.close()
+
+
+@pytest.mark.skipif(not _PRODUCTION_MODEL.is_file(), reason="local production GGUF required")
+def test_reused_kv_pages_isolate_identical_prefills_from_prior_contents() -> None:
+    """Change the stale KV tail, not the page addresses or probe schedule."""
+    if not _hip_available():
+        pytest.skip("HIP runtime is not available")
+    from hipengine.core.memory import copy_device_to_host
+
+    rng = np.random.RandomState(20261222)
+    probe = rng.randint(16, 248000, size=64).tolist()
+    with Qwen35GGUFResidentSession(
+        _PRODUCTION_MODEL,
+        max_sequence_length=512,
+        defer_kv_allocation=True,
+        use_wmma_prefill=True,
+        use_gemv_decode=True,
+    ) as session:
+        pool = session.create_device_kv_pool(
+            initial_pages=2, low_water_pages=2, high_water_pages=2,
+            chunk_pages=2, idle_grace_seconds=0.0,
+        )
+        placements = []
+        tails = []
+        scores = []
+        try:
+            for request_id in range(1, 5):
+                is_probe = request_id % 2 == 0
+                prompt = probe if is_probe else rng.randint(16, 248000, size=400).tolist()
+                allocation = pool.allocate(request_id, 2, now_seconds=float(request_id))
+                try:
+                    session.bind_device_kv_allocation(pool, allocation)
+                    session.reset()
+                    placements.append((allocation.block_ids, allocation.pointers))
+                    assert placements[-1] == placements[0]
+                    if is_probe:
+                        # The first key plane's second page was written by the
+                        # prior prompt but is outside the probe's live range.
+                        keys = next(k for k in allocation.backing.full_key_caches if k is not None)
+                        host = np.empty(keys.nbytes, dtype=np.uint8)
+                        copy_device_to_host(host.ctypes.data, keys, runtime=session.runtime)
+                        tails.append(host[host.size // 2:].copy())
+                    result, = session.prefill_batch_native(
+                        [prompt], sessions=[session], full_prompt_lengths=[len(prompt)],
+                        return_logits=is_probe,
+                    )
+                    assert session.position == len(prompt)
+                    if is_probe:
+                        assert result.logits.size and np.isfinite(result.logits).all()
+                        scores.append(result.logits.copy())
+                finally:
+                    if session.device_kv_allocation is allocation:
+                        session.unbind_device_kv_allocation()
+                    pool.release(request_id, now_seconds=request_id + 0.5)
+        finally:
+            pool.close()
+    assert not np.array_equal(*tails), "the two probes saw the same stale KV contents"
+    np.testing.assert_array_equal(*scores)
+
+
 @pytest.mark.skipif(
     not _PRODUCTION_MODEL.exists(),
     reason=f"local GGUF fixture not found: {_PRODUCTION_MODEL}",

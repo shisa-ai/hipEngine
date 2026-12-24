@@ -53,9 +53,10 @@ Three inputs decide, in order:
    work. Resources, context room, graph availability, and the circuit breaker
    are checked before mutation.
 
-An admitted scope always has the exact strict AR fallback; circuit-breaker or
-operator rollback resolves to AR and the response reports the substitution
-(`mtp_circuit_breaker_open` / `mtp_operator_rollback`) instead of hiding it.
+An automatic request falls back to exact strict AR when the circuit breaker
+opens or the operator rolls back MTP. The response names the reason
+(`mtp_circuit_breaker_open` or `mtp_operator_rollback`). An explicit request
+fails with `speculation_unavailable` and the same reason.
 
 ## Per-request force semantics
 
@@ -65,8 +66,8 @@ operator rollback resolves to AR and the response reports the substitution
 | `speculative_mtp: true` | Explicit: admitted by declaration or evidence for the loaded artifact's cell, or HTTP 501 naming the missing capability; never a silent downgrade |
 | omitted | Automatic policy: only `automatic_eligible` scopes matching the cell; otherwise AR |
 | depth (`speculative_mtp_num_tokens`) | Explicit requests may ask up to the declared/evidenced maximum; deeper is refused by name, not clamped silently |
-| width | The due group forms only within the declaration's `max_group_rows` and the backend's listed cells; a wider explicit group is refused by name (`*_group_above_offered_width` or the physical-bucket reason) |
-| breaker/rollback open | AR with the named substitution reason |
+| width | The due group forms only within the declaration's `max_group_rows` and the backend's listed cells; a wider explicit group is refused by name (`*_group_above_offered_width` or the physical-bucket reason). When the HTTP batcher formed that group, it splits the group and replans each part, so only a request refused at its own width gets the 501 |
+| breaker/rollback open | Automatic: AR with the named reason. Explicit: HTTP 503 or an error event if streaming has started |
 
 PARO supports one resident request with greedy sampling and BF16 KV. When
 MTP is active, it defaults to two draft candidates. You can request one,

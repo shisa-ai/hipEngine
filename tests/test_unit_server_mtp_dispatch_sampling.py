@@ -24,7 +24,7 @@ from hipengine.generation.sampling import (
     speculative_serving_sampling_mode,
 )
 from hipengine.llm import SamplingParams
-from hipengine.server.api import _mtp_dispatch_sampling
+from hipengine.server.speculation_routing import _mtp_dispatch_sampling
 
 
 def _budget(**overrides) -> SamplingParams:
@@ -89,6 +89,13 @@ def test_hint_keeps_the_budget_when_json_forcing_needs_its_phase() -> None:
     assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
 
 
+def test_hint_keeps_the_budget_a_required_tool_call_waits_on() -> None:
+    # Tokens queued for after thinking are invalid without its phase tracker,
+    # so relaxing the budget turned `tool_choice: required` into a 400.
+    params = _budget(post_thinking_forced_tokens_pending=(41, 42))
+    assert _mtp_dispatch_sampling(params, thinking_policy="hint") is params
+
+
 def test_hint_still_relaxes_without_an_answer_phase_constraint() -> None:
     # Validate the other side: the same budget without a phase-dependent
     # constraint is still relaxed for the raw-argmax route.
@@ -125,18 +132,18 @@ class _Provider:
 def test_thinking_policy_resolves_auto_by_provider_capability(configured, requested, capabilities, expected):
     from types import SimpleNamespace
 
-    from hipengine.server.api import _request_speculative_mtp_thinking
+    from hipengine.server.speculation_intent import _speculation_intent
 
     config = SimpleNamespace(speculative_mtp_thinking=configured)
     request = SimpleNamespace(
         speculative_mtp=None if requested is None else {"enabled": True, "thinking": requested}
     )
-    assert _request_speculative_mtp_thinking(
-        config, request, engine=_Provider(capabilities)
-    ) == expected
+    config.speculative_provider = None
+    intent = _speculation_intent(config, request, engine=None)
+    assert intent.thinking_policy(configured, _Provider(capabilities)) == expected
     # Without a loaded engine auto has nothing to verify with: relax.
     named = requested or configured
-    assert _request_speculative_mtp_thinking(config, request) == ("hint" if named == "auto" else named)
+    assert intent.thinking_policy(configured, None) == ("hint" if named == "auto" else named)
 
 
 class _AttachedHeadEngine:
@@ -149,19 +156,11 @@ class _AttachedHeadEngine:
 
 
 def test_hint_reads_a_self_attached_head_verifier():
-    from types import SimpleNamespace
+    from hipengine.server.speculation_intent import SpeculationIntent
 
-    from hipengine.server.api import _request_speculative_mtp_thinking
-
-    config = SimpleNamespace(speculative_mtp_thinking="auto")
-    request = SimpleNamespace(speculative_mtp=None)
     verifier = {"processed_target_verification": True, "supported_sampling_fields": ["thinking_budget"]}
-    assert _request_speculative_mtp_thinking(
-        config, request, engine=_AttachedHeadEngine(verifier)
-    ) == "hard"
-    assert _request_speculative_mtp_thinking(
-        config, request, engine=_AttachedHeadEngine({})
-    ) == "hint"
+    assert SpeculationIntent().thinking_policy("auto", _AttachedHeadEngine(verifier)) == "hard"
+    assert SpeculationIntent().thinking_policy("auto", _AttachedHeadEngine({})) == "hint"
 
 
 def test_llm_verifier_capabilities_never_load_and_cover_attached_heads():
@@ -206,7 +205,8 @@ def test_automatic_plan_names_budgeted_argmax_processed(verifier, temperature, e
     from types import SimpleNamespace
 
     from hipengine import SamplingParams
-    from hipengine.server.api import _engine_speculative_mtp_serving_plan
+    from hipengine.server.speculation_intent import SpeculationIntent
+    from hipengine.server.speculation_routing import _engine_speculative_mtp_serving_plan
 
     sampling = SamplingParams(
         temperature=temperature,
@@ -218,7 +218,7 @@ def test_automatic_plan_names_budgeted_argmax_processed(verifier, temperature, e
     engine = _PlanEngine(verifier)
     _engine_speculative_mtp_serving_plan(
         SimpleNamespace(speculative_mtp_thinking="auto"),
-        SimpleNamespace(speculative_mtp=None),
+        SpeculationIntent(),
         engine=engine,
         sampling=sampling,
         prompts=("prompt",),

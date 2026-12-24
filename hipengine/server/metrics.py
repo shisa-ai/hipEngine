@@ -10,7 +10,7 @@ MTP/scheduler values. The application passes the graph histogram bucket names to
 ``_graph_bucket_metric_values`` before constructing the snapshot. It imports
 only the standard library. Engine capability discovery, model lifecycle,
 live-snapshot reads, queue attribute reads and service-health attribution stay
-in ``hipengine.server.api``.
+in ``hipengine.server.metrics_collection``.
 """
 
 from __future__ import annotations

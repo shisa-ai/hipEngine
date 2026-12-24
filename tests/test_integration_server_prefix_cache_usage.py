@@ -19,7 +19,8 @@ from hipengine.generation.registry import (
     GenerationStreamChunk,
     GenerationTelemetry,
 )
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 
 _PROMPT = "one two three four"
 

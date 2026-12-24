@@ -233,7 +233,7 @@ def _run_group(
         hidden_comparisons += compared
         hidden_mismatches.extend(mismatches)
 
-    dirty_before_flush = bool(owner._packed_decode_state_dirty)
+    dirty_before_flush = bool(owner.has_deferred_packed_decode_state)
     flush_executed = bool(owner.flush_packed_decode_state())
     final_packed = [_capture_state(session) for session in packed_sessions]
     final_reference = [_capture_state(session) for session in reference_sessions]

@@ -17,7 +17,8 @@ def test_explicit_policy_overrides_ambient_and_drives_chunk(monkeypatch, rowbatc
     def chunk(tokens, **kwargs):
         seen.append((linear.raw_k_prefill_rowbatch(), linear.raw_k_prefill_variant()))
         raise RuntimeError('observed')
-    owner = SimpleNamespace(raw_prefill_policy=policy, q8_wave_scale_prefill=False,
+    owner = SimpleNamespace(config=SimpleNamespace(layer_types=()),
+                            raw_prefill_policy=policy, q8_wave_scale_prefill=False,
         max_sequence_length=4096, prefill_chunk_size=1024, position=0, reset=lambda: None,
         _prefill_chunk=chunk, _q8_mmq_prefill_context=nullcontext,
         _wide_f16_activation_context=nullcontext)

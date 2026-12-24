@@ -14,7 +14,7 @@ def test_mixed_target_cannot_export_request_local_taps(monkeypatch):
     monkeypatch.setattr(serving, '_shared_mtp_target_enabled', lambda: True)
     owner = SimpleNamespace(fits=lambda extent: True, runner=SimpleNamespace(supports_mixed_target=True))
     pool = SimpleNamespace(_ar_batch=owner, _row_extent=lambda row: 32)
-    row = SimpleNamespace(request=SimpleNamespace(), mtp_budget=3, requires_mixed_taps=True)
+    row = SimpleNamespace(request=SimpleNamespace(), grammar=None, mtp_budget=3, requires_mixed_taps=True)
     assert not serving.Qwen4ExpResidentServingRunner._batch_row(pool, row)
     row.requires_mixed_taps = False
     assert serving.Qwen4ExpResidentServingRunner._batch_row(pool, row)

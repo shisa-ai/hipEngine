@@ -988,7 +988,7 @@ Likely touchpoints:
 - `hipengine/generation/registry.py` for result dataclasses;
 - `hipengine/generation/sampling.py` for sampler mode metadata;
 - `hipengine/generation/qwen35_paro.py` / `qwen35_gguf.py` for output plumbing;
-- `hipengine/server/api.py` for response/stream serialization.
+- `hipengine/server/sse.py` for response/stream serialization.
 
 Current code reality:
 

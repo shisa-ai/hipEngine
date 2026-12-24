@@ -33,7 +33,8 @@ from hipengine import LLM  # noqa: E402
 from hipengine.benchmark.provenance import collect_model_identity  # noqa: E402
 from hipengine.core.memory import memory_stats  # noqa: E402
 from hipengine.kernels.backends import backend_package_capability  # noqa: E402
-from hipengine.server.api import ServerConfig, create_app  # noqa: E402
+from hipengine.server.api import create_app  # noqa: E402
+from hipengine.server.config import ServerConfig  # noqa: E402
 
 DEFAULT_MODEL = Path("/models/gguf/Qwen3.6-27B-Q4_K_M.gguf")
 DEFAULT_PROMPTS = REPO_ROOT / "benchmarks/prompts/mtpbench-code-general-ja.jsonl"

@@ -24,6 +24,7 @@ from tests.support.server_api_fakes import FakeLLM
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "model_lifecycle.py"
 API_PATH = REPO_ROOT / "hipengine" / "server" / "api.py"
+SERVICE_PATH = API_PATH.with_name("generation_service.py")
 
 
 class _Readiness:
@@ -554,7 +555,7 @@ def test_server_shutdown_closes_an_engine_created_during_batcher_drain(
     new_engine = ClosableLLM()
     batcher = ReplacingBatcher()
     monkeypatch.setattr(
-        "hipengine.server.api._GenerationBatcher",
+        "hipengine.server.generation_service._GenerationBatcher",
         lambda **kwargs: batcher,
     )
     app = create_app(
@@ -591,7 +592,7 @@ def test_server_shutdown_close_failure_leaves_no_shutdown_result(
 
     batcher = _Batcher([])
     monkeypatch.setattr(
-        "hipengine.server.api._GenerationBatcher",
+        "hipengine.server.generation_service._GenerationBatcher",
         lambda **kwargs: batcher,
     )
     app = create_app(
@@ -637,8 +638,8 @@ def test_model_lifecycle_has_no_framework_application_or_engine_imports() -> Non
     assert "_MTPCircuitBreaker" not in text
 
 
-def test_api_imports_and_uses_the_model_lifecycle_owner() -> None:
-    tree = ast.parse(API_PATH.read_text(encoding="utf-8"))
+def test_generation_service_imports_and_uses_the_model_lifecycle_owner() -> None:
+    tree = ast.parse(SERVICE_PATH.read_text(encoding="utf-8"))
     imported: set[str] = set()
     loaded = {
         node.id

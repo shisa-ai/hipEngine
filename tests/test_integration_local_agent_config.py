@@ -9,7 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hipengine.generation import GenerationOutput
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

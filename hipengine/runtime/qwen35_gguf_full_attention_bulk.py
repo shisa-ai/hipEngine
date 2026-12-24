@@ -191,6 +191,9 @@ def run_full_attention_prefill_attn_rows(
     values stay unchanged. ``None`` projects every row.
     """
 
+    # Crosses: attention -> KV placement. The direct cache view assumes
+    # contiguous BF16 rows; gapped slots must supply block-table spans and
+    # gather buffers or select the legal paged fallback.
     cast_library = selectors.cast_library()
     kv_write_library = selectors.paged_kv_write_library()
     gguf_rmsnorm_bf16_f32_weight(

@@ -15,7 +15,7 @@ import pytest
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_BATCH_SLOT_POSITIONS, QWEN4_EXP_DEFAULT_REQUEST_CAPACITY, QWEN4_EXP_MAX_BATCH_ROWS, QWEN4_EXP_STAGING_RUNNERS, batch_slot_positions
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
-from hipengine.server.api import ServerConfig, _gguf_mtp_batch_route_max_active_requests
+from hipengine.server.config import ServerConfig, _gguf_mtp_batch_route_max_active_requests
 
 
 class _Tokenizer:

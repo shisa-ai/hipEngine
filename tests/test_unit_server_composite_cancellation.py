@@ -17,7 +17,7 @@ from hipengine.generation.deadline import (
     generation_deadline_expired,
 )
 from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP
-from hipengine.server.api import _CompositeGenerationCancellationToken
+from hipengine.server.batcher import _CompositeGenerationCancellationToken
 
 
 def test_composite_token_exposes_cancel_requested():

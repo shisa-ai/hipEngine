@@ -12,7 +12,8 @@ def test_public_dms_generation_cancel_refill_and_http(hip_test_target_arch, pref
     from hipengine import DMSConfig, LLM, SamplingParams
     from hipengine.core.memory import memory_stats
     from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
-    from hipengine.server.api import ServerConfig, create_app
+    from hipengine.server.api import create_app
+    from hipengine.server.config import ServerConfig
     from fastapi.testclient import TestClient
 
     model = Path(os.environ.get('HIPENGINE_DMS_CAPTURE_TEST_MODEL', '/models/gguf/Qwen3.8-27B-Q4_K_M.gguf'))

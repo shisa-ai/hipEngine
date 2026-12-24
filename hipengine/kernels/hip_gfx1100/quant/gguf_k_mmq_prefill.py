@@ -6,7 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_k_mmq_prefill.hip")
@@ -671,7 +671,7 @@ def _launch_mmq_symbol(
         stream,
     )
     if rc != 0:
-        raise RuntimeError(f"{symbol} launch failed: hip error {rc}")
+        raise HipError(rc, f"{symbol} launch failed")
 
 
 def gguf_q5_k_mmq32_q8_1_d4s4_f32_bf16_bf16_out(*args, **kwargs) -> None:

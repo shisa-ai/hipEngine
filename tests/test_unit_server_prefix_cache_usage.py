@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from hipengine.generation.registry import GenerationOutput, GenerationTelemetry
-from hipengine.server.api import _usage
+from hipengine.server.usage import _usage
 
 
 class _WordCountingEngine:

@@ -51,8 +51,7 @@ from hipengine.generation.sampling import (
     RowSamplingState,
     SamplingMode,
     plan_sampler,
-    row_seed_for_index,
-    thinking_budget_state_from_params,
+    row_sampling_state,
 )
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import resolve_kv_policy
@@ -1224,7 +1223,7 @@ class Qwen35ParoOneTokenGenerator:
             kv_policy=kv_policy,
         )
         sampling_request = _request_with_tokenizer_eos(request, session.tokenizer)
-        state = _row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         _configure_sampled_session(session, sampling_request, state, plan=plan)
         full_vocab_logits_d2h, logits_d2h_bytes = _sampler_logits_d2h_metadata(
             plan,
@@ -2109,7 +2108,7 @@ class Qwen35ParoOneTokenGenerator:
             kv_policy=kv_policy,
         )
         sampling_request = _request_with_tokenizer_eos(request, session.tokenizer)
-        state = _row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+        state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         _configure_sampled_session(session, sampling_request, state, plan=plan)
         full_vocab_logits_d2h, logits_d2h_bytes = _sampler_logits_d2h_metadata(
             plan,
@@ -2692,7 +2691,7 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
                 sampling_state=(
                     None
                     if native_greedy or int(request.max_tokens) <= 0
-                    else _row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
+                    else row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
                 ),
             )
 
@@ -4177,29 +4176,6 @@ def _stop_suffix_state(
 ) -> dict[str, Any] | None:
     payload = token_sequence_state_for_tokens(generated_token_ids, stop_token_sequences).to_json_dict()
     return payload or None
-
-
-def _row_sampling_state(
-    request: GenerationRequest,
-    prompt_ids: list[int] | tuple[int, ...],
-    *,
-    row_index: int,
-) -> RowSamplingState:
-    return RowSamplingState(
-        prompt_tokens=tuple(int(token) for token in prompt_ids),
-        seed=row_seed_for_index(request, row_index),
-        row_index=row_index,
-        stop_token_sequences=request.stop_token_sequences,
-        forced_tokens_pending=request.forced_tokens_pending,
-        forced_token_reason=request.forced_token_reason,
-        post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-        post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-        force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-        force_sequence_completion_reason=request.force_sequence_completion_reason,
-        json_object_close_forcing=request.json_object_close_forcing,
-        tool_call_constraint=request.tool_call_constraint,
-        thinking_budget=thinking_budget_state_from_params(request),
-    )
 
 
 def _configure_sampled_session(

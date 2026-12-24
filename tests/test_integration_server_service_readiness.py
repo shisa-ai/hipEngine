@@ -21,7 +21,7 @@ from hipengine.generation import (
     GenerationSubmission,
 )
 from hipengine.server import ServerConfig, create_app
-from hipengine.server.api import StartupFailure
+from hipengine.server.startup import StartupFailure
 
 _PREFIX_CACHE = {
     "mode": "radix",

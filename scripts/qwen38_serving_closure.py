@@ -111,7 +111,8 @@ def run(args):
     from hipengine import LLM
     from hipengine.benchmark.provenance import collect_artifact_provenance
     from hipengine.core.memory import memory_stats
-    from hipengine.server.api import ServerConfig, create_app
+    from hipengine.server.api import create_app
+    from hipengine.server.config import ServerConfig
 
     before_memory = memory_stats()
     profile = None if args.execution_profile == "default" else args.execution_profile

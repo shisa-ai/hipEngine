@@ -34,10 +34,9 @@ from hipengine.generation.qwen35_paro import (
     _configure_host_sampler,
     _configure_native_sampler,
     _request_with_tokenizer_eos,
-    _row_sampling_state,
 )
 from hipengine.generation.registry import GenerationRequest
-from hipengine.generation.sampling import plan_sampler
+from hipengine.generation.sampling import plan_sampler, row_sampling_state
 from hipengine.kvcache import FixedPagedKVPolicy
 import hipengine.runtime.qwen35_paro_runner as qpr
 from hipengine.runtime.prefill import PrefillConfig
@@ -203,7 +202,7 @@ def _make_request(
         seed=123,
     )
     request = _request_with_tokenizer_eos(request, session.tokenizer)
-    state = _row_sampling_state(request, tuple([prompt_token] * prompt_length), row_index=0)
+    state = row_sampling_state(request, tuple([prompt_token] * prompt_length), row_index=0)
     plan = plan_sampler(request, native_gpu_available=native, native_gpu_requested=native)
     return request, state, plan
 

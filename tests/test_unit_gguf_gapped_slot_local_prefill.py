@@ -229,6 +229,54 @@ def test_bf16_gather_buffers_are_freed_at_session_teardown(monkeypatch, slot_vie
     assert session._gapped_head_major_cache is None
 
 
+@pytest.mark.parametrize("failure", ["allocation", "upload"])
+def test_gapped_table_replacement_preserves_live_cache_on_failure(monkeypatch, failure):
+    session = _gapped_session((7, 9), chunk_start=2, storage=DType.BF16)
+    session._gapped_head_major_cache = None
+    runtime = object()
+    live = set()
+    allocated = []
+    fault = None
+
+    def allocate(nbytes, *, runtime):
+        if fault == "allocation":
+            raise MemoryError("allocation")
+        buffer = DeviceBuffer(0x1000 * (len(allocated) + 1), nbytes)
+        allocated.append(buffer)
+        live.add(buffer.ptr)
+        return buffer
+
+    def upload(buffer, table, nbytes, *, runtime):
+        if fault == "upload":
+            raise RuntimeError("upload")
+        assert buffer.ptr in live
+        np.testing.assert_array_equal(table, np.tile([5, 7], (len(table), 1)))
+
+    monkeypatch.setattr(gguf_runner, "malloc", allocate)
+    monkeypatch.setattr(gguf_runner, "copy_host_array_to_device", upload)
+    monkeypatch.setattr(gguf_runner, "free", lambda buffer, **kw: live.remove(buffer.ptr))
+
+    def table(rows):
+        return gguf_runner._gguf_gapped_slot_block_table(
+            session, rows=rows, device=_TEST_DEVICE, runtime=runtime,
+        )
+
+    original = table(1)
+    fault = failure
+    with pytest.raises(MemoryError if failure == "allocation" else RuntimeError, match=failure):
+        table(2)
+    assert live == {original.ptr}
+    assert table(1).ptr == original.ptr
+    fault = None
+    replacement = table(2)
+    assert replacement.ptr != original.ptr
+    assert live == {replacement.ptr}
+    assert table(2).ptr == replacement.ptr
+    for _ in range(2):
+        gguf_runner.Qwen35GGUFResidentSession._release_gapped_prefill_buffers(session, runtime=runtime)
+    assert not live and session._gapped_slot_block_table_cache is None
+
+
 def test_gather_bucket_rounding_ignores_retired_resource_caps(monkeypatch):
     monkeypatch.setenv("HIPENGINE_GGUF_AOTRITON_HEAD_MAJOR_KV_MAX_TOKENS", "1224")
     monkeypatch.setenv("HIPENGINE_GGUF_AOTRITON_HEAD_MAJOR_KV_MAX_BYTES", "5013504")

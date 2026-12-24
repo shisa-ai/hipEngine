@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from hipengine import SamplingParams
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 
 _PROMPT = "one two three four"
 

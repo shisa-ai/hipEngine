@@ -22,7 +22,8 @@ from hipengine.generation.laguna_gguf import LagunaGGUFGenerator
 from hipengine.generation.nemochonk import NemochonkGenerator
 from hipengine.generation.qwen35_gguf import Qwen35GGUFBringupGenerator
 from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
-from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.api import create_app
+from hipengine.server.config import ServerConfig
 
 
 _QWEN4_TEMPLATE = """\
@@ -1043,7 +1044,7 @@ def test_gemma4_json_is_admitted_the_same_with_reasoning_on_or_off(body):
 
 
 def test_capability_report_follows_thinking_budget_support():
-    from hipengine.server.api import _reasoning_controls_capability
+    from hipengine.server.capability_report import _reasoning_controls_capability
 
     gemma = _reasoning_controls_capability(
         tokenizer_backed=True, engine=RecordingEngine(_gemma4_target())

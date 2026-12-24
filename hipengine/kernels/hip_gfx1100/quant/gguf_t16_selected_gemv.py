@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.core.dtype import DType
 from hipengine.core.specdec2_scope import (
     physical_exact_rowtiles_enabled,
@@ -920,9 +920,9 @@ def gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_DUAL_LOCAL32_SILU_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_DUAL_LOCAL32_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -972,9 +972,9 @@ def gguf_q5_k_t16_dense_dual_silu_gemv_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q5_DENSE_DUAL_SILU_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q5_DENSE_DUAL_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1021,9 +1021,9 @@ def gguf_q5_k_t16_dense_single_local32_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q5_DENSE_SINGLE_LOCAL32_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q5_DENSE_SINGLE_LOCAL32_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1070,9 +1070,9 @@ def gguf_q4_k_t16_dense_single_local32_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_SINGLE_LOCAL32_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_SINGLE_LOCAL32_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1119,9 +1119,9 @@ def gguf_q4_k_qmicro_t16_dense_single_local32_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_SINGLE_LOCAL32_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_SINGLE_LOCAL32_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1171,9 +1171,9 @@ def gguf_q4_k_t16_dense_single_local32_bf16_residual_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_SINGLE_LOCAL32_RESIDUAL_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_SINGLE_LOCAL32_RESIDUAL_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1223,9 +1223,9 @@ def gguf_q4_k_t16_dense_dual_q8_1x2_dp4a_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_DUAL_Q8X2_DP4A_SILU_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_DUAL_Q8X2_DP4A_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1275,9 +1275,9 @@ def gguf_q4_k_t16_dense_dual_q8_1x2_split_weight_dp4a_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_DUAL_Q8X2_SPLIT_WEIGHT_DP4A_SILU_BF16} failed with "
-            f"HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_DUAL_Q8X2_SPLIT_WEIGHT_DP4A_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1327,9 +1327,9 @@ def gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_split_weight_dp4a_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_SPLIT_WEIGHT_DP4A_SILU_BF16} "
-            f"failed with HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_SPLIT_WEIGHT_DP4A_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1379,9 +1379,9 @@ def gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_dp4a_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_ROWTILE8_DP4A_SILU_BF16} "
-            f"failed with HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_ROWTILE8_DP4A_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1431,9 +1431,9 @@ def gguf_q4_k_qmicro_t16_dense_dual_q8_1x2_rowtile8_interleaved_dp4a_silu_bf16_b
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_ROWTILE8_INTERLEAVED_DP4A_SILU_BF16} "
-            f"failed with HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_DUAL_Q8X2_ROWTILE8_INTERLEAVED_DP4A_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1475,9 +1475,9 @@ def gguf_q4_k_t16_dense_rowtile_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE_BF16} failed: {rt.error_string(status)}"
         )
 
 def gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out(
@@ -1520,9 +1520,9 @@ def gguf_q4_k_t16_dense_rowtile16_w2_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE16_W2_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE16_W2_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1568,9 +1568,9 @@ def gguf_q4_k_t16_dense_rowtile16_w2_grouped_rows6_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE16_W2_GROUPED_ROWS6_BF16} failed with HIP "
-            f"status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE16_W2_GROUPED_ROWS6_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1616,9 +1616,9 @@ def gguf_q4_k_t16_dense_rowtile16_w2_grouped_rows8_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE16_W2_GROUPED_ROWS8_BF16} failed with HIP "
-            f"status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE16_W2_GROUPED_ROWS8_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1660,9 +1660,9 @@ def gguf_q4_k_qmicro_t16_dense_rowtile_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_ROWTILE_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_ROWTILE_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1707,9 +1707,9 @@ def gguf_q4_k_t16_dense_rowtile_bf16_residual_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE_RESIDUAL_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE_RESIDUAL_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1754,9 +1754,9 @@ def gguf_q4_k_t16_dense_dual_rowtile_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_DUAL_ROWTILE_SILU_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_DUAL_ROWTILE_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1803,9 +1803,9 @@ def gguf_q4_k_t16_dense_single_col4_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE_COL4_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE_COL4_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1850,9 +1850,9 @@ def gguf_q4_k_qmicro_t16_dense_dual_rowtile_silu_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_QMICRO_DENSE_DUAL_ROWTILE_SILU_BF16} failed with HIP "
-            f"status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_QMICRO_DENSE_DUAL_ROWTILE_SILU_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -1894,9 +1894,9 @@ def gguf_q4_k_t16_dense_rowtile_col4_bf16_bf16_out(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{_Q4_DENSE_ROWTILE_COL4_BF16} failed with HIP status "
-            f"{status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{_Q4_DENSE_ROWTILE_COL4_BF16} failed: {rt.error_string(status)}"
         )
 
 
@@ -2381,7 +2381,10 @@ def gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
     status = fn(x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, columns, int(packed), stream)
     if status != HIP_SUCCESS:
         rt = runtime or get_hip_runtime()
-        raise RuntimeError(f"Q5T16 wave-metadata rowtile failed with HIP status {status}: {rt.error_string(status)}")
+        raise HipError(
+            status,
+            f"Q5T16 wave-metadata rowtile failed: {rt.error_string(status)}"
+        )
 
 
 def gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
@@ -2564,8 +2567,9 @@ def _launch_dense_q5_t16(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{symbol} failed with HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{symbol} failed: {rt.error_string(status)}"
         )
 
 
@@ -2614,8 +2618,9 @@ def _launch_dense_q5_t16_residual(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{symbol} failed with HIP status {status}: {rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{symbol} failed: {rt.error_string(status)}"
         )
 
 
@@ -2689,9 +2694,9 @@ def _launch_dense_dual_interleaved_local32_silu(
         ctypes.c_void_p(stream),
     )
     if status != HIP_SUCCESS:
-        raise RuntimeError(
-            f"{symbol} failed with HIP status {status}: "
-            f"{rt.error_string(status)}"
+        raise HipError(
+            status,
+            f"{symbol} failed: {rt.error_string(status)}"
         )
 
 

@@ -7,7 +7,6 @@ pin four properties:
 * the owner imports only the standard library and takes explicit data, never
   the HTTP application, the server engine, generation scheduling or mutable
   application state;
-* the ``hipengine.server.api`` private names still resolve to the owner objects;
 * the pre-move corpus (captured from ``api.py`` at ``c16bc3daf`` before the
   move) renders byte-for-byte identically;
 * absent, full and malformed optional inputs keep the established defaults,
@@ -36,7 +35,6 @@ from hipengine.server import metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "metrics.py"
-API_PATH = REPO_ROOT / "hipengine" / "server" / "api.py"
 FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "rf7_metrics_premove_corpus.json"
 
 BLOCKED_IMPORT_PREFIXES = (
@@ -55,21 +53,6 @@ BLOCKED_IMPORT_PREFIXES = (
     "hipengine.loading",
     "hipengine.quant",
 )
-
-API_METRICS_IMPORTS = (
-    "_MetricsSnapshot",
-    "_ServerMetrics",
-    "_execution_manifest_metric_values",
-    "_generation_queue_metric_values",
-    "_graph_bucket_metric_values",
-    "_kv_pool_metric_values",
-    "_nested_mapping",
-    "_prefix_cache_metric_values",
-    "_render_prometheus_metrics",
-    "_resident_loop_metric_values",
-    "_scheduler_metric_values",
-)
-
 
 def _decode(value):
     if isinstance(value, dict):
@@ -201,33 +184,6 @@ def test_package_import_of_the_module_stays_metrics_only() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "METRICS_PACKAGE_IMPORT_OK"
-
-
-def test_api_uses_the_metrics_objects_without_duplicate_definitions() -> None:
-    from hipengine.server import api
-
-    for name in API_METRICS_IMPORTS:
-        assert getattr(api, name) is getattr(metrics, name), name
-        if inspect.isclass(getattr(metrics, name)) or callable(getattr(metrics, name)):
-            assert getattr(api, name).__module__ == "hipengine.server.metrics", name
-
-
-def test_api_imports_only_the_owner_names_it_uses() -> None:
-    tree = ast.parse(API_PATH.read_text(encoding="utf-8"), filename=str(API_PATH))
-    imported: set[str] = set()
-    loaded = {
-        node.id for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-    }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "hipengine.server.metrics":
-            imported.update(alias.name for alias in node.names)
-    assert imported == set(API_METRICS_IMPORTS)
-    assert imported <= loaded, sorted(imported - loaded)
-    api_text = API_PATH.read_text(encoding="utf-8")
-    for name in API_METRICS_IMPORTS:
-        assert f"def {name}(" not in api_text, name
-        assert f"class {name}" not in api_text, name
 
 
 def test_snapshot_is_recursively_immutable() -> None:

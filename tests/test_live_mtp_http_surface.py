@@ -217,8 +217,11 @@ def _assert_parity(ar, mtp, *, label, choices=1, require_mtp=True):
 def test_multiple_choices_match_ar_and_report_every_choice(client) -> None:
     """n>1 choices: token-exact parity per choice and a well-formed choice list."""
 
-    ar = _chat(client, speculative=False, extra={"n": 2})
-    mtp = _chat(client, speculative=True, extra={"n": 2})
+    # The hint policy drops the default thinking budget for MTP only, so the two
+    # arms decode under the same policy only with reasoning off.
+    extra = {"n": 2, "reasoning_effort": "none"}
+    ar = _chat(client, speculative=False, extra=extra)
+    mtp = _chat(client, speculative=True, extra=extra)
 
     _assert_parity(ar, mtp, label="n=2", choices=2)
     for body in (ar, mtp):

@@ -29,7 +29,6 @@ from hipengine.server import json_schema
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "hipengine" / "server" / "json_schema.py"
-API_PATH = REPO_ROOT / "hipengine" / "server" / "api.py"
 
 BLOCKED_IMPORT_PREFIXES = (
     "fastapi",
@@ -46,14 +45,6 @@ BLOCKED_IMPORT_PREFIXES = (
     "hipengine.dispatch",
     "hipengine.loading",
     "hipengine.quant",
-)
-
-# The subset ``hipengine.server.api`` imports for its own request handling.
-# Result-policy consumers import the remaining validator from this module
-# directly.
-API_APPLICATION_NAMES = (
-    "_JSON_SCHEMA_ANNOTATION_KEYWORDS",
-    "_validate_json_schema_subset",
 )
 
 # The validator the extracted result-policy owner imports directly.
@@ -1443,33 +1434,11 @@ def test_package_import_of_the_module_stays_schema_only() -> None:
     assert result.stdout.strip() == "JSON_SCHEMA_PACKAGE_IMPORT_OK"
 
 
-def test_api_application_names_are_the_json_schema_objects() -> None:
-    from hipengine.server import api
-
-    for name in API_APPLICATION_NAMES:
-        assert getattr(api, name) is getattr(json_schema, name), name
-        if callable(getattr(json_schema, name)):
-            assert getattr(api, name).__module__ == "hipengine.server.json_schema", name
-
-
 def test_result_policy_imports_the_validator_names_its_application_uses() -> None:
     from hipengine.server import chat_result_policy
 
     for name in RESULT_POLICY_NAMES:
         assert getattr(chat_result_policy, name) is getattr(json_schema, name)
-
-
-def test_api_imports_the_validator_names_its_application_uses() -> None:
-    tree = ast.parse(API_PATH.read_text(encoding="utf-8"), filename=str(API_PATH))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "hipengine.server.json_schema":
-            imported.update(alias.name for alias in node.names)
-    assert imported == set(API_APPLICATION_NAMES), sorted(set(API_APPLICATION_NAMES) - imported)
-    assert imported <= set(PRIVATE_NAMES)
-    api_text = API_PATH.read_text(encoding="utf-8")
-    for name in PRIVATE_NAMES:
-        assert f"def {name}(" not in api_text, name
 
 
 def test_supported_constants_are_unchanged() -> None:

@@ -60,38 +60,45 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -155,10 +162,12 @@ def test_closed_engine_service_answers_with_a_typed_unavailable_error() -> None:
     assert response.status_code == 503
     assert response.headers["content-type"].startswith("application/json")
     body = response.json()
-    assert body["error"]["code"] == "engine_unavailable"
+    assert body["error"]["code"] == "engine_closed"
     assert body["error"]["type"] == "server_error"
     assert body["error"]["message"] == closed_message
-    assert body["error"]["hipengine"]["retryable"] is True
+    assert body["error"]["hipengine"]["retryable"] is False
+    assert response.headers["x-should-retry"] == "false"
+    assert "Retry-After" not in response.headers
     assert body["error"]["hipengine"]["exception_type"] == "EngineServiceClosed"
 
 
@@ -220,7 +229,7 @@ def test_engine_command_timeout_answers_with_a_typed_unavailable_error() -> None
     error names the method, the budget, and the activity holding the driver thread.
     Answering the non-retryable ``internal_error`` would tell a client that its own
     request was at fault for a stalled engine, so an exhausted budget is reported
-    the way a closed service is: retryable ``engine_unavailable``.
+    as retryable ``engine_unavailable``.
     """
 
     timeout_message = (
@@ -262,6 +271,8 @@ def test_engine_command_timeout_answers_with_a_typed_unavailable_error() -> None
     assert "budget_s=300.0" in body["error"]["message"]
     assert "driver_command=control:prepare" in body["error"]["message"]
     assert body["error"]["hipengine"]["exception_type"] == "EngineCommandTimeout"
+    assert response.headers["x-should-retry"] == "true"
+    assert response.headers["Retry-After"] == "1"
 
 
 @pytest.mark.parametrize("error_class", [EngineServiceClosed, EngineCommandTimeout])
@@ -321,9 +332,11 @@ def test_closed_engine_service_mid_stream_ends_with_a_typed_error_event(error_cl
     ]
     errors = [event["error"] for event in events if isinstance(event.get("error"), dict)]
     assert errors, body
-    assert errors[-1]["code"] == "engine_unavailable"
+    assert errors[-1]["code"] == (
+        "engine_closed" if error_class is EngineServiceClosed else "engine_unavailable"
+    )
     assert errors[-1]["hipengine"]["status_code"] == 503
-    assert errors[-1]["hipengine"]["retryable"] is True
+    assert errors[-1]["hipengine"]["retryable"] is (error_class is EngineCommandTimeout)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -993,16 +1006,6 @@ def test_server_rejects_wrong_model_and_unsupported_options(caplog) -> None:
             {
                 "model": "fake-model",
                 "messages": [{"role": "user", "content": "hello"}],
-                "stream": True,
-                "session": {"id": "session_123"},
-            },
-            "stream",
-        ),
-        (
-            "/v1/chat/completions",
-            {
-                "model": "fake-model",
-                "messages": [{"role": "user", "content": "hello"}],
                 "n": 2,
                 "session": {"id": "session_123"},
             },
@@ -1117,6 +1120,29 @@ def test_capabilities_advertised_unsupported_fields_are_rejected_before_generati
             }
 
     assert fake.calls == []
+
+
+@pytest.mark.parametrize('chat', [False, True])
+def test_resident_refusal_after_stream_start_keeps_operator_guidance(chat):
+    class RefusingLLM(FakeLLM):
+        def stream_detailed(self, prompt, sampling_params):
+            raise ResidentPreparationError('resident capacity must be within 1..2 for max_sequence_length=262144')
+
+    fake = RefusingLLM()
+    app = create_app(ServerConfig(model='fake', served_model_name='fake-model', eager_load=False), llm=fake)
+    body = dict(model='fake-model', max_tokens=4, stream=True)
+    if chat:
+        body['messages'] = [dict(role='user', content='hi')]
+    else:
+        body['prompt'] = 'hi'
+    path = '/v1/chat/completions' if chat else '/v1/completions'
+    response = TestClient(app).post(path, json=body)
+    assert response.status_code == 200 and response.text.endswith('data: [DONE]\n\n')
+    error = _sse_payloads(response.text)[-1]['error']
+    assert error['code'] == 'resident_prepare_failed'
+    assert error['hipengine']['status_code'] == 503
+    assert '--max-active-requests' in error['hipengine']['guidance']
+    assert app.state.hipengine_server_metrics.request_failed_total == 1
 
 
 def test_resident_prepare_refusal_returns_a_structured_remedy() -> None:

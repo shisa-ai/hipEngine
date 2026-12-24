@@ -105,10 +105,8 @@ def test_server_protocol_uses_the_artifact_template(enable_thinking) -> None:
     from types import SimpleNamespace
 
     from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
-    from hipengine.server.api import (
-        _render_chat_prompt_with_model_protocol,
-        _thinking_control_from_request,
-    )
+    from hipengine.server.chat_prompt import _render_chat_prompt_with_model_protocol
+    from hipengine.server.thinking import _thinking_control_from_request
     from hipengine.server.schemas import ChatCompletionRequest
 
     generator = Gemma4GGUFGenerator("/unused.gguf", object(), object())
@@ -163,7 +161,7 @@ def test_server_tools_render_native_declarations() -> None:
 
 
 def test_gemma_reasoning_spans_and_length_phase_agree() -> None:
-    from hipengine.server.api import _reasoning_text_segments
+    from hipengine.server.logprob_payloads import _reasoning_text_segments
     from hipengine.server.chat_output import _classify_chat_length_phase
 
     text = "<|channel>thought\nCheck.<channel|>Paris."

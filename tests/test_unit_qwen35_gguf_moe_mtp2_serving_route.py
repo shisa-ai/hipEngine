@@ -11,10 +11,10 @@ a metadata-only change that no runtime can execute would not pass.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 from hipengine.models.qwen35 import Qwen35MoeGGUFModel
-from hipengine.server.api import (
+from hipengine.server.speculation_intent import SpeculationIntent
+from hipengine.server.speculation_routing import (
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _speculative_mtp_route_for_request,
@@ -38,14 +38,10 @@ def _moe_engine():
     return _serving_engine(*modes)
 
 
-def _request(*, explicit: bool | None = True, stream=False):
-    return SimpleNamespace(speculative_mtp=explicit, stream=stream)
-
-
 def _route(*, explicit=True, stream=False, sampling=None, mode="auto"):
     return _speculative_mtp_route_for_request(
         _server_config(speculative_mtp_serving=mode),
-        _request(explicit=explicit, stream=stream),
+        SpeculationIntent(mtp=explicit),
         engine=_moe_engine(),
         sampling=_params() if sampling is None else sampling,
     )

@@ -117,6 +117,8 @@ def test_real_bulk_loop_stops_between_existing_chunks_and_drains_before_cleanup(
         hidden_size=8, vocab_size=100,
         _run_linear_attention_prefill_layer_rows=compute,
         _run_full_attention_prefill_layer_aotriton=compute,
+        append_full_attention_kv_rows=lambda layer, src, scratch, **kw:
+            compute(layer, src, None, scratch, **kw),
     )
     session.scratch = SimpleNamespace(max_positions=12, cos_table_buf=SimpleNamespace(ptr=0),
                                       sin_table_buf=SimpleNamespace(ptr=0))

@@ -83,7 +83,9 @@ callers rather than inferring ownership from the filename.
 
 | Subsystem | Owns | Must delegate | Start here |
 | --- | --- | --- | --- |
-| Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py`, `hipengine/server/schemas.py`; [API](API.md) |
+| Public API and transport | Request validation, HTTP errors, transport backpressure, disconnect signals | Device scheduling and model state | `hipengine/llm.py`, `hipengine/server/api.py` (routes), `hipengine/server/admission.py`, `hipengine/server/schemas.py`; [API](API.md) |
+| Speculative routing | Carrying request intent, plan admission at the realized width, breaker and operator rollback, what the engine is sent | Queueing and grouping (`batcher.py`), depth and physical groups (generation engine) | `hipengine/server/speculation_intent.py`, `hipengine/server/speculation_routing.py`; [MTP serving](MTP-SERVING.md) |
+| Speculative failure outcome | Whether a failed cycle may continue autoregressively, and which requests are lost | Undoing the cycle and rebuilding the target (adapter), proving the device is quiet (runner), retiring requests (engine loop) | `hipengine/generation/speculative_failure.py`; [execution ownership](reference/EXECUTION-OWNERSHIP.md) |
 | Construction | Temporary ownership until generator, driver and service publication; setup-error cleanup | Model loading and declared capabilities | `hipengine/generation/construction.py`; [construction evidence](campaigns/MAIN-PATH-OWNERSHIP-EVIDENCE.md) |
 | Generation engine | Request identity, scheduling, cancellation, outputs and scheduler commit boundaries | Format-specific memory pricing, layer arithmetic and draft execution | `hipengine/generation/engine_service.py`, `hipengine/generation/engine_loop.py`, `hipengine/generation/batch_scheduler.py`; [Generation 2](reference/CONCURRENCY2.md) |
 | Model/loading/quant | Architecture, tensor mapping, materialization and invocation contracts | Request queues and cross-request state | `hipengine/models/`, `hipengine/loading/`, `hipengine/quant/`; [PLAN](PLAN.md#extensibility-design) |
@@ -106,8 +108,7 @@ BF16, INT8 and DMS storage must not each introduce another request scheduler.
 `hipengine/server/schemas.py` owns the OpenAI request models and depends only on
 Pydantic and standard-library types. Importing it does not load the application,
 generation service or model runtime. `hipengine.server` lazily exports the app
-factory/configuration; `server.api` re-exports the same schema classes for existing
-callers. `hipengine/server/json_schema.py` owns pure JSON Schema subset and value
+factory/configuration; `hipengine/server/json_schema.py` owns pure JSON Schema subset and value
 validation for structured outputs and tool parameters, with standard-library
 dependencies only. `hipengine/server/chat_result_policy.py` validates tool and
 structured results over normalized policy records and pure parser output. The
@@ -115,6 +116,85 @@ application keeps ordered request validation, lazy active-field normalization,
 HTTP errors, finish policy and response shaping. Live HTTP queues and request/
 resource lifetimes remain in the application; device scheduling stays in the
 existing generation service.
+
+Server speculation is split by question. `hipengine/server/engine_probes.py` asks
+the loaded engine what it supports, `hipengine/server/speculation_intent.py`
+records what the client asked for, `hipengine/server/speculation_routing.py`
+decides what one request does, `hipengine/server/mtp_accounting.py` reads what it
+drafted, and `hipengine/server/speculation_report.py` tells the client. None of
+them imports the application at runtime.
+
+`SpeculationIntent` is read from the request once and travels unchanged with it
+to the engine call. A plan, a route decision and `SamplingParams` are derived and
+get replaced, so do not work out from them what the client asked for. A request
+for speculation by name that cannot run raises `SpeculationRefused`, whose
+`refusal` says whether fewer rows might still be admitted.
+
+The engine, the queue and speculation routing raise typed exceptions that say
+what happened, such as `GenerationQueueRefused` or `MemoryAdmissionRefused`.
+Only `error_payloads._failure_http_error` turns one into a status code, so a
+new failure type is mapped there and every endpoint answers it alike.
+
+A generation request has one `_RequestLifecycle` (`request_control.py`). It
+holds the deadline and cancellation, runs the cleanup and failure hooks an
+endpoint registers, and counts the request once, when its response ends, fails
+or is dropped by the client. A streamed response outlives its endpoint, so
+`GenerationStream` takes the lifecycle over: it alone sends usage, error events
+and `[DONE]`, and ends the request before the last event. The generators it
+wraps yield only the answer and raise on failure.
+
+`hipengine/server/api.py` holds `create_app`, which wires the owners together
+and registers routes. The other server
+modules are layered below it without import cycles, and each name is imported
+from the module that defines it, not through `api.py`
+([`tests/test_unit_server_pure_owner_consumers.py`](../tests/test_unit_server_pure_owner_consumers.py)).
+To find an owner:
+
+| Question | Module in `hipengine/server/` |
+| --- | --- |
+| Is the request valid and admitted? | `admission.py`, `structured_requests.py`, `continuations.py`, `request_vocabulary.py` |
+| What does the model see? | `chat_prompt.py`, `thinking.py`, `prompt_tokens.py` |
+| How is it sampled and stopped? | `request_sampling.py`, `finish.py` |
+| Which steps does an endpoint take? | `completion_endpoint.py`, `chat_endpoint.py`, `chat_media_endpoint.py` |
+| When does it run, and how does it end early? | `generation_service.py` (admission, route, submission), `batcher.py`, `request_control.py`, `engine_calls.py` |
+| How is chat output read, streamed and stored? | `chat_answer.py`, `chat_stream.py`, `chat_context.py`, `chat_sessions.py`, `continuation_handles.py` |
+| How does a response fail or end? | `failure_reporting.py`, `generation_stream.py`, `error_payloads.py` |
+| How does the model load and become ready? | `model_startup.py`, `resident_context.py` |
+| What does the client get back? | `buffered_response.py`, `sse.py`, `tool_results.py`, `logprob_payloads.py`, `usage.py` |
+| What does the server report about itself? | `capability_manifest.py`, `capability_report.py`, `metrics_collection.py`, `startup.py`, `request_log.py`, `replay.py`, `diagnostics.py` |
+
+## Tracing a change
+
+`python3 scripts/code_graph.py` reads the source and answers what a change can
+reach. Most defects found while separating execution decisions were not import
+problems: a fact was missing from the object that crossed a boundary, or one
+decision was made in several places. Start with the data.
+
+| Question | Command |
+| --- | --- |
+| What should I read after this edit? Which copies and tests does it touch? | `impact`, `impact OLD..NEW` (`--json` for scripts) |
+| Where is this object built, copied or listed, and which fields does each place leave out? | `fields RowSamplingState`, `fields SamplingParams.seed` |
+| Which objects are rebuilt by hand and can lose a field? Which `getattr` probes can only return their default? | `contracts [PREFIX]` |
+| Who writes and reads this payload key? | `key static_intent_allowed` |
+| Who writes and reads this attribute, class or closure state? | `state retire_ids`, `state _GenerationBatcher`, `state create_app`, `state Qwen35GGUFResidentSession._position` |
+| Who uses this definition? | `symbol ServerConfig` |
+| What does this module depend on, and why? | `module server/batcher.py`, `path server.api kvcache` |
+| What should be cleaned up next? | `hotspots [PREFIX]` |
+
+`contracts` lists places to check, not defects: a copy may set the field
+afterwards, or the route may refuse it. The same holds for keys and payloads
+that list fields by hand.
+
+`impact` ranks unchanged functions by how specifically they relate to the edited
+lines: callers, callees, rare shared names, same-named implementations, and code
+that sorts exceptions when a raise changes. It treats a changed field or module
+constant the same way: who reads it, which constructor calls take the new default
+or pass fields by position, and which tests name it. For a range it reads the
+tests of the newer revision; `--current-tests` uses this checkout's.
+
+It is a reading list, not a gate, and a short list does not show that an edit is
+safe. `scripts/code_graph_eval.py` scores it on past edits that a later commit
+had to correct.
 
 | Lifetime | Typical resources | Release/transfer boundary |
 | --- | --- | --- |

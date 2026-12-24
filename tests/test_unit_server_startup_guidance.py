@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.server import api as _api
-from hipengine.server.api import _resident_prepare_guidance
+from hipengine.server import config, startup
+from hipengine.server.error_payloads import _resident_prepare_guidance
 
 _ALLOCATION_HINT = "Try a lower --max-context-tokens or --kv-storage int8_per_token_head."
 
@@ -81,8 +81,8 @@ def test_capacity_warning_suggests_int8_only_when_it_would_help(
         allocatable_context_tokens=0, max_batch_size=1,
     )
     engine = SimpleNamespace(kv_capacity_estimate=estimate)
-    with caplog.at_level(logging.WARNING, logger=_api._LOGGER.name):
-        _api._log_kv_capacity_summary(engine)
+    with caplog.at_level(logging.WARNING, logger=config._LOGGER.name):
+        startup._log_kv_capacity_summary(engine)
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert warnings
     assert any("int8_per_token_head" in message for message in warnings) is suggests_int8

@@ -17,6 +17,7 @@ SCORER_FILES = (
     "scripts/execution_profile_gate.py",
     "hipengine/execution_profiles.py",
     "hipengine/benchmark/execution_profiles.py",
+    "hipengine/benchmark/position_buckets.py",
     "hipengine/benchmark/quant_quality_metrics.py",
 )
 REQUIRED = ("variant_manifest", "strict_manifest", "strict_capture", "candidate_capture",

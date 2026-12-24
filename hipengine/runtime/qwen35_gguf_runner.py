@@ -106,6 +106,7 @@ from hipengine.runtime.gguf_target_graph_alias import (
 )
 from hipengine.runtime.gguf_packed_backing import acquire_packed_backing
 from hipengine.runtime.qwen35_gguf_workspace import (
+    PackedSlots,
     PackedWorkspaceOwner as _PackedWorkspaceState,
     StandalonePackedBackingLease,
 )
@@ -278,6 +279,7 @@ from hipengine.kvcache import (
     KVStorageFault,
 )
 from hipengine.kvcache.dms_capture import DMS_CAPTURE_INPUT_STAGE, DMSCaptureSink
+from hipengine.kvcache.pool import backing_pages, contiguous_backing_page
 from hipengine.runtime.native_sampler import NativeSamplerWorkspace
 from hipengine.runtime.qwen35_paro import AotritonPrefillStreamBridge
 from hipengine.kernels.hip_gfx1100.speculative import (
@@ -13061,15 +13063,11 @@ def _gguf_device_kv_contiguous_base_row(
     allocation = getattr(session, "_device_kv_allocation", None)
     if allocation is None:
         return 0
-    block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
-    if not block_ids:
-        raise ValueError("GGUF device KV allocation must contain pages")
-    if block_ids != tuple(block_ids[0] + index for index in range(len(block_ids))):
-        return None
-    local_page = block_ids[0] - int(allocation.chunk_start_block_id)
-    if local_page < 0:
-        raise ValueError("GGUF device KV block precedes its backing chunk")
-    return local_page * page_tokens
+    try:
+        local_page = contiguous_backing_page(allocation)
+    except ValueError as exc:
+        raise ValueError(f"GGUF {exc}") from exc
+    return None if local_page is None else local_page * page_tokens
 
 
 def _gguf_device_kv_contiguous_cache_view(
@@ -13113,10 +13111,7 @@ def _gguf_retained_prefill_block_table_host(
     table_width = int(blocks_per_row)
     if row_count <= 0 or table_width <= 0:
         raise ValueError("GGUF retained prefill table shape must be positive")
-    local_blocks = [
-        int(block_id) - int(allocation.chunk_start_block_id)
-        for block_id in allocation.block_ids
-    ]
+    local_blocks = backing_pages(allocation)
     if len(local_blocks) > table_width:
         raise ValueError("GGUF retained prefill allocation exceeds block-table width")
     table_row = np.zeros((table_width,), dtype=np.int32)
@@ -13397,7 +13392,7 @@ def _gguf_gapped_slot_block_table(
     The (rows, blocks) INT32 buffer is cached on the session keyed by the
     bound allocation and row count, so a multi-chunk prefill uploads it once
     per chunk geometry instead of once per layer. It is released with the
-    session's other preflight buffers (see ``_release_int8_prefill_oracle_buffers``).
+    session's other gather buffers (see ``_release_gapped_prefill_buffers``).
     """
 
     allocation = getattr(session, "_device_kv_allocation", None)
@@ -13412,19 +13407,20 @@ def _gguf_gapped_slot_block_table(
     if cached is not None and cached[0] == signature:
         buffer = cached[1]
     else:
-        if cached is not None:
-            free(cached[1], runtime=runtime)
         table_host = np.ascontiguousarray(
             _gguf_gapped_slot_block_table_rows(session, rows=rows)
         )
         buffer = malloc(table_host.nbytes, runtime=runtime)
-        copy_host_array_to_device(
-            buffer,
-            table_host,
-            table_host.nbytes,
-            runtime=runtime,
-        )
+        try:
+            copy_host_array_to_device(buffer, table_host, table_host.nbytes, runtime=runtime)
+        except BaseException:
+            free(buffer, runtime=runtime)
+            raise
+        # Publish only after the synchronous copy succeeds. Until then the
+        # previous geometry must remain usable for a retry or teardown.
         session._gapped_slot_block_table_cache = (signature, buffer)  # type: ignore[attr-defined]
+        if cached is not None:
+            free(cached[1], runtime=runtime)
     return Tensor.from_handle(
         buffer.ptr,
         (int(rows), int(signature[0].__len__())),
@@ -13487,6 +13483,27 @@ def _gguf_gapped_slot_local_prefill_scratch(layer_scratch, *, block_table: Tenso
     )
 
 
+def _gguf_deferred_kv_start(session: object, last_step: int) -> int:
+    """Skip both borrowed pages and the publisher's cache-retained prefix."""
+    allocation = getattr(session, "_device_kv_allocation", None)
+    if allocation is None:
+        return 0
+    reused = allocation.reused_block_ids
+    if allocation.block_ids[:len(reused)] != reused:
+        raise RuntimeError("deferred KV scatter requires a contiguous logical prefix")
+    boundary = 0
+    pool = session._device_kv_pool
+    for index, block in enumerate(allocation.block_ids[:last_step // 256 + 1]):
+        refs = pool.refcount(block)
+        if refs < 1:
+            raise RuntimeError("deferred KV scatter found an unowned page")
+        if index < len(reused) or refs > 1:
+            if index * 256 != boundary or (index + 1) * 256 > last_step:
+                raise RuntimeError("deferred KV scatter overlaps a shared page")
+            boundary += 256
+    return boundary
+
+
 def _gguf_device_kv_copy_segments(
     session: object,
     *,
@@ -13522,15 +13539,14 @@ def _gguf_device_kv_copy_segments(
         )
         physical_start = start + slot_index * slot_stride
         return ((start, physical_start, remaining),)
-    block_ids = tuple(int(block_id) for block_id in allocation.block_ids)
-    chunk_start = int(allocation.chunk_start_block_id)
+    local_pages = backing_pages(allocation)
     segments: list[tuple[int, int, int]] = []
     logical = start
     while remaining:
         logical_page, in_page = divmod(logical, page_tokens)
-        if logical_page >= len(block_ids):
+        if logical_page >= len(local_pages):
             raise ValueError("GGUF device KV allocation does not cover the copy range")
-        local_page = block_ids[logical_page] - chunk_start
+        local_page = local_pages[logical_page]
         if local_page < 0:
             raise ValueError("GGUF device KV block precedes its backing chunk")
         take = min(remaining, page_tokens - in_page)
@@ -13986,68 +14002,25 @@ class Qwen35GGUFResidentSession:
         self._packed_workspace_state().verify_scratch = value
 
     @property
-    def _packed_verify_session_ids(self) -> tuple[int, ...]:
-        return self._packed_workspace_state().verify_session_ids
-
-    @_packed_verify_session_ids.setter
-    def _packed_verify_session_ids(self, value) -> None:
-        self._packed_workspace_state().verify_session_ids = value
+    def _packed_slots(self) -> PackedSlots:
+        return self._packed_workspace_state().slots
 
     @property
-    def _packed_verify_max_written_positions(self) -> tuple[int, ...]:
-        return self._packed_workspace_state().verify_max_written_positions
+    def has_deferred_packed_decode_state(self) -> bool:
+        """Packed decode results exist that the sessions do not have yet."""
 
-    @_packed_verify_max_written_positions.setter
-    def _packed_verify_max_written_positions(self, value) -> None:
-        self._packed_workspace_state().verify_max_written_positions = value
+        return self._packed_slots.deferred
 
-    @property
-    def _packed_decode_sessions(self) -> tuple:
-        return self._packed_workspace_state().decode_sessions
+    def packed_decode_continues(self, sessions: Sequence[object]) -> bool:
+        """Deferred packed state belongs to exactly this decode group."""
 
-    @_packed_decode_sessions.setter
-    def _packed_decode_sessions(self, value) -> None:
-        self._packed_workspace_state().decode_sessions = value
+        slots = self._packed_slots
+        return slots.deferred and slots.holds(sessions)
 
-    @property
-    def _packed_decode_last_layout(self):
-        return self._packed_workspace_state().decode_last_layout
+    def record_packed_commit(self, session: object, position: int) -> None:
+        """Note how far a verification accepted the rows in a session's slot."""
 
-    @_packed_decode_last_layout.setter
-    def _packed_decode_last_layout(self, value) -> None:
-        self._packed_workspace_state().decode_last_layout = value
-
-    @property
-    def _packed_decode_state_dirty(self) -> bool:
-        return self._packed_workspace_state().decode_state_dirty
-
-    @_packed_decode_state_dirty.setter
-    def _packed_decode_state_dirty(self, value: bool) -> None:
-        self._packed_workspace_state().decode_state_dirty = bool(value)
-
-    @property
-    def _packed_decode_session_ids(self) -> tuple[int, ...]:
-        return self._packed_workspace_state().decode_session_ids
-
-    @_packed_decode_session_ids.setter
-    def _packed_decode_session_ids(self, value) -> None:
-        self._packed_workspace_state().decode_session_ids = value
-
-    @property
-    def _packed_decode_positions(self) -> tuple[int, ...]:
-        return self._packed_workspace_state().decode_positions
-
-    @_packed_decode_positions.setter
-    def _packed_decode_positions(self, value) -> None:
-        self._packed_workspace_state().decode_positions = value
-
-    @property
-    def _packed_decode_direct_linear_state(self) -> bool:
-        return self._packed_workspace_state().decode_direct_linear_state
-
-    @_packed_decode_direct_linear_state.setter
-    def _packed_decode_direct_linear_state(self, value: bool) -> None:
-        self._packed_workspace_state().decode_direct_linear_state = bool(value)
+        self._packed_slots.commit(session, position)
 
     @property
     def _packed_ar_attention_workspace(self):
@@ -14145,7 +14118,7 @@ class Qwen35GGUFResidentSession:
     _token_host: np.ndarray = field(default_factory=lambda: np.empty((1,), dtype=np.int64), init=False)
     _logits_host: np.ndarray | None = field(default=None, init=False)
     _buffers: tuple[object, ...] = field(default=(), init=False)
-    _position = resident_state_field("canonical", "position")
+    _canonical_position = resident_state_field("canonical", "position")
     _target_hidden_ptr: int = field(default=0, init=False)
     _last_target_hidden_normalized: bool = field(default=False, init=False)
     _reset_current_slot_only: bool = field(default=False, init=False)
@@ -15833,13 +15806,25 @@ class Qwen35GGUFResidentSession:
     def resident_slot_view(self, slot: int) -> "Qwen35GGUFResidentSession":
         """Create one lightweight logical session over a preallocated state slot.
 
-        The returned view owns no device allocation. Model weights, temporary
+        The view is borrowed: close() and context exit leave it live until the
+        batch owner closes and releases its slot-local buffers. Model weights, temporary
         execution buffers, bulk-prefill scratch, and packed workspaces remain
         owned by this batch session; only recurrent state, metadata, cursor,
         graph bookkeeping, and the eventual KV lease are slot-local. Execution
         is scheduler-serialized, so sharing temporary buffers is intentional.
+        Repeated calls for the same physical slot return the already-registered
+        view so each slot has a single logical owner for capture checks and
+        teardown. A call on a slot view resolves through its physical batch
+        root, so nested views cannot bypass root registration.
         """
 
+        root = getattr(self, "_resident_batch_owner", None)
+        if (
+            root is not None
+            and root is not self
+            and callable(getattr(root, "resident_slot_view", None))
+        ):
+            return root.resident_slot_view(slot)
         owner = self._target_scratch_owner
         if owner is None or self.scratch is None or self._target_layout is None:
             raise RuntimeError("resident slot views require a live target scratch owner")
@@ -15848,6 +15833,9 @@ class Qwen35GGUFResidentSession:
             raise ValueError(
                 f"resident slot view {index} outside [1, {int(owner.slot_count)})"
             )
+        for existing in self.__dict__.get("_resident_slot_views", ()):
+            if getattr(existing, "_resident_slot_index", None) == index:
+                return existing
         view = copy(self)
         view._prefill_fullgemm_workspace = None
         view.__dict__["_resident_state_storage"] = ResidentStateStorage()
@@ -15924,12 +15912,21 @@ class Qwen35GGUFResidentSession:
         view._resident_batch_owner = self
         view._resident_slot_index = index
         views = self.__dict__.setdefault("_resident_slot_views", [])
-        if not any(
-            getattr(candidate, "_resident_slot_index", None) == index
-            for candidate in views
-        ):
-            views.append(view)
+        views.append(view)
         return view
+
+    @property
+    def _position(self) -> int:
+        return self._canonical_position
+
+    @_position.setter
+    def _position(self, value: int) -> None:
+        # Every rewind passes here. The rows after it will be decoded again, so
+        # a packed slot recorded further along no longer matches this session.
+        slots = self.__dict__.get("_packed_ws_state")
+        if slots is not None:
+            slots.slots.rewind(self, value)
+        self._canonical_position = value
 
     @property
     def position(self) -> int:
@@ -16159,11 +16156,7 @@ class Qwen35GGUFResidentSession:
             )
         local_block_table = np.zeros(self.scratch.block_table_tensor.shape, dtype=np.int32)
         local_block_table[: len(allocation.block_ids)] = np.asarray(
-            [
-                int(block_id) - int(backing.start_block_id)
-                for block_id in allocation.block_ids
-            ],
-            dtype=np.int32,
+            backing_pages(allocation), dtype=np.int32,
         )
         copy_host_array_to_device(
             self.scratch.block_table,
@@ -16201,7 +16194,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix snapshot requires a positive 256-token-aligned boundary")
         if boundary >= int(self.scratch.max_positions):
             raise ValueError("GGUF prefix snapshot boundary leaves no continuation capacity")
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             raise RuntimeError("GGUF prefix snapshot source has unflushed packed state")
         allocation = self._device_kv_allocation
         if allocation is None:
@@ -16308,7 +16301,7 @@ class Qwen35GGUFResidentSession:
             return False
         if int(self.position) != chunk_start:
             return False
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             return False
         allocation = self._device_kv_allocation
         if allocation is None:
@@ -16436,6 +16429,16 @@ class Qwen35GGUFResidentSession:
     ) -> int:
         """Restore an exact historical hybrid boundary beside shared KV pages."""
 
+        return self._restore_prefix_snapshot(snapshot, stream=stream, admission=True)
+
+    def restore_replay_prefix(self, snapshot: Qwen35GGUFPrefixStateSnapshot) -> int:
+        """Restore a live lease, including an original owner that later lent pages."""
+
+        return self._restore_prefix_snapshot(snapshot, stream=0, admission=False)
+
+    def _restore_prefix_snapshot(
+        self, snapshot: Qwen35GGUFPrefixStateSnapshot, *, stream: int, admission: bool,
+    ) -> int:
         if snapshot.closed:
             raise RuntimeError("GGUF prefix state snapshot is closed")
         if self.scratch is None:
@@ -16454,14 +16457,14 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix snapshot clone requires matching KV storage layout")
         if int(self.position) != 0:
             raise ValueError("GGUF prefix clone destination must be reset")
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             raise RuntimeError("GGUF prefix clone destination has unflushed packed state")
         if graph_lifetime_of(self).blocks_kv_rebind():
             raise RuntimeError("GGUF prefix clone destination still owns live graphs")
         allocation = self._device_kv_allocation
         if allocation is None:
             raise RuntimeError("GGUF prefix snapshot clone requires bound device KV")
-        if (
+        if admission and (
             tuple(int(block_id) for block_id in allocation.reused_block_ids)
             != snapshot.block_ids
         ):
@@ -16580,9 +16583,9 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF current-state clone requires matching KV layout")
         if int(self.position) != 0:
             raise ValueError("GGUF current-state clone destination must be reset")
-        if bool(getattr(source, "_packed_decode_state_dirty", False)):
+        if source._packed_slots.deferred:
             raise RuntimeError("GGUF current-state clone source has unflushed state")
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             raise RuntimeError("GGUF current-state clone destination has unflushed state")
         if graph_lifetime_of(self).blocks_kv_rebind():
             raise RuntimeError(
@@ -16771,9 +16774,9 @@ class Qwen35GGUFResidentSession:
             raise ValueError("GGUF prefix clone requires matching KV storage layout")
         if int(self.position) != 0:
             raise ValueError("GGUF prefix clone destination must be reset")
-        if bool(getattr(source, "_packed_decode_state_dirty", False)):
+        if source._packed_slots.deferred:
             raise RuntimeError("GGUF prefix clone source has unflushed packed state")
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             raise RuntimeError("GGUF prefix clone destination has unflushed packed state")
         if graph_lifetime_of(self).blocks_kv_rebind():
             raise RuntimeError("GGUF prefix clone destination still owns live graphs")
@@ -16851,7 +16854,7 @@ class Qwen35GGUFResidentSession:
         # Slot-local clone must not discard owner-wide deferred packed decode
         # state that other in-flight rows still need: scatter it back to the
         # recorded sessions first, then clear the shared bookkeeping.
-        if bool(self._packed_decode_state_dirty):
+        if self._packed_slots.deferred:
             if not self.flush_packed_decode_state():
                 raise RuntimeError(
                     "GGUF slot state clone could not flush deferred packed"
@@ -16863,13 +16866,7 @@ class Qwen35GGUFResidentSession:
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}
         self._verify_hidden_seed_rows_populated = 0
-        self._packed_verify_session_ids = ()
-        self._packed_verify_max_written_positions = ()
-        self._packed_decode_sessions = ()
-        self._packed_decode_last_layout = None
-        self._packed_decode_state_dirty = False
-        self._packed_decode_session_ids = ()
-        self._packed_decode_positions = ()
+        self._packed_slots.release(self)
         self.last_packed_execution_manifest = {}
         self._last_packed_lm_head_decode_path = "unobserved"
         self._last_packed_sampler_decode_path = "unobserved"
@@ -18429,6 +18426,17 @@ class Qwen35GGUFResidentSession:
         if self.scratch is None or self._target_scratch_owner is None:
             raise RuntimeError("GGUF resident session is closed")
         runtime = self.runtime or get_hip_runtime()
+        # Slot-local reset must not discard owner-wide deferred packed decode
+        # state that other in-flight rows still need: scatter it back to the
+        # recorded sessions before mutating this slot or clearing bookkeeping.
+        # A scatter also writes the recorded cursor back into its sessions, so
+        # flushing after the reset could restore stale state into this slot.
+        if self._packed_slots.deferred:
+            if not self.flush_packed_decode_state():
+                raise RuntimeError(
+                    "GGUF slot reset could not flush deferred packed decode"
+                    " state owned by other resident rows"
+                )
         if self._reset_current_slot_only:
             self.scratch.zero_states(runtime, stream=stream, set_position=False)
             self._set_full_attention_position_device(0, stream=stream)
@@ -18436,26 +18444,14 @@ class Qwen35GGUFResidentSession:
             self._target_scratch_owner.zero_states(runtime, stream=stream)
         self._position = 0
         self._last_target_hidden_ptr = 0
-        # Slot-local reset must not discard owner-wide deferred packed decode
-        # state that other in-flight rows still need: scatter it back to the
-        # recorded sessions first, then clear the shared bookkeeping.
-        if bool(self._packed_decode_state_dirty):
-            if not self.flush_packed_decode_state():
-                raise RuntimeError(
-                    "GGUF slot reset could not flush deferred packed decode"
-                    " state owned by other resident rows"
-                )
         self._hidden_seed_fp32_populated = False
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}
         self._verify_hidden_seed_rows_populated = 0
-        self._packed_verify_session_ids = ()
-        self._packed_verify_max_written_positions = ()
-        self._packed_decode_sessions = ()
-        self._packed_decode_last_layout = None
-        self._packed_decode_state_dirty = False
-        self._packed_decode_session_ids = ()
-        self._packed_decode_positions = ()
+        if self._reset_current_slot_only:
+            self._packed_slots.release(self)
+        else:
+            self._packed_slots.forget()
         self.last_packed_execution_manifest = {}
         self._last_packed_lm_head_decode_path = "unobserved"
         self._last_packed_sampler_decode_path = "unobserved"
@@ -18482,6 +18478,8 @@ class Qwen35GGUFResidentSession:
             raise ValueError("target compaction currently requires stable ascending source slots")
 
         runtime = self.runtime or get_hip_runtime()
+        self._flush_packed_decode_before("target compaction", stream=int(stream))
+        self._packed_slots.forget()
         old_positions = list(self.row_positions)
         moves = tuple((source, destination) for destination, source in enumerate(sources))
 
@@ -18883,6 +18881,44 @@ class Qwen35GGUFResidentSession:
             base_offsets=table_tensor,
             storage_dtype=DType.INT8_PER_TOKEN_HEAD,
             scale_metadata=metadata,
+        )
+
+    def _ordinary_prefill_layer_scratch(self, bulk_scratch, layer_id: int, *, runtime: HipRuntime):
+        """Bind ordinary bulk attention to the lease, not the start of the pool.
+
+        Packed prefill applies its own placement after choosing the executor.
+        Only pool-backed BF16 planes need binding here: direct INT8 spans
+        already carry physical pages and transient oracles are session-local.
+        """
+        layer = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+        if self._device_kv_allocation is None or self.dms_prefill_mode == "layer_outer":
+            return layer
+        if layer.prefill_spans.storage_dtype != DType.BF16:
+            return layer
+        if layer.retained_key_cache is not None and self.scratch.full_bf16_mirror_cache(layer_id) is None:
+            return layer
+        base = _gguf_device_kv_contiguous_base_row(self)
+        if base == 0:
+            return layer
+        if base is not None:
+            return _gguf_slot_local_prefill_cache_views(
+                self, layer, row_nbytes=self._packed_full_kv_row_nbytes(), direct_int8=False,
+            )
+        layer = _gguf_gapped_slot_local_prefill_scratch(
+            layer,
+            block_table=_gguf_gapped_slot_block_table(
+                self, rows=layer.rows, device=layer.positions_tensor.device, runtime=runtime,
+            ),
+        )
+        # Without a gather, strided AOTriton would read the raw pool base.
+        # Preserve the paged native fallback even with preallocated buffers.
+        context = layer.start + layer.rows
+        if not _gguf_gapped_slot_local_fast_route_available(
+            backend=self.runner.backend, context_tokens=context, kv_width=self.runner.kv_width,
+        ):
+            return replace(layer, head_major_kv_admitted=False)
+        return _gguf_gapped_slot_head_major_scratch(
+            self, layer, context_tokens=context, kv_width=self.runner.kv_width, runtime=runtime,
         )
 
     def _full_attention_prefill_scratch_for_layer(
@@ -19870,6 +19906,10 @@ class Qwen35GGUFResidentSession:
         if getattr(self, "prefill_queue_drain", "none") == boundary:
             runtime.stream_synchronize(stream)
 
+    def _check_prefill_capacity(self, rows: int) -> None:
+        if self._device_kv_allocation is not None and rows > self.device_kv_capacity_tokens:
+            raise ValueError("GGUF prefill exceeds the bound device KV allocation")
+
     def prefill(
         self,
         token_ids: list[int] | tuple[int, ...],
@@ -19931,6 +19971,7 @@ class Qwen35GGUFResidentSession:
             sink_rows = len(token_ids) - (0 if reuse is None else len(reuse.tokens))
             if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, len(token_ids)}:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
+        self._check_prefill_capacity(len(token_ids))
         min_bulk_tokens = int(self.runner.weights.config.ssm_conv_kernel)
         selected_bulk_attention_mode = (
             getattr(self, "default_bulk_attention_mode", "bulk")
@@ -20183,6 +20224,7 @@ class Qwen35GGUFResidentSession:
             raise ValueError("token_ids must be non-empty")
         if rows > self.scratch.max_positions:
             raise ValueError(f"GGUF bulk prefill rows {rows} exceed cache capacity {self.scratch.max_positions}")
+        self._check_prefill_capacity(rows)
         if dms_capture is not None:
             cfg = self.runner.weights.config
             full_attention_layer_ids = tuple(
@@ -20464,7 +20506,7 @@ class Qwen35GGUFResidentSession:
                                 output_required=not (last_tail_skip and not final_chunk),
                             )
                         elif layer_type == FULL_ATTENTION:
-                            layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+                            layer_scratch = self._ordinary_prefill_layer_scratch(bulk_scratch, layer_id, runtime=runtime)
                             if last_tail_skip and not final_chunk:
                                 self.runner.append_full_attention_kv_rows(
                                     layer_id,
@@ -20489,6 +20531,10 @@ class Qwen35GGUFResidentSession:
                                     sin_table_ptr=self.scratch.sin_table_buf.ptr,
                                     max_positions=int(self.scratch.max_positions),
                                     stream=stream,
+                                    allow_aotriton=(
+                                        layer_scratch.head_major_kv_dense_prefix
+                                        or layer_scratch.head_major_kv_admitted
+                                    ),
                                     aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
                                     expert_sidecar=None,
                                     dms_capture=dms_capture,
@@ -20692,7 +20738,7 @@ class Qwen35GGUFResidentSession:
                                     output_required=not (last_tail_skip and not final_chunk),
                                 )
                             elif layer_type == FULL_ATTENTION:
-                                layer_scratch = self._full_attention_prefill_scratch_for_layer(bulk_scratch, layer_id)
+                                layer_scratch = self._ordinary_prefill_layer_scratch(bulk_scratch, layer_id, runtime=runtime)
                                 if last_tail_skip and not final_chunk:
                                     self.runner.append_full_attention_kv_rows(
                                         layer_id,
@@ -20717,6 +20763,10 @@ class Qwen35GGUFResidentSession:
                                         sin_table_ptr=self.scratch.sin_table_buf.ptr,
                                         max_positions=int(self.scratch.max_positions),
                                         stream=stream,
+                                        allow_aotriton=(
+                                            layer_scratch.head_major_kv_dense_prefix
+                                            or layer_scratch.head_major_kv_admitted
+                                        ),
                                         aotriton_bridge=self._prefill_aotriton_bridge_for_rows(chunk_rows),
                                         expert_sidecar=expert_sidecar,
                                         dms_capture=dms_capture,
@@ -21620,6 +21670,7 @@ class Qwen35GGUFResidentSession:
         environment.
         """
 
+        self._use_own_state(stream=stream)
         capture_prefill_gdn = self._capture_prefill_gdn_for_call(capture_prefill_gdn)
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
@@ -22440,6 +22491,7 @@ class Qwen35GGUFResidentSession:
 
         if stream != 0:
             raise ValueError("serial-exact target block currently supports only the default stream")
+        self._use_own_state(stream=0)
         if self.runner is None or self.runner.weights is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
         rows = int(len(input_token_ids))
@@ -22904,6 +22956,8 @@ class Qwen35GGUFResidentSession:
             bound_kv_backing = self.native_rows_bound_kv_backing(bound_kv_sessions)
             if bound_kv_backing is None:
                 raise NotImplementedError("native rows require BF16 KV leases on the batch owner's compact slots")
+        # Native rows read the sessions' own state, not the packed copy.
+        self._flush_packed_decode_before("native-row decode", stream=stream)
         current_positions = list(self.row_positions)
         if bound_kv_backing is not None:
             current_positions[:rows] = [int(session.position) for session in bound_kv_sessions]
@@ -23091,6 +23145,7 @@ class Qwen35GGUFResidentSession:
             if token < 0 or token >= int(self.runner.vocab_size):
                 raise ValueError(f"token_id {token} outside [0, {self.runner.vocab_size})")
 
+        self._flush_packed_decode_before("scalar row execution", stream=stream)
         owner = self._target_scratch_owner
         current_positions = list(self.row_positions)
         consumed_positions = tuple(current_positions[slot] for slot in slots)
@@ -23313,6 +23368,7 @@ class Qwen35GGUFResidentSession:
 
         if position is not None and int(position) != self._position:
             raise ValueError(f"position {position} does not match session cursor {self._position}")
+        self._use_own_state(stream=0)
         runtime = self.runtime or get_hip_runtime()
         gpu_stage_timings: dict[str, float] = {}
         self.last_decode_gpu_stage_timings_ms = gpu_stage_timings
@@ -23354,6 +23410,7 @@ class Qwen35GGUFResidentSession:
 
         if position is not None and int(position) != self._position:
             raise ValueError(f"position {position} does not match session cursor {self._position}")
+        self._use_own_state(stream=stream)
         self._refresh_dms_decode_owner_marker()
         with launch_decision_session(getattr(self, "launch_decision_owner", None)), gemv_decode_session(self.use_gemv_decode), self._iq_dense_mmq_context():
             hidden_ptr = self._run_token_to_final_hidden(
@@ -23505,7 +23562,7 @@ class Qwen35GGUFResidentSession:
         # Close binding graphs first, then scatter the last synchronized graph
         # state back to its sessions before the prefill reuses the workspace.
         self._invalidate_live_packed_decode_graphs()
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             if not self.flush_packed_decode_state(stream=stream):
                 raise RuntimeError(
                     "packed prefill could not flush deferred packed decode"
@@ -23618,7 +23675,7 @@ class Qwen35GGUFResidentSession:
         INT8 K/V, and the checkpoint itself.
         """
 
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             if not self.flush_packed_decode_state(stream=stream):
                 raise RuntimeError(
                     "resumable packed prefill could not flush deferred packed"
@@ -23700,7 +23757,7 @@ class Qwen35GGUFResidentSession:
                     "resumable layer-outer prefill requires a multi-round prompt"
                 )
         self._invalidate_live_packed_decode_graphs()
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             if not self.flush_packed_decode_state(stream=stream):
                 raise RuntimeError(
                     "resumable packed prefill could not flush deferred packed"
@@ -24763,11 +24820,7 @@ class Qwen35GGUFResidentSession:
             stream=stream,
             copy_kv=False,
         )
-        self._packed_decode_state_dirty = False
-        self._packed_decode_last_layout = None
-        self._packed_decode_sessions = ()
-        self._packed_decode_session_ids = ()
-        self._packed_decode_positions = ()
+        self._packed_slots.forget()
         if stream:
             runtime.stream_synchronize(stream)
         else:
@@ -25600,21 +25653,7 @@ class Qwen35GGUFResidentSession:
                 )
                 session._verify_hidden_seed_rows_populated = slot_rows
                 session._hidden_seed_fp32_populated = True
-        # Clear the scatter-dirty flag before the recipient tuple so an
-        # interleaved reader never observes dirty state with no recipients.
-        self._packed_decode_state_dirty = False
-        self._packed_decode_last_layout = None
-        self._packed_decode_sessions = ()
-        self._packed_decode_session_ids = (
-            ()
-            if slot_local_full_prefill
-            else tuple(id(session) for session in session_tuple)
-        )
-        self._packed_decode_positions = (
-            ()
-            if slot_local_full_prefill
-            else tuple(int(session.position) for session in session_tuple)
-        )
+        self._packed_slots.forget()
         if stream:
             runtime.stream_synchronize(stream)
         else:
@@ -25909,6 +25948,7 @@ class Qwen35GGUFResidentSession:
             stream=stream,
             copy_linear_state=False,
         )
+        self._packed_slots.forget()  # A draft may rewind and rewrite its rows.
         packed_scratch = packed_scratch_base.for_packed_verify_layout(
             layout,
             runtime=runtime,
@@ -26047,6 +26087,7 @@ class Qwen35GGUFResidentSession:
             stream=stream,
             copy_linear_state=not kv_write_only,
         )
+        self._packed_slots.forget()  # A draft may rewind and rewrite its rows.
         packed_scratch = packed_scratch_base.for_packed_verify_layout(
             layout,
             runtime=runtime,
@@ -26400,10 +26441,6 @@ class Qwen35GGUFResidentSession:
             if not np.all(np.isfinite(logits_host[np.asarray(active_slots, dtype=np.intp)])):
                 raise FloatingPointError("GGUF packed AR lm-head logits contain NaN or Inf")
 
-        session_ids = tuple(
-            0 if session is None else id(session)
-            for session in physical_session_tuple
-        )
         if scatter_state:
             self._scatter_packed_decode_state(
                 physical_session_tuple,
@@ -26411,23 +26448,19 @@ class Qwen35GGUFResidentSession:
                 packed_state,
                 runtime=runtime,
                 stream=stream,
+                copy_full_kv=self._packed_slots.deferred,
                 copy_linear_state=direct_linear_state is None,
             )
-            self._packed_decode_sessions = ()
-            self._packed_decode_last_layout = None
-            self._packed_decode_state_dirty = False
         else:
             self._advance_packed_decode_session_cursors(physical_session_tuple, layout)
-            self._packed_decode_sessions = physical_session_tuple
-            self._packed_decode_last_layout = layout
-            self._packed_decode_state_dirty = True
-        self._packed_decode_direct_linear_state = (
-            direct_linear_state is not None and not scatter_state
-        )
-        self._packed_decode_session_ids = session_ids
-        self._packed_decode_positions = tuple(
-            -1 if session is None else int(session.position)
-            for session in physical_session_tuple
+        self._packed_slots.hold(
+            physical_session_tuple,
+            tuple(
+                0 if session is None else int(session.position)
+                for session in physical_session_tuple
+            ),
+            linear_current=direct_linear_state is None,
+            deferred_layout=None if scatter_state else layout,
         )
         if stream:
             runtime.stream_synchronize(stream)
@@ -27369,7 +27402,7 @@ class Qwen35GGUFResidentSession:
     def release_idle_packed_workspace(self) -> int:
         """Release packed owner scratch after state scatter and graph teardown."""
 
-        if bool(getattr(self, "_packed_decode_state_dirty", False)):
+        if self._packed_slots.deferred:
             raise RuntimeError("cannot release idle workspace with unflushed packed state")
         if graph_lifetime_of(self).live_graphs():
             raise RuntimeError("cannot release idle workspace while a live graph still binds it")
@@ -27570,7 +27603,7 @@ class Qwen35GGUFResidentSession:
             # we are about to free, and deferred decode state must be
             # scattered back to the slot sessions first.
             self._invalidate_live_packed_decode_graphs()
-            if getattr(self, "_packed_decode_state_dirty", False):
+            if self._packed_slots.deferred:
                 if not self.flush_packed_decode_state(stream=stream):
                     raise RuntimeError(
                         "cannot resize packed workspace before deferred state is scattered"
@@ -27861,13 +27894,10 @@ class Qwen35GGUFResidentSession:
     ) -> None:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
-        session_ids = tuple(id(job["session"]) for job in jobs)
-        if self._packed_verify_session_ids != session_ids:
-            self._packed_verify_session_ids = session_ids
-            self._packed_verify_max_written_positions = tuple(0 for _ in jobs)
-        if len(self._packed_verify_max_written_positions) != len(jobs):
-            self._packed_verify_max_written_positions = tuple(0 for _ in jobs)
-        written_positions = list(self._packed_verify_max_written_positions)
+        # A graph recorded over these slots must not replay on what follows.
+        self._invalidate_live_packed_decode_graphs()
+        self._flush_packed_decode_before("verification", stream=stream)
+        slots = self._packed_slots
         cfg = self.runner.weights.config
         fuse_linear_state = self._fused_packed_verify_initial_state_transfer_enabled()
         linear_copies: list[tuple[int, int, int, int, int, int]] = []
@@ -27915,22 +27945,22 @@ class Qwen35GGUFResidentSession:
                             stream,
                         )
                 elif layer_type == FULL_ATTENTION:
-                    if start_position <= int(written_positions[slot_index]):
+                    rows_held = slots.rows_held(slot_index, session)
+                    if rows_held >= start_position:
                         continue
                     self._copy_session_packed_kv_segments(
                         session,
                         packed_state,
                         slot_index,
                         layer_id,
-                        start_position=0,
-                        rows=start_position,
+                        start_position=rows_held,
+                        rows=start_position - rows_held,
                         packed_to_session=False,
                         runtime=runtime,
                         stream=stream,
                     )
                 else:
                     raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
-            written_positions[slot_index] = max(int(written_positions[slot_index]), start_position)
         if linear_copies and not self._fused_linear_state_pair_copy(
             linear_copies,
             runtime=runtime,
@@ -27951,7 +27981,12 @@ class Qwen35GGUFResidentSession:
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                     stream,
                 )
-        self._packed_verify_max_written_positions = tuple(written_positions)
+        # Only the committed prefix: the candidate rows count once accepted.
+        slots.hold(
+            tuple(job["session"] for job in jobs),
+            tuple(int(job["session"].position) for job in jobs),
+            linear_current=False,
+        )
 
     def _direct_resident_verify_linear_state(
         self,
@@ -28167,20 +28202,14 @@ class Qwen35GGUFResidentSession:
     ) -> tuple[int, ...]:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
-        session_ids = tuple(0 if session is None else id(session) for session in sessions)
-        prior_positions = self._packed_decode_positions
-        can_reuse = (
-            self._packed_decode_session_ids == session_ids
-            and len(prior_positions) == len(sessions)
-            # Import reuse additionally requires a consistent recorded
-            # session tuple; anything that discarded deferred state cleared
-            # it, and reusing across a private-slot reuse would attend over
-            # the wrong occupant's KV.
-            and tuple(
-                0 if session is None else id(session) for session in self._packed_decode_sessions
-            )
-            == session_ids
-        )
+        slots = self._packed_slots
+        if not slots.holds(sessions):
+            # A graph recorded over these slots must not replay on what follows.
+            self._invalidate_live_packed_decode_graphs()
+        if not slots.holds(sessions) or (copy_linear_state != slots.linear_current):
+            # Another group's results wait in these slots, or this pass reads
+            # the Conv/GDN state from the side that is behind.
+            self._flush_packed_decode_before("packed decode", stream=stream)
         cfg = self.runner.weights.config
         imported_slot_indices: list[int] = []
         linear_copies: list[tuple[int, int, int, int, int, int]] = []
@@ -28195,13 +28224,15 @@ class Qwen35GGUFResidentSession:
                 raise NotImplementedError(
                     "packed AR decode job start does not match session position"
                 )
-            slot_is_current = can_reuse and int(prior_positions[slot_index]) == start_position
-            if slot_is_current:
+            rows_held = slots.rows_held(slot_index, session)
+            kv_is_current = rows_held >= start_position
+            linear_is_current = slots.linear_held(slot_index, session, start_position)
+            if kv_is_current and (linear_is_current or not copy_linear_state):
                 continue
             imported_slot_indices.append(int(slot_index))
             for layer_id, layer_type in enumerate(cfg.layer_types):
                 if layer_type == LINEAR_ATTENTION:
-                    if not copy_linear_state:
+                    if not copy_linear_state or linear_is_current:
                         continue
                     src_conv = session.scratch.layer_conv_states[layer_id]
                     src_recurrent = session.scratch.layer_recurrent_states[layer_id]
@@ -28230,15 +28261,15 @@ class Qwen35GGUFResidentSession:
                         # stays because the packed slab consumes the packed
                         # per-slot linear state.
                         continue
-                    if start_position <= 0:
+                    if kv_is_current:
                         continue
                     self._copy_session_packed_kv_segments(
                         session,
                         packed_state,
                         slot_index,
                         layer_id,
-                        start_position=0,
-                        rows=start_position,
+                        start_position=rows_held,
+                        rows=start_position - rows_held,
                         packed_to_session=False,
                         runtime=runtime,
                         stream=stream,
@@ -28272,6 +28303,17 @@ class Qwen35GGUFResidentSession:
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                     stream,
                 )
+        if not slots.deferred:
+            # The pass that follows overwrites the packed Conv/GDN states. The
+            # caller records them again once it has succeeded.
+            slots.hold(
+                sessions,
+                tuple(
+                    0 if session is None or not copy_kv else int(session.position)
+                    for session in sessions
+                ),
+                linear_current=False,
+            )
         return tuple(imported_slot_indices)
 
     def _commit_packed_decode_linear_state_rows(
@@ -28488,6 +28530,10 @@ class Qwen35GGUFResidentSession:
             slot_rows = row_end - row_start
             start_position = int(layout.row_positions[row_start])
             end_position = start_position + slot_rows
+            copy_start = (
+                _gguf_deferred_kv_start(session, start_position)
+                if copy_kv and copy_full_kv else start_position
+            )
             for layer_id, layer_type in enumerate(cfg.layer_types):
                 if layer_type == LINEAR_ATTENTION:
                     if not copy_linear_state:
@@ -28508,8 +28554,7 @@ class Qwen35GGUFResidentSession:
                         )
                     )
                 elif layer_type == FULL_ATTENTION and copy_kv:
-                    copy_start = 0 if copy_full_kv else start_position
-                    copy_rows = end_position if copy_full_kv else slot_rows
+                    copy_rows = end_position - copy_start
                     self._copy_session_packed_kv_segments(
                         session,
                         packed_state,
@@ -28586,15 +28631,20 @@ class Qwen35GGUFResidentSession:
     def discard_packed_decode_state(self) -> bool:
         """Forget deferred packed-AR state after every bound session is terminal."""
 
-        if not self._packed_decode_state_dirty:
+        if not self._packed_slots.deferred:
             return False
-        self._packed_decode_sessions = ()
-        self._packed_decode_last_layout = None
-        self._packed_decode_state_dirty = False
-        self._packed_decode_session_ids = ()
-        self._packed_decode_positions = ()
-        self._packed_decode_direct_linear_state = False
+        self._packed_slots.forget()
         return True
+
+    def _use_own_state(self, *, stream: int) -> None:
+        """Collect packed results before a pass that works on this session's state."""
+
+        if any(held is self for held in self._packed_slots.sessions):
+            self._flush_packed_decode_before("scalar execution", stream=stream)
+
+    def _flush_packed_decode_before(self, work: str, *, stream: int) -> None:
+        if self._packed_slots.deferred and not self.flush_packed_decode_state(stream=stream):
+            raise RuntimeError(f"{work} could not flush deferred packed decode state")
 
     def flush_packed_decode_state(self, *, stream: int = 0) -> bool:
         """Scatter deferred packed-AR state back into the slot sessions.
@@ -28604,44 +28654,25 @@ class Qwen35GGUFResidentSession:
         scalar/session-local fallback needs the per-session scratch state.
         """
 
-        if not self._packed_decode_state_dirty:
+        slots = self._packed_slots
+        if not slots.deferred or self._packed_verify_state is None:
             return False
-        if self._packed_verify_state is None or self._packed_decode_last_layout is None:
-            return False
-        if not self._packed_decode_sessions:
-            # A packed prefill slab reused the slots after this deferred
-            # state was created, discarding its recipient sessions. There is
-            # nothing left to scatter; clear the stale bookkeeping --
-            # including the import-reuse tokens, or a later round with the
-            # same membership would skip the KV re-import and attend over
-            # the prefill's slots -- and let the next decode round
-            # re-gather state through its initial-state sync.
-            self._packed_decode_last_layout = None
-            self._packed_decode_state_dirty = False
-            self._packed_decode_session_ids = ()
-            self._packed_decode_positions = ()
-            self._packed_decode_direct_linear_state = False
-            return True
         runtime = self.runtime or get_hip_runtime()
         self._scatter_packed_decode_state(
-            self._packed_decode_sessions,
-            self._packed_decode_last_layout,
+            slots.sessions,
+            slots.deferred_layout,
             self._packed_verify_state,
             runtime=runtime,
             stream=stream,
             copy_full_kv=True,
-            copy_linear_state=not self._packed_decode_direct_linear_state,
+            copy_linear_state=slots.linear_current,
         )
         if stream:
             runtime.stream_synchronize(stream)
         else:
             runtime.device_synchronize()
-        self._packed_decode_positions = tuple(
-            -1 if session is None else int(session.position)
-            for session in self._packed_decode_sessions
-        )
-        self._packed_decode_state_dirty = False
-        self._packed_decode_direct_linear_state = False
+        # The slots stay valid for the same group; only the wait is over.
+        slots.deferred_layout = None
         return True
 
     def _describe_packed_verify_device_outputs(
@@ -28733,7 +28764,6 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF resident session is closed")
         cfg = self.runner.weights.config
         hidden_row_nbytes = self.runner.hidden_size * DType.FP32.itemsize
-        written_positions = list(self._packed_verify_max_written_positions)
         results: list[Qwen35GGUFBlockVerifyResult] = []
         for slot_index, job in enumerate(jobs):
             session = job["session"]
@@ -28856,7 +28886,7 @@ class Qwen35GGUFResidentSession:
                     runtime=runtime,
                 )
                 session._hidden_seed_fp32_populated = True
-                written_positions[slot_index] = max(int(written_positions[slot_index]), end_position)
+                self.record_packed_commit(session, end_position)
             results.append(
                 Qwen35GGUFBlockVerifyResult(
                     input_token_ids=[int(token) for token in layout.input_token_ids[row_start:row_end].tolist()],
@@ -28868,7 +28898,6 @@ class Qwen35GGUFResidentSession:
                     deferred_packed_state=deferred_state,
                 )
             )
-        self._packed_verify_max_written_positions = tuple(written_positions)
         return results
 
     def prepare_external_verify_state_commit(self) -> None:
@@ -29324,7 +29353,6 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF resident session is closed")
         cfg = self.runner.weights.config
         shared_packed_state = None
-        written_positions = list(self._packed_verify_max_written_positions)
         for index, (result, session) in enumerate(
             zip(result_tuple, sessions, strict=True)
         ):
@@ -29385,12 +29413,6 @@ class Qwen35GGUFResidentSession:
                 commit_position_i32_ptr=commit_position_ptr,
                 stream=int(stream),
             )
-            if slot_index < len(written_positions):
-                written_positions[slot_index] = max(
-                    int(written_positions[slot_index]),
-                    int(result.start_position) + rows,
-                )
-        self._packed_verify_max_written_positions = tuple(written_positions)
         return {
             "requests": len(sessions),
             "accepted_counts_device_ptr": int(accepted.ptr),
@@ -29428,8 +29450,7 @@ class Qwen35GGUFResidentSession:
         cfg = self.runner.weights.config
         hidden_row_nbytes = self.runner.hidden_size * DType.FP32.itemsize
         linear_copies: list[tuple[int, int, int, int, int, int]] = []
-        cursor_updates: list[tuple[Qwen35GGUFResidentSession, int, int]] = []
-        written_positions = list(self._packed_verify_max_written_positions)
+        cursor_updates: list[tuple[Qwen35GGUFResidentSession, int]] = []
         shared_packed_state = None
         for result, session, accepted_count in zip(
             result_tuple,
@@ -29519,12 +29540,7 @@ class Qwen35GGUFResidentSession:
                 else:
                     raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
             session._verify_hidden_seed_rows_populated = hidden_count
-            cursor_updates.append((session, end_position, slot_index))
-            if slot_index < len(written_positions):
-                written_positions[slot_index] = max(
-                    int(written_positions[slot_index]),
-                    end_position,
-                )
+            cursor_updates.append((session, end_position))
         fused_linear = self._fused_linear_state_pair_copy(
             linear_copies,
             runtime=runtime,
@@ -29553,7 +29569,8 @@ class Qwen35GGUFResidentSession:
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                     stream,
                 )
-        for session, end_position, _slot_index in cursor_updates:
+        for session, end_position in cursor_updates:
+            self.record_packed_commit(session, end_position)
             session._position = end_position
             session.scratch.position_host[0] = end_position
             session.scratch.context_host[0] = end_position + 1
@@ -29566,7 +29583,6 @@ class Qwen35GGUFResidentSession:
                 runtime=runtime,
             )
             session._hidden_seed_fp32_populated = True
-        self._packed_verify_max_written_positions = tuple(written_positions)
         return {
             "requests": len(sessions),
             "accepted_counts_device_ptr": int(accepted_device.ptr),
@@ -29689,10 +29705,7 @@ class Qwen35GGUFResidentSession:
             runtime=runtime,
         )
         destination_session._hidden_seed_fp32_populated = True
-        if slot_index < len(self._packed_verify_max_written_positions):
-            written_positions = list(self._packed_verify_max_written_positions)
-            written_positions[slot_index] = max(int(written_positions[slot_index]), end_position)
-            self._packed_verify_max_written_positions = tuple(written_positions)
+        self.record_packed_commit(destination_session, end_position)
 
     def _record_current_linear_state_row(
         self,
@@ -31342,6 +31355,11 @@ class Qwen35GGUFResidentSession:
         return tuple(errors)
 
     def close(self) -> None:
+        root = getattr(self, "_resident_batch_owner", None)
+        if root is not None and root is not self:
+            # All borrowers share this registered view. Only the root can
+            # retire it, after checking every slot's capture leases.
+            return
         self._drain_deferred_prefill_cleanup()
         runtime = self.runtime or get_hip_runtime()
         # Refuse an invalid close order before mutating any live resource. The
@@ -31354,7 +31372,6 @@ class Qwen35GGUFResidentSession:
         self._close_prefix_snapshot_pool()
         for view in reversed(views):
             view._close_resident_slot_view_buffers(runtime=runtime)
-        self.__dict__.pop("_resident_slot_views", None)
         recorder = self._prefill_flight_recorder
         if recorder is not None:
             # Never unmap the GPU-visible cursor until all queued markers retire.
@@ -31436,6 +31453,11 @@ class Qwen35GGUFResidentSession:
         state = self._state_storage()
         memory = StateMemory(runtime, malloc, free)
         state.rollback.close(memory)
+        for view in views:
+            view._state_storage().canonical.close_scratch(memory)
+            view.runner = None
+            view._bulk_prefill_scratch = None
+        self.__dict__.pop("_resident_slot_views", None)
         state.canonical.close_scratch(memory)
         if self.runner is not None:
             self.runner.__dict__.get("_unquiesced_prefill_sessions", {}).pop(id(self), None)

@@ -48,7 +48,7 @@ class TargetControl:
         self._last_sample = None
         self.state = (
             None if self.plan.mode is SamplingMode.GREEDY_FAST
-            else ar._gguf_row_sampling_state(self.request, list(prompt_ids), row_index=0))
+            else ar.row_sampling_state(self.request, list(prompt_ids), row_index=0))
         self._raw_argmax_usable = (
             request.temperature <= 0.0 and self._logprobs is None
             and _ARGMAX_PRESERVING.issuperset(self.plan.active_processors))

@@ -177,7 +177,7 @@ def _ar_reference(request):
 
     tokenizer, prompt = _Tokenizer(), [1, 2, 3]
     params = ar._request_with_tokenizer_eos(request, tokenizer)
-    state = ar._gguf_row_sampling_state(params, prompt, row_index=0)
+    state = ar.row_sampling_state(params, prompt, row_index=0)
     ids, samples = [], []
     while True:
         sample = ar._select_from_gguf_logits(

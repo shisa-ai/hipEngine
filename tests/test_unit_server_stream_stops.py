@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip('fastapi')
 from hipengine.generation import GenerationStreamChunk, FinishDetails
-from hipengine.server.api import _LiteralStopStream, _iterate_with_literal_stops
+from hipengine.server.finish import _LiteralStopStream, _iterate_with_literal_stops
 
 
 def _stream(source, stop):

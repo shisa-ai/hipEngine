@@ -26,7 +26,7 @@ from hipengine.kvcache import (
     PREFIX_CACHE_DEFAULT,
     resolve_prefix_cache_mode,
 )
-from hipengine.kvcache.pool import DeviceKVContiguityError
+from hipengine.kvcache.pool import DeviceKVContiguityError, backing_pages, contiguous_backing_page
 
 
 def _tensor(ptr: int, shape: tuple[int, ...], dtype: str, device: Device | None = None) -> Tensor:
@@ -444,6 +444,23 @@ def test_device_chunked_kv_pool_high_water_failure_is_atomic() -> None:
     pool.close()
 
 
+@pytest.mark.parametrize(
+    "blocks, local, base",
+    [
+        ((8,), (0,), 0),
+        ((11, 12), (3, 4), 3),
+        ((11, 13), (3, 5), None),
+        ((12, 11), (4, 3), None),
+    ],
+)
+def test_device_kv_placement_is_relative_to_the_backing(
+    blocks: tuple[int, ...], local: tuple[int, ...], base: int | None,
+) -> None:
+    allocation = SimpleNamespace(block_ids=blocks, chunk_start_block_id=8)
+    assert backing_pages(allocation) == local
+    assert contiguous_backing_page(allocation) == base
+
+
 def test_device_chunked_kv_pool_shared_prefix_cow_reclaims_after_last_ref_and_pin() -> None:
     pool = DeviceChunkedKVPool(
         page_bytes=4096,
@@ -480,6 +497,9 @@ def test_device_chunked_kv_pool_shared_prefix_cow_reclaims_after_last_ref_and_pi
     assert right.allocated_block_ids == (3,)
     assert left.block_ids == (0, 1, 2)
     assert right.block_ids == (0, 1, 3)
+    assert contiguous_backing_page(left) == 0
+    assert contiguous_backing_page(right) is None
+    assert backing_pages(right) == (0, 1, 3)
     assert left.backing is parent.backing is right.backing
     assert pool.refcount(0) == pool.refcount(1) == 3
     assert pool.refcount(2) == pool.refcount(3) == 1

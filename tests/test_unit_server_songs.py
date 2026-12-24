@@ -382,7 +382,7 @@ def test_a_text_model_does_not_take_the_song_branch() -> None:
     engine = FakeTextEngine()
     app = _app(engine, eager_load=True)
 
-    from hipengine.server.api import StartupFailure
+    from hipengine.server.startup import StartupFailure
 
     with pytest.raises(StartupFailure):
         with _lifespan_client(app):
@@ -435,7 +435,7 @@ def test_the_cli_accepts_the_companion_decoder(monkeypatch) -> None:
 def test_the_cancellation_watcher_follows_the_connection() -> None:
     """A disconnect flips the flag the pipeline polls; a live one leaves it alone."""
 
-    from hipengine.server.api import _SongRequestCancellation
+    from hipengine.server.songs import _SongRequestCancellation
 
     class FakeRequest:
         def __init__(self, disconnected_after: int | None = None, error=None) -> None:

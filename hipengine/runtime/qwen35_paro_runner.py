@@ -12420,12 +12420,9 @@ class Qwen35ParoResidentSession:
             # launch exceptions have unknown mutation state and must propagate.
             native_result = entry.native_spec_launcher.launch(control)
         if native_result.status is not NativeSpecCycleStatus.COMPLETE:
-            raise RuntimeError(
-                "native provider target graph failed after submission: "
-                f"status={native_result.status.name}, "
-                f"error={native_result.error.name}, "
-                f"backend_error={native_result.backend_error_code}"
-            )
+            from hipengine.speculative.native_cycle_graph import native_spec_cycle_error
+
+            raise native_spec_cycle_error(native_result, "native provider target graph")
         return True, None
 
     def _run_verify_graph_or_direct(

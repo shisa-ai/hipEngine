@@ -1,23 +1,13 @@
-"""Packed-decode reuse must not survive a slot's occupant changing.
+"""Packed slots are reused only for rows that still belong to their session.
 
 Contracts under test (CPU, fake device):
 
-- the import-reuse guard in ``_sync_packed_decode_initial_state`` permits
-  reuse only when the recorded session tuple, the recorded session ids, and
-  the recorded per-slot positions all still describe the sessions being
-  bound -- so a cancelled or reassigned private slot is re-imported instead
-  of attending over its previous occupant's KV;
-- ``discard_packed_decode_state`` (the cancel path) clears the reuse tokens,
-  so the round after a cancellation re-imports;
-- reuse is batch-scoped rather than per-slot: a multi-slot round reuses only
-  when its whole recorded membership still matches, so one changed member
-  forces every slot to re-import.
-
-These pin guards that already exist in ``qwen35_gguf_runner``. The sibling
-``test_unit_gguf_packed_kv_import_skip.py`` exercises the same entry point but
-never populates the recorded tuple, so every one of its cases takes the
-``can_reuse = False`` branch and the reuse decision itself is unexercised
-there.
+- decode, verification and graph replay share one record of the slots, so one
+  of them reusing a slot is visible to the others;
+- a slot keeps rows only for the same session, and only rows that session has
+  committed; a rewound, replaced or cancelled session is imported again;
+- Conv/GDN state is reused only when the packed copy is the current one;
+- results waiting in the slots reach their sessions before other work.
 """
 
 from __future__ import annotations
@@ -29,7 +19,7 @@ import pytest
 
 from hipengine.core.memory import DeviceBuffer
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
-from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+from hipengine.runtime.qwen35_gguf_runner import PackedSlots, Qwen35GGUFResidentSession
 
 from tests.test_unit_gguf_packed_kv_import_skip import _sync_fixture
 from tests.test_unit_gguf_packed_verify_layout import _rebind_test_state
@@ -38,10 +28,9 @@ from tests.test_unit_gguf_packed_verify_layout import _rebind_test_state
 def _record_reuse(owner, session, *, position: int = 256) -> None:
     """Make ``owner``'s recorded reuse tokens describe ``session`` exactly."""
 
-    owner._packed_decode_sessions = (session,)
-    owner._packed_decode_session_ids = (id(session),)
-    owner._packed_decode_positions = (position,)
-    owner._packed_decode_state_dirty = True
+    owner._packed_slots.hold(
+        (session,), (position,), linear_current=True, deferred_layout=object()
+    )
 
 
 def test_packed_decode_reuse_skips_import_for_the_same_occupant(
@@ -73,18 +62,14 @@ def test_packed_decode_reuse_rejects_a_reassigned_private_slot(
 ) -> None:
     """A different occupant at the same position must not inherit the slot.
 
-    The recorded ids still match the incoming session, so only the recorded
-    session tuple can reject this. Reusing here would attend over the previous
-    occupant's KV, which is the hazard the guard names.
+    Reusing here would attend over the previous occupant's KV.
     """
 
     owner, session, layout, packed_state, kv_copies, fused_calls = _sync_fixture(
         monkeypatch
     )
     previous_occupant = object.__new__(Qwen35GGUFResidentSession)
-    owner._packed_decode_sessions = (previous_occupant,)
-    owner._packed_decode_session_ids = (id(session),)
-    owner._packed_decode_positions = (256,)
+    owner._packed_slots.hold((previous_occupant,), (256,), linear_current=True)
 
     imported = owner._sync_packed_decode_initial_state(
         (session,), layout, packed_state,
@@ -96,18 +81,15 @@ def test_packed_decode_reuse_rejects_a_reassigned_private_slot(
     assert len(fused_calls) == 1
 
 
-def test_packed_decode_reuse_rejects_a_mismatched_session_id(
+def test_packed_decode_imports_only_the_rows_it_lacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A recorded id that names another session must not be reused."""
+    """The session moved on without the slot: only the new rows are copied."""
 
     owner, session, layout, packed_state, kv_copies, fused_calls = _sync_fixture(
         monkeypatch
     )
-    other = object.__new__(Qwen35GGUFResidentSession)
-    owner._packed_decode_sessions = (session,)
-    owner._packed_decode_session_ids = (id(other),)
-    owner._packed_decode_positions = (256,)
+    owner._packed_slots.hold((session,), (128,), linear_current=True)
 
     imported = owner._sync_packed_decode_initial_state(
         (session,), layout, packed_state,
@@ -115,26 +97,8 @@ def test_packed_decode_reuse_rejects_a_mismatched_session_id(
     )
 
     assert imported == (0,)
-    assert kv_copies == [(0, 0, 0, 256, False)]
-
-
-def test_packed_decode_reuse_rejects_a_moved_position(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Same occupant, stale recorded position: the slot is re-imported."""
-
-    owner, session, layout, packed_state, kv_copies, fused_calls = _sync_fixture(
-        monkeypatch
-    )
-    _record_reuse(owner, session, position=128)
-
-    imported = owner._sync_packed_decode_initial_state(
-        (session,), layout, packed_state,
-        runtime=SimpleNamespace(), stream=0,
-    )
-
-    assert imported == (0,)
-    assert kv_copies == [(0, 0, 0, 256, False)]
+    assert kv_copies == [(0, 0, 128, 128, False)]
+    assert len(fused_calls) == 1
 
 
 def test_packed_decode_cancel_clears_reuse_for_the_next_round(
@@ -153,10 +117,7 @@ def test_packed_decode_cancel_clears_reuse_for_the_next_round(
     _record_reuse(owner, session)
 
     assert owner.discard_packed_decode_state() is True
-    assert owner._packed_decode_sessions == ()
-    assert owner._packed_decode_session_ids == ()
-    assert owner._packed_decode_positions == ()
-    assert owner._packed_decode_state_dirty is False
+    assert owner._packed_slots == PackedSlots()
 
     imported = owner._sync_packed_decode_initial_state(
         (session,), layout, packed_state,
@@ -167,16 +128,13 @@ def test_packed_decode_cancel_clears_reuse_for_the_next_round(
     assert kv_copies == [(0, 0, 0, 256, False)]
 
 
-def test_packed_decode_reuse_is_batch_scoped_not_per_slot(
+def test_packed_decode_reuse_is_judged_per_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Control: a multi-slot round reuses only when its whole membership matches.
+    """A replaced member is imported whole; its neighbour keeps its KV rows.
 
-    Two slots both continuing their own sessions re-import nothing. One
-    changed member then forces a full re-import of every slot, because the
-    recorded membership is compared as a whole before any per-slot position
-    check runs. That conservatism is the point: an unrelated request joining
-    the round cannot leave a slot reusing state it no longer owns.
+    The neighbour's Conv/GDN state is imported again, because the round in
+    between overwrote the packed copy without recording a result.
     """
 
     owner, session, _layout, _packed_state, kv_copies, fused_calls = _sync_fixture(
@@ -204,9 +162,7 @@ def test_packed_decode_reuse_is_batch_scoped_not_per_slot(
         layer_conv_states=(None, DeviceBuffer(ptr=0xA00000, nbytes=64)),
         layer_recurrent_states=(None, DeviceBuffer(ptr=0xB00000, nbytes=64)),
     )
-    owner._packed_decode_sessions = (session, other)
-    owner._packed_decode_session_ids = (id(session), id(other))
-    owner._packed_decode_positions = (256, 1024)
+    owner._packed_slots.hold((session, other), (256, 1024), linear_current=True)
 
     imported = owner._sync_packed_decode_initial_state(
         (session, other), layout, packed_state,
@@ -231,4 +187,214 @@ def test_packed_decode_reuse_is_batch_scoped_not_per_slot(
     )
 
     assert imported == (0, 1)
-    assert [entry[0] for entry in kv_copies] == [0, 1]
+    assert kv_copies == [(1, 0, 0, 1024, False)]
+
+
+def _verify_sync(owner, session, packed_state, *, start_position: int) -> None:
+    owner.backend = "hip_gfx1100"
+    session.runner = owner.runner
+    owner._sync_packed_verify_initial_state(
+        [{"session": session}],
+        SimpleNamespace(cu_seqlens=(0,), row_positions=(start_position,)),
+        packed_state,
+        runtime=SimpleNamespace(memcpy_async=lambda *args: None),
+        stream=0,
+    )
+
+
+def test_verification_takes_the_slots_over_from_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, session, _layout, packed_state, kv_copies, _ = _sync_fixture(monkeypatch)
+    previous = object.__new__(Qwen35GGUFResidentSession)
+    previous.scratch, previous._position = session.scratch, 256
+    owner._packed_slots.hold((previous,), (256,), linear_current=True)
+
+    _verify_sync(owner, session, packed_state, start_position=256)
+
+    assert kv_copies == [(0, 0, 0, 256, False)]
+    # Decode of the previous group must not find its old rows any more.
+    assert owner._packed_slots.rows_held(0, previous) == 0
+    assert owner._packed_slots.linear_current is False
+
+
+def test_verification_first_returns_deferred_decode_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, session, _layout, packed_state, kv_copies, _ = _sync_fixture(monkeypatch)
+    _record_reuse(owner, session)
+    flushed = []
+
+    def flush(*, stream=0):
+        flushed.append(list(kv_copies))
+        owner._packed_slots.deferred_layout = None
+        return True
+
+    owner.flush_packed_decode_state = flush
+    _verify_sync(owner, session, packed_state, start_position=256)
+    assert flushed == [[]]
+
+    owner.flush_packed_decode_state = lambda *, stream=0: False
+    owner._packed_slots.deferred_layout = object()
+    with pytest.raises(RuntimeError, match="verification could not flush"):
+        _verify_sync(owner, session, packed_state, start_position=256)
+
+
+def test_rejected_candidate_rows_are_imported_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, session, _layout, packed_state, kv_copies, _ = _sync_fixture(monkeypatch)
+    _verify_sync(owner, session, packed_state, start_position=256)
+    kv_copies.clear()
+
+    # Eight candidate rows were written, two accepted; a scalar step follows.
+    owner.record_packed_commit(session, 258)
+    session._position = 259
+    _verify_sync(owner, session, packed_state, start_position=259)
+
+    assert kv_copies == [(0, 0, 258, 1, False)]
+
+
+def test_rewound_session_does_not_match_its_old_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, session, _layout, packed_state, kv_copies, _ = _sync_fixture(monkeypatch)
+    session.__dict__["_packed_ws_state"] = owner._packed_workspace_state()
+    owner._packed_slots.hold((session,), (256,), linear_current=True)
+
+    session._position = 100
+    session._position = 200
+    _verify_sync(owner, session, packed_state, start_position=200)
+
+    assert kv_copies == [(0, 0, 0, 200, False)]
+
+    owner._packed_slots.hold(
+        (session,), (200,), linear_current=True, deferred_layout=object()
+    )
+    with pytest.raises(RuntimeError, match="cannot rewind"):
+        session._position = 100
+
+
+@pytest.mark.parametrize("packed_is_current", (True, False))
+def test_changing_who_holds_the_linear_state_flushes_first(
+    monkeypatch: pytest.MonkeyPatch, packed_is_current: bool,
+) -> None:
+    owner, session, layout, packed_state, _kv_copies, fused_calls = _sync_fixture(monkeypatch)
+    owner._packed_slots.hold(
+        (session,), (256,), linear_current=packed_is_current, deferred_layout=object()
+    )
+    flushed = []
+
+    def flush(*, stream=0):
+        flushed.append(len(fused_calls))
+        owner._packed_slots.deferred_layout = None
+        return True
+
+    owner.flush_packed_decode_state = flush
+    owner._sync_packed_decode_initial_state(
+        (session,), layout, packed_state,
+        runtime=SimpleNamespace(), stream=0,
+        copy_linear_state=not packed_is_current,
+    )
+
+    assert flushed == [0]
+    assert len(fused_calls) == (0 if packed_is_current else 1)
+
+
+def test_new_request_at_position_zero_does_not_inherit_linear_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unowned slot holds no rows, which is not the same as rows up to zero."""
+
+    owner, session, _layout, packed_state, kv_copies, fused_calls = _sync_fixture(monkeypatch)
+    previous = object.__new__(Qwen35GGUFResidentSession)
+    owner._packed_slots.hold((previous,), (0,), linear_current=True)
+    session._position = 0
+    layout = gguf_runner._build_gguf_packed_verify_layout(
+        (gguf_runner._GGUFPackedVerifySlotBlock(input_token_ids=(1, 2), start_position=0),),
+        slot_capacity=512,
+    )
+
+    imported = owner._sync_packed_decode_initial_state(
+        (session,), layout, packed_state, runtime=SimpleNamespace(), stream=0
+    )
+
+    assert imported == (0,)
+    assert len(fused_calls) == 1
+    assert kv_copies == []
+
+
+def test_graph_over_the_slots_is_closed_when_another_group_takes_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, session, layout, packed_state, _kv_copies, _ = _sync_fixture(monkeypatch)
+    previous = object.__new__(Qwen35GGUFResidentSession)
+    previous.scratch, previous._position = session.scratch, 256
+    closed = []
+
+    def record(name):
+        graph = SimpleNamespace(closed=False)
+
+        def close():
+            graph.closed = True
+            closed.append(name)
+
+        graph.close = close
+        owner._graph_lifetime().register(graph)
+
+    owner._packed_slots.hold((session,), (256,), linear_current=True)
+    record("same group")
+    owner._sync_packed_decode_initial_state(
+        (session,), layout, packed_state, runtime=SimpleNamespace(), stream=0
+    )
+    assert closed == []
+
+    owner._sync_packed_decode_initial_state(
+        (previous,), layout, packed_state, runtime=SimpleNamespace(), stream=0
+    )
+    assert closed == ["same group"]
+
+    record("before verification")
+    _verify_sync(owner, session, packed_state, start_position=256)
+    assert closed == ["same group", "before verification"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        lambda session: session.step(1),
+        lambda session: session.step_async_top1(1, stream=0),
+        lambda session: session.verify_target_block((1, 2)),
+        lambda session: session.verify_target_block_serial_exact((1, 2)),
+        lambda session: session.step_rows((1,)),
+    ),
+    ids=("step", "step_async", "verify_block", "verify_serial", "step_rows"),
+)
+def test_scalar_execution_first_collects_its_deferred_packed_results(
+    monkeypatch: pytest.MonkeyPatch, call
+) -> None:
+    """A caller that forgets to flush must not decode from the older state."""
+
+    owner, session, *_ = _sync_fixture(monkeypatch)
+    session.__dict__["_packed_ws_state"] = owner._packed_workspace_state()
+    session.runner = SimpleNamespace(
+        vocab_size=8, weights=object(), hidden_size=4, __dict__={}
+    )
+    session.runtime = SimpleNamespace()
+    session.scratch.max_positions = 1024
+    session._target_scratch_owner = session.scratch
+    session.max_batch_size = 1
+    session._token_buf = session._hidden_a = session._hidden_b = session._logits_buf = object()
+
+    class Flushed(Exception):
+        pass
+
+    def flush(*, stream=0):
+        raise Flushed
+
+    session.flush_packed_decode_state = flush
+    owner._packed_slots.hold(
+        (session,), (256,), linear_current=True, deferred_layout=object()
+    )
+    with pytest.raises(Flushed):
+        call(session)
+
+    # Another group's deferred results are not this session's concern.
+    owner._packed_slots.hold(
+        (object(),), (256,), linear_current=True, deferred_layout=object()
+    )
+    session._use_own_state(stream=0)

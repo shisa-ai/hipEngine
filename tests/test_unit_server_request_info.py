@@ -4,10 +4,8 @@ import logging
 
 import pytest
 
-from hipengine.server.api import (
-    ServerConfig,
-    _log_request_info,
-)
+from hipengine.server.config import ServerConfig
+from hipengine.server.request_log import _log_request_info
 from hipengine.server.schemas import ChatCompletionRequest, CompletionRequest
 
 _LOGGER_NAME = "uvicorn.error"

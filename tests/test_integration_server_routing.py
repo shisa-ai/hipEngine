@@ -22,6 +22,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from tests.support.server_api_support import AUTOMATIC, EXPLICIT
 from hipengine import ResidentPreparationError, SamplingParams
 from hipengine.generation import (
     GRAPH_KERNEL_TIME_HISTOGRAM_BUCKETS,
@@ -60,38 +61,46 @@ from hipengine.speculative import (
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.speculative.policy import DEFAULT_AUTO_DEPTH_POLICY
 from hipengine.speculative.serving import SpeculativeMTPServingKey
-from hipengine.server.api import (
-    OpenAIHTTPError,
-    StartupFailure,
+from hipengine.server.errors import SpeculationRefused
+from hipengine.server.batcher import (
+    _GenerationBatcher,
+    _QueuedBatchResult,
+    _QueuedGeneration,
+    _sampling_key,
+)
+from hipengine.server.config import _THINKING_CLOSE_MARKER
+from hipengine.server.engine_calls import (
+    _backend_scheduler_token_chunks,
+    _coerce_generation_output,
+)
+from hipengine.server.prompt_tokens import _request_completion_cap
+from hipengine.server.request_control import _await_with_request_control, _request_control
+from hipengine.server.request_vocabulary import (
     _AGENTIC_REPLAY_FAILURE_REASONS,
     _STRUCTURED_OUTPUT_RESULT_VALIDATION_FAILURE_REASONS,
     _TOOL_RESULT_VALIDATION_FAILURE_REASONS,
-    _THINKING_CLOSE_MARKER,
-    _await_with_request_control,
-    _backend_scheduler_token_chunks,
-    _coerce_generation_output,
+)
+from hipengine.server.startup import (
+    StartupFailure,
+    _log_pretty_startup_summary,
+    _prepared_context_tokens,
+    _startup_memory_summary,
+)
+from hipengine.server.mtp_accounting import _mtp_accepted_rejected_counts
+from hipengine.server.speculation_report import _mtp_response_summary
+from hipengine.server.speculation_intent import _speculation_intent
+from hipengine.server.speculation_routing import (
     _execution_route_for_static_intent,
     _generation_route_for_request,
-    _GenerationBatcher,
     _MTPCircuitBreaker,
-    _QueuedBatchResult,
-    _QueuedGeneration,
     _SPECULATIVE_MTP_AUTO_ROUTE,
     _SPECULATIVE_MTP_BATCH_ROUTE,
     _SPECULATIVE_MTP_DEFAULT_ROUTE,
     _SPECULATIVE_MTP_K0_ROUTE,
-    _prepared_context_tokens,
-    _request_completion_cap,
-    _request_control,
     _realized_model_serving_plan,
     _resolve_realized_generation_route,
     _sampling_for_realized_generation_route,
-    _sampling_key,
     _serving_plan_route_decision,
-    _log_pretty_startup_summary,
-    _startup_memory_summary,
-    _mtp_accepted_rejected_counts,
-    _mtp_response_summary,
 )
 from hipengine.server.chat_output import _parse_chat_tool_calls
 from hipengine.server.metrics import _ServerMetrics
@@ -123,6 +132,7 @@ def test_automatic_realized_mtp_propagates_typed_static_intent() -> None:
     automatic = _sampling_for_realized_generation_route(
         sampling,
         route_decision,
+        AUTOMATIC,
     )
     pure_k0 = _sampling_for_realized_generation_route(
         automatic,
@@ -130,6 +140,7 @@ def test_automatic_realized_mtp_propagates_typed_static_intent() -> None:
             **route_decision,
             "static_intent_allowed": False,
         },
+        AUTOMATIC,
     )
 
     assert automatic.speculative_mtp_static_eligibility == eligibility
@@ -157,12 +168,14 @@ def test_automatic_width_above_static_bound_becomes_pure_k0() -> None:
     }
     selected, automatic = _serving_plan_route_decision(
         plan,
+        intent=AUTOMATIC,
         requested_route=_SPECULATIVE_MTP_AUTO_ROUTE,
         group_rows=2,
         output_horizon_tokens=25,
     )
     _explicit_selected, explicit = _serving_plan_route_decision(
         plan,
+        intent=EXPLICIT,
         requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
         group_rows=2,
         output_horizon_tokens=25,
@@ -237,7 +250,7 @@ def test_explicit_c2_intent_survives_request_time_c1_plan_rejection() -> None:
             served_model_name="fake-model",
             speculative_mtp_serving="opt_in",
         ),
-        request,
+        _speculation_intent(ServerConfig(model="fake-path"), request, engine=fake),
         engine=fake,
         sampling=SamplingParams(max_tokens=25),
         prompts=("one",),
@@ -249,6 +262,7 @@ def test_explicit_c2_intent_survives_request_time_c1_plan_rejection() -> None:
     assert plan["reason"] == "physical_group_not_qualified"
     deferred_route, deferred = _resolve_realized_generation_route(
         route,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -302,6 +316,7 @@ def test_explicit_width_deferred_plan_preserves_static_intent() -> None:
     }
     route, deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -317,6 +332,7 @@ def test_explicit_width_deferred_plan_preserves_static_intent() -> None:
     denied = dict(plan, static_intent_allowed=False)
     _route, denied_deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=denied,
@@ -368,6 +384,7 @@ def test_reresolved_width_deferred_plan_derives_static_intent() -> None:
     }
     route, deferred = _resolve_realized_generation_route(
         _SPECULATIVE_MTP_BATCH_ROUTE,
+        intent=EXPLICIT,
         group_rows=1,
         sampling=SamplingParams(max_tokens=25),
         precomputed_decision=plan,
@@ -394,14 +411,14 @@ def test_explicit_c1_plan_drops_intent_when_rejection_is_not_a_width_miss() -> N
         temperature=0.4,
         speculative_mtp=True,
     )
-    with pytest.raises(OpenAIHTTPError, match="temperature"):
+    with pytest.raises(SpeculationRefused, match="temperature"):
         _generation_route_for_request(
             ServerConfig(
                 model="fake-path",
                 served_model_name="fake-model",
                 speculative_mtp_serving="opt_in",
             ),
-            request,
+            _speculation_intent(ServerConfig(model="fake-path"), request, engine=fake),
             engine=fake,
             sampling=SamplingParams(max_tokens=25, temperature=0.4),
             prompts=("one",),
@@ -426,9 +443,7 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
     prompts = ("one", "two", "three")
     route, plan = _generation_route_for_request(
         config,
-        CompletionRequest(
-            model="fake-model", prompt="one", max_tokens=25, speculative_mtp=True
-        ),
+        EXPLICIT,
         engine=fake,
         sampling=sampling,
         prompts=prompts,
@@ -447,6 +462,7 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
 
     realized_route, decision = _resolve_realized_generation_route(
         route,
+        intent=EXPLICIT,
         group_rows=len(prompts),
         sampling=sampling,
         precomputed_decision=plan,
@@ -462,7 +478,6 @@ def test_explicit_unlisted_cell_resolves_through_the_declaration() -> None:
         realized_route,
         None,
         route_decision=decision,
-        thinking_policy="hint",
     )
     assert "qualification" not in summary
     assert "unqualified" not in summary
@@ -480,15 +495,10 @@ def test_explicit_capability_miss_names_the_axis_and_never_screens() -> None:
     sampling = SamplingParams(max_tokens=25)
     prompts = tuple(str(index) for index in range(9))
 
-    with pytest.raises(OpenAIHTTPError, match="dense_group_above_offered_width"):
+    with pytest.raises(SpeculationRefused, match="dense_group_above_offered_width"):
         _generation_route_for_request(
             config,
-            CompletionRequest(
-                model="fake-model",
-                prompt="one",
-                max_tokens=25,
-                speculative_mtp=True,
-            ),
+            EXPLICIT,
             engine=fake,
             sampling=sampling,
             prompts=prompts,
@@ -525,9 +535,10 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
     }
     built = {}
     for label, request in requests.items():
+        intent = _speculation_intent(config, request, engine=fake)
         route, plan = _generation_route_for_request(
             config,
-            request,
+            intent,
             engine=fake,
             sampling=sampling,
             prompts=(request.prompt,),
@@ -539,6 +550,7 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
             sampling=sampling,
             route=route,
             route_decision=plan,
+            intent=intent,
         )
 
     first = built[arrival]
@@ -550,8 +562,8 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
         "plan_fingerprint"
     ]
     assert _sampling_key(
-        first.sampling, include_cancellation_token=False
-    ) == _sampling_key(second.sampling, include_cancellation_token=False)
+        first.sampling, ignore=("cancellation_token",)
+    ) == _sampling_key(second.sampling, ignore=("cancellation_token",))
     assert first.route_decision["request_mode"] != second.route_decision[
         "request_mode"
     ]
@@ -563,7 +575,7 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
     # still coalesces with the automatic one.
     peer_route, peer_plan = _generation_route_for_request(
         config,
-        CompletionRequest(model="fake-model", prompt="peer", max_tokens=25),
+        AUTOMATIC,
         engine=fake,
         sampling=sampling,
         prompts=("peer",),
@@ -573,25 +585,27 @@ def test_enabled_mode_intent_never_shares_a_batch_group(arrival: str) -> None:
         sampling=sampling,
         route=peer_route,
         route_decision=peer_plan,
+        intent=AUTOMATIC,
     )
     assert batcher._group_key(peer) == batcher._group_key(built["automatic"])
 
     # Each request's own decision is what its own group runs.
     for item in (first, second):
         realized = _realized_model_serving_plan(
-            fake, item.prompts, item.sampling, item.route_decision
+            fake, item.prompts, item.sampling, item.route_decision, item.intent
         )
         _, decision = _resolve_realized_generation_route(
             item.route,
+            intent=item.intent,
             group_rows=len(item.prompts),
             sampling=item.sampling,
             precomputed_decision=realized,
         )
         group_sampling = _sampling_for_realized_generation_route(
-            item.sampling, decision
+            item.sampling, decision, item.intent
         )
         assert group_sampling.speculative_mtp_automatic is (
-            item.route_decision["request_mode"] == "automatic"
+            not item.intent.explicit_mtp
         )
 
 
@@ -605,42 +619,57 @@ def test_explicit_depth_above_the_declaration_is_a_capability_refusal() -> None:
         speculative_mtp_serving="opt_in",
     )
 
-    with pytest.raises(OpenAIHTTPError, match="mtp_candidate_depth_unsupported"):
+    with pytest.raises(SpeculationRefused, match="mtp_candidate_depth_unsupported"):
         _generation_route_for_request(
             config,
-            CompletionRequest(
-                model="fake-model",
-                prompt="one",
-                max_tokens=25,
-                speculative_mtp=True,
-            ),
+            EXPLICIT,
             engine=fake,
             sampling=SamplingParams(max_tokens=25),
             prompts=("one", "two"),
         )
 
 
-def test_automatic_route_rejects_any_explicit_only_realized_plan() -> None:
+@pytest.mark.parametrize(
+    "requested_route",
+    [_SPECULATIVE_MTP_AUTO_ROUTE, _SPECULATIVE_MTP_BATCH_ROUTE],
+)
+def test_automatic_route_rejects_any_explicit_only_realized_plan(
+    requested_route: str,
+) -> None:
+    plan = {
+        "schema_version": 1,
+        "plan_fingerprint": "sha256:" + "a" * 64,
+        "key": {"realized_group_rows": 2},
+        "admitted": True,
+        "selected_candidate_count": 2,
+        "reason": "qualified_explicit_dense_c2_k2_d24",
+        "evidence_key": "fake-explicit-c2",
+        "evidence_artifacts": ["benchmarks/results/fake-explicit-c2.json"],
+        "automatic_eligible": False,
+    }
     selected, decision = _serving_plan_route_decision(
-        {
-            "schema_version": 1,
-            "plan_fingerprint": "sha256:" + "a" * 64,
-            "key": {"realized_group_rows": 2},
-            "admitted": True,
-            "selected_candidate_count": 2,
-            "reason": "qualified_explicit_dense_c2_k2_d24",
-            "evidence_key": "fake-explicit-c2",
-            "evidence_artifacts": ["benchmarks/results/fake-explicit-c2.json"],
-            "automatic_eligible": False,
-        },
-        requested_route=_SPECULATIVE_MTP_AUTO_ROUTE,
+        plan,
+        intent=AUTOMATIC,
+        requested_route=requested_route,
         group_rows=2,
         output_horizon_tokens=24,
     )
 
     assert selected == _SPECULATIVE_MTP_DEFAULT_ROUTE
     assert decision["reason"] == "automatic_mtp_scope_not_promoted"
+    assert decision["static_intent_allowed"] is False
     assert decision["selected_candidate_count"] == 0
+
+    explicit_selected, explicit = _serving_plan_route_decision(
+        plan,
+        intent=EXPLICIT,
+        requested_route=_SPECULATIVE_MTP_BATCH_ROUTE,
+        group_rows=2,
+        output_horizon_tokens=24,
+    )
+    assert explicit_selected == _SPECULATIVE_MTP_BATCH_ROUTE
+    assert explicit["static_intent_allowed"] is True
+    assert explicit["selected_candidate_count"] == 2
 
 
 def test_completions_endpoint_routes_explicit_speculative_mtp_request() -> None:
@@ -724,7 +753,7 @@ def test_completions_endpoint_routes_explicit_speculative_mtp_request() -> None:
     assert summary["output_accounting"]["completion_tokens"] == 2
     assert summary["output_accounting"]["reconciled"] is True
     assert summary["thinking_policy"] == "hint"
-    assert summary["thinking_controls"] == "prompt_hint_only"
+    assert summary["thinking_controls"] == "not_applicable"
 
 
 def test_artifact_scoped_explicit_mtp_uses_one_plan_in_capability_route_and_response() -> None:
@@ -962,7 +991,7 @@ def test_chat_endpoint_routes_explicit_mtp_and_reports_direct_usage() -> None:
     assert summary["output_accounting"]["completion_tokens"] == 1
     assert summary["output_accounting"]["reconciled"] is True
     assert summary["thinking_policy"] == "hint"
-    assert summary["thinking_controls"] == "prompt_hint_only"
+    assert summary["thinking_controls"] == "not_applicable"
 
 
 def test_chat_auto_fallback_reports_stable_route_reason() -> None:

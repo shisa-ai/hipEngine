@@ -6,7 +6,7 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("mtp.hip")
@@ -141,7 +141,7 @@ def mtp_fuse_inputs_f16_bf16(
         ctypes.c_void_p(stream),
     )
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"{_SYMBOL_FUSE_INPUTS} failed with HIP error {err}")
+        raise HipError(err, f"{_SYMBOL_FUSE_INPUTS} failed")
 
 
 def mtp_rmsnorm_bf16_oneplus(
@@ -412,7 +412,7 @@ def _launch(symbol: str, args: list[int | float], library: ctypes.CDLL | None, r
     fn.restype = ctypes.c_int
     err = fn(*converted)
     if err != HIP_SUCCESS:
-        raise RuntimeError(f"{symbol} failed with HIP error {err}")
+        raise HipError(err, f"{symbol} failed")
 
 
 def _check_rows_hidden(rows: int, hidden_size: int, threads: int) -> None:

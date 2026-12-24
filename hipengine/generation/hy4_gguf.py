@@ -15,7 +15,7 @@ from hipengine.chat.hy4 import (
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.registry import FinishDetails, GenerationOutput, TokenLogprob, register_text_generator
-from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token, thinking_budget_state_from_params
+from hipengine.generation.sampling import row_sampling_state, select_token
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
@@ -276,17 +276,7 @@ class Hy4GGUFGenerator:
         session = self._make_session(needed, len(ids))
         try:
             logits = self._prefill(session, ids, check=lambda: raise_if_generation_deadline_expired(request))
-            state = RowSamplingState(
-                prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
-                stop_token_sequences=request.stop_token_sequences,
-                forced_tokens_pending=request.forced_tokens_pending, forced_token_reason=request.forced_token_reason,
-                post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-                post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-                force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-                force_sequence_completion_reason=request.force_sequence_completion_reason,
-                json_object_close_forcing=request.json_object_close_forcing,
-                thinking_budget=thinking_budget_state_from_params(request),
-            )
+            state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)
             logprobs = []
             suppressed = 0

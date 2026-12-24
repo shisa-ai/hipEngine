@@ -22,7 +22,7 @@ from hipengine.generation import (
     GenerationTelemetry,
     TokenLogprob,
 )
-from hipengine.server import api, stream_events
+from hipengine.server import sse, stream_events
 from hipengine.server.chat_output import _ParsedToolCall
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "server_stream_events_golden.json"
@@ -213,7 +213,7 @@ def _invoke(name: str):
             )
         )
     elif name == "completion_done_default":
-        frame = api._completion_stream_done(
+        frame = sse._completion_stream_done(
             "cmpl-fixed", 1700000000, "fixture-model", "stop"
         )
     elif name == "completion_usage_metadata":
@@ -231,7 +231,7 @@ def _invoke(name: str):
             )
         )
     elif name == "completion_error_plain":
-        frame = api._completion_stream_error(
+        frame = sse._completion_stream_error(
             "cmpl-fixed",
             1700000000,
             "fixture-model",
@@ -246,7 +246,7 @@ def _invoke(name: str):
     elif name == "completion_error_metadata":
         tracker = _tracker()
         frame = _frame(
-            lambda: api._completion_stream_error(
+            lambda: sse._completion_stream_error(
                 "cmpl-fixed",
                 1700000000,
                 "fixture-model",
@@ -263,7 +263,7 @@ def _invoke(name: str):
             )
         )
     elif name == "completion_error_default":
-        frame = api._completion_stream_error(
+        frame = sse._completion_stream_error(
             "cmpl-fixed", 1700000000, "fixture-model", "generation failed"
         )
     elif name == "chat_role_plain":
@@ -388,7 +388,7 @@ def _invoke(name: str):
             )
         )
     elif name == "chat_done_default":
-        frame = api._chat_stream_done(
+        frame = sse._chat_stream_done(
             "chatcmpl-fixed", 1700000000, "fixture-model", "stop"
         )
     elif name == "chat_usage_metadata":
@@ -406,7 +406,7 @@ def _invoke(name: str):
             )
         )
     elif name == "chat_error_plain":
-        frame = api._chat_stream_error(
+        frame = sse._chat_stream_error(
             "chatcmpl-fixed",
             1700000000,
             "fixture-model",
@@ -419,7 +419,7 @@ def _invoke(name: str):
     elif name == "chat_error_metadata":
         tracker = _tracker()
         frame = _frame(
-            lambda: api._chat_stream_error(
+            lambda: sse._chat_stream_error(
                 "chatcmpl-fixed",
                 1700000000,
                 "fixture-model",
@@ -434,7 +434,7 @@ def _invoke(name: str):
             )
         )
     elif name == "chat_error_default":
-        frame = api._chat_stream_error(
+        frame = sse._chat_stream_error(
             "chatcmpl-fixed", 1700000000, "fixture-model", "generation failed"
         )
     else:  # pragma: no cover - keeps the fixture and builder in lockstep
@@ -497,7 +497,7 @@ def test_api_token_accounting_wraps_engine_counter_with_safe_count() -> None:
         def count_tokens(_text: str) -> int:
             raise RuntimeError("counter failed")
 
-    accounting = api._stream_token_accounting(Engine())
+    accounting = sse._stream_token_accounting(Engine())
     assert accounting is not None
     assert accounting.observe("answer", "A") == {"streamed_tokens": 0, "delta_tokens": 0}
 

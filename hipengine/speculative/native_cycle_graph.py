@@ -27,12 +27,13 @@ from pathlib import Path
 import threading
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HipRuntime, get_hip_runtime
+from hipengine.core.hip import HipError, HipRuntime, get_hip_runtime
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.speculative.native_cycle import (
     NativeSpecCycleControl,
     NativeSpecCycleControlC,
     NativeSpecCycleDType,
+    NativeSpecCycleError,
     NativeSpecCycleResult,
     NativeSpecCycleResultC,
     NativeSpecCycleStage,
@@ -271,6 +272,22 @@ class NativeSpecTargetGraphLauncher:
                 f"native {self._kind} graph launcher rejected its call boundary: {int(error)}"
             )
         return NativeSpecCycleResult.from_ctypes(raw_result)
+
+
+def native_spec_cycle_error(result: NativeSpecCycleResult, what: str) -> RuntimeError:
+    """Build the error for an incomplete cycle, keeping a HIP status typed.
+
+    Recovery treats ``HipError`` as a device fault. ``KERNEL_LAUNCH`` is the only
+    failure whose backend code is a HIP status from launch or synchronize.
+    """
+
+    detail = (
+        f"{what} failed: status={result.status.name} error={result.error.name} "
+        f"backend_error={result.backend_error_code}"
+    )
+    if result.error is NativeSpecCycleError.KERNEL_LAUNCH:
+        return HipError(result.backend_error_code, detail)
+    return RuntimeError(detail)
 
 
 class NativeSpecProposalGraphLauncher(NativeSpecTargetGraphLauncher):
@@ -602,4 +619,5 @@ __all__ = [
     "plan_native_spec_cycle_graph_launcher_build",
     "register_native_spec_gguf_graphs",
     "register_native_spec_provider_target_graph",
+    "native_spec_cycle_error",
 ]
