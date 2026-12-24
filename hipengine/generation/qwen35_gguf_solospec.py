@@ -3,7 +3,7 @@
 The released SoloSpec PEFT adapter turns the target model into its own
 bidirectional drafter: a LoRA draft pass proposes a masked chain, then the
 target verifies it causally with LoRA off. The cycle is target-corrected
-greedy, so output token IDs are identical to autoregressive decoding.
+greedy: every emitted token is the target verifier's own choice.
 
 Bring-up scope: greedy (temperature <= 0), one request, chain proposals, a
 target-owned pooled resident session, and request-private LoRA state. Sampled
@@ -149,7 +149,10 @@ class Qwen35SoloSpecTextProvider(FeatureDraftTextProvider):
     def _make_native(self, session, max_seq):
         if self._adapter is None:
             raise RuntimeError("SoloSpec provider adapter is not loaded")
-        lora_state = session.load_solospec_lora_state(
+        from hipengine.runtime.qwen35_gguf_solospec import load_solospec_lora_state
+
+        lora_state = load_solospec_lora_state(
+            session,
             adapter=self._adapter,
             max_rows=self.block_width,
         )
@@ -193,9 +196,10 @@ register_speculative_provider(
         quant="gguf_q4_k_m",
     ),
     make_qwen35_solospec_text_provider,
-    # Chain bring-up width 32: root + 31 masked proposal rows, matching the
-    # released adapter's trained block and the S2.2/S3.1 measurements.
-    candidate_budget=32,
+    # Root + 7 masked rows. The adapter was trained on 32, but the verifier's
+    # row-tiled kernels take eight rows at a time and accepted length stays near
+    # five: widths 8/16 gave 19.4/11.2 tok/s on gfx1151 (AR about 12).
+    candidate_budget=8,
 )
 
 

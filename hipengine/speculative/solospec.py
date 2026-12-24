@@ -80,13 +80,14 @@ class SoloSpecLoRAState:
                 except Exception:
                     free(lora_a, runtime=self.runtime)
                     raise
-                copy_host_array_to_device(lora_a, lora_a_host, runtime=self.runtime)
-                copy_host_array_to_device(lora_b, layer.lora_b, runtime=self.runtime)
+                # Owned before the uploads, so a failed copy still frees both.
                 self._layers[int(layer.layer_id)] = SoloSpecDeviceLayer(
                     layout=layer.layout,
                     lora_a=lora_a,
                     lora_b=lora_b,
                 )
+                copy_host_array_to_device(lora_a, lora_a_host, runtime=self.runtime)
+                copy_host_array_to_device(lora_b, layer.lora_b, runtime=self.runtime)
             self._kernel = resolve(
                 backend=self.backend,
                 layer="solospec_lora",

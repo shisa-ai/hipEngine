@@ -3,12 +3,15 @@
 The released SoloSpec adapter drafts a chain with a bidirectional LoRA pass over
 the target's own weights; the target verifies ``[pending] + drafts`` causally
 with LoRA off. The accepted prefix plus the corrected token are committed via
-the captured linear-state row, so the greedy output stream is token-identical
-to autoregressive decoding without replaying the accepted prefix.
+the captured linear-state row, without replaying the accepted prefix. Every
+emitted token is the verifier's own greedy choice. The verifier's kernels round
+differently from one-row decoding, so a near-tie can resolve differently.
 """
 from __future__ import annotations
 
 import time
+
+from hipengine.runtime.qwen35_gguf_solospec import propose_draft_block
 
 
 def run_solospec_cycle(*args, **kwargs) -> dict:
@@ -26,7 +29,7 @@ def iter_solospec_cycle(
     *,
     prompt_ids,
     max_new_tokens,
-    width: int = 32,
+    width: int = 8,
     mask_token_id: int = 248063,
     stop_ids=(),
     eos_token_id=None,
@@ -65,7 +68,8 @@ def iter_solospec_cycle(
         t0 = time.perf_counter()
         start_pos = int(session.position)
         draft_start = time.perf_counter()
-        proposal = session.propose_draft_block(
+        proposal = propose_draft_block(
+            session,
             pending,
             width=width,
             mask_token_id=int(mask_token_id),

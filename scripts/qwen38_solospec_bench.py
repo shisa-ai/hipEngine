@@ -306,7 +306,7 @@ def main() -> int:
     )
     ap.add_argument("--max-new-tokens", type=int, default=25)
     ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--candidate-budget", type=int, default=32)
+    ap.add_argument("--candidate-budget", type=int, default=8)
     ap.add_argument("--backend", default="hip_gfx1151")
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()

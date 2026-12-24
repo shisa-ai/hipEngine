@@ -62,7 +62,7 @@ def test_solospec_provider_registration_and_capabilities() -> None:
         target_model="qwen3_5_gguf",
         backend="hip_gfx1151",
         quant="gguf_q4_k_m",
-    ) == 32
+    ) == 8
 
     target = SimpleNamespace(tokenizer=SimpleNamespace())
     provider = Qwen35SoloSpecTextProvider(
@@ -108,10 +108,6 @@ def test_solospec_provider_borrows_target_session_and_reuses_lora_state(
     lora = _FakeLoraState()
     session = SimpleNamespace(
         runtime=object(),
-        load_solospec_lora_state=lambda *, adapter, max_rows: (
-            calls.append(("lora", adapter, max_rows)),
-            lora,
-        )[1],
     )
 
     @contextmanager
@@ -138,6 +134,11 @@ def test_solospec_provider_borrows_target_session_and_reuses_lora_state(
             decode=lambda ids, **kw: "".join(map(str, ids)),
             tokenize=lambda text: (1, 2),
         ),
+    )
+    monkeypatch.setattr(
+        "hipengine.runtime.qwen35_gguf_solospec.load_solospec_lora_state",
+        lambda session, *, adapter, max_rows: (
+            calls.append(("lora", adapter, max_rows)), lora)[1],
     )
     fake_adapter = object()
     monkeypatch.setattr(

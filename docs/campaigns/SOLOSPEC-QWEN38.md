@@ -430,3 +430,16 @@ accepted length) cannot close the gap to MTP. Experiment rows:
 `2026-12-23-solospec-verify-row-lm-head-00iXgjHSV8Oe.md`, and
 `2026-12-23-solospec-width-sweep-Ze7GudGGnFQY.md`. The working exact provider
 stays explicit opt-in; AR and MTP remain unchanged.
+
+## Sync with `main` (2026-12-24)
+
+- Same result on current `main`: 10 mtpbench prompts, 64 tokens, one repetition,
+  whole-request rate. Width 8: 19.4 tok/s, 4.78 tokens per cycle, draft 124.7 ms and
+  verify 105.6 ms. Width 16: 11.2 tok/s. On the same prompts at 96 tokens, MTP runs at
+  29.2 and DFlash2 at 31.8 tok/s, so SoloSpec stays slower than both.
+- Width 8 is now the default. It was rejected for three runs that differed from AR
+  token IDs, which is a diagnostic across arithmetic variants
+  ([`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md)), not a quality failure. The
+  quality gate has not been run for this route.
+- The draft pass lives in `hipengine/runtime/qwen35_gguf_solospec.py`. The runner keeps
+  only its hooks: attention spans, the native attention route and a per-layer output delta.

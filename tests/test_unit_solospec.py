@@ -304,6 +304,14 @@ def test_real_solospec_adapter_maps_to_qwen38_gguf():
         assert layer.out_features == 5120
 
 
+@pytest.fixture(autouse=True)
+def _session_drafts(monkeypatch):
+    """Let the fake session stand in for the device draft pass."""
+    monkeypatch.setattr(
+        "hipengine.speculative.solospec_cycle.propose_draft_block",
+        lambda session, *args, **kwargs: session.propose_draft_block(*args, **kwargs))
+
+
 class _FakeSoloSpecSession:
     """Small CPU stand-in for the cycle's draft/verify/commit contract."""
 
@@ -495,3 +503,33 @@ def test_run_solospec_cycle_matches_incremental_updates():
     assert result["finished"] is True
     assert result["output_ids"] == [10, 11]
     assert result["finish_reason"] == "length"
+
+
+def test_a_failed_adapter_upload_frees_every_buffer(monkeypatch):
+    from hipengine.speculative import solospec
+
+    live, copies = set(), []
+
+    def malloc(nbytes, *, runtime):
+        buffer = SimpleNamespace(ptr=len(live) + 1, nbytes=nbytes)
+        live.add(id(buffer))
+        copies.append(buffer)  # keep ids unique
+        return buffer
+
+    def fail_second(buffer, host, *, runtime):
+        if buffer is copies[2]:
+            raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(solospec, "malloc", malloc)
+    monkeypatch.setattr(solospec, "free", lambda buffer, *, runtime: live.remove(id(buffer)))
+    monkeypatch.setattr(solospec, "copy_host_array_to_device", fail_second)
+    monkeypatch.setattr(solospec, "validate_solospec_layout", lambda *args: None)
+    pair = np.zeros((2, 2), dtype=np.float32)
+    layer = SimpleNamespace(
+        layer_id=3, projection="attn_output", lora_a=pair, lora_b=pair, layout=object())
+    adapter = SimpleNamespace(scale=2.0, rank=2, layout=object(), layers=(layer,))
+    with pytest.raises(RuntimeError, match="upload failed"):
+        solospec.SoloSpecLoRAState(
+            adapter, backend="hip_gfx1151", target_config=object(),
+            target_tensor_shapes={}, runtime=object())
+    assert not live

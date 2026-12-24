@@ -16,6 +16,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from hipengine.runtime import qwen35_gguf_solospec as solospec
+from hipengine.speculative import solospec_cycle
+
 MODEL = Path("/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf")
 ADAPTER = Path("/models/solospec/Qwen3.8-27B-SoloSpec")
 SEED = [1, 2, 13, 14, 198, 264, 374, 11, 323, 279, 304, 369, 429, 1, 13, 198]
@@ -98,7 +101,8 @@ def test_draft_block_causal_parity_and_state_isolation(session) -> None:
         )
         session._restore_linear_state_snapshot(snapshot, position=pos)
 
-        draft = session.draft_block(
+        draft = solospec.draft_block(
+            session,
             BLOCK,
             bidirectional=False,
             capture_pre_output_norm_hidden=True,
@@ -165,12 +169,14 @@ def test_draft_block_bidirectional_lora_and_state_isolation(session) -> None:
     snapshot = session._linear_state_snapshot()
     lora = None
     try:
-        causal = session.draft_block(
+        causal = solospec.draft_block(
+            session,
             BLOCK,
             bidirectional=False,
             capture_lm_head_logits=True,
         )
-        bidirectional = session.draft_block(
+        bidirectional = solospec.draft_block(
+            session,
             BLOCK,
             bidirectional=True,
             capture_lm_head_logits=True,
@@ -191,8 +197,9 @@ def test_draft_block_bidirectional_lora_and_state_isolation(session) -> None:
             rtol=1e-5,
         )
 
-        lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
-        with_lora = session.draft_block(
+        lora = solospec.load_solospec_lora_state(session, ADAPTER, max_rows=32)
+        with_lora = solospec.draft_block(
+            session,
             BLOCK,
             bidirectional=True,
             lora_state=lora,
@@ -216,7 +223,8 @@ def test_draft_block_bidirectional_lora_and_state_isolation(session) -> None:
 
         def _measure(rows_block, *, use_lora: bool) -> float:
             state = lora if use_lora else None
-            session.draft_block(
+            solospec.draft_block(
+                session,
                 rows_block,
                 bidirectional=True,
                 lora_state=state,
@@ -226,7 +234,8 @@ def test_draft_block_bidirectional_lora_and_state_isolation(session) -> None:
             for _ in range(5):
                 session.runtime.device_synchronize()
                 started = time.perf_counter()
-                session.draft_block(
+                solospec.draft_block(
+                    session,
                     rows_block,
                     bidirectional=True,
                     lora_state=state,
@@ -279,7 +288,8 @@ def _run_chain_acceptance(
         pos = int(session._position)
         snapshot = session._linear_state_snapshot()
         try:
-            proposal = session.propose_draft_block(
+            proposal = solospec.propose_draft_block(
+                session,
                 pending,
                 width=width,
                 mask_token_id=MASK_TOKEN_ID,
@@ -342,16 +352,18 @@ def test_draft_proposals_and_chain_acceptance(session) -> None:
         pos = int(session._position)
         snapshot = session._linear_state_snapshot()
         try:
-            lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+            lora = solospec.load_solospec_lora_state(session, ADAPTER, max_rows=32)
             width = 32
             input_tokens = [pending] + [MASK_TOKEN_ID] * (width - 1)
-            full = session.draft_block(
+            full = solospec.draft_block(
+                session,
                 input_tokens,
                 bidirectional=True,
                 lora_state=lora,
                 capture_lm_head_logits=True,
             )
-            proposal = session.propose_draft_block(
+            proposal = solospec.propose_draft_block(
+                session,
                 pending,
                 width=width,
                 mask_token_id=MASK_TOKEN_ID,
@@ -442,7 +454,7 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
     )
 
     prompts = _fixed_chat_prompts()
-    lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+    lora = solospec.load_solospec_lora_state(session, ADAPTER, max_rows=32)
     try:
         # Real proposals on the capital and code prompts reach EOS inside the
         # first 32-row draft block; output must match greedy AR including the
@@ -503,7 +515,9 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             assert int(pending) == ar[0]
             return SimpleNamespace(proposal_token_ids=list(full_drafts))
 
-        monkeypatch.setattr(session, "propose_draft_block", full_proposal)
+        monkeypatch.setattr(
+            solospec_cycle, "propose_draft_block",
+            lambda _session, *args, **kwargs: full_proposal(*args, **kwargs))
         commits.clear()
         full = run_solospec_cycle(
             session,
@@ -532,7 +546,9 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
                 proposal_token_ids=[wrong] + [0] * (width - 2)
             )
 
-        monkeypatch.setattr(session, "propose_draft_block", first_reject_proposal)
+        monkeypatch.setattr(
+            solospec_cycle, "propose_draft_block",
+            lambda _session, *args, **kwargs: first_reject_proposal(*args, **kwargs))
         commits.clear()
         first = run_solospec_cycle(
             session,
@@ -565,7 +581,9 @@ def test_solospec_cycle_exact_greedy_parity_and_stop(session, monkeypatch) -> No
             middle_calls += 1
             return SimpleNamespace(proposal_token_ids=drafts)
 
-        monkeypatch.setattr(session, "propose_draft_block", middle_reject_proposal)
+        monkeypatch.setattr(
+            solospec_cycle, "propose_draft_block",
+            lambda _session, *args, **kwargs: middle_reject_proposal(*args, **kwargs))
         commits.clear()
         middle = run_solospec_cycle(
             session,
@@ -691,7 +709,7 @@ def test_solospec_cycle_state_isolation_matches_fresh_ar(session, monkeypatch) -
     from hipengine.speculative.solospec_cycle import run_solospec_cycle
 
     prompts = _fixed_chat_prompts()
-    lora = session.load_solospec_lora_state(ADAPTER, max_rows=32)
+    lora = solospec.load_solospec_lora_state(session, ADAPTER, max_rows=32)
     try:
         # A real stop cycle leaves 32-row draft/verify KV rows beyond the
         # committed cursor. Committed linear state, live KV, and next-token
@@ -733,7 +751,9 @@ def test_solospec_cycle_state_isolation_matches_fresh_ar(session, monkeypatch) -
                 drafts = ar[5:5 + (width - 1)]
             return SimpleNamespace(proposal_token_ids=drafts)
 
-        monkeypatch.setattr(session, "propose_draft_block", fake_proposal)
+        monkeypatch.setattr(
+            solospec_cycle, "propose_draft_block",
+            lambda _session, *args, **kwargs: fake_proposal(*args, **kwargs))
         multi = run_solospec_cycle(
             session,
             lora,

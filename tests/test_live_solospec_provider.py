@@ -56,7 +56,7 @@ def test_solospec_provider_llm_and_server_route_selection() -> None:
         assert capabilities["provider"] == "solospec"
         assert capabilities["policy"] == "explicit_attach"
         assert capabilities["execution_path"] == QWEN35_SOLOSPEC_EXECUTION_PATH
-        assert capabilities["block_width"] == 32
+        assert capabilities["block_width"] == 8
         assert capabilities["exactness_mode"] == "target_corrected_greedy"
         assert capabilities["sampling"] == "greedy_only"
 
@@ -105,7 +105,7 @@ def test_solospec_provider_llm_and_server_route_selection() -> None:
             max_context_tokens=256,
             speculative_provider="solospec",
             draft_model=str(ADAPTER),
-            speculative_candidate_budget=32,
+            speculative_candidate_budget=8,
         )
         client = TestClient(create_app(config, llm=llm))
         server_caps = client.get("/v1/hipengine/capabilities").json()["sampling"][
@@ -117,10 +117,10 @@ def test_solospec_provider_llm_and_server_route_selection() -> None:
         assert server_caps["policy"] == "explicit_only"
         assert server_caps["default_enabled"] is False
         assert server_caps["streaming_compatible"] is True
-        assert server_caps["candidate_budget"] == 32
+        assert server_caps["candidate_budget"] == 8
         assert server_caps["provider"] == "solospec"
         assert server_caps["execution_path"] == QWEN35_SOLOSPEC_EXECUTION_PATH
-        assert server_caps["block_width"] == 32
+        assert server_caps["block_width"] == 8
 
         base = {
             "model": "solospec-live",
