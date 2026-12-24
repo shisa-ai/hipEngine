@@ -22,7 +22,7 @@ Prefill includes the first output. Rates are medians over four categories,
 one warmup and three measurements each. See [whole-call times](results/2026-12-22-gfx1151-release/rates.json)
 for latency and [With MTP](results/2026-12-22-gfx1151-mtp/README.md) for draft models and timing windows.
 Qwen3.8-27B with MTP was [remeasured for v0.12.0](results/2026-12-24-gfx1151-mtp/README.md), along with
-its DFlash2 drafter at 32.4 tok/s.
+its DFlash2 drafter: 29.4 tok/s with MTP, 32.4 with DFlash2.
 The Strix Halo prompt-processing table uses 4,096-token medians from the
 [prefill-length sweep](results/2026-12-22-gfx1151-prefill-lengths.md)
 ([JSON](results/2026-12-22-gfx1151-prefill-lengths.json),
@@ -765,7 +765,7 @@ benchmark report, not adjacent columns.
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2472.4** | **60.7** | 67.2 |
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1793.2** | **68.7** | **70.7** |
 | Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1628.2** | **18.9** | **43.3** |
-| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **29.4** |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **32.4** (DFlash2) |
 | Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2852.3** | **56.9** | 64.1 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)
