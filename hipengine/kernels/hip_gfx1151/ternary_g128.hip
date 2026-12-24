@@ -112,31 +112,36 @@ __device__ __forceinline__ void digits(const uint8_t* b, int s, int c, uint32_t*
 // Staged activations of one row: k int8 values, k/128 FP32 scales, k/32 int32 sums.
 __host__ __device__ __forceinline__ size_t staged_bytes(int k) { return size_t(k) + k / kSub * 4 + k / 32 * 4; }
 
+// Loads one block of a row into s and applies H (signs * x) without its scale, which is returned.
 template <int kBlock>
-__global__ void stage_kernel(const void* __restrict__ x, int bf16, const int8_t* __restrict__ signs, uint8_t* __restrict__ out,
-                             int k) {
+__device__ __forceinline__ float rotate(float* s, const void* x, int bf16, const int8_t* signs, size_t at, int block) {
+  const int t = threadIdx.x;
+  const int8_t* sg = signs ? signs + size_t(block) * kBlock : nullptr;
+  for (int i = t; i < kBlock; i += kSub) {
+    const float v = bf16 ? bf16_to_f32(static_cast<const uint16_t*>(x)[at + i]) : static_cast<const float*>(x)[at + i];
+    s[i] = sg ? v * sg[i] : v;
+  }
+  __syncthreads();
+  if (!signs) return 1.f;
+  for (int h = 1; h < kBlock; h <<= 1) {
+    for (int i = t; i < kBlock / 2; i += kSub) {
+      const int a = ((i & ~(h - 1)) << 1) | (i & (h - 1));
+      const float u = s[a], v = s[a + h];
+      s[a] = u + v;
+      s[a + h] = u - v;
+    }
+    __syncthreads();
+  }
+  return kBlock == 512 ? 0.044194173824159216f : 0.03125f;
+}
+
+template <int kBlock>
+__global__ void stage_kernel(const void* __restrict__ x, int bf16, const int8_t* __restrict__ signs,
+                             uint8_t* __restrict__ out, int k) {
   // One rotation block per group; every thread holds kBlock / 128 values per pass.
   __shared__ float s[kBlock];
   const int block = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
-  const size_t at = size_t(row) * k + size_t(block) * kBlock;
-  const auto in = [&](int i) {
-    return bf16 ? bf16_to_f32(static_cast<const uint16_t*>(x)[at + i]) : static_cast<const float*>(x)[at + i];
-  };
-  const int8_t* sg = signs ? signs + size_t(block) * kBlock : nullptr;
-  const float norm = signs ? (kBlock == 512 ? 0.044194173824159216f : 0.03125f) : 1.f;
-  for (int i = t; i < kBlock; i += kSub) s[i] = sg ? in(i) * sg[i] : in(i);
-  __syncthreads();
-  if (signs) {
-    for (int h = 1; h < kBlock; h <<= 1) {
-      for (int i = t; i < kBlock / 2; i += kSub) {
-        const int a = ((i & ~(h - 1)) << 1) | (i & (h - 1));
-        const float u = s[a], v = s[a + h];
-        s[a] = u + v;
-        s[a + h] = u - v;
-      }
-      __syncthreads();
-    }
-  }
+  const float norm = rotate<kBlock>(s, x, bf16, signs, size_t(row) * k + size_t(block) * kBlock, block);
   // 128 threads: 32 lanes quantize one 128-value group per wave and pass.
   uint8_t* base = out + staged_bytes(k) * row;
   float* scales = reinterpret_cast<float*>(base + k);
@@ -171,6 +176,48 @@ __global__ void stage_kernel(const void* __restrict__ x, int bf16, const int8_t*
     }
     if (lane == 0) scales[group] = m * norm / 127.f;
     __syncthreads();
+  }
+}
+
+using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
+// Rotated BF16 rows in the panel order of nemochonk_expand.hip: [128 rows][32 values][4][row] of eight values.
+template <int kBlock>
+__global__ void rotate_panel_kernel(const uint16_t* __restrict__ x, const int8_t* __restrict__ signs,
+                                    u32x4* __restrict__ out, int k) {
+  __shared__ float s[kBlock];
+  const int block = blockIdx.x, row = blockIdx.y;
+  const float norm = rotate<kBlock>(s, x, 1, signs, size_t(row) * k + size_t(block) * kBlock, block);
+  for (int i = threadIdx.x; i < kBlock / 8; i += kSub) {
+    u32x4 v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      v[j] = f32_to_bf16(s[i * 8 + 2 * j] * norm) | (uint32_t(f32_to_bf16(s[i * 8 + 2 * j + 1] * norm)) << 16);
+    const int eighth = block * (kBlock / 8) + i;
+    out[(size_t(row / 128) * (k / 32) + eighth / 4) * 512 + (eighth & 3) * 128 + row % 128] = v;
+  }
+}
+
+// A packed matrix as BF16 in the same order, with output rows in place of activation rows.
+template <typename F>
+__global__ void expand_panel_kernel(const uint8_t* __restrict__ w, u32x4* __restrict__ out, int n, int k) {
+  const int64_t at = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, strip = at / 128;
+  if (at >= int64_t(n) * (k / 32)) return;
+  const int row = strip / (k / 32) * 128 + at % 128, chunk = strip % (k / 32), group = chunk / 4;
+  const uint8_t* b = w + (size_t(row) * (k / (kSub * F::kGroup)) + group / F::kGroup) * F::kBytes;
+  uint32_t d[8] = {};
+  digits<F>(b, group % F::kGroup, chunk & 3, d);
+  const float scale = F::scale(b, group % F::kGroup);
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    u32x4 v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t q = d[2 * p + j / 2] >> (16 * (j & 1));
+      v[j] = f32_to_bf16(float(int(q & 0xFFu) - F::kOffset) * scale) |
+             (uint32_t(f32_to_bf16(float(int((q >> 8) & 0xFFu) - F::kOffset) * scale)) << 16);
+    }
+    out[strip * 512 + p * 128 + at % 128] = v;
   }
 }
 
@@ -463,5 +510,25 @@ extern "C" int hipengine_ternary_routed_panel(int type, const void* x, const voi
     routed_panel_kernel<decltype(format)><<<dim3((n + 127) / 128, max_tiles), 128, 0, stream>>>(
         static_cast<const uint8_t*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(row_scale), t, out,
         n, k, mode, clamp);
+  });
+}
+
+extern "C" int hipengine_ternary_rotate_panel(const void* x, const void* signs, void* out, int rows, int k, int block,
+                                              hipStream_t stream) {
+  if (!x || !out || rows < 1 || k < 1 || (block != 512 && block != 1024) || k % block) return hipErrorInvalidValue;
+  const dim3 grid_size(k / block, rows);
+  auto* xp = static_cast<const uint16_t*>(x);
+  auto* sp = static_cast<const int8_t*>(signs);
+  auto* op = static_cast<u32x4*>(out);
+  if (block == 512) rotate_panel_kernel<512><<<grid_size, 128, 0, stream>>>(xp, sp, op, k);
+  else rotate_panel_kernel<1024><<<grid_size, 128, 0, stream>>>(xp, sp, op, k);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_ternary_expand_panel(int type, const void* w, void* out, int n, int k, hipStream_t stream) {
+  if (!w || !out || n < 1 || k < 1 || n % 128) return hipErrorInvalidValue;
+  return with_format(type, k, [&](auto format) {
+    expand_panel_kernel<decltype(format)><<<dim3((size_t(n) * (k / 32) + 255) / 256), 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), static_cast<u32x4*>(out), n, k);
   });
 }

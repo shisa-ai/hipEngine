@@ -67,3 +67,15 @@ def ternary_routed_panel(ggml_type, x, weights, out, n, k, *, tiles, max_tiles, 
     _call('hipengine_ternary_routed_panel', (_I,) + (_P,) * 12 + (_I,) * 4 + (ctypes.c_float,),
           (int(ggml_type), x, weights, row_scale or 0, id_map or 0, *tiles, x_row or 0, out_row or 0, row_weight or 0,
            out, max_tiles, n, k, int(bf16_out) | 2 * bool(clamp), clamp), stream, library, runtime)
+
+
+def ternary_rotate_panel(x, signs, out, rows, k, block, *, stream=0, library=None, runtime=None):
+    """Rotate BF16 rows into the input panels of ``nemochonk_bf16_tile_product_packed`` (rows padded to 128)."""
+    _call('hipengine_ternary_rotate_panel', (_P,) * 3 + (_I,) * 3, (x, signs or 0, out, rows, k, block),
+          stream, library, runtime)
+
+
+def ternary_expand_panel(ggml_type, weights, out, n, k, *, stream=0, library=None, runtime=None):
+    """Unpack ``[n, k]`` weights to the BF16 weight panels of the same product; ``n`` in multiples of 128."""
+    _call('hipengine_ternary_expand_panel', (_I, _P, _P, _I, _I), (int(ggml_type), weights, out, n, k),
+          stream, library, runtime)

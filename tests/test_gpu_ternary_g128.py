@@ -172,6 +172,28 @@ def test_dense_panel(kind, n, k, block, rows):
     assert (abs(y[:rows] - exact @ dense[0].T) <= 2e-6 * (abs(exact) @ abs(dense[0]).T) + 1e-30).all()
 
 
+@pytest.mark.parametrize("rows", [1, 128, 300])
+@pytest.mark.parametrize("kind,n,k,block", [(U27_1, 256, 2560, 512), (T3_2, 128, 1536, 512), (U9_2, 128, 7168, 1024)])
+def test_expanded_bf16_product(kind, n, k, block, rows):
+    from hipengine.kernels.hip_gfx1151.nemochonk_expand import nemochonk_bf16_tile_product_packed
+
+    rng = np.random.default_rng(rows + k)
+    raw, dense = matrices(rng, kind, 1, n, k)
+    x = (rng.standard_normal((rows, k)).astype("<f4").view("<u4") >> 16).astype("<u2")
+    signs = rng.choice([-1, 1], k).astype("i1")
+    with Device() as d:
+        panels = _alloc((-(-rows // 256) * 256, k), np.uint16, d.rt, d.owned)
+        weights, out = _alloc((n, k), np.uint16, d.rt, d.owned), d.up(np.full((rows + 1, n), 7, "<u2"))
+        d.k.ternary_rotate_panel(d.up(x), d.up(signs), panels, rows, k, block, **d.opts)
+        d.k.ternary_expand_panel(kind, d.up(raw), weights, n, k, **d.opts)
+        nemochonk_bf16_tile_product_packed(panels, weights, out, rows, k, n, rows_tile=128, runtime=d.rt)
+        y = d.read(out, (rows + 1, n), np.uint16)
+    assert (y[rows] == 7).all()
+    y = (y[:rows].astype("<u4") << 16).view("<f4").astype("f8")
+    ref = rotate_input((x.astype("<u4") << 16).view("<f4").astype("f8"), signs, block) @ dense[0].T
+    assert np.linalg.norm(y - ref) <= 4e-3 * np.linalg.norm(ref)
+
+
 @pytest.mark.parametrize("kind,n,k,block", [(T3_2, 130, 1536, 512), (U9_2, 64, 7168, 1024)])
 def test_routed_panel(kind, n, k, block):
     """Tiles of every group size, an expert of the other tier, and unused tile slots."""
