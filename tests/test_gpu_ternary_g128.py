@@ -1,0 +1,135 @@
+"""Ternary GGUF products and the staged rotation against float64."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from hipengine.quant.gguf import dequantize_gguf_data, quant_layout
+from hipengine.quant.gguf_ternary import rotate_input
+from tests._rocm_guard import hip_runtime_available
+from tests.test_gpu_hy4_expert_i8 import _alloc, _download, _upload
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+GUARD = np.float32(-97013.5)
+T3_2, U9_2, U27_1 = 67, 73, 66
+
+
+class Device:
+    def __enter__(self):
+        from hipengine.core.hip import get_hip_runtime
+        from hipengine.kernels.hip_gfx1151 import ternary_g128
+
+        self.rt, self.owned = get_hip_runtime(), []
+        self.k, self.opts = ternary_g128, dict(runtime=self.rt, library=ternary_g128.build_ternary_g128())
+        return self
+
+    def __exit__(self, *_):
+        from hipengine.core.memory import free
+
+        for a in reversed(self.owned):
+            free(a, runtime=self.rt)
+
+    def up(self, a):
+        return _upload(np.ascontiguousarray(a), self.rt, self.owned)
+
+    def read(self, p, shape, dtype=np.float32):
+        self.rt.stream_synchronize(0)
+        return _download(p, shape, dtype, self.rt)
+
+    def stage(self, x, signs, block):
+        rows, k = x.shape
+        out = _alloc((rows, self.k.staged_bytes(k)), np.uint8, self.rt, self.owned)
+        self.k.ternary_stage(self.up(x.astype("f4")), None if signs is None else self.up(signs.astype("i1")), out,
+                             rows, k, block, **self.opts)
+        return out
+
+
+def matrices(rng, kind, count, n, k):
+    layout = quant_layout(kind)
+    raw = rng.integers(0, 256, (count, n, k // layout.block_size, layout.type_size), dtype=np.uint8)
+    if kind == U27_1:
+        raw[..., :2] = np.frombuffer(rng.uniform(1e-3, 1e-1, raw.shape[:-1]).astype("<f2").tobytes(),
+                                     np.uint8).reshape(*raw.shape[:-1], 2)
+    else:  # Neighbouring grid scales, as in real rows, and one empty group.
+        groups = layout.block_size // 128
+        raw[..., :groups] = rng.integers(150, 200, (*raw.shape[:-1], groups))
+        raw[0, 0, 0, 0] = 0
+    raw = raw.reshape(count, n, -1)
+    return raw, dequantize_gguf_data(raw, kind).astype("f8")
+
+
+@pytest.mark.parametrize("block,k", [(512, 1536), (512, 5632), (1024, 7168), (1024, 22528)])
+@pytest.mark.parametrize("rotated", [True, False])
+def test_stage(block, k, rotated):
+    rng = np.random.default_rng(k)
+    x = rng.standard_normal((3, k)).astype("f4") * np.float32([[1], [1e-4], [300]])
+    x[1, block:2 * block] = 0
+    signs = rng.choice([-1, 1], k)
+    with Device() as d:
+        raw = d.read(d.stage(x, signs if rotated else None, block), (3, d.k.staged_bytes(k)), np.uint8)
+    q = raw[:, :k].view("i1").astype("i4")
+    scale = np.ascontiguousarray(raw[:, k:k + k // 32]).view("<f4")
+    sums = np.ascontiguousarray(raw[:, k + k // 32:]).view("<i4")
+    assert np.array_equal(sums, q.reshape(3, -1, 32).sum(-1))
+    ref = rotate_input(x.astype("f8"), signs, block) if rotated else x.astype("f8")
+    groups = ref.reshape(3, -1, 128)
+    peak = abs(groups).max(-1)
+    np.testing.assert_allclose(scale * 127, peak, rtol=3e-5, atol=1e-30)
+    error = abs(q.reshape(3, -1, 128) * scale[..., None] - groups).max(-1)
+    assert (error <= peak / 127 * 0.51).all()
+
+
+@pytest.mark.parametrize("kind,n,k,block", [
+    (T3_2, 300, 1536, 512), (T3_2, 129, 7168, 1024), (U9_2, 300, 1536, 512), (U9_2, 129, 7168, 1024),
+    (U27_1, 130, 5632, 512), (U27_1, 5, 2560, 512)])
+def test_product(kind, n, k, block):
+    rng = np.random.default_rng(n + k)
+    raw, dense = matrices(rng, kind, 3, n, k)
+    x = rng.standard_normal((4, k)).astype("f4")
+    signs = rng.choice([-1, 1], k)
+    row_scale = rng.uniform(0.5, 2, (3, n)).astype("f4")
+    ids = np.int32([2, -1, 0, 1])
+    with Device() as d:
+        w, s, i = d.up(raw), d.up(row_scale), d.up(ids)
+        staged = d.stage(x, signs, block)
+        q = d.read(staged, (4, d.k.staged_bytes(k)), np.uint8)
+        # Exact products of the staged values isolate the kernel from activation rounding.
+        exact = (q[:, :k].view("i1").reshape(4, -1, 128) *
+                 np.ascontiguousarray(q[:, k:k + k // 32]).view("<f4")[..., None].astype("f8")).reshape(4, k)
+        full = rotate_input(x.astype("f8"), signs, block)
+        for per_job in (True, False):
+            out = d.up(np.full((5, n), GUARD))
+            d.k.ternary_product(kind, staged, w, out, n, k, row_scale=s, ids=i, jobs=4, x_per_job=per_job,
+                                **d.opts)
+            y = d.read(out, (5, n))
+            assert (y[[1, 4]] == GUARD).all()
+            for j in (0, 2, 3):
+                m = dense[ids[j]] * row_scale[ids[j], :, None]
+                src = j if per_job else 0
+                terms = abs(m) @ abs(exact[src])
+                assert (abs(y[j] - m @ exact[src]) <= 2e-6 * terms + 1e-30).all()
+                ref = m @ full[src]
+                if n >= 100:  # int8 activations cost 0.65%; a few rows are too small a sample.
+                    assert np.linalg.norm(y[j] - ref) <= 9e-3 * np.linalg.norm(ref)
+
+
+def test_a_plain_product_needs_no_ids_or_row_scale():
+    rng = np.random.default_rng(1)
+    raw, dense = matrices(rng, U27_1, 1, 200, 5632)
+    x = rng.standard_normal((1, 5632)).astype("f4")
+    with Device() as d:
+        out = d.up(np.full((2, 200), GUARD))
+        d.k.ternary_product(U27_1, d.stage(x, None, 512), d.up(raw), out, 200, 5632, **d.opts)
+        y = d.read(out, (2, 200))
+    ref = dense[0] @ x[0]
+    assert (y[1] == GUARD).all() and np.linalg.norm(y[0] - ref) <= 9e-3 * np.linalg.norm(ref)
+
+
+def test_bad_shapes_are_refused():
+    with Device() as d:
+        p = d.up(np.zeros(4096, "f4"))
+        for kind, k in ((T3_2, 1280), (U9_2, 384), (U27_1, 100), (12, 512)):
+            with pytest.raises(Exception, match="(?i)invalid"):
+                d.k.ternary_product(kind, p, p, p, 4, k, **d.opts)
+        with pytest.raises(Exception, match="(?i)invalid"):
+            d.k.ternary_stage(p, 0, p, 1, 768, 512, **d.opts)
