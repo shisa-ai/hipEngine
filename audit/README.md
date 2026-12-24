@@ -1,5 +1,24 @@
 # hipEngine cleanup audit
 
+**Lead-requested only.** For a milestone or recurring defect, start with a
+[periodic ownership review](#periodic-ownership-review). For an assigned
+cleanup queue, use the [inventory workflows](#start-here). Neither runs on
+ordinary commits. A review does not authorize refreshing the inventory,
+changing budgets, running perflint or editing production code.
+
+## Periodic ownership review
+
+Ask an independent reviewer to examine one subsystem over a named revision
+range after a model bring-up, scheduler change, release milestone or repeated
+fixes to the same rule. Pick the boundary where a mistake would matter most:
+wrong output, cross-request state, lost work, unsafe recovery or a change that
+keeps requiring coordinated edits. Follow [the review assignment](agents/review.md).
+
+The result is a short report of reproduced defects, unresolved questions and
+what the reviewer verified. This review can find problems with no inventory
+row. Keep it separate from triage and fixes; do not generate a queue of graph
+matches or require an empty report to ship.
+
 ## What this is
 
 hipEngine's debt is already written down — exhaustively, by agents, over months.
@@ -39,7 +58,7 @@ with no recorded way to retire them.
 
 ## Start here
 
-**Run this first, every time:**
+**For an assigned inventory workflow only**, refresh before working the queue:
 
 ```bash
 python3 audit/audit.py refresh
@@ -52,8 +71,8 @@ ratchets the budget **down** if cleanup happened, writes a dated report, and
 finishes with a **needs a human** section
 naming what it could not decide for you.
 
-It is safe to run at any time and it never hides a problem: the budget only ever
-moves down automatically, so a refresh cannot quietly absorb new debt. Commit the
+Refresh writes to the checkout. Check for overlapping edits first. The budget
+only moves down automatically, so refresh cannot raise the ceiling. Commit the
 regenerated `audit/` and `docs/` files with whatever change prompted the run.
 
 Then see where things stand and pick up work:
@@ -441,11 +460,12 @@ Every decision requires a note. A disposition without a reason is not a decision
 
 ## Working it with agents
 
-The two assignments under [`agents/`](agents/) are tool-neutral and are the
+The assignments under [`agents/`](agents/) are tool-neutral and are the
 canonical instructions:
 
 | File | Posture | Does |
 | --- | --- | --- |
+| [`agents/review.md`](agents/review.md) | read-only | Challenges one ownership boundary across revisions and reports evidence. |
 | [`agents/triage.md`](agents/triage.md) | read-only | Decides what rows are. Writes only the triage store. |
 | [`agents/fix.md`](agents/fix.md) | edits code | Takes a queue group, fixes the shared cause, commits, closes rows out. |
 
@@ -535,7 +555,7 @@ audit/
   budget.json         the untriaged ceiling the gate enforces
   runs/<stamp>/       dated REPORT.md + snapshot.json; local (git-ignored)
   migrations/         records of each change to how decisions are hashed
-  agents/             assignments for whoever works the audit: triage.md, fix.md
+  agents/             assignments: review.md, triage.md, fix.md
   tests/              contract tests for durability and validation
 ```
 

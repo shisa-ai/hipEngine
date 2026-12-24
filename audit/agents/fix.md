@@ -17,12 +17,16 @@ instance of a systematic problem and leaving the other forty is not progress.
 ## Loop
 
 1. `python3 audit/audit.py refresh` — make sure the queue reflects the tree.
-2. `python3 audit/audit.py queue -n 8 -e 3` — pick one group. Largest first
-   unless a smaller one is more urgent.
+2. `python3 audit/audit.py queue -n 8 -e 3` — pick one assigned group.
+   Prioritize impact and recurring repair cost over row count. A suspected
+   correctness defect needs a separate regression and fix, not cosmetic cleanup.
 3. `python3 audit/audit.py show <row-id>` on a few rows in the group. **Confirm
    the finding is real before changing anything.** Checks produce false
    positives; see "When the check is wrong" below.
-4. Make the change across the whole group.
+4. For a shared rule, use [the graph](review.md#find-what-the-diff-missed)
+   to check sibling paths and unchanged consumers. Fix the cause across the
+   confirmed group, not every name match. Use `impact` before committing to
+   check for missed consumers. Report substantive defects separately.
 5. Validate per `AGENTS.md`: the narrowest relevant test, plus
    `python3 scripts/docs/check_all.py` if you touched documentation.
 6. Commit it — explicit `git add <paths>`, never `git add -A`, no bylines. Add a

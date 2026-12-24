@@ -279,6 +279,29 @@ convolution history.
 5. Keep numerical changes separate from ownership refactors. Run the relevant
    [testing](TESTING.md) and [optimization gates](OPTIMIZATION.md) when applicable.
 
+### When a small change reaches many modules
+
+Ask which modules need the new fact and which are making the same decision
+again. For example:
+
+- **Request controls:** keep the original intent through lowering and
+  regrouping. Admission decides what can run at the realized width. Report
+  what dispatch actually did, including fallback, from its result.
+- **Batch compatibility:** if every row runs with the first row's settings,
+  distinguish new fields by default. Exclude one only when the batch composes
+  it or each row retains its own value. Check other projections such as cache
+  keys and checkpoints against their own reuse or restore rules.
+- **Resource lifetime:** a queue reservation travels with waiting work even
+  between queues. A slot view borrows storage; the owner releases it. Prepare
+  a replacement before publishing it and keep the old resource valid until
+  its users finish. If restoration fails, refuse unsafe continuation.
+
+When sibling paths repeatedly need the same fix, share the rule where their
+contracts match. Keep different numerical schedules separate. If the fix
+would require a broader redesign, record the repeated change and its cost
+for [periodic review](../audit/README.md#periodic-ownership-review) rather
+than widening the current task.
+
 ## Scope of the current cleanup
 
 The Qwen cleanup separated physical KV storage and scratch/capacity planning,

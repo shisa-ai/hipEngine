@@ -35,6 +35,26 @@ metric of the phase the change acts on (prefill change, prefill number). An
 automated loop's test list must include the tests that own the changed
 kernel's arithmetic.
 
+### Test the handoff
+
+Choose the case that could distinguish the new behavior from the old one.
+These examples extend the relevant tier in §6; they are not a matrix to run
+for every change.
+
+| Change | How to expose a missed transition | What to assert |
+| --- | --- | --- |
+| Shared buffers or slots | Alternate two owners, cancel one, then reuse its slot. | The survivor keeps its own state and the next occupant sees no stale rows. |
+| Queue or lifetime transfer | Pause a controlled driver after dequeue but before the next owner records the work. Submit or cancel concurrently. | Capacity stays reserved until start or retirement. Expired waiting work never runs. |
+| Commit or replacement | Inject failure immediately before and after publication. | No lost or repeated tokens. Old storage survives a failed replacement. Resume only from proven valid state. |
+| Response lifecycle | Fail formatting after generation or drop a stream before its first event. | One terminal request outcome and one cleanup, even if engine work finished. |
+
+Prefer barriers or a stepped fake driver to sleeps for a specific race. For
+live tests, assert the condition as well as the answer: draft cycles for
+speculation, actual width and overlap for competing groups, replay rather
+than capture, or a deadline that really expired after admission. A request
+flag alone proves none of these. If the route cannot run, report the missing
+coverage; ordinary fallback is not a pass for the requested mechanism.
+
 ## 3. Oracles
 
 In order of preference:

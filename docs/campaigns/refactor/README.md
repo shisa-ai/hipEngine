@@ -138,6 +138,24 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 
 Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. It is a possible performance campaign, not part of this refactor. Profile first: state imports and writebacks, graph capture after each switch, combining compatible plain and speculative rows, and what a second workspace would cost in memory.
 
+## Starting and closing a campaign
+
+Start with a reproduced defect or a history of fixes that repeatedly missed a
+consumer. Name the owner, the obligation the change should remove, the baseline
+and the stopping point. Keep unrelated optimizations separate.
+
+For shared resources, concurrency or recovery, ask for an independent review
+of the handoff most likely to fail. Give the reviewer a revision range and
+the contract to challenge, not just the implementation summary. The lead can
+request a [deeper audit](../../../audit/README.md#periodic-ownership-review)
+when a pattern spans multiple changes.
+
+At closeout, separate what changed from what was verified. List skipped paths
+and the missing model, hardware or check needed to cover them. Cite the ancestor
+and reproduction for pre-existing failures. Distinguish deferred work from
+work that investigation showed was unnecessary. Record reusable rules in the
+current subsystem or testing docs, not only in the post-mortem.
+
 ## Evidence and stopping rule
 
 Source spans above count the definition line through the last body line (`ast` on `git show a521ab2a2:hipengine/<path>`). Use `scripts/code_graph.py impact`, `fields` and `state` to choose what to inspect. A short list does not establish safety.

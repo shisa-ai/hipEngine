@@ -125,6 +125,20 @@ lead, not a refactor.
 - **Backends are peers:** `hipengine/kernels/hip_gfx1100/`, `hip_gfx1151/`,
   `cuda_sm86/`, `cpu_reference/`.
 
+## Keeping changes local
+
+- **Who owns the decision or state?** Change that owner. Consumers should
+  use its result, not reconstruct it. Keep what was requested, what was
+  admitted and what ran distinct.
+- **Who else depends on it?** Check sibling paths and hand-written copies,
+  keys and checkpoints when a shared contract changes. Prefer preserving
+  fields by default with explicit exceptions. Use `scripts/code_graph.py`
+  to find leads when useful; it is not a gate.
+- **What if work stops halfway?** Identify who owns each handoff through
+  publication and cleanup. Test competing users of shared state and failure
+  around the handoff. Confirm the test exercised the intended path. Never
+  resume from state whose integrity is uncertain.
+
 ## Working
 
 - `git status -sb` first. Leave unrelated changes alone: other agents or the
@@ -150,8 +164,9 @@ lead, not a refactor.
   or moving one, run `python3 scripts/docs/check_docs.py --write`, then
   `python3 scripts/docs/check_all.py`. No hard-coded home directories in docs:
   use `~/` or repo-relative paths.
-- `audit/` and perflint are **paused** (2026-12-11). Do not run, extend or
-  satisfy them unless the lead asks.
+- Reserve [deep audits](audit/README.md#periodic-ownership-review) for
+  lead-requested reviews. `audit/` and perflint stay off by default. Do not
+  run, extend or satisfy them unless the lead asks.
 
 ## README
 

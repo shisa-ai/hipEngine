@@ -31,7 +31,10 @@ Both share the triage store: a `wontfix` recorded once is honoured everywhere.
 2. `python3 audit/audit.py show <row-id>` for the full evidence.
 3. **Investigate against the tree.** Read the files. Follow the call path. Check
    git history for why something is the way it is. The row's signals are leads,
-   not conclusions.
+   not conclusions. For ownership questions, use the [graph queries](review.md#find-what-the-diff-missed)
+   to locate unchanged consumers. Verify them in source; do not close a row
+   because `impact` found nothing. Hand off unresolved runtime questions for
+   separate review rather than guessing.
 4. Record the decision:
 
 ```bash
@@ -61,9 +64,9 @@ python3 audit/audit.py confirm <row-id> --note "why the change does not affect i
 - **Inventory: decide, do not fix.** Triage decides; the fix is its own unit with
   its own tests and commit. The exception is `--resolved` when you confirm the
   work was already done.
-- **Queue: fix, then mark resolved.** A finding names its own edit. Fix the
-  whole group where one cause covers many findings, run the narrowest relevant
-  test, commit, then record `--resolved` against the rows.
+- **Queue: hand off confirmed causes.** Group rows that need the same change.
+  Leave them open for the fix assignment. Mark a prior fix resolved only
+  after verifying the affected paths and citing the commit and evidence.
 - **Use `--expires` on anything conditional.** A `defer` whose reasoning depends
   on a blocker lifting should carry a date, so it returns for re-confirmation
   instead of standing forever.
