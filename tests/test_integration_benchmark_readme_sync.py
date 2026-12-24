@@ -427,10 +427,11 @@ def test_benchmark_readme_is_a_compact_current_scoreboard() -> None:
     scoreboard_path = repo_root / "benchmarks/README.md"
     scoreboard = scoreboard_path.read_text(encoding="utf-8")
 
-    assert len(scoreboard.splitlines()) < 3000
-    assert len(scoreboard.encode("utf-8")) < 210_000
+    # Loose caps: they catch a log pasted into the page, not another model section.
+    assert len(scoreboard.splitlines()) < 4000
+    assert len(scoreboard.encode("utf-8")) < 280_000
     assert scoreboard.count("<!-- BEGIN TOPLINE:") == 1
-    assert scoreboard.count("results/") < 300
+    assert scoreboard.count("results/") < 400
     assert "## Platform Index" not in scoreboard
     assert "## Blocked and Diagnostic Benchmark Attempts" not in scoreboard
     assert "## README Sweep Test Procedure" not in scoreboard

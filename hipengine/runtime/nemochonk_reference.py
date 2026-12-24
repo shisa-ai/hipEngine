@@ -277,7 +277,10 @@ class NemochonkReference:
             q_normed = q_t * q_scale
             k_scale = 1.0 / np.sqrt(np.sum(k_t * k_t, axis=-1, keepdims=True) + np.float32(1e-6))
             k_normed = k_t * k_scale
-            decay = np.exp(log_decay_base * _softplus(decay_logits[t].astype(np.float32) + dt_bias))
+            log_decay = log_decay_base * _softplus(decay_logits[t].astype(np.float32) + dt_bias)
+            if spec.gdp_decay_lower_bound is not None:
+                log_decay = np.maximum(log_decay, np.float32(spec.gdp_decay_lower_bound))
+            decay = np.exp(log_decay)
             beta = _sigmoid(beta_logits[t].reshape(heads, householder).astype(np.float32))
             for head in range(heads):
                 head_state = state[head]

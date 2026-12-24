@@ -1,6 +1,6 @@
 # Benchmark status
 
-Snapshot `3d7d270f6` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
+Snapshot `6141da776` · [Scoreboard](README.md) · Live summary: `python3 scripts/bench_status.py`
 
 Refresh means relevant code changed, not that throughput fell. Review shared changes before rerunning. Unknown means the measured commit was unavailable. For paths, run `python3 scripts/bench_status.py --model NAME --explain`.
 
@@ -69,12 +69,13 @@ Rates are median tokens/s. A dash means unmeasured. Speculative runs use provide
 | --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
 | Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | AR | 1,896.4 | 43.0 |  2026-12-22 | unreleased | `584b2081b` | REVIEW | [gemma](results/2026-12-22-gfx1151-release/rates.json) |
 | Gemma 4 26B-A4B | GGUF UD-Q4_K_XL | Assistant | — | 78.9 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [gemma](results/2026-12-22-gfx1151-mtp/rates.json) |
-| Hy4.1 Flash | Native INT4 | AR | 470.1 | 19.0 |  2026-12-24 | unreleased | `562f7ca34` | UNCHANGED | [hy41](results/2026-12-24-gfx1151-hy41-release/rates.json) |
-| Hy4.1 Flash | Native INT4 | DFly | — | 37.0 |  2026-12-24 | unreleased | `562f7ca34` | UNCHANGED | [hy41-dfly](results/2026-12-24-gfx1151-hy41-mtp/rates.json) |
+| Hy4.1 Flash | Native INT4 | AR | 470.1 | 19.0 |  2026-12-24 | unreleased | `562f7ca34` | REVIEW | [hy41](results/2026-12-24-gfx1151-hy41-release/rates.json) |
+| Hy4.1 Flash | Native INT4 | DFly | — | 37.0 |  2026-12-24 | unreleased | `562f7ca34` | REVIEW | [hy41-dfly](results/2026-12-24-gfx1151-hy41-mtp/rates.json) |
 | Inkling 2 Mini | UD-Q4_K_M | DSpark | — | 34.8 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [packed](results/2026-12-22-gfx1151-mtp/rates.json) |
 | Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | AR | 611.7 | 14.0 |  2026-12-22 | unreleased | `584b2081b` | REVIEW | [muse](results/2026-12-22-gfx1151-release/rates.json) |
 | Muse Glimmer 1.5 30B | GGUF UD-Q4_K_XL | DFlash2 | — | 36.8 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [muse](results/2026-12-22-gfx1151-mtp/rates.json) |
-| NemoChonk Nano 95B-A7B | W8 + MXFP4 | AR | 1,428.4 | 44.7 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [nemo](results/2026-12-22-gfx1151-release/rates.json) |
+| NemoChonk Flash 422B-A24B | GGUF ternary (2.0 bpw) | AR | 443.7 | 15.3 |  2026-12-25 | unreleased | `6141da776` | MEASURED | [nemo-flash](results/2026-12-25-gfx1151-nemochonk-release/rates.json) |
+| NemoChonk Nano 95B-A7B | W8 + MXFP4 | AR | 1,428.8 | 44.7 |  2026-12-25 | unreleased | `6141da776` | MEASURED | [nemo](results/2026-12-25-gfx1151-nemochonk-release/rates.json) |
 | Ornith 1.5 35B-A3B | GGUF Q4_K_M | AR | 2,071.6 | 68.5 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [ornith](results/2026-12-22-gfx1151-release/rates.json) |
 | Ornith 1.5 35B-A3B | GGUF Q4_K_M | MTP | — | 60.5 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [ornith](results/2026-12-22-gfx1151-mtp/rates.json) |
 | Qwen3.6-35B-A3B | GGUF Q4_K_M | AR | 2,109.7 | 68.4 |  2026-12-22 | unreleased | `584b2081b` | REFRESH | [moe](results/2026-12-22-gfx1151-release/rates.json) |

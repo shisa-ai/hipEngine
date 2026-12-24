@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Sparse MQA index scoring | Score four index heads per matrix-unit pass and add the passes | 8 heads, 4096 rows at 8192: 87.9 -> 18.1 ms per layer plus packing | pass (panel scorer against the generic scorer) | kept | `hipengine/kernels/hip_gfx1151/nemochonk_index.hip`

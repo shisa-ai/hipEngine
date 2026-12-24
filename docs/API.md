@@ -598,9 +598,13 @@ with the matching `tool_call_id`.
 - **Drafting:** set `"speculative_mtp": true` on eligible text requests to
   use the built-in draft head. For grammar constraints, JSON close forcing
   or logprobs, use ordinary decoding (`"speculative_mtp": false`).
-- **Capacity:** the default context is 8,192 tokens. Up to eight requests
-  can share the resident model. The [model card](model-cards/MODEL-NEMOCHONK.md#open-limits)
+- **Capacity:** the default context is 32,768 tokens. Up to eight requests
+  can share the resident model and its KV pool. The [model card](model-cards/MODEL-NEMOCHONK.md#open-limits)
   distinguishes long-context retrieval tests from short generation checks.
+
+The ternary GGUF of [NemoChonk Flash 422B](model-cards/MODEL-NEMOCHONK-FLASH.md)
+is served the same way, from the directory that holds its shards. It has no
+image input or draft head.
 
 ### Hy4 Flash text inference
 

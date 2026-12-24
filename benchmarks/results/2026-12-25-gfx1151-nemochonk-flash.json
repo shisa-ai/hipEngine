@@ -1,0 +1,181 @@
+{
+ "model": "TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF",
+ "revision": "8c2ad4eb65d6aed0b90abc96814e6b61a231029e",
+ "host": {
+  "hostname": "gfx1151",
+  "kernel": "7.3.8-1-cachyos",
+  "tuned_active": "Current active profile: accelerator-performance",
+  "cpu_governors": {
+   "performance": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.2.0",
+  "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+ },
+ "comparator": {
+  "engine": "TernaryNet/llama.cpp@ce0c72e, HIP backend, same machine",
+  "command": "llama-bench -ngl 999 -fa 1 -b 4096 -ub 4096 -p 512,4096 -n 32",
+  "tok_s": {
+   "pp512": 208.1,
+   "pp4096": 229.32,
+   "tg32": 13.96,
+   "tg48_after_4096": 12.95
+  }
+ },
+ "decode_after_4096_tok_s": {
+  "commit": "a40b4ce4c",
+  "value": 15.4
+ },
+ "likelihood": {
+  "text": "3 chunks of 1,024 tokens, second half scored",
+  "positions": 1533,
+  "nll_difference_nats_per_token": 0.0002,
+  "standard_error": 0.0029,
+  "same_top_token": 0.973,
+  "commit": "a40b4ce4c",
+  "note": "KL divergence is not reported: the comparator dump clips log-probabilities 16 below the largest."
+ },
+ "retrieval": {
+  "commit": "ac755be02",
+  "context": 32768,
+  "request_slots": 8,
+  "correct": 16,
+  "of": 16,
+  "rows": [
+   {
+    "id": "long_retrieval_en_p8192",
+    "prompt_tokens": 6544,
+    "generated": 68,
+    "seconds": 19.9,
+    "answers": [
+     7360,
+     1218,
+     5072,
+     3599
+    ],
+    "expected": [
+     7360,
+     1218,
+     5072,
+     3599
+    ],
+    "correct": 4
+   },
+   {
+    "id": "long_retrieval_ja_p8192",
+    "prompt_tokens": 7065,
+    "generated": 71,
+    "seconds": 21.2,
+    "answers": [
+     8581,
+     8037,
+     9374,
+     265
+    ],
+    "expected": [
+     8581,
+     8037,
+     9374,
+     265
+    ],
+    "correct": 4
+   },
+   {
+    "id": "long_retrieval_en_p16384",
+    "prompt_tokens": 13126,
+    "generated": 70,
+    "seconds": 35.5,
+    "answers": [
+     9498,
+     4771,
+     1623,
+     6543
+    ],
+    "expected": [
+     9498,
+     4771,
+     1623,
+     6543
+    ],
+    "correct": 4
+   },
+   {
+    "id": "long_retrieval_ja_p16384",
+    "prompt_tokens": 14141,
+    "generated": 79,
+    "seconds": 38.5,
+    "answers": [
+     7272,
+     9883,
+     9491,
+     3260
+    ],
+    "expected": [
+     7272,
+     9883,
+     9491,
+     3260
+    ],
+    "correct": 4
+   }
+  ]
+ },
+ "retrieval_long": {
+  "commit": "f0ce6a9f6",
+  "context": 131072,
+  "prompt_tokens": 44848,
+  "correct": 4,
+  "of": 4
+ },
+ "context_setting": {
+  "commit": "ac755be02",
+  "unit": "tok/s, one request, device runner",
+  "prompt_4096_in_calls_of": {
+   "8192": {
+    "4096": 641,
+    "2048": 600,
+    "1024": 529,
+    "512": 457
+   },
+   "32768": {
+    "4096": 637,
+    "2048": 599,
+    "1024": 529,
+    "512": 457
+   },
+   "262144": {
+    "4096": 625,
+    "2048": 587,
+    "1024": 519,
+    "512": 449
+   }
+  },
+  "decode": {
+   "8192": 15.3,
+   "32768_at_16384": 15.1,
+   "262144_at_16384": 15.1
+  }
+ },
+ "memory_gib": {
+  "commit": "6141da776",
+  "request_slots": 8,
+  "context_32768": 104.4,
+  "context_131072": 106.6,
+  "weights": 97.7
+ },
+ "server": {
+  "commit": "6141da776",
+  "command": "hipengine serve --max-context-tokens 131072 --max-active-requests 8",
+  "longest_pause_of_a_running_request_s": 0.07,
+  "prompt_3374_tokens_s": 6.2,
+  "same_text_new_question_s": 0.9,
+  "cached_tokens": 3072,
+  "six_requests_at_once": {
+   "tokens": 498,
+   "seconds": 16.3,
+   "correct": 6
+  }
+ }
+}

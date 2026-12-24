@@ -885,6 +885,7 @@ def _infer_model_name(model_path: str, key: str) -> str:
         ("inkling-2-mini", "Inkling 2 Mini"),
         ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B"),
         ("maple-preview", "Maple-Preview"),
+        ("nemochonk-flash", "NemoChonk Flash 422B-A24B"),
         ("nemochonk", "NemoChonk Nano 95B-A7B"),
     )
     for needle, label in rules:
@@ -906,6 +907,8 @@ def _infer_quant(model_path: str, key: str) -> str:
         return "ParoQuant W4"
     if "maple" in lower:
         return "2-bit MLX"
+    if "ternarynet" in lower:
+        return "GGUF ternary (2.0 bpw)"
     return "unknown"
 
 
@@ -929,7 +932,7 @@ def _infer_family(model: str, quant: str) -> str:
     if "inkling" in name:
         return "inkling"
     if "nemochonk" in name:
-        return "nemochonk"
+        return "nemochonk_ternary" if "ternary" in q else "nemochonk"
     if "ornith" in name:
         return "ornith"
     if "maple" in name:

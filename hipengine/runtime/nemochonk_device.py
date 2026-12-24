@@ -1427,6 +1427,28 @@ class NemochonkDeviceWeights:
     def w8_for(self, weight_ptr: int) -> tuple[int, int] | None:
         return self._w8_by_bf16_ptr.get(int(weight_ptr))
 
+    # True when ptr("lm_head") is not BF16 and only packed_logits() can read it.
+    packed_head = False
+
+    def packed_product(self, x, weight, out, rows, in_features, out_features) -> bool:
+        """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
+        return False
+
+    def packed_logits(self, x, weight, out, rows) -> bool:
+        """FP32 products with the output head, if it is ``weight`` and held in a packed format."""
+        return False
+
+    def embed_tokens(self, glue, ids, out, tokens) -> None:
+        glue.embed(self.ptr("embed"), ids, out, tokens, self.spec.hidden_size)
+
+    def packed_experts(self, block, ws, tokens, glue) -> bool:
+        """Weighted expert outputs into ``pair_accum``, if this block's experts are in a packed format."""
+        return False
+
+    def reserve(self, max_tokens: int) -> int:
+        """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
+        return max_tokens
+
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
 
@@ -2018,6 +2040,7 @@ class NemochonkDeviceRunner:
         state_slots: int = 1,
         kv_page_size: int = 16,
         kv_pool_pages: int | None = None,
+        kv_pool_bytes: int | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -2030,6 +2053,7 @@ class NemochonkDeviceRunner:
         if self.kv_page_size <= 0 or self.kv_page_size & (self.kv_page_size - 1):
             raise ValueError("kv_page_size must be a positive power of two")
         self.kv_pool_pages = None if kv_pool_pages is None else int(kv_pool_pages)
+        self.kv_pool_bytes = None if kv_pool_bytes is None else int(kv_pool_bytes)
         if self.state_slots < 1 or self.state_slots > 8:
             raise ValueError("state_slots must be in 1..8")
         if spec.index_topk > 2048:
@@ -2057,10 +2081,13 @@ class NemochonkDeviceRunner:
                 f"{spec.max_position_embeddings}"
             )
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
-        self.max_tokens = min(self.MAX_PREFILL_TOKENS, self.context_length)
+        self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
+        self._decay_min = (
+            float("-inf") if spec.gdp_decay_lower_bound is None else spec.gdp_decay_lower_bound
+        )
         self._w8_max_rows = 4
         self._lowp_expand_ptr = 0
         self._lowp_expand_bytes = 0
@@ -2182,7 +2209,7 @@ class NemochonkDeviceRunner:
         self._decoded_kv_rows = 0
         if (
             self.fp8_kv_cache
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         ):
             self._decoded_kv_rows = min(self.context_length, 32768)
@@ -2190,10 +2217,11 @@ class NemochonkDeviceRunner:
                 self._decoded_kv_rows * 512 * 2
             )
         if self.fp8_indexer:
-            query_panels = (max_score_rows + 3) // 4
+            query_panels = max(1, (max_score_rows + 3) // 4)
+            self._index_query_panel_bytes = query_panels * INDEX_PANEL_BYTES
             key_panels = (INDEX_PANEL_KEYS + 15) // 16
             self.ws["index_query_panels"] = self.allocator.alloc(
-                max(1, query_panels) * INDEX_PANEL_BYTES
+                max(1, spec.index_n_heads // 4) * self._index_query_panel_bytes
             )
             self.ws["index_key_panels"] = self.allocator.alloc(
                 key_panels * INDEX_PANEL_BYTES
@@ -2203,7 +2231,9 @@ class NemochonkDeviceRunner:
         self._alloc_i32("argmax_ids", logit_rows)
         self._alloc_f32("argmax_values", logit_rows * 16)
         self._alloc_i32("argmax_indices", logit_rows * 16)
-        self._lm_head_screen_enabled = hidden % 32 == 0 and spec.vocab_size > 0
+        self._lm_head_screen_enabled = (
+            hidden % 32 == 0 and spec.vocab_size > 0 and not self.weights.packed_head
+        )
         if self._lm_head_screen_enabled:
             screen_rows = min(logit_rows, 8)
             shards = min(64, spec.vocab_size)
@@ -2268,8 +2298,19 @@ class NemochonkDeviceRunner:
             )
         return state
 
+    def _kv_bytes_per_token(self) -> int:
+        """Bytes of one position over all layers, as laid out by ``_NemochonkPagedKVStore.add_layer``."""
+        spec = self.spec
+        size = 2 * spec.kv_width * (1 if self.fp8_kv_cache else 2)
+        if self.fp8_kv_cache:
+            size += 2 * _fp8_kv_block_count(spec.kv_width) * 4
+        index = spec.index_head_dim + 4 if self.fp8_indexer else spec.index_head_dim * 2
+        layers = [block for block in spec.blocks if not block.is_gdp]
+        return max(1, len(layers) * size + sum(block.has_indexer for block in layers) * index)
+
     def _allocate_state(self) -> None:
-        self.max_snapshot_tokens = 8
+        # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
+        self.max_snapshot_tokens = 8 if self.spec.mtp is not None else 0
         max_pages = (
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
@@ -2278,6 +2319,9 @@ class NemochonkDeviceRunner:
             if self.kv_pool_pages is None
             else self.kv_pool_pages
         )
+        if self.kv_pool_bytes is not None:
+            page_bytes = self.kv_page_size * self._kv_bytes_per_token()
+            pool_pages = min(pool_pages, max(max_pages, self.kv_pool_bytes // page_bytes))
         self.kv_store = _NemochonkPagedKVStore(
             self.allocator,
             self.runtime,
@@ -2845,6 +2889,8 @@ class NemochonkDeviceRunner:
         return True
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        if self.weights.packed_product(x, weight, out, rows, in_features, out_features):
+            return
         lowp = self.weights.lowp_for(weight)
         if (
             lowp is not None
@@ -3044,6 +3090,8 @@ class NemochonkDeviceRunner:
         self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        if self.weights.packed_logits(x, weight, out, rows):
+            return
         lowp = self.weights.lowp_for(weight)
         if lowp is not None and rows <= 8 and in_features % 128 == 0:
             bits, codes, scales = lowp
@@ -3287,20 +3335,33 @@ class NemochonkDeviceRunner:
             if self.fp8_indexer:
                 weights_chunk = self.ws["idx_weights"] + offset * spec.index_n_heads * 2
                 if (
-                    spec.index_n_heads == 4
+                    spec.index_n_heads % 4 == 0
                     and spec.index_head_dim == 128
                     and rows >= 8
                 ):
                     block_table, live_counts = self.glue._span_ptrs(spans)
-                    nemochonk_index_pack_query_panels(
-                        self.ws["idx_q"],
-                        weights_chunk,
-                        self.ws["index_query_panels"],
-                        self.ws["index_query_weights"],
-                        rows,
-                        weights_scale,
-                        spec.dsa_fp8_indexer_q_amax_floor,
-                    )
+                    # Panels and scores cover four heads per pass.
+                    passes = [
+                        (
+                            head,
+                            self.ws["index_query_panels"]
+                            + head // 4 * self._index_query_panel_bytes,
+                            self.ws["index_query_weights"] + head * self.sparse_score_rows * 4,
+                        )
+                        for head in range(0, spec.index_n_heads, 4)
+                    ]
+                    for head, query_panels, query_weights in passes:
+                        nemochonk_index_pack_query_panels(
+                            self.ws["idx_q"],
+                            weights_chunk,
+                            query_panels,
+                            query_weights,
+                            rows,
+                            spec.index_n_heads,
+                            head,
+                            weights_scale,
+                            spec.dsa_fp8_indexer_q_amax_floor,
+                        )
                     key_end = min(self.context_length, row_start + rows)
                     for win_start in range(0, key_end, INDEX_PANEL_KEYS):
                         win_end = min(win_start + INDEX_PANEL_KEYS, key_end)
@@ -3316,18 +3377,20 @@ class NemochonkDeviceRunner:
                             block_shift,
                             max_pages,
                         )
-                        nemochonk_index_panel_scores(
-                            self.ws["index_query_weights"],
-                            self.ws["index_key_panels"],
-                            self.ws["index_query_panels"],
-                            self.ws["index_key_scales"],
-                            self.ws["scores"],
-                            rows,
-                            row_start,
-                            self.context_length,
-                            win_start,
-                            win_end,
-                        )
+                        for head, query_panels, query_weights in passes:
+                            nemochonk_index_panel_scores(
+                                query_weights,
+                                self.ws["index_key_panels"],
+                                query_panels,
+                                self.ws["index_key_scales"],
+                                self.ws["scores"],
+                                rows,
+                                row_start,
+                                self.context_length,
+                                win_start,
+                                win_end,
+                                accumulate=head > 0,
+                            )
                 else:
                     self.glue.indexer_score_fp8_paged(
                         self.ws["idx_q"],
@@ -3409,7 +3472,7 @@ class NemochonkDeviceRunner:
             and self.fp8_kv_cache
             and not self._exact_arithmetic
             and tokens >= self.MQA_WMMA_MIN_TOKENS
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         )
         dense_limit = min(spec.index_topk, 2048)
@@ -3684,6 +3747,15 @@ class NemochonkDeviceRunner:
                 runtime=self.runtime,
             )
 
+    def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
+        """Wait every few blocks of a large prompt batch.
+
+        A 4096-token batch of a 422B model is over six seconds of GPU work. One wait for all of it
+        looks like a stalled queue to ``gpu_stall``, which remaps the queue after two seconds.
+        """
+        if block_pos and block_pos % 8 == 0 and tokens >= 1024:
+            self.runtime.stream_synchronize(0)
+
     def _forward_impl(
         self,
         token_ids: Sequence[int],
@@ -3725,9 +3797,7 @@ class NemochonkDeviceRunner:
             self._prepare_kv_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
-        self.glue.embed(
-            w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
-        )
+        w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
         if embedding_overrides:
             self._apply_embedding_overrides(
                 embedding_overrides, start_pos, tokens
@@ -3855,6 +3925,7 @@ class NemochonkDeviceRunner:
             )
 
         for block_pos, block in enumerate(blocks):
+            self._bound_queued_work(block_pos, tokens)
             b = block.index
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
@@ -3907,6 +3978,7 @@ class NemochonkDeviceRunner:
                     decay_beta_rows,
                     state_snap if save_snapshots else 0,
                     tokens if save_snapshots else 0,
+                    self._decay_min,
                 )
                 if (
                     tokens >= self.GDP_PREFILL_MIN_TOKENS
@@ -4055,10 +4127,6 @@ class NemochonkDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr(f"b{b}.expert_w1")
-                bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                bank_w2 = w.ptr(f"b{b}.expert_w2")
-                bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
                 bias_ptr = (
                     w.ptr(f"b{b}.router_bias")
                     if spec.use_load_balancing_bias
@@ -4078,7 +4146,15 @@ class NemochonkDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                packed = w.packed_experts(b, self.ws, tokens, self.glue)
+                if not packed:
+                    bank_w1 = w.ptr(f"b{b}.expert_w1")
+                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
+                    bank_w2 = w.ptr(f"b{b}.expert_w2")
+                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                if packed:
+                    pass
+                elif 3 <= tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -4520,9 +4596,7 @@ class NemochonkDeviceRunner:
         else:
             all_ids = np.concatenate([item[1] for item in parsed])
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
-        self.glue.embed(
-            w.ptr("embed"), self.ws["ids"], self.ws["embed"], total_tokens, spec.hidden_size
-        )
+        w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],
@@ -4644,6 +4718,7 @@ class NemochonkDeviceRunner:
             )
 
         for block_pos, block in enumerate(blocks):
+            self._bound_queued_work(block_pos, total_tokens)
             b = block.index
             mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
@@ -4692,6 +4767,7 @@ class NemochonkDeviceRunner:
                         decay_beta_rows,
                         state_snap if save_snapshots else 0,
                         rows if save_snapshots else 0,
+                        self._decay_min,
                     )
                     if (
                         rows >= self.GDP_PREFILL_MIN_TOKENS
@@ -4850,10 +4926,6 @@ class NemochonkDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                bank_w1 = w.ptr(f"b{b}.expert_w1")
-                bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
-                bank_w2 = w.ptr(f"b{b}.expert_w2")
-                bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
                 bias_ptr = (
                     w.ptr(f"b{b}.router_bias")
                     if spec.use_load_balancing_bias
@@ -4879,7 +4951,15 @@ class NemochonkDeviceRunner:
                     # equal to grouped MoE.
                     use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
-                if 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
+                packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
+                if not packed:
+                    bank_w1 = w.ptr(f"b{b}.expert_w1")
+                    bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
+                    bank_w2 = w.ptr(f"b{b}.expert_w2")
+                    bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                if packed:
+                    pass
+                elif 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS:
                     _run_mxfp4_dedup_small(
                         self.glue,
                         self.ws,
@@ -5856,7 +5936,7 @@ class NemochonkMTPDeviceRunner:
             use_flash
             and self.fp8_kv_cache
             and tokens >= self.MQA_WMMA_MIN_TOKENS
-            and spec.num_attention_heads == 16
+            and spec.num_attention_heads % 16 == 0
             and spec.head_dim == 256
         )
         dense_limit = min(mtp.dsa_topk, 2048)

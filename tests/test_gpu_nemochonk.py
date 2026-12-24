@@ -289,7 +289,8 @@ def test_device_flash_dense_mqa_matches_reference(tmp_path: Path):
         weights.free()
 
 
-def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
+@pytest.mark.parametrize("heads", [16, 32])
+def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse(heads):
     from hipengine.core.device import Device
     from hipengine.core.dtype import DType
     from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
@@ -321,7 +322,7 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
 
     try:
         rng = np.random.default_rng(17)
-        heads, dim, page = 16, 256, 16
+        dim, page = 256, 16
         max_pages = 8
         live = 58
         tokens, start_pos = 37, 21
@@ -424,6 +425,143 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
         )
         assert np.all(wmma_sparse[0] == 0.0)
         assert np.isfinite(wmma_sparse).all()
+    finally:
+        allocator.free_all()
+
+
+@pytest.mark.parametrize("heads,start,pages", [(4, 40, 5), (8, 40, 5), (8, 2300, 150)])
+def test_index_panel_scores_match_the_generic_scorer(heads, start, pages):
+    """The last case has more keys than one workgroup of the generic scorer takes."""
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151 import nemochonk_index as index
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    try:
+        rng = np.random.default_rng(heads)
+        rows, page, dim = 21, 16, 128
+        capacity, live = page * pages, start + rows
+        codes, scales = quantize_e4m3_blocks(rng.standard_normal((capacity, dim)).astype(np.float32), dim)
+        table = upload(rng.permutation(pages).astype(np.int32))
+        counts = upload(np.array([live], dtype=np.int64))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(table, (pages,), DType.INT32, device),
+            live_counts=Tensor.from_handle(counts, (1,), DType.INT64, device),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        keys, key_scales = upload(codes), upload(scales.astype(np.float32))
+        q = upload(float32_to_bf16_bits(rng.standard_normal((rows, heads * dim)).astype(np.float32)))
+        weights = upload(float32_to_bf16_bits(rng.uniform(0.1, 2.0, (rows, heads)).astype(np.float32)))
+        generic, panels = (upload(np.full((rows, capacity), np.nan, np.float32)) for _ in range(2))
+        glue.indexer_score_fp8_paged(
+            q, keys, key_scales, weights, generic, rows, start, heads, dim, capacity, 0.03, 1e-6, spans, 4, pages)
+        key_panels, panel_scales = allocator.alloc(pages * index.INDEX_PANEL_BYTES), allocator.alloc(capacity * 4)
+        query_panels, q_weights = allocator.alloc(6 * index.INDEX_PANEL_BYTES), allocator.alloc(rows * 16)
+        index.nemochonk_index_pack_key_panels(keys, key_scales, table, counts, key_panels, panel_scales, 0, live, 4, pages)
+        for head in range(0, heads, 4):
+            index.nemochonk_index_pack_query_panels(
+                q, weights, query_panels, q_weights, rows, heads, head, 0.03, 1e-6)
+            index.nemochonk_index_panel_scores(
+                q_weights, key_panels, query_panels, panel_scales, panels, rows, start, capacity, 0, live,
+                accumulate=head > 0)
+        runtime.stream_synchronize(0)
+        found = np.zeros((2, rows, capacity), dtype=np.float32)
+        for host, ptr in zip(found, (generic, panels)):
+            runtime.memcpy(host.ctypes.data, ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        for row in range(rows):
+            seen = start + row + 1
+            assert found[0, row, :seen].max() > 0
+            np.testing.assert_allclose(found[1, row, :seen], found[0, row, :seen], rtol=1e-4, atol=1e-6)
+            assert np.isneginf(found[1, row, seen:live]).all()
+    finally:
+        allocator.free_all()
+
+
+@pytest.mark.parametrize("head_dim,topk,heads", [(256, 2048, 4), (128, 100, 3), (44, 33, 2)])
+def test_sparse_fp8_attention_matches_float64(head_dim, topk, heads):
+    """Selected keys in shuffled pages, with unused slots."""
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    try:
+        rng = np.random.default_rng(head_dim)
+        rows, page, pages, blocks = 2, 16, 160, (head_dim + 127) // 128
+        live, scale = page * pages, head_dim**-0.5
+        table = rng.permutation(pages).astype(np.int32)
+        cache, values = [], []
+        for _ in range(2):
+            x = rng.standard_normal((live, head_dim)).astype(np.float32)
+            parts = [quantize_e4m3_blocks(x[:, b * 128:(b + 1) * 128], 128) for b in range(blocks)]
+            codes = np.concatenate([part[0].reshape(live, -1) for part in parts], 1).astype(np.uint8)
+            scales = np.stack([part[1].reshape(live) for part in parts], 1).astype(np.float32)
+            exponent, mantissa = (codes >> 3) & 15, (codes & 7).astype(np.float64)
+            exact = np.where(exponent == 0, mantissa * 2.0**-9, (1 + mantissa / 8) * 2.0 ** (exponent.astype(int) - 7))
+            exact = np.where(codes & 0x80, -exact, exact) * np.repeat(scales, 128, 1)[:, :head_dim]
+            assert np.abs(exact - x).max() < 0.3
+            cache.append((upload(codes), upload(scales)))
+            values.append(exact)
+        index = np.stack([rng.permutation(live)[:topk] for _ in range(rows)]).astype(np.int32)
+        index[1, rng.permutation(topk)[: topk // 3]] = -1
+        q = float32_to_bf16_bits(rng.standard_normal((rows, heads, head_dim)).astype(np.float32))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(upload(table), (pages,), DType.INT32, device),
+            live_counts=Tensor.from_handle(upload(np.array([live], np.int64)), (1,), DType.INT64, device),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        out = upload(np.zeros_like(q))
+        (keys, key_scales), (vals, val_scales) = cache
+        glue.mqa_sparse_attention_fp8_paged(
+            upload(q), keys, vals, key_scales, val_scales, upload(index), out, rows, heads, head_dim, topk, scale,
+            spans, 4, pages)
+        runtime.stream_synchronize(0)
+        found = np.empty_like(q)
+        runtime.memcpy(found.ctypes.data, out, found.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        found = (found.astype(np.uint32) << 16).view(np.float32)
+        q = (q.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+        for row in range(rows):
+            chosen = index[row][index[row] >= 0]
+            physical = table[chosen // page] * page + chosen % page
+            logits = q[row] @ values[0][physical].T * scale
+            weights = np.exp(logits - logits.max(1, keepdims=True))
+            expected = weights / weights.sum(1, keepdims=True) @ values[1][physical]
+            assert np.linalg.norm(found[row] - expected) <= 3e-3 * np.linalg.norm(expected)
     finally:
         allocator.free_all()
 
@@ -5431,3 +5569,90 @@ def test_generator_grammar_matches_resident_path(tmp_path: Path):
             adapter.close()
     finally:
         generator.close()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_kv_pool_bytes_match_the_allocated_layers(tmp_path: Path, fp8: bool):
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+
+    spec, _host, weights, runner = _build_runner(tmp_path, "M-M*E*", index_topk=8)
+    sized = None
+    try:
+        sized = NemochonkDeviceRunner(
+            spec, weights, context_length=64, state_slots=4, fp8_kv_cache=fp8, fp8_indexer=fp8
+        )
+        per_token = sized._kv_bytes_per_token()
+        store = sized.kv_store
+        assert store.pool_pages == 4 * store.max_pages_per_slot
+        sizes, tokens = dict(sized.allocator._allocations), store.pool_pages * store.page_size
+        pointers = [
+            getattr(layer, name)
+            for layer in store.layers.values()
+            for name in ("k_cache", "v_cache", "k_scales", "v_scales", "idx_cache", "idx_scales")
+        ]
+        assert sum(sizes[ptr] for ptr in pointers if ptr) == tokens * per_token
+        sized.close()
+        for room, pages in ((96, 6), (1, 4), (10_000, 16)):  # tokens of room; one full context is the least
+            sized = NemochonkDeviceRunner(
+                spec, weights, context_length=64, state_slots=4, fp8_kv_cache=fp8, fp8_indexer=fp8,
+                kv_pool_bytes=room * per_token,
+            )
+            assert sized.kv_store.pool_pages == pages
+            sized.close()
+        sized = None
+    finally:
+        if sized is not None:
+            sized.close()
+        runner.close()
+        weights.free()
+
+
+@pytest.mark.parametrize("prefix_cache", ["off", "radix"])
+def test_requests_share_a_kv_pool_smaller_than_their_contexts(tmp_path: Path, monkeypatch, prefix_cache: str):
+    from hipengine.generation import nemochonk
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=tiny_params(pattern="M-M*E", index_topk=8)
+    )
+
+    def request(index: int) -> GenerationRequest:
+        prompt = tuple((offset * 7 + index * 31) % 200 + 1 for offset in range(150 + 90 * index))
+        return GenerationRequest(prompts=(prompt,), max_tokens=12, temperature=0.0, top_p=1.0, ignore_eos=True)
+
+    def generate(together: bool):
+        generator = nemochonk.NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=1024,
+        )
+        adapter = SubmitPollTextGenerator(
+            generator, capacity=8, config=EngineLoopConfig(max_active_requests=8, prefix_cache=prefix_cache)
+        )
+        try:
+            if not together:
+                return [adapter.generate_detailed(request(i))[0].generated_token_ids for i in range(6)], 0
+            pending = [adapter.submit_detailed(request(i)) for i in range(6)]
+            most = ticks = 0
+            device = adapter._runner._device_runner
+            assert device.kv_store.pool_pages == 64  # one context of 1024 tokens; the six requests need 2,418
+            while not all(adapter.generation_complete(submission) for submission in pending):
+                adapter.poll(max_ticks=1)
+                most = max(most, sum(row.slot is not None for row in adapter._runner._rows.values()))
+                ticks += 1
+                assert ticks < 2000, "requests stalled"
+            device.clear_prefix_checkpoint()
+            assert device.kv_store.used_pages == 0
+            return [adapter.take_result(submission)[0].generated_token_ids for submission in pending], most
+        finally:
+            adapter.close()
+            generator.close()
+
+    expected, _ = generate(together=False)
+    monkeypatch.setattr(nemochonk, "_KV_POOL_BYTES", 1)
+    actual, most = generate(together=True)
+    assert actual == expected
+    assert 2 <= most < 6

@@ -1,0 +1,667 @@
+{
+ "gpu": "Radeon 8060S",
+ "cpu": "AMD RYZEN AI MAX+ 395",
+ "capacity": 1,
+ "context": 4096,
+ "prompt_tokens": 512,
+ "prefix_cache": "off",
+ "temperature": 0,
+ "ignore_eos": true,
+ "warmups_per_category": 1,
+ "repeats_per_category": 3,
+ "output_tokens": 129,
+ "decode_transitions": 128,
+ "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+ "host": {
+  "hostname": "gfx1151",
+  "kernel": "7.3.8-1-cachyos",
+  "tuned_active": "Current active profile: accelerator-performance",
+  "cpu_governors": {
+   "performance": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.2.0",
+  "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+ },
+ "environment": {
+  "argv": [
+   "scripts/bench_host_env.py",
+   "--output",
+   "/tmp/claude-1000/s/336206879309/scratchpad/rel/t2/environment.json"
+  ],
+  "driver": {
+   "amdgpu_modinfo": "modinfo: ERROR: Module alias amdgpu: No such file or directory.",
+   "amdgpu_sysfs_version": null,
+   "kernel_release": "7.3.8-1-cachyos",
+   "kernel_version": "#1 SMP PREEMPT_DYNAMIC Sun, 06 Dec 2026 16:10:49 +0000",
+   "rocm_smi_driver_version": "Driver version: 7.3.8-1-cachyos"
+  },
+  "environment": {
+   "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/claude-1000/s/336206879309/scratchpad/hipcc-version.txt",
+   "HIPENGINE_HIP_ARCH": "gfx1151",
+   "HIP_INCLUDE_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/include",
+   "HIP_LIB_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib",
+   "HIP_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel",
+   "LD_LIBRARY_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib:/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/../_rocm_sdk_core/lib:/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/../_rocm_sdk_libraries/lib",
+   "OPENBLAS_NUM_THREADS": "1",
+   "PYTHONPATH": ".",
+   "ROCM_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel"
+  },
+  "gpu": {
+   "gfx_targets": [
+    "Name:                    amdgcn-amd-amdhsa--gfx1151",
+    "Name:                    amdgcn-amd-amdhsa--gfx11-generic"
+   ],
+   "gpu_busy_percent": "100",
+   "mem_info_gtt_total": "128849018880",
+   "mem_info_gtt_used": "109441077248",
+   "mem_info_vram_total": "536870912",
+   "mem_info_vram_used": "188997632",
+   "names": [
+    "Name:                    AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "Marketing Name:          AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "Vendor Name:             CPU",
+    "Name:                    gfx1151",
+    "Marketing Name:          AMD Radeon 8060S Graphics",
+    "Vendor Name:             AMD",
+    "Name:                    amdgcn-amd-amdhsa--gfx1151",
+    "Name:                    amdgcn-amd-amdhsa--gfx11-generic"
+   ],
+   "power_dpm_force_performance_level": "auto",
+   "rocminfo_command": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocminfo",
+   "sysfs_card": "card1",
+   "sysfs_device": "/sys/class/drm/card1/device"
+  },
+  "hipcc": {
+   "source": "/tmp/claude-1000/s/336206879309/scratchpad/hipcc-version.txt",
+   "version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+  },
+  "hostname": "gfx1151",
+  "kernel": "7.3.8-1-cachyos",
+  "machine": "x86_64",
+  "module_origins": {
+   "hipengine": "/home/lhl/hipEngine-claude-nemochonk-ternary/hipengine/__init__.py",
+   "numpy": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/numpy/__init__.py"
+  },
+  "packages": {
+   "hipengine": "0.9.1",
+   "jinja2": "3.1.6",
+   "numpy": "2.4.6",
+   "packaging": "26.2",
+   "pyyaml": "6.0.3",
+   "rocm": "10.2.0",
+   "scipy": "1.18.1"
+  },
+  "platform": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "power": {
+   "ac_online": "1",
+   "cpu_governors": {
+    "performance": 32
+   },
+   "gpu_clock_policies": {
+    "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+   },
+   "platform_profile": "performance",
+   "platform_profile_choices": "low-power balanced performance",
+   "tuned_active": "Current active profile: accelerator-performance"
+  },
+  "python": {
+   "executable": "/home/lhl/miniforge3/envs/therock102/bin/python",
+   "prefix": "/home/lhl/miniforge3/envs/therock102",
+   "python_version": "3.12.13",
+   "version": "3.12.13 | packaged by conda-forge | (main, Mar  5 2026, 16:50:00) [GCC 14.3.0]"
+  },
+  "repo": {
+   "branch": "claude-nemochonk-ternary",
+   "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+   "cwd": "/home/lhl/hipEngine-claude-nemochonk-ternary",
+   "dirty": true,
+   "status": "M benchmarks/registry/benchmarks.json\n M docs/API.md\n M hipengine/benchmark/registry.py\n M tests/test_unit_benchmark_registry.py"
+  },
+  "rocm": {
+   "rocm_package_version": "10.2.0",
+   "rocm_sdk_root": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel",
+   "rocm_sdk_targets": "gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1200;gfx1201;gfx1150;gfx1151;gfx1152;gfx1153;gfx908;gfx90a;gfx942;gfx950;gfx1250",
+   "rocm_sdk_version": "10.2.0"
+  },
+  "schema": "bench_host_env.v1"
+ },
+ "models": {
+  "nemo-flash": {
+   "model": "NemoChonk Flash 422B-A24B",
+   "quant": "GGUF ternary (2.0 bpw)",
+   "revision": "8c2ad4eb65d6aed0b90abc96814e6b61a231029e",
+   "model_path": "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B",
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B",
+    "--output",
+    "/tmp/claude-1000/s/336206879309/scratchpad/rel/t2/plain.json",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+   ],
+   "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "execution_profile": "production",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 4096,
+    "visits": 3,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "by_category": {
+    "code": {
+     "min": 15.142985271743632,
+     "median": 15.168712311080345,
+     "max": 15.170512443690402,
+     "relative_stdev": 0.0008293550167681163
+    },
+    "general_en": {
+     "min": 15.243256190946909,
+     "median": 15.251234617973692,
+     "max": 15.252233986310914,
+     "relative_stdev": 0.0002634543091096844
+    },
+    "general_ja": {
+     "min": 15.330586816496403,
+     "median": 15.33124570597195,
+     "max": 15.331335182279783,
+     "relative_stdev": 2.176618393164445e-05
+    },
+    "mixed_ja_en": {
+     "min": 15.281209418506691,
+     "median": 15.28209188760458,
+     "max": 15.286298372600935,
+     "relative_stdev": 0.00014528229686153874
+    }
+   },
+   "summary": {
+    "prefill_tok_s": {
+     "min": 429.05878774503856,
+     "median": 443.73846067680705,
+     "max": 459.35263326673163,
+     "relative_stdev": 0.023176834745673308
+    },
+    "wall_s": {
+     "min": 9.463526162027847,
+     "median": 9.53697357350029,
+     "max": 9.64606833603466,
+     "relative_stdev": 0.006492244461403343
+    },
+    "decode_tok_s": {
+     "min": 15.142985271743632,
+     "median": 15.266721702408802,
+     "max": 15.331335182279783,
+     "relative_stdev": 0.0042831404386045905
+    }
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 1.1929277159506455,
+     "decode_s": 8.443977830000222,
+     "wall_s": 9.636905545950867
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 1.1451794659951702,
+     "decode_s": 8.395400281006005,
+     "wall_s": 9.540579747001175
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 1.111334789020475,
+     "decode_s": 8.35810739302542,
+     "wall_s": 9.469442182045896
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 1.1553835179656744,
+     "decode_s": 8.374714654986747,
+     "wall_s": 9.530098172952421
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 1.1933096690336242,
+     "decode_s": 8.452758667001035,
+     "wall_s": 9.64606833603466
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 1.1476653370191343,
+     "decode_s": 8.397155987971928,
+     "wall_s": 9.544821324991062
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 1.1158222460071556,
+     "decode_s": 8.349321622983553,
+     "wall_s": 9.465143868990708
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 1.1540919629624113,
+     "decode_s": 8.37630036304472,
+     "wall_s": 9.530392326007131
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 1.1850126910139807,
+     "decode_s": 8.438422284962144,
+     "wall_s": 9.623434975976124
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 1.151341580960434,
+     "decode_s": 8.392213240033016,
+     "wall_s": 9.54355482099345
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 1.1175520300166681,
+     "decode_s": 8.348962794989347,
+     "wall_s": 9.466514825006016
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 1.1544001990114339,
+     "decode_s": 8.375816671003122,
+     "wall_s": 9.530216870014556
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 2,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 1.1846303730271757,
+     "decode_s": 8.437420981994364,
+     "wall_s": 9.62205135502154
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 2,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 1.155083239020314,
+     "decode_s": 8.392763156967703,
+     "wall_s": 9.547846395988017
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 2,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 1.1146120930206962,
+     "decode_s": 8.34891406900715,
+     "wall_s": 9.463526162027847
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 2,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 1.1535737959784456,
+     "decode_s": 8.373511812998913,
+     "wall_s": 9.527085608977359
+    }
+   ]
+  },
+  "nemo": {
+   "model": "NemoChonk Nano 95B-A7B",
+   "quant": "W8 + MXFP4",
+   "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+   "model_path": "/models/NemoChonk-Nano-95B-A7B-Preview",
+   "command": [
+    "scripts/bench_prefill_lengths.py",
+    "--family",
+    "nemo",
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--output",
+    "/tmp/claude-1000/s/336206879309/scratchpad/rel/t2/nano-plain.json",
+    "--lengths",
+    "512",
+    "--output-tokens",
+    "129",
+    "--max-sequence-length",
+    "4096"
+   ],
+   "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+   "dirty": false,
+   "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+   "execution_profile": "production",
+   "workload": {
+    "categories": [
+     "code",
+     "general_en",
+     "general_ja",
+     "mixed_ja_en"
+    ],
+    "prompt_lengths": [
+     512
+    ],
+    "output_tokens": 129,
+    "max_sequence_length": 4096,
+    "visits": 3,
+    "prefix_cache": "off",
+    "speculative_mtp_serving": "off",
+    "temperature": 0,
+    "ignore_eos": true
+   },
+   "by_category": {
+    "code": {
+     "min": 44.656376770497644,
+     "median": 44.684940485503745,
+     "max": 44.70090446013626,
+     "relative_stdev": 0.0004122434361823297
+    },
+    "general_en": {
+     "min": 44.67868606075457,
+     "median": 44.697708989295556,
+     "max": 44.71634574061509,
+     "relative_stdev": 0.00034397319215618454
+    },
+    "general_ja": {
+     "min": 44.67510578523135,
+     "median": 44.6796108756612,
+     "max": 44.73562674344198,
+     "relative_stdev": 0.0006159168055516826
+    },
+    "mixed_ja_en": {
+     "min": 44.67153355102768,
+     "median": 44.68353549242328,
+     "max": 44.71953392411612,
+     "relative_stdev": 0.00045637267284751943
+    }
+   },
+   "summary": {
+    "prefill_tok_s": {
+     "min": 1395.839060967613,
+     "median": 1428.8317981713558,
+     "max": 1493.5461189680648,
+     "relative_stdev": 0.024639120779803025
+    },
+    "wall_s": {
+     "min": 3.2057283730246127,
+     "median": 3.2220544535375666,
+     "max": 3.233136426017154,
+     "relative_stdev": 0.0027992389383941674
+    },
+    "decode_tok_s": {
+     "min": 44.656376770497644,
+     "median": 44.68423798896352,
+     "max": 44.73562674344198,
+     "relative_stdev": 0.0005134454424045576
+    }
+   },
+   "rows": [
+    {
+     "length": 512,
+     "category": "code",
+     "visit": -1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.37747801997466013,
+     "decode_s": 2.8692394100362435,
+     "wall_s": 3.2467174300109036
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": -1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3576355430413969,
+     "decode_s": 2.8647302399622276,
+     "wall_s": 3.2223657830036245
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": -1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3434736850322224,
+     "decode_s": 2.864262641989626,
+     "wall_s": 3.2077363270218484
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": -1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3591575489845127,
+     "decode_s": 2.866934844991192,
+     "wall_s": 3.226092393975705
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 0,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3663601219886914,
+     "decode_s": 2.8634767360053957,
+     "wall_s": 3.229836857994087
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 0,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.35810328100342304,
+     "decode_s": 2.862487930979114,
+     "wall_s": 3.220591211982537
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 0,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.34375334897777066,
+     "decode_s": 2.865130316989962,
+     "wall_s": 3.2088836659677327
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 0,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3599875660147518,
+     "decode_s": 2.862283856025897,
+     "wall_s": 3.2222714220406488
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 1,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.3668044650112279,
+     "decode_s": 2.866331961005926,
+     "wall_s": 3.233136426017154
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 1,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3576700179837644,
+     "decode_s": 2.8636814479832537,
+     "wall_s": 3.221351465967018
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 1,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3428082959726453,
+     "decode_s": 2.864841422997415,
+     "wall_s": 3.2076497189700603
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 1,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.35918231500545517,
+     "decode_s": 2.8645898000104353,
+     "wall_s": 3.2237721150158904
+    },
+    {
+     "length": 512,
+     "category": "code",
+     "visit": 2,
+     "prompt": "7e372602030580340e25a7d5fd011f966a4411a98872c9330a61fd25d7ad22e2",
+     "output": "92edcf86a8fab53533c2f7d37acf4ef79a38bee8c45a85597d3d9bf6c0eb0f86",
+     "unique": 83,
+     "prefill_s": 0.36613373598083854,
+     "decode_s": 2.864499730989337,
+     "wall_s": 3.2306334669701755
+    },
+    {
+     "length": 512,
+     "category": "general_en",
+     "visit": 2,
+     "prompt": "e25708493a3c03dab64d2b012f0894084e7667a5df607f5d7b37f8728374a5ec",
+     "output": "46ca87f34255e2a025d1413fd09557faa9cf29bf72122534463e7532943c2337",
+     "unique": 58,
+     "prefill_s": 0.3569367619929835,
+     "decode_s": 2.864900723041501,
+     "wall_s": 3.2218374850344844
+    },
+    {
+     "length": 512,
+     "category": "general_ja",
+     "visit": 2,
+     "prompt": "7b35c17050db1bfb2db9ee1ad2b134a6cf91ca7970774f4e543128c24d3c05dc",
+     "output": "5f831d492bab6ff81c97ead0635ffca5c794994586c7547ad4061008ddac41a4",
+     "unique": 69,
+     "prefill_s": 0.3444741709972732,
+     "decode_s": 2.8612542020273395,
+     "wall_s": 3.2057283730246127
+    },
+    {
+     "length": 512,
+     "category": "mixed_ja_en",
+     "visit": 2,
+     "prompt": "6237bc20301d0455a44642fb4aae7b857ee77428902e007bea21378b4cc8705b",
+     "output": "95e370eb7b4870cb3821b39b5f4c80740fdfef5a2fe9e34b08f1fc73d434db9b",
+     "unique": 102,
+     "prefill_s": 0.3585663990234025,
+     "decode_s": 2.8653594319475815,
+     "wall_s": 3.223925830970984
+    }
+   ]
+  }
+ }
+}
