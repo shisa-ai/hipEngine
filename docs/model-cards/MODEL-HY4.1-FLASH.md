@@ -1,0 +1,92 @@
+---
+status: current
+owns: Hy4.1 Flash INT4 support on gfx1151: text, image and drafted generation, serving, measured speed and quality, and limits.
+---
+# Hy4.1 Flash
+
+hipEngine runs [`tencent/Hy4.1-flash-INT4`](https://huggingface.co/tencent/Hy4.1-flash-INT4)
+from its published safetensors on Strix Halo (`gfx1151`). The production
+profile, the DFly2.1 drafter and image input are all on by default. The
+older `hy_v4_flash` GGUF is a separate route, described in
+[API](../API.md#hy4-flash-text-inference).
+
+## Generate
+
+```python
+from hipengine import LLM, SamplingParams
+
+llm = LLM("/models/hf/tencent-Hy4.1-flash-INT4", max_sequence_length=16384)
+try:
+    print(llm.generate("Write a short greeting.", SamplingParams(temperature=0, max_tokens=64))[0])
+    print(llm.generate_multimodal_detailed(
+        "Transcribe the table.", "table.png", SamplingParams(temperature=0, max_tokens=400)).text)
+finally:
+    llm.close()
+```
+
+`hipengine serve --model <directory>` serves the same model, with streaming,
+tool calls, structured output, reasoning on (`high`) or off, and images in
+one user message.
+
+## What stays in memory
+
+| Part | Format | Size |
+| --- | --- | ---: |
+| Routed experts | native INT4, group 128, never requantized | 76.6 GB |
+| Attention and shared projections | FP8 converted to Q8_0 | 6.6 GB |
+| Embedding, output head, other BF16 | BF16 | 1.5 GB |
+| Drafter | Q8_0 and BF16 | 1.3 GB |
+| Vision tower, loaded with the first image | | 0.9 GB |
+| Engram tables | read from the SSD for each token | 126.7 GB on disk |
+
+Keep the checkpoint on a fast local SSD. The latent KV cache is FP32.
+
+## Speed
+
+Measured 2026-12-24 on Strix Halo (Radeon 8060S) with
+[`hy41_bench.py`](../../scripts/hy41_bench.py): 129 greedy tokens, one request,
+one warmup, medians of three runs. Rates average the prompts of each row
+([results](../../benchmarks/results/2026-12-24-gfx1151-hy41-flash.json)).
+
+| Prompt | Prefill | Decode, drafter off | Decode, drafter on | Range, drafter on |
+| --- | ---: | ---: | ---: | ---: |
+| 10 chat turns, 48-91 tokens | 153 tok/s | 19.2 tok/s | 33.4 tok/s | 26.7-50.8 |
+| 3 prompts, about 520 tokens | 404 tok/s | 18.7 tok/s | 30.3 tok/s | 26.8-35.4 |
+| 3 prompts, about 2,060 tokens | 420 tok/s | 17.9 tok/s | 29.5 tok/s | 24.2-41.2 |
+| 3 prompts, about 4,100 tokens | 408 tok/s | 17.8 tok/s | 32.8 tok/s | 30.7-35.7 |
+
+Plain decode is limited by memory bandwidth: almost all of a pass reads
+weights. For scale, llama.cpp (Vulkan, `c94333133`) ran the older Hy4 Flash
+Q4_K_M GGUF on the same machine at 342 and 330 tok/s prefill for 512 and 2,048
+tokens and 19.3 tok/s decode, without a drafter. That is a different checkpoint
+and quantization, so it is not a like-for-like comparison.
+
+## Quality
+
+The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
+passes for `production` against `strict`
+([report](../../benchmarks/results/2026-12-24-gfx1151-hy41-flash-quality.json)):
+
+- **Likelihood:** 0.0019 nats/token better than `strict` over 3,349 gold
+  tokens. The worst category is code, 0.0024 worse (limit 0.02).
+- **Retrieval:** 16 of 16 answers in English and Japanese prompts of 6,552 to
+  14,885 tokens, as for `strict`.
+- **Repeats:** three identical runs, all finite.
+
+Real images were checked by hand: an 8-row table transcribed exactly, two
+Japanese sentences copied correctly, and three shapes located correctly. No
+vision benchmark has been run. The gate compares two hipEngine profiles; no
+other engine has scored this checkpoint.
+
+## Limits
+
+- **Context:** up to 131,072 tokens. The model is published for 1M.
+- **Longest real prompt tested:** 14,885 tokens on this checkpoint, and
+  20,034 on the older GGUF through the same attention code.
+- **Requests:** one at a time. Others wait.
+- **Images:** no streaming, and one user message per request. Video input
+  raises `NotImplementedError`.
+- **Drafting:** greedy and sampled requests both check every token with the
+  full model. Drafted and plain greedy text can differ, because a pass over
+  several rows rounds differently from a pass over one.
+- **Hardware:** `gfx1151` only.
