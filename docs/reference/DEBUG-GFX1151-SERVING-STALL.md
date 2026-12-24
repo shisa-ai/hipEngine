@@ -9,7 +9,7 @@ owns: Open gfx1151 short-prompt serving no-progress stall: reproduction, KFD/AQL
 **Capture host:** Framework Desktop, Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`), kernel `7.3.8-1-cachyos`, MES `0x96`<br>
 **Reproducer:** [`scripts/repro_gfx1151_serving_stall.py`](../../scripts/repro_gfx1151_serving_stall.py), commit `3ae7621d1`<br>
 **Companion 128K record:** [`DEBUG-GFX1151-STALL.md`](DEBUG-GFX1151-STALL.md)<br>
-**Upstream issues:** [ROCm/TheRock#9243](https://github.com/ROCm/TheRock/issues/9243) (gfx1151 umbrella); [ROCm/TheRock#9306](https://github.com/ROCm/TheRock/issues/9306) (closest frozen-HQD report)<br>
+**Upstream issues:** [ROCm/TheRock#10959](https://github.com/ROCm/TheRock/issues/10959) (this stall, with the single-file reproducer); [ROCm/TheRock#9243](https://github.com/ROCm/TheRock/issues/9243) (gfx1151 umbrella); [ROCm/TheRock#9306](https://github.com/ROCm/TheRock/issues/9306) (closest frozen-HQD report)<br>
 **Compact artifact:** [`benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json`](../../benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json)
 
 This document is the handoff for the short-prompt serving stall seen on
