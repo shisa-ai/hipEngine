@@ -164,6 +164,11 @@ def run_round(args: argparse.Namespace, spec: str, seed: int) -> dict:
         stop.set()
         with (args.out / "results.jsonl").open("a") as results:  # keep the outcome even if capture fails
             results.write(json.dumps(row) + "\n")
+        if match[1] == "STALL" and args.nudge:  # before the capture, whose own reads may restart the queue
+            nudged = subprocess.run(["sudo", "-n", sys.executable, str(REPO / "scripts/nudge_gfx1151_stall.py"), str(server.pid)],
+                                    capture_output=True, text=True)
+            (out / "nudge.jsonl").write_text(nudged.stdout + nudged.stderr)
+            row["nudge"] = [json.loads(x) for x in nudged.stdout.splitlines()]
         if match[1] == "STALL" and not args.no_capture:
             umr = ["--umr", str(args.umr)] if args.umr else []
             command = ["sudo", "-n", sys.executable, str(REPO / "scripts/capture_gfx1151_stall.py"), str(server.pid),
@@ -203,6 +208,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=18741)
     parser.add_argument("--umr", type=Path)
     parser.add_argument("--no-capture", action="store_true")
+    parser.add_argument("--nudge", action="store_true", help="on a stall, first test whether register reads restart the queue")
     args = parser.parse_args()
     args.out = args.out.resolve()
     for number in range(args.rounds):

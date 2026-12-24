@@ -93,15 +93,47 @@ for the other. That the SQC or its path to memory loses the request is a
 Two limits on this capture:
 
 - The stall began within about a second of a debugfs wave read, so the read may
-  have triggered it. A later stall on the same boot had no reads before it
-  (onset about 181 s into traffic), so reads are not required. Its waves were
-  not captured.
+  have triggered it. Two later stalls had no reads before them (onset about
+  181 s and 197 s into traffic), so reads are not required. The second of those
+  is the capture described next.
 - `EXEC`, `MODE` and `GPR_ALLOC` read zero for the two blocking waves. Busy
   healthy waves sometimes read that way too, so it does not mean the waves were
   uninitialised.
 
 The head kernel differs from the Framework capture (Q4 dense WMMA prefill), so
 no single kernel is the cause.
+
+### A second capture that was still creeping
+
+Stock round `default-s301` stalled after 530 requests with no debug reads
+before it. This one was **not frozen**. Between two snapshots 5.1 s apart the
+read pointer advanced by 4 packets, out of 528 pending, and the resident waves
+changed. The waves were in `dense_gemv_bf16_f32w_bf16_out_kernel` and the
+linear-attention convolution prefill. The GPU sat at 2.9 GHz and 53 W, and the
+client had received nothing for 12 s.
+
+So a stall is not always one lost wave. Either the queue advances only when
+something disturbs it, such as our own register reads, or it runs orders of
+magnitude too slowly. `scripts/nudge_gfx1151_stall.py` separates the two: it
+follows the read pointer from process memory, without touching a register, and
+then adds one kind of register read at a time. It has not yet run on a stall.
+
+Killing this server logged `MES failed to respond to msg=REMOVE_QUEUE`, then
+`msg=SUSPEND`, then `failed to wait on hqd deactivate`, and left the GPU 100%
+busy with no client. MODE2 cleared it.
+
+### Rounds so far on zbook
+
+| Arm | Seed | Result | Requests | Traffic time |
+| --- | ---: | --- | ---: | ---: |
+| stock, one debug read | 11 | STALL | 222 | about 80 s |
+| stock | 100 | clean | 755 | 270 s |
+| stock | 200 | STALL | not kept | onset about 181 s |
+| stock | 301 | STALL | 530 | 209 s |
+| instruction prefetch off | 300 | clean | 1603 | 600 s |
+
+One clean prefetch-off round is **not** evidence of a fix: at this stock stall
+rate, a stock round would also survive 600 s a meaningful fraction of the time.
 
 ### A killed stall can leave the GPU degraded
 
@@ -111,7 +143,7 @@ After SIGKILL of the first stalled server, the driver logged
 resident, now with a context save pending, and the GPU read 100% busy at
 2.9 GHz **with no KFD client**. A page fault from `SQC (inst)` at the dead
 process's code page followed. A debugfs MODE2 reset cleared it in about 3 s.
-A second killed stall did not leave the GPU busy, so this is intermittent.
+Of three killed stalls, two left the GPU busy and one did not.
 
 **Rounds that start on a busy, clientless GPU do not count.** Before each round:
 
@@ -144,8 +176,14 @@ sudo python3 scripts/capture_gfx1151_stall.py PID OUTDIR [--umr UMR_CHECKOUT]
 python3 scripts/run_gfx1151_stall_arms.py --out DIR --rounds 3 --seconds 600 \
   --arm default --arm gfxoff-off,gfxoff=0 --arm q1,GPU_MAX_HW_QUEUES=1
 
+# do register reads restart a stalled queue? run before the capture, or pass --nudge to the runner
+sudo python3 scripts/nudge_gfx1151_stall.py PID
+
 # JIT cache copy with launch-time instruction prefetch disabled
 python3 scripts/patch_kernel_inst_pref.py OUT_CACHE
+
+# no model or server: the captured kernels with random weights (build steps are in the file)
+./stall_kernels --seconds 60 [--pref 0]
 ```
 
 The runner needs passwordless sudo and a host with no other GPU user.
