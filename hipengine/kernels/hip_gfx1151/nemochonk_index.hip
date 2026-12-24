@@ -6,6 +6,7 @@
 // Keys and queries are E4M3FN bytes with power-of-two scales. Each byte is
 // expanded to integer units of 2^-9 and split into three balanced base-64
 // digits; six int8 WMMAs recover the full product with all cancellation bits.
+// A panel holds four 128-value heads; more heads add their scores in further passes.
 // Ported from crucible-strix-halo engine/model/nemochonk/kernels/dsa.h.
 
 using I32x4 = int __attribute__((ext_vector_type(4)));
@@ -116,7 +117,8 @@ __global__ void pack_query_panels_kernel(const uint16_t* __restrict__ q,
                                          const uint16_t* __restrict__ weights,
                                          IndexPanel* __restrict__ panels,
                                          float* __restrict__ q_weights,
-                                         int rows, float weights_scale, float amax_floor) {
+                                         int rows, int heads, int head_start,
+                                         float weights_scale, float amax_floor) {
   const int tile = blockIdx.x;
   const int tid = threadIdx.x;  // 128
   const int local_q = tid >> 5;
@@ -124,7 +126,8 @@ __global__ void pack_query_panels_kernel(const uint16_t* __restrict__ q,
   const int r = tile * 4 + local_q;
   __shared__ uint8_t q_codes[4][4][128];
   if (r < rows) {
-    const uint16_t* qrow = q + static_cast<int64_t>(r) * 512;
+    const int64_t head_row = static_cast<int64_t>(r) * heads + head_start;
+    const uint16_t* qrow = q + head_row * 128;
     for (int h = 0; h < 4; ++h) {
       float vals[4];
       float local = 0.0f;
@@ -143,7 +146,7 @@ __global__ void pack_query_panels_kernel(const uint16_t* __restrict__ q,
       }
       if (lane == 0) {
         q_weights[r * 4 + h] =
-            bf16_to_f32(weights[r * 4 + h]) * scale * weights_scale;
+            bf16_to_f32(weights[head_row + h]) * scale * weights_scale;
       }
     }
   }
@@ -206,7 +209,7 @@ __global__ __launch_bounds__(256) void panel_scores_kernel(
     const float* __restrict__ key_scales,
     float* __restrict__ scores,
     int rows, int start_pos, int capacity,
-    int key_start, int key_end) {
+    int key_start, int key_end, int accumulate) {
   const int tile = blockIdx.y * 8 + threadIdx.x / 32;
   const int lane = threadIdx.x % 16;
   if (tile * 16 >= key_end - key_start) return;
@@ -250,20 +253,22 @@ __global__ __launch_bounds__(256) void panel_scores_kernel(
       }
       score *= kscale;
       const int visible = start_pos + r + 1;
-      scores[static_cast<size_t>(r) * capacity + p] =
-          p < visible ? score : -__builtin_inff();
+      float& to = scores[static_cast<size_t>(r) * capacity + p];
+      to = p < visible ? (accumulate ? to + score : score) : -__builtin_inff();
     }
   }
 }
 
 extern "C" int hipengine_nemochonk_index_pack_query_panels(
     const uint16_t* q, const uint16_t* weights, void* panels, float* q_weights,
-    int rows, float weights_scale, float amax_floor, hipStream_t stream) {
+    int rows, int heads, int head_start, float weights_scale, float amax_floor,
+    hipStream_t stream) {
   if (rows <= 0) return 0;
+  if (head_start < 0 || head_start + 4 > heads) return static_cast<int>(hipErrorInvalidValue);
   const int tiles = (rows + 3) / 4;
   pack_query_panels_kernel<<<tiles, 128, 0, stream>>>(
       q, weights, reinterpret_cast<IndexPanel*>(panels), q_weights, rows,
-      weights_scale, amax_floor);
+      heads, head_start, weights_scale, amax_floor);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -286,7 +291,7 @@ extern "C" int hipengine_nemochonk_index_panel_scores(
     const float* q_weights, const void* key_panels, const void* query_panels,
     const float* key_scales, float* scores,
     int rows, int start_pos, int capacity, int key_start, int key_end,
-    hipStream_t stream) {
+    int accumulate, hipStream_t stream) {
   if (rows <= 0 || key_end <= key_start) return 0;
   const int query_tiles = (rows + 7) / 8;
   const int key_tiles = (key_end - key_start + 15) / 16;
@@ -295,7 +300,8 @@ extern "C" int hipengine_nemochonk_index_panel_scores(
       q_weights,
       reinterpret_cast<const IndexPanel*>(key_panels),
       reinterpret_cast<const IndexPanel*>(query_panels),
-      key_scales, scores, rows, start_pos, capacity, key_start, key_end);
+      key_scales, scores, rows, start_pos, capacity, key_start, key_end,
+      accumulate);
   return static_cast<int>(hipGetLastError());
 }
 

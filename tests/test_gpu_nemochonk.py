@@ -429,6 +429,71 @@ def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse(heads):
         allocator.free_all()
 
 
+@pytest.mark.parametrize("heads", [4, 8])
+def test_index_panel_scores_match_the_generic_scorer(heads):
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151 import nemochonk_index as index
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    try:
+        rng = np.random.default_rng(heads)
+        rows, start, page, pages, dim = 21, 40, 16, 5, 128
+        capacity, live = page * pages, start + rows
+        codes, scales = quantize_e4m3_blocks(rng.standard_normal((capacity, dim)).astype(np.float32), dim)
+        table = upload(rng.permutation(pages).astype(np.int32))
+        counts = upload(np.array([live], dtype=np.int64))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(table, (pages,), DType.INT32, device),
+            live_counts=Tensor.from_handle(counts, (1,), DType.INT64, device),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        keys, key_scales = upload(codes), upload(scales.astype(np.float32))
+        q = upload(float32_to_bf16_bits(rng.standard_normal((rows, heads * dim)).astype(np.float32)))
+        weights = upload(float32_to_bf16_bits(rng.uniform(0.1, 2.0, (rows, heads)).astype(np.float32)))
+        generic, panels = (upload(np.full((rows, capacity), np.nan, np.float32)) for _ in range(2))
+        glue.indexer_score_fp8_paged(
+            q, keys, key_scales, weights, generic, rows, start, heads, dim, capacity, 0.03, 1e-6, spans, 4, pages)
+        key_panels, panel_scales = allocator.alloc(pages * index.INDEX_PANEL_BYTES), allocator.alloc(capacity * 4)
+        query_panels, q_weights = allocator.alloc(6 * index.INDEX_PANEL_BYTES), allocator.alloc(rows * 16)
+        index.nemochonk_index_pack_key_panels(keys, key_scales, table, counts, key_panels, panel_scales, 0, live, 4, pages)
+        for head in range(0, heads, 4):
+            index.nemochonk_index_pack_query_panels(
+                q, weights, query_panels, q_weights, rows, heads, head, 0.03, 1e-6)
+            index.nemochonk_index_panel_scores(
+                q_weights, key_panels, query_panels, panel_scales, panels, rows, start, capacity, 0, live,
+                accumulate=head > 0)
+        runtime.stream_synchronize(0)
+        found = np.zeros((2, rows, capacity), dtype=np.float32)
+        for host, ptr in zip(found, (generic, panels)):
+            runtime.memcpy(host.ctypes.data, ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        for row in range(rows):
+            seen = start + row + 1
+            assert found[0, row, :seen].max() > 0
+            np.testing.assert_allclose(found[1, row, :seen], found[0, row, :seen], rtol=1e-4, atol=1e-6)
+            assert np.isneginf(found[1, row, seen:live]).all()
+    finally:
+        allocator.free_all()
+
+
 def test_device_indexer_topk_stable_ties_and_prefix(tmp_path: Path):
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.loading.nemochonk import load_nemochonk_spec

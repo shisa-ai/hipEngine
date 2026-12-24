@@ -2205,10 +2205,11 @@ class NemochonkDeviceRunner:
                 self._decoded_kv_rows * 512 * 2
             )
         if self.fp8_indexer:
-            query_panels = (max_score_rows + 3) // 4
+            query_panels = max(1, (max_score_rows + 3) // 4)
+            self._index_query_panel_bytes = query_panels * INDEX_PANEL_BYTES
             key_panels = (INDEX_PANEL_KEYS + 15) // 16
             self.ws["index_query_panels"] = self.allocator.alloc(
-                max(1, query_panels) * INDEX_PANEL_BYTES
+                max(1, spec.index_n_heads // 4) * self._index_query_panel_bytes
             )
             self.ws["index_key_panels"] = self.allocator.alloc(
                 key_panels * INDEX_PANEL_BYTES
@@ -3304,20 +3305,33 @@ class NemochonkDeviceRunner:
             if self.fp8_indexer:
                 weights_chunk = self.ws["idx_weights"] + offset * spec.index_n_heads * 2
                 if (
-                    spec.index_n_heads == 4
+                    spec.index_n_heads % 4 == 0
                     and spec.index_head_dim == 128
                     and rows >= 8
                 ):
                     block_table, live_counts = self.glue._span_ptrs(spans)
-                    nemochonk_index_pack_query_panels(
-                        self.ws["idx_q"],
-                        weights_chunk,
-                        self.ws["index_query_panels"],
-                        self.ws["index_query_weights"],
-                        rows,
-                        weights_scale,
-                        spec.dsa_fp8_indexer_q_amax_floor,
-                    )
+                    # Panels and scores cover four heads per pass.
+                    passes = [
+                        (
+                            head,
+                            self.ws["index_query_panels"]
+                            + head // 4 * self._index_query_panel_bytes,
+                            self.ws["index_query_weights"] + head * self.sparse_score_rows * 4,
+                        )
+                        for head in range(0, spec.index_n_heads, 4)
+                    ]
+                    for head, query_panels, query_weights in passes:
+                        nemochonk_index_pack_query_panels(
+                            self.ws["idx_q"],
+                            weights_chunk,
+                            query_panels,
+                            query_weights,
+                            rows,
+                            spec.index_n_heads,
+                            head,
+                            weights_scale,
+                            spec.dsa_fp8_indexer_q_amax_floor,
+                        )
                     key_end = min(self.context_length, row_start + rows)
                     for win_start in range(0, key_end, INDEX_PANEL_KEYS):
                         win_end = min(win_start + INDEX_PANEL_KEYS, key_end)
@@ -3333,18 +3347,20 @@ class NemochonkDeviceRunner:
                             block_shift,
                             max_pages,
                         )
-                        nemochonk_index_panel_scores(
-                            self.ws["index_query_weights"],
-                            self.ws["index_key_panels"],
-                            self.ws["index_query_panels"],
-                            self.ws["index_key_scales"],
-                            self.ws["scores"],
-                            rows,
-                            row_start,
-                            self.context_length,
-                            win_start,
-                            win_end,
-                        )
+                        for head, query_panels, query_weights in passes:
+                            nemochonk_index_panel_scores(
+                                query_weights,
+                                self.ws["index_key_panels"],
+                                query_panels,
+                                self.ws["index_key_scales"],
+                                self.ws["scores"],
+                                rows,
+                                row_start,
+                                self.context_length,
+                                win_start,
+                                win_end,
+                                accumulate=head > 0,
+                            )
                 else:
                     self.glue.indexer_score_fp8_paged(
                         self.ws["idx_q"],

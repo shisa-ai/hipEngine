@@ -48,6 +48,8 @@ def nemochonk_index_pack_query_panels(
     panels_ptr: int,
     q_weights_ptr: int,
     rows: int,
+    heads: int,
+    head_start: int,
     weights_scale: float,
     amax_floor: float,
     *,
@@ -60,10 +62,10 @@ def nemochonk_index_pack_query_panels(
     fn = _function(
         lib,
         "hipengine_nemochonk_index_pack_query_panels",
-        (_V, _V, _V, _V, _I, _F, _F, _S),
+        (_V, _V, _V, _V, _I, _I, _I, _F, _F, _S),
     )
     status = fn(
-        q_ptr, weights_ptr, panels_ptr, q_weights_ptr, int(rows),
+        q_ptr, weights_ptr, panels_ptr, q_weights_ptr, int(rows), int(heads), int(head_start),
         float(weights_scale), float(amax_floor), int(stream),
     )
     if status != 0:
@@ -114,6 +116,7 @@ def nemochonk_index_panel_scores(
     key_start: int,
     key_end: int,
     *,
+    accumulate: bool = False,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
 ) -> None:
@@ -123,12 +126,12 @@ def nemochonk_index_panel_scores(
     fn = _function(
         lib,
         "hipengine_nemochonk_index_panel_scores",
-        (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _S),
+        (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _S),
     )
     status = fn(
         q_weights_ptr, key_panels_ptr, query_panels_ptr, key_scales_ptr,
         scores_ptr, int(rows), int(start_pos), int(capacity),
-        int(key_start), int(key_end), int(stream),
+        int(key_start), int(key_end), int(accumulate), int(stream),
     )
     if status != 0:
         raise HipError(status, "nemochonk_index_panel_scores failed")
