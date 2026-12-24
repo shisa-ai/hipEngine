@@ -134,6 +134,34 @@ def test_selected_projections(rows, routes, dot4):
         assert rel_l2(d.read(out, routes, n), silu_product(ref_g, ref_u, limit)) <= 1e-5
 
 
+@pytest.mark.parametrize("tokens", range(1, 9))
+def test_shared_rows_equal_separate_rows(tokens):
+    """Sharing an expert's weight reads between tokens changes no output bit."""
+    from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_selected, int4_g128_selected_shared
+
+    rng = np.random.default_rng(tokens)
+    n, k, e, top = 39, 1536, 9, 5
+    gate, up = (experts(rng, e, n, k)[0] for _ in range(2))
+    down = experts(rng, e, 23, k)[0]
+    ids = np.stack([rng.choice(e, top, replace=False) for _ in range(tokens)])
+    if tokens > 1:
+        ids[:, 0] = 4  # One expert that every token uses.
+        ids[:, 1:] = np.stack([rng.choice(np.delete(np.arange(e), 4), top - 1, replace=False) for _ in range(tokens)])
+    x, act = (rng.standard_normal((rows, k), dtype=np.float32) for rows in (tokens, tokens * top))
+    routes = tokens * top
+    with Device() as d:
+        ip, scratch = d.up(ids.astype(np.int64)), d.alloc((routes * k * 9 // 8,), np.uint8)
+        members = d.alloc((routes, 9), np.int32)
+        for source, rows, width, w, extra in ((x, tokens, n, gate, {"up": d.up(up), "limit": 2.}), (act, routes, 23, down, {})):
+            xp, wp = d.up(source), d.up(w)
+            one, many = d.output(routes, width), d.output(routes, width)
+            args = rows, routes, e, k, width
+            int4_g128_selected(xp, ip, wp, one + width * 4, *args, scratch=scratch, **extra, **d.opts)
+            int4_g128_selected_shared(xp, ip, wp, many + width * 4, *args, tokens=tokens, scratch=scratch,
+                                      members=members, **extra, **d.opts)
+            np.testing.assert_array_equal(d.read(many, routes, width), d.read(one, routes, width))
+
+
 def test_invalid_geometry_is_rejected_before_launch():
     from hipengine.core.hip import HipError
     from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_gemm, int4_g128_selected, int4_g128_stage

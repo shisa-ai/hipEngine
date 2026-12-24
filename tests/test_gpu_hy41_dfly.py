@@ -158,12 +158,10 @@ def test_drafter_matches_the_reference(drafted):
             s.close()
 
 
-@pytest.mark.parametrize("taken", [0, 1, 3, 7])
-def test_rollback_reproduces_plain_decoding(drafted, monkeypatch, taken):
-    """Force proposals that match the caller for ``taken`` rows; served logits equal plain decoding."""
+def worst_rollback_error(gen, sparse, monkeypatch, taken):
+    """Force proposals that match the caller for ``taken`` rows and compare logits with plain decoding."""
     from hipengine.runtime import hy4_dfly
 
-    gen, _, sparse = drafted
     prompt, steps = (2045, 40) if sparse else (9, 60)
     ids = np.random.default_rng(taken).integers(0, 58, prompt + steps).tolist()
     plain = session(gen, len(ids), prompt, "plain")
@@ -186,10 +184,57 @@ def test_rollback_reproduces_plain_decoding(drafted, monkeypatch, taken):
             worst = max(worst, np.linalg.norm(got - want) / np.linalg.norm(want - want.mean()))
         assert ahead.position == plain.position and ahead.history == plain.history
         assert ahead.stats["accepted"] + ahead.stats["drafts"] in (steps, steps - 1)
-        assert worst < 2e-3
+        return worst
     finally:
         plain.close()
         ahead.close()
+
+
+@pytest.mark.parametrize("taken", [0, 1, 3, 7])
+def test_rollback_reproduces_plain_decoding(drafted, monkeypatch, taken):
+    gen, _, sparse = drafted
+    assert worst_rollback_error(gen, sparse, monkeypatch, taken) < 2e-3
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_production_kernels_survive_rollback(tmp_path, monkeypatch, sparse):
+    from hipengine import LLM
+
+    checkpoint(tmp_path, config(sparse=sparse, dfly=True))
+    tokenizer_files(tmp_path)
+    with closing(LLM(str(tmp_path), max_sequence_length=4096)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()
+        assert gen.weights._decode_dot4 and len(gen.weights._decode_rows) == 2
+        # Several rows score attention in FP16 and one row in FP32. This random network turns that
+        # 3e-4 difference into 0.2, so compare the shared-weight projections alone.
+        gen.weights._half_scores = None
+        for taken in (0, 3, 7):
+            assert worst_rollback_error(gen, sparse, monkeypatch, taken) < 5e-2
+
+
+@pytest.mark.parametrize("rows", range(1, 9))
+def test_bf16_rows_match_float64(rows):
+    from hipengine.core.hip import MemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_bf16_rows
+
+    rt, rng, n, k = get_hip_runtime(), np.random.default_rng(rows), 40, 768
+    x = rng.standard_normal((rows, k)).astype(np.float32)
+    w = (rng.standard_normal((n, k)).astype("<f4").view("<u4") >> 16).astype("<u2")
+    out = np.full(rows * n + 1, np.nan, np.float32)
+    ptr = rt.malloc(x.nbytes + w.nbytes + out.nbytes)
+    try:
+        at = ptr + x.nbytes + w.nbytes
+        for dst, array in ((ptr, x), (ptr + x.nbytes, w), (at, out)):
+            rt.memcpy(dst, array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
+        hy4_bf16_rows(ptr, ptr + x.nbytes, at, rows, k, n)
+        rt.stream_synchronize(0)
+        rt.memcpy(out.ctypes.data, at, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+    finally:
+        rt.free(ptr)
+    want = x.astype(np.float64) @ (w.astype("<u4") << 16).view("<f4").astype(np.float64).T
+    assert np.isnan(out[-1])
+    assert np.linalg.norm(out[:-1].reshape(rows, n) - want) < 1e-6 * np.linalg.norm(want)
 
 
 def test_width_follows_confidence():

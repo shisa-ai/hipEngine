@@ -396,22 +396,32 @@ class Hy4DeviceSession:
         """Project `rows` device rows: dst = x @ name.T."""
         ptr, shape, qtype, _ = self.w._device[name]
         n, k = shape
-        if rows == 1 and self._decode_panel(ptr, dst, src, n, k):
+        if self._decode_panel(ptr, dst, src, n, k, rows=rows):
+            return
+        if qtype == Q.BF16 and self._decode_rows(qtype, rows) and n % 8 == 0 and k % 256 == 0:
+            self._decode_rows(qtype, rows)(src, ptr, dst, rows, k, n, runtime=self.runtime)
             return
         launch = self.w._dense_launch(qtype, rows, k, n)
         if launch is self.w._dense_iu8 and self._dense_staged(src, ptr, dst, rows, k, n):
             return
         launch(src, ptr, dst, rows, k, n, runtime=self.runtime, library=self._library(qtype))
 
-    def _decode_panel(self, ptr, dst, src, n, k):
-        launch = getattr(self.w, '_decode_panel', None)
+    def _decode_rows(self, codec, rows):
+        """Projection whose 2 to 8 rows share each weight read, or None."""
+        if not 2 <= rows <= 8 or self.position < self._prompt_length:
+            return None
+        return getattr(self.w, '_decode_rows', {}).get(codec)
+
+    def _decode_panel(self, ptr, dst, src, n, k, *, rows=1, pair=None):
+        launch = getattr(self.w, '_decode_panel', None) if rows == 1 else self._decode_rows(Q.Q8_0, rows)
         if launch is None or self.position < self._prompt_length:
             return False
         packed = self.w._dense_panels.get(ptr)
-        if packed is None or self._bytes.get('head_planes', 0) < k // 16 * 20:
+        if packed is None or self._bytes.get('head_planes', 0) < rows * (k // 16) * 20:
             return False
-        launch(src, packed, self._buf['head_planes'], dst, n, k, runtime=self.runtime,
-               library=self.w._expert_i8_library)
+        opts = {} if pair is None else {'pair': pair}
+        launch(src, packed, self._buf['head_planes'], dst, *(() if rows == 1 else (rows,)), n, k, runtime=self.runtime,
+               library=self.w._expert_i8_library, **opts)
         return True
 
     def _dense_staged(self, src, ptr, dst, rows, k, n):
@@ -453,15 +463,12 @@ class Hy4DeviceSession:
     def _dense_group(self, names, src, dsts, rows):
         # Gate/up and query/gate share an input. The middle KV projection can
         # be too narrow for panels and still runs independently.
-        launch = getattr(self.w, '_decode_panel', None)
-        if rows == 1 and launch is not None and self.position >= self._prompt_length and len(names) >= 2:
+        if len(names) >= 2 and rows <= 8:
             first, (n, k), _, _ = self.w._device[names[0]]
             last, (m, width), _, _ = self.w._device[names[-1]]
-            panels = self.w._dense_panels
-            if (k == width and first in panels and last in panels
-                    and self._bytes.get('head_planes', 0) >= k // 16 * 20):
-                launch(src, panels[first], self._buf['head_planes'], dsts[0], n, k,
-                       pair=(panels[last], dsts[-1], m), runtime=self.runtime, library=self.w._expert_i8_library)
+            packed = getattr(self.w, '_dense_panels', {}).get(last)
+            if (k == width and packed is not None
+                    and self._decode_panel(first, dsts[0], src, n, k, rows=rows, pair=(packed, dsts[-1], m))):
                 names, dsts = names[1:-1], dsts[1:-1]
         for name, dst in zip(names, dsts, strict=True):
             self._dense(name, src, dst, rows)
@@ -524,12 +531,15 @@ class Hy4DeviceSession:
              dst, plan["rows"], n, k, plan["tiles"], planes, runtime=runtime, library=library)
         return True
 
-    def _decode_launch(self, qtype, n, k, rows):
+    def _decode_launch(self, qtype, n, k, rows, tokens=1):
         """Borrow idle projection scratch for shared or route-specific inputs."""
         dot = getattr(self.w, '_decode_dot4', {}).get(qtype)
         if (dot is not None and dot.supports(k)
                 and self._bytes.get('head_planes', 0) >= rows * (k // 32) * 36):
-            return dot.launch, dict(library=dot.library, scratch=self._buf['head_planes'])
+            opts = dict(library=dot.library, scratch=self._buf['head_planes'])
+            if dot.shared is not None and 'members' in self._buf and 1 < tokens <= 8:
+                return dot.shared, dict(opts, members=self._buf['members'], tokens=tokens)
+            return dot.launch, opts
         if qtype == Q.Q4_K and n % 8 == 0 and self.w._decode_wavecol is not None:
             return self.w._decode_wavecol, {}
         return self.w._selected_launch(qtype, n), {}
@@ -713,7 +723,7 @@ class Hy4DeviceSession:
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
-        if count == 1 and self._decode_panel(ptr, buf['attn_out'], buf['vout'], n, k):
+        if self._decode_panel(ptr, buf['attn_out'], buf['vout'], n, k, rows=count):
             return
         launch = w._attention_output_launch(count, k, n)
         if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, buf['attn_out'], count, k, n):
@@ -854,7 +864,7 @@ class Hy4DeviceSession:
             if decode:
                 grouped = False
                 # Routes are already staged as int64 [top_k]; nothing crosses to the host.
-                launch, gate_opts = self._decode_launch(gate_q, n, k, count)
+                launch, gate_opts = self._decode_launch(gate_q, n, k, count, count)
                 gate_indices = down_indices = buf["ids"]
             else:
                 # Pairing needs the route map on the host: the one host read of a prefill chunk.
@@ -886,7 +896,7 @@ class Hy4DeviceSession:
                                runtime=runtime, **gate_opts)
                     hy4_swiglu(buf['eg'], buf['eu'], buf['act'], routes * n, c.clamps[i], runtime=runtime)
                 if decode:
-                    down_launch, down_opts = self._decode_launch(down_q, n, n, routes)
+                    down_launch, down_opts = self._decode_launch(down_q, n, n, routes, count)
                 down_opts = {'library': self._library(down_q), **down_opts}
                 down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
                             runtime=runtime, **down_opts)

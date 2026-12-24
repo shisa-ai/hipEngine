@@ -2477,12 +2477,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     # Hy4.1 Flash routed experts: INT4 group-128 codes with BF16 scales.
     from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
-        int4_g128_gate_up, int4_g128_gemm, int4_g128_selected,
+        int4_g128_gate_up, int4_g128_gemm, int4_g128_selected, int4_g128_selected_shared,
     )
 
     for layer, variant, launcher in (
         ("linear", "selected_gemv_f32_f32_out", int4_g128_selected),
         ("linear", "selected_dot4_decode_f32", int4_g128_selected),
+        ("linear", "selected_dot4_shared_rows_f32", int4_g128_selected_shared),
         ("linear", "grouped_fp16_wmma_prefill_f32", int4_g128_gemm),
         ("moe_gate_up", "grouped_fp16_wmma_swiglu_f32", int4_g128_gate_up),
     ):
@@ -2511,7 +2512,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
 
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
-        hy4_decode_panel_q8, hy4_decode_q4, hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
+        hy4_decode_panel_q8, hy4_decode_panel_q8_rows, hy4_decode_q4, hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
     )
 
     routed_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_dot4_decode_f32")
@@ -2520,6 +2521,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_dot4_group16_decode_f32")
     if replace or not is_registered(decode_key):
         register(decode_key, hy4_decode_panel_q8, replace=replace)
+    # Up to 8 rows, for the verify pass of speculative decoding.
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_bf16_rows
+
+    for quant, variant, launcher in (("gguf_q8_0", "dense_panel_dot4_rows_decode_f32", hy4_decode_panel_q8_rows),
+                                     ("bf16", "dense_shared_rows_f32", hy4_bf16_rows)):
+        rows_key = KernelKey(_capability("BACKEND"), "linear", quant, variant)
+        if replace or not is_registered(rows_key):
+            register(rows_key, launcher, replace=replace)
     single_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_single_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(single_key):
         register(single_key, hy4_dense_panel_q8_single, replace=replace)

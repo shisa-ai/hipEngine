@@ -8,6 +8,7 @@ from __future__ import annotations
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator, register_hy4_profiles
 from hipengine.generation.registry import register_text_generator
 from hipengine.loading.hy4_safetensors import build_hy4_checkpoint
+from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.quant.int4_g128 import INT4_G128
 from hipengine.runtime.hy4_weights import RoutedDecode
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
@@ -17,6 +18,7 @@ _STRICT = "selected_gemv_f32_f32_out"
 _PREFILL = "grouped_fp16_wmma_prefill_f32"
 _GATE_UP = "grouped_fp16_wmma_swiglu_f32"
 _DECODE = "selected_dot4_decode_f32"
+_SHARED = "selected_dot4_shared_rows_f32"
 
 
 class Hy4FlashGenerator(Hy4GGUFGenerator):
@@ -38,7 +40,12 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
 
         weights._decode_dot4[INT4_G128.name] = RoutedDecode(
             resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_DECODE),
-            weights._libraries[INT4_G128.name], lambda k: k % 512 == 0)
+            weights._libraries[INT4_G128.name], lambda k: k % 512 == 0,
+            resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_SHARED))
+        weights._decode_rows = {
+            codec: resolve(backend=self.backend, layer="linear", quant=quant, variant=variant)
+            for codec, quant, variant in ((Q.Q8_0, "gguf_q8_0", "dense_panel_dot4_rows_decode_f32"),
+                                          (Q.BF16, "bf16", "dense_shared_rows_f32"))}
 
     # Draft with the checkpoint's own drafter; ``speculative_mtp_serving="off"`` turns it off.
     drafting = True

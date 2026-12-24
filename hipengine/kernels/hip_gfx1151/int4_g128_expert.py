@@ -63,3 +63,15 @@ def int4_g128_selected(x, ids, weights, out, rows, routes, experts, k, n, *, scr
     _call('hipengine_int4_g128_selected', (_P,) * 6 + (_I,) * 5 + (ctypes.c_float,),
           (x, ids, weights, up or 0, out, scratch or 0, rows, routes, experts, n, k, limit),
           stream, library, runtime)
+
+
+def int4_g128_selected_shared(x, ids, weights, out, rows, routes, experts, k, n, *, tokens, scratch, members, up=None,
+                              limit=0., stream=0, library=None, runtime=None):
+    """``int4_g128_selected`` with int8 activations for up to 8 tokens, reading each distinct expert once.
+
+    A call with ``up`` also fills ``members`` (36 bytes per route); the down
+    projection of the same routes must follow it.
+    """
+    _call('hipengine_int4_g128_selected_shared', (_P,) * 7 + (_I,) * 6 + (ctypes.c_float,),
+          (x, ids, weights, up or 0, out, scratch, members, tokens, rows, routes, experts, n, k, limit),
+          stream, library, runtime)

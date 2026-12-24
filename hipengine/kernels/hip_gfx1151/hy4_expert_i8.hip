@@ -599,6 +599,78 @@ extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* pane
   return hipGetLastError();
 }
 
+// hy4_decode_panel for R activation rows: each weight is read once for all of them.
+template <int R>
+__global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, const uint8_t* panels, float* out,
+                                      int nb, int split, const uint8_t* second, float* other, int n, int m) {
+  int index = blockIdx.x, width = n;
+  if (index >= split) {
+    index -= split;
+    panels = second;
+    out = other;
+    width = m;
+  }
+  __shared__ float partial[R][8][16];
+  const int wave = threadIdx.x / 32, col = threadIdx.x & 15, side = (threadIdx.x >> 4) & 1;
+  const uint8_t* panel = panels + (int64_t)index * nb * 544;
+  float sum[R] = {};
+  for (int b = wave; b < nb; b += 8) {
+    const i32x4 w = reinterpret_cast<const i32x4*>(panel + b * 512)[threadIdx.x & 31];
+    const float d = (float)reinterpret_cast<const _Float16*>(panel + nb * 512)[b * 16 + col];
+    i32x4 x[R];
+    float s[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const int at = r * 2 * nb + 2 * b + side;
+      x[r] = codes[at];
+      s[r] = scales[at];
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      int dot = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dot = __builtin_amdgcn_sudot4(true, w[j], true, x[r][j], dot, false);
+      sum[r] += s[r] * d * dot;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    sum[r] += __shfl_xor(sum[r], 16);
+    if (!side) partial[r][wave][col] = sum[r];
+  }
+  __syncthreads();
+  const int r = threadIdx.x / 16;
+  if (r < R) {
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[r][i][col];
+    out[(int64_t)r * width + index * 16 + col] = total;
+  }
+}
+
+extern "C" int hipengine_hy4_decode_panel_q8_rows(const float* x, const uint8_t* panels, int8_t* scratch, float* out,
+                                                  int rows, int n, int k, const uint8_t* second, float* other, int m,
+                                                  hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || rows < 2 || rows > 8 || n <= 0 || n % 16 || k <= 0 || k % 64 ||
+      k / 32 > 65535 || m < 0 || m % 16 || (m && (!second || !other)))
+    return hipErrorInvalidValue;
+  float* scales = reinterpret_cast<float*>(scratch + (int64_t)rows * k);
+  hy4_decode_stage<16><<<(rows * k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, rows * (k / 16));
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const i32x4* codes = reinterpret_cast<const i32x4*>(scratch);
+  switch (rows) {
+#define ROWS(R) \
+  case R: \
+    hy4_decode_panel_rows<R><<<n / 16 + m / 16, 256, 0, stream>>>(codes, scales, panels, out, k / 32, n / 16, second, \
+                                                                  other, n, m); \
+    break;
+    ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8)
+#undef ROWS
+  }
+  return hipGetLastError();
+}
+
 __global__ void hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int nb) {
   const int col = threadIdx.x & 15, half = threadIdx.x >> 4;
   const int panel = blockIdx.x, b = blockIdx.y;

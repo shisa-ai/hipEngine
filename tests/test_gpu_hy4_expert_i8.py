@@ -261,6 +261,42 @@ def test_hy4_decode_panel_q8(k):
             free(allocation, runtime=rt)
 
 
+@pytest.mark.parametrize('rows', range(2, 9))
+def test_hy4_decode_panel_rows_equal_single_rows(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_decode_panel_q8, hy4_decode_panel_q8_rows, hy4_pack_dense_panel,
+    )
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rng = np.random.default_rng(rows)
+    rt, allocations = get_hip_runtime(), []
+    try:
+        for n, m, k in ((48, 32, 192), (32, 0, 1536), (16, 48, 3072)):
+            x = rng.standard_normal((rows, k), dtype=np.float32)
+            x[0, :16], x[-1, 16:32] = 0, 1e3
+            raw = _q8_0_pack(rng.standard_normal((n + m, k), dtype=np.float32))
+            packed = _alloc(raw.shape, np.uint8, rt, allocations)
+            hy4_pack_dense_panel(_upload(raw, rt, allocations), packed, n + m, k, runtime=rt)
+            scratch = _alloc((rows, k // 16, 5), np.int32, rt, allocations)
+            xp = _upload(x, rt, allocations)
+            one = _alloc((rows, n + m), np.float32, rt, allocations)
+            for r in range(rows):
+                hy4_decode_panel_q8(xp + r * k * 4, packed, scratch, one + r * (n + m) * 4, n + m, k, runtime=rt)
+            left, right = (_upload(np.full(rows * w + 1, np.nan, np.float32), rt, allocations) for w in (n, m))
+            pair = (packed + raw.nbytes // (n + m) * n, right, m) if m else None
+            hy4_decode_panel_q8_rows(xp, packed, scratch, left, rows, n, k, pair=pair, runtime=rt)
+            want = _download(one, (rows, n + m), np.float32, rt)
+            for ptr, w, part in ((left, n, want[:, :n]), (right, m, want[:, n:])):
+                got = _download(ptr, (rows * w + 1,), np.float32, rt)
+                assert np.isnan(got[-1])
+                np.testing.assert_array_equal(got[:-1].reshape(rows, w), part)
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('live', [1, 7, 15, 16, 17, 31, 32, 33, 127, 128, 129, 512, 4096])
 def test_hy4_single_plane_q8(live):
     from hipengine.core.hip import get_hip_runtime

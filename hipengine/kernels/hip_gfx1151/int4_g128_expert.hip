@@ -239,6 +239,41 @@ __device__ __forceinline__ float column_dot4(const int4 *codes, const float *sca
   return sum * 0.0625f;
 }
 
+// The same column for M activation rows, so that its weights are read once.
+template <int M>
+__device__ __forceinline__ void column_shared(const int4 *codes, const float *scales, const int *rows, const uint2 *w,
+                                              const uint16_t *ws, int k, float *out) {
+  const int lane = threadIdx.x & 31;
+  float sum[M] = {};
+  for (int b = 0; b < k / 512; ++b) {
+    const int i = b * 32 + lane;
+    const uint2 p = w[i];
+    const uint32_t q[4] = {low_codes(p.x), high_codes(p.x), low_codes(p.y), high_codes(p.y)};
+    const float s = bf16_at(ws, i >> 3);
+    int4 x[M];
+    float xs[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      x[m] = codes[(int64_t)rows[m] * (k / 16) + i];
+      xs[m] = scales[(int64_t)rows[m] * (k / 32) + (i >> 1)];
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      int d = __builtin_amdgcn_sudot4(true, q[0], true, x[m].x, 0, false);
+      d = __builtin_amdgcn_sudot4(true, q[1], true, x[m].y, d, false);
+      d = __builtin_amdgcn_sudot4(true, q[2], true, x[m].z, d, false);
+      d = __builtin_amdgcn_sudot4(true, q[3], true, x[m].w, d, false);
+      sum[m] = fmaf(xs[m] * s, (float)d, sum[m]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum[m] += __shfl_down(sum[m], o, 32);
+    out[m] = sum[m] * 0.0625f;
+  }
+}
+
 // The same traversal with unquantized activations.
 __device__ __forceinline__ float column_f32(const float *x, const uint2 *w, const uint16_t *ws, int k) {
   const int lane = threadIdx.x & 31;
@@ -286,7 +321,93 @@ __global__ void selected_g128(const void *__restrict__ x, const float *__restric
   if constexpr (Fused) y = swiglu(y, column(up), limit);
   if (!(threadIdx.x & 31)) out[(int64_t)route * n + col] = y;
 }
+
+constexpr int kShare = 8;
+
+// members[r] = {count, route...} for the first route of each expert, else a zero count.
+__global__ void share_routes(const int64_t *__restrict__ ids, int *__restrict__ members, int routes) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= routes) return;
+  const int64_t id = ids[r];
+  int found[kShare], count = 0;
+  bool first = true;
+  for (int j = 0; j < routes; ++j) {
+    if (ids[j] != id) continue;
+    if (j < r) first = false;
+    if (count < kShare) found[count++] = j;
+  }
+  members[r * (kShare + 1)] = first ? count : 0;
+  for (int j = 0; j < kShare; ++j) members[r * (kShare + 1) + 1 + j] = j < count ? found[j] : -1;
+}
+
+template <bool Fused, int M>
+__device__ __forceinline__ void shared_columns(const int4 *codes, const float *scales, const int *routes,
+                                               const uint8_t *w, const uint8_t *up, float *out, int64_t code,
+                                               int64_t sc, int lanes, int n, int k, int col, float limit) {
+  int rows[M];
+  float g[M], u[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) rows[m] = routes[m] / lanes;
+  column_shared<M>(codes, scales, rows, reinterpret_cast<const uint2 *>(w + code),
+                   reinterpret_cast<const uint16_t *>(w + sc), k, g);
+  if constexpr (Fused)
+    column_shared<M>(codes, scales, rows, reinterpret_cast<const uint2 *>(up + code),
+                     reinterpret_cast<const uint16_t *>(up + sc), k, u);
+  if (threadIdx.x & 31) return;
+#pragma unroll
+  for (int m = 0; m < M; ++m) out[(int64_t)routes[m] * n + col] = Fused ? swiglu(g[m], u[m], limit) : g[m];
+}
+
+template <bool Fused>
+__global__ void selected_shared_g128(const int4 *__restrict__ codes, const float *__restrict__ scales,
+                                     const int64_t *__restrict__ ids, const int *__restrict__ members,
+                                     const uint8_t *__restrict__ w, const uint8_t *__restrict__ up,
+                                     float *__restrict__ out, int lanes, int experts, int n, int k, float limit) {
+  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  const int *list = members + route * (kShare + 1);
+  const int64_t expert = ids[route];
+  if (col >= n || !list[0] || expert < 0 || expert >= experts) return;
+  const int64_t base = expert * expert_size(n, k);
+  const int64_t code = base + (int64_t)col * (k / 2), sc = base + (int64_t)n * (k / 2) + (int64_t)col * (k / 128) * 2;
+  switch (list[0]) {
+#define SHARED(M) \
+  case M: return shared_columns<Fused, M>(codes, scales, list + 1, w, up, out, code, sc, lanes, n, k, col, limit);
+    SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(5) SHARED(6) SHARED(7) SHARED(8)
+#undef SHARED
+  }
+}
 }  // namespace
+
+// Routes of one call that name the same expert share its weight reads. Scratch
+// holds k * 9 / 8 bytes per row; members holds 36 bytes per route.
+extern "C" int hipengine_int4_g128_selected_shared(const float *x, const int64_t *ids, const uint8_t *w,
+                                                   const uint8_t *up, float *out, int8_t *scratch, int *members,
+                                                   int tokens, int rows, int routes, int experts, int n, int k,
+                                                   float limit, hipStream_t stream) {
+  // Experts are distinct within a token, so no list exceeds the token count.
+  if (!x || !ids || !w || !out || !scratch || !members || tokens <= 0 || tokens > kShare || rows <= 0 ||
+      routes <= 0 || routes > 65535 || routes % rows || routes % tokens || experts <= 0 || n <= 0 || k <= 0 || k % 512)
+    return hipErrorInvalidValue;
+  float *scales = reinterpret_cast<float *>(scratch + (int64_t)rows * k);
+  const int64_t blocks = (int64_t)rows * (k / 32);
+  hipLaunchKernelGGL(stage_dot4, dim3((unsigned)((blocks + 3) / 4)), dim3(128), 0, stream, x, scratch, scales, blocks);
+  hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return (int)status;
+  if (up) {  // The down projection of the same routes reuses the lists.
+    hipLaunchKernelGGL(share_routes, dim3((routes + 63) / 64), dim3(64), 0, stream, ids, members, routes);
+    status = hipGetLastError();
+    if (status != hipSuccess) return (int)status;
+  }
+  const dim3 grid((n - 1) / 4 + 1, routes);
+  const int4 *codes = reinterpret_cast<const int4 *>(scratch);
+  if (up)
+    hipLaunchKernelGGL((selected_shared_g128<true>), grid, dim3(128), 0, stream, codes, scales, ids, members, w, up, out,
+                       routes / rows, experts, n, k, limit);
+  else
+    hipLaunchKernelGGL((selected_shared_g128<false>), grid, dim3(128), 0, stream, codes, scales, ids, members, w, up,
+                       out, routes / rows, experts, n, k, limit);
+  return (int)hipGetLastError();
+}
 
 extern "C" int hipengine_int4_g128_stage(const float *x, const int *map, const int *mask, _Float16 *parts, float *scale,
                                          int rows, int k, hipStream_t stream) {

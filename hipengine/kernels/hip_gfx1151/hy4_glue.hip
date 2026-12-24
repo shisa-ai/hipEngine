@@ -657,6 +657,51 @@ extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float*
   if (i < count) out[i] = a[i] + b[i];
 }
 
+// out[r, c] = sum_i w[c, i] * x[r, i] for a BF16 matrix and R rows that share every
+// weight read. One wave serves eight outputs, 256 inputs at a time.
+template <int R>
+__global__ void hy4_bf16_rows(const float4* __restrict__ x, const uint4* __restrict__ w, float* __restrict__ out,
+                              int n, int k) {
+  const int lane = threadIdx.x & 31, col = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+  if (col >= n) return;
+  float sum[8][R] = {};
+  for (int b = 0; b < k / 256; ++b) {
+    const int at = b * 32 + lane;
+    float4 lo[R], hi[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      lo[r] = x[r * (k / 4) + 2 * at];
+      hi[r] = x[r * (k / 4) + 2 * at + 1];
+    }
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const uint4 v = w[(int64_t)(col + c) * (k / 8) + at];
+      const auto even = [](unsigned u) { return __uint_as_float(u << 16); };
+      const auto odd = [](unsigned u) { return __uint_as_float(u & 0xFFFF0000u); };
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        float s = sum[c][r];
+        s = fmaf(even(v.x), lo[r].x, s);
+        s = fmaf(odd(v.x), lo[r].y, s);
+        s = fmaf(even(v.y), lo[r].z, s);
+        s = fmaf(odd(v.y), lo[r].w, s);
+        s = fmaf(even(v.z), hi[r].x, s);
+        s = fmaf(odd(v.z), hi[r].y, s);
+        s = fmaf(even(v.w), hi[r].z, s);
+        sum[c][r] = fmaf(odd(v.w), hi[r].w, s);
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float total = warp_sum(sum[c][r]);
+      if (!lane) out[(int64_t)r * n + col + c] = total;
+    }
+  }
+}
+
 // x += w * y elementwise.
 extern "C" __global__ void hy4_muladd_f32(float* __restrict__ x, const float* __restrict__ w,
                                           const float* __restrict__ y, int64_t count) {
@@ -837,6 +882,21 @@ extern "C" int hipengine_hy4_embed_q8_0_f32(const unsigned char* table, const in
                                             int hc, int hidden, hipStream_t stream) {
   if (count <= 0 || hc <= 0 || hidden <= 0 || hidden % 32) return static_cast<int>(hipErrorInvalidValue);
   HY4_LAUNCH_1D(hy4_embed_q8_0_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
+}
+
+extern "C" int hipengine_hy4_bf16_rows_f32(const float* x, const uint16_t* w, float* out, int rows, int n, int k,
+                                           hipStream_t stream) {
+  if (!x || !w || !out || rows < 1 || rows > 8 || n <= 0 || n % 8 || k <= 0 || k % 256)
+    return static_cast<int>(hipErrorInvalidValue);
+  const float4* in = reinterpret_cast<const float4*>(x);
+  const uint4* weights = reinterpret_cast<const uint4*>(w);
+  switch (rows) {
+#define HY4_ROWS(R) \
+  case R: hy4_bf16_rows<R><<<(n + 31) / 32, 128, 0, stream>>>(in, weights, out, n, k); break;
+    HY4_ROWS(1) HY4_ROWS(2) HY4_ROWS(3) HY4_ROWS(4) HY4_ROWS(5) HY4_ROWS(6) HY4_ROWS(7) HY4_ROWS(8)
+#undef HY4_ROWS
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_hy4_muladd_f32(float* x, const float* w, const float* y, int64_t count, hipStream_t stream) {

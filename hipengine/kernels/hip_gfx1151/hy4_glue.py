@@ -204,6 +204,11 @@ def hy4_add(a, b, out, count, *, stream=0, library=None, runtime=None):
     _launch(_fn(library, 'hipengine_hy4_add_f32', (_V, _V, _V, _I64)), (a, b, out, count), runtime)
 
 
+def hy4_bf16_rows(x, w, out, rows, k, n, *, stream=0, library=None, runtime=None):
+    """out[r] = w @ x[r] for a BF16 matrix [n, k] and up to 8 rows that share every weight read."""
+    _launch(_fn(library, 'hipengine_hy4_bf16_rows_f32', (_V, _V, _V, _I, _I, _I)), (x, w, out, rows, n, k), runtime)
+
+
 def hy4_muladd(x, w, y, count, *, stream=0, library=None, runtime=None):
     """x += w * y."""
     _launch(_fn(library, 'hipengine_hy4_muladd_f32', (_V, _V, _V, _I64)), (x, w, y, count), runtime)

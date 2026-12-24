@@ -67,8 +67,8 @@ def checkpoint(path, cfg=None, drop=()):
     def put(name, array, dtype):
         blobs[name] = dtype, array.shape, array.tobytes()
 
-    def half(name, *shape):
-        value = bf16(rng.standard_normal(shape))
+    def half(name, *shape, gain=1.):
+        value = bf16(gain * rng.standard_normal(shape))
         truth[name] = (value.astype("<u4") << 16).view("<f4")
         put(name, value, "BF16")
 
@@ -108,7 +108,8 @@ def checkpoint(path, cfg=None, drop=()):
     def attention(a, heads, linear):
         linear(a + "linear_gate.weight", heads * 64, HIDDEN)
         linear(a + "o_proj.weight", HIDDEN, heads * 64)
-        linear(a + "q_b_proj.weight", heads * (NOPE + ROPE), 64)
+        # Small queries keep the attention soft; saturated random scores magnify rounding.
+        linear(a + "q_b_proj.weight", heads * (NOPE + ROPE), 64, gain=.02)
         half(a + "q_a_proj.weight", 64, HIDDEN)
         half(a + "q_a_layernorm.weight", 64)
         half(a + "kv_a_proj_with_mqa.weight", RANK + ROPE, HIDDEN)
@@ -178,8 +179,7 @@ def checkpoint(path, cfg=None, drop=()):
         p = f"{r}{i}."
         for norm in ("input_layernorm", "post_attention_layernorm", "self_attn.post_proj_norm"):
             half(p + norm + ".weight", HIDDEN)
-        # Small queries keep the attention soft; saturated random scores magnify rounding.
-        attention(p + "self_attn.", 2, lambda name, n, k: fp8(name, n, k, .02 if "q_b" in name else 1.))
+        attention(p + "self_attn.", 2, fp8)
         fp8(p + "mlp.gate_proj.weight", 256, HIDDEN)
         fp8(p + "mlp.up_proj.weight", 256, HIDDEN)
         fp8(p + "mlp.down_proj.weight", HIDDEN, 256)

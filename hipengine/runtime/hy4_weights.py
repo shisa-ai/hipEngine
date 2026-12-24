@@ -118,6 +118,7 @@ class RoutedDecode(NamedTuple):
     launch: Callable
     library: object
     supports: Callable[[int], bool]
+    shared: Callable | None = None  # Up to 8 tokens, reading each distinct expert once.
 
 
 class Hy4Weights:
@@ -138,6 +139,7 @@ class Hy4Weights:
         # Bound by the production and fast profiles, keyed by expert codec.
         self._decode_dot4: dict[object, RoutedDecode] = {}
         self._g128_gemm = self._g128_gate_up = None
+        self._decode_rows: dict[object, Callable] = {}  # Dense projections of 2 to 8 rows, by codec.
         self._closed = False
         affinity = getattr(os, 'sched_getaffinity', None)
         self._threaded_router = (len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)) >= 4

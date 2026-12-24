@@ -77,6 +77,7 @@ class Hy4DflySession(Hy4DeviceSession):
             d_conf=d.queries, d_conf_w=d.queries * (c.hidden + d.rank),
         )
         byte_counts["d_tokens"] = (d.queries + 1) * 4
+        byte_counts["members"] = w * c.top_k * 36
 
     # ------------------------------------------------------- target state
 
