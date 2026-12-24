@@ -227,3 +227,44 @@ def test_packed_verifier_preserves_resident_initial_state_owner():
         assert eval(compile(ast.Expression(assignment.value), "<state-owner>", "eval"), {
             "linear_state_owner": resident, "packed_state": packed, "direct_linear_state": direct,
         }) is expected
+
+
+def _planning_adapter(prepare, *, error=None):
+    adapter = Qwen35GGUFMTP2Adapter.__new__(Qwen35GGUFMTP2Adapter)
+    row = SimpleNamespace(
+        request_id=7, native_sampler=True, sampling_state=RowSamplingState(seed=5),
+        sampling_request=SamplingParams(temperature=0.7))
+    adapter.owner = SimpleNamespace(capacity=4, _row=lambda request_id: row)
+    adapter._sampling_mode_by_request = {7: "sampled"}
+    adapter._intents = {7: 3}
+    adapter._states = {7: SimpleNamespace(device_chain_prepare_error=error)}
+    return adapter, SimpleNamespace(prepare_native_spec_target_graph=prepare)
+
+
+@pytest.mark.parametrize(
+    ("drafts", "error", "captures"), [(3, None, True), (2, None, False), (3, "failed", False)])
+def test_a_sampled_row_captures_its_closed_graph_again(drafts, error, captures):
+    """Another request's prefill closed it. Only the row's usual depth repays a capture."""
+
+    asked = []
+
+    def prepare(tokens, *, sampled_accept, **kwargs):
+        asked.append((len(tokens) - 1, sampled_accept))
+        return True
+
+    adapter, target = _planning_adapter(prepare, error=error)
+    plan = adapter._device_sampled_accept_plan(7, target, drafts)
+    assert (plan is not None, asked) == ((True, [(3, True)]) if captures else (False, []))
+
+
+def test_a_failed_capture_is_not_repeated_every_cycle():
+    asked = []
+
+    def prepare(tokens, **kwargs):
+        asked.append(len(tokens))
+        raise RuntimeError("no room")
+
+    adapter, target = _planning_adapter(prepare)
+    assert adapter._device_sampled_accept_plan(7, target, 3) is None
+    assert adapter._device_sampled_accept_plan(7, target, 3) is None
+    assert asked == [4]

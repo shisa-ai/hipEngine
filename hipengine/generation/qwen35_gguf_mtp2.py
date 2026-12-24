@@ -2095,31 +2095,13 @@ class Qwen35GGUFMTP2Adapter:
             ) is None
         ):
             # Warm the sampled accept variant independently of the row's
-            # verifier. This hook is the only capture site and it runs at
-            # prefill, while the verifier is created on the row's first
-            # admitted cycle; the verify path never captures with an
-            # in-flight proposal, so without this a sampled row keeps the
-            # host accept (one full-vocabulary logits row per verified
-            # prefix) for its whole life and every cycle declines the
-            # device plan for a missing graph.
-            warm_target = getattr(
-                target,
-                "prepare_native_spec_target_graph",
-                None,
-            )
-            if callable(warm_target):
-                try:
-                    warm_target(
-                        (int(token_id), *((0,) * budget)),
-                        request_id=rid,
-                        sampled_accept=True,
-                        capture_prefill_gdn=True,
-                    )
-                except Exception as exc:
-                    if state is not None:
-                        state.device_chain_prepare_error = (
-                            f"sampled-warmup {type(exc).__name__}:{exc}"
-                        )
+            # verifier. This hook runs at prefill, while the verifier is
+            # created on the row's first admitted cycle; the verify path never
+            # captures with an in-flight proposal, so without a graph a
+            # sampled row uses the host accept (one full-vocabulary logits row
+            # per verified prefix). The plan captures again what other work
+            # closes later.
+            self._capture_sampled_target_graph(rid, target, budget)
 
         if int(getattr(self.owner, "capacity", 1)) == 1:
             if (
@@ -2316,6 +2298,25 @@ class Qwen35GGUFMTP2Adapter:
             and getattr(self.generator, "native_sampler_algorithm", "sorted") == "sorted"
         )
 
+    def _capture_sampled_target_graph(self, request_id: int, target: Any, budget: int) -> bool:
+        """Capture the sampled accept graph while no proposal is in flight."""
+
+        prepare = getattr(target, "prepare_native_spec_target_graph", None)
+        if not callable(prepare):
+            return False
+        try:
+            return bool(prepare(
+                (0,) * (int(budget) + 1),
+                request_id=int(request_id),
+                sampled_accept=True,
+                capture_prefill_gdn=True,
+            ))
+        except Exception as exc:
+            state = self._states.get(int(request_id))
+            if state is not None:
+                state.device_chain_prepare_error = f"sampled-warmup {type(exc).__name__}:{exc}"
+            return False
+
     def _device_sampled_accept_plan(
         self,
         request_id: int,
@@ -2394,8 +2395,18 @@ class Qwen35GGUFMTP2Adapter:
             _decline("temperature is zero")
             return None
         budget = int(candidate_budget)
-        if native_target_graph_alias(target, budget, device_accept=True, sampled=True) is None:
-            request_state = self._states.get(int(request_id))
+        request_state = self._states.get(int(request_id))
+        captured = native_target_graph_alias(
+            target, budget, device_accept=True, sampled=True) is not None
+        if (
+            not captured
+            and budget == self._intents.get(int(request_id))
+            and getattr(request_state, "device_chain_prepare_error", None) is None
+        ):
+            # Another request's prefill closes every graph in the session. The
+            # shallower last cycles of a request do not repay a capture.
+            captured = self._capture_sampled_target_graph(int(request_id), target, budget)
+        if not captured:
             warmup_error = getattr(request_state, "device_chain_prepare_error", None)
             _decline(
                 f"eager native sampler for uncaptured depth {budget}"
