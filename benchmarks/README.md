@@ -96,6 +96,10 @@ TernaryNet's own llama.cpp fork (`ce0c72e`, HIP) ran `llama-bench` on the same
 machine at 208.1 tok/s for 512 tokens, 229.3 for 4,096 and 14.0 for decode. Its
 prompts are random tokens, ours are repeated text.
 
+NemoChonk Nano was measured again at the same commit, because both models share
+code that changed: 1,428.8 tok/s prefill and 44.7 decode on the release workload (was 1,428.4 and
+44.7), and 2,437.2 at 4,096 tokens (was 2,441.1).
+
 ##  Hy4.1 Flash INT4 — Radeon 8060S
 
 [Release workload](results/2026-12-24-gfx1151-hy41-release/rates.json) · [Drafted](results/2026-12-24-gfx1151-hy41-mtp/rates.json) · [Prompt lengths](results/2026-12-24-gfx1151-hy41-prefill-lengths.json) · [Chat and long prompts](results/2026-12-24-gfx1151-hy41-flash.json) · [Quality checks](results/2026-12-24-gfx1151-hy41-flash-quality.json) · [Model card](../docs/model-cards/MODEL-HY4.1-FLASH.md)
