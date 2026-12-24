@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-MODEL = Path(os.environ.get("HIPENGINE_PREFIX_MODEL", "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf"))
+MODEL = Path(os.environ.get("HIPENGINE_INT8_MTP_MODEL", "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf"))
 
 
 def _hip_available() -> bool:
