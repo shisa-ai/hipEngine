@@ -4,19 +4,20 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**24 December 2026.** E is complete, F is next. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E was reopened by review and its [work order](#what-the-review-of-e-found) is done, awaiting the reviewer. F is next. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
 | Campaign | Start when | First change | Done when |
 | --- | --- | --- | --- |
-| **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers |
-| **F. Decode grouping** | The packed-slot profile below has run | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
+| **E. Provider controls** | [Done, in review](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
+| **F. Decode grouping** | Now. Only its performance step waits for the packed-slot profile | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
 | **G. Speculative recovery** | F's trace shows recovery is the next cost, or a recovery defect appears | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | F's trace shows slot hand-over is the next cost | Two named operations replace 15 direct checks of deferred state | A new execution path cannot forget to collect deferred writes |
+| **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | Now, beside F | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
 
-I (generator composition) is not scheduled. It has no evidence of its own yet; J decides whether it becomes a campaign. Take G or H after F, not both at once.
+I is an investigation, not a planned rewrite. Take G or H after F, not both at once.
 
 Rules for all of them:
 
@@ -63,14 +64,35 @@ Steps:
 Requests that behave differently:
 
 - An explicit draft-model request with `top_p`, `top_k` or `min_p` at temperature 0 runs on every provider. Those that do not sample used to answer 400. The filters cannot change the best token.
-- The server accepts `ignore_eos` and `eos_token_id` for EAGLE-4 and DSpine, and the controls Gemma 4 and Inkling apply.
+- The server accepts `ignore_eos` and `eos_token_id` for EAGLE-4 and DSpine, and the controls Gemma 4 applies. This list first included Inkling, wrongly: its generator did not publish them until `1f4291b16`.
 - Muse DFlash refuses the ten controls above.
 
 Through `hipengine serve` on the baseline host, eight request types (greedy, filtered, sampled, penalties, logprobs, stop, tool call, thinking cap), with and without speculation, on DFlash2 and MTP, gave the same 32 answers as `0180b8f31`. Speed did not change: whichever server ran second was up to 6% slower, in either order. On DSpine, requests with filters at temperature 0 or with `ignore_eos` were refused before and now give plain decoding's text; sampling and `logit_bias` are still refused. EAGLE-4, Muse, Gemma 4, Inkling and Laguna were checked on CPU only, because their weights are not on this host.
 
-**Open question for the lead.** The same seed gives different text on DFlash2 and on plain decoding. Plain decoding samples on the GPU with its own random stream; DFlash2 samples on the host. Both follow the target's distribution, and [SAMPLING.md](../../reference/SAMPLING.md) does not require the streams to match. But DFlash2 takes requests automatically when it is idle, so a seeded request can change with server load. MTP and plain decoding agreed in the same run.
+The same seed gives different text on DFlash2 and on plain decoding; that question moved to [G](#g-one-recovery-decision-after-a-failed-cycle).
 
-Out of scope: merging the capability types, draft-depth reservation (fixed in `72467c484`), request size limits (`b1f6920ee`), and retiring whole-request compatibility (R0188) or prompt replay (R0190).
+Out of scope: retiring whole-request compatibility (R0188) or prompt replay (R0190).
+
+#### What the review of E found
+
+The review kept the implementation and asked for proof that each declaration is true. Several were not.
+
+| Finding | Commit | Result |
+| --- | --- | --- |
+| Session reuse | `35f50987e` | Gemma 4, Laguna, Muse, EAGLE-4 and DSpine declared a resident session none of their draft routes keeps. They no longer do. |
+| Named sessions | `2e2c19181` | A chat with a session name got 400 on targets that cannot keep a session. It now runs and rebuilds its history. |
+| Seeds | `fb671f24e` | `seed` and `row_seeds` are controls. A provider that does not declare them refuses them. |
+| Inkling | `1f4291b16` | It applied its controls but did not publish them, so the server refused them. |
+| Muse end tokens | `fb0f71ba8` | Both routes always stopped on the tokenizer's end tokens, so `ignore_eos` did nothing and `eos_token_id` only added a stop. The draft route declared both. |
+| Request sizes | `1290ba857` | EAGLE-4 and DSpine did not publish theirs, so an impossible size failed during generation instead of at admission. |
+| MTP divergence test | `2554e57a9` | It stopped checking at the first differing token. It now scores every decision, requires a repeat to be identical and compares the final state. |
+| Unread declarations | `df5e7c809` | `SpeculativeProviderCapabilities` described reservations nobody made. Removed. |
+
+A contract test runs all ten providers against every control: a declared control must change the result as plain decoding does, and any other must be refused by name, directly and over HTTP. [Where each fact lives](../../reference/SPECDEC2.md#where-each-fact-lives) records the remaining capability types, reservations and execution paths.
+
+Checked on real weights: Qwen3.8-27B MTP, and DSpine's size limits through `hipengine serve`. The Muse, Inkling, Laguna, EAGLE-4 and Gemma 4 changes are checked on CPU only.
+
+Plain decoding on Qwen GGUF and Gemma 4 still accepts `resident_session_key` in a direct call and ignores it. The server does not send it there.
 
 #### E baseline
 
@@ -86,13 +108,15 @@ The bounds separate healthy from broken. Verified Conv and recurrent states diff
 
 ### F. One owner for which rows run together
 
-First, profile the packed slots. The result decides the design, so F does not start without it. On Qwen3.8-27B, two groups of two took 14.2 s where one group of four took 9.9 s ([what it costs](#what-it-costs)). That gap has not been attributed. Run one group of four, two alternating pairs and the same pairs in series with matched requests. Record state imports and writebacks, graph captures and replays, queue wait, time to first token, inter-token latency, throughput and peak memory.
+F has two parts. The ownership part needs no measurement: which rows form a group, who admits them, and what happens when one is refused, cancelled or arrives late. Steps 1 and 2 do that and keep today's groups.
 
-| If the profile shows | F's design |
+The performance part (step 3) needs a profile of the packed slots before a design is chosen. On Qwen3.8-27B, two groups of two took 14.2 s where one group of four took 9.9 s ([what it costs](#what-it-costs)). That gap has not been attributed. Run one group of four, two alternating pairs and the same pairs in series with matched requests. Record state imports and writebacks, graph captures and replays, queue wait, time to first token, inter-token latency, throughput and peak memory.
+
+| If the profile shows | Step 3 |
 | --- | --- |
 | Copies and recapture dominate, and rows are compatible | Groups may mix plain and speculative rows |
 | Copies and recapture dominate, and rows are not compatible | Groups are assigned to a workspace; a second one is charged against context capacity |
-| Lost batching or waiting dominates | Extract the planning function only |
+| Lost batching or waiting dominates | Nothing more; keep the function from step 2 |
 
 One tick can be split in four places in `generation/engine_loop.py`, each after its own capability query:
 
@@ -106,8 +130,8 @@ One tick can be split in four places in `generation/engine_loop.py`, each after 
 Steps:
 
 1. Record today's groups for each split point in a table test: widths below, at and above the limit, a plain peer, a refused row, a late arrival and a cancellation.
-2. Extract one function that returns ordered groups with a reason per row. It must reproduce the table.
-3. Apply the design the profile chose, with its own before-and-after measurement.
+2. Extract one function that returns ordered groups with a reason per row. It must reproduce the table. Each row is admitted, run and published once, whichever group it lands in. F can stop here.
+3. Run the profile, then apply the design it chose, with its own before-and-after measurement.
 
 The scheduler still owns ready rows and slot identity; the runner still confirms resources. Do not add a second scheduler. Everything after a group starts executing belongs to G. Reject any gain that comes from starvation, less work or a silent fallback.
 
@@ -119,11 +143,29 @@ Tests to start from: `test_integration_generation_batch_scheduler.py`, `test_uni
 
 Steps: write a table test over failure point × adapter; move the decision, the recorded reason and row retirement to the shared module; leave undo mechanics in the adapters. Fail before submission, after a write, during undo and after partial publication. Check a surviving peer, the next random draw, the next token and service health. Tests: `test_unit_uncertain_target_commit.py`, `test_unit_mtp_sampled_concurrency.py`.
 
+**Design question: what does a seed promise when the server picks the route?**
+
+| Property | Today |
+| --- | --- |
+| Every route samples the target's distribution | Required |
+| The same seed on the same route repeats the text | Required |
+| The same seed on another route repeats the text | Not promised by [SAMPLING.md](../../reference/SAMPLING.md). MTP agrees with plain decoding; DFlash2 does not, because plain decoding draws on the GPU and DFlash2 on the host |
+
+DFlash2 takes requests automatically when it is idle, so server load can change a seeded answer. The reviewer prefers one rule for the random draw at each position, shared by every route the server may swap between. Turning off speculation for seeded requests, or forcing them to sample on the host, would give up speed instead. First list which routes the server swaps and which generator and draw order each uses.
+
 ### H. Two operations on the packed slots
 
 `8221e5ce7` made `PackedSlots` the only record of what the slots hold. Callers must still remember to ask it. In `runtime/qwen35_gguf_runner.py`, 15 checks read `_packed_slots.deferred` directly before working. Six flush or fail, which `_flush_packed_decode_before` already does. Nine refuse to continue.
 
 Steps: replace them with two operations, "take over the slots" and "require my own rows"; make the slot buffers reachable only through them; then follow one retained prefix through restore, copy-on-write, slot reuse and graph invalidation. Do not add an unconditional synchronization. Check addresses, writable ranges and frees, not just output. Compare PARO before sharing anything beyond the rule.
+
+Give the verifier's logits buffer the same treatment. E made a stale read fail (`runtime/verify_logits.py`), but each of four writers must remember to call `invalidate_verify_logits`: buffer growth, the packed LM head, the native cycle and packed graph replay. Two teardown paths do not call it and are safe only because they also drop the pointer. Make one owner hand out the buffer for writing and retire old views as it does. Test a view held across buffer replacement, a graph replay and session teardown.
+
+### I. Which generation steps the model families repeat
+
+Trace the same seeded request through direct, streaming and resident generation in `generation/qwen35_gguf.py`, then in Gemma 4 or NemoChonk. Mark where construction, capacity, session acquisition, preparation, execution and result assembly are decided more than once. Include a failure during preparation and one after generation.
+
+E already found three cases. Muse decided its end tokens separately on each route. Inkling's generator did not pass on what its provider declared. The request sizes existed for DFlash2 but not for the two providers that share its base class. Look for a common cause before proposing a structure. A new family must not have to implement Qwen's recurrent state, draft alignment or numerical schedules to reuse lifecycle handling.
 
 ### J. Survey the shared-state classes
 
@@ -268,7 +310,7 @@ Trace submission through `generation/engine_service.py`, `generation/engine_loop
 
 **Outcome.** No restructuring, but real lifecycle gaps. Image generation drove the whole model between the steps of resident text; it now waits for an idle engine (`d97993d0f`). That fix had two defects of its own, found in review and fixed in `0f4ed6ba5`: waiting work escaped `command_queue_size`, and an image ran after its caller had timed out. A command is now claimed once, by the driver that starts it or the caller that leaves. A second review found that a command moving to the held list briefly gave up its place in the queue; it now keeps one reservation until it runs or is dropped.
 
-Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. F starts with that profile.
+Two decode groups still take turns on one set of slots and copy state at every switch. [What it costs](#what-it-costs) is measured. F's performance step starts with a profile of it.
 
 ## Starting and closing a campaign
 

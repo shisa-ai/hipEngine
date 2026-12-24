@@ -242,6 +242,42 @@ Rules:
   request check, its published capabilities and server admission all read that
   declaration. A control it does not declare is refused by name, never ignored.
 
+#### Where each fact lives
+
+Several types describe a provider. Each fact has one source; the others carry it.
+
+| Fact | Source | How it reaches the decision |
+| --- | --- | --- |
+| Request controls | The provider's `controls` | `require()` on a direct call; `capabilities()` → the generator's `speculative_capabilities()` → server admission and report |
+| Prompt, context and draft workspace sizes | `FeatureDraftTextProvider._request_limits()`; elsewhere the target's own context check | Published as `request_limits`; the server refuses or reroutes. `_request_context()` enforces the same size when it allocates |
+| Draft depth | The registry default or the user's setting, held as `candidate_budget` | `SpeculativeCapability.max_candidates_per_request` → `SpecRequestPlan.candidate_counts`, with `max_candidate_counts` for a depth chosen during the cycle |
+| Sampling modes of a model's own MTP | The model plugin admits the route; the adapter's `SpeculativeCapability.supported_sampling_modes` admits each cycle | The planner gives `K=0` with a reason when the two differ, so the row decodes as usual |
+| Memory for one cycle | The staged adapter's `component_claims(plan)` | The loop composes and reserves the claims; `require_claims_cover` rejects a deeper draft than was reserved |
+| BF16 KV and one prompt per request on the draft-model route | `_speculative_provider_blockers` in the server | Not declared by providers. Move it into the declaration when a provider supports anything else |
+
+`verify_chain` lists, `transaction_mode`, `exactness_mode` and `resource_ownership`
+in a provider's `capabilities()` are descriptions for readers. No decision may
+depend on them.
+
+How each registered provider runs, and what bounds its memory:
+
+| Provider | Runs through | Rows together | Memory |
+| --- | --- | --- | --- |
+| DFlash2, EAGLE-4, DSpine (Qwen3.5/3.8) | One bounded child per request, `FeatureDraftChild` | 1 | Context for prompt, reply and draft workspace, allocated on the child's first step |
+| Laguna DFlash | One bounded child per request | 1 | Private target and draft sessions per child |
+| Muse DFlash, Muse packed | A direct call under the target's lock | 1 | One target session and one drafter at the configured context |
+| Inkling DSpark | A direct call; no streaming | 1 | One target and one draft session per row, sized for the request |
+| Gemma 4 MTP | `gemma4_resident.py`, packed verify | Up to 4 | Runners allocated by `prepare()` |
+| Qwen4Exp MTP | `qwen4_exp_serving_mtp.py`; the shared batch when `qwen4_exp_serving_mixed.py` accepts the rows | 1, or the shared width | A pool of draft owners taken at admission |
+| Qwen4 DFlash2 | `qwen4_exp_serving_mtp.py` only; its taps are private to a request | 1 | The same pool |
+
+The Qwen3.5 dense, mixture-of-experts and PARO MTP heads belong to the target, not
+to this registry. They run through the staged adapters and reserve claims per cycle.
+
+`tests/test_unit_speculative_contract.py` runs all ten providers against every
+control on a CPU target, and `tests/test_integration_server_speculative_contract.py`
+repeats it over HTTP. A new provider needs a case there.
+
 ### 4.4 AR as K=0
 
 `K=0` is an ordinary target plan, not an error or out-of-band fallback. It is
