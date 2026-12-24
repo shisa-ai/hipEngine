@@ -29,7 +29,7 @@ from hipengine.runtime.nemochonk_device import NemochonkDeviceError, NemochonkDe
 # Largest prompt batch; longer prompts run in several.
 _MAX_BATCH = 4096
 # Up to this many tokens, routed experts run one product per route instead of being sorted by expert.
-_ROUTED_TOKENS = 16
+_ROUTED_TOKENS = 32
 # Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
 _BF16_ROWS = 1024
 _TILE_ROWS = 128
