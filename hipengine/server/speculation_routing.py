@@ -44,8 +44,9 @@ from hipengine.generation import (
     supports_speculative_mtp_sampling,
     thinking_budget_active,
 )
+from hipengine.generation.speculative_controls import SESSION_CONTROL
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused
-from hipengine.server.config import ServerConfig
+from hipengine.server.config import ServerConfig, _model_chat_protocol_target
 from hipengine.server.engine_probes import (
     _engine_speculative_capabilities,
     _engine_supports_default_mtp,
@@ -833,6 +834,29 @@ class _MTPCircuitBreaker:
 
     def attach(self, engine: Any) -> None:
         setattr(engine, "mtp_circuit_breaker_state", self.snapshot())
+
+
+def _session_key_for_route(
+    engine: Any | None, intent: SpeculationIntent, session_key: str | None,
+) -> str | None:
+    """Return ``session_key`` when the requested route keeps KV under it.
+
+    The app stores every named session's transcript, so the key only saves
+    prefill. The target says whether it keeps that KV, and a draft provider the
+    request names must say so too. An automatic provider is still offered the
+    key: it steps aside when drafting would lose the earlier turns' KV.
+    """
+
+    if session_key is None:
+        return None
+    target = _model_chat_protocol_target(engine, initialize=True)
+    if not getattr(target, "supports_resident_session_kv", False):
+        return None
+    if (intent.provider or intent.explicit_mtp) and SESSION_CONTROL not in _provider_control_support(
+        _engine_speculative_capabilities(engine), generic=bool(intent.provider),
+    ).fields:
+        return None
+    return session_key
 
 
 def _provider_speculative_sampling_blockers(

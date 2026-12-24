@@ -89,6 +89,7 @@ from hipengine.server.speculation_routing import (
     _generation_route_for_request,
     _prepared_stream_dispatch,
     _resolve_realized_generation_route,
+    _session_key_for_route,
 )
 from hipengine.server.thinking import _ThinkingControl, _request_thinking_control
 from hipengine.server.usage import _usage
@@ -418,7 +419,7 @@ class GenerationService:
             deadline_at=control.deadline_at,
             cancellation_token=control.cancellation_token,
             prepared_thinking=chat.thinking,
-            resident_session_key=chat.resident_session_key,
+            resident_session_key=_session_key_for_route(engine, intent, chat.resident_session_key),
         )
         if _request_n(request) > 1:
             sampling = replace(
