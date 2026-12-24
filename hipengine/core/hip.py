@@ -10,6 +10,7 @@ import ctypes
 from dataclasses import dataclass, field
 from typing import Final
 
+from hipengine.core.gpu_stall import StallGuard
 from hipengine.core.runtime import MemcpyKind
 
 HIP_SUCCESS: Final[int] = 0
@@ -103,6 +104,8 @@ class HipRuntime:
     """Loaded HIP runtime library with typed entry points."""
 
     library: ctypes.CDLL
+    # Wraps every call that blocks on the GPU; see hipengine/core/gpu_stall.py.
+    stall_guard: StallGuard = field(default_factory=StallGuard, repr=False, compare=False)
     _zero_free_devices: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
@@ -119,7 +122,9 @@ class HipRuntime:
         return 0 if ptr.value is None else int(ptr.value)
 
     def free(self, ptr: int) -> None:
-        self.check(self.library.hipFree(ctypes.c_void_p(ptr)))
+        with self.stall_guard:  # hipFree waits for work that uses the allocation
+            result = self.library.hipFree(ctypes.c_void_p(ptr))
+        self.check(result)
 
     def host_malloc(self, nbytes: int) -> int:
         """Allocate page-locked host storage for asynchronous transfers."""
@@ -171,14 +176,14 @@ class HipRuntime:
     def memcpy(self, dst: int, src: int, nbytes: int, kind: HipMemcpyKind | int) -> None:
         if nbytes < 0:
             raise ValueError("nbytes must be non-negative")
-        self.check(
-            self.library.hipMemcpy(
+        with self.stall_guard:
+            result = self.library.hipMemcpy(
                 ctypes.c_void_p(dst),
                 ctypes.c_void_p(src),
                 ctypes.c_size_t(nbytes),
                 int(kind),
             )
-        )
+        self.check(result)
 
     def memcpy_async(self, dst: int, src: int, nbytes: int, kind: HipMemcpyKind | int, stream: int) -> None:
         if nbytes < 0:
@@ -282,7 +287,9 @@ class HipRuntime:
         self.check(self.library.hipStreamDestroy(ctypes.c_void_p(stream)))
 
     def stream_synchronize(self, stream: int) -> None:
-        self.check(self.library.hipStreamSynchronize(ctypes.c_void_p(stream)))
+        with self.stall_guard:
+            result = self.library.hipStreamSynchronize(ctypes.c_void_p(stream))
+        self.check(result)
 
     def stream_wait_event(self, stream: int, event: int, *, flags: int = 0) -> None:
         self.check(
@@ -483,7 +490,9 @@ class HipRuntime:
         self.check(self.library.hipEventRecord(ctypes.c_void_p(event), ctypes.c_void_p(stream)))
 
     def event_synchronize(self, event: int) -> None:
-        self.check(self.library.hipEventSynchronize(ctypes.c_void_p(event)))
+        with self.stall_guard:
+            result = self.library.hipEventSynchronize(ctypes.c_void_p(event))
+        self.check(result)
 
     def event_query(self, event: int) -> bool:
         """True once the event has completed; False while the device is behind it.
@@ -511,7 +520,9 @@ class HipRuntime:
         return float(elapsed.value)
 
     def device_synchronize(self) -> None:
-        self.check(self.library.hipDeviceSynchronize())
+        with self.stall_guard:
+            result = self.library.hipDeviceSynchronize()
+        self.check(result)
 
     def error_string(self, code: int) -> str:
         raw = self.library.hipGetErrorString(int(code))

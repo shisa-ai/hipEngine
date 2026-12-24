@@ -22,6 +22,7 @@ to later ABI stages and must fall back instead of being approximated.
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 import hashlib
 from pathlib import Path
 import threading
@@ -260,13 +261,15 @@ class NativeSpecTargetGraphLauncher:
 
     def _invoke(self, raw_control: NativeSpecCycleControlC) -> NativeSpecCycleResult:
         raw_result = NativeSpecCycleResultC()
-        error = self._fn(
-            ctypes.byref(raw_control),
-            ctypes.byref(raw_result),
-            ctypes.c_void_p(self._graph_exec),
-            ctypes.c_void_p(self._graph_launch_fn),
-            ctypes.c_void_p(self._stream_synchronize_fn),
-        )
+        # The native launcher synchronizes the stream itself, so guard the whole call.
+        with getattr(self._runtime, "stall_guard", None) or nullcontext():
+            error = self._fn(
+                ctypes.byref(raw_control),
+                ctypes.byref(raw_result),
+                ctypes.c_void_p(self._graph_exec),
+                ctypes.c_void_p(self._graph_launch_fn),
+                ctypes.c_void_p(self._stream_synchronize_fn),
+            )
         if int(error) != 0:
             raise RuntimeError(
                 f"native {self._kind} graph launcher rejected its call boundary: {int(error)}"

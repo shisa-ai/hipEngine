@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "kind": "gfx1151_serving_stall_seed12_capture",
+  "status": "stalled_queue_captured_frozen_over_2_minutes_then_drained_without_logged_reset",
+  "created_at": "2026-12-24T06:30:00+09:00",
+  "performance_claim": false,
+  "correctness_claim": false,
+  "topline_eligible": false,
+  "conclusion": "The 3ae7621d1 serving reproducer stalled on seed 12 after 250 requests (71 s); seed 11 was clean (940 requests, 270 s). At the stall the engine thread was blocked in device_synchronize during packed prefill, GPU reported 100% busy at 2.9 GHz and 47 W, and KFD reported no faults. Two KFD HQD snapshots more than two minutes apart were byte-identical: the active 1 MiB AQL queue on CP Pipe 1 Queue 2 was non-empty with rptr=0xd1a0, wptr=0x1b91410, 1063 unread AQL packets modulo the ring, zero CP_HQD_ERROR, zero DEQUEUE_REQUEST, and PQ_EMPTY=0. A live AQL ring dump found all slots before the head INVALID except one still-valid packet immediately before the hardware read pointer: a kernel dispatch for gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false,3,1,fp16> (grid 20480x2, workgroup 32x1, 95 VGPR, 31 SGPR, wave32, no LDS/private). The read pointer itself points at a gguf_cast_bf16_to_f16_kernel dispatch; 1063 valid packets (1060 kernel dispatches and 3 barrier-AND packets) follow. The MES event log was byte-identical across the stall. The process later returned to idle and the queue drained without an amdgpu reset or fault in the kernel log; the recovery trigger and time are unknown. This proves a real active queue with an unretired dispatch and no reported error, but does not by itself distinguish a stuck shader/wave from a CP/MES queue-service stall or prove the named kernel faulty.",
+  "hardware": {
+    "system": "Framework Desktop (AMD Ryzen AI Max 300 Series)",
+    "gpu": "AMD Radeon 8060S Graphics (Strix Halo)",
+    "arch": "gfx1151",
+    "pci": "0000:c2:00.0",
+    "kernel": "7.3.8-1-cachyos",
+    "mes_firmware": "0x00000096",
+    "mes_kiq_firmware": "0x00000075",
+    "mec_firmware": "0x00000024",
+    "rlc_firmware": "0x11530506",
+    "smc_firmware": "0x0a640600",
+    "amdgpu_parameters": {
+      "sched_policy": 0,
+      "uni_mes": 1,
+      "cwsr_enable": 1,
+      "mes_log_enable": 1,
+      "gpu_recovery": 1,
+      "send_sigterm": 1
+    },
+    "rocm": {
+      "hip_version": "7.17.26434-0000000",
+      "clang": "24.0.0git bdc35841c97ff51400273b91d7bc05c96e19c2d9"
+    }
+  },
+  "software": {
+    "hipengine_commit": "3ae7621d1",
+    "git_branch_at_capture": "detached HEAD at 3ae7621d1",
+    "reproducer": "scripts/repro_gfx1151_serving_stall.py",
+    "server_command": "hipengine serve --model /models/gguf/Qwen3.8-27B-Q4_K_M.gguf --served-model-name pilot --host 127.0.0.1 --port 18741 --max-context-tokens 2048 --speculative-mtp-serving enabled --max-active-requests 4",
+    "loop_command": "for s in 11 12 13 14; do python3 /tmp/repro_gfx1151_serving_stall.py --model pilot --url http://127.0.0.1:18741 --seconds 270 --seed $s || break; done",
+    "environment": {
+      "HIPENGINE_HIP_ARCH": "gfx1151",
+      "GPU_MAX_HW_QUEUES": "unset",
+      "HSA_*": "unset",
+      "GPU_*": "unset"
+    }
+  },
+  "model": {
+    "path": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+    "size_bytes": 17106775008,
+    "quant": "gguf_q4_k_m",
+    "prompt": "plain 2-token completions with prompts of roughly 80 tokens, width 1 or 4"
+  },
+  "protocol": {
+    "reproducer_commit": "3ae7621d1",
+    "seed_11": "CLEAN 940 requests, 270 s",
+    "seed_12": "STALL after 250 requests, 71 s",
+    "stall_definition": "no answer for 40 s",
+    "capture_order": [
+      "kfd hqds/mqds/rls/proc and process stacks",
+      "rocm-smi telemetry",
+      "MES event log",
+      "second HQD and MES snapshots more than two minutes later",
+      "AQL queue dump from /proc/<pid>/mem",
+      "later recheck after recovery"
+    ]
+  },
+  "stall": {
+    "pid": 45560,
+    "engine_thread": 46465,
+    "host_stack": [
+      "device_synchronize (hipengine/core/hip.py:514)",
+      "_read_target_block_row_tokens (hipengine/runtime/qwen35_gguf_runner.py:30320)",
+      "_prefill_batch_native_single_slab (hipengine/runtime/qwen35_gguf_runner.py:25554)",
+      "_prefill_batch_native_impl (hipengine/runtime/qwen35_gguf_runner.py:23937)",
+      "prefill_batch_native (hipengine/runtime/qwen35_gguf_runner.py:23544)",
+      "_prefill_native_row (hipengine/generation/qwen35_gguf.py:11938)",
+      "prefill_batch (hipengine/generation/qwen35_gguf.py:11042)",
+      "_run_prefill (hipengine/generation/engine_loop.py:3171)",
+      "_tick_once (hipengine/generation/engine_loop.py:2870)",
+      "tick (hipengine/generation/engine_loop.py:2753)",
+      "poll (hipengine/generation/engine_loop.py:2743)",
+      "poll (hipengine/generation/engine_loop.py:1209)",
+      "_drive (hipengine/generation/engine_service.py:1092)"
+    ],
+    "server_log": "5 REQUEST_FAILED 499 cancelled lines after client timeout; server ignored SIGTERM per reproducer instructions",
+    "telemetry": {
+      "gpu_use_percent": 100,
+      "sclk_mhz": 2900,
+      "package_power_w": 47.012,
+      "kfd_faults": 0,
+      "kfd_page_in": 0,
+      "kfd_page_out": 0,
+      "kfd_evicted_ms": 0,
+      "kfd_rls": "Node 1, gpu_id 2426: No active runlist"
+    },
+    "kernel_log": "No amdgpu/KFD fault, timeout, or reset in filtered kernel journal during capture."
+  },
+  "hqd_snapshot": {
+    "samples": 2,
+    "interval": "more than two minutes",
+    "byte_identical": true,
+    "sha256": "01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a",
+    "register_map": "gfx1151/gc_11_5_0 consecutive CP registers from CP_MQD_BASE_ADDR (0x1fa9) through CP_HQD_PQ_WPTR_HI (0x1fe0); KFD AQL wptr shift 4; queue size in dwords = 2 << QUEUE_SIZE field",
+    "active_queues": [
+      {
+        "location": "Inst 0, CP Pipe 0, Queue 2",
+        "ring_size_bytes": 4096,
+        "active": 1,
+        "rptr": "0x0000000000000350",
+        "wptr": "0x0000000000000350",
+        "pq_empty": true,
+        "cp_hqd_error": 0,
+        "cp_hqd_dequeue_request": 0
+      },
+      {
+        "location": "Inst 0, CP Pipe 1, Queue 2",
+        "ring_size_bytes": 1048576,
+        "ring_base_address": "0x00007f68ac200000",
+        "active": 1,
+        "rptr": "0x000000000000d1a0",
+        "wptr": "0x000000001b91410",
+        "hardware_pointer_gap_dwords": "0x4270",
+        "unread_aql_packets_modulo_ring": 1063,
+        "pq_empty": false,
+        "cp_hqd_pq_control": "0x18084511",
+        "cp_hqd_pq_doorbell_control": "0xe000400a",
+        "cp_hqd_persistent_state": "0x40005501",
+        "persistent_state_bit31": false,
+        "cp_hqd_error": 0,
+        "cp_hqd_dequeue_request": 0,
+        "cp_hqd_aql_control": 1
+      },
+      {
+        "location": "Inst 0, CP Pipe 2, Queue 2",
+        "ring_size_bytes": 1048576,
+        "active": 1,
+        "rptr": "0x0000000000000a00",
+        "wptr": "0x0000000000000a00",
+        "pq_empty": true,
+        "cp_hqd_error": 0,
+        "cp_hqd_dequeue_request": 0
+      }
+    ],
+    "evidence_boundary": "Two HQD snapshots prove the hardware pointer state was frozen for more than two minutes. Ring memory was read once; waves/registers were not captured."
+  },
+  "aql_ring_decode": {
+    "source": "live AQL ring read from /proc/45560/mem at queue mapping 0x7f68ac200000 (1 MiB)",
+    "packet_format": "64-byte HSA kernel dispatch or barrier; header low byte 2 = kernel dispatch, 3 = barrier-AND; all slots before the head were INVALID (type 1)",
+    "read_pointer_slot": 3354,
+    "head_valid_slot_behind_read_pointer": {
+      "slot": 3353,
+      "byte_offset": "0x34640",
+      "header": "0x0b02",
+      "packet_type": "kernel dispatch",
+      "kernel_object": "0x00007f6889421940",
+      "kernel_name": "_ZN12_GLOBAL__N_142gguf_q4_t16_dense_wmma_prefill_bf16_kernelILb0ELi3ELi1EDF16_EEvPKT2_PKhPtlll",
+      "demangled": "gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false, 3, 1, __fp16>",
+      "grid": [
+        20480,
+        2,
+        1
+      ],
+      "workgroup": [
+        32,
+        1,
+        1
+      ],
+      "private_segment_bytes": 0,
+      "group_segment_bytes": 0,
+      "kernarg_segment_bytes": 48,
+      "vgpr_count": 95,
+      "sgpr_count": 31,
+      "wavefront_size": 32,
+      "max_flat_workgroup_size": 32
+    },
+    "next_packet_at_read_pointer": {
+      "slot": 3354,
+      "byte_offset": "0x34680",
+      "header": "0x0b02",
+      "packet_type": "kernel dispatch",
+      "kernel_object": "0x00007f69bcaeb300",
+      "kernel_name": "_Z28gguf_cast_bf16_to_f16_kernelPKtPDF16_l",
+      "demangled": "gguf_cast_bf16_to_f16_kernel",
+      "grid": [
+        48128,
+        1,
+        1
+      ],
+      "workgroup": [
+        256,
+        1,
+        1
+      ]
+    },
+    "valid_packets_from_read_pointer_to_write_pointer": 1063,
+    "valid_packet_composition": {
+      "kernel_dispatch": 1060,
+      "barrier_and": 3
+    },
+    "barrier_positions_relative_to_read_pointer": [
+      619,
+      748,
+      1062
+    ],
+    "barrier_signal_handles": [
+      "0x00007f69be7ffa00",
+      "0x00007f69be7fcf80",
+      "0x00007f69be7ead00"
+    ],
+    "interpretation": "The hardware read pointer points to the next unread slot (3354). Slot 3353 is the only still-valid slot behind it, consistent with a fetched but unretired dispatch. Under that reading the first unretired dispatch is the q4_t16 dense WMMA prefill kernel; the cast kernel at the read pointer is next. The exact hardware RPTR versus HSA read-index convention and the barrier signal values were not captured."
+  },
+  "mes_event_log": {
+    "path": "/sys/kernel/debug/dri/0000:c2:00.0/amdgpu_mes_event_log",
+    "samples": 2,
+    "byte_identical": true,
+    "sha256": "da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb",
+    "later_capture_after_recovery_sha256": "9af83f08b3f8ddf86e1d16bdadeb3266e7e0afbd456125944ef49c595b42b690",
+    "evidence_boundary": "The later hash was captured after recovery and after another process had started; it is not a controlled post-termination sample."
+  },
+  "recovery": {
+    "observed_at": "2026-12-24T13:44:00+09:00",
+    "elapsed_since_capture": "about 7 hours 15 minutes",
+    "pid_45560_state": "engine thread idle waiting on its queue; server /health returned 200; all of PID 45560's compute queues had rptr==wptr and were empty; no new completions logged",
+    "other_process": "PID 777837, a separate hipengine dflash2 server on port 8123, had started about one minute earlier and was using the GPU",
+    "kernel_reset_or_fault_logged": false,
+    "evidence_boundary": "Recovery time and trigger are unknown; do not treat the stall as permanent, and capture state immediately at the next stall."
+  },
+  "comparison": {
+    "therock_9243": "Dedicated gfx1151 128K stall issue; same outward no-progress family, not proven identical.",
+    "therock_9306": "gfx1030/gfx1201 reports a frozen-HQD signature with active HQDs, valid pending AQL packets, no error, and no waves; workarounds reported include GPU_MAX_HW_QUEUES=2 and disabling GFXOFF. Its stuck HQDs had CP_HQD_PERSISTENT_STATE bit31 set; this capture's stalled HQD had bit31 clear. No Runlist oversubscription line was logged in this capture. Not yet established as the same defect."
+  },
+  "corrections": [
+    "persistent_state_bit31 is DISP_ACTIVE. It reads both 0 and 1 during healthy work, so it does not separate this stall from TheRock#9306.",
+    "A later zbook wave capture showed that the packet just behind the read pointer is the in-flight dispatch, and that this class has resident waves, unlike TheRock#9306."
+  ],
+  "evidence_boundary": "This capture proves an active, non-empty 1 MiB AQL queue with an unretired head dispatch and no reported error, frozen for more than two minutes, plus a named head kernel. It does not prove whether the cause is a stuck shader/wave or a CP/MES queue-service stall, does not prove the named kernel faulty, and does not establish that the later drain was caused by any specific event.",
+  "source_hashes": {
+    "kfd-hqds.txt": "01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a",
+    "kfd-hqds-2.txt": "01cef5c9978a6dc1a0628267ee6ece3f22fd4f3d3f4214b24f1fef6d51f3f23a",
+    "mes_event_log.txt": "da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb",
+    "mes_event_log-2.txt": "da9140878a37706218cedebd736c71a7c8f35d63a0f4eb6f107c35cbc9bc13eb"
+  },
+  "durable_raw_directory": "~/gfx1151-debug/2026-12-24-serving-stall-seed12"
+}

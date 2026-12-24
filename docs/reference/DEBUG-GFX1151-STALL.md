@@ -1,6 +1,6 @@
 ---
 status: current
-owns: Open gfx1151 128K prefill no-progress signature, eliminated hypotheses, and KFD/MES debug plan.
+owns: Open gfx1151 128K prefill and short-prompt serving no-progress signature, eliminated hypotheses, and KFD/MES debug plan.
 ---
 # Debugging the gfx1151 128K prefill stall
 
@@ -108,7 +108,10 @@ stack issue, make layer drain the default, or unblock the default 128K row.
 
 A stall with the same outward signature now appears in ordinary serving, within
 minutes and with prompts of about 80 tokens. Start here: earlier work needed
-128K runs. That it is the same defect is likely, not proven.
+128K runs. That it is the same defect is likely, not proven. A detailed
+capture and cross-machine handoff for this serving stall is in
+[`DEBUG-GFX1151-SERVING-STALL.md`](DEBUG-GFX1151-SERVING-STALL.md); it includes
+the decoded AQL head packet from a fresh stall.
 
 Host: ZBook, gfx1151, kernel `7.3.0-5-cachyos`, `sched_policy=0`, `uni_mes=1`,
 `cwsr_enable=1`. Qwen3.8-27B Q4_K_M:
@@ -156,7 +159,9 @@ Next steps, in order:
    wait only around one layer type. Packed prefill has no such option today:
    `prefill_queue_drain` covers only the single-session path.
 4. Capture waves and the queue with `umr` during a stall, and add the short
-   reproducer to TheRock#9243.
+   reproducer to TheRock#9243. The 24 December capture already decoded one
+   frozen 1 MiB AQL queue and its unretired head dispatch; see
+   [`DEBUG-GFX1151-SERVING-STALL.md`](DEBUG-GFX1151-SERVING-STALL.md).
 
 ## User-visible impact and scope
 
@@ -1138,6 +1143,7 @@ State that:
 | [`2026-07-16-gfx1151-128k-mes-kfd-stall-capture.json`](../../benchmarks/results/2026-07-16-gfx1151-128k-mes-kfd-stall-capture.json) | First MES-debug-boot stall with recorder cursor, telemetry, active non-empty HQD decode, MES-log control, firmware hashes, and evidence boundaries |
 | [`2026-07-16-gfx1151-sched-policy2-128k-vm-fault.json`](../../benchmarks/results/2026-07-16-gfx1151-sched-policy2-128k-vm-fault.json) | Non-HWS boot rejection: exact bracketing 512 controls plus the pre-prefill 128K CPF VM fault and coredump stack |
 | [`2026-08-04-gfx1151-q4km-prefill-layer-drain-containment.json`](../../benchmarks/results/2026-08-04-gfx1151-q4km-prefill-layer-drain-containment.json) | Matched 512/4K/64K cost controls plus three independent exact 128K warmup+3 layer-drain completions |
+| [`2026-12-24-gfx1151-serving-stall-seed12.json`](../../benchmarks/results/2026-12-24-gfx1151-serving-stall-seed12.json) | Short-prompt serving stall capture: frozen active HQD, decoded AQL head dispatch, MES-log identity, later drain without logged reset |
 
 Public reporting links:
 
