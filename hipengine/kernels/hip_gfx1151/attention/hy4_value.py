@@ -23,7 +23,7 @@ _BUILD = '5.6.0.8d1ae90e'
 _CHECK_SOLUTION_INDEX = 0x8
 
 
-def full_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
+def full_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime, *, view=None):
     """FP32 reference with token-major queries and head-major score output."""
     for start, count, prefix in rectangles:
         blas.sgemm_strided_batched(
@@ -40,7 +40,7 @@ def _cast_library():
     return build_gguf_q8_0_dense_wide()
 
 
-def half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
+def half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime, *, view=None):
     """Cast only the score operands. Accumulators, output and persistent KV stay FP32."""
     from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
 
@@ -80,42 +80,40 @@ def _score_kernel():
                             (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 7 + (ctypes.c_void_p,), ctypes.c_int)
 
 
-def wmma_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
-    """Pack once, then fill only the requested query and key rectangles."""
+def wmma_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime, *,
+                view=None):
+    """Scores of every visible key. Tiles hidden by view = (pos0, window, ring_rows) are left unwritten.
+
+    Without a view every key is visible.
+    """
     if dim % 16 or max(tokens * heads * max(dim, seq), dim * seq) >= 2**31:
         return half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime)
-    fn = _score_kernel()
-    expected = 0
-    for start, count, prefix in rectangles:
-        if start != expected or count <= 0 or start + count > tokens or not 0 < prefix <= seq:
-            raise ValueError('invalid Hy4 score rectangle')
-        status = fn(query, keys, scores, scratch, tokens, heads, dim, seq, start, count, prefix, 0)
-        if status:
-            (runtime or get_hip_runtime()).check(status)
-        expected += count
-    if expected != tokens:
-        raise ValueError('incomplete Hy4 score rectangles')
+    status = _score_kernel()(query, keys, scores, scratch, tokens, heads, dim, seq, *(view or (seq, 0, 0)), 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
 
 
 @lru_cache(maxsize=1)
 def _value_kernel():
     return signed_kernel_fn(_attention_library(), 'hipengine_hy4_value_wmma',
-                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 8 + (ctypes.c_void_p,), ctypes.c_int)
 
 
-def half_values(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None):
+def half_values(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None,
+                view=None):
     """Multiply normalized FP16 probabilities and latents, accumulating in FP32."""
     if (not scratch or min(tokens, heads, kv_rank, seq) < 1 or kv_rank % 128 or kv_rank > head_dim
             or heads > 65535 or seq > 131072 or tokens > 65535
             or max(tokens * heads * max(kv_rank, seq + 15), head_dim * seq) >= 2**31):
         return False
-    status = _value_kernel()(keys, scores, values, scratch, tokens, heads, head_dim, kv_rank, seq, 0)
+    status = _value_kernel()(keys, scores, values, scratch, tokens, heads, head_dim, kv_rank, seq, *(view or (seq, 0, 0)), 0)
     if status:
         get_hip_runtime().check(status)
     return True
 
 
-def full_strided_value(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None):
+def full_strided_value(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None,
+                view=None):
     """Return True only after submitting the value GEMM. No copy or transpose."""
     if (tokens, seq, head_dim, kv_rank) != (512, 512, 576, 512) or heads not in _SOLUTIONS:
         return False

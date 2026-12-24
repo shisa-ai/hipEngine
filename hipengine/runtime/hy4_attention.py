@@ -85,7 +85,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores
             score_product = full_scores
         score_product(blas, query, keys, scores, tokens, heads, head_dim, seq,
-                      _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime)
+                      _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime,
+                      view=(pos0, window, ring_rows))
     if active is not None:
         hy4_sparse_mask(scores, active, pos0, tokens, heads, stride=active_stride, runtime=runtime)
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
@@ -98,7 +99,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
         )
     else:
         if value_product is not None and value_product(blas, keys, scores, values, tokens, heads, head_dim,
-                                                       kv_rank, seq, scratch=score_scratch):
+                                                       kv_rank, seq, scratch=score_scratch,
+                                                       view=(pos0, window, ring_rows)):
             return
         # C[h] = K[:, :kv_rank]^T P[h]: ldc strides tokens, so values lands token-major.
         blas.sgemm_strided_batched(
