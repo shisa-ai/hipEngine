@@ -22,7 +22,6 @@ from hipengine.generation.feature_draft import FeatureDraftTextProvider
 from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.speculative_controls import (
     FINISH_RULE_CONTROLS,
-    SESSION_CONTROL,
     ControlSupport,
 )
 from hipengine.speculative.registry import (
@@ -38,8 +37,7 @@ class Qwen35DSpineTextProvider(FeatureDraftTextProvider):
     """DSpine owner for one Qwen3.5/3.8 GGUF target generator."""
 
     provider_name = "dspine"
-    # A session key changes nothing here: the target reuses by prefix, not by key.
-    controls = ControlSupport((*FINISH_RULE_CONTROLS, SESSION_CONTROL))
+    controls = ControlSupport(FINISH_RULE_CONTROLS)
     execution_path = QWEN35_DSPINE_EXECUTION_PATH
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:

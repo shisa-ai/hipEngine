@@ -5,7 +5,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from hipengine.generation.muse_fractional_q4 import FractionalProvider
 from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider
+from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
 from hipengine.generation.registry import GenerationRequest
 
 
@@ -44,3 +46,17 @@ def test_a_control_raw_argmax_would_ignore_is_refused_by_name(name, fields):
 ])
 def test_controls_the_cycle_applies_are_served(fields):
     assert _prepare(**fields) == (1, 2, 3)
+
+
+@pytest.mark.parametrize("provider", [MuseGlimmerDFlashTextProvider, FractionalProvider])
+def test_the_draft_route_refuses_the_session_key_its_target_refuses(provider):
+    """Reusing the last request's prefix is not keeping a named session's KV."""
+
+    request = GenerationRequest(prompts=("p",), max_tokens=8, temperature=0.0, top_p=1.0,
+                                ignore_eos=False, resident_session_key="s")
+    with pytest.raises(NotImplementedError, match="resident session"):
+        object.__new__(MuseGlimmerGGUFGenerator)._validate_request(request)
+    draft = object.__new__(provider)
+    draft.target = NS(tokenize=lambda text: (1, 2, 3))
+    with pytest.raises(NotImplementedError, match="resident_session_key"):
+        draft._prepare_request(request)

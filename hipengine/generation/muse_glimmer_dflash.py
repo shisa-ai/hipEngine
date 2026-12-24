@@ -33,7 +33,7 @@ from hipengine.generation.registry import (
 )
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
-from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
+from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.registry import (
     SpeculativeProviderConfig,
     SpeculativeProviderKey,
@@ -71,9 +71,8 @@ class MuseGlimmerDFlashTextProvider:
 
     provider_name = "dflash"
     # The cycle ends on EOS and stop ids and otherwise emits the target's argmax.
-    # A session key is accepted; reuse follows the resident session's prefix.
-    controls = ControlSupport(
-        ("ignore_eos", "eos_token_id", "stop_token_ids", SESSION_CONTROL))
+    # It reuses the longest common prefix of the last request, not a named session.
+    controls = ControlSupport(("ignore_eos", "eos_token_id", "stop_token_ids"))
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:
         if str(config.provider) != self.provider_name:

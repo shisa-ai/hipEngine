@@ -10,7 +10,6 @@ from hipengine.generation.feature_draft import FeatureDraftTextProvider
 from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.speculative_controls import (
     FINISH_RULE_CONTROLS,
-    SESSION_CONTROL,
     ControlSupport,
 )
 from hipengine.speculative.registry import (
@@ -26,8 +25,7 @@ class Qwen35EAGLE4TextProvider(FeatureDraftTextProvider):
     """EAGLE-4 owner for one Qwen3.5/3.8 GGUF target generator."""
 
     provider_name = "eagle4"
-    # A session key changes nothing here: the target reuses by prefix, not by key.
-    controls = ControlSupport((*FINISH_RULE_CONTROLS, SESSION_CONTROL))
+    controls = ControlSupport(FINISH_RULE_CONTROLS)
     execution_path = QWEN35_EAGLE4_EXECUTION_PATH
 
     def __init__(self, target_generator: Any, config: SpeculativeProviderConfig) -> None:

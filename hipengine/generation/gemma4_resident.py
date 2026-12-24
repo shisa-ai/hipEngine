@@ -132,8 +132,7 @@ class Gemma4ResidentModelRunner:
     def register_speculative_request(self, request_id, desired, *, static_eligibility=None):
         del desired, static_eligibility
         row = self._rows[int(request_id)]
-        if row.request.kv_storage not in {"auto", "bf16"}:
-            raise NotImplementedError("Gemma MTP requires BF16 shared KV; INT8 assistant reads are not implemented")
+        self.provider.validate_request(row.request)
         row.speculative = True
 
     def reserve_admission(self, request):

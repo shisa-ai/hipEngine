@@ -85,7 +85,7 @@ from hipengine.speculative.accounting import (
     record_speculative_outputs,
     speculative_output_accounting,
 )
-from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
+from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.registry import (
     QUANT_AGNOSTIC,
     SpeculativeProviderCapabilities,
@@ -178,14 +178,12 @@ class Gemma4MTPTextProvider:
 
     provider_name = _PROVIDER
     # What ``Gemma4Sampler`` and the shared finish rule apply to every verified row.
-    # The generator's own check refuses forced queues and structured decoding. A
-    # session key is accepted without reuse, as on the autoregressive route.
     controls = ControlSupport((
         "temperature", "top_k", "top_p", "min_p", "seed", "row_seeds",
         "logit_bias", "repetition_penalty", "presence_penalty", "frequency_penalty",
         "suppress_token_ids", "ignore_eos", "logprobs", "top_logprobs",
         "stop_token_ids", "stop_token_sequences", "min_tokens", "eos_token_id",
-        "thinking_budget", SESSION_CONTROL,
+        "thinking_budget",
     ), processed=True)
 
     def __init__(
@@ -297,15 +295,21 @@ class Gemma4MTPTextProvider:
 
     def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:
         self._require_open()
+        self.validate_request(request)
+        return [self._generate_one(prompt, request) for prompt in request.prompts]
+
+    def validate_request(self, request: GenerationRequest) -> None:
+        """Refuse what a speculative row cannot serve; the resident runner asks too."""
+
         if request.kv_storage not in {"auto", "bf16"}:
             raise NotImplementedError(
                 "Gemma 4 MTP requires BF16 shared KV; the assistant attention "
                 "does not implement INT8 shared-cache reads"
             )
+        self.controls.require(request, provider="Gemma 4 MTP")
         from hipengine.generation.gemma4_gguf import Gemma4GGUFGenerator
 
         Gemma4GGUFGenerator._validate_request(request)
-        return [self._generate_one(prompt, request) for prompt in request.prompts]
 
     def _generate_one(self, prompt: Any, request: GenerationRequest) -> GenerationOutput:
         if request.max_tokens:

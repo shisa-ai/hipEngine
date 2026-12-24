@@ -32,7 +32,7 @@ from hipengine.generation.registry import (
     GenerationStreamChunk,
     GenerationTelemetry,
 )
-from hipengine.generation.speculative_controls import SESSION_CONTROL, ControlSupport
+from hipengine.generation.speculative_controls import ControlSupport
 from hipengine.speculative.laguna_dflash import (
     LagunaDFlashResidentCycle,
     LagunaDFlashResidentDrafter,
@@ -108,8 +108,7 @@ class LagunaDFlashTextProvider:
     """Pinned, explicit-only B4 DFlash owner for one Laguna target generator."""
 
     provider_name = "dflash"
-    # A session key is accepted but never reuses state: every request prefills.
-    controls = ControlSupport(("stop_token_ids", "stop_token_sequences", SESSION_CONTROL))
+    controls = ControlSupport(("stop_token_ids", "stop_token_sequences"))
 
     def __init__(
         self,

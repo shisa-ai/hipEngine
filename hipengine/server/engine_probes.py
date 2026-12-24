@@ -159,8 +159,7 @@ def _provider_is_automatic(engine: Any | None) -> bool:
 
 
 # A provider that publishes no declaration owns stop filtering and nothing else.
-_UNDECLARED_PROVIDER_CONTROLS = ControlSupport(
-    ("stop_token_ids", "stop_token_sequences", SESSION_CONTROL))
+_UNDECLARED_PROVIDER_CONTROLS = ControlSupport(("stop_token_ids", "stop_token_sequences"))
 # The model's own MTP route applies its controls in the shared engine loop.
 _UNDECLARED_MTP_CONTROLS = ControlSupport((SESSION_CONTROL,))
 
