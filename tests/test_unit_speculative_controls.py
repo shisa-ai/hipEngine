@@ -22,6 +22,8 @@ from hipengine.generation.speculative_controls import (
 # One request per control that asks for it and for as little else as possible.
 ASKS = {
     "temperature": dict(temperature=0.7),
+    "seed": dict(temperature=0.7, seed=3),
+    "row_seeds": dict(temperature=0.7, row_seeds=(3,)),
     "top_p": dict(temperature=0.7, top_p=0.9),
     "top_k": dict(temperature=0.7, top_k=4),
     "min_p": dict(temperature=0.7, min_p=0.1),
@@ -88,7 +90,15 @@ def test_asking_for_a_control_names_it(name):
 
 def test_a_plain_greedy_request_asks_for_nothing():
     assert requested_controls(_request()) == ()
-    assert requested_controls(_request(top_p=0.5, top_k=3, min_p=0.2, seed=4)) == ()
+    assert requested_controls(_request(top_p=0.5, top_k=3, min_p=0.2, seed=4, row_seeds=(4,))) == ()
+
+
+def test_sampling_support_does_not_imply_seed_support():
+    unseeded = ControlSupport(("temperature",), processed=True)
+    assert unseeded.unsupported(_request(temperature=0.7)) == ()
+    assert unseeded.unsupported(_request(temperature=0.7, seed=0)) == ("seed",)
+    with pytest.raises(NotImplementedError, match="row_seeds"):
+        unseeded.require(_request(temperature=0.7, row_seeds=(0,)), provider="unseeded")
 
 
 def test_raw_argmax_cannot_declare_a_control_that_changes_the_token():

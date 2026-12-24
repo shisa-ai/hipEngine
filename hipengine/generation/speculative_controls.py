@@ -20,8 +20,10 @@ SESSION_CONTROL = "resident_session_key"
 # Every control that changes a request's output or where its state is kept. The
 # values are the ``GenerationRequest`` fields that make up the control.
 CONTROL_FIELDS: Mapping[str, tuple[str, ...]] = {
-    # Seeds and truncation filters only matter to a random draw.
-    "temperature": ("temperature", "seed", "row_seeds"),
+    "temperature": ("temperature",),
+    # These only matter to a random draw.
+    "seed": ("seed",),
+    "row_seeds": ("row_seeds",),
     "top_p": ("top_p",),
     "top_k": ("top_k",),
     "min_p": ("min_p",),
@@ -62,7 +64,11 @@ def requested_controls(params: Any) -> tuple[str, ...]:
 
     names = list(speculative_mtp_sampling_blockers(params))
     if float(getattr(params, "temperature", 0.0)) > 0.0:
-        # Greedy decoding takes the best token before any filter could remove it.
+        # Greedy decoding draws nothing and takes the best token, which no filter removes.
+        if getattr(params, "seed", None) is not None:
+            names.append("seed")
+        if getattr(params, "row_seeds", ()):
+            names.append("row_seeds")
         names.extend(
             name for name, neutral in (("top_p", 1.0), ("top_k", 0), ("min_p", 0.0))
             if getattr(params, name, neutral) != neutral)
@@ -84,7 +90,7 @@ class ControlSupport:
     processed: bool = False
 
     def __post_init__(self) -> None:
-        unknown = set(self.fields) - set(CONTROL_FIELDS) - {"seed", "row_seeds"}
+        unknown = set(self.fields) - set(CONTROL_FIELDS)
         if unknown:
             raise ValueError(f"unknown request controls: {', '.join(sorted(unknown))}")
         selecting = set(self.fields) - set(FINISH_RULE_CONTROLS) - {SESSION_CONTROL}
@@ -126,8 +132,7 @@ class ControlSupport:
         fields = capabilities.get("supported_sampling_fields")
         if not isinstance(fields, (list, tuple)):
             return cls((), processed=True) if processed else undeclared
-        known = {*CONTROL_FIELDS, "seed", "row_seeds"} if processed else {
-            *FINISH_RULE_CONTROLS, SESSION_CONTROL}
+        known = CONTROL_FIELDS if processed else {*FINISH_RULE_CONTROLS, SESSION_CONTROL}
         return cls(tuple(name for name in fields if name in known), processed=processed)
 
 
