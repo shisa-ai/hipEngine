@@ -2,9 +2,9 @@
 //
 // One expert is [n][k / 2] code bytes followed by [n][k / 128] BF16 scales. A
 // code byte holds the even value in its low nibble and the odd value in its high
-// nibble, both offset binary (q + 8). Moving a nibble to the top of its byte and
-// flipping the sign bit gives 16 * q as a signed byte, so there is no zero point
-// or sum correction; the factor 1/16 is folded into the group scale.
+// nibble, both offset binary (q + 8). Decode moves a nibble to the top of its
+// byte and flips the sign bit, giving 16 * q as a signed byte. Prefill applies
+// the offset and scale in one FP16 fma. Neither needs a sum correction.
 //
 // Activations are reordered to match: each 32-value block is staged as its even
 // values, then its odd values, and one 16-byte weight load feeds both halves.
@@ -12,8 +12,7 @@
 #include <stdint.h>
 
 using h16 = _Float16 __attribute__((ext_vector_type(16)));
-using i8v = int8_t __attribute__((ext_vector_type(16)));
-using u32v = uint32_t __attribute__((ext_vector_type(4)));
+using u8v = uint8_t __attribute__((ext_vector_type(16)));
 using f8 = float __attribute__((ext_vector_type(8)));
 
 namespace {
@@ -64,11 +63,6 @@ __global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ 
 }
 
 __device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
-__device__ __forceinline__ h16 widen(u32v v) {
-  i8v b;
-  __builtin_memcpy(&b, &v, 16);
-  return __builtin_convertvector(b, h16);
-}
 
 // B matrices project one input through B weight tensors over the same 32 columns
 // and up to four groups of eight compact rows.
@@ -84,35 +78,42 @@ __device__ __forceinline__ void accumulate(const _Float16 *__restrict__ parts, c
 #pragma unroll
       for (int s = 0; s < 8; ++s) ad[g][s] = __shfl(a, 2 * s, 32);
     }
+    // One scale for the block: the smaller group's ratio goes into its FP16 weights.
+    float d[B];
+    _Float16 ratio[B][2];
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      f8 sum[B][Groups] = {};
+    for (int b = 0; b < B; ++b) {
+      const float d0 = bf16_at(ws[b], sb * 2), d1 = bf16_at(ws[b], sb * 2 + 1);
+      d[b] = fmaxf(fmaxf(fabsf(d0), fabsf(d1)), 0x1p-126f);
+      const float inv = 1.f / d[b];
+      ratio[b][0] = (_Float16)(d0 * inv);
+      ratio[b][1] = (_Float16)(d1 * inv);
+    }
+    f8 sum[B][Groups] = {};
 #pragma unroll
-      for (int j = half * 4; j < half * 4 + 4; ++j) {
-        h16 even[B], odd[B];
-#pragma unroll
-        for (int b = 0; b < B; ++b) {
-          u32v w;
-          __builtin_memcpy(&w, codes[b] + (sb * 8 + j) * 16, 16);
-          even[b] = widen(((w << 4) & 0xF0F0F0F0u) ^ 0x80808080u);
-          odd[b] = widen((w & 0xF0F0F0F0u) ^ 0x80808080u);
-        }
-#pragma unroll
-        for (int g = 0; g < Groups; ++g) {
-          const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 32);
-#pragma unroll
-          for (int b = 0; b < B; ++b) sum[b][g] = dot(a[1], odd[b], dot(a[0], even[b], sum[b][g]));
-        }
-      }
+    for (int j = 0; j < 8; ++j) {
+      h16 even[B], odd[B];
 #pragma unroll
       for (int b = 0; b < B; ++b) {
-        const float d = bf16_at(ws[b], sb * 2 + half);
+        u8v w;
+        __builtin_memcpy(&w, codes[b] + (sb * 8 + j) * 16, 16);
+        const _Float16 r = ratio[b][j / 4] * (_Float16)16, zero = r * (_Float16)-8;
+        even[b] = __builtin_elementwise_fma(__builtin_convertvector(w & (uint8_t)15, h16), (h16)r, (h16)zero);
+        odd[b] = __builtin_elementwise_fma(__builtin_convertvector(w >> (uint8_t)4, h16), (h16)r, (h16)zero);
+      }
 #pragma unroll
-        for (int g = 0; g < Groups; ++g)
+      for (int g = 0; g < Groups; ++g) {
+        const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 32);
 #pragma unroll
-          for (int s = 0; s < 8; ++s) acc[b][g][s] = fmaf(ad[g][s] * d, sum[b][g][s], acc[b][g][s]);
+        for (int b = 0; b < B; ++b) sum[b][g] = dot(a[1], odd[b], dot(a[0], even[b], sum[b][g]));
       }
     }
+#pragma unroll
+    for (int b = 0; b < B; ++b)
+#pragma unroll
+      for (int g = 0; g < Groups; ++g)
+#pragma unroll
+        for (int s = 0; s < 8; ++s) acc[b][g][s] = fmaf(ad[g][s] * d[b], sum[b][g][s], acc[b][g][s]);
   }
 }
 
@@ -142,24 +143,26 @@ __device__ __forceinline__ void project(const _Float16 *parts, const float *scal
 }
 
 // Adjacent tiles of one expert share their weight loads: the even tile writes both.
+// Returns the row groups this wave owns, zero when its partner covers the tile.
+__device__ __forceinline__ int owned_groups(const int *te, const int *tr, const int *tc, int tile, int tiles) {
+  const int count = tc[tile], first = tile & ~1;
+  if (count == 0) return 0;
+  if (first + 1 < tiles && te[first] == te[first + 1] && tc[first] == 16 && tc[first + 1] > 0 &&
+      tr[first + 1] == tr[first] + 16)
+    return tile != first ? 0 : (tc[first + 1] <= 8 ? 3 : 4);
+  return count <= 8 ? 1 : 2;
+}
+
 __global__ __launch_bounds__(32) void expert_g128(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
                                                   const uint8_t *__restrict__ raw, const int *__restrict__ te,
                                                   const int *__restrict__ tr, const int *__restrict__ tc,
                                                   const int *__restrict__ route, float *__restrict__ out, int rows,
                                                   int n, int k) {
-  const int tile = blockIdx.y, count = tc[tile], first = tile & ~1;
-  if (count == 0) return;
-  if (first + 1 < gridDim.y && te[first] == te[first + 1] && tc[first] == 16 && tc[first + 1] > 0 &&
-      tr[first + 1] == tr[first] + 16) {
-    if (tile != first) return;
-    if (tc[first + 1] <= 8)
-      project<3>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
-    else
-      project<4>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
-  } else if (count <= 8) {
-    project<1>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
-  } else {
-    project<2>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+  switch (owned_groups(te, tr, tc, blockIdx.y, gridDim.y)) {
+    case 1: return project<1>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 2: return project<2>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 3: return project<3>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 4: return project<4>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
   }
 }
 
@@ -176,11 +179,12 @@ __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float 
   f8 acc[2][Groups] = {};
   accumulate<2, Groups>(parts, scale, codes, ws, acc, rows, r0 + ((lane & 15) >> 1), k / kSuper);
   if (col >= n) return;
+  const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
 #pragma unroll
   for (int g = 0; g < Groups; ++g)
 #pragma unroll
     for (int s = 0; s < 8; ++s)
-      if (8 * g + s < tc[tile])
+      if (8 * g + s < count)
         out[((int64_t)r0 + 8 * g + s) * n + col] = swiglu(acc[0][g][s], acc[1][g][s], limit);
 }
 
@@ -188,11 +192,12 @@ __global__ __launch_bounds__(32) void expert_gate_up_g128(
     const _Float16 *__restrict__ parts, const float *__restrict__ scale, const uint8_t *__restrict__ gate,
     const uint8_t *__restrict__ up, const int *__restrict__ te, const int *__restrict__ tr, const int *__restrict__ tc,
     float *__restrict__ out, int rows, int n, int k, float limit) {
-  const int count = tc[blockIdx.y];
-  if (count > 8)
-    gate_up_tile<2>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
-  else if (count > 0)
-    gate_up_tile<1>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+  switch (owned_groups(te, tr, tc, blockIdx.y, gridDim.y)) {
+    case 1: return gate_up_tile<1>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 2: return gate_up_tile<2>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 3: return gate_up_tile<3>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 4: return gate_up_tile<4>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+  }
 }
 
 // ----------------------------------------------------------------- decode
