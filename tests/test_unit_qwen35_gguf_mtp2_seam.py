@@ -7050,12 +7050,12 @@ def test_sampled_prefill_hands_the_row_to_its_mtp_provider(monkeypatch) -> None:
         "_select_from_gguf_logits",
         lambda result, request, state, tokenizer: SimpleNamespace(token_id=11),
     )
-    monkeypatch.setattr(gguf_module, "_gguf_token_text", lambda tokenizer, sample: "x")
+    monkeypatch.setattr(gguf_module, "gguf_token_text", lambda tokenizer, sample: "x")
     monkeypatch.setattr(gguf_module, "_gguf_logits_d2h_metadata", lambda result: (False, 0))
     monkeypatch.setattr(
-        gguf_module, "_gguf_queue_json_object_close_if_needed", lambda *args, **kwargs: None
+        gguf_module, "gguf_queue_json_object_close_if_needed", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(gguf_module, "_gguf_finished", lambda *args, **kwargs: False)
+    monkeypatch.setattr(gguf_module, "gguf_finished", lambda *args, **kwargs: False)
     assert sys.modules[Qwen35GGUFResidentModelRunner.__module__] is gguf_module
 
     def _row(*, budget: int):

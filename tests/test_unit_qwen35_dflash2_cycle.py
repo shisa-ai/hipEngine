@@ -176,7 +176,7 @@ def _ar_reference(request):
     from hipengine.generation import qwen35_gguf as ar
 
     tokenizer, prompt = _Tokenizer(), [1, 2, 3]
-    params = ar._request_with_tokenizer_eos(request, tokenizer)
+    params = ar.request_with_tokenizer_eos(request, tokenizer)
     state = ar.row_sampling_state(params, prompt, row_index=0)
     ids, samples = [], []
     while True:
@@ -184,11 +184,13 @@ def _ar_reference(request):
             NS(logits=_logits(prompt + ids)), params, state, tokenizer)
         ids.append(int(sample.token_id))
         samples.append(sample)
-        ar._gguf_queue_json_object_close_if_needed(
-            state, tokenizer, ar._gguf_token_text(tokenizer, sample),
+        ar.gguf_queue_json_object_close_if_needed(
+            state, tokenizer, ar.gguf_token_text(tokenizer, sample),
             remaining_tokens=request.max_tokens - len(ids))
-        if len(ids) >= request.max_tokens or ar._gguf_finished(ids, tokenizer, request):
-            return ids, samples, ar._gguf_finish_details(ids, tokenizer, params, state)
+        if len(ids) >= request.max_tokens or ar.gguf_finished(ids, tokenizer, request):
+            telemetry = ar._gguf_telemetry(
+                prompt, ids, params, row_index=0, sampling_state=state, forced_sample=sample)
+            return ids, samples, ar.gguf_finish_details(ids, tokenizer, params, state), telemetry
 
 
 def _run_controlled(monkeypatch, request, accuracy):
@@ -263,7 +265,7 @@ def test_controlled_cycle_matches_autoregressive_selection(monkeypatch, name, ac
         fields = {**THINK, **({"temperature": 0.9, "seed": 2} if name == "thinking_sampled" else {}),
                   **({"thinking_soft_close_window": 6} if name == "thinking_soft" else {})}
     request = _request(**fields)
-    ids, samples, details = _ar_reference(request)
+    ids, samples, details, telemetry = _ar_reference(request)
     result, _ = _run_controlled(monkeypatch, request, accuracy)
     assert result["output_ids"] == ids
     assert result["finish_details"].to_json_dict() == details.to_json_dict()
@@ -271,6 +273,18 @@ def test_controlled_cycle_matches_autoregressive_selection(monkeypatch, name, ac
         assert [t.logprob for t in result["token_logprobs"]] == [s.logprob for s in samples]
     else:
         assert "token_logprobs" not in result
+    _assert_same_selection_report(result["decode_state"], telemetry)
+
+
+def _assert_same_selection_report(reported, telemetry):
+    """Both routes describe the same selection; only where it ran may differ."""
+    from hipengine.generation.registry import DecodeState
+
+    expected = telemetry.decode_state.to_json_dict()
+    actual = DecodeState(**{"phase": expected["phase"], **reported}).to_json_dict()
+    where_it_ran = {"sampler_fallback_reason"}
+    for name in {*reported, "phase"} - where_it_ran:
+        assert actual.get(name) == expected.get(name), name
 
 
 def test_thinking_budget_reads_logits_only_when_a_processor_can_act(monkeypatch):

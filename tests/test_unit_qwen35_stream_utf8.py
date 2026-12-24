@@ -97,7 +97,7 @@ def resident_row(runner, monkeypatch):
     from hipengine.generation.registry import GenerationRequest
 
     monkeypatch.setattr(gguf, "_gguf_telemetry", lambda *args, **kwargs: None)
-    monkeypatch.setattr(gguf, "_gguf_finish_details", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gguf, "gguf_finish_details", lambda *args, **kwargs: None)
     runner._request_diagnostics = lambda *args, **kwargs: {}
     row = gguf._GGUFResidentLoopRow(
         request_id=1, batch_id=1, row_index=0, prompt_ids=(65,),

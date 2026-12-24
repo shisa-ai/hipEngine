@@ -68,7 +68,6 @@ from hipengine.generation.prefix_cohort import (
 # prefill token; otherwise the packed full-prompt route is cheaper.  Page-
 # aligned prefixes share KV pages and skip this short-prefix estimate.
 _COHORT_CLONE_BYTES_PER_REUSED_TOKEN = 1 << 20
-from hipengine.generation.constraints import token_sequence_state_for_tokens
 from hipengine.generation.deadline import (
     GenerationCancelled,
     GenerationDeadlineExceeded,
@@ -80,7 +79,6 @@ from hipengine.generation.engine_loop import (
     ExecutionFailure,
     GenerationAdmissionRejected,
 )
-from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -91,13 +89,23 @@ from hipengine.generation.registry import (
     TokenLogprob,
     register_text_generator,
 )
+from hipengine.generation.qwen35_gguf_selection import (
+    gguf_finish_details,
+    gguf_finished,
+    gguf_native_sampler_plan_enabled,
+    gguf_queue_json_object_close_if_needed,
+    gguf_sampler_plan,
+    gguf_select_token,
+    gguf_selection_telemetry,
+    gguf_token_logprob,
+    gguf_token_text,
+    native_gpu_sampler_requested,
+    request_with_tokenizer_eos,
+)
 from hipengine.generation.sampling import (
     RowSamplingState,
     SamplingMode,
-    plan_sampler,
     row_sampling_state,
-    select_token,
-    supports_native_gpu_sampling,
 )
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.qwen35_gguf import (
@@ -4490,7 +4498,7 @@ class Qwen35GGUFBringupGenerator:
         raise_if_generation_deadline_expired(request)
         if not prompt_ids:
             raise ValueError("GGUF prompt tokenization produced no token IDs")
-        plan = _gguf_sampler_plan(request)
+        plan = gguf_sampler_plan(request)
         shared_runner = self._prepared_shared_runner()
         session_kwargs = {
             "backend": self.backend,
@@ -4532,7 +4540,7 @@ class Qwen35GGUFBringupGenerator:
         if request.max_tokens < 0:
             raise ValueError("max_tokens must be non-negative")
         raise_if_generation_deadline_expired(request)
-        plan = _gguf_sampler_plan(request)
+        plan = gguf_sampler_plan(request)
         if request.max_tokens == 0:
             encoded_prompts = {
                 index: _encode_prompt_timed(self.tokenizer, prompt)
@@ -4546,7 +4554,7 @@ class Qwen35GGUFBringupGenerator:
                 GenerationOutput(
                     text="",
                     generated_token_ids=(),
-                    finish_details=_gguf_finish_details((), self.tokenizer, request),
+                    finish_details=gguf_finish_details((), self.tokenizer, request),
                     telemetry=_gguf_telemetry(
                         prompt_rows_by_request[index],
                         (),
@@ -4630,7 +4638,7 @@ class Qwen35GGUFBringupGenerator:
                 GenerationOutput(
                     text=self.tokenizer.decode(generated_ids_by_request[row_index]),
                     generated_token_ids=tuple(generated_ids_by_request[row_index]),
-                    finish_details=_gguf_finish_details(
+                    finish_details=gguf_finish_details(
                         generated_ids_by_request[row_index],
                         self.tokenizer,
                         request,
@@ -4693,7 +4701,7 @@ class Qwen35GGUFBringupGenerator:
                         timing=row_timing,
                     )
                     generated_ids_by_request[row_index] = list(generated_ids)
-                    finish_details = _gguf_finish_details(generated_ids, self.tokenizer, request)
+                    finish_details = gguf_finish_details(generated_ids, self.tokenizer, request)
                     decode_text_start = time.perf_counter()
                     text = self.tokenizer.decode(generated_ids)
                     _timing_set(row_timing, "decode_text_ms", decode_text_start)
@@ -4895,7 +4903,7 @@ class Qwen35GGUFBringupGenerator:
             + int(request.max_tokens)
             + 4,
         )
-        stop_request = _request_with_tokenizer_eos(request, self.tokenizer)
+        stop_request = request_with_tokenizer_eos(request, self.tokenizer)
         eos_token_id = getattr(stop_request, "eos_token_id", None)
         stop_token_ids = tuple(getattr(stop_request, "stop_token_ids", ()) or ())
         candidate_budget = self._mtp_candidate_budget()
@@ -4995,7 +5003,7 @@ class Qwen35GGUFBringupGenerator:
         self.last_batch_generation = _gguf_mtp_last_batch_generation(
             self.tokenizer,
             request,
-            _gguf_sampler_plan(request),
+            gguf_sampler_plan(request),
             prompt_rows_by_request,
             generated_ids_by_request,
             {},
@@ -5030,7 +5038,7 @@ class Qwen35GGUFBringupGenerator:
         if not self.supports_speculative_mtp:
             raise NotImplementedError("GGUF speculative MTP requires Qwen NextN tensors")
         config, _block_id, _required = _gguf_mtp_required_tensor_names(self.weight_index)
-        plan = _gguf_sampler_plan(request)
+        plan = gguf_sampler_plan(request)
         if plan.mode is not SamplingMode.GREEDY_FAST:
             raise NotImplementedError("GGUF speculative MTP currently supports only greedy-fast sampling")
         if request.max_tokens == 0:
@@ -5303,7 +5311,7 @@ class Qwen35GGUFBringupGenerator:
         return GenerationOutput(
             text=self.tokenizer.decode(generated_ids),
             generated_token_ids=generated_ids,
-            finish_details=_gguf_finish_details(generated_ids, self.tokenizer, request),
+            finish_details=gguf_finish_details(generated_ids, self.tokenizer, request),
             telemetry=_gguf_telemetry(
                 prompt_ids,
                 generated_ids,
@@ -5611,7 +5619,7 @@ class Qwen35GGUFBringupGenerator:
                     draft_pool_key=entry["draft_pool_key"],
                     done=(
                         len(generated_ids) >= int(request.max_tokens)
-                        or _gguf_finished(generated_ids, self.tokenizer, request)
+                        or gguf_finished(generated_ids, self.tokenizer, request)
                     ),
                 )
                 if mtp_context_tokens:
@@ -5773,7 +5781,7 @@ class Qwen35GGUFBringupGenerator:
                 draft_pool_key=draft_pool_key,
                 done=(
                     len(generated_ids) >= int(request.max_tokens)
-                    or _gguf_finished(generated_ids, self.tokenizer, request)
+                    or gguf_finished(generated_ids, self.tokenizer, request)
                 ),
             )
             if mtp_context_tokens:
@@ -6041,7 +6049,7 @@ class Qwen35GGUFBringupGenerator:
             slot.seq_position += 1
             slot.done = (
                 len(slot.generated_ids) >= int(request.max_tokens)
-                or _gguf_finished(slot.generated_ids, self.tokenizer, request)
+                or gguf_finished(slot.generated_ids, self.tokenizer, request)
             )
             _timing_add(slot.timing, "slot_advance_total_ms", advance_start)
             return None
@@ -6408,7 +6416,7 @@ class Qwen35GGUFBringupGenerator:
             if len(slot.generated_ids) >= int(request.max_tokens):
                 break
             slot.generated_ids.append(int(token))
-            if _gguf_finished(slot.generated_ids, self.tokenizer, request):
+            if gguf_finished(slot.generated_ids, self.tokenizer, request):
                 stop = True
                 break
         slot.done = stop or len(slot.generated_ids) >= int(request.max_tokens)
@@ -6495,7 +6503,7 @@ class Qwen35GGUFBringupGenerator:
 
         prev_token = int(prefill_result.token_id)
         generated_ids = [prev_token]
-        if _gguf_finished(generated_ids, self.tokenizer, request):
+        if gguf_finished(generated_ids, self.tokenizer, request):
             _timing_set(timing, "mtp_run_total_ms", run_start)
             return _GGUFMTPServingRun(generated_ids=generated_ids, cycles=[], timing=timing)
 
@@ -6630,7 +6638,7 @@ class Qwen35GGUFBringupGenerator:
                         if len(generated_ids) >= int(request.max_tokens):
                             break
                         generated_ids.append(int(token))
-                        if _gguf_finished(generated_ids, self.tokenizer, request):
+                        if gguf_finished(generated_ids, self.tokenizer, request):
                             stop = True
                             break
                     if stop:
@@ -6778,7 +6786,7 @@ class Qwen35GGUFBringupGenerator:
                     if len(generated_ids) >= int(request.max_tokens):
                         break
                     generated_ids.append(int(token))
-                    if _gguf_finished(generated_ids, self.tokenizer, request):
+                    if gguf_finished(generated_ids, self.tokenizer, request):
                         stop = True
                         break
                 if stop:
@@ -6875,7 +6883,7 @@ class Qwen35GGUFBringupGenerator:
         row_index: int,
         timing: dict[str, float] | None = None,
     ) -> GenerationOutput:
-        sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
+        sampling_request = request_with_tokenizer_eos(request, self.tokenizer)
         state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         samples = []
         raise_if_generation_deadline_expired(request)
@@ -6885,17 +6893,17 @@ class Qwen35GGUFBringupGenerator:
         sample = _select_from_gguf_logits(result, sampling_request, state, self.tokenizer)
         samples.append(sample)
         generated_ids = [int(sample.token_id)]
-        _gguf_queue_json_object_close_if_needed(
+        gguf_queue_json_object_close_if_needed(
             state,
             self.tokenizer,
-            _gguf_token_text(self.tokenizer, sample),
+            gguf_token_text(self.tokenizer, sample),
             remaining_tokens=request.max_tokens - len(generated_ids),
         )
-        if _gguf_finished(generated_ids, self.tokenizer, request):
+        if gguf_finished(generated_ids, self.tokenizer, request):
             return _gguf_generation_output(
                 self.tokenizer,
                 samples,
-                finish_details=_gguf_finish_details(generated_ids, self.tokenizer, request, state),
+                finish_details=gguf_finish_details(generated_ids, self.tokenizer, request, state),
                 telemetry=_gguf_telemetry(
                     prompt_ids,
                     generated_ids,
@@ -6919,18 +6927,18 @@ class Qwen35GGUFBringupGenerator:
             sample = _select_from_gguf_logits(step, sampling_request, state, self.tokenizer)
             samples.append(sample)
             generated_ids.append(int(sample.token_id))
-            _gguf_queue_json_object_close_if_needed(
+            gguf_queue_json_object_close_if_needed(
                 state,
                 self.tokenizer,
-                _gguf_token_text(self.tokenizer, sample),
+                gguf_token_text(self.tokenizer, sample),
                 remaining_tokens=request.max_tokens - len(generated_ids),
             )
-            if _gguf_finished(generated_ids, self.tokenizer, request):
+            if gguf_finished(generated_ids, self.tokenizer, request):
                 break
         return _gguf_generation_output(
             self.tokenizer,
             samples,
-            finish_details=_gguf_finish_details(generated_ids, self.tokenizer, request, state),
+            finish_details=gguf_finish_details(generated_ids, self.tokenizer, request, state),
             telemetry=_gguf_telemetry(
                 prompt_ids,
                 generated_ids,
@@ -6959,11 +6967,11 @@ class Qwen35GGUFBringupGenerator:
         result = session.prefill(prompt_ids, return_logits=False)
         raise_if_generation_deadline_expired(request)
         generated_ids.append(int(result.token_id))
-        finished = _gguf_finished(generated_ids, self.tokenizer, request)
+        finished = gguf_finished(generated_ids, self.tokenizer, request)
         yield GenerationStreamChunk(
             decoder.feed(generated_ids[-1], final=finished or len(generated_ids) >= request.max_tokens),
             finish_details=(
-                _gguf_finish_details(generated_ids, self.tokenizer, request)
+                gguf_finish_details(generated_ids, self.tokenizer, request)
                 if finished or len(generated_ids) >= request.max_tokens
                 else None
             ),
@@ -6988,11 +6996,11 @@ class Qwen35GGUFBringupGenerator:
             step = session.step(generated_ids[-1], return_logits=False)
             raise_if_generation_deadline_expired(request)
             generated_ids.append(int(step.token_id))
-            finished = _gguf_finished(generated_ids, self.tokenizer, request)
+            finished = gguf_finished(generated_ids, self.tokenizer, request)
             yield GenerationStreamChunk(
                 decoder.feed(generated_ids[-1], final=finished or len(generated_ids) >= request.max_tokens),
                 finish_details=(
-                    _gguf_finish_details(generated_ids, self.tokenizer, request)
+                    gguf_finish_details(generated_ids, self.tokenizer, request)
                     if finished or len(generated_ids) >= request.max_tokens
                     else None
                 ),
@@ -7022,7 +7030,7 @@ class Qwen35GGUFBringupGenerator:
         row_index: int,
         tokenize_ms: float,
     ) -> Iterator[GenerationStreamChunk]:
-        sampling_request = _request_with_tokenizer_eos(request, self.tokenizer)
+        sampling_request = request_with_tokenizer_eos(request, self.tokenizer)
         telemetry_timing = {"tokenize_ms": max(0.0, float(tokenize_ms))}
         state = row_sampling_state(sampling_request, prompt_ids, row_index=row_index)
         generated_ids: list[int] = []
@@ -7034,18 +7042,18 @@ class Qwen35GGUFBringupGenerator:
         full_vocab_logits_d2h, logits_d2h_bytes = _gguf_logits_d2h_metadata(result)
         sample = _select_from_gguf_logits(result, sampling_request, state, self.tokenizer)
         generated_ids.append(int(sample.token_id))
-        _gguf_queue_json_object_close_if_needed(
+        gguf_queue_json_object_close_if_needed(
             state,
             self.tokenizer,
-            _gguf_token_text(self.tokenizer, sample),
+            gguf_token_text(self.tokenizer, sample),
             remaining_tokens=request.max_tokens - len(generated_ids),
         )
-        finished = _gguf_finished(generated_ids, self.tokenizer, sampling_request)
+        finished = gguf_finished(generated_ids, self.tokenizer, sampling_request)
         yield GenerationStreamChunk(
             decoder.feed(generated_ids[-1], final=finished or len(generated_ids) >= sampling_request.max_tokens),
             token_logprobs=_gguf_stream_token_logprobs(self.tokenizer, sample, sampling_request),
             finish_details=(
-                _gguf_finish_details(generated_ids, self.tokenizer, sampling_request, state)
+                gguf_finish_details(generated_ids, self.tokenizer, sampling_request, state)
                 if finished or len(generated_ids) >= sampling_request.max_tokens
                 else None
             ),
@@ -7076,18 +7084,18 @@ class Qwen35GGUFBringupGenerator:
             full_vocab_logits_d2h, logits_d2h_bytes = _gguf_logits_d2h_metadata(step)
             sample = _select_from_gguf_logits(step, sampling_request, state, self.tokenizer)
             generated_ids.append(int(sample.token_id))
-            _gguf_queue_json_object_close_if_needed(
+            gguf_queue_json_object_close_if_needed(
                 state,
                 self.tokenizer,
-                _gguf_token_text(self.tokenizer, sample),
+                gguf_token_text(self.tokenizer, sample),
                 remaining_tokens=request.max_tokens - len(generated_ids),
             )
-            finished = _gguf_finished(generated_ids, self.tokenizer, sampling_request)
+            finished = gguf_finished(generated_ids, self.tokenizer, sampling_request)
             yield GenerationStreamChunk(
                 decoder.feed(generated_ids[-1], final=finished or len(generated_ids) >= sampling_request.max_tokens),
                 token_logprobs=_gguf_stream_token_logprobs(self.tokenizer, sample, sampling_request),
                 finish_details=(
-                    _gguf_finish_details(generated_ids, self.tokenizer, sampling_request, state)
+                    gguf_finish_details(generated_ids, self.tokenizer, sampling_request, state)
                     if finished or len(generated_ids) >= sampling_request.max_tokens
                     else None
                 ),
@@ -10281,9 +10289,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         )
         batch_id = self._next_batch_id
         self._next_batch_id += 1
-        plan = _gguf_sampler_plan(
+        plan = gguf_sampler_plan(
             request,
-            native_gpu_available=_native_gpu_sampler_requested(),
+            native_gpu_available=native_gpu_sampler_requested(),
         )
         native_greedy = (
             plan.mode is SamplingMode.GREEDY_FAST
@@ -10295,7 +10303,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         )
         native_sampler = (
             native_sampled
-            and _gguf_native_sampler_plan_enabled(request, plan)
+            and gguf_native_sampler_plan_enabled(request, plan)
         )
         now = time.perf_counter()
         for row_index, (request_id, prompt_ids) in enumerate(zip(ids, prompts, strict=True)):
@@ -10968,7 +10976,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     GeneratedToken(
                         row.request_id,
                         int(slot.generated_ids[-1]),
-                        finished=_gguf_finished(
+                        finished=gguf_finished(
                             slot.generated_ids,
                             self.generator.tokenizer,
                             row.sampling_request or row.request,
@@ -11163,7 +11171,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     GeneratedToken(
                         request_id,
                         int(slot.generated_ids[-1]),
-                        finished=_gguf_finished(
+                        finished=gguf_finished(
                             slot.generated_ids,
                             self.generator.tokenizer,
                             row.sampling_request or row.request,
@@ -11298,7 +11306,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self.generator.last_batch_generation = _gguf_last_batch_generation(
             self.generator.tokenizer,
             request,
-            _gguf_sampler_plan(
+            gguf_sampler_plan(
                 request,
                 native_gpu_available=any_native_sampler,
             ),
@@ -12013,7 +12021,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row: _GGUFResidentLoopRow,
     ) -> tuple[GenerationRequest, RowSamplingState]:
         if row.sampling_request is None and row.sampling_state is None:
-            sampling_request = _request_with_tokenizer_eos(
+            sampling_request = request_with_tokenizer_eos(
                 row.request,
                 self.generator.tokenizer,
             )
@@ -12023,11 +12031,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 row_index=row.row_index,
             )
             row.sampling_request = sampling_request
-            row.sampler_plan = _gguf_sampler_plan(
+            row.sampler_plan = gguf_sampler_plan(
                 sampling_request,
-                native_gpu_available=_native_gpu_sampler_requested(),
+                native_gpu_available=native_gpu_sampler_requested(),
             )
-            row.native_sampler = _gguf_native_sampler_plan_enabled(
+            row.native_sampler = gguf_native_sampler_plan_enabled(
                 sampling_request,
                 row.sampler_plan,
             )
@@ -12071,10 +12079,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             sample = native_sample
             full_vocab_logits_d2h, logits_d2h_bytes = False, 0
         token = int(sample.token_id)
-        _gguf_queue_json_object_close_if_needed(
+        gguf_queue_json_object_close_if_needed(
             sampling_state,
             self.generator.tokenizer,
-            _gguf_token_text(self.generator.tokenizer, sample),
+            gguf_token_text(self.generator.tokenizer, sample),
             remaining_tokens=max(0, int(sampling_request.max_tokens) - 1),
         )
         self._route_counts["native_sampled_prefill_rows"] += 1
@@ -12111,7 +12119,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             session_pool_key=lease.pool_key,
             done=(
                 int(sampling_request.max_tokens) <= 1
-                or _gguf_finished(
+                or gguf_finished(
                     (token,),
                     self.generator.tokenizer,
                     sampling_request,
@@ -13019,7 +13027,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             session_pool_key=lease.pool_key,
             done=(
                 int(row.request.max_tokens) <= 1
-                or _gguf_finished((token,), self.generator.tokenizer, row.request)
+                or gguf_finished((token,), self.generator.tokenizer, row.request)
             ),
             native_compact_prefill=bool(native_compact_prefill),
         )
@@ -13052,7 +13060,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if row.native_sampled:
             raise RuntimeError("sampled GGUF rows must use incremental resident model steps")
         self._route_counts["resident_fallback_requests"] += 1
-        plan = _gguf_sampler_plan(row.request)
+        plan = gguf_sampler_plan(row.request)
         fallback_reason = (
             "zero_max_tokens"
             if int(row.request.max_tokens) == 0
@@ -13844,10 +13852,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 row.full_vocab_logits_d2h = full_vocab_logits_d2h
                 row.logits_d2h_bytes = logits_d2h_bytes
         row.samples.append(sample)
-        _gguf_queue_json_object_close_if_needed(
+        gguf_queue_json_object_close_if_needed(
             sampling_state,
             self.generator.tokenizer,
-            _gguf_token_text(self.generator.tokenizer, sample),
+            gguf_token_text(self.generator.tokenizer, sample),
             remaining_tokens=max(
                 0,
                 int(sampling_request.max_tokens) - len(row.samples),
@@ -13877,7 +13885,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         finish_request = row.sampling_request or row.request
         slot.done = (
             len(slot.generated_ids) >= int(finish_request.max_tokens)
-            or _gguf_finished(
+            or gguf_finished(
                 slot.generated_ids,
                 self.generator.tokenizer,
                 finish_request,
@@ -14010,7 +14018,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             del pending[index]
             if not pending:
                 self._cycle_token_samples.pop(int(request_id), None)
-            return _gguf_token_logprob(self.generator.tokenizer, sample)
+            return gguf_token_logprob(self.generator.tokenizer, sample)
         return None
 
     def _native_stream_chunk(self, row: _GGUFResidentLoopRow) -> GenerationStreamChunk:
@@ -14052,7 +14060,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 else ()
             ),
             finish_details=(
-                _gguf_finish_details(
+                gguf_finish_details(
                     generated_ids,
                     self.generator.tokenizer,
                     request,
@@ -14108,7 +14116,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         finish_details = (
             completed.finish_details
             if completed.finish_reason in {"cancel", "disconnect", "timeout"}
-            else _gguf_finish_details(
+            else gguf_finish_details(
                 generated_ids,
                 self.generator.tokenizer,
                 request,
@@ -14119,7 +14127,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         # Speculative outputs have token IDs but no per-token SampleResult.
         # A prefill-only sample list must not truncate the visible completion.
         token_logprobs = tuple(
-            _gguf_token_logprob(self.generator.tokenizer, sample)
+            gguf_token_logprob(self.generator.tokenizer, sample)
             for sample in row.samples
         ) if len(row.samples) == len(generated_ids) else ()
         execution_path = (
@@ -14235,7 +14243,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         finish_details = (
             completed.finish_details
             if completed is not None and completed.finish_reason in {"cancel", "disconnect", "timeout"}
-            else _gguf_finish_details((), self.generator.tokenizer, row.request)
+            else gguf_finish_details((), self.generator.tokenizer, row.request)
         )
         return GenerationOutput(
             text="",
@@ -14384,16 +14392,7 @@ def _select_from_gguf_logits(
     logits = getattr(result, "logits", None)
     if logits is None:
         raise RuntimeError("GGUF sampled generation requires logits from the resident session")
-    return select_token(
-        logits.reshape(-1),
-        request,
-        state,
-        token_text_for_id=(
-            None
-            if tokenizer is None
-            else lambda token_id: tokenizer.decode([int(token_id)])
-        ),
-    )
+    return gguf_select_token(logits, request, state, tokenizer)
 
 
 def _gguf_logits_d2h_metadata(result: Any) -> tuple[bool | None, int | None]:
@@ -14418,18 +14417,6 @@ def _gguf_logits_d2h_metadata(result: Any) -> tuple[bool | None, int | None]:
     return True, None
 
 
-def _request_with_tokenizer_eos(
-    request: GenerationRequest,
-    tokenizer: Qwen35GGUFTokenizer,
-) -> GenerationRequest:
-    if request.eos_token_id is not None:
-        return request
-    eos_token_id = getattr(tokenizer, "eos_token_id", None)
-    if eos_token_id is None:
-        return request
-    return replace(request, eos_token_id=int(eos_token_id))
-
-
 def _gguf_generation_output(
     tokenizer: Qwen35GGUFTokenizer,
     samples,
@@ -14437,7 +14424,7 @@ def _gguf_generation_output(
     finish_details: FinishDetails,
     telemetry: GenerationTelemetry | None = None,
 ) -> GenerationOutput:
-    token_logprobs = tuple(_gguf_token_logprob(tokenizer, sample) for sample in samples)
+    token_logprobs = tuple(gguf_token_logprob(tokenizer, sample) for sample in samples)
     return GenerationOutput(
         text=tokenizer.decode(tuple(token.token_id for token in token_logprobs)),
         token_logprobs=token_logprobs,
@@ -14483,26 +14470,7 @@ def _gguf_stream_token_logprobs(
 ) -> tuple[TokenLogprob, ...]:
     if not request.logprobs and int(request.top_logprobs) <= 0:
         return ()
-    return (_gguf_token_logprob(tokenizer, sample),)
-
-
-def _gguf_token_logprob(tokenizer: Qwen35GGUFTokenizer, sample: Any) -> TokenLogprob:
-    return TokenLogprob(
-        token_id=sample.token_id,
-        token_text=_gguf_token_text(tokenizer, sample),
-        logprob=sample.logprob,
-        top_logprobs=tuple(
-            (token_id, tokenizer.decode([int(token_id)]), logprob)
-            for token_id, logprob in sample.top_logprobs
-        ),
-    )
-
-
-def _gguf_token_text(tokenizer: Qwen35GGUFTokenizer, sample: Any) -> str:
-    token_text = getattr(sample, "token_text", None)
-    if token_text is not None:
-        return str(token_text)
-    return tokenizer.decode([int(sample.token_id)])
+    return (gguf_token_logprob(tokenizer, sample),)
 
 
 def _gguf_last_batch_generation(
@@ -14733,7 +14701,7 @@ def _gguf_scheduler_token_chunks(
                     else ()
                 ),
                 finish_details=(
-                    _gguf_finish_details(prefix, tokenizer, request)
+                    gguf_finish_details(prefix, tokenizer, request)
                     if final
                     else None
                 ),
@@ -14792,20 +14760,6 @@ def _gguf_scheduler_token_chunk_payload(
     return payload
 
 
-def _gguf_queue_json_object_close_if_needed(
-    state: RowSamplingState,
-    tokenizer: Qwen35GGUFTokenizer,
-    token_text: str,
-    *,
-    remaining_tokens: int,
-) -> None:
-    state.observe_text_for_json_object_close(
-        token_text,
-        remaining_tokens=remaining_tokens,
-        encode_text=lambda text: tuple(int(token) for token in tokenizer.encode(str(text))),
-    )
-
-
 def _gguf_telemetry(
     prompt_ids: list[int] | tuple[int, ...],
     generated_ids: list[int] | tuple[int, ...],
@@ -14835,33 +14789,17 @@ def _gguf_telemetry(
         timing_scope = "choice"
         group_rows = 1 if group_rows is None else int(group_rows)
         timing_owner = True if timing_owner is None else bool(timing_owner)
-    plan = _gguf_sampler_plan(request) if sampler_plan is None else sampler_plan
-    state_payload = _gguf_decode_state_from_sampling_state(sampling_state)
-    forced_token_id, forced_token_reason, forced_tokens_remaining = _gguf_forced_token_metadata(forced_sample)
+    plan = gguf_sampler_plan(request) if sampler_plan is None else sampler_plan
+    selection = gguf_selection_telemetry(
+        generated_ids, request, plan=plan, state=sampling_state, sample=forced_sample
+    )
+    if phase:
+        selection["phase"] = phase
     return GenerationTelemetry.from_decode_counts(
         request_id=request_id,
         row_index=row_index,
         prompt_tokens=len(prompt_ids),
         generated_tokens=len(generated_ids),
-        phase=phase or state_payload.get("phase", "done"),
-        reasoning_tokens=int(state_payload.get("reasoning_tokens", 0)),
-        answer_tokens=int(state_payload.get("answer_tokens", 0)),
-        forced_tokens_pending=tuple(state_payload.get("forced_tokens_pending", ())),
-        forced_token_id=forced_token_id,
-        forced_token_reason=forced_token_reason,
-        forced_tokens_remaining=forced_tokens_remaining,
-        post_thinking_forced_tokens_pending=tuple(state_payload.get("post_thinking_forced_tokens_pending", ())),
-        post_thinking_forced_token_reason=state_payload.get("post_thinking_forced_token_reason"),
-        force_sequence_completion_token_sequences=tuple(
-            tuple(sequence) for sequence in state_payload.get("force_sequence_completion_token_sequences", ())
-        ),
-        force_sequence_completion_reason=state_payload.get("force_sequence_completion_reason"),
-        budget_pressure=state_payload.get("budget_pressure"),
-        sampler_mode=plan.mode.value,
-        stop_suffix_state=_gguf_stop_suffix_state(generated_ids, request.stop_token_sequences),
-        active_processors=plan.active_processors,
-        sampler_fast_path_blockers=plan.fast_path_blockers,
-        sampler_fallback_reason=plan.fallback_reason,
         full_vocab_logits_d2h=full_vocab_logits_d2h,
         logits_d2h_bytes=logits_d2h_bytes,
         execution_path=execution_path,
@@ -14875,165 +14813,8 @@ def _gguf_telemetry(
         group_rows=group_rows,
         timing_owner=timing_owner,
         diagnostics=diagnostics,
+        **selection,
     )
-
-
-def _gguf_forced_token_metadata(sample: Any | None) -> tuple[int | None, str | None, int | None]:
-    if sample is None or not bool(getattr(sample, "forced", False)):
-        return None, None, None
-    return (
-        int(getattr(sample, "token_id")),
-        None if getattr(sample, "forced_reason", None) is None else str(getattr(sample, "forced_reason")),
-        max(0, int(getattr(sample, "forced_tokens_remaining", 0))),
-    )
-
-
-def _gguf_decode_state_from_sampling_state(state: RowSamplingState | None) -> dict[str, Any]:
-    if state is None:
-        return {}
-    payload: dict[str, Any] = {}
-    if state.forced_tokens:
-        payload["forced_tokens_pending"] = state.forced_tokens
-    if state.post_thinking_forced_tokens_pending.pending_tokens:
-        payload["post_thinking_forced_tokens_pending"] = state.post_thinking_forced_tokens_pending.pending_tokens
-    if state.post_thinking_forced_token_reason is not None:
-        payload["post_thinking_forced_token_reason"] = state.post_thinking_forced_token_reason
-    if state.force_sequence_completion_token_sequences:
-        payload["force_sequence_completion_token_sequences"] = state.force_sequence_completion_token_sequences
-    if state.force_sequence_completion_reason is not None:
-        payload["force_sequence_completion_reason"] = state.force_sequence_completion_reason
-    budget = state.thinking_budget
-    if budget is None:
-        return payload
-    payload["phase"] = str(budget.phase)
-    payload["reasoning_tokens"] = int(budget.reasoning_tokens)
-    payload["answer_tokens"] = int(budget.answer_tokens)
-    forced_reason = getattr(budget.forced_tokens, "reason", None)
-    pressure = "hard_close" if forced_reason == "thinking_hard_close" else budget.budget_pressure
-    if pressure is not None:
-        payload["budget_pressure"] = str(pressure)
-    return payload
-
-
-def _gguf_stop_suffix_state(
-    generated_ids: list[int] | tuple[int, ...],
-    stop_token_sequences: tuple[tuple[int, ...], ...],
-) -> dict[str, Any] | None:
-    if not stop_token_sequences:
-        return None
-    payload = token_sequence_state_for_tokens(generated_ids, stop_token_sequences).to_json_dict()
-    return payload or None
-
-
-def _gguf_finished(
-    generated_ids: list[int] | tuple[int, ...],
-    tokenizer: Qwen35GGUFTokenizer,
-    request: GenerationRequest,
-) -> bool:
-    if not generated_ids:
-        return False
-    token_id = int(generated_ids[-1])
-    eos_token_id = (
-        getattr(tokenizer, "eos_token_id", None)
-        if request.eos_token_id is None
-        else request.eos_token_id
-    )
-    if (
-        not request.ignore_eos
-        and eos_token_id is not None
-        and token_id == int(eos_token_id)
-    ):
-        return True
-    if token_id in {int(stop_id) for stop_id in request.stop_token_ids}:
-        return True
-    for sequence in request.stop_token_sequences:
-        if len(sequence) <= 0 or len(sequence) > len(generated_ids):
-            continue
-        if tuple(int(token) for token in generated_ids[-len(sequence) :]) == sequence:
-            return True
-    return False
-
-
-def _gguf_finish_details(
-    generated_ids: list[int] | tuple[int, ...],
-    tokenizer: Qwen35GGUFTokenizer,
-    request: GenerationRequest,
-    state: RowSamplingState | None = None,
-    *,
-    sampler_plan: Any | None = None,
-) -> FinishDetails:
-    details: FinishDetails
-    sampler_mode = (
-        _sampler_mode_value(request)
-        if sampler_plan is None
-        else str(sampler_plan.mode.value)
-    )
-    if generated_ids:
-        token_id = int(generated_ids[-1])
-        eos_token_id = (
-            getattr(tokenizer, "eos_token_id", None)
-            if request.eos_token_id is None
-            else request.eos_token_id
-        )
-        if (
-            not request.ignore_eos
-            and eos_token_id is not None
-            and token_id == int(eos_token_id)
-        ):
-            details = FinishDetails(reason="eos", eos_token_id=token_id, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-        if token_id in {int(stop_id) for stop_id in request.stop_token_ids}:
-            details = FinishDetails(reason="stop", stop_sequence=(token_id,), sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-        sequence = _gguf_stop_sequence_match(generated_ids, request.stop_token_sequences)
-        if sequence:
-            details = FinishDetails(reason="stop", stop_sequence=sequence, sampler_mode=sampler_mode)
-            return finish_details_with_sampling_state(details, state)
-    if len(generated_ids) >= max(0, int(request.max_tokens)):
-        details = FinishDetails(reason="length", length_limit=request.max_tokens, sampler_mode=sampler_mode)
-        return finish_details_with_sampling_state(details, state)
-    details = FinishDetails(reason="stop", sampler_mode=sampler_mode)
-    return finish_details_with_sampling_state(details, state)
-
-
-def _gguf_stop_sequence_match(
-    generated_ids: list[int] | tuple[int, ...],
-    stop_token_sequences: tuple[tuple[int, ...], ...],
-) -> tuple[int, ...]:
-    return token_sequence_state_for_tokens(generated_ids, stop_token_sequences).matched_sequence
-
-
-def _sampler_mode_value(request: GenerationRequest) -> str:
-    return _gguf_sampler_plan(request).mode.value
-
-
-def _gguf_sampler_plan(
-    request: GenerationRequest,
-    *,
-    native_gpu_available: bool = False,
-):
-    native_requested = _native_gpu_sampler_requested()
-    return plan_sampler(
-        request,
-        native_gpu_available=bool(native_gpu_available and native_requested),
-        native_gpu_requested=native_requested,
-    )
-
-
-def _gguf_native_sampler_plan_enabled(
-    request: GenerationRequest,
-    plan: Any,
-) -> bool:
-    return bool(
-        plan.native_gpu_available
-        and plan.mode is SamplingMode.GPU_SAMPLE
-        and supports_native_gpu_sampling(request)
-    )
-
-
-def _native_gpu_sampler_requested() -> bool:
-    value = os.environ.get("HIPENGINE_QWEN35_NATIVE_SAMPLER")
-    return value is None or value.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
 def make_qwen35_gguf_bringup_generator(

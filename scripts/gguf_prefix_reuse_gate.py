@@ -864,11 +864,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if sampler_mode == "processed_argmax":
             from hipengine.generation.sampling import row_sampling_state
             from hipengine.generation.qwen35_gguf import (
-                _request_with_tokenizer_eos,
+                request_with_tokenizer_eos,
                 _select_from_gguf_logits,
             )
 
-            oracle_request = _request_with_tokenizer_eos(
+            oracle_request = request_with_tokenizer_eos(
                 continuation_request,
                 runner.generator.tokenizer,
             )

@@ -2289,8 +2289,8 @@ def test_gguf_resident_sampler_plan_admits_only_supported_stochastic_rows(
         force_sequence_completion_reason="tool_call_sequence_completion",
     )
 
-    direct = qwen35_gguf._gguf_sampler_plan(strict)
-    resident = qwen35_gguf._gguf_sampler_plan(
+    direct = qwen35_gguf.gguf_sampler_plan(strict)
+    resident = qwen35_gguf.gguf_sampler_plan(
         strict,
         native_gpu_available=True,
     )
@@ -2301,38 +2301,38 @@ def test_gguf_resident_sampler_plan_admits_only_supported_stochastic_rows(
     assert resident.mode is SamplingMode.PROCESSED_ARGMAX
     assert resident.native_gpu_available is True
     assert resident.fallback_reason == "processed_logits_required"
-    assert qwen35_gguf._gguf_native_sampler_plan_enabled(strict, resident) is False
+    assert qwen35_gguf.gguf_native_sampler_plan_enabled(strict, resident) is False
 
     dynamic = _request(temperature=0.8, json_object_close_forcing=True)
-    dynamic_plan = qwen35_gguf._gguf_sampler_plan(
+    dynamic_plan = qwen35_gguf.gguf_sampler_plan(
         dynamic,
         native_gpu_available=True,
     )
     assert dynamic_plan.mode is SamplingMode.HOST_LOGITS_SAMPLE
     assert dynamic_plan.fallback_reason == "native_gpu_unsupported_request"
-    assert qwen35_gguf._gguf_native_sampler_plan_enabled(dynamic, dynamic_plan) is False
+    assert qwen35_gguf.gguf_native_sampler_plan_enabled(dynamic, dynamic_plan) is False
 
     sampled = _request(temperature=0.8, top_k=8, seed=3)
-    sampled_plan = qwen35_gguf._gguf_sampler_plan(
+    sampled_plan = qwen35_gguf.gguf_sampler_plan(
         sampled,
         native_gpu_available=True,
     )
     assert sampled_plan.mode is SamplingMode.GPU_SAMPLE
-    assert qwen35_gguf._gguf_native_sampler_plan_enabled(sampled, sampled_plan) is True
+    assert qwen35_gguf.gguf_native_sampler_plan_enabled(sampled, sampled_plan) is True
 
     for unsupported in (
         _request(temperature=0.8, top_k=65, seed=3),
         _request(temperature=0.8, top_k=2, top_logprobs=3, seed=3),
         _request(temperature=0.8, top_k=8, seed=3, forced_tokens_pending=(7,)),
     ):
-        unsupported_plan = qwen35_gguf._gguf_sampler_plan(
+        unsupported_plan = qwen35_gguf.gguf_sampler_plan(
             unsupported,
             native_gpu_available=True,
         )
         assert unsupported_plan.mode is SamplingMode.HOST_LOGITS_SAMPLE
         assert unsupported_plan.fallback_reason == "native_gpu_unsupported_request"
         assert (
-            qwen35_gguf._gguf_native_sampler_plan_enabled(
+            qwen35_gguf.gguf_native_sampler_plan_enabled(
                 unsupported,
                 unsupported_plan,
             )
@@ -2620,7 +2620,7 @@ def test_gguf_sampled_packed_unavailable_reports_model_serial_fallback(monkeypat
         top_k=1,
         row_seeds=(17, 29),
     )
-    sampling_request = qwen35_gguf._request_with_tokenizer_eos(request, tokenizer)
+    sampling_request = qwen35_gguf.request_with_tokenizer_eos(request, tokenizer)
     rows = []
     for row_index, (request_id, prompt_ids) in enumerate(((10, (10, 11)), (11, (20,)))):
         state = qwen35_gguf.row_sampling_state(
@@ -2679,7 +2679,7 @@ def test_gguf_sampled_packed_unavailable_reports_model_serial_fallback(monkeypat
 
 def test_gguf_resident_stream_reuses_registered_sampler_plan(monkeypatch) -> None:
     request = _request(max_tokens=2, ignore_eos=True)
-    plan = qwen35_gguf._gguf_sampler_plan(request)
+    plan = qwen35_gguf.gguf_sampler_plan(request)
     slot = qwen35_gguf._GGUFARServingSlot(
         request_id=1,
         prompt_ids=[10, 11],
@@ -2710,7 +2710,7 @@ def test_gguf_resident_stream_reuses_registered_sampler_plan(monkeypatch) -> Non
 
     monkeypatch.setattr(
         qwen35_gguf,
-        "_gguf_sampler_plan",
+        "gguf_sampler_plan",
         lambda request: (_ for _ in ()).throw(
             AssertionError(f"registered sampler plan was recomputed: {request!r}")
         ),
@@ -2749,15 +2749,17 @@ def test_gguf_resident_stream_reuses_registered_sampler_plan(monkeypatch) -> Non
 
 
 def test_gguf_empty_stop_suffix_skips_history_scan(monkeypatch) -> None:
+    from hipengine.generation import qwen35_gguf_selection
+
     monkeypatch.setattr(
-        qwen35_gguf,
+        qwen35_gguf_selection,
         "token_sequence_state_for_tokens",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError(f"empty stop policy must not scan token history: {args!r} {kwargs!r}")
         ),
     )
 
-    assert qwen35_gguf._gguf_stop_suffix_state((1, 2, 3), ()) is None
+    assert qwen35_gguf_selection.gguf_stop_suffix_state((1, 2, 3), ()) is None
 
 
 def test_gguf_resident_prepare_is_idempotent_at_full_occupancy() -> None:

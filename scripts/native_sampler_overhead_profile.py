@@ -33,7 +33,7 @@ from hipengine.core.dtype import DType
 from hipengine.generation.qwen35_paro import (
     _configure_host_sampler,
     _configure_native_sampler,
-    _request_with_tokenizer_eos,
+    request_with_tokenizer_eos,
 )
 from hipengine.generation.registry import GenerationRequest
 from hipengine.generation.sampling import plan_sampler, row_sampling_state
@@ -201,7 +201,7 @@ def _make_request(
         kv_storage="bf16",
         seed=123,
     )
-    request = _request_with_tokenizer_eos(request, session.tokenizer)
+    request = request_with_tokenizer_eos(request, session.tokenizer)
     state = row_sampling_state(request, tuple([prompt_token] * prompt_length), row_index=0)
     plan = plan_sampler(request, native_gpu_available=native, native_gpu_requested=native)
     return request, state, plan

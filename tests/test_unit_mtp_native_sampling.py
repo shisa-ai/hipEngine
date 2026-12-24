@@ -139,7 +139,7 @@ def test_sampled_mtp_output_decodes_all_committed_tokens(monkeypatch):
     runner.generator = SimpleNamespace(tokenizer=tokenizer)
     runner._request_diagnostics = lambda *args, **kwargs: {}
     monkeypatch.setattr(gguf, "_gguf_telemetry", lambda *args, **kwargs: None)
-    monkeypatch.setattr(gguf, "_gguf_finish_details", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gguf, "gguf_finish_details", lambda *args, **kwargs: None)
     row = gguf._GGUFResidentLoopRow(
         request_id=1, batch_id=1, row_index=0, prompt_ids=(7,),
         request=GenerationRequest(
@@ -173,7 +173,7 @@ def test_native_mtp_output_publishes_counts_only_in_diagnostics(monkeypatch):
     }
     captured = []
     monkeypatch.setattr(gguf, "_gguf_telemetry", lambda *args, **kwargs: captured.append(kwargs))
-    monkeypatch.setattr(gguf, "_gguf_finish_details", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gguf, "gguf_finish_details", lambda *args, **kwargs: None)
     row = gguf._GGUFResidentLoopRow(
         request_id=1, batch_id=1, row_index=0, prompt_ids=(7,),
         request=GenerationRequest(

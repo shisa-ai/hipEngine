@@ -123,7 +123,7 @@ def try_prefill_ar_serving_slots_batch(generator: Any, slots: list[Any], request
 
 
 def finish_ar_serving_slot_prefill(generator: Any, slot: Any, token_id: int, request: Any) -> None:
-    from hipengine.generation.qwen35_gguf import _gguf_finished
+    from hipengine.generation.qwen35_gguf_selection import gguf_finished
 
     prev_token = int(token_id)
     generated_ids = [prev_token]
@@ -132,7 +132,7 @@ def finish_ar_serving_slot_prefill(generator: Any, slot: Any, token_id: int, req
     slot.generated_ids = generated_ids
     slot.done = (
         len(generated_ids) >= int(request.max_tokens)
-        or _gguf_finished(generated_ids, generator.tokenizer, request)
+        or gguf_finished(generated_ids, generator.tokenizer, request)
     )
 
 
@@ -315,7 +315,7 @@ def ar_serving_slot_chunks(live_slots: list[Any]) -> list[list[Any]]:
 
 
 def record_ar_serving_token(generator: Any, slot: Any, token_id: int, request: Any) -> None:
-    from hipengine.generation.qwen35_gguf import _gguf_finished
+    from hipengine.generation.qwen35_gguf_selection import gguf_finished
 
     token = int(token_id)
     slot.generated_ids.append(token)
@@ -323,7 +323,7 @@ def record_ar_serving_token(generator: Any, slot: Any, token_id: int, request: A
     slot.seq_position += 1
     slot.done = (
         len(slot.generated_ids) >= int(request.max_tokens)
-        or _gguf_finished(slot.generated_ids, generator.tokenizer, request)
+        or gguf_finished(slot.generated_ids, generator.tokenizer, request)
     )
 
 
@@ -380,7 +380,7 @@ def generate_ar_serving_slots(generator: Any, shared_runner: Any, request: Any, 
     from hipengine.generation.qwen35_gguf import (
         GenerationOutput,
         _encode_prompt_timed,
-        _gguf_finish_details,
+        gguf_finish_details,
         _gguf_last_batch_generation,
         _gguf_telemetry,
         _new_gguf_timing_batch_id,
@@ -426,7 +426,7 @@ def generate_ar_serving_slots(generator: Any, shared_runner: Any, request: Any, 
                 GenerationOutput(
                     text=text,
                     generated_token_ids=generated_ids,
-                    finish_details=_gguf_finish_details(generated_ids, generator.tokenizer, request),
+                    finish_details=gguf_finish_details(generated_ids, generator.tokenizer, request),
                     telemetry=_gguf_telemetry(
                         slot.prompt_ids,
                         generated_ids,

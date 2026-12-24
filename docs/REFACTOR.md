@@ -2027,19 +2027,6 @@ eager visit bit for bit there too. On that host the graph is worth 1.41 to 1.46 
 recorded graph: a session switch re-records it, and the lockstep path that serves several streams
 at once does not use it. Remove the flag when no profile selects an eager resident decode.
 
-### R0537 — Shared Qwen GGUF token-selection and finish owner
-
-Owner: `hipengine/generation/qwen35_gguf_dflash2.py`.
-
-Scope: `TargetControl` applies the autoregressive route's own selection and finish rules, but
-reaches them as private helpers of `hipengine/generation/qwen35_gguf.py` and rebuilds the sampler
-telemetry dictionary itself. A sampling field added to the autoregressive route can be missed here.
-
-Done when: one small Qwen GGUF module owns token selection, finish details and sampler telemetry,
-and both the autoregressive route and `TargetControl` call it.
-**Clearing action:** move the helpers, then run `tests/test_unit_qwen35_dflash2_cycle.py`,
-`tests/test_unit_sampling.py` and a sampled and a tool-call request through `hipengine serve`.
-
 ### R0538 — Verifier-published logits for DFlash2 sampling
 
 Owner: `hipengine/speculative/dflash2_cycle.py`.
