@@ -15,13 +15,19 @@ import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.kernels.hip_gfx1151 import ternary_g128
+from hipengine.kernels.hip_gfx1151.nemochonk_expand import nemochonk_bf16_tile_product_packed
 from hipengine.loading.nemochonk import float32_to_bf16_bits
 from hipengine.loading.nemochonk_gguf import EXPERT_STACKS, NemochonkGGUFWeights
 from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.runtime.nemochonk_device import NemochonkDeviceError, NemochonkDeviceWeights, _pread_into
 
-# Rows of a packed product per launch; experts run this many tokens at a time.
-_ROWS = 16
+# Largest prompt batch; longer prompts run in several.
+_MAX_BATCH = 4096
+# Up to this many tokens, routed experts run one product per route instead of being sorted by expert.
+_ROUTED_TOKENS = 16
+# Dense products unpack their weights to BF16 from this many rows on gfx1151; int8 panels are faster below.
+_BF16_ROWS = 1024
+_TILE_ROWS = 64
 _UPLOAD_BYTES = 64 << 20
 
 
@@ -56,6 +62,8 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         self._matrices: dict[int, _Matrix] = {}
         self._experts: dict[int, dict[str, _Experts]] = {}
         self._signs: dict[int, int] = {}
+        self._shapes: dict[int, tuple[int, int]] = {}
+        self._reserved = 0
         super().__init__(host.spec, host, target_arch=target_arch, runtime=runtime, allocator=allocator,
                          progress=progress)
 
@@ -80,13 +88,26 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
             for fd in self._files.values():
                 os.close(fd)
             self._files.clear()
-        width = max(spec.intermediate_size, spec.expert_hidden_dim * spec.num_shared_experts, spec.hidden_size,
-                    spec.q_width, spec.gdp_output_dim, spec.expert_latent_dim)
-        pairs = _ROWS * spec.num_experts_per_tok
-        self._staged = self._alloc("ternary.staged", max(
-            _ROWS * ternary_g128.staged_bytes(width), pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
-        self._hidden = self._alloc("ternary.hidden", pairs * spec.expert_hidden_dim * 4)
         self.load_seconds = time.perf_counter() - started
+
+    def reserve(self, max_tokens: int) -> int:
+        spec, tokens = self.spec, min(max_tokens, _MAX_BATCH)
+        if tokens > self._reserved:
+            for key in ("ternary.staged", "ternary.hidden", "ternary.inputs", "ternary.weights"):
+                if key in self.ptrs:
+                    self.allocator.free(self.ptrs.pop(key))
+            inputs = max((shape[1] for shape in self._shapes.values()), default=512)
+            pairs = tokens * spec.num_experts_per_tok
+            self._staged = self._alloc("ternary.staged", max(
+                tokens * ternary_g128.staged_bytes(max(inputs, spec.expert_latent_dim)),
+                pairs * ternary_g128.staged_bytes(spec.expert_hidden_dim)))
+            self._hidden = self._alloc(
+                "ternary.hidden", _ROUTED_TOKENS * spec.num_experts_per_tok * spec.expert_hidden_dim * 4)
+            if tokens >= _BF16_ROWS:
+                self._inputs = self._alloc("ternary.inputs", -(-tokens // 128) * 128 * inputs * 2)
+                self._weights = self._alloc("ternary.weights", max(n * k for n, k in self._shapes.values()) * 2)
+            self._reserved = tokens
+        return tokens
 
     def _load_block(self, block, names) -> None:
         spec, b, model = self.spec, block.index, f"model.layers.{block.index}"
@@ -201,6 +222,7 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         done = 0
         for name in names:
             done += self._copy(name, ptr + done)
+        self._shapes[ptr] = (sum(info.shape[0] for info in infos), infos[0].shape[-1])
         self._matrices[ptr] = _Matrix(kinds.pop(), *self._rotation(names, infos[0].shape[-1]))
         return ptr
 
@@ -229,35 +251,57 @@ class NemochonkTernaryDeviceWeights(NemochonkDeviceWeights):
         if matrix is None:
             return False
         options = dict(library=self.library, runtime=self.runtime)
-        for at in range(0, rows, _ROWS):
-            count = min(_ROWS, rows - at)
-            ternary_g128.ternary_stage(x + at * in_features * 2, matrix.signs, self._staged, count, in_features,
-                                       matrix.block, bf16=True, **options)
-            ternary_g128.ternary_product(matrix.kind, self._staged, weight, out + at * out_features * 2,
-                                         out_features, in_features, jobs=count, bf16_out=True, **options)
+        if rows > self._reserved:
+            raise NemochonkDeviceError(f"{rows} rows exceed the reserved {self._reserved}")
+        if rows >= _BF16_ROWS and out_features % 128 == 0:
+            ternary_g128.ternary_rotate_panel(x, matrix.signs, self._inputs, rows, in_features, matrix.block, **options)
+            ternary_g128.ternary_expand_panel(matrix.kind, weight, self._weights, out_features, in_features, **options)
+            nemochonk_bf16_tile_product_packed(self._inputs, self._weights, out, rows, in_features, out_features,
+                                               rows_tile=128, runtime=self.runtime)
+            return True
+        ternary_g128.ternary_stage(x, matrix.signs, self._staged, rows, in_features, matrix.block, bf16=True, **options)
+        if rows == 1:
+            ternary_g128.ternary_product(matrix.kind, self._staged, weight, out, out_features, in_features,
+                                         bf16_out=True, **options)
+        else:
+            ternary_g128.ternary_dense_panel(matrix.kind, self._staged, weight, out, rows, out_features, in_features,
+                                             bf16_out=True, **options)
         return True
 
-    def packed_experts(self, block, ws, tokens) -> bool:
+    def packed_experts(self, block, ws, tokens, glue) -> bool:
         experts, spec = self._experts[block], self.spec
         routes, latent, inner = spec.num_experts_per_tok, spec.expert_latent_dim, spec.expert_hidden_dim
+        up, down, pairs, clamp = experts["w1"], experts["w2"], tokens * routes, spec.activation_clamp_scale
         options = dict(library=self.library, runtime=self.runtime)
-        up, down = experts["w1"], experts["w2"]
-        for at in range(0, tokens, _ROWS):
-            count = min(_ROWS, tokens - at)
-            pairs, first = count * routes, at * routes
-            ids = ws["router_ids"] + first * 4
-            ternary_g128.ternary_stage(ws["routed_in"] + at * latent * 2, up.signs, self._staged, count, latent,
-                                       up.block, bf16=True, **options)
+        ternary_g128.ternary_stage(ws["routed_in"], up.signs, self._staged, tokens, latent, up.block, bf16=True,
+                                   **options)
+        if tokens <= _ROUTED_TOKENS:
+            routed = dict(ids=ws["router_ids"], jobs=pairs, **options)
             for tier in up.tiers:
-                ternary_g128.ternary_product(
-                    tier.kind, self._staged, tier.weight, self._hidden, inner, latent, row_scale=tier.scale, ids=ids,
-                    id_map=tier.id_map, jobs=pairs, jobs_per_x=routes, clamp=spec.activation_clamp_scale, **options)
+                ternary_g128.ternary_product(tier.kind, self._staged, tier.weight, self._hidden, inner, latent,
+                                             row_scale=tier.scale, id_map=tier.id_map, jobs_per_x=routes, clamp=clamp,
+                                             **routed)
             ternary_g128.ternary_stage(self._hidden, down.signs, self._staged, pairs, inner, down.block, **options)
             for tier in down.tiers:
-                ternary_g128.ternary_product(
-                    tier.kind, self._staged, tier.weight, ws["pair_accum"] + first * latent * 4, latent, inner,
-                    row_scale=tier.scale, ids=ids, id_map=tier.id_map, job_weight=ws["router_weights"] + first * 4,
-                    jobs=pairs, **options)
+                ternary_g128.ternary_product(tier.kind, self._staged, tier.weight, ws["pair_accum"], latent, inner,
+                                             row_scale=tier.scale, id_map=tier.id_map,
+                                             job_weight=ws["router_weights"], **routed)
+            return True
+        tiles = tuple(ws[f"chunk_{name}"] for name in ("expert", "start", "rows", "count"))
+        glue.sort_pairs_by_expert(ws["router_ids"], ws["router_weights"], pairs, spec.num_experts, routes,
+                                  ws["expert_offsets"], ws["sorted_tokens"], ws["sorted_weights"], ws["sorted_orig"],
+                                  *tiles, _TILE_ROWS)
+        grouped = dict(tiles=tiles, max_tiles=spec.num_experts + pairs // _TILE_ROWS, **options)
+        for tier in up.tiers:
+            ternary_g128.ternary_routed_panel(tier.kind, self._staged, tier.weight, ws["pair_hidden"], inner, latent,
+                                              row_scale=tier.scale, id_map=tier.id_map, x_row=ws["sorted_tokens"],
+                                              bf16_out=True, clamp=clamp, **grouped)
+        ternary_g128.ternary_stage(ws["pair_hidden"], down.signs, self._staged, pairs, inner, down.block, bf16=True,
+                                   **options)
+        for tier in down.tiers:
+            ternary_g128.ternary_routed_panel(tier.kind, self._staged, tier.weight, ws["pair_accum"], latent, inner,
+                                              row_scale=tier.scale, id_map=tier.id_map, out_row=ws["sorted_orig"],
+                                              row_weight=ws["sorted_weights"], **grouped)
         return True
 
 

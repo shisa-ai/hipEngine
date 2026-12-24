@@ -25,12 +25,12 @@ def case(request, tmp_path_factory):
     from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
 
     free = request.param == "every expert"
-    settings = dict(expert_used_count=16, attention__indexer__top_k=64,
+    settings = dict(expert_used_count=16, attention__indexer__top_k=2048,
                     ssm__decay_lower_bound=-0.05) if free else {}
     host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path_factory.mktemp("ternary") / "m", **settings))
     ref = NemochonkReference(host.spec, host, capacity=64).forward(TOKENS)
     weights = NemochonkTernaryDeviceWeights(host)
-    device = NemochonkDeviceRunner(host.spec, weights, context_length=256)
+    device = NemochonkDeviceRunner(host.spec, weights, context_length=1536)
     yield device, ref, 0.08 if free else None
     device.close()
     weights.free()
@@ -47,6 +47,22 @@ def test_logits_follow_the_reference(case, prefill):
     error = np.linalg.norm(y - ref, axis=-1) / np.linalg.norm(ref, axis=-1)
     assert np.median(error) < 0.06
     assert worst is None or error.max() < worst
+
+
+def test_long_prompts_match_across_batch_sizes(case):
+    """1200 rows take the BF16 products, 300 the int8 panels and 16 one product per route."""
+    runner, _, worst = case
+    if worst is None:
+        pytest.skip("random routers tip on rounding")
+    tokens = [int(t) for t in np.random.default_rng(4).integers(0, 512, 1200)]
+    last = {}
+    for size in (1200, 300, 16):
+        runner.reset()
+        for at in range(0, 1200, size):
+            logits = runner.forward(tokens[at:at + size])
+        last[size] = logits[-1]
+    for size in (300, 16):
+        assert np.linalg.norm(last[size] - last[1200]) < worst * np.linalg.norm(last[1200])
 
 
 def test_repeated_runs_are_identical(case):

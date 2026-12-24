@@ -1431,9 +1431,13 @@ class NemochonkDeviceWeights:
         """Multiply BF16 rows by a matrix held in a packed format, if ``weight`` is one."""
         return False
 
-    def packed_experts(self, block, ws, tokens) -> bool:
+    def packed_experts(self, block, ws, tokens, glue) -> bool:
         """Weighted expert outputs into ``pair_accum``, if this block's experts are in a packed format."""
         return False
+
+    def reserve(self, max_tokens: int) -> int:
+        """Allocate scratch for prompt batches; returns the largest batch these weights accept."""
+        return max_tokens
 
     def lowp_for(self, weight_ptr: int) -> tuple[int, int, int] | None:
         return self._lowp_by_bf16_ptr.get(int(weight_ptr))
@@ -2065,7 +2069,7 @@ class NemochonkDeviceRunner:
                 f"{spec.max_position_embeddings}"
             )
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
-        self.max_tokens = min(self.MAX_PREFILL_TOKENS, self.context_length)
+        self.max_tokens = weights.reserve(min(self.MAX_PREFILL_TOKENS, self.context_length))
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
@@ -4088,7 +4092,7 @@ class NemochonkDeviceRunner:
                     spec.routed_scale,
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
-                packed = w.packed_experts(b, self.ws, tokens)
+                packed = w.packed_experts(b, self.ws, tokens, self.glue)
                 if not packed:
                     bank_w1 = w.ptr(f"b{b}.expert_w1")
                     bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
@@ -4894,7 +4898,7 @@ class NemochonkDeviceRunner:
                     # equal to grouped MoE.
                     use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
-                packed = w.packed_experts(b, self.ws, total_tokens)
+                packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
                 if not packed:
                     bank_w1 = w.ptr(f"b{b}.expert_w1")
                     bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
