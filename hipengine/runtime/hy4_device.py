@@ -73,18 +73,21 @@ _LAYER_CONSTANTS = (
     "indexer.k_norm.weight", "indexer.proj.weight", "indexer_compressor_value.weight", "indexer_compressor_gate.weight",
     "indexer_compressor_ape.weight", "indexer_compressor_norm.weight",
 )
+# Global attention rows run in groups whose [heads, rows, positions] scores fit this many floats.
+_SCORE_FLOATS = 1 << 28
+
 _ROOT_CONSTANTS = ("output_hc_fn.weight", "output_hc_scale.weight", "output_hc_base.weight",
                    "output_norm.weight")
 
 
 def sparse_limit(cfg) -> int:
-    """Device capacity: at most 4,096 groups in the shared-memory sort."""
+    """Device capacity: a history of 8 parts, each sorted in shared memory."""
     if not any(cfg.indexed):
         return cfg.context
     if (cfg.index_top_k == 2048 and cfg.pool == 4 and cfg.index_key == 128 and cfg.index_heads == 16
             and cfg.kv_rank == 512 and cfg.rope == 64 and cfg.window <= 2048
             and all(a != b for a, b in zip(cfg.indexed, cfg.sliding, strict=True))):
-        return min(cfg.context, 16384)
+        return min(cfg.context, 131072)
     return cfg.index_top_k
 
 
@@ -215,12 +218,18 @@ class Hy4DeviceSession:
         slack = max(rows - 1 if self._prompt_length > c.window else 0, self._ring_slack)
         ring = min(self.capacity, c.window + slack)
         self._key_rows = [ring if sliding else self.capacity for sliding in c.sliding]
+        wide_heads = max((h for h, sliding in zip(c.heads, c.sliding, strict=True) if not sliding), default=1)
+        fit = _SCORE_FLOATS // (wide_heads * self.capacity)
+        self._score_rows = rows if fit >= rows else max(1, fit // 32 * 32 or fit)
+        # (heads, rows, positions) of the largest score matrices.
+        shapes = [(wide_heads, self._score_rows, self.capacity)]
+        shapes += [(h, rows, ring) for h, sliding in zip(c.heads, c.sliding, strict=True) if sliding]
         float_bytes = {
             "x": rows * hc * hidden, "y": rows * hidden, "post": rows * hc,
             "q_a": rows * c.q_rank, "kv": rows * self._rank, "gate": rows * heads * c.value,
             "q": rows * heads * c.qk, "q_nope_in": rows * heads * (c.qk - c.rope),
             "q_nope": rows * heads * c.kv_rank, "query": rows * heads * self._rank,
-            "scores": heads * rows * self.capacity,
+            "scores": max(h * n * seq for h, n, seq in shapes),
             "v": rows * heads * c.kv_rank, "vout": rows * heads * c.value, "attn_out": rows * hidden,
             "idx_k": rows * c.index_key, "idx_v": rows * c.index_key, "idx_g": rows * c.index_key,
             "slots": indexed * 2 * c.pool * c.index_key,
@@ -248,10 +257,10 @@ class Hy4DeviceSession:
         if getattr(self.w, '_half_scores', None) is not None and rows > 1:
             from hipengine.kernels.hip_gfx1151.attention.hy4_value import value_scratch_bytes
 
-            scratch = 2 * (rows * heads + self.capacity) * self._rank
+            scratch = max(2 * (n * h + seq) * self._rank for h, n, seq in shapes)
             if getattr(self.w, '_pack_values', False):
                 # Scores are complete before the value product reuses the panels.
-                scratch = max(scratch, value_scratch_bytes(rows, heads, c.kv_rank, self.capacity))
+                scratch = max(scratch, *(value_scratch_bytes(n, h, c.kv_rank, seq) for h, n, seq in shapes))
             other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
         self._grouped_experts = {}
@@ -723,10 +732,17 @@ class Hy4DeviceSession:
             hy4_decode_attention(buf["query"], keys, self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
                                  pos0, window, ring_rows, c.kv_rank, self._rank, scale, runtime=self.runtime)
         else:
-            strided_attention(self._blas, buf["query"], self._keys[i], buf["scores"], buf["v"],
-                              self._c(i, "attn_sinks.weight"), count, heads, self._rank, c.kv_rank, seq, pos0,
-                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product, active=active,
-                              score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
+            step = count if sliding else min(count, self._score_rows)
+            stride = pos_last // c.pool
+            for first in range(0, count, step):
+                rows = min(step, count - first)
+                strided_attention(
+                    self._blas, buf["query"] + first * heads * self._rank * 4, self._keys[i], buf["scores"],
+                    buf["v"] + first * heads * c.kv_rank * 4, self._c(i, "attn_sinks.weight"), rows, heads, self._rank,
+                    c.kv_rank, seq if sliding else pos0 + first + rows, pos0 + first, window, ring_rows, scale,
+                    runtime=self.runtime, value_product=w._value_product,
+                    active=active and active + first * stride * 4, active_stride=stride,
+                    score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]

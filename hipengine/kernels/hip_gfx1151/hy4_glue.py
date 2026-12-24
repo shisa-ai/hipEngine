@@ -169,10 +169,13 @@ def hy4_sparse_history(query, weights, pools, scores, active, pos, count, *, run
             (query, weights, pools, scores, active, pos, count), runtime)
 
 
-def hy4_sparse_mask(scores, active, pos, count, heads, *, runtime=None):
-    """Exclude unselected and future positions before prefill sink softmax."""
-    _launch(_fn(None, 'hipengine_hy4_mask_history', (_V,) * 2 + (_I,) * 3),
-            (scores, active, pos, count, heads), runtime)
+def hy4_sparse_mask(scores, active, pos, count, heads, *, stride=None, runtime=None):
+    """Exclude unselected and future positions before prefill sink softmax.
+
+    ``stride`` is the row pitch of ``active`` when these rows are part of a longer selection.
+    """
+    _launch(_fn(None, 'hipengine_hy4_mask_history', (_V,) * 2 + (_I,) * 4),
+            (scores, active, pos, count, heads, (pos + count - 1) // 4 if stride is None else stride), runtime)
 
 
 def hy4_sparse_gather(keys, active, compact, pos, *, runtime=None):

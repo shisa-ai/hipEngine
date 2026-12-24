@@ -63,7 +63,7 @@ def _score_rectangles(tokens, seq, pos0, ring_rows):
 
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
                       seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None,
-                      score_product=None, score_scratch=None, active=None):
+                      score_product=None, score_scratch=None, active=None, active_stride=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
 
     query is token-major [tokens, heads, head_dim]; the rocBLAS leading
@@ -87,7 +87,7 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
         score_product(blas, query, keys, scores, tokens, heads, head_dim, seq,
                       _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime)
     if active is not None:
-        hy4_sparse_mask(scores, active, pos0, tokens, heads, runtime=runtime)
+        hy4_sparse_mask(scores, active, pos0, tokens, heads, stride=active_stride, runtime=runtime)
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
                           runtime=runtime, library=library)
     if tokens == 1:

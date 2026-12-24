@@ -6,7 +6,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from tests._hy41_checkpoint import checkpoint, tokenizer_files
+from tests._hy41_checkpoint import checkpoint, config, tokenizer_files
 from tests._rocm_guard import hip_runtime_available
 
 pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
@@ -65,6 +65,45 @@ def test_expert_kernels_agree_with_the_strict_forward(model):
             gen._bind_expert_decode(w)
             assert 0 < error(Hy4DeviceSession) < .3  # Miswired experts give about 1.4.
             w._decode_dot4.clear()
+
+
+def test_histories_past_one_sort(tmp_path, monkeypatch):
+    """Split score matrices change nothing, and prefill agrees with decoding beyond 16K positions."""
+    from hipengine import LLM
+    from hipengine.runtime import hy4_device
+
+    cfg = config(sparse=True)
+    cfg["text_config"]["max_position_embeddings"] = 1 << 20
+    checkpoint(tmp_path, cfg)
+    tokenizer_files(tmp_path)
+
+    def last_rows(gen, tokens, prompt):
+        s = hy4_device.Hy4DeviceSession(gen.model.config, gen.weights, gen.engram, len(tokens), prompt_length=prompt)
+        try:
+            for start in range(0, prompt, s.rows):
+                logits = s.prefill_chunk(tokens[start:min(start + s.rows, prompt)])
+            for token in tokens[prompt:]:
+                logits = s.step(token)
+            return logits, s._score_rows
+        finally:
+            s.close()
+
+    def close(a, b, bound):
+        return np.linalg.norm(a - b) < bound * np.linalg.norm(b - b.mean())
+
+    with closing(LLM(str(tmp_path), backend="hip_gfx1151", max_sequence_length=20000, execution_profile="strict")) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()
+        ids = np.random.default_rng(0).integers(0, 58, 18001).tolist()
+        whole, rows = last_rows(gen, ids[:3001], 3001)
+        assert rows == 512
+        with monkeypatch.context() as patch:
+            patch.setattr(hy4_device, "_SCORE_FLOATS", 3001 * 2 * 100)
+            split, rows = last_rows(gen, ids[:3001], 3001)
+        assert rows == 96 and close(split, whole, 1e-3)
+        prefilled, _ = last_rows(gen, ids, 18001)
+        decoded, _ = last_rows(gen, ids, 17998)
+        assert close(decoded, prefilled, 1e-3)
 
 
 def test_public_generation_uses_the_device_route(model, monkeypatch):

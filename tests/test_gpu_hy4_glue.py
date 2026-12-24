@@ -697,7 +697,8 @@ def test_sparse_history_score_precision(count):
         _release(rt, *ptrs)
 
 
-@pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1)])
+@pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1), (16385, 1), (16390, 7),
+                                       (40001, 3), (131071, 1)])
 def test_sparse_history_selection(pos, count):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.cpu_reference.hy4 import selected_positions
