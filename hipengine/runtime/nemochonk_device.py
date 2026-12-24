@@ -2297,7 +2297,8 @@ class NemochonkDeviceRunner:
         return state
 
     def _allocate_state(self) -> None:
-        self.max_snapshot_tokens = 8
+        # Only rejected drafts are rolled back, so a model without a draft head needs no snapshots.
+        self.max_snapshot_tokens = 8 if self.spec.mtp is not None else 0
         max_pages = (
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size

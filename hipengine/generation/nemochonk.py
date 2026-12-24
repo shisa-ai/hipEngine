@@ -678,22 +678,20 @@ class NemochonkGenerator:
         )
 
     # -- lifecycle ---------------------------------------------------------
+    def _ensure_weights(self) -> NemochonkDeviceWeights:
+        if self._weights is None:
+            started = time.perf_counter()
+            self._weights = self._load_weights(hip_target_arch_for_backend(self.backend))
+            self._load_seconds = time.perf_counter() - started
+        return self._weights
+
     def _ensure_runner(self) -> NemochonkDeviceRunner:
-        if self._runner is not None:
-            return self._runner
-        started = time.perf_counter()
-        weights = self._load_weights(hip_target_arch_for_backend(self.backend))
-        try:
-            runner = NemochonkDeviceRunner(
-                self.spec, weights, context_length=self.context_length
+        """The one-request runner of the direct paths; serving has its own and never needs this one."""
+        if self._runner is None:
+            self._runner = NemochonkDeviceRunner(
+                self.spec, self._ensure_weights(), context_length=self.context_length
             )
-        except Exception:
-            weights.free()
-            raise
-        self._weights = weights
-        self._runner = runner
-        self._load_seconds = time.perf_counter() - started
-        return runner
+        return self._runner
 
     def _ensure_mtp_runner(
         self,
@@ -719,11 +717,9 @@ class NemochonkGenerator:
                 resident._device_runner.clear_prefix_checkpoint()
             self._mtp_runner.close()
             self._mtp_runner = None
-        self._ensure_runner()
-        assert self._weights is not None
         mtp_runner = NemochonkMTPDeviceRunner(
             self.spec,
-            self._weights,
+            self._ensure_weights(),
             context_length=self.context_length,
             state_slots=requested_slots,
             kv_pool_pages=kv_pool_pages,
@@ -2275,11 +2271,9 @@ class NemochonkResidentModelRunner:
         with self.generator._lock:
             if self._closed or self.generator._closed:
                 raise RuntimeError("NemoChonk resident runner is closed")
-            shared = self.generator._ensure_runner()
-            assert self.generator._weights is not None
             self._device_runner = NemochonkDeviceRunner(
                 self.generator.spec,
-                self.generator._weights,
+                self.generator._ensure_weights(),
                 context_length=self.generator.context_length,
                 state_slots=self.capacity,
             )
