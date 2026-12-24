@@ -85,6 +85,13 @@ _LINEAR_STATE_BOUND = 0.2
 _KV_BOUND = 0.05
 # Largest single logit difference: at most 0.49 when healthy.
 _SCORE_BOUND = 1.0
+# After a whole 24-token reply. KV is at most 0.082 on the 19 prompts below; giving one
+# cycle the linear state of the cycle before leaves 0.15 or more.
+_REPLY_KV_BOUND = 0.12
+# A generated token may trail plain decoding's best token only where the two nearly tie.
+# One of the 456 tokens below does, by 0.071; the same corruption costs 1.4 to 39.
+_TIE_BOUND = 0.5
+_MAX_TIES = 2
 
 
 def _distance(actual, expected, dtype, size):
@@ -119,13 +126,13 @@ def _state_distances(target, reference):
     return worst
 
 
-def _assert_live_state(target, reference, *, exact=False):
+def _assert_live_state(target, reference, *, exact=False, kv_bound=_KV_BOUND):
     """``exact`` asks for the same bytes, which only a restored snapshot gives."""
     assert target.position == reference.position
     distances = _state_distances(target, reference)
     assert distances
     for name, distance in distances.items():
-        bound = _LINEAR_STATE_BOUND if name.startswith("layer_") else _KV_BOUND
+        bound = _LINEAR_STATE_BOUND if name.startswith("layer_") else kv_bound
         assert distance <= (0 if exact else bound), distances
 
 
@@ -136,6 +143,22 @@ def _step_scores(session, token):
 
 def _assert_same_scores(actual, expected):
     assert float(np.abs(actual - expected).max()) < _SCORE_BOUND
+
+
+def _replay_margins(reference, prompt, tokens):
+    """How far below plain decoding's best token each of ``tokens`` scores.
+
+    Every score follows ``tokens`` themselves, so a decision after a near-tie is
+    judged on the text that was generated and not on the other continuation.
+    """
+    first = reference.prefill(prompt, use_bulk=True, return_logits=True).logits
+    margins = []
+    scores = np.array(first, dtype=np.float32).reshape(-1)
+    for index, token in enumerate(tokens):
+        margins.append(float(scores.max() - scores[token]))
+        if index + 1 < len(tokens):
+            scores = _step_scores(reference, token)
+    return margins
 
 
 @pytest.mark.parametrize("accepted", [0, 1, 3])
@@ -269,26 +292,20 @@ def test_int8_real_nextn_matches_ar_category_suite(sessions, provider, prompt_ro
     text = "\n".join(message["content"] for message in prompt_row["messages"])
     prompt = tuple(tokenizer.encode(text))
     length = 24
-    token = int(reference.prefill(prompt, use_bulk=True, return_logits=False).token_id)
-    expected = [token]
-    for _ in range(length - 1):
-        token = int(reference.step(token, return_logits=False).token_id)
-        expected.append(token)
     with Qwen35GGUFMTPDecodeSession(
         target, provider, candidate_budget=3, quant="gguf_q4_k_m", target_verify_mode="native",
     ) as decoder:
         result = decoder.generate(prompt, max_new_tokens=length, use_bulk_prefill=True, prefill_draft=True)
-    split = next((i for i, pair in enumerate(zip(result.token_ids, expected, strict=True))
-                  if pair[0] != pair[1]), None)
-    if split is not None:
-        # Rounding may only decide between tokens the target scores as nearly equal.
-        reference.prefill(prompt, use_bulk=True, return_logits=False)
-        for token in expected[:split - 1]:
-            reference.step(token, return_logits=False)
-        assert split > 0
-        scores = _step_scores(reference, expected[split - 1])
-        margin = float(scores[expected[split]] - scores[result.token_ids[split]])
-        print(f"tokens split at {split} with margin {margin:.3f}")
-        assert 0 <= margin < _SCORE_BOUND, (split, margin)
+        repeat = decoder.generate(prompt, max_new_tokens=length, use_bulk_prefill=True, prefill_draft=True)
+    # The same request takes the same schedule, so it must give the same tokens.
+    assert repeat.token_ids == result.token_ids
+    # Block and serial decoding round differently, so a near-tie may go the other way.
+    # Everything after it is still judged, on the text that was generated.
+    margins = _replay_margins(reference, prompt, result.token_ids)
+    assert margins[0] == 0, "the first token comes from the same prefill"
+    ties = [(index, round(margin, 3)) for index, margin in enumerate(margins) if margin]
+    assert len(ties) <= _MAX_TIES and max(margins) < _TIE_BOUND, ties
+    # The replay ends on the same tokens, so the committed state must agree too.
+    _assert_live_state(target, reference, kv_bound=_REPLY_KV_BOUND)
     assert result.cycles > 0
     assert result.gpu_accept_match_cpu
