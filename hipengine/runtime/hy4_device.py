@@ -476,6 +476,13 @@ class Hy4DeviceSession:
     def _heads(self, name, src, dst, tokens, heads, k, n):
         """Per-head projection of token-major [tokens, heads, k] input."""
         ptr, shape, qtype, _ = self.w._device[name]
+        decode = getattr(self.w, '_decode_heads', None)
+        packed = getattr(self.w, '_head_panels', {}).get(ptr)
+        if (decode is not None and packed is not None and tokens <= 8 and self.position >= self._prompt_length
+                and self._bytes.get('head_planes', 0) >= tokens * heads * (k // 16) * 20):
+            decode(src, packed, self._buf['head_planes'], dst, tokens, heads, k, n, runtime=self.runtime,
+                   library=self.w._expert_i8_library)
+            return
         if self._heads_grouped(ptr, src, dst, tokens, heads, k, n):
             return
         if self.w._head_fourrows is not None and tokens % 4 == 0:

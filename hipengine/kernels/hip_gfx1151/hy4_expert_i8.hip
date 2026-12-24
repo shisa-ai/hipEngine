@@ -600,9 +600,12 @@ extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* pane
 }
 
 // hy4_decode_panel for R activation rows: each weight is read once for all of them.
+// With per_head > 0, that many consecutive panels belong to one head and every
+// row carries one activation vector per head.
 template <int R>
 __global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, const uint8_t* panels, float* out,
-                                      int nb, int split, const uint8_t* second, float* other, int n, int m) {
+                                      int nb, int split, const uint8_t* second, float* other, int n, int m,
+                                      int per_head) {
   int index = blockIdx.x, width = n;
   if (index >= split) {
     index -= split;
@@ -610,6 +613,7 @@ __global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, c
     out = other;
     width = m;
   }
+  const int stride = per_head ? split / per_head * 2 * nb : 2 * nb, first = per_head ? index / per_head * 2 * nb : 0;
   __shared__ float partial[R][8][16];
   const int wave = threadIdx.x / 32, col = threadIdx.x & 15, side = (threadIdx.x >> 4) & 1;
   const uint8_t* panel = panels + (int64_t)index * nb * 544;
@@ -621,7 +625,7 @@ __global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, c
     float s[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      const int at = r * 2 * nb + 2 * b + side;
+      const int at = r * stride + first + 2 * b + side;
       x[r] = codes[at];
       s[r] = scales[at];
     }
@@ -640,7 +644,7 @@ __global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, c
   }
   __syncthreads();
   const int r = threadIdx.x / 16;
-  if (r < R) {
+  if (r < R) {  // R <= 8 fits the block's 16 groups of 16.
     float total = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) total += partial[r][i][col];
@@ -663,9 +667,34 @@ extern "C" int hipengine_hy4_decode_panel_q8_rows(const float* x, const uint8_t*
 #define ROWS(R) \
   case R: \
     hy4_decode_panel_rows<R><<<n / 16 + m / 16, 256, 0, stream>>>(codes, scales, panels, out, k / 32, n / 16, second, \
-                                                                  other, n, m); \
+                                                                  other, n, m, 0); \
     break;
     ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8)
+#undef ROWS
+  }
+  return hipGetLastError();
+}
+
+// out[r, h] = w[h] @ x[r, h] for a head-major panel matrix [heads, n, k].
+extern "C" int hipengine_hy4_decode_heads_q8_rows(const float* x, const uint8_t* panels, int8_t* scratch, float* out,
+                                                  int rows, int heads, int n, int k, hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || rows < 1 || rows > 8 || heads <= 0 || heads > 1024 || n <= 0 || n % 16 ||
+      n > 65535 || k <= 0 || k % 64 || k > 65535)
+    return hipErrorInvalidValue;
+  const int64_t values = (int64_t)rows * heads * k;
+  float* scales = reinterpret_cast<float*>(scratch + values);
+  hy4_decode_stage<16><<<(values + 127) / 128, 128, 0, stream>>>(x, scratch, scales, values / 16);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const i32x4* codes = reinterpret_cast<const i32x4*>(scratch);
+  const int count = heads * (n / 16);
+  switch (rows) {
+#define ROWS(R) \
+  case R: \
+    hy4_decode_panel_rows<R><<<count, 256, 0, stream>>>(codes, scales, panels, out, k / 32, count, nullptr, nullptr, \
+                                                        heads * n, 0, n / 16); \
+    break;
+    ROWS(1) ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8)
 #undef ROWS
   }
   return hipGetLastError();

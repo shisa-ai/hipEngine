@@ -657,14 +657,24 @@ extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float*
   if (i < count) out[i] = a[i] + b[i];
 }
 
-// out[r, c] = sum_i w[c, i] * x[r, i] for a BF16 matrix and R rows that share every
-// weight read. One wave serves eight outputs, 256 inputs at a time.
-template <int R>
-__global__ void hy4_bf16_rows(const float4* __restrict__ x, const uint4* __restrict__ w, float* __restrict__ out,
-                              int n, int k) {
-  const int lane = threadIdx.x & 31, col = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+struct Hy4Eight { float4 lo, hi; };
+__device__ __forceinline__ Hy4Eight hy4_eight(const uint4* w, int64_t at) {  // BF16
+  const uint4 v = w[at];
+  const auto even = [](unsigned u) { return __uint_as_float(u << 16); };
+  const auto odd = [](unsigned u) { return __uint_as_float(u & 0xFFFF0000u); };
+  return {{even(v.x), odd(v.x), even(v.y), odd(v.y)}, {even(v.z), odd(v.z), even(v.w), odd(v.w)}};
+}
+__device__ __forceinline__ Hy4Eight hy4_eight(const float4* w, int64_t at) { return {w[2 * at], w[2 * at + 1]}; }
+
+// out[r, c] = sum_i w[c, i] * x[r, i] for a BF16 or FP32 matrix and R rows that share
+// every weight read. One wave serves C outputs, 256 inputs at a time;
+// narrow matrices use fewer outputs per wave to fill the device.
+template <int R, int C, typename W>
+__global__ void hy4_shared_rows(const float4* __restrict__ x, const W* __restrict__ w, float* __restrict__ out,
+                                int n, int k) {
+  const int lane = threadIdx.x & 31, col = (blockIdx.x * 4 + threadIdx.x / 32) * C;
   if (col >= n) return;
-  float sum[8][R] = {};
+  float sum[C][R] = {};
   for (int b = 0; b < k / 256; ++b) {
     const int at = b * 32 + lane;
     float4 lo[R], hi[R];
@@ -674,26 +684,24 @@ __global__ void hy4_bf16_rows(const float4* __restrict__ x, const uint4* __restr
       hi[r] = x[r * (k / 4) + 2 * at + 1];
     }
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      const uint4 v = w[(int64_t)(col + c) * (k / 8) + at];
-      const auto even = [](unsigned u) { return __uint_as_float(u << 16); };
-      const auto odd = [](unsigned u) { return __uint_as_float(u & 0xFFFF0000u); };
+    for (int c = 0; c < C; ++c) {
+      const Hy4Eight v = hy4_eight(w, (int64_t)(col + c) * (k / 8) + at);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         float s = sum[c][r];
-        s = fmaf(even(v.x), lo[r].x, s);
-        s = fmaf(odd(v.x), lo[r].y, s);
-        s = fmaf(even(v.y), lo[r].z, s);
-        s = fmaf(odd(v.y), lo[r].w, s);
-        s = fmaf(even(v.z), hi[r].x, s);
-        s = fmaf(odd(v.z), hi[r].y, s);
-        s = fmaf(even(v.w), hi[r].z, s);
-        sum[c][r] = fmaf(odd(v.w), hi[r].w, s);
+        s = fmaf(v.lo.x, lo[r].x, s);
+        s = fmaf(v.lo.y, lo[r].y, s);
+        s = fmaf(v.lo.z, lo[r].z, s);
+        s = fmaf(v.lo.w, lo[r].w, s);
+        s = fmaf(v.hi.x, hi[r].x, s);
+        s = fmaf(v.hi.y, hi[r].y, s);
+        s = fmaf(v.hi.z, hi[r].z, s);
+        sum[c][r] = fmaf(v.hi.w, hi[r].w, s);
       }
     }
   }
 #pragma unroll
-  for (int c = 0; c < 8; ++c) {
+  for (int c = 0; c < C; ++c) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const float total = warp_sum(sum[c][r]);
@@ -892,7 +900,7 @@ extern "C" int hipengine_hy4_bf16_rows_f32(const float* x, const uint16_t* w, fl
   const uint4* weights = reinterpret_cast<const uint4*>(w);
   switch (rows) {
 #define HY4_ROWS(R) \
-  case R: hy4_bf16_rows<R><<<(n + 31) / 32, 128, 0, stream>>>(in, weights, out, n, k); break;
+  case R: hy4_shared_rows<R, 8><<<(n + 31) / 32, 128, 0, stream>>>(in, weights, out, n, k); break;
     HY4_ROWS(1) HY4_ROWS(2) HY4_ROWS(3) HY4_ROWS(4) HY4_ROWS(5) HY4_ROWS(6) HY4_ROWS(7) HY4_ROWS(8)
 #undef HY4_ROWS
   }
@@ -1338,6 +1346,17 @@ extern "C" int hipengine_hy4_f32_gemv_f32(const float* x, const float* w, float*
                                           hipStream_t stream) {
   if (rows <= 0 || rows > HY4_ROWS_MAX || k <= 0 || n <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows > 1 && rows <= 8 && k % 256 == 0 && n % 8 == 0) {
+    const float4* in = reinterpret_cast<const float4*>(x);
+    const float4* weights = reinterpret_cast<const float4*>(w);
+    switch (rows) {
+#define HY4_ROWS(R) \
+  case R: hy4_shared_rows<R, 2><<<(n + 7) / 8, 128, 0, stream>>>(in, weights, out, n, k); break;
+      HY4_ROWS(2) HY4_ROWS(3) HY4_ROWS(4) HY4_ROWS(5) HY4_ROWS(6) HY4_ROWS(7) HY4_ROWS(8)
+#undef HY4_ROWS
+    }
+    return static_cast<int>(hipGetLastError());
   }
   if (k % 4 == 0 && rows * k <= HY4_ROWS_MAX * HY4_GEMV_TILE) {
     HY4_LAUNCH_1D(hy4_f32_gemv_kernel<true>, (n + 7) / 8, HY4_BLOCK, x, w, out, rows, k, n);

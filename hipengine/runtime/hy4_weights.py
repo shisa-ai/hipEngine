@@ -140,6 +140,7 @@ class Hy4Weights:
         self._decode_dot4: dict[object, RoutedDecode] = {}
         self._g128_gemm = self._g128_gate_up = None
         self._decode_rows: dict[object, Callable] = {}  # Dense projections of 2 to 8 rows, by codec.
+        self._decode_heads: Callable | None = None  # Per-head projections of up to 8 rows.
         self._closed = False
         affinity = getattr(os, 'sched_getaffinity', None)
         self._threaded_router = (len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)) >= 4

@@ -42,6 +42,12 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
             resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_DECODE),
             weights._libraries[INT4_G128.name], lambda k: k % 512 == 0,
             resolve(backend=self.backend, layer="linear", quant=INT4_G128.name, variant=_SHARED))
+
+    def _bind_dense_decode(self, weights):
+        from hipengine.kernels.registry import resolve
+
+        weights._decode_heads = resolve(backend=self.backend, layer="linear", quant="gguf_q8_0",
+                                        variant="head_panel_dot4_rows_decode_f32")
         weights._decode_rows = {
             codec: resolve(backend=self.backend, layer="linear", quant=quant, variant=variant)
             for codec, quant, variant in ((Q.Q8_0, "gguf_q8_0", "dense_panel_dot4_rows_decode_f32"),

@@ -34,19 +34,22 @@ __global__ void pack_latents(const float* __restrict__ keys, h16* __restrict__ p
 
 // Eight waves share a 128 by 128 output tile. Scores read token-major Q
 // and write head-major scores. Values reverse that layout after softmax.
-template<bool Score>
+// All heads read the same keys, so a chunk shorter than a tile is Flat: its
+// rows are every (token, head) pair in packed order instead of one head's tokens.
+template<bool Score, bool Flat>
 __global__ void attention_wmma(const h16* __restrict__ p, const h16* __restrict__ k,
                                float* __restrict__ out, int tokens, int heads, int width, int tiles,
                                int start, int stop, int prefix) {
   __shared__ h16 panel[256];
   const int tid = threadIdx.x, lane = tid & 15, wave = tid / 32;
+  const int rows = tokens * heads;
   const int h = blockIdx.z, row = start + blockIdx.y * 128, col = blockIdx.x * 128;
   const int m = (wave / 2) * 32, n = (wave % 2) * 64;
   f8 acc[2][4] = {};
   for (int t = 0; t < tiles; ++t) {
     if (tid < 128) {
       const int r = row + tid;
-      const int index = Score ? (t * tokens + r) * heads + h : (t * heads + h) * tokens + r;
+      const int index = Flat ? t * rows + r : Score ? (t * tokens + r) * heads + h : (t * heads + h) * tokens + r;
       panel[tid] = r < stop ? p[index] : h16{};
     } else {
       const int c = col + tid - 128;
@@ -68,7 +71,8 @@ __global__ void attention_wmma(const h16* __restrict__ p, const h16* __restrict_
     for (int l = 0; l < 8; ++l) {
       const int r = row + m + i * 16 + 2 * l + ((tid >> 4) & 1);
       if (r < stop) {
-        const int index = Score ? h * tokens + r : r * heads + h;
+        const int index = Flat ? (Score ? r % heads * tokens + r / heads : r % tokens * heads + r / tokens)
+                               : Score ? h * tokens + r : r * heads + h;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int c = col + n + j * 16 + lane;
@@ -90,8 +94,12 @@ extern "C" int hipengine_hy4_value_wmma(const float* keys, const float* p, float
   pack_latents<<<dim3((rank + 127) / 128, tiles), 128, 0, stream>>>(keys, latent, dim, rank, seq);
   status = hipGetLastError();
   if (status != hipSuccess) return status;
-  attention_wmma<false><<<dim3(rank / 128, (tokens + 127) / 128, heads), 256, 0, stream>>>(
-      scratch, latent, out, tokens, heads, rank, tiles, 0, tokens, rank);
+  if (tokens < 128)
+    attention_wmma<false, true><<<dim3(rank / 128, (rows + 127) / 128), 256, 0, stream>>>(
+        scratch, latent, out, tokens, heads, rank, tiles, 0, rows, rank);
+  else
+    attention_wmma<false, false><<<dim3(rank / 128, (tokens + 127) / 128, heads), 256, 0, stream>>>(
+        scratch, latent, out, tokens, heads, rank, tiles, 0, tokens, rank);
   return hipGetLastError();
 }
 
@@ -109,7 +117,11 @@ extern "C" int hipengine_hy4_score_wmma(const float* query, const float* keys, f
     status = hipGetLastError();
     if (status != hipSuccess) return status;
   }
-  attention_wmma<true><<<dim3((prefix + 127) / 128, (count + 127) / 128, heads), 256, 0, stream>>>(
-      scratch, packed_keys, out, tokens, heads, seq, tiles, start, start + count, prefix);
+  if (tokens < 128 && count == tokens)
+    attention_wmma<true, true><<<dim3((prefix + 127) / 128, (rows + 127) / 128), 256, 0, stream>>>(
+        scratch, packed_keys, out, tokens, heads, seq, tiles, 0, rows, prefix);
+  else
+    attention_wmma<true, false><<<dim3((prefix + 127) / 128, (count + 127) / 128, heads), 256, 0, stream>>>(
+        scratch, packed_keys, out, tokens, heads, seq, tiles, start, start + count, prefix);
   return hipGetLastError();
 }

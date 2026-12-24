@@ -111,6 +111,9 @@ class Hy4GGUFGenerator:
             weights._expert_gate_up = resolve(
                 backend=self.backend, layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
 
+    def _bind_dense_decode(self, weights):
+        """Bind further dense decode kernels next to the one-row panel projection."""
+
     def _bind_expert_decode(self, weights):
         from hipengine.kernels.registry import resolve
 
@@ -214,6 +217,7 @@ class Hy4GGUFGenerator:
                         if self._fast_decode:
                             self.weights._decode_panel = resolve(
                                 backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
+                            self._bind_dense_decode(self.weights)
                         self.weights._head_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1
