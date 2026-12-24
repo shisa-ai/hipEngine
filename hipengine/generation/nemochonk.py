@@ -38,11 +38,13 @@ from hipengine.generation.sampling import (
 )
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.loading.nemochonk import load_nemochonk_spec
+from hipengine.loading.nemochonk_gguf import NemochonkGGUFWeights
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.safetensors import WeightIndex
 from hipengine.models.nemochonk import (
     NEMOCHONK,
     NEMOCHONK_DEFAULT_QUANT,
+    NEMOCHONK_TERNARY_QUANT,
     NemochonkCapabilityMiss,
     NemochonkSpec,
 )
@@ -55,6 +57,7 @@ from hipengine.runtime.nemochonk_device import (
     resolve_lowp_draft_head_bits,
     resolve_lowp_trunk_enabled,
 )
+from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
@@ -408,7 +411,6 @@ class NemochonkGenerator:
         return selection
 
     def __post_init__(self) -> None:
-        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
         self.backend = resolve_backend(self.backend)
         if not self.backend.startswith("hip_"):
             raise NemochonkCapabilityMiss(
@@ -419,7 +421,7 @@ class NemochonkGenerator:
                 "NemoChonk device runtime supports hip_gfx1151 only, "
                 f"got {self.backend!r}"
             )
-        self.spec = load_nemochonk_spec(self.weight_index)
+        self._open_checkpoint()
         if self.execution_profile not in (None, "strict", "default"):
             raise ValueError(
                 f"unsupported NemoChonk execution profile {self.execution_profile!r}"
@@ -429,11 +431,26 @@ class NemochonkGenerator:
             if self.context_length is None
             else self._validate_context(self.context_length)
         )
-        self.tokenizer = TekkenTokenizer.from_model_path(self.model_path)
         self.max_prompt_tokens = self.context_length
         self.supports_speculative_mtp = self.spec.mtp is not None
 
     # -- construction ------------------------------------------------------
+    def _open_checkpoint(self) -> None:
+        """Set ``model_path``, ``spec`` and ``tokenizer``."""
+        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
+        self.spec = load_nemochonk_spec(self.weight_index)
+        self.tokenizer = TekkenTokenizer.from_model_path(self.model_path)
+
+    def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
+        use_w8_trunk = self.execution_profile != "strict"
+        return NemochonkDeviceWeights(
+            self.spec,
+            self.weight_index,
+            target_arch=target_arch,
+            use_w8_trunk=use_w8_trunk,
+            use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
+        )
+
     def _validate_context(self, tokens: int) -> int:
         context = int(tokens)
         if context <= 0:
@@ -665,15 +682,7 @@ class NemochonkGenerator:
         if self._runner is not None:
             return self._runner
         started = time.perf_counter()
-        target_arch = hip_target_arch_for_backend(self.backend)
-        use_w8_trunk = self.execution_profile != "strict"
-        weights = NemochonkDeviceWeights(
-            self.spec,
-            self.weight_index,
-            target_arch=target_arch,
-            use_w8_trunk=use_w8_trunk,
-            use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
-        )
+        weights = self._load_weights(hip_target_arch_for_backend(self.backend))
         try:
             runner = NemochonkDeviceRunner(
                 self.spec, weights, context_length=self.context_length
@@ -3636,6 +3645,30 @@ class NemochonkResidentModelRunner:
                 self.generator._resident_model_runner = None
             self._prepared = False
 
+@dataclass
+class NemochonkTernaryGenerator(NemochonkGenerator):
+    """NemoChonk text generator on the packed weights of a ternary GGUF."""
+
+    _host: NemochonkGGUFWeights = field(init=False, repr=False)
+
+    def _open_checkpoint(self) -> None:
+        if self.execution_profile == "strict":
+            raise NemochonkCapabilityMiss(
+                "ternary NemoChonk weights have no strict profile: every product uses int8 activations or BF16 weights"
+            )
+        self.model_path = Path(self.model_path).expanduser().resolve()
+        self._host = NemochonkGGUFWeights(self.model_path)
+        self.spec = self._host.spec
+        self.tokenizer = TekkenTokenizer.from_gguf_metadata(self._host.metadata)
+        if self.tokenizer.vocab_size != self.spec.vocab_size:
+            raise NemochonkCapabilityMiss(
+                f"the GGUF has {self.tokenizer.vocab_size} tokens for a vocabulary of {self.spec.vocab_size}"
+            )
+
+    def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
+        return NemochonkTernaryDeviceWeights(self._host, target_arch=target_arch)
+
+
 def _make_generator(
     *,
     model_path: str | Path,
@@ -3644,8 +3677,9 @@ def _make_generator(
     backend: str,
     max_sequence_length: int | None = None,
     execution_profile: str | None = None,
+    generator_type: type[NemochonkGenerator] = NemochonkGenerator,
 ) -> NemochonkGenerator:
-    generator = NemochonkGenerator(
+    generator = generator_type(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
@@ -3661,15 +3695,27 @@ def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
     return _make_generator(backend="hip_gfx1151", **kwargs)
 
 
+def make_nemochonk_ternary_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
+    return _make_generator(backend="hip_gfx1151", generator_type=NemochonkTernaryGenerator, **kwargs)
+
+
 register_text_generator(
     model=NEMOCHONK.name,
     backend="hip_gfx1151",
     quant=NEMOCHONK_DEFAULT_QUANT,
     factory=make_nemochonk_generator_gfx1151,
 )
+register_text_generator(
+    model=NEMOCHONK.name,
+    backend="hip_gfx1151",
+    quant=NEMOCHONK_TERNARY_QUANT,
+    factory=make_nemochonk_ternary_generator_gfx1151,
+)
 
 __all__ = [
     "NemochonkGenerator",
+    "NemochonkTernaryGenerator",
     "make_nemochonk_generator_gfx1151",
+    "make_nemochonk_ternary_generator_gfx1151",
     "render_nemochonk_chat_prompt",
 ]

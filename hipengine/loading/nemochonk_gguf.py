@@ -187,8 +187,15 @@ class NemochonkGGUFWeights(NemochonkHostWeights):
 
     def __init__(self, path: str | Path) -> None:
         shards = [scan_gguf(p) for p in discover_gguf_files(path)]
+        count = int(shards[0].metadata.get("split.count", 1) or 1)
+        suffix = f"-00001-of-{count:05d}.gguf"
+        if len(shards) == 1 and count > 1 and shards[0].path.name.endswith(suffix):
+            # The first shard names the model; the others are next to it.
+            first = shards[0].path
+            stem = first.name.removesuffix(suffix)
+            others = [first.with_name(f"{stem}-{i:05d}-of-{count:05d}.gguf") for i in range(2, count + 1)]
+            shards += [scan_gguf(p) for p in others if p.is_file()]
         self.metadata = shards[0].metadata
-        count = int(self.metadata.get("split.count", 1) or 1)
         numbers = [int(shard.metadata.get("split.no", 0)) for shard in shards]
         if numbers != list(range(count)):
             raise NemochonkCapabilityMiss(f"the GGUF has {count} shards, found numbers {numbers}")

@@ -30,7 +30,7 @@ def case(request, tmp_path_factory):
     host = NemochonkGGUFWeights(write_tiny_nemochonk_gguf(tmp_path_factory.mktemp("ternary") / "m", **settings))
     ref = NemochonkReference(host.spec, host, capacity=64).forward(TOKENS)
     weights = NemochonkTernaryDeviceWeights(host)
-    device = NemochonkDeviceRunner(host.spec, weights, context_length=1536)
+    device = NemochonkDeviceRunner(host.spec, weights, context_length=1536, state_slots=2)
     yield device, ref, 0.08 if free else None
     device.close()
     weights.free()
@@ -63,6 +63,31 @@ def test_long_prompts_match_across_batch_sizes(case):
         last[size] = logits[-1]
     for size in (300, 16):
         assert np.linalg.norm(last[size] - last[1200]) < worst * np.linalg.norm(last[1200])
+
+
+def test_batched_requests_follow_the_reference(case):
+    """Two requests share the weight reads of a prompt batch and of every decode step."""
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.runtime.nemochonk_device import NemochonkBatchSegment
+
+    runner, ref, worst = case
+    errors = []
+    runner.reset()
+    for slot in (0, 1):
+        runner.reset_slot(slot)
+    cuts = (9, 20)
+    steps = [[NemochonkBatchSegment(s, tuple(TOKENS[:cuts[s]]), 0) for s in (0, 1)]]
+    steps += [[NemochonkBatchSegment(s, (TOKENS[cuts[s] + i],), cuts[s] + i) for s in (0, 1)] for i in range(20)]
+    for segments in steps:
+        pointer, _ = runner.forward_batch(segments, all_logits=True)
+        expected = np.concatenate([ref[g.start_pos:g.start_pos + len(g.token_ids)] for g in segments])
+        y = np.empty_like(expected, dtype="<f4")
+        runner.runtime.stream_synchronize(0)
+        runner.runtime.memcpy(y.ctypes.data, pointer, y.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        errors.append(np.linalg.norm(y - expected, axis=-1) / np.linalg.norm(expected, axis=-1))
+    errors = np.concatenate(errors)
+    assert np.median(errors) < 0.06
+    assert worst is None or errors.max() < worst
 
 
 def test_repeated_runs_are_identical(case):

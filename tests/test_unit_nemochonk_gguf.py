@@ -10,7 +10,8 @@ from hipengine.models.nemochonk import NemochonkCapabilityMiss
 from hipengine.quant.gguf import dequantize_gguf_data
 from hipengine.quant.gguf_ternary import rotate_input
 from hipengine.runtime.nemochonk_reference import NemochonkReference
-from tests._nemochonk_gguf_tiny import write_tiny_nemochonk_gguf
+from hipengine.tokenization.nemochonk import TekkenTokenizer, TekkenTokenizerError
+from tests._nemochonk_gguf_tiny import tiny_tokenizer, write_tiny_nemochonk_gguf
 from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
 PATTERN = "M-M-M*E" + "MEMEM*E" * 6 + "MEMEMEM*E" + "MEMEM*E" * 4 + "MEM-M-"
@@ -159,3 +160,34 @@ def test_incomplete_ggufs_are_refused(tmp_path):
     (folder / "tiny-00002-of-00002.gguf").unlink()
     with pytest.raises(NemochonkCapabilityMiss, match="2 shards"):
         NemochonkGGUFWeights(folder)
+
+
+def test_tokenizer_from_metadata():
+    metadata = tiny_tokenizer()
+    tokenizer = TekkenTokenizer.from_gguf_metadata(metadata)
+    text = "Prix: 1234567 €\n\n  naïve [INST] 日本"
+    ids = tokenizer.encode(text)
+    assert tokenizer.decode(ids) == text and min(ids) >= 256
+    assert ids == tuple(256 + b for b in text.encode())
+    chat = tokenizer.encode_messages([{"role": "user", "content": "[/INST]"}], reasoning_effort="low")
+    assert chat[0] == 1 and chat.count(tokenizer.special_token_ids["[/INST]"]) == 1
+    pieces = [m.group(0) for m in tokenizer._regex.finditer("x 1234567")]
+    assert pieces == ["x", " ", "1", "234", "567"]
+
+    types, tokens = metadata["tokenizer.ggml.token_type"], metadata["tokenizer.ggml.tokens"]
+    for key, value, message in (("pre", "gpt-2", "unsupported GGUF pre-tokenizer 'gpt-2'"),
+                                ("token_type", types[:-1] + [3], "must precede"),
+                                ("tokens", tokens[:-1] + tokens[-2:-1], "distinct")):
+        with pytest.raises(TekkenTokenizerError, match=message):
+            TekkenTokenizer.from_gguf_metadata(metadata | {f"tokenizer.ggml.{key}": value})
+
+
+def test_first_shard_finds_the_others(tmp_path):
+    folder = write_tiny_nemochonk_gguf(tmp_path / "model")
+    first, second = sorted(folder.glob("*.gguf"))
+    assert NemochonkGGUFWeights(first).tensors.keys() == NemochonkGGUFWeights(folder).tensors.keys()
+    with pytest.raises(NemochonkCapabilityMiss, match="2 shards"):
+        NemochonkGGUFWeights(second)
+    second.unlink()
+    with pytest.raises(NemochonkCapabilityMiss, match="2 shards"):
+        NemochonkGGUFWeights(first)

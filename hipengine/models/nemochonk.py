@@ -26,8 +26,10 @@ NEMOCHONK_NAME = "nemochonk"
 NEMOCHONK_ARCHITECTURES = (
     "MistralLarge5ForCausalLM",
     "MistralLarge5ForConditionalGeneration",
+    "mistral-large5",
 )
 NEMOCHONK_DEFAULT_QUANT = "mxfp4_mxfp8_bf16"
+NEMOCHONK_TERNARY_QUANT = "gguf_ternary"
 
 _MIXER_SYMBOLS = {"M": "gdp", "*": "sparse_mqa"}
 _FFN_SYMBOLS = {"-": "dense", "E": "moe"}
@@ -766,6 +768,11 @@ class NemochonkModel:
             )
         )
 
+    def resolve_default_quant(self, weight_index, *, model_path: str) -> str:
+        """A safetensors index carries an HF config, a GGUF header does not."""
+        is_gguf = getattr(weight_index, "config", None) is None
+        return NEMOCHONK_TERNARY_QUANT if is_gguf else self.default_quant
+
     def layer_sequence(self) -> tuple[str, ...]:
         return (
             "embed",
@@ -787,6 +794,7 @@ __all__ = [
     "NEMOCHONK_ARCHITECTURES",
     "NEMOCHONK_DEFAULT_QUANT",
     "NEMOCHONK_NAME",
+    "NEMOCHONK_TERNARY_QUANT",
     "NemochonkBlockSpec",
     "NemochonkCapabilityMiss",
     "NemochonkMTPConfig",

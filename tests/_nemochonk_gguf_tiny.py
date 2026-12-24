@@ -9,6 +9,7 @@ import numpy as np
 from hipengine.loading.nemochonk import expected_nemochonk_tensors
 from hipengine.loading.nemochonk_gguf import EXPERT_STACKS, gguf_tensor_names, nemochonk_spec_from_gguf
 from hipengine.quant.gguf import quant_layout
+from hipengine.tokenization.gguf import bytes_to_unicode
 
 F32, Q6_K, BF16, U27_1, T3_2, U9_2 = 0, 14, 30, 66, 67, 73
 PATTERN = "M-M*EME"
@@ -32,6 +33,19 @@ def tiny_metadata() -> dict:
         "expert_latent_length": 512, "expert_bias_on_logits": True,
     }
     return {"general.architecture": "mistral-large5", **{f"mistral-large5.{k}": v for k, v in arch.items()}}
+
+
+def tiny_tokenizer() -> dict:
+    """256 control tokens and the 256 bytes."""
+    names = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+             "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[ARGS]",
+             "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+    names += [f"<SPECIAL_{i}>" for i in range(len(names), 256)]
+    prefix = "tokenizer.ggml."
+    return {prefix + "model": "gpt2", prefix + "pre": "tekken-num3", prefix + "bos_token_id": 1,
+            prefix + "eos_token_id": 2, prefix + "padding_token_id": 11, prefix + "unknown_token_id": 0,
+            prefix + "tokens": names + [bytes_to_unicode()[i] for i in range(256)],
+            prefix + "token_type": [3] * 256 + [1] * 256}
 
 
 def short(values) -> np.ndarray:
@@ -154,7 +168,7 @@ def write_tiny_nemochonk_gguf(folder: Path, *, seed: int = 0, drop: str | None =
     tensors.pop(drop, None)
     signs = np.random.default_rng(seed + 1).choice([-1, 1], sum(WIDTHS))
     prefix = "prism.hadamard."
-    metadata |= {
+    metadata |= tiny_tokenizer() | {
         prefix + "version": 3, prefix + "transform": "normalized-sylvester-walsh-hadamard",
         prefix + "axis": "input-last-dimension", prefix + "sign_mode": "explicit", prefix + "block_size": 512,
         prefix + "weight_names": list(rotated), prefix + "block_sizes": list(rotated.values()),

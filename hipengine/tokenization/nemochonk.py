@@ -19,9 +19,23 @@ from typing import Any, Sequence
 
 import regex
 
+from hipengine.tokenization.gguf import bytes_to_unicode
+
 
 class TekkenTokenizerError(ValueError):
     pass
+
+
+# Split patterns by GGUF ``tokenizer.ggml.pre``; tekken.json files carry the pattern itself.
+_GGUF_PATTERNS = {
+    "tekken-num3": (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+        r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ),
+}
+_GGUF_CONTROL = 3
 
 
 @dataclass
@@ -148,6 +162,49 @@ class TekkenTokenizer:
             unk_id=_special_id("<unk>", 0),
             image_config=dict(data.get("image") or {}),
             model_settings_builder=dict(data.get("model_settings_builder") or {}),
+        )
+
+    @classmethod
+    def from_gguf_metadata(cls, metadata: Mapping[str, Any]) -> "TekkenTokenizer":
+        """Tokenizer of a GGUF: control tokens first, then byte tokens in rank order."""
+        pre = metadata.get("tokenizer.ggml.pre")
+        if pre not in _GGUF_PATTERNS:
+            raise TekkenTokenizerError(f"unsupported GGUF pre-tokenizer {pre!r}; known: {sorted(_GGUF_PATTERNS)}")
+        tokens, types = (metadata.get(f"tokenizer.ggml.{key}") for key in ("tokens", "token_type"))
+        if not tokens or not types or len(tokens) != len(types):
+            raise TekkenTokenizerError("the GGUF has no matching tokenizer.ggml.tokens and token_type")
+        count = next((i for i, kind in enumerate(types) if kind != _GGUF_CONTROL), len(types))
+        if any(kind == _GGUF_CONTROL for kind in types[count:]):
+            raise TekkenTokenizerError("GGUF control tokens must precede the regular tokens")
+        decoder = {char: value for value, char in bytes_to_unicode().items()}
+        try:
+            token_bytes = tuple(bytes(decoder[char] for char in token) for token in tokens[count:])
+        except KeyError as exc:
+            raise TekkenTokenizerError(f"GGUF token has a character outside the byte alphabet: {exc}") from exc
+        ranks = {token: rank for rank, token in enumerate(token_bytes)}
+        if len(ranks) != len(token_bytes) or any(bytes([value]) not in ranks for value in range(256)):
+            raise TekkenTokenizerError("GGUF regular tokens must be distinct and cover every byte")
+        specials = tuple(tokens[:count])
+        ids = {text: index for index, text in enumerate(specials)}
+        if len(ids) != count:
+            raise TekkenTokenizerError("duplicate GGUF control tokens")
+
+        def _token_id(key: str, default: int) -> int:
+            return int(metadata.get(f"tokenizer.ggml.{key}_token_id", default))
+
+        return cls(
+            pattern=_GGUF_PATTERNS[pre],
+            vocab_size=len(tokens),
+            num_special_tokens=count,
+            ranks=ranks,
+            token_bytes=token_bytes,
+            special_tokens=specials,
+            special_token_ids=ids,
+            bos_id=_token_id("bos", 1),
+            eos_id=_token_id("eos", 2),
+            pad_id=_token_id("padding", 11),
+            unk_id=_token_id("unknown", 0),
+            model_settings_builder={"reasoning_effort": {"values": ["low", "high", "max"]}},
         )
 
     @classmethod
