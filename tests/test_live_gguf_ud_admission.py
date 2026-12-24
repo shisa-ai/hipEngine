@@ -3014,7 +3014,10 @@ def _real_map_and_nextn(path: Path):
     )
 
 
-@pytest.mark.skipif(not PLAIN_Q4_K_M.exists(), reason=f"pinned artifact missing: {PLAIN_Q4_K_M}")
+@pytest.mark.skipif(
+    not all(path.exists() for path in (PLAIN_Q4_K_M, UD_Q4_K_M, UD_Q4_K_S)),
+    reason="pinned artifacts missing: plain Q4_K_M, UD Q4_K_M and UD Q4_K_S",
+)
 def test_qualified_plain_controls_keep_plain_identity_and_exact_ud_binds_preset():
     """U1 repair 5: established plain controls must keep the historical
     (geometry, stamp) plain policy identity; exact-UD manifests keep their
