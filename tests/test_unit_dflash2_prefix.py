@@ -93,6 +93,8 @@ class _Rig:
             ctx_k=[memory.malloc(KV_ROWS * 4)], ctx_v=[memory.malloc(KV_ROWS * 2)],
             config=NS(target_layer_ids=(0,), mask_token_id=0))
         native.reset_context = lambda: native.__dict__.update(ctx_len=0, _kv_start=0)
+        native.held_rows = lambda: native.ctx_len - native._kv_start
+        native.resume_window = lambda p, rows: native.__dict__.update(ctx_len=p, _kv_start=p - rows)
         native.skip_to = lambda p: native.__dict__.update(ctx_len=p, _kv_start=p)
 
         def append(ptrs, rows, positions, *, tap_dtype):

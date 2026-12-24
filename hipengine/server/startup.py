@@ -11,9 +11,9 @@ from typing import Any
 from hipengine.kvcache import resolve_prefix_cache_mode
 from hipengine.server.config import ServerConfig, _LOGGER, _server_model_identity
 from hipengine.server.engine_probes import (
+    _configured_provider_is_loaded,
     _engine_speculative_mtp_callable,
     _engine_speculative_mtp_serving_capability,
-    _engine_supports_speculative,
     _engine_supports_speculative_mtp,
     _provider_is_automatic,
 )
@@ -538,7 +538,7 @@ def _speculation_startup_text(
     its provenance is not a measurement on this cell.
     """
 
-    if config.speculative_provider is not None and _engine_supports_speculative(engine):
+    if _configured_provider_is_loaded(config, engine):
         use = ("default when idle" if _provider_is_automatic(engine)
                else 'per request, "speculative": true')
         return f"{config.speculative_provider} ({use})"

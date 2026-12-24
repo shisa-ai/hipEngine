@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hipengine import SamplingParams
 from hipengine.generation import PromptInput
+
+if TYPE_CHECKING:
+    from hipengine.server.config import ServerConfig
 
 
 def _kv_capability_provenance(engine: Any | None) -> dict[str, Any]:
@@ -137,6 +140,12 @@ def _engine_speculative_capabilities(engine: Any | None) -> dict[str, Any]:
     if not isinstance(capabilities, Mapping):
         raise TypeError("engine speculative_capabilities must be a mapping")
     return deepcopy(dict(capabilities))
+
+
+def _configured_provider_is_loaded(config: ServerConfig, engine: Any | None) -> bool:
+    """Whether the operator chose an independent provider and this engine runs it."""
+
+    return config.speculative_provider is not None and _engine_supports_speculative(engine)
 
 
 def _provider_is_automatic(engine: Any | None) -> bool:

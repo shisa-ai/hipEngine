@@ -18,9 +18,9 @@ from hipengine.generation import (
 )
 from hipengine.server.config import ServerConfig
 from hipengine.server.engine_probes import (
+    _configured_provider_is_loaded,
     _engine_speculative_capabilities,
     _engine_speculative_mtp_serving_capability,
-    _engine_supports_speculative,
     _engine_supports_speculative_mtp,
     _engine_supports_speculative_streaming,
     _provider_is_automatic,
@@ -196,7 +196,7 @@ def _speculative_provider_capability(
     """Describe the generic provider and whether ordinary requests use it."""
 
     configured = config.speculative_provider is not None
-    supported = configured and _engine_supports_speculative(engine)
+    supported = _configured_provider_is_loaded(config, engine)
     resolved_budget = _effective_speculative_candidate_budget(config, engine=engine)
     payload: dict[str, Any] = {
         "configured": bool(configured),

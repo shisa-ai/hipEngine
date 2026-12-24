@@ -124,6 +124,17 @@ decides what one request does, `hipengine/server/mtp_accounting.py` reads what i
 drafted, and `hipengine/server/speculation_report.py` tells the client. None of
 them imports the application at runtime.
 
+A provider may change the depth of a planned chain after seeing its drafts. The
+adapter reserves claims for the longest chain it may produce, and the engine loop
+refuses a longer one before the target runs (`require_claims_cover` in
+`hipengine/speculative/transaction.py`).
+
+DFlash2 prompt reuse has one owner per part: the pooled target session holds the
+K/V, the drafter alone moves its context window, and `DFlash2PrefixCache`
+(`hipengine/speculative/dflash2_prefix.py`) owns the saved recurrent-state and
+window copies. The cache belongs to one drafter and drops everything when the
+session changes.
+
 `SpeculationIntent` is read from the request once and travels unchanged with it
 to the engine call. A plan, a route decision and `SamplingParams` are derived and
 get replaced, so do not work out from them what the client asked for. A request

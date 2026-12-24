@@ -21,7 +21,7 @@ from hipengine.server.config import (
     _resolved_generation_surfaces,
     _startup_generation_surfaces,
 )
-from hipengine.server.engine_probes import _engine_supports_speculative, _engine_supports_speculative_mtp
+from hipengine.server.engine_probes import _configured_provider_is_loaded, _engine_supports_speculative_mtp
 from hipengine.server.error_payloads import _resident_prepare_guidance
 from hipengine.server.generation_service import GenerationService
 from hipengine.server.metrics_collection import _engine_service_health
@@ -130,9 +130,7 @@ class ModelStartup:
         )
         # A configured independent provider loads its drafter and captures its
         # graphs on first use, so it is warmed at startup like the MTP route.
-        speculative_route = mtp_route or (
-            self.config.speculative_provider is not None and _engine_supports_speculative(engine)
-        )
+        speculative_route = mtp_route or _configured_provider_is_loaded(self.config, engine)
         self._announce_smoke_checks(mtp_route=speculative_route)
         self._check_free_memory()
         self._become_ready()
@@ -693,7 +691,7 @@ class ModelStartup:
         # provider warmup asks for a plain answer.
         fields: dict[str, Any] = (
             {"speculative": True, "chat_template_kwargs": {"enable_thinking": False}}
-            if self.config.speculative_provider is not None and _engine_supports_speculative(engine)
+            if _configured_provider_is_loaded(self.config, engine)
             else {"speculative_mtp": True}
         )
         async with self._service.preparation_lock:

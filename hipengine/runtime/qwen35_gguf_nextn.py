@@ -17,7 +17,6 @@ from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
     copy_host_array_to_device,
-    copy_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -2309,6 +2308,13 @@ class Qwen35GGUFNextNExecutor:
             slot_scratch.position_host[0] = prior_position
             slot_scratch.context_host[0] = prior_context
 
+    @staticmethod
+    def _proposal_graph_key(slot: int, budget: int, start: int = 0) -> tuple[int, ...]:
+        """Name a captured chain; one that continues a proposal also names its offset."""
+
+        key = (int(slot), int(budget))
+        return (*key, int(start)) if start else key
+
     def _proposal_graph_binding(
         self, *, slot: int, budget: int, schedule: tuple = (), start: int = 0,
     ) -> SpecGraphBinding:
@@ -2371,7 +2377,7 @@ class Qwen35GGUFNextNExecutor:
                     for name, allocation in allocations.items():
                         addresses[f"weights.{label}.{name}"] = int(allocation.tensor.ptr)
         return SpecGraphBinding.build(
-            bucket=(int(slot), int(budget), *((int(start),) if start else ())),
+            bucket=self._proposal_graph_key(slot, budget, start),
             addresses=addresses,
             configuration=(
                 int(self.hidden_size),
@@ -2464,7 +2470,7 @@ class Qwen35GGUFNextNExecutor:
     ) -> _Qwen35GGUFNextNProposalGraph | None:
         """Return the cached chain for this binding, capturing when it drifted."""
 
-        key = (int(slot), int(budget), *((int(start),) if start else ()))
+        key = self._proposal_graph_key(slot, budget, start)
         binding = self._proposal_graph_binding(
             slot=slot, budget=budget, schedule=schedule or (), start=start)
         graph, reason = self._proposal_graphs.acquire(key, binding)
@@ -2487,7 +2493,7 @@ class Qwen35GGUFNextNExecutor:
             binding,
             lambda: self._capture_exact_chain_graph(request_id, slot, budget, **(
                 {"schedule": schedule} if schedule is not None else {}
-            ), **({"start": int(start)} if start else {})),
+            ), start=int(start)),
             self._close_proposal_graph,
         )
         if graph is None:
@@ -2535,13 +2541,12 @@ class Qwen35GGUFNextNExecutor:
             # A cached-only launch must still reject a drifted binding; the
             # capture path is deliberately not entered on this route.
             graph, _reason = self._proposal_graphs.acquire(
-                (int(slot), budget, *((int(start),) if start else ())),
+                self._proposal_graph_key(slot, budget, start),
                 self._proposal_graph_binding(
                     slot=slot, budget=budget, schedule=schedule, start=start),
             )
         else:
-            graph = self._proposal_graph(
-                request_id, slot, budget, schedule=schedule, **({"start": start} if start else {}))
+            graph = self._proposal_graph(request_id, slot, budget, schedule=schedule, start=start)
         if graph is None:
             self._proposal_graph_last_status = "device_handoff_cache_miss"
             return None
@@ -2632,7 +2637,6 @@ class Qwen35GGUFNextNExecutor:
         request_id: int,
         *,
         candidate_budget: int,
-        start: int = 0,
     ) -> bool:
         """Capture one exact budget graph without executing proposal state."""
 
@@ -2640,13 +2644,11 @@ class Qwen35GGUFNextNExecutor:
         if budget not in _NEXTN_EXACT_CHAIN_GRAPH_BUDGETS:
             return False
         slot = self._slot(int(request_id))
-        position = int(self.scratch.for_slot(slot, span_role="decode").position_host[0]) + int(start)
+        position = int(self.scratch.for_slot(slot, span_role="decode").position_host[0])
         if position + budget > int(self.scratch.max_positions):
             return False
         schedule = self._proposal_attention_schedule(position, budget)
-        return self._proposal_graph(
-            int(request_id), slot, budget, schedule=schedule, **({"start": int(start)} if start else {})
-        ) is not None
+        return self._proposal_graph(int(request_id), slot, budget, schedule=schedule) is not None
 
     def launch_cached_graph_chain_device(
         self,
@@ -4349,7 +4351,6 @@ class Qwen35GGUFNextNDraftProvider:
         request_id: int,
         *,
         candidate_budget: int,
-        start: int = 0,
     ) -> bool:
         """Prepare a provider-owned exact graph before the first hot cycle."""
 
@@ -4360,7 +4361,6 @@ class Qwen35GGUFNextNDraftProvider:
             prepare(
                 int(request_id),
                 candidate_budget=int(candidate_budget),
-                **({"start": int(start)} if start else {}),
             )
         )
 

@@ -764,7 +764,7 @@ def test_nextn_proposal_graph_capture_failure_retries_then_caches_success(
     capture_calls: list[tuple[int, int, int]] = []
     graph = object()
 
-    def capture(request_id: int, slot: int, budget: int):
+    def capture(request_id: int, slot: int, budget: int, *, start: int = 0):
         capture_calls.append((request_id, slot, budget))
         if len(capture_calls) == 1:
             raise RuntimeError("unsupported graph")
@@ -1114,6 +1114,7 @@ def test_nextn_executor_prepares_exact_top1_through_quant_registry(
         malloc_calls.append(nbytes)
         return SimpleNamespace(ptr=0x3000 + len(malloc_calls) * 0x1000, nbytes=nbytes)
 
+    monkeypatch.setattr(nextn_mod, "copy_host_array_to_device", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(nextn_mod, "is_registered", fake_is_registered)
     monkeypatch.setattr(nextn_mod, "resolve", fake_resolve)
     monkeypatch.setattr(
@@ -1191,6 +1192,7 @@ def test_nextn_executor_prefers_model_bound_hot_vocab_with_full_head_fallback(
         keys.append(key)
         return key.variant == "proposal_top1_mapped_bf16"
 
+    monkeypatch.setattr(nextn_mod, "copy_host_array_to_device", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(nextn_mod, "is_registered", fake_is_registered)
     monkeypatch.setattr(nextn_mod, "resolve", lambda **kwargs: kernel)
     monkeypatch.setattr(nextn_mod, "build_gguf_q6_k_pack8_gemv", lambda **kwargs: object())

@@ -97,8 +97,7 @@ class DFlash2PrefixCache:
         for layer, (k, v) in enumerate(save.draft):
             self._copy(native.ctx_k[layer].ptr, k.ptr, k.nbytes)
             self._copy(native.ctx_v[layer].ptr, v.ptr, v.nbytes)
-        native.ctx_len = save.position
-        native._kv_start = save.position - save.draft_rows
+        native.resume_window(save.position, save.draft_rows)
 
     def save(self) -> None:
         """Copy the live recurrent state and drafter window at the current position."""
@@ -115,7 +114,7 @@ class DFlash2PrefixCache:
                 return
         while len(self.saves) >= MAX_SAVES:
             self._drop(self.saves[0])
-        held = native.ctx_len - native._kv_start
+        held = native.held_rows()
         rows = min(held, native.sliding_window) if native.sliding_window > 0 else held
         buffers: list[DeviceBuffer] = []
 

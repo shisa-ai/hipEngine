@@ -492,7 +492,7 @@ class DFlash2NativeDrafter:
 
     def _reserve(self, rows: int) -> int:
         """Return the physical append offset; compact evicted rows first."""
-        held = self.ctx_len - self._kv_start
+        held = self.held_rows()
         if held + rows <= self._kv_capacity:
             return held
         if self.sliding_window <= 0:
@@ -516,6 +516,18 @@ class DFlash2NativeDrafter:
         """Clear the logical context and any compacted physical start."""
         self.ctx_len = 0
         self._kv_start = 0
+
+    def held_rows(self) -> int:
+        """Return how many context rows are resident, ending at ``ctx_len``."""
+        return self.ctx_len - self._kv_start
+
+    def resume_window(self, position: int, rows: int) -> None:
+        """Adopt ``rows`` K/V rows already written from physical row 0, ending at ``position``."""
+        position, rows = int(position), int(rows)
+        if not 0 <= rows <= min(position, self._kv_capacity) or position > self.max_context_len:
+            raise ValueError("DFlash2 draft window does not fit its context")
+        self.ctx_len = position
+        self._kv_start = position - rows
 
     def can_resume(self, length: int) -> bool:
         length = int(length)

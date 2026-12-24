@@ -37,7 +37,12 @@ class TargetControl:
 
     def __init__(self, request: GenerationRequest, prompt_ids, tokenizer) -> None:
         from hipengine.generation import qwen35_gguf as ar
-        from hipengine.generation.sampling import SamplingMode, logprobs_requested, plan_sampler
+        from hipengine.generation.sampling import (
+            SamplingMode,
+            logprobs_requested,
+            plan_sampler,
+            row_sampling_state,
+        )
 
         self._ar = ar
         self.request = ar._request_with_tokenizer_eos(request, tokenizer)
@@ -48,7 +53,7 @@ class TargetControl:
         self._last_sample = None
         self.state = (
             None if self.plan.mode is SamplingMode.GREEDY_FAST
-            else ar.row_sampling_state(self.request, list(prompt_ids), row_index=0))
+            else row_sampling_state(self.request, list(prompt_ids), row_index=0))
         self._raw_argmax_usable = (
             request.temperature <= 0.0 and self._logprobs is None
             and _ARGMAX_PRESERVING.issuperset(self.plan.active_processors))

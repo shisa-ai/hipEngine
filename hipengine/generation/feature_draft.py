@@ -104,6 +104,7 @@ class FeatureDraftChild:
         self.output = None
         self._scope = None
         self._steps = None
+        self._between_steps = False  # target and draft state are committed and idle
         self._closed = False
         self._events = []
         self._ids = []
@@ -150,6 +151,7 @@ class FeatureDraftChild:
                     if self.native is None:
                         self.native = owner._make_native(session, maximum)
                     self._steps = owner._cycle_steps(session, self.native, self._prompt, self.request)
+                    self._between_steps = True
                     tokenizer = owner.target.tokenizer
                     factory = getattr(tokenizer, "incremental_decoder", None)
                     self._decoder = factory(skip_special=False) if callable(factory) else None
@@ -163,7 +165,9 @@ class FeatureDraftChild:
                     )
                 raise_if_generation_deadline_expired(self.request)
                 started = time.perf_counter()
+                self._between_steps = False
                 update = next(self._steps)
+                self._between_steps = True
                 if update is None:
                     self._prefill_ms += (time.perf_counter() - started) * 1000
                     return None
@@ -256,9 +260,6 @@ class FeatureDraftChild:
             if self._closed:
                 return
             self._closed = True
-            # Suspended between cycles: committed state is consistent, so a client
-            # that went away does not cost the next request its session and prefix.
-            suspended = getattr(self._steps, "gi_frame", None) is not None
             try:
                 if self._steps is not None:
                     self._steps.close()
@@ -266,8 +267,10 @@ class FeatureDraftChild:
                 try:
                     if self._scope is not None:
                         scope, self._scope = self._scope, None
+                        # A client that went away between steps does not cost the
+                        # next request its session and prefix.
                         if reason == "completed" or (
-                                suspended and reason not in {"error", "shutdown"}):
+                                self._between_steps and reason not in {"error", "shutdown"}):
                             try:
                                 scope.__exit__(None, None, None)
                             except BaseException:
