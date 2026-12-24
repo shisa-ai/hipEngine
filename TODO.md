@@ -7,6 +7,22 @@ Live punchlist. Per-model status lives in `docs/model-cards/`; campaigns in `doc
 1. [ ] **inference-optimization pass on gfx1100** — work through https://github.com/lhl/inference-optimization against hipEngine on gfx1100; evaluate/land applicable techniques.
 2. [ ] **SoloSpec implementation** — Glimmer 1.5 (Muse Glimmer) speculative decoding with a small (~250 MB) FP16 LoRA adapter instead of a full draft model. Reference: llama.cpp PR [#35316](https://github.com/ggml-org/llama.cpp/pull/35316) (draft), LoRA [JohnUser/glimmer-solo-lora-gguf](https://huggingface.co/JohnUser/glimmer-solo-lora-gguf), paper https://nvlabs.github.io/SoloSpec/. PR reports ~+60% decode (53.5 → 85.8 tok/s aggregate, best depth 4-5) at 224 MiB vs 2,822 MiB for DFlash2 Q8.
 
+## v0.12.1 follow-up
+
+- [ ] **Gemma 4 batched results differ from one-at-a-time** — `assistant_forward`, `mtp_batch_parity` and `packed_batch_forward[53-0-3]` GPU tests; in one case MTP rejects drafts that single-step decoding accepts. Also fails on v0.11.0.
+- [ ] **Scaled BF16→FP16 cast returns wrong values** — `bf16_to_fp16_scaled_rows_kernel` in `hipengine/kernels/hip_gfx1100/convert/cast.hip`; threads other than 0 may read `row_scales` before the write lands. Only the opt-in Laguna `hipblaslt_scaled` mode uses it.
+- [ ] **gfx1151 stall guard remaps healthy waits** — any wait over 2 s is remapped every 2 s, including a 6 s prefill on a bare session. Decide on the wait length or a progress check; shortening it makes this worse.
+- [ ] **gfx1151 stall reports** — rerun the single-file reproducer for longer on the Framework Desktop (0 stalls in 1,099 bursts over 60 s) and add the result to the upstream issue #10959.
+- [ ] **One-off hang on exit** — seen once; cause unknown.
+- [ ] **Bare-session bulk prefill is slow** — about 1,000 tokens in 28 s, against 2 s through `LLM.generate()`.
+- [ ] **Verifier bulk mode raises `TypeError` at position 1,024** — the AOTriton call in `qwen35_gguf_verify_single_layer_stack.py` omits the rotary tables. Direct callers only; serving and `LLM` MTP pick another route.
+- [ ] **Q6_K GEMV tolerance** — `test_gpu_gguf_k_gemv` fixed-vocab cases exceed 1e-4 by 4e-5 on one value.
+- [ ] **Mixed decode group test is timing sensitive** — the overlap check in `tests/test_live_gguf_mixed_decode_groups.py` can fail when the first request finishes early.
+- [ ] **GPU tier leaks state between tests** — five tests fail in a shared process and pass alone.
+- [ ] **Retest on gfx1100** — v0.12.0 ran on gfx1151 only; include the 24 GB capacity gate.
+- [ ] **Live tests that need missing models** — PARO, DMS serving, the 35B Q3 cases, Qwen3.8-27B UD, Gemma 4 MTP GGUF.
+- [ ] **SoloSpec entry above** — `origin/solospec` says the campaign closed with a negative width sweep; confirm and remove it.
+
 ## Models
 
 - [ ] **MinerU 2.5** — Qwen2-VL contract: vision tower + decoder, layout → crops → recognition. See [MODEL-MINERU.md](docs/model-cards/MODEL-MINERU.md).

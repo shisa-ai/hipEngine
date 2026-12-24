@@ -6,6 +6,86 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.12.0 - 2026-12-24
+
+This release was tested on Radeon 8060S (`gfx1151`) only. Radeon Pro W7900 and
+RX 7900 XTX (`gfx1100`) were not retested.
+
+### Highlights
+
+- **DFlash2 for Qwen3.8-27B.** `hipengine serve` can run the DFlash2 drafter
+  with the `Q4_K_M` GGUF on Radeon 8060S. Once enabled it serves ordinary requests,
+  including sampling, thinking budgets, stops, logprobs, JSON mode and tool
+  calls, and reuses the prompt of a continued conversation. It handles one
+  request at a time; other requests join the normal batch. In our tests it was
+  faster than MTP except on Japanese, and used about 10 GiB more memory. See the
+  [model page](docs/model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding).
+- **Recovery from Radeon 8060S stalls.** The GPU could stop responding under
+  sustained serving. hipEngine now restarts its stuck compute queues
+  automatically. No setting or extra permission is needed.
+- **Correct text when requests overlap.** Running plain and MTP requests
+  together could mix or garble their text, or fail with HTTP 500. Each group now
+  keeps its own state.
+
+### API changes
+
+Check these before upgrading a client:
+
+- Conflicting or unsupported speculation options now return 400 instead of being
+  changed or ignored. This covers opposite values for `speculative` and
+  `speculative_mtp`, unknown keys, a fractional `candidate_budget`, and sampling
+  controls the model's MTP cannot apply. `"speculative": false` turns MTP off.
+- A thinking limit or `min_answer_tokens` named in a request is always enforced, or
+  refused with 400. To treat a limit as a hint, send
+  `"speculative_mtp": {"enabled": true, "thinking": "hint"}`.
+- Errors now say whether to retry, with `x-should-retry` and, for retryable 429
+  and 503 responses, `Retry-After`. Two cases that were `engine_unavailable`
+  have their own codes: `engine_closed` and `speculation_unavailable`. Neither
+  is retryable. See the [error table](docs/API.md#error-taxonomy).
+- `thinking_controls` can also be `not_applicable`.
+- Import `ServerConfig`, `create_app` and `render_chat_prompt` from
+  `hipengine.server`. `render_chat_prompt` is no longer in
+  `hipengine.server.api`; other server modules are internal.
+
+### Speed
+
+- On Radeon 8060S, Qwen3.8-27B MTP drafts two more tokens when the first three
+  look right. English prose can be slightly slower. Set
+  `--speculative-candidate-budget` to fix the depth.
+
+  | Qwen3.8-27B `Q4_K_M`, Radeon 8060S | Previous | v0.12.0 |
+  | --- | ---: | ---: |
+  | Plain | 12.1 tok/s | 12.2 tok/s |
+  | MTP | 27.5 tok/s | 29.4 tok/s |
+  | DFlash2 | — | 32.4 tok/s |
+
+- On Radeon 8060S, adding a short message to a long Qwen3.8-27B conversation is
+  much faster.
+
+### Fixes
+
+- `session.id` works with streamed chat.
+- Image requests wait for running text requests to finish. Previously an image
+  sent just after startup could close the engine.
+- Queued work that times out or is cancelled no longer runs later.
+- After an MTP failure the server keeps other requests running, and turns MTP off
+  only after three failures in a row.
+- JSON answers with a `name` field are no longer mistaken for tool calls.
+  Required tool calls work with thinking hints.
+- `usage.reasoning_tokens` matches the engine's count.
+
+### Known issues
+
+- Gemma 4 can produce slightly different results when requests are batched.
+- MTP and DFlash2 can pick a different token from normal decoding when two
+  tokens score almost the same.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.12.0
+```
+
 ## v0.11.0 - 2026-12-22
 
 ### Highlights
