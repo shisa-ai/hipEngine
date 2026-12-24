@@ -66,12 +66,27 @@ TheRock#9306 affect this gfx1151 stall.
 ## Model-free reproducer and recovery (24 December 2026, zbook)
 
 This is the shortest path to the problem and the best mitigation so far. Every
-number here was measured on zbook with
-`scripts/repro_gfx1151_stall_kernels.cpp`. Nothing here has been repeated on
-another host yet.
+number here was measured on zbook. Nothing here has been repeated on another
+host yet.
 
-**Trigger.** The captured Q4 dense WMMA prefill sequence with random weights,
-in bursts of 12 launches separated by random 0-100 ms host pauses:
+**One file.** `scripts/repro_gfx1151_stall_standalone.cpp` needs only HIP, no
+root, and no other file from this repository. Its matrix kernel compiles to the
+same instructions as the captured
+`gguf_q4_t16_dense_wmma_prefill_bf16_kernel<false, 3, 1, __fp16>`:
+
+```bash
+hipcc -O3 -std=c++17 -mcumode --offload-arch=gfx1151 scripts/repro_gfx1151_stall_standalone.cpp -o stall_repro
+./stall_repro 60      # counts stalls and frees each one with a queue remap
+./stall_repro 60 0    # stops at the first stall and stays alive for a capture
+```
+
+As built above it stalled 10 times in 1,166 bursts, about once every 8 s.
+
+**The captured kernels.** `scripts/repro_gfx1151_stall_kernels.cpp` runs the real
+code objects, has more options, and checks the output after each rescue. The
+other results in this section come from it unless noted. The trigger is the same:
+the Q4 dense WMMA prefill sequence with random weights, in bursts of 12 launches
+separated by random 0-100 ms host pauses:
 
 ```bash
 ./stall_kernels --mode prefill --copies 32 --burst 4 --gap 100000 --limit 1             # stalls
@@ -79,7 +94,35 @@ in bursts of 12 launches separated by random 0-100 ms host pauses:
 ```
 
 Pauses matter: millions of back-to-back launches, and runs with pauses up to
-3 ms, did not stall except twice on a process's first burst.
+3 ms, did not stall except twice on a process's first burst. Eight busy CPU cores
+lowered the rate but did not prevent it (16 / 852 against 33 / 761 bursts). One
+weight set instead of six made no difference (21 / 517), nor did one copy of each
+kernel instead of 32.
+
+**Code position matters.** `-DSHIFT=n` puts n `s_nop` instructions at the start
+of the single file's matrix kernel, which moves the rest by n x 4 bytes and
+changes nothing else. Stalls / bursts, interleaved 12 s runs:
+
+| Shift, modulo 32 bytes | Stalls / bursts |
+| ---: | ---: |
+| 0 (runs at 0, 32 and 64 bytes) | 31 / 2,372 |
+| 4 | 0 / 1,416 |
+| 8 | 3 / 567 |
+| 12 | 1 / 590 |
+| 16 | 1 / 581 |
+| 20 | 1 / 585 |
+| 24 | 2 / 571 |
+| 28 | 0 / 607 |
+
+Shifts of 0, 32 and 64 bytes all stalled often (10 / 1,166, 10 / 603 and
+11 / 603), so the effect repeats every 32 bytes or less. The other seven
+positions together gave 8 / 4,917. That points toward instruction fetch, but does
+not prove it: turning instruction prefetch off did not help. Two consequences:
+
+- A small code change can hide the stall. Do not call a kernel rewrite a fix
+  without shifting it too.
+- Alignment is not a mitigation. Most positions still stall, and other kernels
+  have been found at the head of a stalled queue.
 
 **Recovery.** `AMDKFD_IOC_SET_CU_MASK` with an all-ones mask makes KFD unmap
 and remap a queue. A process may call it on its own queues without root. In a
@@ -269,6 +312,9 @@ sudo python3 scripts/nudge_gfx1151_stall.py PID
 
 # JIT cache copy with launch-time instruction prefetch disabled
 python3 scripts/patch_kernel_inst_pref.py OUT_CACHE
+
+# no model or server: one file, build line above
+./stall_repro 60
 
 # no model or server: the captured kernels with random weights (build steps are in the file)
 ./stall_kernels --seconds 60 [--pref 0]
@@ -558,7 +604,7 @@ do not assume the stalled queue is permanent, and do not wait to capture it.
 | --- | --- | --- |
 | CP/MES queue-service stall (queue active, no waves) | **Rejected on zbook:** waves of the head dispatch are resident and frozen. Not checked on the Framework host | Run `capture_gfx1151_stall.py` on a Framework stall |
 | Lost wake-up in or near the shader sequencer | Two captures with a wave that never ran its first instruction and one stopped near a scalar-load wait; wave reads and a queue remap both free the queue | AMD to identify the lost event |
-| Fault in one named kernel | **Weakened:** the head was a Q4 WMMA prefill kernel on one host and a Q5 decode GEMV on the other | Compare heads across more captures |
+| Fault in one named kernel | **Weakened:** the head was a Q4 WMMA prefill kernel on one host and a Q5 decode GEMV on the other, and moving the same instructions by 4 bytes changes the stall rate | Compare heads across more captures |
 | Barrier/signal dependency problem | Three `BARRIER_AND` packets are queued behind the head; their signal values were not captured | Capture the dependency signal values at stall; check whether the head kernel is waiting on a signal or the queue is waiting on a barrier |
 | Multi-queue / oversubscription / cross-HQD interaction | Process had two 1 MiB queues and one 4 KiB queue; TheRock#9306 reports queue-count and GFXOFF workarounds | Run matched rounds with `GPU_MAX_HW_QUEUES=1` and `2`, and with GFXOFF disabled, resetting the GPU between rounds |
 | Firmware/kernel regression | TheRock#9306 reports firmware/version sensitivity; this host is on MES `0x96`, kernel `7.3.8-1-cachyos` | Repeat the same reproducer on zbook and the EPYC machine with exact firmware/kernel recording; compare stall rates and HQD state |
