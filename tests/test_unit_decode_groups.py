@@ -1,0 +1,213 @@
+"""Which rows run together in one engine tick, and what each of them receives.
+
+Each case names the due rows by letter and the groups that must run, in order:
+
+====  ==========================================================
+ M    wants drafts; the provider serves it alone
+ x    wants drafts; the provider refuses it
+ j    wants drafts; the provider serves it only beside another j
+ d    registered for drafts, but its runner has stopped drafting
+ p    plain; the provider refuses it
+ q    plain; the provider would accept it in a shared cycle
+====  ==========================================================
+
+``MM+p`` is one cycle of two rows, then plain decoding of the third. Upper-case
+groups in ``[..]`` ran a cycle; bare ones decoded plainly.
+"""
+
+from __future__ import annotations
+
+import pytest
+from test_unit_speculative_peer_capability import _PeerEligibilityRunner
+
+from hipengine.generation.engine_loop import ResidentEngineLoop
+
+
+class _Runner(_PeerEligibilityRunner):
+    def __init__(self, *, together: int, width: int | None) -> None:
+        super().__init__(max_group_rows=together)
+        self.steps: list[tuple[str, tuple[int, ...]]] = []
+        self.made: dict[int, list[int]] = {}
+        self.stopped: set[int] = set()
+        if width is not None:
+            self.speculative_partition_max_requests = lambda work: width
+
+    def speculative_live_candidate_count(self, request_id, registered):
+        return 0 if request_id in self.stopped else registered
+
+    def decode_batch(self, work, *, commit):
+        out = super().decode_batch(work, commit=commit)
+        self.steps.append(("plain", tuple(work.request_ids)))
+        for token in out:
+            self.made.setdefault(token.request_id, []).append(token.token_id)
+        return out
+
+    def execute_speculative_cycle(self, plan, *, commit):
+        result = super().execute_speculative_cycle(plan, commit=commit)
+        self.steps.append(("cycle", tuple(plan.request_ids)))
+        accept = result.accept_result
+        for rid, drafts, last in zip(
+                accept.request_ids, accept.accepted_tokens, accept.correction_or_bonus_tokens, strict=True):
+            self.made.setdefault(rid, []).extend((*drafts, last))
+        return result
+
+
+class _Bench:
+    """A loop whose rows are named by letter, in submission order."""
+
+    def __init__(self, *, together: int = 8, width: int | None = None, capacity: int = 9) -> None:
+        self.runner = _Runner(together=together, width=width)
+        self.loop = ResidentEngineLoop(
+            self.runner, capacity=capacity, prefill_chunk_size=8, prefill_decode_policy="protect_ttft")
+        self.letters: dict[int, str] = {}
+        self.got: dict[int, list[int]] = {}
+
+    def add(self, letters: str, *, tokens: int = 40) -> tuple[int, ...]:
+        ids = []
+        for letter in letters:
+            if letter in "pq":
+                rid = self.loop.submit([10], max_new_tokens=tokens)
+            else:
+                rid = self.loop.submit_speculative([10], max_new_tokens=tokens, desired_candidate_count=1)
+            self.letters[rid] = letter
+            ids.append(rid)
+            if letter in "Mq":
+                self.runner.eligible.add(rid)
+            if letter == "j":
+                self.runner.joint_rows.add(rid)
+            if letter == "d":
+                self.runner.stopped.add(rid)
+        return tuple(ids)
+
+    def tick(self) -> str:
+        """Run ticks until one decodes; return its groups and check what clients got."""
+
+        for _ in range(20):
+            self.runner.steps.clear()
+            self.runner.made.clear()
+            received: dict[int, list[int]] = {}
+            for event in self.loop.poll(max_ticks=1):
+                if event.kind == "token":
+                    received.setdefault(event.request_id, []).append(event.token_id)
+            if self.runner.steps:
+                break
+        ran = [rid for _, ids in self.runner.steps for rid in ids]
+        assert len(ran) == len(set(ran)), "a row ran twice in one tick"
+        assert received == self.runner.made, "a client got something other than its row produced"
+        self.last = {rid: route for route, ids in self.runner.steps for rid in ids}
+        return "+".join(
+            f"[{names}]" if route == "cycle" else names
+            for route, ids in self.runner.steps
+            for names in ("".join(self.letters[rid] for rid in ids),)
+        )
+
+
+@pytest.mark.parametrize(("rows", "together", "width", "groups"), [
+    # Nobody drafts, or the provider serves everyone.
+    ("p", 8, None, "p"),
+    ("ppp", 8, None, "ppp"),
+    ("M", 8, None, "[M]"),
+    ("MMM", 8, None, "[MMM]"),
+    ("Mq", 8, None, "[Mq]"),
+    ("jj", 8, None, "[jj]"),
+    # The provider serves each row but not the group: it stays one plain batch.
+    ("MM", 1, None, "MM"),
+    ("MMM", 2, None, "MMM"),
+    # A plain or refused row beside rows that can draft.
+    ("Mp", 8, None, "[M]+p"),
+    ("pMpM", 8, None, "[MM]+pp"),
+    ("Mxp", 8, None, "[M]+xp"),
+    ("Mjj", 8, None, "[M]+[jj]"),
+    ("MMp", 1, None, "MMp"),
+    ("xMq", 8, None, "[Mq]+x"),
+    # Nobody can draft right now.
+    ("x", 8, None, "x"),
+    ("xp", 8, None, "xp"),
+    ("jp", 8, None, "jp"),
+    ("xxp", 8, None, "xxp"),
+    # A row that stopped drafting is a plain row.
+    ("dd", 8, 1, "dd"),
+    ("dMd", 8, 1, "[M]+dd"),
+    # Below, at and above the width limit.
+    ("M", 2, 2, "[M]"),
+    ("MM", 2, 2, "[MM]"),
+    ("MMM", 2, 2, "[MM]+[M]"),
+    ("MMMMM", 2, 2, "[MM]+[MM]+[M]"),
+    ("MM", 1, 1, "[M]+[M]"),
+    ("MxM", 2, 2, "[M]+x+[M]"),
+    ("MMMq", 2, 2, "[MM]+[M]+q"),
+    # A limit of zero means: no cycles for this group.
+    ("M", 8, 0, "[M]"),
+    ("MM", 8, 0, "MM"),
+    ("MMMMM", 8, 0, "MMMMM"),
+    # Today's gaps. The limit is not applied beside a plain row, so rows lose
+    # their drafts, run wider than allowed, or run where cycles are off.
+    ("MMMp", 2, 2, "MMMp"),
+    ("MMMp", 8, 2, "[MMM]+p"),
+    ("MMp", 1, 1, "MMp"),
+    ("MMp", 8, 0, "[MM]+p"),
+    # Plain rows that could share one batch run in several.
+    ("xxp", 8, 0, "xx+p"),
+    ("xxp", 8, 1, "x+x+p"),
+    ("xxx", 8, 2, "xx+x"),
+])
+def test_groups_of_one_tick(rows, together, width, groups) -> None:
+    bench = _Bench(together=together, width=width)
+    bench.add(rows)
+    assert bench.tick() == groups
+    assert "".join(sorted(bench.letters[rid] for rid in bench.last)) == "".join(sorted(rows))
+
+
+@pytest.mark.parametrize(("rows", "groups"), [
+    ("MM", "[M]+[M]"), ("MMp", "[M]+[M]+p"), ("Mx", "[M]+x"), ("xx", "xx")])
+def test_groups_with_the_singleton_measurement_flag(monkeypatch, rows, groups) -> None:
+    monkeypatch.setenv("HIPENGINE_SPEC_MTP_SPLIT_REFUSED_GROUPS", "1")
+    bench = _Bench(together=1)
+    bench.add(rows)
+    assert bench.tick() == groups
+
+
+def test_a_late_arrival_joins_at_the_next_tick() -> None:
+    bench = _Bench(together=2, width=2)
+    bench.add("MM")
+    assert bench.tick() == "[MM]"
+    bench.add("M")
+    assert bench.tick() == "[MM]+[M]"
+
+
+def test_groups_follow_rows_that_leave() -> None:
+    bench = _Bench()
+    first, _second, plain = bench.add("MMp")
+    assert bench.tick() == "[MM]+p"
+    bench.loop.cancel(first)
+    assert bench.tick() == "[M]+p"
+    bench.loop.cancel(plain)
+    assert bench.tick() == "[M]"
+    bench.add("p")
+    assert bench.tick() == "[M]+p"
+
+
+def test_a_row_that_finishes_in_one_group_does_not_disturb_the_next() -> None:
+    bench = _Bench(together=2, width=2)
+    bench.add("MM", tokens=2)
+    bench.add("MM")
+    assert bench.tick() == "[MM]+[MM]"
+    assert bench.loop.active_count == 2
+    assert bench.tick() == "[MM]"
+
+
+def test_a_failed_cycle_costs_only_its_own_group_its_drafts() -> None:
+    """The rows of a recovered cycle still decode in the same tick."""
+
+    bench = _Bench(together=2, width=2)
+    first = bench.add("MMMM")[:2]
+    execute = bench.runner.execute_speculative_cycle
+
+    def fail(plan, *, commit):
+        if set(plan.request_ids) <= set(first):
+            raise RuntimeError("no verify graph")
+        return execute(plan, commit=commit)
+
+    bench.runner.execute_speculative_cycle = fail
+    bench.runner.recover_speculative_cycle_failure = lambda plan, error: True
+    assert bench.tick() == "MM+[MM]"
