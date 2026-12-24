@@ -11,10 +11,12 @@ import numpy as np
 import pytest
 
 from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
+from hipengine.generation.qwen35_gguf import Qwen35GGUFTokenizer
 from hipengine.kernels.backends import load_backend_kernel_package, resolve_backend
 from hipengine.kernels.hip_gfx1100.speculative.dflash_accept import dflash_accept_chain_i32
 from hipengine.kernels.registry import KernelKey, register, resolve
 from hipengine.kvcache import KVTransaction
+from hipengine.loading.gguf import load_gguf_index
 from hipengine.loading.qwen35_gguf_materialize import (
     LAYOUT_GGUF_Q6_K_T16_QMICRO_PLANAR,
 )
@@ -939,27 +941,45 @@ def _require_dense_mtp_boundary_inputs() -> None:
     _require_free_vram(19.0)
 
 
+def _verifier_score_gap(target, tokens, *, first: int, last: int, rows: int = 4) -> dict[int, float]:
+    """Return each span start's largest logit difference from serial decoding."""
+
+    base = first - 1
+    target.reset()
+    target.prefill(tuple(tokens[:base]), use_bulk=True, return_logits=False)
+    state = target._linear_state_snapshot()
+    serial = {
+        position: np.array(target.step(int(tokens[position])).logits, dtype=np.float32).reshape(-1)
+        for position in range(base, last + rows)
+    }
+    gaps = {}
+    for start in range(first, last + 1):
+        target._restore_linear_state_snapshot(state, position=base)
+        for position in range(base, start):
+            target.step(int(tokens[position]), return_logits=False)
+        block = target.verify_target_block(
+            [int(token) for token in tokens[start:start + rows]],
+            bulk_attention_mode="native", capture_lm_head_logits=True,
+        )
+        gaps[start] = round(max(
+            float(np.abs(block.lm_head_logits_f32[row] - serial[start + row]).max())
+            for row in range(rows)
+        ), 3)
+    return gaps
+
+
 def _run_dense_mtp_context_crossing() -> None:
     """Run the original reproducer, guarded inside its isolated process."""
     _require_dense_mtp_boundary_inputs()
-    seed = (
-        7734,
-        264,
-        12654,
-        709,
-        421,
-        4523,
-        279,
-        307,
-        7324,
-        76938,
-        1324,
-        1608,
-        20781,
-        1954,
-        13,
-    )
-    prompt = tuple(seed[index % len(seed)] for index in range(1018))
+    # Real text, not a short repeated token cycle. On such a cycle the model
+    # amplifies ordinary rounding until plain decoding disagrees with itself: moving
+    # only the prefill split flips about a quarter of the tokens.
+    info = load_gguf_index(_DENSE_MODEL)
+    text = (Path(__file__).resolve().parents[1] / "LICENSE").read_text()
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(info).encode(text)
+    assert len(tokens) >= 1018
+    prompt = tuple(int(token) for token in tokens[:1018])
+    seed = prompt[:15]
     require_cached = os.environ.get("HIPENGINE_REQUIRE_CACHED_BUILD") == "1"
     with Qwen35GGUFResidentSession(
         _DENSE_MODEL,
@@ -1036,6 +1056,12 @@ def _run_dense_mtp_context_crossing() -> None:
             or record["device_proposal_fallback_reason"] not in expected_proposal_refusals
         ]
         assert not unexpected_handoffs, unexpected_handoffs
+
+        # Predictable text keeps its tokens even when rows attend with the wrong
+        # query, so compare the scores too: within 0.4 when healthy, 4 or more then.
+        worst = _verifier_score_gap(target, tokens, first=1019, last=1024)
+        print(f"verifier score gap {worst}")
+        assert max(worst.values()) < 1.0, worst
 
         target.reset()
         health = target.prefill(seed, use_bulk=False, return_logits=False)
