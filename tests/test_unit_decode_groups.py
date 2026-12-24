@@ -101,6 +101,9 @@ class _Bench:
         assert len(published) == len(set(published)), "a row was reported in two groups"
         if any(self.loop._speculative_candidate_counts.get(rid) for rid in ran):
             assert set(ran) <= set(published), "a row ran without a reason"
+        limit = getattr(self.runner, "speculative_partition_max_requests", None)
+        cycles = [ids for route, ids in self.runner.steps if route == "cycle" and len(ids) > 1]
+        assert limit is None or all(len(ids) <= limit(None) for ids in cycles), "a cycle broke the limit"
         prepared = [rid for ids, _ in self.runner.k0_prepares for rid in ids]
         assert len(prepared) == len(set(prepared)), "a row was prepared twice"
         assert all(self.last[rid] == "plain" for rid in prepared), "a drafting row was prepared to stop"
@@ -155,6 +158,22 @@ class _Bench:
     ("MMp", 1, 1, "[M]+[M]+p"),
     ("MxMp", 1, 1, "[M]+[M]+xp"),
     ("MMp", 8, 0, "MMp"),
+    # The limit counts every row of a cycle, so plain rows leave one that is too wide.
+    ("Mq", 8, 2, "[Mq]"),
+    ("Mq", 8, 1, "[M]+q"),
+    ("Mq", 8, 0, "[M]+q"),
+    ("MMq", 8, 3, "[MMq]"),
+    ("MMq", 8, 2, "[MM]+q"),
+    ("MMq", 8, 1, "[M]+[M]+q"),
+    ("MMq", 8, 0, "MMq"),
+    ("MMMq", 8, 4, "[MMMq]"),
+    ("MMMq", 8, 3, "[MMM]+q"),
+    ("MMMq", 8, 2, "[MM]+[M]+q"),
+    ("qMqM", 8, 2, "[MM]+qq"),
+    # The same rows group the same way beside one the provider refuses.
+    ("MMMqp", 8, 2, "[MM]+[M]+qp"),
+    ("xMMMq", 8, 2, "[MM]+[M]+xq"),
+    ("MMqp", 8, 3, "[MMq]+p"),
     # Whatever the reason, the rows that do not draft share one plain batch.
     ("xxp", 8, 0, "xxp"),
     ("xxp", 8, 1, "xxp"),

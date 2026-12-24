@@ -4,6 +4,9 @@
 the runner what it can serve, changes no device or draft state, and returns ordered
 groups that hold every row once. The engine loop runs them as given. What happens
 after a group starts, including a failed cycle, is not decided here.
+
+``speculative_partition_max_requests`` is the most rows one cycle may hold, plain ones
+included, whatever the capability accepts.
 """
 
 from __future__ import annotations
@@ -94,8 +97,8 @@ class _Tick:
         return (*(group for group in parts if group.drafts), *plain)
 
     def _parts(self) -> tuple[DecodeGroup, ...]:
-        drafting = tuple(rid for rid in self.ids if self.wants[rid])
-        if len(drafting) == len(self.ids):
+        drafting, resting = self._split(self.ids)
+        if not resting:
             return self._offer(self.ids)
         parts = self._serve(self.ids)
         if not drafting or any(group.drafts for group in parts):
@@ -105,18 +108,27 @@ class _Tick:
         offered = self._offer(drafting)
         if not any(group.drafts for group in offered):
             return parts
-        return (*offered, self._plain(tuple(rid for rid in self.ids if not self.wants[rid])))
+        return (*offered, self._plain(resting))
+
+    def _split(self, ids: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """The rows that want drafts, and the rest."""
+
+        return (tuple(rid for rid in ids if self.wants[rid]),
+                tuple(rid for rid in ids if not self.wants[rid]))
 
     def _offer(self, ids: tuple[int, ...]) -> tuple[DecodeGroup, ...]:
-        """Offer drafting rows in groups no wider than one draft cycle may be."""
+        """Offer rows in groups no wider than one draft cycle may be."""
 
-        limit = getattr(self.runner, "speculative_partition_max_requests", None)
-        width = len(ids)
-        if width > 1 and callable(limit):
-            width = int(limit(self._subset(ids)))
-            if width <= 0:
-                # Zero means this group must not draft at all, not "do not split".
-                return (self._plain(ids),)
+        width = self._limit(ids)
+        if width >= len(ids):
+            return self._serve(ids)
+        drafting, resting = self._split(ids)
+        if drafting and resting:
+            # Too wide: the plain rows leave first, since they need no cycle.
+            return (*self._offer(drafting), self._plain(resting))
+        if width <= 0 or not drafting:
+            # Zero means this group must not draft at all, not "do not split".
+            return (self._plain(ids),)
         return tuple(
             group
             for start in range(0, len(ids), width)
@@ -150,6 +162,14 @@ class _Tick:
 
     # ----------------------------------------------------------------- queries
 
+    def _limit(self, ids: tuple[int, ...]) -> int:
+        """The most of these rows one cycle may hold. A row on its own always may."""
+
+        limit = getattr(self.runner, "speculative_partition_max_requests", None)
+        if len(ids) < 2 or not callable(limit):
+            return len(ids)
+        return int(limit(self._subset(ids)))
+
     def _capability(self, ids: tuple[int, ...]) -> SpeculativeCapability | None:
         resolve = getattr(self.runner, "speculative_capability", None)
         capability = (
@@ -174,6 +194,8 @@ class _Tick:
         work = self._subset(ids)
         semantics = tuple(self.semantics[rid] for rid in ids)
         capability = self._capability(ids) if any(desired) else None
+        if capability is not None and len(ids) > self._limit(ids):
+            capability = None
         cycle_id = self.next_cycle_id()
 
         def plan(**fit: bool) -> SpecRequestPlan:
