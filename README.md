@@ -41,6 +41,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) with NVFP4 experts | `gfx1100`, `gfx1151` |
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | `gfx1100`, `gfx1151`, `sm_120a` |
+| [Mistral 5 Flash 422B-A24B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md) | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | `gfx1151` |
 | [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | [BF16 + MXFP4 safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `gfx1151` |
 | [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF [`Q4_K_M`](https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF?show_file_info=Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf) | `gfx1151` |
@@ -52,7 +53,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Qwen4 35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | `gfx1100`, `gfx1151` |
 
 For images, [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer need separate
-vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
+vision files. [NemoChonk Nano](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
 [Flash-Next](docs/API.md#qwen4exp-bounded-multimodal-chat) also accepts short videos.
 
 ### Other models
