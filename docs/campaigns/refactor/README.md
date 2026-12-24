@@ -66,7 +66,7 @@ Requests that behave differently:
 - The server accepts `ignore_eos` and `eos_token_id` for EAGLE-4 and DSpine, and the controls Gemma 4 and Inkling apply.
 - Muse DFlash refuses the ten controls above.
 
-Through `hipengine serve` on the baseline host, eight request types (greedy, filtered, sampled, penalties, logprobs, stop, tool call, thinking cap), with and without speculation, on DFlash2 and MTP, gave the same 32 answers as `0180b8f31`. Speed did not change: whichever server ran second was up to 6% slower, in either order. Muse, Gemma 4, Inkling and Laguna were checked on CPU only, because their weights are not on this host.
+Through `hipengine serve` on the baseline host, eight request types (greedy, filtered, sampled, penalties, logprobs, stop, tool call, thinking cap), with and without speculation, on DFlash2 and MTP, gave the same 32 answers as `0180b8f31`. Speed did not change: whichever server ran second was up to 6% slower, in either order. On DSpine, requests with filters at temperature 0 or with `ignore_eos` were refused before and now give plain decoding's text; sampling and `logit_bias` are still refused. EAGLE-4, Muse, Gemma 4, Inkling and Laguna were checked on CPU only, because their weights are not on this host.
 
 **Open question for the lead.** The same seed gives different text on DFlash2 and on plain decoding. Plain decoding samples on the GPU with its own random stream; DFlash2 samples on the host. Both follow the target's distribution, and [SAMPLING.md](../../reference/SAMPLING.md) does not require the streams to match. But DFlash2 takes requests automatically when it is idle, so a seeded request can change with server load. MTP and plain decoding agreed in the same run.
 
