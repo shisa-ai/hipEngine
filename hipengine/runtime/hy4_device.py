@@ -185,6 +185,7 @@ class Hy4DeviceSession:
             raise ValueError(f"Hy4 device sessions cover up to {limit} positions; request needs {capacity}")
         if prompt_length is not None and not 0 < prompt_length <= capacity:
             raise ValueError("Hy4 prompt length must fit the session capacity")
+        self._media = None
         self.w, self.cfg, self.engram = weights, cfg, engram
         self.capacity = capacity
         self._prompt_length = capacity if prompt_length is None else prompt_length
@@ -334,8 +335,7 @@ class Hy4DeviceSession:
         self._buf = {name: self._arena + offset for name, offset, _ in plan}
         self._bytes = {name: size for name, _, size in plan}
         self._keys = [self._arena + offset for offset in self._keys]
-        self._upload_tables("cos_dense", "sin_dense", c.rope_base)
-        self._upload_tables("cos_sliding", "sin_sliding", c.swa_rope_base)
+        self._upload_tables(rope_tables)
         self._indexed = [i for i, is_indexed in enumerate(c.indexed) if is_indexed]
 
     def _plan_buffers(self, float_counts, byte_counts):
@@ -352,11 +352,18 @@ class Hy4DeviceSession:
     def _selected_history(self, i, count, pos0):
         """Called after layer ``i`` selected its sparse history for ``count`` rows."""
 
-    def _upload_tables(self, cos_name, sin_name, base):
-        cos, sin = rope_tables(base, self.cfg.rope, self.capacity)
-        for name, table in ((cos_name, cos), (sin_name, sin)):
-            self.runtime.memcpy(self._buf[name], np.ascontiguousarray(table).ctypes.data, table.nbytes,
-                                MemcpyKind.HOST_TO_DEVICE)
+    def _upload_tables(self, tables):
+        for side, base in (("dense", self.cfg.rope_base), ("sliding", self.cfg.swa_rope_base)):
+            for name, table in zip(("cos_", "sin_"), tables(base, self.cfg.rope, self.capacity), strict=True):
+                table = np.ascontiguousarray(table)  # Held until the copy returns.
+                self.runtime.memcpy(self._buf[name + side], table.ctypes.data, table.nbytes, MemcpyKind.HOST_TO_DEVICE)
+
+    def set_media(self, media):
+        """Give the prompt's image spans their embedding rows and 3D positions, before any token runs."""
+        if self.position or self._closed:
+            raise RuntimeError("Hy4 media must be set on a fresh session")
+        self._media = media
+        self._upload_tables(media.rope_tables)
 
     def close(self):
         self._closed = True
@@ -600,6 +607,10 @@ class Hy4DeviceSession:
         self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
         _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
                                        runtime=self.runtime)
+        if self._media is not None:
+            for offset, rows in self._media.rows(pos0, count):
+                streams = np.broadcast_to(rows[:, None], (len(rows), c.hc, c.hidden))
+                self._stage(streams, buf["x"] + offset * c.hc * c.hidden * 4)
         prefetch = None
         if count > 1 and c.engram.layers:
             tasks = engram_prefetch_tasks(

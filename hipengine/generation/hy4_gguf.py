@@ -281,7 +281,7 @@ class Hy4GGUFGenerator:
                 logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
         return logits
 
-    def _row(self, request, row):
+    def _row(self, request, row, media=None):
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
             raise ValueError("Hy4 needs a nonempty prompt with valid token IDs")
@@ -300,6 +300,10 @@ class Hy4GGUFGenerator:
         self.prepare()
         session = self._make_session(needed, len(ids))
         try:
+            if media is not None:
+                if not hasattr(session, "set_media"):
+                    raise NotImplementedError("Hy4 images need the device session; this request uses the host session")
+                session.set_media(media)
             logits = self._prefill(session, ids, check=lambda: raise_if_generation_deadline_expired(request))
             state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)

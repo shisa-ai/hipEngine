@@ -58,8 +58,7 @@ class Hy4DflySession(Hy4DeviceSession):
         self._slot_scale = np.asarray(weights.host("dfly.lc_slot.weight"), np.float32)
         head = np.repeat(np.asarray(weights.host("dfly.confidence.weight"), np.float32), drafter.queries, axis=0)
         head[:, cfg.hidden:] *= self._slot_scale[:, None]
-        self.runtime.memcpy(self._buf["d_conf_w"], np.ascontiguousarray(head).ctypes.data, head.nbytes,
-                            MemcpyKind.HOST_TO_DEVICE)
+        self.runtime.memcpy(self._buf["d_conf_w"], head.ctypes.data, head.nbytes, MemcpyKind.HOST_TO_DEVICE)
 
     def _plan_buffers(self, float_counts, byte_counts):
         c, d, w = self.cfg, self._dfly, self._window

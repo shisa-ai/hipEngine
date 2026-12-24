@@ -9,7 +9,8 @@ This module maps the published safetensors onto them:
   the storage every tuned dense kernel reads;
 * small operands become FP32;
 * the per-layer Engram tables stay on disk;
-* the DFly drafter's layers load under ``dfly.*`` names with the same rules.
+* the DFly drafter's layers load under ``dfly.*`` names with the same rules;
+* the vision tower is validated here and read when the first image arrives.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ import numpy as np
 
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramLayout
 from hipengine.loading.hy4_gguf import Hy4Config, Hy4ModelMap
+from hipengine.loading.hy4_vision import Hy4Vision, stored_name, vision_config
 from hipengine.loading.safetensors import (
     MissingTensorError, WeightIndex, _parse_safetensors_header_and_data_start,
 )
@@ -590,9 +592,20 @@ class Hy4Checkpoint(Hy4ModelMap):
     files: ShardFiles = field(repr=False, compare=False, default=None)
     tables: tuple[Slot, ...] = ()
     dfly: DflyConfig | None = None
+    vision: Hy4Vision | None = None
 
     def open_engram(self) -> EngramShardReader:
         return EngramShardReader(self.tables, self.config.engram)
+
+
+def _vision(config: Mapping[str, Any], cfg: Hy4Config, src: _Source) -> Hy4Vision | None:
+    tower = vision_config(config, cfg.hidden)
+    if tower is None:
+        return None
+    shapes = tower.shapes()
+    for name, shape in shapes.items():
+        src.slot(stored_name(name), shape)
+    return Hy4Vision(tower, lambda name: src.rows(stored_name(name)).reshape(shapes[name]))
 
 
 def build_hy4_checkpoint(index: WeightIndex) -> Hy4Checkpoint:
@@ -617,4 +630,4 @@ def build_hy4_checkpoint(index: WeightIndex) -> Hy4Checkpoint:
     drafter = dfly_config(index.config, cfg)
     if drafter is not None:
         weights.update((name, (index.model_path, t)) for name, t in _dfly_tensors(drafter, cfg, src).items())
-    return Hy4Checkpoint(cfg, MappingProxyType(weights), files, tables, drafter)
+    return Hy4Checkpoint(cfg, MappingProxyType(weights), files, tables, drafter, _vision(index.config, cfg, src))

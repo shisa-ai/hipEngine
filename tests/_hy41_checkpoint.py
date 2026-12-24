@@ -14,7 +14,7 @@ HIDDEN, LATENT, FF, EXPERTS, VOCAB, HC = 128, 512, 512, 24, 64, 4
 SIZES = {"2": [[5, 7], [11, 13]]}
 
 
-def config(*, sparse=False, dfly=False):
+def config(*, sparse=False, dfly=False, vision=False):
     """``sparse`` uses the published indexer geometry, whose history selection starts at 2,048 tokens."""
     rope = {"rope_type": "default", "mrope_section": [12, 10, 10]}
     drafter = {} if not dfly else {
@@ -28,8 +28,13 @@ def config(*, sparse=False, dfly=False):
         "dfly_logit_correction_intermediate_size": 256, "dfly_intermediate_size": 256, "dfly_rms_norm_eps": 1e-5,
     }
     rank, head, rot, index, top = (512, 64, 64, (16, 128), 2048) if sparse else (128, 32, 32, (2, 64), 256)
+    tower = {} if not vision else {"vision_config": {
+        "num_hidden_layers": 2, "hidden_size": 144, "intermediate_size": 208, "num_attention_heads": 2,
+        "num_key_value_heads": 2, "patch_size": 16, "spatial_merge_size": 2, "max_image_size": 128,
+        "out_hidden_size": HIDDEN, "rms_norm_eps": 1e-5, "hidden_act": "gelu", "interpolate_mode": "bilinear"}}
     return {
         **drafter,
+        **tower,
         "architectures": [ARCHITECTURE], "model_type": "hy_v4_flash", "image_token_id": 60, "video_token_id": 61,
         "text_config": {
             "num_hidden_layers": 3, "hidden_size": HIDDEN, "vocab_size": VOCAB, "max_position_embeddings": 4096,
@@ -198,6 +203,12 @@ def checkpoint(path, cfg=None, drop=()):
         half(r + "confidence_head.proj.weight", 1, HIDDEN + 128)
         half(r + "confidence_head.proj.bias", 1)
 
+    from hipengine.loading.hy4_vision import stored_name, vision_config
+
+    tower = vision_config(cfg, HIDDEN)
+    for name, shape in tower.shapes().items() if tower else ():
+        half(stored_name(name), *shape, gain=float(np.prod(shape[1:])) ** -.5)
+
     names = [n for n in blobs if n not in drop]
     weight_map = {}
     for part in range(2):
@@ -225,4 +236,6 @@ def tokenizer_files(path):
         "added_tokens": added, "pre_tokenizer": {"type": "Sequence", "pretokenizers": splits},
         "model": {"type": "BPE", "vocab": {p: i for i, p in enumerate(pieces)}, "merges": []}}))
     (path / "generation_config.json").write_text(json.dumps({"eos_token_id": len(pieces), "pad_token_id": 3}))
-    (path / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}")
+    (path / "chat_template.jinja").write_text(
+        "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+        "{{ p.text if p.type == 'text' else '<s1>' }}{% endfor %}{% endif %}{% endfor %}")
