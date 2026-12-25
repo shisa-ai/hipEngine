@@ -256,7 +256,7 @@ def _uniform01(row_seed: int, step_index: int, row: int) -> np.float32:
     row_component = (((row + 1) & _MASK64) * _SPLITMIX_MUL1) & _MASK64
     step_component = (((step_index + 1) & _MASK64) * _SPLITMIX_INC) & _MASK64
     bits = _splitmix64((int(row_seed) ^ row_component ^ step_component) & _MASK64)
-    return np.float32((bits >> 11) * (1.0 / 9007199254740992.0))
+    return min(np.float32((bits >> 11) * (1.0 / 9007199254740992.0)), np.float32(1.0 - 2.0**-24))
 
 
 def _cpu_reference(

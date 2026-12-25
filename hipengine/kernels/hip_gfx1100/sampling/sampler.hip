@@ -87,7 +87,8 @@ __device__ inline float sampler_uniform01(uint64_t row_seed, uint64_t step_index
   const uint64_t step_component = (step_index + 1ull) * 0x9E3779B97F4A7C15ull;
   const uint64_t bits = splitmix64(row_seed ^ row_component ^ step_component);
   const double unit = static_cast<double>(bits >> 11) * (1.0 / 9007199254740992.0);
-  return static_cast<float>(unit);
+  // The largest draws round up to 1 as a float. The host's position_draw has the same limit.
+  return fminf(static_cast<float>(unit), 0x1.fffffep-1f);
 }
 
 __device__ inline void write_sampler_commit(

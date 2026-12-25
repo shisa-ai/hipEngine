@@ -15,6 +15,7 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 - **One rule for seeds.** A seed now draws the same numbers with the GPU sampler, the
   host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
   request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.
+  Gemma 4 keeps its own random numbers.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the

@@ -16,6 +16,7 @@ def params(temperature=1):
     (17, 1, 0.5287182331085205),
     (17, 31, 0.6153938174247742),
     (2**63 - 1, 1025, 0.23952235281467438),
+    (33004884, 0, 1 - 2**-24),  # Rounds up to 1 as a float.
 ])
 def test_the_draw_is_the_one_the_gpu_sampler_makes(seed, step, draw):
     """Values of the kernel's ``sampler_uniform01``. A change gives every seed new text."""

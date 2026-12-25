@@ -1,6 +1,8 @@
 """Full-vocabulary fast sampler gates; no model or torch dependency."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -42,7 +44,7 @@ def uniform(seed, step, row):
     z = (value + 0x9E3779B97F4A7C15) & mask
     z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
     z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
-    return np.float32(((z ^ (z >> 31)) >> 11) / 2**53)
+    return min(np.float32(((z ^ (z >> 31)) >> 11) / 2**53), np.float32(1 - 2**-24))
 
 
 def reference(logits, temperatures, ps, mins, seeds, top, step=13):
@@ -141,6 +143,26 @@ def test_parameter_nonfinite_and_extreme_boundaries(gpu, p, m):
         # The original selector is not an oracle at extreme inputs: its
         # uncentered FP32 division can overflow and collapse to argmax. The
         # independent FP64 distribution above is the binding correctness gate.
+
+
+@pytest.mark.parametrize("seed, draw", [(33004884, 1 - 2**-24), (17, 0.5287182331085205)])
+def test_the_largest_draw_is_the_host_s(gpu, seed, draw):
+    """Seed 33004884 draws a number that rounds up to 1, which is past every likely token.
+
+    The kernel draws by row as well, so each row gets a seed that makes the row cancel out.
+    """
+    from hipengine.generation.sampling import RowSamplingState, position_draw, select_token
+
+    step, factor, mask = 0 if seed != 17 else 1, 0xBF58476D1CE4E5B9, (1 << 64) - 1
+    assert position_draw(seed, step) == draw < 1
+    logits = np.array([[0., -20., -21.]] * 3, np.float32)
+    seeds = np.array([seed ^ factor ^ ((row + 1) * factor & mask) for row in range(3)], np.uint64)
+    request = SimpleNamespace(temperature=1., top_p=1., top_k=0, min_p=0.)
+    host = select_token(logits[0], request, RowSamplingState(seed=seed, step_index=step)).token_id
+    with gpu(logits, [1.] * 3, [1.] * 3, [0.] * 3, seeds, top_logprobs=2) as case:
+        for algorithm in ("sorted", "original"):
+            case.launch(algorithm, step=step)
+            assert case.result()[0].tolist() == [host] * 3 == [0] * 3
 
 
 @pytest.mark.parametrize("temp", [np.nan, np.inf, -1., np.float32(1e-38), 1e30])

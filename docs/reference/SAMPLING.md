@@ -537,8 +537,14 @@ argmax kernels.
 A draw depends on two things: the row's seed and the position of the token in the
 output. `position_draw(seed, step)` in `hipengine/generation/sampling.py` is the
 rule, and the GPU sampler hashes the same words. So the host sampler, the GPU
-sampler and every drafting route draw the same number for the same token, and
-neither graph replay, a discarded draft nor the row a request runs in moves it.
+sampler and every drafting route that uses this rule draw the same number for the
+same token, and neither graph replay, a discarded draft nor the row a request runs
+in moves it. Draws are at least 0 and at most `1 - 2**-24`, the largest FP32 number
+below one, on the host and on the GPU.
+
+Text generation for Qwen, Inkling, Hy4, Llama, Muse Glimmer and NemoChonk uses the
+rule. Gemma 4 (`gemma4_sampling.py`), VibeVoice and YuE 2 do not: each has its own PCG64
+generator, which moves on with every draw. Gemma 4 has a second one for its drafts.
 
 Equal draws give equal tokens because the host and the production GPU sampler go
 through the candidates in the same order, most likely first. The strict GPU
@@ -549,9 +555,12 @@ What a seed promises:
 
 | | |
 | --- | --- |
-| Same seed, same route | Same text |
-| Same seed, another route | Same draws. The text can still differ where the logits differ, because a batch or a drafted chain rounds differently |
+| Same seed, same execution conditions | Same text. The conditions are the hardware, execution profile, route, prompt splits, cache state, and the number and lengths of the rows that run together |
+| Same seed, other conditions | Same draws. The text can still differ where the logits differ, because a batch, a drafted chain or a reused prompt rounds differently |
 | Same seed, another release | Not promised |
+
+A server decides from its load which requests run together. So the same request can get
+other text on a busy server.
 
 ### 6. EOS and stop handling
 
