@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ from hipengine.kvcache import (
     resolve_prefix_cache_mode,
 )
 from hipengine.kvcache.pool import DeviceKVContiguityError, backing_pages, contiguous_backing_page
+from hipengine.kvcache.radix import _RadixNode
 
 
 def _tensor(ptr: int, shape: tuple[int, ...], dtype: str, device: Device | None = None) -> Tensor:
@@ -247,6 +249,48 @@ def test_radix_cache_drops_the_tokens_of_finished_prompts() -> None:
     assert kept(cache._root) == {1: {2: {5: {6: {}}}}}
     cache.evict_entry((1, 2, 5, 6))
     assert kept(cache._root) == {}
+
+
+@pytest.mark.parametrize("retained", (0, 3, 16), ids=lambda blocks: f"{blocks} blocks kept")
+@pytest.mark.parametrize("order", tuple(permutations("abc")), ids="".join)
+def test_radix_cache_cancel_checks_each_dropped_token_once(monkeypatch, order, retained) -> None:
+    """Cancelling a prompt costs its length, not its length times its blocks."""
+
+    block, prompt = 32, tuple(range(16 * 32))
+    prompts = {
+        "a": prompt,
+        "b": prompt[: 5 * block] + tuple(range(1000, 1000 + 11 * block)),  # leaves after 5 blocks
+        "c": prompt[: 2 * block],  # ends above the others
+    }
+    pages = {"a": tuple(range(16)), "b": (*range(5), *range(20, 31)), "c": (0, 1)}
+    cache = RadixCache(block_size=block)
+    for name, tokens in prompts.items():
+        cache.insert(ord(name), tokens, pages[name])
+    if retained:
+        cache.retain_entry(prompt[: retained * block], pages["a"][:retained])
+
+    def tokens_kept() -> int:
+        count, stack = -1, [cache._root]  # the root holds no token
+        while stack:
+            count += 1
+            stack.extend(stack.pop().children.values())
+        return count
+
+    checks = []
+    live = _RadixNode.live
+    monkeypatch.setattr(
+        _RadixNode, "live", property(lambda node: checks.append(node) or live.fget(node)))
+    waiting = set(prompts)
+    for name in order:
+        before = tokens_kept()
+        checks.clear()
+        cache.cancel(ord(name))
+        waiting.remove(name)
+        assert len(checks) <= before - tokens_kept() + 1
+        for other in waiting:
+            assert cache.match(prompts[other]).block_ids == pages[other]
+    assert tokens_kept() == retained * block
+    assert cache.match(prompt).matched_block_count == retained
 
 
 def test_radix_cache_split_entry_keeps_prefix_and_clears_tail() -> None:

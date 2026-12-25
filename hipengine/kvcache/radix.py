@@ -278,8 +278,10 @@ class RadixCache:
                 removed_blocks.extend(node.block_ids)
                 node.block_ids = ()
                 node.eviction_state = "empty"
-        for node in reversed(nodes):
-            node.prune()
+        # They all lie on one path, so where the climb from the deepest stops,
+        # every node above still has a child.
+        if nodes:
+            nodes[-1].prune()
         return PrefixCacheCancel(
             request_id=rid,
             removed_entries=removed_entries,
