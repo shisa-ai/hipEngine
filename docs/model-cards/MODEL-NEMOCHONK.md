@@ -55,6 +55,7 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Vocabulary / head | 262144, untied BF16 LM head |
 | Context | checkpoint declares 1,048,576; default context is 32768; set `max_sequence_length` or `--max-context-tokens` for more |
 | KV pool | requests share pages: 4 GiB, or one full context if that is larger, or every slot at full context if that is smaller. A request reserves its prompt and output limit and queues until they fit |
+| Stored prefixes | recurrent state every 512 tokens at most, 27 MB each, within 1 GiB; their KV pages are shared with the pool |
 | Prompt calls | 4096 tokens until a request generates, then 512; stops at the last two 512-token positions when the prefix cache is on |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
 | Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
@@ -173,8 +174,7 @@ libraries, 2026-12-18) against the pinned snapshot above:
   8192. Paged KV pool pressure at the minimum legal pool (512 pages at 8192,
   1024 at 16384; page size 16) evicted a retained 512-token prefix entry on
   full-context prefill, left zero free pages at full occupancy and freed all
-  pages on reset. Prefix TTL expiry skipped reuse (`reused_tokens` 0, output
-  matched fresh) at both contexts.
+  pages on reset.
 - W8 trunk model-quality likelihood check against BF16 strict on the pinned
   snapshot: over the committed 10-item `quality-gate-gold-v1` corpus (3176
   gold tokens), mean NLL was 0.81718 versus 0.81551, ΔNLL +0.00168 (limit
@@ -256,7 +256,7 @@ libraries, 2026-12-18) against the pinned snapshot above:
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
   took the model-owned MTP route (`nemochonk_device_prefill_then_decode`).
 - Resident-session prefix checkpoints reuse the full resident GDP/KV state at
-  512-token prefill chunk boundaries for a matching `resident_session_key`.
+  512-token prefill chunk boundaries.
   On the real checkpoint, a 519-token prompt sharing 512 cached tokens
   reproduced the fresh prefill's 2 greedy token ids and text exactly while
   reusing 512 tokens; cached prefill was 0.152 s against 2.261 s fresh on
@@ -635,7 +635,7 @@ elementwise/normalization glue.
   32,768 overflow refused). Boundary,
   dispatch, sparse-index validity, product AR/MTP parity, memory scaling,
   3000-token AR/MTP generation, scheduler chunk-size equivalence, and paged
-  pool pressure/eviction/TTL at 8192 and 16384 are validated. Multi-request
+  pool pressure/eviction at 8192 and 16384 are validated. Multi-request
   prefill batching (short chunks packed into one device call, long chunks
   one row per work item) is validated with serial-vs-packed token parity and
   selected-logits/segment-hidden parity. Long-context

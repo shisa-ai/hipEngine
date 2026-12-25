@@ -9,6 +9,8 @@ KV through disk. Gates:
 * an agent-style second turn (turn 1 prompt + its output + new text) reuses the
   cached rows and decodes the same greedy tokens as a fresh prefill;
 * DFlash on a reused prefix still equals AR token-for-token;
+* conversations that take turns come back from the stored chunks with the same
+  logits and tokens, for AR and DFlash;
 * a snapshot written to disk and loaded back serves the same continuation.
 
 Requires ROCm + the local target/draft artifacts.
@@ -31,8 +33,13 @@ except OSError:
 
 pytestmark = pytest.mark.skipif(not _HIP_AVAILABLE, reason="ROCm runtime not available")
 
-TARGET = Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
-DRAFT = Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")
+ARTIFACTS = (
+    (Path("/models/gguf/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"),
+     Path("/models/gguf/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_K_M.gguf")),
+    (Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
+     Path("/models/gguf/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")),
+)
+TARGET, DRAFT = next((pair for pair in ARTIFACTS if all(path.exists() for path in pair)), ARTIFACTS[0])
 SOURCE = Path(__file__).resolve().parents[1] / "hipengine" / "runtime" / "muse_glimmer.py"
 MAX_TOKENS = 32
 
@@ -133,6 +140,31 @@ def test_dflash_on_a_reused_prefix_equals_ar(generator) -> None:
     assert _reused(spec2) == _aligned(gen, len(turn1) + len(spec1.generated_token_ids) - 1)
     ar2 = _fresh(gen, turn2)
     assert spec2.generated_token_ids == ar2.generated_token_ids
+
+
+def test_restored_chunks_give_the_same_logits(generator) -> None:
+    gen, _ = generator
+    ids, other = _turn1_ids(gen), _turn1_ids(gen)[::-1]
+    _fresh(gen, other)
+    session = gen._ensure_session()
+    fresh = session.prefill(np.asarray(ids, dtype=np.int64)).copy()
+    gen.generate_detailed(_request(other))  # Moves the first conversation to the store.
+    start = gen.prefix_reuse_start(session, ids)
+    assert start == _aligned(gen, len(ids) - 1) > 0
+    np.testing.assert_array_equal(session.prefill(np.asarray(ids, dtype=np.int64), start=start), fresh)
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_conversations_that_take_turns_match_fresh(generator, draft) -> None:
+    gen, _ = generator
+    ask = gen.generate_speculative_detailed if draft else gen.generate_detailed
+    first = _turn1_ids(gen)
+    prompts = [first, tuple(gen.tokenize("Another project.\n")) + first]
+    turns = [_turn2_ids(gen, ids, ask(_request(ids))[0].generated_token_ids) for ids in prompts]
+    cached = [ask(_request(ids))[0] for ids in turns]
+    for ids, turn, output in zip(prompts, turns, cached, strict=True):
+        assert _reused(output) >= _aligned(gen, len(ids) - 1) > 0
+        assert output.generated_token_ids == _fresh(gen, turn).generated_token_ids
 
 
 def test_context_snapshot_round_trip(generator, tmp_path) -> None:

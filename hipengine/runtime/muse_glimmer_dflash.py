@@ -298,6 +298,35 @@ class MuseGlimmerDFlashDrafter:
             self._kv_start = 0
         self._ctx_len = int(length)
 
+    def prefix_block_bytes(self, rows: int) -> int:
+        """Size of the KV of ``rows`` context rows."""
+
+        cfg = self.config
+        return cfg.n_layers * 2 * rows * cfg.n_kv_heads * cfg.head_dim * 2
+
+    def save_prefix(self, block: int, first: int, rows: int) -> None:
+        """Copy the resident rows [first, first + rows) into ``block``."""
+
+        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+
+        if first < self._kv_start or first + rows > self._ctx_len:
+            raise ValueError("draft rows are not resident")
+        copy_kv_rows(self._kv, first - self._kv_start, block, rows,
+                     self.config.n_kv_heads * self.config.head_dim * 2, runtime=self.runtime)
+
+    def load_prefix(self, blocks, first: int, rows: int) -> None:
+        """Hold only ``blocks``, each with ``rows`` context rows, from position ``first`` on."""
+
+        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+
+        if len(blocks) * rows > self._kv_capacity or first + len(blocks) * rows > self.max_context:
+            raise ValueError("draft rows exceed the resident context")
+        self.reset()
+        for n, block in enumerate(blocks):
+            copy_kv_rows(self._kv, n * rows, block, rows,
+                         self.config.n_kv_heads * self.config.head_dim * 2, runtime=self.runtime, load=True)
+        self._kv_start, self._ctx_len = first, first + len(blocks) * rows
+
     def save_kv(self, path, rows: int) -> None:
         """Write resident rows [kv_start, rows); metadata retains the absolute start."""
 

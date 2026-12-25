@@ -77,13 +77,16 @@ class Hy4Media:
         angle = axes[owner].T * np.power(base, -np.arange(0, rope, 2, dtype=np.float64) / rope)
         return np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
 
-    def chunk_key(self, first: int, count: int) -> bytes:
-        """Identifies the positions and embedding rows of a chunk beyond its token IDs."""
-        digest = blake2b(self.positions[:, first:first + count].tobytes(), digest_size=16)
-        for offset, rows in self.rows(first, count):
-            digest.update(offset.to_bytes(8, "little"))
-            digest.update(np.ascontiguousarray(rows).tobytes())
-        return digest.digest()
+    def tags(self) -> np.ndarray:
+        """One content tag per token: a digest of its positions and, in an image, its embedding row."""
+        embedded = {start + i: row for start, rows in self.spans for i, row in enumerate(rows)}
+        tags = np.empty(self.positions.shape[1], np.uint64)
+        for i, place in enumerate(np.ascontiguousarray(self.positions.T)):
+            digest = blake2b(place.tobytes(), digest_size=8)
+            if i in embedded:
+                digest.update(np.ascontiguousarray(embedded[i]).tobytes())
+            tags[i] = int.from_bytes(digest.digest(), "little") or 1
+        return tags
 
     def rows(self, first: int, count: int):
         """(offset within the chunk, embedding rows) of each span overlapping ``count`` rows."""

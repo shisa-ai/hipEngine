@@ -1,0 +1,174 @@
+"""Stored prompt prefixes: the block tree, and which bytes of a Hy4 session a block holds."""
+from __future__ import annotations
+
+import ctypes
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy
+from hipengine.runtime.hy4_device import Hy4DeviceSession
+from hipengine.runtime.hy4_multimodal import Hy4Media
+
+ROWS, POOL, RANK, KEY = 8, 4, 3, 2
+
+
+class HostMemory:
+    """Device calls over host buffers. A block past ``room`` cannot be allocated."""
+
+    def __init__(self, room=99):
+        self.live, self.room = {}, room
+
+    def malloc(self, size):
+        if len(self.live) >= self.room:
+            raise RuntimeError("HIP error 2: out of memory")
+        owner = ctypes.create_string_buffer(size)
+        self.live[ctypes.addressof(owner)] = owner
+        return ctypes.addressof(owner)
+
+    def free(self, ptr):
+        del self.live[ptr]
+
+    def memcpy_async(self, dst, src, size, kind, stream):
+        ctypes.memmove(dst, src, size)
+
+    def stream_synchronize(self, stream):
+        pass
+
+
+def session(runtime, capacity, ring, position=0):
+    """A session whose stored rows spell their own position, as prefill would leave them."""
+    s = object.__new__(Hy4DeviceSession)
+    s.runtime, s.capacity, s.rows, s._rank = runtime, capacity, ROWS, RANK
+    s.cfg = SimpleNamespace(pool=POOL, index_key=KEY, engram=SimpleNamespace(ngram_size=3))
+    s.position, s.history, s.failed, s._closed, s._upload_used = position, (), False, False, 0
+    s._key_rows, s._indexed = [capacity, ring], [0]
+    s.arrays = [np.full((n, RANK), -1, np.float32) for n in s._key_rows]
+    s.pools = np.full((capacity // POOL, KEY), -1, np.float32)
+    s._keys, s._buf = [a.ctypes.data for a in s.arrays], {"pools": s.pools.ctypes.data}
+    for layer, keys in enumerate(s.arrays):
+        for row in range(position):
+            keys[row % len(keys)] = 1000 * layer + row
+    s.pools[:position // POOL] = np.arange(position // POOL)[:, None]
+    return s
+
+
+@pytest.mark.parametrize("source_ring, ring", [(13, 13), (13, 9), (9, 15), (40, 11), (8, 40)])
+def test_restored_rows_equal_a_cold_prefill(source_ring, ring):
+    runtime, blocks = HostMemory(), []
+    for end in range(ROWS, 33, ROWS):
+        s = session(runtime, 40, source_ring, end)
+        blocks.append(runtime.malloc(s.prefix_block_bytes))
+        s.save_prefix(blocks[-1])
+    for chunks in range(1, 5):
+        cold, warm = session(runtime, 47, ring, chunks * ROWS), session(runtime, 47, ring)
+        warm.load_prefix(blocks[:chunks], range(chunks * ROWS))
+        for a, b in zip((*cold.arrays, cold.pools), (*warm.arrays, warm.pools), strict=True):
+            np.testing.assert_array_equal(a, b)
+        assert warm.position == chunks * ROWS and warm.history == (chunks * ROWS - 2, chunks * ROWS - 1)
+
+
+def test_partial_chunks_and_used_sessions_are_refused():
+    runtime = HostMemory()
+    with pytest.raises(RuntimeError, match="full prefill chunk"):
+        session(runtime, 40, 13, ROWS + 1).save_prefix(0)
+    for s, tokens in ((session(runtime, 40, 13, ROWS), ROWS), (session(runtime, 40, 13), ROWS - 1),
+                      (session(runtime, ROWS, 8), ROWS)):
+        with pytest.raises(RuntimeError, match="fresh session"):
+            s.load_prefix([0], range(tokens))
+    # A ring shorter than a chunk has already lost some of the chunk's rows.
+    assert not session(runtime, 40, ROWS - 1).prefix_block_bytes
+
+
+def store_chunks(store, runtime, prompt, size=16, keep=None):
+    """Store ``prompt`` one token at a time, each continuing the one before."""
+    parent = None
+    for end, key in prefix_keys(prompt, range(1, len(prompt) + 1)).items():
+        parent = store.add(key, end, size, lambda: save_copy(runtime, size, lambda block: None), parent=parent, keep=keep)
+        if parent is None:
+            break
+
+
+def matched(store, prompt):
+    entry = store.find(tuple(prompt) + (99,))
+    return 0 if entry is None else entry.tokens
+
+
+def make(blocks, room=99):
+    runtime = HostMemory(room)
+    return runtime, PrefixStore(runtime.free, 16 * blocks)
+
+
+def test_prompts_share_chunks_and_the_oldest_end_leaves_first():
+    runtime, store = make(5)
+    store_chunks(store, runtime, (1, 2, 3))
+    store_chunks(store, runtime, (1, 2, 8, 9))
+    assert len(store) == 5 and matched(store, (1, 2, 3)) == 3 and matched(store, (2, 3)) == 0
+    store_chunks(store, runtime, (7,))  # The 9 is older than the 3, which was just matched.
+    assert [matched(store, p) for p in ((1, 2, 8, 9), (1, 2, 3), (7,))] == [3, 3, 1]
+    assert [link.tokens for link in store.find((1, 2, 3, 4)).chain()] == [1, 2, 3]
+    with pytest.raises(ValueError, match="continues"):
+        store.remove(store.find((1, 0)))
+    store.clear()
+    assert not len(store) and not store.nbytes and not runtime.live
+
+
+def test_a_match_leaves_a_token_to_evaluate_and_obeys_its_limits():
+    runtime, store = make(9)
+    store_chunks(store, runtime, (1, 2, 3))
+    assert store.find((1, 2, 3)).tokens == 2 and store.find((1, 2, 3, 4), limit=1).tokens == 1
+    states = [link.state for link in store.find((1, 2, 3, 4)).chain()]
+    assert store.find((1, 2, 3, 4), usable=lambda state: state == states[0]).tokens == 1
+    assert store.find((1, 2, 3, 4), tags=(0, 5, 0, 0)).tokens == 1
+    assert store.find((1,)) is None
+
+
+def test_a_prompt_longer_than_the_store_keeps_its_beginning():
+    runtime, store = make(3)
+    store_chunks(store, runtime, range(6))
+    assert len(store) == 3 and matched(store, range(6)) == 3
+
+
+def test_a_prefix_in_use_is_not_evicted():
+    runtime, store = make(3)
+    store_chunks(store, runtime, (1, 2))
+    needed = store.find((1, 2, 3))
+    store_chunks(store, runtime, (5, 6, 7), keep=needed)
+    assert matched(store, (1, 2)) == 2 and matched(store, (5, 6, 7)) == 1
+
+
+def test_an_entry_larger_than_the_store_evicts_nothing():
+    runtime, store = make(3)
+    store_chunks(store, runtime, (1, 2))
+    assert store.add(b"x", 9, 49, lambda: pytest.fail("there is no room for it")) is None
+    assert matched(store, (1, 2)) == 2
+
+
+def test_complete_entries_leave_in_any_order():
+    runtime, store = make(2)
+    for end, key in prefix_keys(range(3), (1, 2, 3)).items():
+        store.add(key, end, 16, lambda: save_copy(runtime, 16, lambda block: None))
+    assert sorted(entry.tokens for entry in store) == [2, 3]
+
+
+def test_failures_store_nothing_and_leak_nothing():
+    runtime, store = make(9, room=1)
+    store_chunks(store, runtime, (1, 2))
+    assert len(store) == 1 and matched(store, (1, 2)) == 1
+    runtime.room = 9
+    with pytest.raises(TimeoutError):
+        store.add(b"x", 2, 16, lambda: save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
+    assert len(store) == len(runtime.live) == 1 and store.nbytes == 16
+
+
+def test_image_prompts_differ_by_pixels_and_place():
+    def key(seed, start=3, shift=0, end=8):
+        rows = np.random.default_rng(seed).random((4, 6), np.float32)
+        media = Hy4Media(((start, rows),), np.arange(48).reshape(3, 16) + shift, (1, 1, 1))
+        return prefix_keys(range(16), (end,), media.tags())[end]
+
+    assert len({key(0), key(1), key(0, start=2), key(0, shift=1), prefix_keys(range(16), (8,))[8]}) == 5
+    assert key(0) == key(0)
+    # Text after an image still belongs to that image, and text before it does not.
+    assert key(0, end=12) != key(1, end=12) and key(0, end=3) == key(1, end=3)

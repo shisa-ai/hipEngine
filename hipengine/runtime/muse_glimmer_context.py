@@ -1,6 +1,6 @@
-"""Disk snapshots of Muse Glimmer's contiguous KV (target and DFlash drafter).
+"""Copies of Muse Glimmer's contiguous KV (target and DFlash drafter), on the device and on disk.
 
-A snapshot is a directory:
+A disk snapshot is a directory:
 
 * ``context.json`` -- format tag, cached token count, KV geometry, and the
   source model file's name and size (recorded, warned on, never refused).
@@ -24,6 +24,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -31,6 +32,21 @@ from hipengine.core.memory import (
 )
 
 FORMAT = "hipengine.muse_glimmer.context/1"
+
+
+def copy_kv_rows(
+    kv: Sequence[tuple[DeviceBuffer, DeviceBuffer]], row: int, block: int, rows: int,
+    row_bytes: int, *, runtime: Any, load: bool = False,
+) -> None:
+    """Copy ``rows`` rows of every K and V buffer, from ``row`` on, into ``block``; ``load`` copies them back."""
+
+    size = int(rows) * int(row_bytes)
+    for pair in kv:
+        for buf in pair:
+            live = buf.ptr + int(row) * int(row_bytes)
+            dst, src = (live, block) if load else (block, live)
+            runtime.memcpy(dst, src, size, HipMemcpyKind.DEVICE_TO_DEVICE)
+            block += size
 
 
 def write_kv(

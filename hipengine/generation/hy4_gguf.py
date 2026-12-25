@@ -19,7 +19,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import row_sampling_state, select_token
-from hipengine.kvcache.prefix_blocks import PrefixBlockCache
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
@@ -241,7 +241,8 @@ class Hy4GGUFGenerator:
                         self.weights._pack_values = True
                         self.weights._value_product = resolve(
                             backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
-                    self._prefixes = PrefixBlockCache(self.weights.runtime)
+                    # The budget is one full context, known once a session gives its block size.
+                    self._prefixes = PrefixStore(self.weights.runtime.free, 0)
                     owner.callback(self._prefixes.clear)
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
@@ -337,24 +338,35 @@ class Hy4GGUFGenerator:
 
     def _prefill_reusing(self, session, ids, media, *, check):
         """``_prefill`` from the longest stored prefix. Returns the logits and the tokens it skipped."""
-        cache, rows = self._prefixes, getattr(self.weights, "prefill_rows", 1)
-        if cache is None or self.prefix_cache_mode == "off" or not getattr(session, "prefix_block_bytes", 0):
+        store, rows = self._prefixes, getattr(self.weights, "prefill_rows", 1)
+        size = getattr(session, "prefix_block_bytes", 0)
+        if store is None or self.prefix_cache_mode == "off" or not size:
             return self._prefill(session, ids, check=check), None
-        return cache.prefill(
-            session, ids, rows, limit=-(-self.max_sequence_length // rows),  # One full context.
-            run=lambda start, done: self._prefill(session, ids, check=check, start=start, done=done),
-            chunk_key=None if media is None else lambda first: media.chunk_key(first, rows))
+        store.budget = -(-self.max_sequence_length // rows) * size
+        tags = None if media is None else media.tags()
+        keys = prefix_keys(ids, range(rows, len(ids) + 1, rows), tags)
+        tail, storing = store.find(ids, tags), True
+        start = 0 if tail is None else tail.tokens
+        if start:
+            session.load_prefix([entry.state for entry in tail.chain()], ids[:start])
+
+        def done(end):
+            nonlocal tail, storing
+            if storing and end in keys:
+                tail = store.add(keys[end], end, size, parent=tail,
+                                 save=lambda: save_copy(session.runtime, size, session.save_prefix))
+                storing = tail is not None
+
+        return self._prefill(session, ids, check=check, start=start, done=done), start
 
     def _prefix_telemetry(self, prompt_tokens, generated_tokens, reused):
         return GenerationTelemetry(
             decode_state=DecodeState(prompt_tokens=prompt_tokens, generated_tokens=generated_tokens,
                                      step_index=generated_tokens),
             event="generation_complete",
-            diagnostics={"prefix_cache": {
-                "mode": self.prefix_cache_mode, "lookup": reused is not None, "matched_tokens": reused or 0,
-                "reused_tokens": reused or 0, "prefilled_tokens": prompt_tokens - (reused or 0),
-                "source_kind": "prefill_chunks",
-            }})
+            diagnostics={"prefix_cache": prefix_cache_diagnostics(
+                mode=self.prefix_cache_mode, prompt_tokens=prompt_tokens, reused_tokens=reused or 0,
+                source_kind="prefill_chunks", lookup=reused is not None)})
 
     def _prefill(self, session, ids, *, check, start=0, done=None):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
