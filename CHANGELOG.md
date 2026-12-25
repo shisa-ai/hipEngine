@@ -10,16 +10,17 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 This release contains one fix. It was tested on Radeon 8060S (`gfx1151`) only.
 
-- **Fixed: some drafted requests ignored their sampling settings.** A sampled request
-  got the most likely tokens after its first one. Temperature, top-p and seed had no
-  effect on them. This happened when all of these were true:
-  - the model was a Qwen GGUF that drafts with MTP. We saw it on Qwen3.8-27B and
-    Qwen3.6-35B-A3B;
-  - the server had more than one request slot;
-  - the request drafted while no other request was drafting.
+- **Fixed: sampled requests got greedy text on Qwen GGUF servers that draft.** After the
+  first token, temperature, top-p and seed had no effect. Upgrade if you serve
+  Qwen3.8-27B or Qwen3.6-35B-A3B GGUF with MTP. Releases v0.6.0 to v0.12.0 contain
+  the defect. It happened when all of these were true:
+  - the server had more than one request slot, which is the default;
+  - the request drafted with MTP, which Qwen3.8-27B does by default;
+  - no other request was drafting at the same time.
 
   Greedy requests, requests that drafted together and servers with one slot were not
-  affected. If you cannot upgrade, send `"speculative_mtp": false` with sampled requests.
+  affected. If you cannot upgrade, send `"speculative_mtp": false` with sampled requests,
+  or start the server with `--speculative-mtp-serving off`.
 
 ### Upgrade
 
