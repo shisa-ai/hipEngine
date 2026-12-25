@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from hipengine.core.hip import HipError
+from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
 from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy
 from hipengine.runtime.hy4_device import Hy4DeviceSession
 from hipengine.runtime.hy4_multimodal import Hy4Media
@@ -22,7 +24,7 @@ class HostMemory:
 
     def malloc(self, size):
         if len(self.live) >= self.room:
-            raise RuntimeError("HIP error 2: out of memory")
+            raise HipError(2, "out of memory")
         owner = ctypes.create_string_buffer(size)
         self.live[ctypes.addressof(owner)] = owner
         return ctypes.addressof(owner)
@@ -160,6 +162,86 @@ def test_failures_store_nothing_and_leak_nothing():
     with pytest.raises(TimeoutError):
         store.add(b"x", 2, 16, lambda: save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
     assert len(store) == len(runtime.live) == 1 and store.nbytes == 16
+
+
+def test_a_device_fault_is_not_a_shortage_of_memory():
+    runtime, store = make(9)
+
+    def fault(size):
+        raise HipError(719, "launch failure")
+
+    runtime.malloc = fault
+    with pytest.raises(HipError, match="719"):
+        store_chunks(store, runtime, (1, 2))
+    assert not len(store) and not store.nbytes
+
+
+def failing_release(blocks=9):
+    """A store of three one-token prompts whose first block cannot be released until ``broken`` is empty."""
+    runtime, store = make(blocks)
+    for token in (1, 2, 3):
+        store_chunks(store, runtime, (token,))
+    tried, broken, free = [], {store.find((1, 0)).state}, store._release
+
+    def release(block):
+        tried.append(block)
+        if block in broken:
+            raise HipError(719, "launch failure")
+        free(block)
+
+    store._release = release
+    return runtime, store, tried, broken
+
+
+def test_a_failed_release_keeps_neither_the_others_nor_the_record_of_it():
+    runtime, store, tried, broken = failing_release()
+    with pytest.raises(HipError):
+        store.clear()
+    assert len(tried) == 3 and not len(store) and matched(store, (1,)) == 0
+    assert set(runtime.live) == broken and store.nbytes == 16  # Still held, and still counted.
+    with pytest.raises(HipError):
+        store.clear()
+    broken.clear()
+    store.clear()
+    assert not runtime.live and not store.nbytes and len(tried) == 5
+    store.clear()
+    assert len(tried) == 5
+
+
+def test_an_evicted_prefix_that_is_not_released_uses_the_budget():
+    runtime, store, tried, broken = failing_release(3)
+    for token in (2, 3):  # The first is the oldest.
+        store.find((token, 0))
+    with pytest.raises(HipError):
+        store_chunks(store, runtime, (4,))
+    assert len(store) == 2 and store.nbytes == 48 and matched(store, (1,)) == 0
+    store_chunks(store, runtime, (4,))
+    assert len(store) == 2 and store.nbytes == 48 and matched(store, (4,)) == 1
+    broken.clear()
+    store.clear()
+    assert not runtime.live and not store.nbytes
+
+
+@pytest.mark.parametrize("code, dropped", [(2, True), (719, False)])
+def test_only_a_shortage_of_memory_drops_the_prompts_for_a_new_request(code, dropped):
+    runtime, store = make(9)
+    store_chunks(store, runtime, (1, 2))
+    generator, tries = object.__new__(Hy4GGUFGenerator), []
+    generator._prefixes = store
+
+    def make_session(needed, prompt_length):
+        tries.append(len(store))
+        if len(tries) == 1:
+            raise HipError(code, "no session")
+        return "session"
+
+    generator._make_session = make_session
+    if dropped:
+        assert generator._open_session(4, 3) == "session" and tries == [2, 0]
+    else:
+        with pytest.raises(HipError, match="719"):
+            generator._open_session(4, 3)
+        assert tries == [2] and len(store) == 2
 
 
 def test_image_prompts_differ_by_pixels_and_place():

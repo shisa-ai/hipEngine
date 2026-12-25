@@ -255,7 +255,7 @@ def test_snapshot_metadata_round_trip(tmp_path) -> None:
 
 def test_serving_prefix_mode_reaches_the_generator() -> None:
     gen = object.__new__(MuseGlimmerGGUFGenerator)
-    gen._prefix_cache_mode = "radix"
+    gen._prefix_cache_mode, gen._lock = "radix", threading.RLock()
     runner = _SubmitPollTextRunner(gen, capacity=1)
     runner.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
     assert gen.prefix_cache_mode == "off"
@@ -280,6 +280,16 @@ class _HostMemory:
         ctypes.memmove(dst, src, size)
 
 
+class _Blocks:
+    """The addresses of the blocks that are allocated."""
+
+    def __init__(self, memory) -> None:
+        self.memory = memory
+
+    def __contains__(self, ptr) -> bool:
+        return any(base <= ptr < base + len(owner) for base, owner in self.memory.live.items())
+
+
 def _kv(layers: int, rows: int, width: int):
     arrays = [np.full((rows, width), -1, np.int16) for _ in range(2 * layers)]
     buffers = [SimpleNamespace(ptr=a.ctypes.data) for a in arrays]
@@ -293,6 +303,7 @@ def _conversations(chunk: int = 8, budget: int = 1 << 20):
     s.arrays, s._kv = _kv(2, s.max_context, 3)
     gen = object.__new__(MuseGlimmerGGUFGenerator)
     gen._prefix_cache_mode, gen._prefixes = "radix", PrefixStore(s.runtime.free, budget)
+    gen._lock, gen._closed = threading.RLock(), False
 
     def prefill(ids, start):
         s._begin_prefill(np.asarray(ids), start)
@@ -332,6 +343,37 @@ def test_a_full_store_keeps_the_prefix_the_prompt_needs() -> None:
     assert [ask(p) for p in prompts] == [0, 0, 0]
     assert ask(prompts[1]) == 24  # Storing the third prompt must not evict the second.
     assert gen._prefixes.nbytes <= gen._prefixes.budget
+
+
+@pytest.mark.parametrize("ending", ["off", "close"])
+def test_the_store_is_not_emptied_while_a_prompt_is_restored(ending) -> None:
+    """Another thread turns the cache off, or closes the model, in the middle of a copy."""
+    gen, s, ask = _conversations()
+    first, copy = list(range(100, 132)), s.runtime.memcpy
+    ask(first)
+    ask(list(range(200, 232)))
+    gen._session = SimpleNamespace(close=lambda: None)
+    waiting, others, blocks = threading.Event(), [], _Blocks(s.runtime)
+
+    def end():
+        waiting.set()
+        gen.configure_engine_loop(SimpleNamespace(prefix_cache="off")) if ending == "off" else gen.close()
+
+    def memcpy(dst, src, size, kind):
+        if not others:
+            others.append(threading.Thread(target=end))
+            others[0].start()
+            assert waiting.wait(5)
+            others[0].join(0.05)
+            assert others[0].is_alive()
+        assert src in blocks or dst in blocks
+        copy(dst, src, size, kind)
+
+    s.runtime.memcpy = memcpy
+    with gen._lock:  # As a request does.
+        assert ask(first + [1]) == 32
+    others[0].join(5)
+    assert not others[0].is_alive() and not s.runtime.live and not len(gen._prefixes)
 
 
 def test_another_image_does_not_restore_a_stored_prefix() -> None:
@@ -377,6 +419,7 @@ def _draft_turns(window: int = 10):
     provider.target, provider._drafter_tokens = gen, np.zeros(0, np.int64)
     drafter = _Drafter(window)
     provider._drafts = PrefixStore(drafter.runtime.free, 1 << 20)
+    gen._speculative_provider = provider
 
     def turn(ids):
         start = provider._resume(s, drafter, tuple(ids))
@@ -399,6 +442,8 @@ def test_draft_rows_return_with_their_conversation() -> None:
     assert turn(second) == 0
     assert turn(first + [1, 2]) == 32 and drafter.kv_start == 16
     assert turn(second + [3]) == 32
+    provider.target.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
+    assert not drafter.runtime.live and not len(provider._drafts)
 
 
 def test_missing_draft_rows_cost_one_window_not_the_prompt() -> None:

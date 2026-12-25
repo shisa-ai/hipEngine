@@ -14,6 +14,7 @@ import logging
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -246,9 +247,14 @@ class MuseGlimmerGGUFGenerator:
     def configure_engine_loop(self, config: Any) -> None:
         """Bind the serving prefix-cache mode (``--prefix-cache``)."""
 
-        self._prefix_cache_mode = resolve_prefix_cache_mode(getattr(config, "prefix_cache", None))
-        if self._prefix_cache_mode == "off" and self._prefixes is not None:
-            self._prefixes.clear()
+        with self._lock:  # A request may be copying from a stored chunk.
+            self._prefix_cache_mode = resolve_prefix_cache_mode(getattr(config, "prefix_cache", None))
+            if self._prefix_cache_mode == "off":
+                with ExitStack() as clear:
+                    if self._prefixes is not None:
+                        clear.callback(self._prefixes.clear)
+                    if self._speculative_provider is not None:
+                        clear.callback(self._speculative_provider.clear_prefixes)
 
     def prefix_reuse_start(
         self, session: MuseGlimmerResidentSession, prompt_ids: Sequence[int]
@@ -456,22 +462,20 @@ class MuseGlimmerGGUFGenerator:
             if self._closed:
                 return
             self._closed = True
-            if self._speculative_provider is not None:
-                self._speculative_provider.close()
-                self._speculative_provider = None
-            if self._vision_runner is not None:
-                self._vision_runner.close()
-                self._vision_runner = None
-            self._vision_reader = None
-            if self._prefixes is not None:
-                self._prefixes.clear()
-                self._prefixes = None
-            if self._session is not None:
-                self._session.close()
-                self._session = None
-            if self._loaded is not None:
-                self._loaded.free()
-                self._loaded = None
+            # Last to first, and a step that fails does not keep the others from running.
+            with ExitStack() as steps:
+                if self._loaded is not None:
+                    steps.callback(self._loaded.free)
+                if self._session is not None:
+                    steps.callback(self._session.close)
+                if self._prefixes is not None:
+                    steps.callback(self._prefixes.clear)
+                if self._vision_runner is not None:
+                    steps.callback(self._vision_runner.close)
+                if self._speculative_provider is not None:
+                    steps.callback(self._speculative_provider.close)
+                self._loaded = self._session = self._vision_runner = None
+                self._vision_reader = self._speculative_provider = None
 
     def _require_open(self) -> None:
         if self._closed:

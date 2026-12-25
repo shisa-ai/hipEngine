@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -549,11 +550,11 @@ class NemochonkGenerator:
     def configure_engine_loop(self, config: Any) -> None:
         """Bind the serving prefix-cache mode (``--prefix-cache``)."""
 
-        self._prefix_cache_mode = resolve_prefix_cache_mode(
-            getattr(config, "prefix_cache", None)
-        )
-        if self._prefix_cache_mode == "off":
-            if self._runner is not None:
+        with self._lock:  # A request may be copying from a stored prefix.
+            self._prefix_cache_mode = resolve_prefix_cache_mode(
+                getattr(config, "prefix_cache", None)
+            )
+            if self._prefix_cache_mode == "off" and self._runner is not None:
                 self._runner.clear_prefixes()
 
     # -- text --------------------------------------------------------------
@@ -2166,6 +2167,21 @@ class _NemochonkResidentRow:
     mtp_stats: dict[str, Any] = field(default_factory=dict)
 
 
+def _owns_model(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a resident step under the generator's lock.
+
+    A step reads stored prefixes and may evict them for KV pages, so a change of the
+    cache mode or a shutdown from another thread has to wait until it ends.
+    """
+
+    @functools.wraps(method)
+    def step(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self.generator._lock:
+            return method(self, *args, **kwargs)
+
+    return step
+
+
 class NemochonkResidentModelRunner:
     """Scheduler-owned per-slot batched AR runner for NemoChonk.
 
@@ -2221,6 +2237,7 @@ class NemochonkResidentModelRunner:
             )
             self._prepared = True
 
+    @_owns_model
     def configure_engine_loop(self, config: Any) -> None:
         configure = getattr(self.generator, "configure_engine_loop", None)
         if callable(configure):
@@ -2490,6 +2507,7 @@ class NemochonkResidentModelRunner:
             raise RuntimeError("NemoChonk resident runner is not prepared")
         return self._device_runner
 
+    @_owns_model
     def reserve_admission(self, request: RequestState) -> None:
         row = self._row(request.request_id)
         if row.slot is not None:
@@ -2526,6 +2544,7 @@ class NemochonkResidentModelRunner:
         )
         row.grammar = self.generator._grammar_session(row.request)
 
+    @_owns_model
     def rollback_admission(self, request: RequestState) -> None:
         row = self._rows.get(int(request.request_id))
         if row is not None:
@@ -3188,6 +3207,7 @@ class NemochonkResidentModelRunner:
                     int(update_hidden) + last_row * hidden * 2,
                 )
 
+    @_owns_model
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         if not commit:
             raise ValueError("NemoChonk resident prefill requires commit=True")
@@ -3316,6 +3336,7 @@ class NemochonkResidentModelRunner:
         """Run a resident MTP cycle only when every row's pending queue drained."""
         return all(not row.pending for row in rows)
 
+    @_owns_model
     def decode_batch(
         self,
         work: WorkItem,
@@ -3494,6 +3515,7 @@ class NemochonkResidentModelRunner:
         # keyed by request id, so scheduler compaction needs no state copy.
         del moves
 
+    @_owns_model
     def reclaim(self, completed: CompletedRequest) -> None:
         request_id = int(completed.request_id)
         row = self._rows.pop(request_id, None)
@@ -3602,9 +3624,11 @@ class NemochonkResidentModelRunner:
             self._rows.clear()
             self._outputs.clear()
             if self._device_runner is not None:
-                self._device_runner.clear_prefixes()
-                self._device_runner.close()
-                self._device_runner = None
+                device, self._device_runner = self._device_runner, None
+                try:
+                    device.clear_prefixes()
+                finally:
+                    device.close()
             if getattr(self.generator, "_resident_model_runner", None) is self:
                 self.generator._resident_model_runner = None
             self._prepared = False

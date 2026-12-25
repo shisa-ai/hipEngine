@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.core.hip import is_out_of_memory
+
 
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None) -> dict[int, bytes]:
     """The name of each beginning ``tokens[:end]``. ``tags`` holds one content tag per token, 0 for text."""
@@ -52,11 +54,16 @@ class StoredPrefix:
 
 
 class PrefixStore:
-    """Entries of one model within ``budget`` bytes. The caller serializes access."""
+    """Entries of one model within ``budget`` bytes.
+
+    The caller serializes access, and that includes the time between a match and
+    the end of the copy from it: nothing else keeps a matched entry alive.
+    """
 
     def __init__(self, release: Callable[[Any], None], budget: int):
         self._release, self.budget = release, int(budget)
         self._entries: dict[bytes, StoredPrefix] = {}
+        self._leaving: list[StoredPrefix] = []  # No longer matched, and not released yet.
         self._clock = self.nbytes = self.hits = self.misses = 0
 
     def __len__(self) -> int:
@@ -124,22 +131,44 @@ class PrefixStore:
         if entry.children:
             raise ValueError("another stored prefix continues this one")
         del self._entries[entry.key]
-        self.nbytes -= entry.nbytes
         if entry.parent is not None:
             entry.parent.children -= 1
-        self._release(entry.state)
+        self._leave([entry])
 
     def clear(self) -> None:
-        entries, self._entries, self.nbytes = self._entries, {}, 0
-        for entry in entries.values():
-            self._release(entry.state)
+        """Release everything, also what an earlier failure left over."""
+        left, self._leaving = self._leaving, []
+        entries, self._entries = [*left, *self._entries.values()], {}
+        self._leave(entries)
+
+    def discard(self, state: Any, nbytes: int) -> None:
+        """Release a state that did not become an entry."""
+        self.nbytes += nbytes
+        self._leave([StoredPrefix(b"", 0, state, nbytes, None)])
+
+    def _leave(self, entries: list[StoredPrefix]) -> None:
+        """Release each entry. One that fails still counts in ``nbytes`` and is tried again by ``clear``."""
+        self._leaving += entries
+        failed = None
+        for entry in entries:
+            try:
+                self._release(entry.state)
+            except Exception as error:
+                failed = failed or error
+            else:
+                self._leaving.remove(entry)
+                self.nbytes -= entry.nbytes
+        if failed is not None:
+            raise failed
 
 
 def save_copy(runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
     """A new device block filled by ``copy(block)``. None without memory: generation needs it more than a later prompt."""
     try:
         block = runtime.malloc(nbytes)
-    except (MemoryError, RuntimeError):
+    except Exception as error:
+        if not is_out_of_memory(error):
+            raise
         return None
     try:
         copy(block)

@@ -99,6 +99,22 @@ class HipError(RuntimeError):
         super().__init__(f"HIP error {self.code}: {message}")
 
 
+def is_out_of_memory(error: BaseException) -> bool:
+    """Whether an allocation failed only because there is not enough memory.
+
+    Such a failure leaves the device healthy, so optional storage can go without. Any
+    other HIP error, or one raised from something else, does not say that.
+    """
+
+    while error is not None:
+        if isinstance(error, HipError):
+            return error.code == 2  # hipErrorOutOfMemory
+        if isinstance(error, MemoryError):
+            return True
+        error = error.__cause__
+    return False
+
+
 @dataclass
 class HipRuntime:
     """Loaded HIP runtime library with typed entry points."""

@@ -15,7 +15,7 @@ import mmap
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Mapping
 from typing import Any, Sequence
@@ -24,7 +24,7 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+from hipengine.core.hip import HipMemcpyKind, get_hip_runtime, is_out_of_memory
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     lm_head_argmax_stage1_blocks,
@@ -591,8 +591,8 @@ class DeviceAllocator:
         ptr = int(ptr)
         for index, (candidate, _size) in enumerate(self._allocations):
             if candidate == ptr:
-                self._allocations.pop(index)
                 self.runtime.free(ptr)
+                self._allocations.pop(index)
                 return
         raise KeyError(f"pointer {ptr} is not owned by this allocator")
 
@@ -1641,13 +1641,13 @@ def _resolve_fp8_flags(
 
 @dataclass(slots=True)
 class _NemochonkPrefixEntry:
-    position: int
+    position: int  # 0 once its release has begun.
     gdp_entries: list[tuple[int, int]]
-    pages: tuple[int, ...]
+    pages: list[int]
     hidden_ptr: int = 0
     hidden_bytes: int = 0
     mtp_runner: Any = None
-    mtp_pages: tuple[int, ...] = ()
+    mtp_pages: list[int] = field(default_factory=list)
     mtp_position: int = 0
     visual: bool = False
 
@@ -2371,14 +2371,53 @@ class NemochonkDeviceRunner:
         return entries
 
     def _release_prefix_entry(self, entry: _NemochonkPrefixEntry) -> None:
-        self.kv_store.release_pages(entry.pages)
-        if entry.mtp_runner is not None:
-            entry.mtp_runner.release_prefix_pages(entry.mtp_pages)
-        for ptr in (*(ptr for ptr, _nbytes in entry.gdp_entries), entry.hidden_ptr):
-            if ptr:
-                self.allocator.free(ptr)
-        entry.pages = entry.mtp_pages = ()
-        entry.gdp_entries, entry.hidden_ptr, entry.mtp_runner = [], 0, None
+        """Release what the entry holds. After a failure, a second call goes on with the rest."""
+
+        entry.position = 0
+        while entry.pages:
+            self.kv_store.release_pages(entry.pages[-1:])
+            entry.pages.pop()
+        while entry.mtp_pages:
+            entry.mtp_runner.release_prefix_pages(entry.mtp_pages[-1:])
+            entry.mtp_pages.pop()
+        entry.mtp_runner = None
+        while entry.gdp_entries:
+            if entry.gdp_entries[-1][0]:
+                self.allocator.free(entry.gdp_entries[-1][0])
+            entry.gdp_entries.pop()
+        if entry.hidden_ptr:
+            self.allocator.free(entry.hidden_ptr)
+            entry.hidden_ptr = 0
+
+    def _fill_prefix_entry(
+        self, entry: _NemochonkPrefixEntry, slot: int, *, hidden_prefix_ptr: int, mtp_runner: Any, mtp_position: int,
+    ) -> bool:
+        """Take everything the entry holds. False without memory for its copies.
+
+        Each hold is on the entry as soon as it exists, so a failure at any point can be undone.
+        """
+
+        copies = []
+        try:
+            for live, nbytes in self._state_entries_for_slot(slot):
+                entry.gdp_entries.append((self.allocator.alloc(nbytes), nbytes))
+                copies.append((entry.gdp_entries[-1][0], live, nbytes))
+            if hidden_prefix_ptr:
+                entry.hidden_bytes = entry.position * self.spec.hidden_size * 2
+                entry.hidden_ptr = self.allocator.alloc(entry.hidden_bytes)
+                copies.append((entry.hidden_ptr, hidden_prefix_ptr, entry.hidden_bytes))
+        except NemochonkDeviceError as error:
+            if is_out_of_memory(error):
+                return False  # Generation needs the memory more than a later prompt does.
+            raise
+        for dst, src, nbytes in copies:
+            _memcpy_async_or_sync(self.runtime, dst, src, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+        entry.pages = list(self.kv_store.retain_prefix(slot, entry.position))
+        if mtp_runner is not None:
+            entry.mtp_runner, entry.mtp_position = mtp_runner, mtp_position
+            entry.mtp_pages = list(mtp_runner.retain_prefix_pages(slot, mtp_position))
+            mtp_runner.kv_store.reclaim = self._prefixes.evict
+        return True
 
     def save_prefix_tokens(
         self,
@@ -2415,35 +2454,27 @@ class NemochonkDeviceRunner:
             old = stored.state
             if (hidden_prefix_ptr and not old.hidden_ptr) or (mtp_runner is not None and old.mtp_runner is None):
                 self._prefixes.remove(stored)  # A draft head can use the new entry, and not this one.
-        live = self._state_entries_for_slot(slot)
-        hidden_bytes = position * self.spec.hidden_size * 2 if hidden_prefix_ptr else 0
+        size = sum(nbytes for _ptr, nbytes in self._state_entries_for_slot(slot))
+        if hidden_prefix_ptr:
+            size += position * self.spec.hidden_size * 2
 
         def save() -> _NemochonkPrefixEntry | None:
             entry = _NemochonkPrefixEntry(
-                position=position, gdp_entries=[], pages=(),
+                position=position, gdp_entries=[], pages=[],
                 visual=visual_tags is not None and any(int(tag) for tag in visual_tags),
             )
             try:
-                for _live, nbytes in live:
-                    entry.gdp_entries.append((self.allocator.alloc(nbytes), nbytes))
-                entry.hidden_ptr = self.allocator.alloc(hidden_bytes)
-            except NemochonkDeviceError:
-                self._release_prefix_entry(entry)
-                return None  # Generation needs the memory more than a later prompt does.
-            entry.hidden_bytes = hidden_bytes
-            copies = [(saved, ptr, n) for (ptr, n), (saved, _n) in zip(live, entry.gdp_entries, strict=True)]
-            if hidden_bytes:
-                copies.append((entry.hidden_ptr, hidden_prefix_ptr, hidden_bytes))
-            for dst, src, nbytes in copies:
-                _memcpy_async_or_sync(self.runtime, dst, src, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
-            entry.pages = self.kv_store.retain_prefix(slot, position)
-            if mtp_runner is not None:
-                entry.mtp_runner, entry.mtp_position = mtp_runner, mtp_position
-                entry.mtp_pages = mtp_runner.retain_prefix_pages(slot, mtp_position)
-                mtp_runner.kv_store.reclaim = self._prefixes.evict
-            return entry
+                filled = self._fill_prefix_entry(
+                    entry, slot, hidden_prefix_ptr=hidden_prefix_ptr, mtp_runner=mtp_runner, mtp_position=mtp_position)
+            except BaseException:
+                self._prefixes.discard(entry, size)
+                raise
+            if filled:
+                return entry
+            self._prefixes.discard(entry, size)
+            return None
 
-        stored = self._prefixes.add(key, position, sum(n for _ptr, n in live) + hidden_bytes, save)
+        stored = self._prefixes.add(key, position, size, save)
         return None if stored is None else stored.state
 
     def match_prefix_entry(
@@ -2474,7 +2505,7 @@ class NemochonkDeviceRunner:
         mtp_runner: Any = None,
         require_mtp: bool = False,
     ) -> bool:
-        if not entry.gdp_entries and not entry.pages:
+        if not entry.position:
             return False  # Evicted since it was matched.
         hidden_dst = int(hidden_dst)
         if hidden_dst < 0:

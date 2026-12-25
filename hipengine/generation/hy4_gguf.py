@@ -19,6 +19,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import row_sampling_state, select_token
+from hipengine.core.hip import is_out_of_memory
 from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
@@ -329,8 +330,8 @@ class Hy4GGUFGenerator:
     def _open_session(self, needed, prompt_length):
         try:
             return self._make_session(needed, prompt_length)
-        except (MemoryError, RuntimeError):
-            if not self._prefixes:
+        except Exception as error:
+            if not self._prefixes or not is_out_of_memory(error):
                 raise
         # Stored prefixes are the only memory that can be given back.
         self._prefixes.clear()

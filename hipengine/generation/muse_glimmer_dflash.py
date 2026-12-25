@@ -263,12 +263,18 @@ class MuseGlimmerDFlashTextProvider:
         if self._closed:
             return
         self._closed = True
+        drafter, self._drafter = self._drafter, None
+        try:
+            self.clear_prefixes()
+        finally:
+            if drafter is not None:
+                drafter.close()
+
+    def clear_prefixes(self) -> None:
+        """Release the stored drafter rows. The caller holds the target's lock."""
+
         if self._drafts is not None:
             self._drafts.clear()
-            self._drafts = None
-        if self._drafter is not None:
-            self._drafter.close()
-            self._drafter = None
 
     # -- request validation ------------------------------------------------
     def _prepare_request(self, request: GenerationRequest) -> tuple[int, ...]:

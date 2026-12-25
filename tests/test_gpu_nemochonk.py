@@ -3704,6 +3704,7 @@ def test_generator_ar_logprobs_and_mtp_refusal(tmp_path: Path):
 
 
 def test_stored_prefixes_stay_within_their_memory(tmp_path: Path):
+    from hipengine.core.hip import HipError
     from hipengine.runtime.nemochonk_device import NemochonkBatchSegment
 
     _spec, _host, weights, runner = _build_runner(
@@ -3728,7 +3729,7 @@ def test_stored_prefixes_stay_within_their_memory(tmp_path: Path):
         assert (seen["entries"], seen["state_bytes"]) == (5, 5 * size)
         assert runner.match_prefix_entry(prompts[0] + (1,)) is None and not runner.restore_prefix_entry(first)
         assert runner.match_prefix_entry(tuple(range(130, 147))) is newest
-        malloc, runner.runtime.malloc = runner.runtime.malloc, lambda size: (_ for _ in ()).throw(RuntimeError("full"))
+        malloc, runner.runtime.malloc = runner.runtime.malloc, lambda size: (_ for _ in ()).throw(HipError(2, "full"))
         try:
             assert save(tuple(range(150, 166))) is None
         finally:
