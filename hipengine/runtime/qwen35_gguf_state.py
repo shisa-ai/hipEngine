@@ -287,9 +287,9 @@ class LinearCopyTables:
     """Device tables of the fused recurrent-state copy: four address lists and a row index.
 
     Every copy writes all its addresses here first, so none depends on what the one before
-    left. The buffers only grow. ``queued`` says that the last copy went to a stream which
-    uploads do not wait for, so it may still have to read the tables. The stream itself is
-    not kept: a decode graph destroys its own.
+    left. The buffers only grow. ``queued`` says that a copy since the last wait went to a
+    stream which uploads do not wait for, so it may still have to read the tables. The stream
+    itself is not kept: a decode graph destroys its own.
     """
 
     buffers: tuple = ()
@@ -302,8 +302,8 @@ class LinearCopyTables:
         if entries <= self.capacity:
             return
         size = entries * np.dtype(np.uint64).itemsize
+        self._settle(memory.runtime)  # first: if it fails, nothing new is left unowned
         new = memory.allocate_all((size, size, size, size, DType.INT32.itemsize))
-        self._settle(memory.runtime)
         old, self.buffers = self.buffers, new
         self.capacity, self.written = entries, (None,) * len(new)
         memory.free_all(old)
@@ -330,7 +330,8 @@ class LinearCopyTables:
                        runtime=memory.runtime)
                 written[index] = values[index]
             self.written = tuple(written)
-        self.queued = bool(stream)
+        # A copy that uploads nothing has not waited for the earlier ones.
+        self.queued = self.queued or bool(stream)
         return self.buffers
 
     def _settle(self, runtime) -> None:

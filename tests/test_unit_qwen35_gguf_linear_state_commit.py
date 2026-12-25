@@ -301,3 +301,57 @@ def test_a_failed_table_upload_is_repeated(monkeypatch) -> None:
     session._commit_verify_linear_state_row(0, position=17)
     device.stream_synchronize(0)
     assert device.copied[0] == device.copied[1]
+
+
+def _copy_session(device) -> Qwen35GGUFResidentSession:
+    """A session with two linear layers whose fused copies run on ``device``."""
+
+    session = _fake_gguf_commit_session()
+    session.runtime = device
+    session.runner.weights = SimpleNamespace(config=SimpleNamespace(layer_types=(
+        gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION)))
+    session._fused_linear_state_transfer_enabled = lambda: True
+    return session
+
+
+@pytest.mark.parametrize("changed", ("addresses", "row"))
+@pytest.mark.parametrize("last", (0, 9))
+def test_a_repeated_copy_on_another_stream_keeps_the_first_one_waited_for(
+    monkeypatch, changed, last,
+) -> None:
+    device = _Device(monkeypatch)
+    session = _copy_session(device)
+    first = gguf_runner.LinearRowCopies.of(_group(4, 0x1000))
+    other = gguf_runner.LinearRowCopies.of(_group(4, 0x2000)) if changed == "addresses" else first
+    row = 0 if changed == "addresses" else 1
+    # The second copy needs nothing uploaded, so it does not wait for the first.
+    for rows, index, stream in ((first, 0, 7), (first, 0, 0), (other, row, last)):
+        session._launch_linear_row_copies(rows, row=index, runtime=device, stream=stream)
+    device.device_synchronize()
+
+    def ran(rows, index):
+        return [(*copy, index) for copy in zip(*(t.tolist() for t in rows.tables), strict=True)]
+
+    assert sorted(device.copied) == sorted([ran(first, 0), ran(first, 0), ran(other, row)])
+
+
+def test_growing_the_tables_leaks_nothing_when_the_device_wait_fails(monkeypatch) -> None:
+    device = _Device(monkeypatch)
+    session = _copy_session(device)
+    small, large = _group(4, 0x1000), _group(8, 0x2000)
+    assert session._fused_linear_state_pair_copy(small, runtime=device, stream=7)
+    held = dict(device.live)
+    wait = device.device_synchronize
+
+    def fail():
+        raise RuntimeError("wait failed")
+
+    device.device_synchronize = fail
+    with pytest.raises(RuntimeError, match="wait failed"):
+        session._fused_linear_state_pair_copy(large, runtime=device, stream=7)
+    assert device.live == held  # the queued copy still reads the old tables
+    device.device_synchronize = wait
+    assert session._fused_linear_state_pair_copy(large, runtime=device, stream=7)
+    device.device_synchronize()
+    assert device.copied == [[(*copy[:4], 0) for copy in group] for group in (small, large)]
+    assert len(device.live) == 5
