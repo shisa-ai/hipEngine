@@ -241,11 +241,13 @@ class EngineServiceHandle:
         last = None  # The finishing chunk waits for the result, published right after it.
         while True:
             if not collector.wait_for_event(timeout=0.1):
-                if collector.result is not None:
+                if collector.result is None:
+                    if self._service.closed:
+                        raise RuntimeError("engine service closed before child completion")
+                    continue
+                # The result may have arrived just after the wait ended. Its events are still unread then.
+                if not collector.wait_for_event(timeout=0):
                     break
-                if self._service.closed:
-                    raise RuntimeError("engine service closed before child completion")
-                continue
             for event in collector.drain(max_chunks=1):
                 if event.kind in {OutputKind.TOKEN, OutputKind.CHUNK}:
                     if event.stream_chunk is not None:

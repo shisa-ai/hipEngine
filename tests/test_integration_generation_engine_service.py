@@ -25,6 +25,7 @@ from hipengine.generation import (
     SubmitPollTextGenerator,
     register_text_generator,
 )
+from hipengine.generation.concurrency2 import StreamingOutputCollector
 from hipengine.generation.engine_service import _CommandResponse, _ServiceCommand
 from hipengine.llm import SamplingParams
 from hipengine.server.batcher import _GenerationBatcher, _QueuedBatchResult
@@ -904,6 +905,27 @@ def test_default_stream_preserves_terminal_cancellation_after_live_chunks():
         assert chunks[-1].generated_token_ids == (1100, 1101)
     finally:
         service.close()
+
+
+def test_a_result_that_arrives_as_the_wait_ends_loses_no_text(monkeypatch) -> None:
+    """The reader's wait times out, and the result is published before the reader looks for it."""
+
+    wait_for_event = StreamingOutputCollector.wait_for_event
+
+    def late(self, timeout=None):
+        ready = wait_for_event(self, 0)
+        if not ready:
+            assert self.wait(timeout=10) is not None
+        return ready
+
+    monkeypatch.setattr(StreamingOutputCollector, "wait_for_event", late)
+    service = EngineService(_FakeSoleDriver())
+    try:
+        chunks = list(service.stream_detailed(_request("stream:3")))
+    finally:
+        service.close()
+    assert [chunk.text for chunk in chunks] == ["stream:3:0", "stream:3:1", "stream:3:2"]
+    assert chunks[-1].finish_details.reason == "length"
 
 
 @pytest.mark.parametrize("many", [False, True])
