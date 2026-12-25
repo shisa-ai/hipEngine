@@ -53,15 +53,8 @@ from hipengine.generation.sampling import (
     speculative_sampling_mode,
 )
 from hipengine.generation.speculative_failure import (
-    CycleFailure,
-    SharedPrefixReplayUnavailable,
-    TargetReplayOwnershipError,
+    CycleRecovery,
     _PhysicalTargetCommitError,
-    assess_cycle_failure,
-    error_chain,
-    has_device_fault,
-    physical_commit_failure,
-    record_failure_reason,
 )
 from hipengine.speculative.accounting import (
     PRIMING_SOURCE_ABSENT,
@@ -844,7 +837,7 @@ def _packed_constraint_callbacks(row, tokenizer):
     )
 
 
-class Qwen35GGUFMTP2Adapter:
+class Qwen35GGUFMTP2Adapter(CycleRecovery):
     """Staged dense adapter over package-qualified physical request widths."""
 
     def __init__(
@@ -6523,6 +6516,7 @@ class Qwen35GGUFMTP2Adapter:
             journal.rollback()
         finally:
             if not journal.pending:
+                self._restore_hidden_row(state)
                 state.state_journal = None
                 state.proposal_checkpoint_restorable = False
                 self._release_provider_checkpoint(state)
@@ -6555,6 +6549,7 @@ class Qwen35GGUFMTP2Adapter:
                 if disabled is not None:
                     disabled.add(int(state.request_id))
                 raise
+            self._restore_hidden_row(state)
             state.proposal_checkpoint_restorable = False
         self._release_provider_checkpoint(state)
 
@@ -6602,132 +6597,58 @@ class Qwen35GGUFMTP2Adapter:
         state.proposal_device = None
         state.proposal_device_batch = None
 
+    def _undo_cycle(self, state: _MTP2RequestState) -> None:
+        """Put back everything this request's next draft reads."""
+
+        if state.state_journal is not None:
+            self._rollback_state_journal(state)
+        else:
+            # The packed routes capture no adapter-level target undo.
+            self._restore_provider_checkpoint(state)
+        state.sampled_accept_plan = state.pending_sampling_accept = None
+
+    def _restore_hidden_row(self, state: _MTP2RequestState) -> None:
+        """Point the session back at the hidden row this cycle drafted from.
+
+        Verification writes over the session's row even when nothing is committed.
+        The proposal took a copy, reachable until its backup is released.
+        """
+
+        context = state.proposal_context
+        row = None if context is None else self.owner._row(state.request_id)
+        if row is not None and row.lease is not None:
+            row.lease.session._target_hidden_row = TargetHiddenRow(
+                int(context.target_hidden.ptr), normalized=True)
+
     def rollback_cycle(
         self,
         plan: SpecRequestPlan,
         candidate_graph: CandidateGraph | None,
         error: BaseException,
     ) -> None:
+        """Undo the cycle of every request, then report what could not be undone.
+
+        A request whose undo failed stays registered with its backup: dropping it
+        would release the only handle to a live device backup.
+        """
+
         del candidate_graph, error
         failures: list[BaseException] = []
         for request_id in plan.speculative_request_ids:
-            rid = int(request_id)
-            state = self._states.get(rid)
-            restore_failed = False
-            if state is not None and state.state_journal is None:
-                # The packed routes capture no adapter-level target undo, so
-                # their containment still restores the provider directly. A
-                # request holding a journal is restored by ``_drop_request``,
-                # which owns the single rollback attempt for a torn-down cycle.
-                try:
-                    self._restore_provider_checkpoint(state)
-                except BaseException as failure:
-                    restore_failed = True
-                    failures.append(failure)
-            if restore_failed:
-                # Keep the state registered with its backup and restorable flag
-                # so a retry can reach the failed restore; dropping it would
-                # release the only handle to a live device backup. Disabling it
-                # also keeps planning and AR fallback away from unrestored state.
-                disabled = getattr(self, "_disabled_requests", None)
-                if disabled is not None:
-                    disabled.add(rid)
+            state = self._states.get(int(request_id))
+            if state is None:
                 continue
             try:
-                self._drop_request(rid, disable=True)
+                self._undo_cycle(state)
             except BaseException as failure:
                 failures.append(failure)
+        if len(failures) == 1:
+            raise failures[0]
         if failures:
-            if len(failures) == 1:
-                raise failures[0]
             raise BaseExceptionGroup("GGUF MTP2 cycle rollback failed", failures)
 
-    def recover_cycle_failure(
-        self,
-        plan: SpecRequestPlan,
-        error: BaseException,
-    ) -> bool:
-        """Fall back to AR only while every target cursor is still canonical."""
-
-        reason = f"{type(error).__name__}:{error}"
-        if os.environ.get("HIPENGINE_DEBUG_SAMPLED_ROUTE"):
-            print(
-                f"[cycle-failure] ids={tuple(plan.speculative_request_ids)} "
-                f"reason={reason}",
-                file=sys.stderr,
-                flush=True,
-            )
-        rows = tuple(
-            self.owner._row(int(request_id))
-            for request_id in plan.speculative_request_ids
-        )
-        if not rows:
-            return False
-        # Rollback runs first and can fail too. Its error must not hide a commit
-        # that already moved the target: the cursors alone still look canonical.
-        physical = physical_commit_failure(error)
-        if physical is not None:
-            if physical is not error:
-                reason = f"{reason}; commit={type(physical).__name__}:{physical}"
-            rebuild = getattr(
-                self.owner,
-                "restore_speculative_target_rows",
-                None,
-            )
-            category = "postcommit_rebuild_failed"
-            retirable = not has_device_fault(error)
-            restored = False
-            if retirable:
-                try:
-                    restored = callable(rebuild) and bool(rebuild(plan))
-                    if not restored:
-                        physical.rebuild_failure = "target replay was refused"
-                except Exception as rebuild_error:
-                    if isinstance(rebuild_error, SharedPrefixReplayUnavailable):
-                        category = "shared_prefix_replay_unavailable"
-                    physical.rebuild_failure = f"{type(rebuild_error).__name__}: {rebuild_error}"
-                    # Device faults and broken page ownership can affect peers.
-                    retirable = not has_device_fault(rebuild_error) and not any(
-                        isinstance(item, TargetReplayOwnershipError)
-                        for item in error_chain(rebuild_error)
-                    )
-            if not restored:
-                if physical.rebuild_failure is not None:
-                    reason = f"{reason}; rebuild={physical.rebuild_failure}"
-                # Only the physical executor can attest to the target group.
-                # The runner must still prove device completion before retirement.
-                if retirable and physical.target_ids == tuple(plan.speculative_request_ids):
-                    physical.retire_ids = physical.target_ids
-                else:
-                    category = "postcommit_failure_fatal"
-                record_failure_reason(rows, category, reason)
-                return False
-            if self._pending_provider_restore(plan):
-                # The rebuild restored the target, but the draft undo failed.
-                physical.retire_ids = tuple(plan.speculative_request_ids)
-                record_failure_reason(
-                    rows, "provider_restore_pending_ar_fallback_refused", reason
-                )
-                return False
-            record_failure_reason(
-                rows, "postcommit_target_rebuild_ar_fallback", reason, recovered=True
-            )
-            return True
-        refusal = self._assess_cycle_failure(plan, error).fallback_refusal
-        if refusal is not None:
-            record_failure_reason(rows, refusal, reason)
-            return False
-        record_failure_reason(rows, "precommit_failure_ar_fallback", reason, recovered=True)
-        return True
-
-    def _assess_cycle_failure(self, plan: SpecRequestPlan, error: BaseException) -> CycleFailure:
-        return assess_cycle_failure(
-            self.owner, plan, error, pending_undo=self._pending_provider_restore
-        )
-
-    def _pending_provider_restore(self, plan: SpecRequestPlan) -> tuple[int, ...]:
-        """Cycle requests whose undo has not completed yet."""
-
+    # CycleRecovery's facts and mechanics.
+    def pending_undo(self, plan: SpecRequestPlan) -> tuple[int, ...]:
         states = getattr(self, "_states", {})
         pending: list[int] = []
         for request_id in plan.speculative_request_ids:
@@ -6742,14 +6663,22 @@ class Qwen35GGUFMTP2Adapter:
                 pending.append(int(request_id))
         return tuple(pending)
 
-    def containment_evidence(
-        self,
-        plan: SpecRequestPlan,
-        error: BaseException,
-    ) -> tuple[str, tuple[int, ...]] | None:
-        """Mutation class and retirable rows for a failed speculative cycle."""
+    def rebuild_target(self, plan: SpecRequestPlan) -> bool:
+        rebuild = getattr(self.owner, "restore_speculative_target_rows", None)
+        return callable(rebuild) and bool(rebuild(plan))
 
-        return self._assess_cycle_failure(plan, error).containment()
+    def drop_drafts(self, request_id: int) -> None:
+        self._drop_request(request_id, disable=True)
+
+    def recover_cycle_failure(self, plan: SpecRequestPlan, error: BaseException) -> bool:
+        if os.environ.get("HIPENGINE_DEBUG_SAMPLED_ROUTE"):
+            print(
+                f"[cycle-failure] ids={tuple(plan.speculative_request_ids)} "
+                f"reason={type(error).__name__}:{error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return super().recover_cycle_failure(plan, error)
 
     def release_request(self, request_id: int) -> None:
         rid = int(request_id)

@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
+from hipengine.speculative.frontier import SpecK0Class, SpecPlanReason
 from hipengine.speculative import (
     CandidateGraph,
     SpecCycleResult,
@@ -284,6 +285,34 @@ def test_recoverable_target_failure_falls_back_to_ar_without_killing_driver() ->
     assert [event.request_id for event in events if event.kind == "completed"] == [
         request_id
     ]
+
+
+def test_the_plain_step_after_a_failed_cycle_is_planned_like_any_other() -> None:
+    """It brings the drafts back in step first, then records why the token was plain."""
+
+    class RecoveringRunner(_StagedCycleRunner):
+        def recover_speculative_cycle_failure(self, plan, error):
+            return True
+
+        def prepare_speculative_k0(self, plan, request_semantics, *, stream=None):
+            prepared.append((plan, len(self.decodes)))
+
+        def note_speculative_ar_commit(self, request_id, reason=None):
+            noted.append((request_id, reason))
+
+    prepared, noted = [], []
+    runner = RecoveringRunner(fail_target_once=True)
+    loop = ResidentEngineLoop(runner, capacity=1, prefill_chunk_size=8)
+    request_id = loop.submit_speculative([10], max_new_tokens=6, desired_candidate_count=2)
+    loop.poll(max_ticks=3)
+
+    plan, decodes_before = prepared[0]
+    assert decodes_before == 0
+    assert plan.request_ids == (request_id,) and not plan.has_speculative_rows
+    assert plan.reasons == (SpecPlanReason.CYCLE_FAILED,)
+    assert plan.k0_classes == (SpecK0Class.TRANSITIONAL,)
+    assert plan.requested_candidate_counts == (2,)
+    assert noted[0] == (request_id, SpecPlanReason.CYCLE_FAILED)
 
 
 def test_target_failure_rolls_back_releases_and_next_tick_runs_healthy_ar() -> None:

@@ -76,8 +76,9 @@ class StagedSpeculativeRunner(Protocol):
     publish tokens, await a client, or run repeated cycles on its own.
 
     Optional lifecycle hooks the loop consults when present are
-    ``speculative_claims_fit``, ``speculative_frontier_available``,
-    ``speculative_kv_live_spans_owner``, and ``rollback_speculative_cycle``.
+    ``begin_speculative_cycle``, ``speculative_claims_fit``,
+    ``speculative_frontier_available``, ``speculative_kv_live_spans_owner``,
+    and ``rollback_speculative_cycle``.
     They are not part of this protocol because the loop falls back cleanly when
     they are absent, so requiring them would reject a working owner.
     """

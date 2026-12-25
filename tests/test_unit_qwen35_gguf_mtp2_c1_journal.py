@@ -187,6 +187,7 @@ def _owner(target: _Target) -> SimpleNamespace:
         _shared_runner=None,
         _flush_row_owner=lambda owned: None,
         _release_mtp_draft_runner=lambda *args: None,
+        _quiesce_after_execution_failure=lambda request_ids: True,
         _row=lambda rid: SimpleNamespace(
             request_id=int(rid),
             native_greedy=True,
@@ -315,6 +316,8 @@ def _row(target: _Target) -> SimpleNamespace:
             done=False,
         ),
         samples=[],
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
         mtp2_cycles=0,
         mtp2_candidate_counts=[],
         mtp2_accepted_counts=[],
@@ -689,10 +692,17 @@ def test_containment_does_not_restore_an_already_rolled_back_cycle(monkeypatch) 
     harness.adapter.rollback_cycle(harness.plan, None, RuntimeError("prepare failed"))
 
     # The journal already restored and released; the containment hook must not
-    # repeat either call on the same backup.
+    # repeat either call on the same backup. The request keeps its drafts.
+    assert harness.log.names() == []
+    assert harness.executor.restore_attempts == 1
+    assert harness.adapter._states[_RID] is harness.state
+
+    # A second failure ends them.
+    harness.row.mtp2_recoverable_failures = 1
+    harness.adapter.rollback_cycle(harness.plan, None, RuntimeError("prepare failed"))
+    assert harness.adapter.recover_cycle_failure(harness.plan, RuntimeError("prepare failed"))
     assert harness.log.names() == ["close:verifier", "free", "release_request"]
     assert harness.executor.restore_attempts == 1
-    assert harness.log.count("release:provider") == 0
 
 
 def test_restore_failure_keeps_the_journal_and_backup_reachable_for_retry(
@@ -797,8 +807,6 @@ def test_failure_after_publishing_tokens_retires_the_row(monkeypatch) -> None:
     committed: set[int] = set()
     harness.adapter.owner.note_execution_commit = committed.add
     harness.adapter.owner.execution_committed_request_ids = lambda: frozenset(committed)
-    harness.row.mtp2_recoverable_failures = 0
-    harness.row.mtp2_failure_reasons = []
     harness.propose()
     harness.adapter._repair_provider_state = (
         lambda state, accepted_count, candidate_count: None
@@ -819,6 +827,8 @@ def test_failure_after_publishing_tokens_retires_the_row(monkeypatch) -> None:
     assert harness.adapter.containment_evidence(harness.plan, caught.value) == (
         "committed", (_RID,),
     )
+    # The reservation nobody released is free, so the next request can draft.
+    assert harness.adapter._active_claims is None
 
 
 def test_release_failure_after_commit_keeps_the_backup_reachable(monkeypatch) -> None:
@@ -1045,16 +1055,20 @@ def test_rollback_cycle_continues_past_restore_failure_and_keeps_backup(
 
     with pytest.raises(RuntimeError, match="restore failed"):
         harness.adapter.rollback_cycle(plan, None, RuntimeError("cycle failed"))
+    harness.adapter.release_claims(harness.claims.claim_id)
 
     assert attempts == ["checkpoint-7", "checkpoint-8"]
     assert ("restore:provider", "checkpoint-8") in harness.log.events
     assert ("release:provider", "checkpoint-8") in harness.log.events
-    # The failed restore keeps its state and backup reachable for a retry, but
-    # the peer request was still restored and dropped.
+    # The failed restore keeps its state and backup reachable for a retry.
     assert harness.state.proposal_checkpoint == "checkpoint-7"
     assert harness.state.proposal_checkpoint_restorable is True
-    assert _RID in harness.adapter._states
-    assert _RID + 1 not in harness.adapter._states
+    # Only that request is lost. Its peer was restored and keeps its drafts.
+    error = RuntimeError("restore failed")
+    assert harness.adapter.recover_cycle_failure(plan, error) is False
+    assert harness.adapter.containment_evidence(plan, error) == ("partial", (_RID,))
+    assert set(harness.adapter._states) == {_RID, _RID + 1}
+    assert harness.adapter._disabled_requests == {_RID}
 
 
 @pytest.mark.parametrize(
@@ -1125,12 +1139,7 @@ def test_containment_after_commit_release_failure_never_restores(monkeypatch) ->
 
     # The target committed, so its undo is gone. Containment may retry the
     # outstanding release but must never restore the retired backup.
-    assert harness.log.names() == [
-        "release:provider",
-        "close:verifier",
-        "free",
-        "release_request",
-    ]
+    assert harness.log.names() == ["release:provider"]
     assert harness.log.count("restore:provider") == 0
     assert harness.verifier.rollback_calls == 0
     assert harness.executor.restore_attempts == 0
@@ -1171,12 +1180,8 @@ def test_containment_after_rollback_release_failure_never_repeats_the_restore(
     harness.adapter.rollback_cycle(harness.plan, None, RuntimeError("release failed"))
 
     # Restore already happened and must not repeat; only the release retries.
-    assert harness.log.names() == [
-        "release:provider",
-        "close:verifier",
-        "free",
-        "release_request",
-    ]
+    assert harness.log.names() == ["release:provider"]
+    assert harness.adapter._states[_RID].proposal_checkpoint is None
     assert harness.executor.restore_attempts == 1
     assert harness.verifier.rollback_calls == 1
     assert attempts == [f"checkpoint-{_RID}", f"checkpoint-{_RID}"]

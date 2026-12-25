@@ -328,10 +328,14 @@ def test_moe_sampled_unsupported_failure_is_contained_not_ar() -> None:
     """A sampled refusal is retired, not silently downgraded to AR."""
 
     adapter = _adapter(declaration=_declaration())
+    row = SimpleNamespace(mtp2_recoverable_failures=0, mtp2_failure_reasons=[])
+    adapter.owner = SimpleNamespace(_row=lambda _rid: row)
     plan = _plan()
     error = MoeSampledRouteUnsupportedError("no host logits rows")
 
     assert adapter.recover_cycle_failure(plan, error) is False
+    assert row.mtp2_recoverable_failures == 0
+    assert row.mtp2_failure_reasons[0] == "request_refused_by_speculative_route"
     assert adapter.containment_evidence(plan, error) == ("none", (7,))
 
 

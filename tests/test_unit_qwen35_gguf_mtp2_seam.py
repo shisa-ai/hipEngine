@@ -40,6 +40,7 @@ from hipengine.runtime.qwen35_gguf_nextn import (
     Qwen35GGUFNextNBatchDeviceProposal,
     Qwen35GGUFNextNDeviceProposal,
 )
+from hipengine.generation.speculative_failure import TargetReplayOwnershipError
 from hipengine.speculative import (
     DraftBatch,
     MtpProposalContext,
@@ -2230,9 +2231,9 @@ def test_packed_rollback_success_still_allows_precommit_ar_fallback(
 
     assert restores == ["checkpoint-10"]
     assert releases == ["checkpoint-10"]
-    assert released_requests == [10]
-    assert 10 in adapter._disabled_requests
-    assert 10 not in adapter._states
+    assert released_requests == []
+    assert 10 not in adapter._disabled_requests
+    assert adapter._states[10] is state
     assert adapter.recover_cycle_failure(plan, RuntimeError("cycle failed")) is True
     assert "precommit_failure_ar_fallback" in row.mtp2_failure_reasons
     assert row.mtp2_recoverable_failures == 1
@@ -3089,6 +3090,15 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
     ]
 
 
+def _recovering_adapter(owner=None) -> Qwen35GGUFMTP2Adapter:
+    """A bare adapter with the bookkeeping that ending a request's drafts needs."""
+
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.owner, adapter._states, adapter._sampling_mode_by_request = owner, {}, {}
+    adapter._disabled_requests, adapter._streaming_refused_requests = set(), set()
+    return adapter
+
+
 def test_adapter_recovers_only_precommit_failure_with_canonical_target_cursors() -> None:
     rows = {
         10: SimpleNamespace(
@@ -3105,7 +3115,7 @@ def test_adapter_recovers_only_precommit_failure_with_canonical_target_cursors()
         ),
     }
     rebuilds = []
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = SimpleNamespace(
         _row=lambda request_id: rows[request_id],
         restore_speculative_target_rows=lambda plan: rebuilds.append(plan) or True,
@@ -3355,10 +3365,11 @@ def test_adapter_recovers_postcommit_near_tie_token_mismatch_via_production_wrap
         ,),
     )
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._execution_committed_request_ids = set()
     runner._rows = {7: row}
     runner._flush_rows = lambda rows: None
     runner._packed_execution_owner = lambda selected: owner
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = runner
     plan = SimpleNamespace(speculative_request_ids=(7,))
 
@@ -3472,7 +3483,7 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
         if failure == "hipblaslt":
             raise HipblasLtError(6, "hipblasLtMatmul")
         if failure == "wrapped_ownership":
-            raise RuntimeError("prefill failed") from mtp2_module.TargetReplayOwnershipError("x")
+            raise RuntimeError("prefill failed") from TargetReplayOwnershipError("x")
         if failure in {"error", "unattested", "sync_failed"}:
             raise ValueError("prefill failed")
         return (SimpleNamespace(token_id=102),) * (1 + (failure == "row_count"))
@@ -3491,7 +3502,7 @@ def test_adapter_retires_only_the_attested_group_when_its_rebuild_fails(failure,
         # The page is live, but the pool leased it to another request.
         session.device_kv_allocation = row.kv_allocation = SimpleNamespace(block_ids=(0,))
         runner._kv_pool = SimpleNamespace(allocations={8: object()}, refcount=lambda block: 1)
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = runner
     runner._resolved_mtp2_adapter = lambda: adapter
     runner._shared_runner = SimpleNamespace()
@@ -3531,7 +3542,7 @@ def test_rollback_failure_does_not_hide_an_uncertain_target_commit(fault) -> Non
         mtp2_failure_reasons=[],
     )
     rebuilds = []
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = SimpleNamespace(
         _row=lambda request_id: row,
         restore_speculative_target_rows=lambda plan: rebuilds.append(plan) or True,
@@ -3646,7 +3657,15 @@ def test_host_result_physical_commit_failure_takes_rebuild_or_retire_path(
 
     owner = PackedOwner()
     rebuilds = []
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+
+    def rebuild(plan):
+        rebuilds.append(plan)
+        if rebuild_succeeds:
+            for row in rows.values():
+                row.lease.session.position = row.slot.seq_position
+        return rebuild_succeeds
+
+    adapter = _recovering_adapter()
     adapter.generator = SimpleNamespace(
         backend="hip_gfx1100",
         execution_profile="production",
@@ -3656,9 +3675,7 @@ def test_host_result_physical_commit_failure_takes_rebuild_or_retire_path(
     adapter.owner = SimpleNamespace(
         _row=lambda request_id: rows[int(request_id)],
         _packed_execution_owner=lambda target: owner,
-        restore_speculative_target_rows=(
-            lambda plan: rebuilds.append(plan) or rebuild_succeeds
-        ),
+        restore_speculative_target_rows=rebuild,
     )
     adapter._states = {
         request_id: _MTP2RequestState(
@@ -3741,6 +3758,8 @@ def test_host_result_physical_commit_failure_takes_rebuild_or_retire_path(
             "postcommit_target_rebuild_ar_fallback" in row.mtp2_failure_reasons
             for row in rows.values()
         )
+        # Nothing puts back the hidden row their next draft would start from.
+        assert adapter._disabled_requests == {10, 20}
     else:
         assert error.retire_ids == (10, 20)
         assert all(row.mtp2_recoverable_failures == 0 for row in rows.values())
@@ -3865,12 +3884,13 @@ def _make_recovery_pool() -> DeviceChunkedKVPool:
 
 def _recovery_runner_and_adapter(rows):
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner._execution_committed_request_ids = set()
     runner._rows = rows
     runner._kv_pool = rows[10].lease.session.pool
     runner._prefix_state_snapshots = {}
     runner._flush_rows = lambda selected: None
     runner._packed_execution_owner = lambda session: session
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = runner
     return runner, adapter
 
@@ -7301,7 +7321,7 @@ def test_adapter_refuses_ar_fallback_for_a_committed_cycle() -> None:
         ),
     }
     committed: set[int] = set()
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter = _recovering_adapter()
     adapter.owner = SimpleNamespace(
         _row=lambda request_id: rows[request_id],
         execution_committed_request_ids=lambda: frozenset(committed),

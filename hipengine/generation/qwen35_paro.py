@@ -36,6 +36,7 @@ from hipengine.generation.batch_scheduler import (
 )
 from hipengine.generation.constraints import token_sequence_state_for_tokens
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.engine_loop import ExecutionFailure
 from hipengine.generation.finish import finish_details_with_sampling_state
 from hipengine.generation.registry import (
     FinishDetails,
@@ -53,6 +54,7 @@ from hipengine.generation.sampling import (
     plan_sampler,
     row_sampling_state,
 )
+from hipengine.generation.speculative_failure import contain_cycle_failure
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kvcache import resolve_kv_policy
 from hipengine.tokenization.qwen35_paro import normalize_token_ids
@@ -2355,6 +2357,8 @@ class _ParoResidentLoopRow:
     mtp2_ar_step_output_tokens: int = 0
     mtp2_first_fallback_position: int | None = None
     mtp2_ar_step_reasons: dict[str, int] = field(default_factory=dict)
+    mtp2_recoverable_failures: int = 0
+    mtp2_failure_reasons: list[str] = field(default_factory=list)
     # Committed-cycle phase sums. Only the windows this route actually measures
     # are declared; the shared block reports the unmeasured ones as zero rather
     # than this row inventing them.
@@ -2404,6 +2408,8 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         self._recent_completed_routes: deque[dict[str, Any]] = deque(maxlen=1024)
         self._mtp2_adapter: Any | None = None
         self._mtp2_adapter_resolved = False
+        self._execution_speculative_plan: Any | None = None
+        self._execution_committed_request_ids: set[int] = set()
         self._closed = False
 
     @property
@@ -2575,6 +2581,25 @@ class Qwen35ParoResidentModelRunner(StagedAdapterDelegation):
         if recovered:
             reason = f"specdec2_mtp2_recovered:{type(error).__name__}:{error}"
             self._fallback_reasons[reason] += len(plan.request_ids)
+
+    def contain_execution_failure(
+        self, error: BaseException, *, phase: str, request_ids: Sequence[int], work_kind: str,
+    ) -> ExecutionFailure | None:
+        """Retire the request a failed drafting cycle lost; other failures stop the service."""
+
+        return contain_cycle_failure(
+            self, error, phase=str(phase), request_ids=request_ids, work_kind=work_kind
+        )
+
+    def _quiesce_after_execution_failure(self, request_ids: Sequence[int]) -> bool:
+        """Whether the device finished everything the failed cycle launched."""
+
+        del request_ids  # one session serves them all
+        try:
+            self._session.runtime.device_synchronize()
+        except Exception:
+            return False
+        return True
 
     def speculative_desired_candidate_count(self, request: GenerationRequest) -> int:
         """Return the candidate depth the shared planner should plan for.

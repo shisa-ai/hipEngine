@@ -25,11 +25,7 @@ from hipengine.generation.sampling import (
     logprobs_requested,
     speculative_sampling_mode,
 )
-from hipengine.generation.speculative_failure import (
-    assess_cycle_failure,
-    has_device_fault,
-    record_failure_reason,
-)
+from hipengine.generation.speculative_failure import CycleRecovery
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.speculative.frontier import (
@@ -210,11 +206,7 @@ def _malloc_all(sizes: Sequence[int], *, runtime: Any) -> list[DeviceBuffer]:
     return created
 
 
-# Refusals raised before the cycle touches device state.
-_MOE_REFUSALS = (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)
-
-
-class Qwen35GGUFMoEMTP2Adapter:
+class Qwen35GGUFMoEMTP2Adapter(CycleRecovery):
     """Real C1/K1-K2 complete cycles under Generation-2 request ownership.
 
     The retained native cycle is the strict provider+target transaction. The
@@ -1019,7 +1011,8 @@ class Qwen35GGUFMoEMTP2Adapter:
                 SpecPlanReason.NO_PROVIDER,
                 SpecPlanReason.POLICY_SELECTED_AR,
                 SpecPlanReason.TARGET_GRAPH_OUTPUT_ROOM_MISS,
-            }:
+                SpecPlanReason.CYCLE_FAILED,
+            } or rid in self._disabled_requests:
                 continue
             row = self.owner._row(rid)
             if row.lease is None or row.slot is None or not row.first_token_emitted:
@@ -1282,44 +1275,13 @@ class Qwen35GGUFMoEMTP2Adapter:
         }
 
     def rollback_cycle(self, plan: SpecRequestPlan, *args: Any) -> None:
-        del args
-        self._disabled_requests.update(int(value) for value in plan.speculative_request_ids)
+        """Nothing to undo: the draft cursor moves only when a cycle completes."""
 
-    def recover_cycle_failure(
-        self,
-        plan: SpecRequestPlan,
-        error: BaseException,
-    ) -> bool:
-        if not has_device_fault(error) and isinstance(error, _MOE_REFUSALS):
-            # A sampled request the cycle cannot serve, or a draft-KV write that
-            # would leave its allocation, fails loudly rather than silently
-            # continuing on the autoregressive path: containment retires exactly
-            # the affected rows.
-            return False
-        reason = f"{type(error).__name__}:{error}"
-        rows = tuple(self.owner._row(int(value)) for value in plan.speculative_request_ids)
-        refusal = assess_cycle_failure(self.owner, plan, error).fallback_refusal
-        if refusal is not None:
-            record_failure_reason(rows, refusal, reason)
-            return False
-        record_failure_reason(rows, "precommit_failure_ar_fallback", reason, recovered=True)
-        self._disabled_requests.update(int(row.request_id) for row in rows)
-        return True
+        del plan, args
 
-    def containment_evidence(
-        self,
-        plan: SpecRequestPlan,
-        error: BaseException,
-    ) -> tuple[str, tuple[int, ...]] | None:
-        """Retirable rows for a failed MoE cycle the adapter can scope.
-
-        A capability refusal is raised before the cycle touches device state, so
-        the plan's rows are canonical and may be retired.
-        """
-
-        if isinstance(error, _MOE_REFUSALS) and not has_device_fault(error):
-            return "none", tuple(int(value) for value in plan.speculative_request_ids)
-        return assess_cycle_failure(self.owner, plan, error).containment()
+    # A sampled request the cycle cannot serve, or a draft that would leave its
+    # K/V allocation. Both are raised before the cycle touches the device.
+    cycle_refusals = (MoeSampledRouteUnsupportedError, MoeDraftKVCapacityError)
 
     @staticmethod
     def _detach_sink(sink: _MoeTargetHiddenSink) -> None:

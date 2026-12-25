@@ -48,10 +48,11 @@ from hipengine.generation.registry import (
 from hipengine.generation.sampling import speculative_sampling_mode
 from hipengine.speculative.frontier import (
     CandidateGraph,
+    SpecPlanReason,
     SpeculativeCapability,
     TargetFrontier,
 )
-from hipengine.speculative.policy import SpecRequestPlan
+from hipengine.speculative.policy import SpecRequestPlan, plan_plain_decode
 from hipengine.speculative.provider import (
     SpeculativeRequestSemantics,
     resolve_staged_speculative_runner,
@@ -3237,12 +3238,31 @@ class ResidentEngineLoop:
             events = self._run_speculative_cycle(group)
             if events is not None:
                 return events
-            # The runner undid the cycle, so these rows decode as usual.
-        elif plan is not None:
+            # The runner undid the cycle, so these rows take one plain step.
+            group = self._after_undone_cycle(group)
+        if plan is not None:
             events = self._prepare_plain_decode(group)
             if events is not None:
                 return events
         return self._run_ar_decode(group.work)
+
+    def _after_undone_cycle(self, group: DecodeGroup) -> DecodeGroup:
+        """Plan the plain step that follows a failed cycle like any other one."""
+
+        plan = group.plan
+        return replace(group, plan=plan_plain_decode(
+            group.semantics,
+            resident_slots=plan.resident_slots,
+            desired_candidate_counts=plan.candidate_counts,
+            operation_id=plan.operation_id,
+            cycle_id=plan.cycle_id,
+            context_bucket_size=self.scheduler.context_bucket_size,
+            requested_candidate_counts=plan.requested_candidate_counts,
+            reasons=tuple(
+                SpecPlanReason.CYCLE_FAILED if count else reason
+                for count, reason in zip(plan.candidate_counts, plan.reasons, strict=True)
+            ),
+        ))
 
     def _publish_speculative_plan(self, plan: SpecRequestPlan) -> None:
         """Report the group each row runs in, and why it drafts or not."""
@@ -3436,6 +3456,10 @@ class ResidentEngineLoop:
         work, plan = group.work, group.plan
         start = time.perf_counter()
         try:
+            # First of all: a failure from here on belongs to this cycle.
+            begin = getattr(self.runner, "begin_speculative_cycle", None)
+            if callable(begin):
+                begin(plan)
             result = self._run_staged_speculative_cycle(plan, group.semantics, group.capability)
             if result is None:
                 execute = getattr(self.runner, "execute_speculative_cycle", None)
@@ -3448,7 +3472,13 @@ class ResidentEngineLoop:
                 "recover_speculative_cycle_failure",
                 None,
             )
-            if callable(recover) and bool(recover(plan, exc)):
+            try:
+                recovered = callable(recover) and bool(recover(plan, exc))
+            except BaseException as failure:
+                # A recovery that fails leaves nothing proven.
+                raise self._fatal_execution_failure(
+                    failure, phase="speculative_cycle", work=work) from exc
+            if recovered:
                 return None
             contained = self._contain_execution_failure(
                 exc,

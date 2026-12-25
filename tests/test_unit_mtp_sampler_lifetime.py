@@ -33,6 +33,7 @@ def test_sampled_plan_preserves_logits_even_when_graph_is_unavailable(adapter_bu
     state = SimpleNamespace(
         verifier=verifier,
         sampled_accept_plan=object(),
+        proposal_context=None,
         proposal_device=None,
         # The singleton target route commits or rolls back the proposal cycle's
         # state journal; an open one with no captures is the minimal owner.

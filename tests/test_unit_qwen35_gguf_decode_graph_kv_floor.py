@@ -508,3 +508,29 @@ def test_decode_graph_override_preserves_eager_and_automatic_scalar_routes(
         else:
             runner._close_c1_decode_graph(row)
             assert session.graphs[0].closed is True
+
+
+def test_a_drafting_cycle_ends_the_recorded_plain_step(monkeypatch) -> None:
+    """The graph reads its next token from memory that verification writes."""
+
+    monkeypatch.delenv("HIPENGINE_GGUF_DECODE_GRAPH", raising=False)
+    session = _FakeDecodeSession(4)
+    slot = SimpleNamespace(
+        session=session, prev_token=13, seq_position=100,
+        generated_ids=[11] * 5, c1_decode_graph=None,
+    )
+    row = SimpleNamespace(slot=slot, lease=None, request=SimpleNamespace(max_tokens=64))
+    runner = object.__new__(gguf_generation.Qwen35GGUFResidentModelRunner)
+    runner._rows, runner._execution_committed_request_ids = {1: row}, set()
+
+    runner._step_native_c1_graph(row)
+    runner.begin_speculative_cycle(SimpleNamespace(speculative_request_ids=()))
+    runner._step_native_c1_graph(row)
+    assert len(session.captures) == 1, "plain steps share one graph"
+
+    runner.begin_speculative_cycle(SimpleNamespace(speculative_request_ids=(1,)))
+    assert session.graphs[0].closed is True
+    slot.prev_token, slot.seq_position = 17, 104
+    runner._step_native_c1_graph(row)
+    assert [c["input_token_id"] for c in session.captures] == [13, 17]
+    assert session.captures[1]["position"] == 104

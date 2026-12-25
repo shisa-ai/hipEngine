@@ -288,6 +288,10 @@ class _Owner:
         self._session = session if session is not None else _Session()
         self.recorded_tokens: list[int] = []
         self.released_captures: list[object] = []
+        self.committed: set[int] = set()
+
+    def note_execution_commit(self, request_id: int) -> None:
+        self.committed.add(request_id)
 
     def _record_step(self, selected, step) -> None:
         self.recorded_tokens.append(int(step.token_id))

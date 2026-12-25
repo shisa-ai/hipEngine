@@ -30,6 +30,7 @@ import hipengine.generation.qwen35_gguf_mtp2 as _qwen35_gguf_mtp2_module
 from hipengine.generation.speculative_failure import (
     SharedPrefixReplayUnavailable,
     TargetReplayOwnershipError,
+    contain_cycle_failure,
     has_device_fault,
 )
 from hipengine.core.dtype import DType
@@ -9980,8 +9981,17 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         with hip_target_arch_environment(self.generator.target_arch):
             yield
 
-    def _begin_staged_adapter_cycle(self, plan) -> None:
-        self._begin_speculative_cycle(plan)
+    def begin_speculative_cycle(self, plan) -> None:
+        """Also end the recorded plain step of every request that drafts.
+
+        That graph takes its next token from memory that verification writes, and
+        expects the request where the last plain step left it. Undoing the cycle
+        restores the position but not the token.
+        """
+
+        super().begin_speculative_cycle(plan)
+        for request_id in plan.speculative_request_ids:
+            self._close_c1_decode_graph(self._row(request_id))
 
     def speculative_graph_available(self, work) -> bool:
         del work
@@ -10006,7 +10016,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         return None if adapter is None else int(adapter.physical_request_bound)
 
     def execute_speculative_cycle(self, plan, *, commit: bool):
-        self._begin_speculative_cycle(plan)
         adapter = self._resolved_mtp2_adapter()
         execute = None if adapter is None else getattr(adapter, "execute_cycle", None)
         if not callable(execute):
@@ -10565,7 +10574,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if not rows or has_device_fault(error):
             return None
         if str(phase) not in {"prefill", "decode"}:
-            return self._contain_speculative_execution_failure(
+            return contain_cycle_failure(
+                self,
                 error,
                 phase=phase,
                 request_ids=rows,
@@ -10622,49 +10632,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             ),
         )
 
-    def _contain_speculative_execution_failure(
-        self,
-        error: BaseException,
-        *,
-        phase: str,
-        request_ids: tuple[int, ...],
-        work_kind: str,
-    ) -> ExecutionFailure | None:
-        """Claim a failed speculative cycle the resolved adapter can scope."""
-
-        if str(phase) not in {"speculative_prepare", "speculative_cycle"}:
-            return None
-        plan = self._execution_speculative_plan
-        if plan is None:
-            return None
-        adapter = self._resolved_mtp2_adapter()
-        evidence = (
-            None if adapter is None else getattr(adapter, "containment_evidence", None)
-        )
-        if not callable(evidence):
-            return None
-        verdict = evidence(plan, error)
-        if verdict is None:
-            return None
-        mutation, affected = verdict
-        affected = tuple(int(request_id) for request_id in affected)
-        if not affected:
-            return None
-        if any(request_id not in request_ids for request_id in affected):
-            # A scope outside the failed work item is a runner bug, not a
-            # containment: refuse it here so the loop never has to reject it.
-            return None
-        if not self._quiesce_after_execution_failure(affected):
-            return None
-        return ExecutionFailure(
-            request_ids=affected,
-            phase=str(phase),
-            work_kind=str(work_kind),
-            mutation=str(mutation),
-            reason=f"{type(error).__name__}: {error}",
-            error=error,
-        )
-
     def _begin_execution_step(self) -> None:
         """Reset the per-step containment accounting."""
 
@@ -10674,12 +10641,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._execution_committed_request_ids.clear()
         self._execution_completed_prefill_request_ids = set()
         self._execution_device_phase_empty = False
-
-    def _begin_speculative_cycle(self, plan) -> None:
-        """Enter a speculative cycle: remember its plan and clear its commits."""
-
-        self._execution_speculative_plan = plan
-        self._execution_committed_request_ids.clear()
 
     def _execution_stepped(self) -> set[int]:
         """Return the stepped-row set, materializing it for lightweight runners."""
@@ -10699,23 +10660,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._execution_stepped().update(
             int(request_id) for request_id in request_ids
         )
-
-    def note_execution_commit(self, request_id: int) -> None:
-        """Record one canonical commit made inside the current cycle.
-
-        A resolved adapter calls this when it publishes a cycle's committed
-        tokens for a row.  Containment reads the set to distinguish a
-        ``committed`` failure, where the row's device state is ahead of the
-        outer scheduler and cannot fall back to autoregressive decoding, from a
-        ``partial`` one where no commit was claimed.
-        """
-
-        self._execution_committed_request_ids.add(int(request_id))
-
-    def execution_committed_request_ids(self) -> frozenset[int]:
-        """Rows whose canonical commit this runner recorded in the current step."""
-
-        return frozenset(self._execution_committed_request_ids)
 
     def _quiesce_after_execution_failure(self, request_ids: tuple[int, ...]) -> bool:
         """Establish device completion after a failed step, or report that it failed."""

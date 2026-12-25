@@ -231,6 +231,7 @@ class SpecPlanReason(StrEnum):
     TARGET_PHYSICAL_BUCKET_MISS = "target_physical_bucket_miss"
     CIRCUIT_BREAKER_OPEN = "circuit_breaker_open"
     PROVIDER_CATCHUP_UNAVAILABLE = "provider_catchup_unavailable"
+    CYCLE_FAILED = "cycle_failed"
 
 
 @dataclass(frozen=True, slots=True)

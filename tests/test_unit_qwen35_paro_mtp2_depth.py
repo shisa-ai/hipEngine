@@ -30,6 +30,7 @@ from hipengine.speculative import (
     plan_speculative_requests,
 )
 from hipengine.speculative.frontier import SpecTransactionMode, TargetFrontier
+from hipengine.speculative.transaction import SpecCycleResult
 
 REQUEST_ID = 7
 
@@ -235,6 +236,8 @@ def _row(*, max_tokens: int = 8, prompt_ids: tuple[int, ...] = (10, 11)) -> Simp
         request=SimpleNamespace(max_tokens=int(max_tokens)),
         generated_steps=[],
         mtp2_cycles=0,
+        mtp2_recoverable_failures=0,
+        mtp2_failure_reasons=[],
         mtp2_candidate_counts=[],
         mtp2_accepted_counts=[],
         mtp2_execution_routes=[],
@@ -254,6 +257,7 @@ def _owner(*, session=None, row=None, steps=None, profile: str = "production"):
     session = _Session() if session is None else session
     row = _row() if row is None else row
     steps = [] if steps is None else steps
+    committed: set[int] = set()
     return SimpleNamespace(
         generator=SimpleNamespace(
             backend="hip_gfx1100",
@@ -264,6 +268,9 @@ def _owner(*, session=None, row=None, steps=None, profile: str = "production"):
         _session=session,
         _record_step=lambda selected, step: steps.append((selected, step)),
         _release_mtp2_prompt_capture=lambda selected: None,
+        _quiesce_after_execution_failure=lambda request_ids: True,
+        note_execution_commit=committed.add,
+        execution_committed_request_ids=lambda: frozenset(committed),
     )
 
 
@@ -832,6 +839,9 @@ def test_restored_cycle_may_continue_autoregressively() -> None:
 
     assert adapter.recover_cycle_failure(plan, error) is True
     assert REQUEST_ID in adapter._disabled_requests
+    row = adapter.owner._row(REQUEST_ID)
+    assert row.mtp2_recoverable_failures == 1
+    assert row.mtp2_failure_reasons == ["precommit_failure_ar_fallback", "RuntimeError:cycle failed"]
 
 
 def test_cycle_that_could_not_be_restored_may_not_continue() -> None:
@@ -853,7 +863,12 @@ def test_device_fault_may_not_continue() -> None:
     assert adapter.recover_cycle_failure(plan, HipError(1, "device lost")) is False
 
 
-def test_failure_after_tokens_were_recorded_may_not_continue() -> None:
+@pytest.mark.parametrize("point,recorded", [
+    ("while recording the tokens", 1),
+    ("while building the result", 3),
+    ("after the result was returned", 3),
+])
+def test_failure_after_tokens_were_recorded_may_not_continue(monkeypatch, point, recorded) -> None:
     """Falling back would drop the recorded tokens from the client's stream."""
 
     steps: list = []
@@ -865,13 +880,19 @@ def test_failure_after_tokens_were_recorded_may_not_continue() -> None:
     plan = _plan(adapter, desired=3)
     record = owner._record_step
 
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(point)
+
     def fail_on_second(row, step):
         if steps:
-            raise RuntimeError("detokenizer failed")
+            fail()
         record(row, step)
 
-    owner._record_step = fail_on_second
-    with pytest.raises(RuntimeError, match="detokenizer failed") as failure:
+    if point == "while recording the tokens":
+        owner._record_step = fail_on_second
+    elif point == "while building the result":
+        monkeypatch.setattr(SpecCycleResult, "committed", fail)
+    with pytest.raises(RuntimeError, match=point) as failure:
         graph = adapter.propose_batch(plan, (_semantics(),))
         adapter.reserve_claims(_complete_claims(3))
         adapter.prepare_requests(plan, (_semantics(),))
@@ -882,10 +903,15 @@ def test_failure_after_tokens_were_recorded_may_not_continue() -> None:
             commit=True,
             cancelled_request_ids=lambda: (),
         )
+        fail()  # the engine rejects the claims, or cannot release them
     adapter.rollback_cycle(plan, None, failure.value)
 
-    assert len(steps) == 1
+    assert len(steps) == recorded
     assert adapter.recover_cycle_failure(plan, failure.value) is False
+    # The request ends; the service does not.
+    assert adapter.containment_evidence(plan, failure.value) == ("committed", (REQUEST_ID,))
+    # The reservation nobody released is free, so the next request can draft.
+    assert adapter._active_claims is None
 
 
 def test_cancel_after_verify_restores_both_owners_and_publishes_nothing() -> None:

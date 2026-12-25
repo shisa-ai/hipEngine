@@ -4,7 +4,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found), and both are done; G is next. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found), and both are done. G's [recovery rule](#what-g-changed) is in, with [three corrections](#what-the-review-of-g-found) from its review; its question about seeds is open. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
@@ -12,7 +12,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | --- | --- | --- | --- |
 | **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
 | **F. Decode grouping** | [Complete](#what-f-changed) | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
-| **G. Speculative recovery** | Now possible: H is done | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
+| **G. Speculative recovery** | [Recovery is done](#what-g-changed); the seed question is open | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | [Complete](#what-h-changed) | A list of what outlives the step that wrote it, and who may overwrite it | A new execution path cannot forget to collect deferred writes, or overwrite state another cycle still reads |
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | [Complete](#what-j-found) | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
@@ -191,6 +191,58 @@ Steps: write a table test over failure point × adapter; move the decision, the 
 | The same seed on another route repeats the text | Not promised by [SAMPLING.md](../../reference/SAMPLING.md). MTP agrees with plain decoding; DFlash2 does not, because plain decoding draws on the GPU and DFlash2 on the host |
 
 DFlash2 takes requests automatically when it is idle, so server load can change a seeded answer. The reviewer prefers one rule for the random draw at each position, shared by every route the server may swap between. Turning off speculation for seeded requests, or forcing them to sample on the host, would give up speed instead. First list which routes the server swaps and which generator and draw order each uses.
+
+#### What G changed
+
+`CycleRecovery` in `speculative_failure.py` now decides for all three MTP adapters what each request does after a failed cycle: draft again after one plain step, go on without drafting, end, or stop the service. The adapters supply facts and undo their own cycle. The rule is in [EXECUTION-OWNERSHIP.md](../../reference/EXECUTION-OWNERSHIP.md).
+
+A request used to lose drafting for good after one recovered failure. It now takes one plain step, reported as `cycle_failed`, and drafts again. A second failure ends drafting for that request. PARO still stops at the first, because its drafts cannot follow a plain step.
+
+Drafting again needed one more undo. Verification writes over the hidden row the next draft starts from, even when nothing is committed. The shared adapter now puts that row back.
+
+It also needed a plain step to be safe between two cycles. A lone request on Qwen3.6-35B-A3B records its plain step as a graph. The graph takes its next token from memory that verification writes, and expects the position where the last plain step ended. An undone cycle between two plain steps gave a wrong token, and a committed one gave HTTP 500. The GGUF runner now closes that graph when the request drafts. `main` answers HTTP 500 too if its planner is made to take plain steps between drafts; by itself it was not seen to.
+
+The mixture-of-experts adapter reports no unfinished undo because it cannot leave one: its draft cursor moves only when a cycle completes.
+
+Checked on gfx1151, through the server, with failures raised at nine points of a cycle, from finding its frontier to releasing its claims:
+
+| Check | Result |
+| --- | --- |
+| Qwen3.8-27B, one 48-token request, one failure before or after drafting | 14 cycles in 3.5 s. Before: 2 cycles in 5.1 s. Without a failure: 3.4 s |
+| Qwen3.6-35B-A3B, one failure | 16–18 cycles; 16–19 without a failure |
+| Second failure in one request | Drafting ends, the request finishes, and the next request drafts |
+| Without failures, against its parent `11576ee7d` | Same speed: 3.35 s and 3.40 s for that request; `test_live_gguf_draft_prefix_reuse.py` takes 92 s and 93 s on the 27B, 59 s on both for the mixture of experts |
+| State before the failed cycle against state after the undo | 50 comparisons over both models, alone and in groups: K/V, recurrent and convolution state, position and tokens have no different byte. Disabling the undo makes the comparison fail |
+
+A failed cycle gives the same text as a planned plain step in the same place. This was compared in the `strict` profile on Qwen3.6-35B-A3B, with one slot and with four. On this model the greedy text itself depends on which steps draft and on who shares a step. `main` does the same without any failure, also in `strict`: one slot gives other tokens with drafts than without from token 45 on, and one of three prompts has two texts in a group of three.
+
+Working on it found two defects, fixed on their own:
+
+| Defect | Commit | Where it showed |
+| --- | --- | --- |
+| A sampled request that drafts failed with HTTP 500 on a mixture-of-experts server with one slot | `3594a6ebc` | Since `42c4cc4fc`; not in v0.12.0 |
+| A seeded request drew other random numbers when it ran in a later row of a batch | `11576ee7d` | Every GGUF model that samples on the GPU |
+
+Not checked: gfx1100, a real device fault, and PARO on hardware, because its weights are not on this host. PARO is covered by unit tests.
+
+#### What the review of G found
+
+Two passes, all in the first commit of G.
+
+| Finding | Correction |
+| --- | --- |
+| PARO forgot that it had committed just before it built the result. A failure there sent the request back to plain decoding, and the client lost the tokens in between | The runner records the commit and the next cycle clears it, so the record lasts until the engine has the result. PARO now uses the same record as GGUF |
+| The limit of one retry was applied while undoing a cycle. A cycle that failed before it held its claims was never undone, so it could fail once per token forever | The recovery decision applies the limit, and it runs after every failure |
+| Each adapter still held part of the decision | `CycleRecovery` holds all of it. The adapters keep facts, undo, rebuild and release |
+| A reservation whose release failed stayed held. The planner then refused drafting to every later request, and nothing reported a failure. `main` had this before G: after one failed release, seven more requests to a live server ran 0 cycles each and reported no failure | The recovery frees it if the failed cycle owns it and the device is quiet. Otherwise the service stops |
+| A cycle that failed very early was judged by the commits of the cycle before, so a request that had just published tokens was ended. `main` had this before G | The engine announces each cycle to the runner before anything else in it |
+| A broken page lease found while releasing drafts was noted and ignored | It stops the service, like one found anywhere else |
+
+Fixing them turned up one more: PARO stopped the whole service when only one request was lost. Its runner now ends that request, as the GGUF runner does.
+
+`test_unit_cycle_failure_engine.py` fails a cycle at ten points through the engine loop, from finding its owner to releasing its claims. It compares every token the client gets, and checks that the requests after it draft again.
+
+For the host-scaling review: the recovery now computes one answer for the whole group instead of one per request.
 
 ### H. Two operations on the packed slots
 

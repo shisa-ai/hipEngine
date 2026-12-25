@@ -10,7 +10,7 @@ from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.memory import DeviceBuffer, free, malloc
 from hipengine.core.tensor import Tensor
-from hipengine.generation.speculative_failure import CycleFailure, has_device_fault
+from hipengine.generation.speculative_failure import CycleRecovery
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen35_paro_runner import (
     Qwen35ParoAutoregressiveStepResult,
@@ -104,8 +104,6 @@ class _ParoMTP2RequestState:
     # ``draft_snapshots[k]`` is the state after consuming a prefix of ``k``
     # candidates, so accepting ``k`` restores ``draft_snapshots[k]``.
     draft_snapshots: tuple[NativeMtpStateSnapshot, ...] = ()
-    # The cycle's undo is gone and its tokens are being recorded.
-    publishing: bool = False
     last_proposal_seconds: float = 0.0
     prompt_prime_seconds: float = 0.0
 
@@ -447,7 +445,7 @@ class _ParoPromptPrimeSink:
         self.adapter.owner._row(self.request_id).mtp2_prompt_prime_ms += seconds * 1000.0
 
 
-class Qwen35ParoMTP2Adapter:
+class Qwen35ParoMTP2Adapter(CycleRecovery):
     """One bounded provider+target cycle on the packed PARO route.
 
     The adapter plans between one and ``candidate_budget`` candidates per cycle.
@@ -1132,7 +1130,9 @@ class Qwen35ParoMTP2Adapter:
             state.journal.commit()
             state.journal = None
         state.checkpoint = None
-        state.publishing = True
+        # From here the row is ahead of the scheduler until the engine has the
+        # result. A failure in between must not send it back to plain decoding.
+        self.owner.note_execution_commit(rid)
         output_ids = (
             *tuple(int(token) for token in verify.accepted_tokens),
             bonus,
@@ -1199,7 +1199,6 @@ class Qwen35ParoMTP2Adapter:
             target_committed=True,
             provider_committed=True,
         )
-        state.publishing = False
         return SpecCycleResult.committed(committed, accept, telemetry=telemetry)
 
     def note_speculative_ar_commit(
@@ -1247,26 +1246,25 @@ class Qwen35ParoMTP2Adapter:
         if state is not None and session is not None:
             self._restore_target_and_provider(state, session)
 
-    def recover_cycle_failure(self, plan: SpecRequestPlan, error: BaseException) -> bool:
-        """Continue autoregressively only from restored, unpublished state."""
+    # CycleRecovery's facts and mechanics.
+    drafts_follow_plain_steps = False
 
-        planned = tuple(int(value) for value in plan.request_ids)
-        states = {rid: self._states[rid] for rid in planned if rid in self._states}
-        failure = CycleFailure(
-            planned=planned,
-            device_fault=has_device_fault(error),
-            physical=None,
-            committed=tuple(rid for rid, state in states.items() if state.publishing),
-            pending_undo=tuple(
-                rid for rid, state in states.items() if state.journal is not None
-            ),
+    def pending_undo(self, plan: SpecRequestPlan) -> tuple[int, ...]:
+        """The journal holds the undo of the target and of the drafts."""
+
+        return tuple(
+            rid for rid in map(int, plan.speculative_request_ids)
+            if (state := self._states.get(rid)) is not None and state.journal is not None
         )
-        if failure.fallback_refusal is not None:
-            # The state stays registered: it may hold the only undo.
-            return False
-        for rid in planned:
-            self._drop_request(rid, disable=True)
-        return True
+
+    def advanced_targets(self, plan: SpecRequestPlan, error: BaseException) -> tuple[int, ...]:
+        """None beyond ``pending_undo``: the target moves only under the journal."""
+
+        del plan, error
+        return ()
+
+    def drop_drafts(self, request_id: int) -> None:
+        self._drop_request(request_id, disable=True)
 
     def close_requests(self, request_ids: Sequence[int]) -> None:
         for request_id in request_ids:

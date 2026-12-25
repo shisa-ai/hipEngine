@@ -98,15 +98,19 @@ the service-level unhealthy report) plus the adapter verdicts in
 [`tests/test_unit_qwen35_gguf_mtp2_seam.py`](../../tests/test_unit_qwen35_gguf_mtp2_seam.py)
 and the shared decision table in
 [`tests/test_unit_speculative_failure.py`](../../tests/test_unit_speculative_failure.py).
+[`tests/test_unit_cycle_failure_engine.py`](../../tests/test_unit_cycle_failure_engine.py)
+fails a cycle at ten points through the engine loop, checks the tokens the client
+gets, and checks that later requests still draft.
 
 This is fault-class and ownership coverage, not an allowlist of every exception
 message or workload permitted to run. Add a reproducer when a new failure is
 observed and repair or scope that failure.
 
 **Implemented scope:** the resident GGUF runner's `contain_execution_failure`
-claims `none` and `partial` for prefill and decode, and `partial` or
+claims `none` and `partial` for prefill and decode, and `none`, `partial` or
 `committed` for a failed speculative cycle, always after synchronizing the
-affected runtimes.
+affected runtimes. The resident PARO runner claims failed speculative cycles
+only; its other failures stop the service.
 
 - `none` covers a step that never advanced a row's device state: it raised
   before any device call, or its decode phase completed with no packed work
@@ -143,6 +147,36 @@ every HIP error is unrecoverable. `unknown` is never a successful containment
 claim: a refused failure is reported as a fatal `GenerationExecutionFailed`
 whose `state_mutation` is `unknown`, so `health()` and a later refused
 submission name the phase, the affected rows and the deepest cause.
+
+`CycleRecovery` in `hipengine/generation/speculative_failure.py` decides what each
+request does after a failed cycle, for every MTP adapter and for both resident
+runners:
+
+| Next step | When |
+| --- | --- |
+| One plain step, reported as `cycle_failed`, then drafts again | The state is proven and this is the request's first recovered failure |
+| Plain decoding from here on | The state is proven, but this is the second recovered failure, the target was rebuilt, or the adapter's drafts cannot follow a plain step (PARO) |
+| The request ends | It has committed tokens the scheduler does not have, its target may have advanced, its undo did not complete, or the adapter refused the request before touching the device |
+| The service stops | A device fault, a broken page lease, a reservation that cannot be freed, a group commit that nobody can scope, or a recovery that itself fails |
+
+- Each request gets its own answer. A lost request does not end its peers, and a
+  request that ran out of retries does not end theirs either.
+- An adapter supplies facts and mechanics: which undo is outstanding, which target
+  may have advanced, how to undo the cycle, rebuild the target and release drafts.
+  It holds no policy. Its `rollback_cycle` only undoes.
+- The engine asks after every failure, also one raised before there is anything to
+  undo. A limit that must hold for every failure therefore belongs in
+  `CycleRecovery`, not in `rollback_cycle`.
+- The runner records which requests the current cycle committed, and the next cycle
+  clears that record. It must outlive the adapter's call: until the engine has
+  accepted the result and released the claims, those tokens exist only in the runner.
+- The engine announces a cycle to the runner (`begin_speculative_cycle`) before
+  anything else in it. A failure at any later point must not be judged by the record
+  of the cycle before.
+- One cycle at a time holds the adapter's reservation, and the planner drafts for
+  nobody while it is held. If its release fails, the recovery frees it, but only if
+  the failed cycle owns it and the device is quiet. Otherwise the service stops:
+  serving on would end drafting for every later request without reporting a failure.
 
 ## Per-request eligibility under group execution
 

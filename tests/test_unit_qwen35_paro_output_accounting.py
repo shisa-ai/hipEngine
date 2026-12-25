@@ -153,6 +153,7 @@ def _row(*, generated=1) -> _ParoResidentLoopRow:
 
 def _runner(row, session, adapter) -> Qwen35ParoResidentModelRunner:
     runner = object.__new__(Qwen35ParoResidentModelRunner)
+    runner._execution_committed_request_ids = set()
     runner.generator = SimpleNamespace(
         backend="hip_gfx1100",
         execution_profile="production",
