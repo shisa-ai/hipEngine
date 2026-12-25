@@ -17,7 +17,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | [Complete](#what-j-found) | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
 | **[K. Repeated host work](HOST-SCALING.md)** | After all currently scheduled work and reviews | Re-review then-current main for avoidable linear and superlinear work, including new regressions | Recheck old examples, rank current costs and verify retained changes end to end |
-| **[L. Prompt reuse](PREFIX-OWNERSHIP.md)** | In progress: P1 and Qwen's [retention](PREFIX-OWNERSHIP.md#retention-follows-memory) are done | Trace how each family reuses prompts today | An ordinary paged-attention model reuses prompts with no prefix code of its own |
+| **[L. Prompt reuse](PREFIX-OWNERSHIP.md)** | In progress: P1, the [inventory](PREFIX-OWNERSHIP.md#what-exists) and Qwen's [retention](PREFIX-OWNERSHIP.md#retention-follows-memory) are done | Trace how each family reuses prompts today | An ordinary paged-attention model reuses prompts with no prefix code of its own |
 
 I is an investigation, not a planned rewrite. Do not run G and H at once.
 

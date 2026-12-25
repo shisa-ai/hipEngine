@@ -15,7 +15,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | Stage | Work | Stop when |
 | --- | --- | --- |
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
-| **P2. Inventory** | Trace every implementation over the models and routes. The [table below](#what-exists) is the start | Each difference has a reason in the architecture or is a candidate for extraction |
+| **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3 | How many prompts stay depends on memory and reuse, not on request slots |
 | **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting | Generators no longer implement common policy |
 | **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract | The existing strategies work without their own coordination |
@@ -74,7 +74,7 @@ Measured on gfx1151 (`zbook`), default server with four slots, eight agents in t
 | Time | 35.9 s | 12.7 s |
 | Mean time to first token | 3.5 s | 0.6 s |
 
-All texts of these agents were the same before and after. A cold prompt takes the same time on scattered pages as on one run (1.8 s and 5.0 s for two lengths on Qwen3.6-35B-A3B), with the same tokens. INT8 storage gives the same tokens too, but has to use a slower route there.
+All texts of these agents were the same before and after. A cold prompt takes the same time on scattered pages as on one run (for two lengths, 1.8 s and 5.0 s on Qwen3.6-35B-A3B, and 6.3 s and 10.7 s on Qwen3.8-27B), with the same tokens. INT8 storage gives the same tokens too, but has to use a slower route there.
 
 Twelve agents at once on Qwen3.6-35B-A3B, three turns, 37 requests:
 
@@ -96,21 +96,56 @@ Read from the code on 26 December 2026.
 | Family | State | Store | Checkpoints | Limit |
 | --- | --- | --- | --- | --- |
 | Qwen GGUF, paged | Shared pages and a recurrent snapshot | `RadixCache` | 256-token pages | A quarter of the free memory, from 1 to 32 GiB |
-| Qwen GGUF, MTP | Drafter checkpoint | `PrefixCheckpointStore` | With the target | By count |
-| Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | End of the prompt and of the reply | Four copies, one session |
-| Qwen GGUF, DMS | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
-| Qwen 4 | Shared row segments and a private recurrent copy, with host parking | `Qwen4ExpPrefixCache` | Own rules. Segments are shared by origin, not by content | Bytes and entries |
+| Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
+| Qwen GGUF, DFlash2 | Copies of the recurrent state and the drafter's window; the K/V stays in the session | `DFlash2PrefixCache` | Where two prompts parted, and 32 tokens before the end | Four copies, one session |
+| Qwen GGUF, DMS from a metadata path | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
+| Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
+| Qwen 4 | Shared row segments and a private recurrent copy, with host parking | `Qwen4ExpPrefixCache` | First block, even spacing, where two prompts parted, end | Half of the free memory, at most 32 GiB, and 64 entries |
 | Hy4 | Copied blocks | `PrefixStore` | 512 tokens | One full context |
-| Muse Glimmer | Live session and copied blocks | `PrefixStore`, a second one for DFlash | 1,024 tokens | A quarter of the free memory, with a cap |
-| NemoChonk | Recurrent copy and shared pages, target and MTP | `PrefixStore` | 512 tokens | Bytes, and pages on demand |
-| Gemma 4, Inkling 2, dense Llama, PARO | None | | | |
+| Muse Glimmer | Live session and copied blocks | `PrefixStore`, a second one for DFlash | 1,024 tokens | A quarter of the free memory, at most 8 GiB; 1 GiB for DFlash |
+| NemoChonk | Recurrent copy and shared pages, target and MTP | `PrefixStore` | The last two multiples of 512 tokens | 1 GiB, and pages on demand |
+| Laguna | Live session of the last conversation | None | End of the reply | One conversation, 15 minutes |
+| Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
-## Open points for P2
+`BackendRadixCache` in `kvcache/backend_prefix.py` already has scopes, leases, limits per tenant and a ledger. Only `DenseKVCacheBackend` uses it, and no generator uses that. P3 either builds on it or removes it. A third coordinator beside these two would be a mistake.
 
-- **A cached prompt can round differently.** NemoChonk stops at 512-token positions to save. A short last step then uses other arithmetic than a long one. On Nano, 6 of 23 texts differed with the cache on; the largest logit difference was 4.1 and the KL divergence between 2e-10 and 4e-4. Restored state is not the cause: eight of eight prompts gave the same bits as a cold prompt computed in the same steps. Which of the two is closer to a reference has not been measured. The coordinator should know which positions and step sizes a profile allows.
-- **Session keys.** NemoChonk's direct route reuses text only with a `resident_session_key`, for reading and for saving. The server's route matches by content. A key may be a hint; it should not be a condition.
-- **Image tags.** Muse Glimmer's target store has them in its names and its DFlash store does not. No image request reaches that drafter today. Target, drafter and helper state should share one identity.
-- **Configuration.** Every family resolves the mode itself. Turning the cache off should cover the target, the drafter, the live session and pending work in one place.
+### Differences with a reason in the architecture
+
+| Difference | Reason |
+| --- | --- |
+| Pages, copied blocks, recurrent copies, a live session | What the kernels read. This is the storage strategy of P4 |
+| Hy4 and Muse Glimmer resume at any stored block; Qwen, Qwen 4, NemoChonk and DMS only at a checkpoint | A recurrent state describes one position and cannot go back |
+| Block size of 256, 512 or 1,024 tokens | Page size, or the prefill step whose rows one copy holds |
+| A drafter needs state of its own | It reads its own K/V, window or features of the target. P5 |
+
+### Candidates for extraction
+
+| Decision | Today | Goes to |
+| --- | --- | --- |
+| Is the cache on? | Eight owners read the mode. Qwen 4 refuses a change while requests run, others wait for a lock, and Laguna never reads it: `--prefix-cache off` does not stop its reuse | P3 |
+| Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
+| What names a prefix? | Token ids in Qwen, Qwen 4, DMS, MTP and Laguna. Token ids and image tags in the shared store. Muse Glimmer's drafter leaves the tags out. No image request reaches a store without tags today: Qwen 4 answers them on a route of its own | P3 |
+| Who may reuse? | Content decides, except in Laguna and for text on NemoChonk's direct route, which need a `resident_session_key`. A key may be a hint; it should not be a condition | P3 |
+| Where to save? | Each store has its own rule. The common part is: the end of the prompt, a little before it, and where two prompts parted | P3, with the positions a family allows as input |
+| What to drop first? | Least recently used in Hy4, Muse Glimmer, NemoChonk, DMS and DFlash2. Qwen keeps every conversation's latest turn, Qwen 4 protects what was reused | P3, from `eviction_order` |
+| How much to keep? | A quarter or half of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
+| What happens when memory runs out? | Qwen's pool asks for pages. NemoChonk drops entries for pages. Hy4 drops everything when a session does not fit. Muse Glimmer and Qwen 4 are not asked | P3 |
+| The same prompt again | Qwen 4 and DMS answer from stored logits. The others compute the last tokens again | P3 |
+| Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
+| A failed restore | Qwen 4 turns every error into a cold prompt, also a device fault. The others raise it | A fix of its own |
+| What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
+
+## A cached prompt can round differently
+
+That costs no quality. NemoChonk stops at 512-token positions to save, so a cached prompt and one without the cache can run in different steps. Measured on Nano, gfx1151 (`zbook`), on prompts of real text and the known text after them:
+
+| Comparison | 16 prompts of 931 to 4,342 tokens | 24 prompts whose last step has 1 to 64 tokens |
+| --- | --- | --- |
+| Restored against cold, same steps | Same bits, 16 of 16 | Same bits, 24 of 24 |
+| Loss with the checkpoint steps, less loss with the original steps | -0.0016 [-0.0066, +0.0019] | -0.0038 [-0.0076, -0.0003] |
+| KL divergence to exact arithmetic, checkpoint and original steps | 1.96e-3 and 2.00e-3 | Not run |
+
+The limit for the loss is +0.005. So the restore is correct, and the checkpoint steps are not worse than the original ones. They stay, and on this evidence the coordinator needs no list of allowed step sizes. NemoChonk Flash 422B was not measured. `scripts/nemochonk_quality_gate.py` still reads prompts in fixed 512-token steps, which is neither schedule of the server.
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 
