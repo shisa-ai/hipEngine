@@ -46,6 +46,126 @@ def _string_rule(schema):
     return "/(.|\\n)"+extent+"/"
 
 
+def _any_order(name, end, items, required, extra=None):
+    """``(reference, rule)`` for ``end`` after each of ``items`` at most once, in any order.
+
+    The first ``required`` items must be present; ``extra`` may repeat anywhere. Models do not keep to
+    the declared order, and forbidding a late argument does not make them reorder: they continue the
+    argument's name, or drop it. The rule's parameter has one bit per item used. It has 64 bits, so
+    items beyond that may repeat.
+    """
+
+    if not items and extra is None:
+        return name, f"{name}: {end}"
+    present = f" %if is_ones([0:{min(required, 64)}])" if required else ""
+    options = [end + present]
+    for bit, item in enumerate(items):
+        options.append(f"{item} {name}::set_bit({bit}) %if bit_clear({bit})" if bit < 64 else f"{item} {name}::_")
+    if extra is not None:
+        options.append(f"{extra} {name}::_")
+    return f"{name}::0x0", f"{name}::_: " + "\n  | ".join(options)
+
+
+_JSON_ANNOTATIONS = frozenset(("title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly",
+                               "$comment", "$schema", "$id", "$defs", "definitions"))
+_JSON_SPACE = "[ \\t\\r\\n]*"
+
+
+def _json_member(lead, names):
+    """Regex body for ``lead``, one of the JSON-encoded ``names`` and the colon, with optional whitespace."""
+
+    names = "|".join(re.sub(r"[\\.^$|?*+()\[\]{}/]", r"\\\g<0>", json.dumps(n, ensure_ascii=False)) for n in names)
+    return f"{_JSON_SPACE}{lead}({names}){_JSON_SPACE}:{_JSON_SPACE}"
+
+
+def _json_rules(schema, root, prefix):
+    """``(expression, rules)`` for JSON matching ``schema``, with object members in any order.
+
+    ``%json`` admits members in declared order only. Objects are therefore written out here, along with
+    the arrays, unions and references that lead to them. ``%json`` still checks every other value, and
+    an object that uses keywords beyond its members. An object admits undeclared members only if its
+    schema asks for them with ``additionalProperties``.
+    """
+
+    rules, references = [], {}
+    definitions = {key: root[key] for key in ("$defs", "definitions") if key in root}
+
+    def plain(schema):
+        text = json.dumps(schema, ensure_ascii=False)
+        if "$ref" in text and isinstance(schema, dict):
+            text = json.dumps({**definitions, **schema}, ensure_ascii=False)
+        return "%json " + text
+
+    def new_rule():
+        rules.append("")
+        return len(rules) - 1, f"{prefix}_{len(rules) - 1}"
+
+    def members(schema):
+        properties, extra = schema["properties"], schema.get("additionalProperties", False)
+        names = sorted(properties, key=lambda name: name not in schema.get("required", ()))  # required ones first
+        required = len(set(schema.get("required", ())))
+        values = [value(properties[name]) for name in names]
+        slot, name = new_rule()
+        close = f"/{_JSON_SPACE}\\}}/"
+        if not names and extra is False:
+            rules[slot] = f'{name}: "{{" {close}'
+            return name
+        first = [close] if not required else []
+        first += [f"/{_json_member('', [key])}/ {item} {name}_more::{hex(1 << bit) if bit < 64 else '0x0'}"
+                  for bit, (key, item) in enumerate(zip(names, values))]
+        more = [f"/{_json_member(',' + _JSON_SPACE, [key])}/ {item}" for key, item in zip(names, values)]
+        other = None
+        if extra is not False:
+            item = value({} if extra is True else extra)
+            for role, lead in (("FIRST", ""), ("MORE", "," + _JSON_SPACE)):
+                known = f" & ~/{_json_member(lead, names)}/" if names else ""
+                rules.append(f'{prefix.upper()}_{slot}_{role}: /{_JSON_SPACE}{lead}"[^"\\\\\\x00-\\x1f]{{1,128}}"'
+                             f"{_JSON_SPACE}:{_JSON_SPACE}/{known}")
+            first.append(f"{prefix.upper()}_{slot}_FIRST {item} {name}_more::0x0")
+            other = f"{prefix.upper()}_{slot}_MORE {item}"
+        rules[slot] = f'{name}: "{{" ({" | ".join(first)})'
+        rules.append(_any_order(f"{name}_more", close, more, required, other)[1])
+        return name
+
+    def value(schema):
+        if not isinstance(schema, dict):
+            return plain(schema)
+        keys = set(schema) - _JSON_ANNOTATIONS
+        if keys == {"$ref"}:
+            reference = schema["$ref"]
+            path = reference.split("/")
+            target = definitions.get(path[1], {}).get(path[2]) if len(path) == 3 and path[0] == "#" else None
+            if not isinstance(target, dict):
+                return plain(schema)
+            if reference not in references:
+                slot, references[reference] = new_rule()
+                rules[slot] = f"{references[reference]}: {value(target)}"
+            return references[reference]
+        if keys == {"anyOf"}:
+            options = [value(option) for option in schema["anyOf"]]
+            if options and not all(option.startswith("%json ") for option in options):
+                return "(" + " | ".join(options) + ")"
+        elif schema.get("type") == "array" and isinstance(schema.get("items"), dict) and keys <= {
+                "type", "items", "minItems", "maxItems"}:
+            item = value(schema["items"])
+            low, high = int(schema.get("minItems", 0)), schema.get("maxItems")
+            if not item.startswith("%json ") and (high is None or high >= max(low, 1)):
+                more = f"(/{_JSON_SPACE},{_JSON_SPACE}/ {item}){{{max(low - 1, 0)},{'' if high is None else high - 1}}}"
+                some = f"/{_JSON_SPACE}/ {item} {more}"
+                slot, name = new_rule()
+                rules[slot] = f'{name}: "[" {some if low else f"({some})?"} /{_JSON_SPACE}\\]/'
+                return name
+        elif schema.get("type") == "object" and isinstance(schema.get("properties"), dict) and keys <= {
+                "type", "properties", "required", "additionalProperties"} and set(
+                schema.get("required", ())) <= set(schema["properties"]):
+            return members(schema)
+        return plain(schema)
+
+    if re.search(r'"\$ref": "(?!#/(\$defs|definitions)/)', json.dumps(schema)):
+        return plain(schema), rules  # a reference into the schema itself needs all of it
+    return value(schema), rules
+
+
 def xml_tool_grammar(tools, *, mode="auto", selected_name=None, parallel=True):
     tags,required_rules = [],[]
     for tool in tools:
@@ -63,8 +183,8 @@ def xml_tool_grammar(tools, *, mode="auto", selected_name=None, parallel=True):
         required = set(schema.get("required",()))
         if not required <= set(properties):
             raise ValueError("XML tool requires an undeclared parameter")
-        rules,sequence = [],[]
-        for number,(key,value_schema) in enumerate(properties.items()):
+        rules,arguments = [],[]
+        for number,(key,value_schema) in enumerate(sorted(properties.items(),key=lambda item:item[0] not in required)):
             if not isinstance(key,str) or not re.fullmatch(r"[^<>\s]+",key):
                 raise ValueError("parameter name cannot be represented by the XML protocol")
             if not isinstance(value_schema,dict):
@@ -75,21 +195,19 @@ def xml_tool_grammar(tools, *, mode="auto", selected_name=None, parallel=True):
                 rules.append(f'{value_name}[suffix="\\n</parameter>\\n"]: '+_string_rule(value_schema))
                 rules.append(f'{rule}: {_literal("<parameter="+key+">"+chr(10))} {value_name}')
             else:
-                definition = dict(value_schema)
-                if "$defs" in schema:
-                    definition["$defs"] = schema["$defs"]
-                value = "%json "+json.dumps(definition)
+                value,value_rules = _json_rules(value_schema,schema,f"json_{number}")
+                rules.extend(value_rules)
                 rules.append(f'{rule}: {_literal("<parameter="+key+">"+chr(10))} {value} '
                              f'{_literal(chr(10)+"</parameter>"+chr(10))}')
-            sequence.append(rule if key in required else f"{rule}?")
-        body = ('start: arguments "</function>\\n" </tool_call>\narguments: '+
-                " ".join(sequence)+"\n"+"\n".join(rules))
+            arguments.append(rule)
+        start,rule = _any_order("arguments",'"</function>\\n" </tool_call>',arguments,len(required))
+        rules.append(rule)
+        body = f"start: {start}\n"+"\n".join(rules)
         begin = "<tool_call>\n<function="+name+">\n"
         tags.append(StructTag(trigger="<tool_call>",begin=begin,grammar=body,end=""))
         index = len(required_rules)
         required_rules.append(dict(name=f"call_{index}",lark_grammar=
-            'start: <tool_call> '+_literal(begin[len("<tool_call>"):])+
-            ' arguments "</function>\\n" </tool_call>\narguments: '+" ".join(sequence)+"\n"+"\n".join(rules)))
+            'start: <tool_call> '+_literal(begin[len("<tool_call>"):])+f" {start}\n"+"\n".join(rules)))
     if not tags:
         raise ValueError("no available tool for requested tool choice")
     if mode=="auto" and parallel:
@@ -146,7 +264,7 @@ def _mistral_grammar(spec):
     ids = _mistral_special_ids(spec)
     tool_calls = _special_token_lark(ids["tool_calls"])
     args = _special_token_lark(ids["args"])
-    call_rules = []
+    call_rules, value_rules = [], []
     for tool in tools:
         function = tool.get("function", tool)
         name = function["name"]
@@ -165,10 +283,9 @@ def _mistral_grammar(spec):
             raise ValueError("Mistral tool parameters must be an object schema")
         if schema.get("type", "object") != "object":
             raise ValueError("Mistral tools require an object schema")
-        call_rules.append(
-            f'call_{len(call_rules)}: {tool_calls} {_literal(name)} {args} '
-            f"%json {json.dumps(schema, ensure_ascii=False)}"
-        )
+        value, rules = _json_rules({"type": "object", **schema}, schema, f"json_{len(call_rules)}")
+        call_rules.append(f"call_{len(call_rules)}: {tool_calls} {_literal(name)} {args} {value}")
+        value_rules.extend(rules)
     if not call_rules:
         raise ValueError("no available tool for requested tool choice")
     prefix = "thinking? " if thinking else ""
@@ -176,7 +293,7 @@ def _mistral_grammar(spec):
     call_alias = "call: " + " | ".join(
         f"call_{index}" for index in range(len(call_rules))
     )
-    call_body = "\n".join(call_rules) + "\n" + call_alias
+    call_body = "\n".join([*call_rules, *value_rules, call_alias])
     if mode == "auto":
         repetition = "(call text)*" if parallel else "(call text)?"
         tool_root_lark = (
@@ -266,10 +383,9 @@ def _inkling2_grammar(spec):
         if not isinstance(schema, dict) or schema.get("type", "object") != "object":
             raise ValueError("Inkling 2 tools require an object parameter schema")
         prefix = _literal('{"name":' + json.dumps(name, ensure_ascii=False, separators=(",", ":")) + ',"args":')
-        rules.append(
-            f"call_{len(calls)}: {m} {_literal(name)} {tool} {prefix} "
-            f"%json {json.dumps(schema, ensure_ascii=False)} " + _literal("}") + f" {e}"
-        )
+        value, value_rules = _json_rules({"type": "object", **schema}, schema, f"json_{len(calls)}")
+        rules.append(f"call_{len(calls)}: {m} {_literal(name)} {tool} {prefix} {value} " + _literal("}") + f" {e}")
+        rules.extend(value_rules)
         calls.append(f"call_{len(calls)}")
     if tools and not calls:
         raise ValueError("no available tool for requested tool choice")
@@ -296,39 +412,37 @@ _HY4_FREE_FORM_KEYS = frozenset((
 _HY4_TEXT = "/(.|\\n)*/"
 
 
-def _hy4_checked(rule):
-    """``rule`` if llguidance can compile it, else unconstrained text."""
+def _hy4_checked(rule, rules=()):
+    """``(rule, rules)`` if llguidance can compile them, else unconstrained text."""
 
     error, warnings = LLMatcher.validate_grammar_with_warnings(
-        json.dumps({"grammars": [{"name": "value", "lark_grammar": "start: " + rule}]}))
-    return _HY4_TEXT if error or warnings else rule
+        json.dumps({"grammars": [{"name": "value", "lark_grammar": "\n".join(["start: " + rule, *rules])}]}))
+    return (_HY4_TEXT, ()) if error or warnings else (rule, rules)
 
 
-def _hy4_value_rule(schema, root):
+def _hy4_value_rule(schema, root, prefix):
+    """``(rule, further rules)`` for one argument's value."""
+
     from hipengine.chat.hy4 import argument_types, resolve_schema
 
     types = argument_types(schema, root)
     schema = resolve_schema(schema, root)
     if types is None:
-        return _HY4_TEXT
+        return _HY4_TEXT, ()
     if types == {"string"}:
         try:
             return _hy4_checked(_string_rule(schema))
         except ValueError:
-            return _HY4_TEXT
+            return _HY4_TEXT, ()
     if "string" in types:
         # Strings are written bare, so only a closed value list narrows this.
         values = schema.get("enum")
         if not values:
-            return _HY4_TEXT
+            return _HY4_TEXT, ()
         return "(" + " | ".join(
             _literal(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-            for value in values) + ")"
-    definition = dict(schema)
-    for key in ("$defs", "definitions"):
-        if key in root:
-            definition[key] = root[key]
-    return _hy4_checked("%json " + json.dumps(definition, ensure_ascii=False))
+            for value in values) + ")", ()
+    return _hy4_checked(*_json_rules(schema, root, prefix))
 
 
 def _hy4_grammar(spec):
@@ -351,7 +465,7 @@ def _hy4_grammar(spec):
                 f"{mark['arg_value_open']} {value} {mark['arg_value_close']}")
 
     selected_name = spec.get("name")
-    rules, calls = [], []
+    rules, calls, any_free = [], [], False
     for tool in spec.get("tools") or ():
         function = tool.get("function", tool)
         name = function["name"]
@@ -367,21 +481,23 @@ def _hy4_grammar(spec):
         extra = parameters.get("additionalProperties")
         required = set(parameters.get("required") or ())
         free_form = bool(_HY4_FREE_FORM_KEYS & set(parameters)) or not required <= set(properties or ())
-        sequence = []
+        arguments = []
         if not free_form:
-            for number, (key, schema) in enumerate((properties or {}).items()):
-                rule = f"arg_{len(calls)}_{number}"
-                rules.append(f"{rule}: " + argument(_literal(key), _hy4_value_rule(schema, root)))
-                sequence.append(rule if key in required else rule + "?")
-        if free_form or extra or (properties is None and extra is not False):
-            sequence.append("free_arg*")
+            for key in sorted(properties or {}, key=lambda key: key not in required):
+                rule = f"arg_{len(calls)}_{len(arguments)}"
+                value, value_rules = _hy4_value_rule(properties[key], root, f"json_{len(calls)}_{len(arguments)}")
+                rules += [f"{rule}: " + argument(_literal(key), value), *value_rules]
+                arguments.append(rule)
+        free = free_form or extra or (properties is None and extra is not False)
         call = f"call_{len(calls)}"
-        rules.append(" ".join([f"{call}: {mark['tool_call_open']} {_literal(name)}", *sequence,
-                               mark["tool_call_close"]]))
+        start, rule = _any_order(f"{call}_args", mark["tool_call_close"], arguments,
+                                 0 if free_form else len(required), "free_arg" if free else None)
+        rules += [f"{call}: {mark['tool_call_open']} {_literal(name)} {start}", rule]
         calls.append(call)
+        any_free = any_free or free
     if not calls:
         raise ValueError("no available tool for requested tool choice")
-    if any("free_arg*" in rule for rule in rules):
+    if any_free:
         rules.append("free_arg: " + argument("/(.|\\n)+/", _HY4_TEXT))
     # Naming a function asks for one call to it. Left open, Hy4 kept calling
     # the forced function with invented arguments.

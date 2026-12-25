@@ -1944,6 +1944,10 @@ not apply; an output grammar enforces the call instead:
 - **Arguments:** declared names, required parameters, integers, booleans,
   arrays, objects and string enums are enforced. Strings are written without
   quotes or escapes and returned verbatim.
+- **Order:** each declared argument is admitted once, in any order. This holds
+  for every model with an output grammar for tools (Hy4, NemoChonk, Qwen4Exp,
+  Inkling 2), and for members of nested objects. An undeclared argument needs
+  `additionalProperties` in the tool's schema.
 - **Not enforced while decoding:** string `format`, string-or-other unions, and
   schemas with top-level combinators or undeclared required keys. The function
   name and call framing still are, and strict requests validate the arguments
