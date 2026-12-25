@@ -496,7 +496,6 @@ class GlobalDeviceKVPool:
             if rid in self._request_allocations:
                 raise ValueError(f"request_id {rid} already has a device KV allocation")
             lease_id = self._lease_id(rid)
-            may_reclaim = callable(self._on_pressure)
             while True:
                 try:
                     lease = self.global_pool.allocate(
@@ -509,16 +508,12 @@ class GlobalDeviceKVPool:
                 except DeviceKVContiguityError:
                     # Enough pages, no run: give up the oldest prefix, look again.
                     if not (
-                        may_reclaim
-                        and self.global_pool.run_without_cached_pages(count)
-                        and self._on_pressure(1)
+                        self.global_pool.run_without_cached_pages(count)
+                        and self._reclaim(1)
                     ):
                         raise
                 except MemoryError:
-                    if may_reclaim:
-                        may_reclaim = bool(
-                            self._on_pressure(count - self.global_pool.free_pages)
-                        )
+                    if self._reclaim(count - self.global_pool.free_pages):
                         continue
                     # Growth keeps one stable base, so only the aggregate
                     # free-page deficit needs new storage.
@@ -592,6 +587,18 @@ class GlobalDeviceKVPool:
             self._prefix_reused_pages += len(shared)
             self._observe_high_water()
             return allocation
+
+    def _reclaim(self, pages: int) -> bool:
+        """Ask the cache to give up ``pages``. False means asking again is useless.
+
+        The callback may say how much it gave up. One that says nothing is
+        judged by the pages that became free.
+        """
+
+        if not callable(self._on_pressure):
+            return False
+        free = self.global_pool.free_pages
+        return bool(self._on_pressure(int(pages))) or self.global_pool.free_pages > free
 
     def _ensure_free_pages(self, pages: int, *, now_seconds: float = 0.0) -> None:
         """Make enough unowned pages available within the configured budget."""

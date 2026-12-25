@@ -325,12 +325,15 @@ def test_global_device_pool_pressure_can_reclaim_cached_pages_without_growth() -
     pool.close()
 
 
+@pytest.mark.parametrize("counts", (True, False), ids=("counts", "says nothing"))
 @pytest.mark.parametrize("pages,busy,run,kept", [
     (8, (), (0, 1, 2, 3), [4]),
     (8, (2,), (3, 4, 5, 6), []),
     (9, (3, 5), None, [6, 1, 4]),  # an empty cache would not help, so it is left alone
 ])
-def test_a_request_that_needs_a_run_evicts_until_one_is_free(pages, busy, run, kept) -> None:
+def test_a_request_that_needs_a_run_evicts_until_one_is_free(
+    pages, busy, run, kept, counts,
+) -> None:
     """The pages one eviction frees need not be next to other free pages."""
 
     pool, _closed = _pool(pages=pages)
@@ -341,11 +344,11 @@ def test_a_request_that_needs_a_run_evicts_until_one_is_free(pages, busy, run, k
     for page in set(range(pages)) - set(busy):
         pool.release(page)
 
-    def evict(required: int) -> int:
-        if not cached:
-            return 0
-        pool.release_blocks((cached.pop(0),))
-        return 1
+    def evict(required: int) -> int | None:
+        if cached:
+            pool.release_blocks((cached.pop(0),))
+            return 1 if counts else None
+        return 0 if counts else None
 
     pool._on_pressure = evict
     if run is None:
@@ -354,6 +357,45 @@ def test_a_request_that_needs_a_run_evicts_until_one_is_free(pages, busy, run, k
     else:
         assert pool.allocate(20, 4, require_contiguous=True).block_ids == run
     assert cached == kept
+
+
+@pytest.mark.parametrize("counts", (True, False), ids=("counts", "says nothing"))
+def test_an_empty_pool_evicts_one_prefix_at_a_time_before_it_grows(counts) -> None:
+    """First too few pages, then enough without a run, then the run."""
+
+    pool, _closed = _pool(pages=3)
+    for page in range(3):
+        pool.allocate(page, 1)
+    cached = [0, 2, 1]
+    pool.retain_blocks(cached)
+    for page in range(3):
+        pool.release(page)
+    asked = []
+
+    def evict(required: int) -> int | None:
+        asked.append(required)
+        pool.release_blocks((cached.pop(0),))
+        return 1 if counts else None
+
+    pool._on_pressure = evict
+    assert pool.allocate(20, 2, require_contiguous=True).block_ids == (0, 1)
+    assert asked == [2, 1, 1] and pool.stats.grow_events == 0
+
+
+@pytest.mark.parametrize("answer", (0, None))
+@pytest.mark.parametrize("contiguous", (True, False))
+def test_a_cache_that_gives_nothing_up_is_asked_once(answer, contiguous) -> None:
+    pool, _closed = _pool(pages=4)
+    for page in range(4):
+        pool.allocate(page, 1)
+    pool.retain_blocks((1,))
+    for page in (0, 1, 2) if contiguous else (0, 1):
+        pool.release(page)
+    asked = []
+    pool._on_pressure = lambda required: asked.append(required) or answer
+    with pytest.raises(MemoryError):
+        pool.allocate(20, 2, require_contiguous=contiguous)
+    assert asked == [1]
 
 
 def test_global_device_pool_workspace_lease_is_pinned_accounted_and_close_guarded() -> None:
