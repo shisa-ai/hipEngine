@@ -28060,16 +28060,6 @@ class Qwen35GGUFResidentSession:
         rows = LinearRowCopies.of(copies)
         if rows is None:
             return False
-        linear_layer_count = sum(
-            layer_type == LINEAR_ATTENTION
-            for layer_type in self.runner.weights.config.layer_types
-        )
-        # Repeated one-slot packed imports can fault in either pointer-table
-        # commit leaf on gfx1151 even while every source/destination range is
-        # live and in bounds. Return the existing strict per-layer D2D chain for
-        # this activation-only shape. Multi-slot imports retain the fused helper.
-        if len(rows) == linear_layer_count:
-            return False
         self._launch_linear_row_copies(rows, row=0, runtime=runtime, stream=stream)
         return True
 

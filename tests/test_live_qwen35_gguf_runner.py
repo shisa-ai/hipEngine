@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.quant.gguf import bf16_to_float32
+from hipengine.runtime.qwen35_gguf_state import LinearRowCopies
 from hipengine.runtime.qwen35_gguf_runner import (
     Qwen35GGUFFullStackRunner,
     Qwen35GGUFOneLayerProbe,
@@ -30,8 +31,7 @@ def test_fused_state_pair_upload_and_reuse_on_real_decode_state() -> None:
         session.prefill([760, 4087, 369], return_logits=False)
         pairs = [(conv, rec) for conv, rec in zip(
             session.scratch.layer_conv_states, session.scratch.layer_recurrent_states,
-            strict=True) if conv is not None and rec is not None][:2]
-        assert len(pairs) == 2
+            strict=True) if conv is not None and rec is not None]  # one slot's import
         runtime = session.runtime
         destinations = []
 
@@ -44,7 +44,15 @@ def test_fused_state_pair_upload_and_reuse_on_real_decode_state() -> None:
             for conv, rec in pairs:
                 destinations.append(malloc(conv.nbytes, runtime=runtime))
                 destinations.append(malloc(rec.nbytes, runtime=runtime))
+            conv, rec = pairs[0]
+            captured = [malloc(2 * size, runtime=runtime) for size in (conv.nbytes, rec.nbytes)]
+            destinations += captured
             for sources in (pairs, pairs[::-1], pairs):
+                # A commit of row 1 leaves its row in the tables the import then uses.
+                commit = [(captured[0].ptr, destinations[0].ptr, captured[1].ptr,
+                           destinations[1].ptr, conv.nbytes, rec.nbytes)] * len(pairs)
+                session._launch_linear_row_copies(
+                    LinearRowCopies.of(commit), row=1, runtime=runtime, stream=0)
                 copies = []
                 for i, (conv, rec) in enumerate(sources):
                     dst_conv, dst_rec = destinations[2 * i:2 * i + 2]
@@ -54,7 +62,8 @@ def test_fused_state_pair_upload_and_reuse_on_real_decode_state() -> None:
                                    conv.nbytes, rec.nbytes))
                 assert session._fused_linear_state_pair_copy(copies, runtime=runtime, stream=0)
                 for source, destination in zip(
-                    [buffer for pair in sources for buffer in pair], destinations, strict=True,
+                    [buffer for pair in sources for buffer in pair],
+                    destinations[:2 * len(pairs)], strict=True,
                 ):
                     np.testing.assert_array_equal(read(destination), read(source))
         finally:

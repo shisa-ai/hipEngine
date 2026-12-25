@@ -629,24 +629,6 @@ def test_gfx1100_fused_linear_state_transfer_policy_is_default_on(
     assert owner._fused_packed_verify_initial_state_transfer_enabled() is True
 
 
-def test_gguf_single_slot_state_import_uses_strict_unfused_copy() -> None:
-    owner = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
-    owner.use_iq_dense_mmq = False
-    owner.backend = "hip_gfx1151"
-    owner.runner = SimpleNamespace(
-        weights=SimpleNamespace(
-            config=SimpleNamespace(layer_types=(LINEAR_ATTENTION,))
-        )
-    )
-    owner._fused_linear_state_transfer_enabled = MethodType(lambda self: True, owner)
-
-    assert not owner._fused_linear_state_pair_copy(
-        [(0x10, 0x20, 0x30, 0x40, 64, 128)],
-        runtime=object(),
-        stream=0,
-    )
-
-
 def test_gguf_resident_discards_terminal_packed_decode_state_without_scatter() -> None:
     session = object.__new__(gguf_runner.Qwen35GGUFResidentSession)
     session.use_iq_dense_mmq = False

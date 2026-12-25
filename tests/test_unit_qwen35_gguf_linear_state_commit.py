@@ -250,11 +250,7 @@ def _group(rows: int, base: int) -> list[tuple[int, int, int, int, int, int]]:
 @pytest.mark.parametrize("streams", ("default", "one", "one per graph"))
 def test_copies_of_changing_size_share_one_set_of_tables(monkeypatch, streams) -> None:
     device = _Device(monkeypatch)
-    session = _fake_gguf_commit_session()
-    session.runtime = device
-    session.runner.weights = SimpleNamespace(config=SimpleNamespace(layer_types=(
-        gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION)))
-    session._fused_linear_state_transfer_enabled = lambda: True
+    session = _copy_session(device)
     own = [(0x9000, 0x1000, 0xB000, 0x3000, 1), (0xA000, 0x2000, 0xC000, 0x4000, 1)]
     expected = []
     # Groups of two to four slots (two linear layers each) between this session's own
@@ -308,8 +304,6 @@ def _copy_session(device) -> Qwen35GGUFResidentSession:
 
     session = _fake_gguf_commit_session()
     session.runtime = device
-    session.runner.weights = SimpleNamespace(config=SimpleNamespace(layer_types=(
-        gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION)))
     session._fused_linear_state_transfer_enabled = lambda: True
     return session
 
@@ -333,6 +327,32 @@ def test_a_repeated_copy_on_another_stream_keeps_the_first_one_waited_for(
         return [(*copy, index) for copy in zip(*(t.tolist() for t in rows.tables), strict=True)]
 
     assert sorted(device.copied) == sorted([ran(first, 0), ran(first, 0), ran(other, row)])
+
+
+@pytest.mark.parametrize("streams", ((0, 0), (0, 7), (7, 0), (7, 9)))
+def test_a_one_slot_import_copies_row_zero_after_any_commit(monkeypatch, streams) -> None:
+    """The import and the commit have the same number of entries, so they share the tables.
+
+    An import used to take whatever row the last commit left, or an index nobody had
+    written, and fault on the GPU although every address in the tables was valid.
+    """
+
+    device = _Device(monkeypatch)
+    session = _copy_session(device)
+    captured = gguf_runner.LinearRowCopies.of(session._captured_row_copies(session))
+    expected = []
+    # None is a commit that takes its row from a buffer on the device.
+    for turn, row in enumerate((None, 1, 3, 1, None, 2)):
+        if row is None:
+            device.memory[0xE000] = np.asarray([1], dtype=np.int32)
+        session._launch_linear_row_copies(
+            captured, row=row, row_ptr=0xE000, runtime=device, stream=streams[0])
+        imports = _group(2, 0x1000 * (turn // 2 + 1))  # the same addresses twice in a row
+        assert session._fused_linear_state_pair_copy(imports, runtime=device, stream=streams[1])
+        device.device_synchronize()
+        expected.append([(*copy[:4], 0) for copy in imports])
+        assert expected[-1] in device.copied[-2:]
+    assert len(device.copied) == 12
 
 
 def test_growing_the_tables_leaks_nothing_when_the_device_wait_fails(monkeypatch) -> None:
