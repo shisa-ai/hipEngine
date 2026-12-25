@@ -72,6 +72,19 @@ for n in (4096, 8192, 16384):
 
 Other leads from source only: `kvcache/global_pool.py` sorts free pages for placement and can repeat the search under pressure; `kvcache/radix.py` stores growing block tuples at successive boundaries; `speculative/dflash2_cycle.py` copies output history for each update while `generation/feature_draft.py` consumes a suffix. Check actual call frequency, storage lifetime and whether snapshots escape before replacing a copy with a view.
 
+### From the shared prefix store
+
+Read in `kvcache/prefix_store.py` and its callers after `792b03ee6`; nothing measured. Its stores may stay small enough for these to be fine.
+
+| Operation | Today |
+| --- | --- |
+| NemoChonk saving checkpoints | Hashes the prompt from its beginning at each 512-token checkpoint, so the work grows with the square of the prompt length |
+| `prefix_keys` | Builds the whole token and tag array on each call. Hy4 calls it to look up and again to save |
+| `PrefixStore.find` | Scans all entries for candidate lengths |
+| `PrefixStore.evict` | Scans all entries for the oldest one that nothing continues |
+| `PrefixStore._touch` | Walks the whole parent chain |
+| Muse Glimmer's draft restore | Puts each block at the front of a list |
+
 ## Acceptance for a retained change
 
 - Reproduce the growth with a deterministic test before the change. Count operations rather than gating on noisy elapsed time. Check small, large and irregular inputs, plus cancellation, failure, reuse and two users of shared state.
