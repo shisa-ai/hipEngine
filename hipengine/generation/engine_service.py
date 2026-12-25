@@ -238,6 +238,7 @@ class EngineServiceHandle:
         if not isinstance(collector, StreamingOutputCollector):
             raise TypeError("iter_chunks requires a streaming child handle")
         emitted = False
+        last = None  # The finishing chunk waits for the result, published right after it.
         while True:
             if not collector.wait_for_event(timeout=0.1):
                 if collector.result is not None:
@@ -249,11 +250,18 @@ class EngineServiceHandle:
                 if event.kind in {OutputKind.TOKEN, OutputKind.CHUNK}:
                     if event.stream_chunk is not None:
                         emitted = True
-                        yield event.stream_chunk
+                        if last is not None:
+                            yield last
+                        last = event.stream_chunk
+                        if last.finish_details is None:
+                            yield last
+                            last = None
                     continue
                 result = collector.result
                 if result is None:
                     raise RuntimeError("terminal stream event has no collector result")
+                if last is not None:
+                    yield _with_result_diagnostics(last, result.generation_output)
                 if result.error is not None:
                     raise result.error
                 if result.generation_output is not None and (
@@ -695,6 +703,7 @@ class EngineService:
         children = _split_generation_request(request)
         handles = list(self.submit_children(children, streaming=True))
         active = set(range(len(handles)))
+        last: dict[int, GenerationStreamChunk] = {}  # Finishing chunks, as in ``iter_chunks``.
         consumed = False
         try:
             while active:
@@ -707,12 +716,20 @@ class EngineService:
                         progressed = True
                         if event.kind in {OutputKind.TOKEN, OutputKind.CHUNK}:
                             if event.stream_chunk is not None:
-                                yield _stream_chunk_for_choice(event.stream_chunk, choice_index)
+                                if choice_index in last:
+                                    yield _stream_chunk_for_choice(last.pop(choice_index), choice_index)
+                                if event.stream_chunk.finish_details is not None:
+                                    last[choice_index] = event.stream_chunk
+                                else:
+                                    yield _stream_chunk_for_choice(event.stream_chunk, choice_index)
                             continue
                         result = collector.result
                         if result is None:
                             raise RuntimeError("terminal stream event has no result")
                         active.remove(choice_index)
+                        if choice_index in last:
+                            chunk = _with_result_diagnostics(last[choice_index], result.generation_output)
+                            yield _stream_chunk_for_choice(chunk, choice_index)
                         if result.error is not None:
                             raise result.error
                         if result.generation_output is not None and not event.generated_token_ids:
@@ -1862,6 +1879,23 @@ def _split_generation_request(request: GenerationRequest) -> tuple[GenerationReq
         row_seeds = (request.row_seeds[row_index],) if request.row_seeds else ()
         children.append(replace(request, prompts=(prompt,), row_seeds=row_seeds))
     return tuple(children)
+
+
+def _with_result_diagnostics(
+    chunk: GenerationStreamChunk, output: GenerationOutput | None,
+) -> GenerationStreamChunk:
+    """The finishing chunk with the diagnostics of the complete result, such as the reused prompt tokens.
+
+    A model reports those once per request, so a streamed request must not lose them.
+    """
+
+    report = None if output is None else output.telemetry
+    if report is None or not report.diagnostics:
+        return chunk
+    if chunk.telemetry is None:
+        return replace(chunk, telemetry=report)
+    diagnostics = {**report.diagnostics, **(chunk.telemetry.diagnostics or {})}
+    return replace(chunk, telemetry=replace(chunk.telemetry, diagnostics=diagnostics))
 
 
 def _stream_chunk_for_choice(

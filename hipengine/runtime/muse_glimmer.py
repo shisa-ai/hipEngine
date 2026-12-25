@@ -1140,6 +1140,39 @@ class MuseGlimmerResidentSession:
     def kv_geometry(self) -> dict[str, int]:
         return {"n_layers": int(self.config.n_layers), "kv_dim": int(self.config.kv_dim)}
 
+    @property
+    def prefix_block_bytes(self) -> int:
+        """Size of the KV one full prefill chunk adds."""
+
+        return self.config.n_layers * 2 * self.prefill_chunk * self.config.kv_dim * 2
+
+    def save_prefix(self, block: int, first: int) -> None:
+        """Copy the KV of the chunk at ``first`` into ``block``."""
+
+        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+
+        self._require_open()
+        if first < 0 or first + self.prefill_chunk > self.history.size:
+            raise ValueError("only cached chunks can be saved")
+        copy_kv_rows(self._kv, first, block, self.prefill_chunk, self.config.kv_dim * 2, runtime=self.runtime)
+
+    def load_prefix(self, blocks: Sequence[int], tokens: Sequence[int], *, kept: int = 0,
+                    tags: np.ndarray | None = None) -> None:
+        """Hold ``tokens``: the first ``kept`` are cached already, ``blocks`` have the chunks after them."""
+
+        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+
+        self._require_open()
+        rows, end = self.prefill_chunk, len(tokens)
+        if kept > self.history.size or kept + len(blocks) * rows != end or end > self.max_context:
+            raise ValueError("stored chunks do not continue the cached prefix")
+        self._length = self._history_valid = kept
+        for at, block in zip(range(kept, end, rows), blocks, strict=True):
+            copy_kv_rows(self._kv, at, block, rows, self.config.kv_dim * 2, runtime=self.runtime, load=True)
+        self._history[kept:end] = tokens[kept:]
+        self._history_tags[kept:end] = 0 if tags is None else tags[kept:end]
+        self._length = self._history_valid = end
+
     def save_kv(self, path: Path) -> int:
         """Write the reusable prefix's KV (see ``muse_glimmer_context``); returns its rows."""
 

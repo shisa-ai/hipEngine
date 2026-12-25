@@ -1,0 +1,123 @@
+"""Hy4.1 prompt reuse on a synthetic checkpoint: a restored prompt equals a cold one."""
+from __future__ import annotations
+
+from contextlib import closing
+
+import numpy as np
+import pytest
+
+from tests._hy41_checkpoint import checkpoint, config, tokenizer_files
+from tests._rocm_guard import hip_runtime_available
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    path = tmp_path_factory.mktemp("hy41p")
+    checkpoint(path, config(sparse=True, dfly=True, vision=True))
+    tokenizer_files(path)
+    return path
+
+
+def tokens(seed, count):
+    return tuple(int(t) for t in np.random.default_rng(seed).integers(0, 58, count))
+
+
+def reused(output):
+    return output.telemetry.diagnostics["prefix_cache"]["reused_tokens"]
+
+
+@pytest.mark.parametrize("profile", ["production", "strict"])
+def test_restored_logits_equal_a_cold_prefill(model, profile):
+    from hipengine import LLM
+
+    with closing(LLM(str(model), max_sequence_length=4096, execution_profile=profile)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()._prefill_reusing.__self__  # The generator, not its engine loop.
+
+        def run(ids, forced, capacity):
+            session = gen._make_session(capacity, len(ids))
+            try:
+                logits, skipped = gen._prefill_reusing(session, ids, None, check=None)
+                return np.stack([logits, *(session.step(t) for t in forced)]), skipped
+            finally:
+                session.close()
+
+        shared, forced = tokens(0, 3000), tokens(1, 24)
+        # Dense and sparse histories, a chunk boundary, and a prompt that leaves the shared part.
+        for prompt, expected in ((shared[:1500], 0), (shared[:2600], 1024), (shared[:2560], 2048),
+                                 (shared[:2561], 2560), (shared[:700] + tokens(2, 1900), 512), (shared, 2048)):
+            # The store holds 4,096 tokens: the fifth prompt's four new blocks displace one of the first five.
+            # The same request shape cold and warm: capacity picks the attention row groups.
+            capacity = len(prompt) + 40
+            warm, skipped = run(prompt, forced, capacity)
+            assert skipped == expected
+            stored, gen._prefixes = gen._prefixes, None
+            cold, none = run(prompt, forced, capacity)
+            gen._prefixes = stored
+            assert none is None
+            np.testing.assert_array_equal(warm, cold)
+
+
+def test_public_requests_reuse_and_off_does_not(model):
+    from hipengine import LLM, SamplingParams
+
+    first, longer = tokens(3, 1300), tokens(3, 1300) + tokens(4, 900)
+    outputs = {}
+    for mode in ("radix", "off"):
+        with closing(LLM(str(model), max_sequence_length=4096, prefix_cache=mode)) as llm:
+            for name, params in (("greedy", SamplingParams(max_tokens=16, temperature=0, ignore_eos=True)),
+                                 ("sampled", SamplingParams(max_tokens=16, temperature=.9, seed=5, ignore_eos=True))):
+                rows = [llm.generate_detailed([ids], params)[0] for ids in (first, longer)]
+                outputs[mode, name] = [r.generated_token_ids for r in rows], [reused(r) for r in rows]
+            gen = llm._get_text_generator()
+            assert len(gen._prefixes) == (4 if mode == "radix" else 0)
+    for name, counts in (("greedy", [0, 1024]), ("sampled", [1024, 2048])):
+        assert outputs["radix", name] == (outputs["off", name][0], counts)
+        assert outputs["off", name][1] == [0, 0]
+
+
+def test_images_reuse_only_their_own_pixels(model):
+    from hipengine import LLM, SamplingParams
+
+    from tests.test_gpu_hy41_vision import picture
+
+    params = SamplingParams(max_tokens=8, temperature=0, ignore_eos=True)
+    prompt = "look <s1> " + "and tell me more about it " * 60
+    with closing(LLM(str(model), max_sequence_length=4096)) as llm:
+        cold, warm, other = (llm.generate_multimodal_detailed(prompt, picture(seed), params) for seed in (0, 0, 1))
+        assert warm.generated_token_ids == cold.generated_token_ids
+        assert reused(cold) == reused(other) == 0 and reused(warm) >= 512
+        # The same token IDs without pixels are a different prompt.
+        ids = llm._get_text_generator()._image_prompt(prompt, picture(0))[1]
+        assert reused(llm.generate_detailed([ids], params)[0]) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_server_reports_cached_tokens(model, stream):
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from hipengine.server import ServerConfig, create_app
+
+    app = create_app(ServerConfig(model=str(model), served_model_name="hy41", max_context_tokens=4096))
+    messages = [{"role": "user", "content": "please read this text with care " * 40}]
+    cached = []
+    with TestClient(app) as client:
+        for _ in range(2):
+            body = {"model": "hy41", "messages": messages, "max_tokens": 6, "temperature": .8, "stream": stream}
+            if stream:
+                body["stream_options"] = {"include_usage": True}
+            response = client.post("/v1/chat/completions", json=body)
+            assert response.status_code == 200, response.text
+            if stream:
+                events = [json.loads(line[6:]) for line in response.text.splitlines()
+                          if line.startswith("data: {")]
+                usage = next(e["usage"] for e in reversed(events) if e.get("usage"))
+            else:
+                usage = response.json()["usage"]
+            cached.append(usage["prompt_tokens_details"]["cached_tokens"])
+            messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "and now"}]
+    assert cached[0] == 0 and cached[1] >= 1024

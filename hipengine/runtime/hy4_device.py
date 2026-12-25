@@ -365,6 +365,56 @@ class Hy4DeviceSession:
         self._media = media
         self._upload_tables(media.rope_tables)
 
+    # ------------------------------------------------------------- prefixes
+
+    @property
+    def prefix_block_bytes(self) -> int:
+        """Size of one full chunk's keys and pooled groups, or 0 when chunks cannot be restored."""
+        c, rows = self.cfg, self.rows
+        if rows % c.pool or min(self._key_rows) < rows:
+            return 0
+        return (len(self._keys) * rows * self._rank + len(self._indexed) * (rows // c.pool) * c.index_key) * 4
+
+    def _prefix_copies(self, block, first, end):
+        """(session address, block address, bytes) of the chunk at ``first`` that a session at ``end`` holds."""
+        c, rows, width = self.cfg, self.rows, self._rank * 4
+        for keys, held in zip(self._keys, self._key_rows, strict=True):
+            row = max(first, end - held)
+            while row < first + rows:
+                at = row % held
+                count = min(first + rows - row, held - at)
+                yield keys + at * width, block + (row - first) * width, count * width
+                row += count
+            block += rows * width
+        width, groups = c.index_key * 4, rows // c.pool
+        for n in range(len(self._indexed)):
+            pools = self._buf["pools"] + n * (self.capacity // c.pool) * width
+            yield pools + first // c.pool * width, block, groups * width
+            block += groups * width
+
+    def save_prefix(self, block):
+        """Copy the full chunk that ends at the cursor into ``block``."""
+        first = self.position - self.rows
+        if self._closed or self.failed or first < 0 or first % self.rows:
+            raise RuntimeError("Hy4 prefixes are saved after a full prefill chunk")
+        for live, saved, size in self._prefix_copies(block, first, self.position):
+            self.runtime.memcpy_async(saved, live, size, MemcpyKind.DEVICE_TO_DEVICE, 0)
+        self._synchronize()
+
+    def load_prefix(self, blocks, tokens):
+        """Start a fresh session after ``tokens``, whose chunks were saved in ``blocks``."""
+        end = len(tokens)
+        if self._closed or self.failed or self.position or end != len(blocks) * self.rows or end >= self.capacity:
+            raise RuntimeError("Hy4 prefixes load whole chunks into a fresh session")
+        self.failed = True
+        for n, block in enumerate(blocks):
+            for live, saved, size in self._prefix_copies(block, n * self.rows, end):
+                self.runtime.memcpy_async(live, saved, size, MemcpyKind.DEVICE_TO_DEVICE, 0)
+        self._synchronize()
+        self.position = end
+        self.history = tuple(tokens)[-(self.cfg.engram.ngram_size - 1):]
+        self.failed = False
+
     def close(self):
         self._closed = True
         if self._upload_used:

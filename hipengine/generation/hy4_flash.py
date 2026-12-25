@@ -59,6 +59,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
     drafting = True
 
     def configure_engine_loop(self, config):
+        super().configure_engine_loop(config)
         self.drafting = config.speculative_mtp_serving != "off"
 
     def _device_session(self, needed, prompt_length):

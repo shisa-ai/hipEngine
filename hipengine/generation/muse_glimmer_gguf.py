@@ -36,6 +36,7 @@ from hipengine.generation.registry import (
 )
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
 from hipengine.kernels.backends import resolve_backend
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.muse_glimmer_gguf import (
@@ -51,7 +52,14 @@ _MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_ar"
 #: The production llama.cpp launcher serves this model at 8192 positions; the
 #: artifact declares 131072 and the cache admits any positive bound up to it.
 _DEFAULT_CONTEXT = 8192
+#: Memory for the KV of conversations that are not in the session, about 53 KB per token.
+#: A quarter of what is free is the limit on smaller devices.
+_STORED_PREFIX_BYTES = 8 << 30
 _LOG = logging.getLogger(__name__)
+
+
+def stored_prefix_budget(runtime: Any, limit: int = _STORED_PREFIX_BYTES) -> int:
+    return min(limit, runtime.mem_get_info()[0] // 4)
 
 
 @dataclass
@@ -75,6 +83,7 @@ class MuseGlimmerGGUFGenerator:
     _vision_reader: Any = field(default=None, init=False, repr=False)
     _speculative_provider: Any = field(default=None, init=False, repr=False)
     _prefix_cache_mode: str = field(default_factory=lambda: resolve_prefix_cache_mode(None), init=False, repr=False)
+    _prefixes: PrefixStore | None = field(default=None, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _load_seconds: float | None = field(default=None, init=False, repr=False)
@@ -238,20 +247,47 @@ class MuseGlimmerGGUFGenerator:
         """Bind the serving prefix-cache mode (``--prefix-cache``)."""
 
         self._prefix_cache_mode = resolve_prefix_cache_mode(getattr(config, "prefix_cache", None))
+        if self._prefix_cache_mode == "off" and self._prefixes is not None:
+            self._prefixes.clear()
 
     def prefix_reuse_start(
         self, session: MuseGlimmerResidentSession, prompt_ids: Sequence[int]
     ) -> int:
-        """Cached leading tokens a new prompt keeps; 0 when the cache is off.
+        """Leading tokens of a new prompt the session holds; 0 when the cache is off.
 
         The session holds one conversation's KV. A prompt that extends it --
         the next agent turn, or a prompt that starts with a loaded snapshot --
-        prefills only its new suffix; any other prompt overwrites it.
+        continues in place. Chunks that another prompt is about to overwrite
+        are copied to the store first, and come back when a prompt needs them.
         """
 
         if self._prefix_cache_mode == "off":
             return 0
-        return session.reusable_prefix(prompt_ids)
+        live = session.reusable_prefix(prompt_ids)
+        store = self._prefixes
+        if store is None:
+            return live
+        tags, images = session._active_visual_tags(), session._image_overrides
+        entry = store.find(prompt_ids, tags, limit=min(images) if images and tags is None else None)
+        start = max(live, 0 if entry is None else entry.tokens)
+        if live < session.align_resume(session.history.size):
+            self._store_session(session, keep=entry)
+        if start > live:
+            rows = session.prefill_chunk
+            session.load_prefix([link.state for link in entry.chain()[live // rows:]], prompt_ids[:start],
+                                kept=live, tags=tags)
+        return start
+
+    def _store_session(self, session: MuseGlimmerResidentSession, *, keep: Any = None) -> None:
+        rows, size = session.prefill_chunk, session.prefix_block_bytes
+        ends = range(rows, session.history.size + 1, rows)
+        parent = None
+        for end, key in prefix_keys(session.history, ends, session.history_tags).items():
+            parent = self._prefixes.add(
+                key, end, size, parent=parent, keep=keep,
+                save=lambda: save_copy(session.runtime, size, lambda block: session.save_prefix(block, end - rows)))
+            if parent is None:
+                return
 
     def save_context(self, directory: str | Path) -> int:
         """Write the cached context (target KV, plus drafter KV when it holds
@@ -411,6 +447,7 @@ class MuseGlimmerGGUFGenerator:
             raise
         self._loaded = loaded
         self._session = session
+        self._prefixes = PrefixStore(session.runtime.free, stored_prefix_budget(session.runtime))
         self._load_seconds = time.perf_counter() - started
         return session
 
@@ -426,6 +463,9 @@ class MuseGlimmerGGUFGenerator:
                 self._vision_runner.close()
                 self._vision_runner = None
             self._vision_reader = None
+            if self._prefixes is not None:
+                self._prefixes.clear()
+                self._prefixes = None
             if self._session is not None:
                 self._session.close()
                 self._session = None
@@ -669,14 +709,9 @@ def prefix_cache_telemetry(
         event="generation_complete",
         diagnostics={
             **({'decode_graph': decode_graph} if decode_graph is not None else {}),
-            "prefix_cache": {
-                "mode": mode,
-                "lookup": mode != "off",
-                "matched_tokens": int(reused_tokens),
-                "reused_tokens": int(reused_tokens),
-                "prefilled_tokens": int(prompt_tokens) - int(reused_tokens),
-                "source_kind": "resident_session",
-            },
+            "prefix_cache": prefix_cache_diagnostics(
+                mode=mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
+                source_kind="resident_session"),
         },
     )
 

@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Sequence
 
 import numpy as np
@@ -75,6 +75,7 @@ from hipengine.kernels.hip_gfx1151.nemochonk_index import (
     nemochonk_index_panel_scores,
     nemochonk_index_topk,
 )
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys
 from hipengine.kvcache.spans import KVLiveSpans
 from hipengine.loading.nemochonk import (
     NemochonkWeightError,
@@ -93,6 +94,11 @@ from hipengine.models.nemochonk import (
     NemochonkSpec,
     map_nemochonk_weight_name,
 )
+
+
+# Memory for the recurrent state of stored prefixes, 27 MB each for Nano. Their KV pages belong to the pool,
+# which takes them back when requests need them.
+_PREFIX_STATE_BYTES = 1 << 30
 
 
 class NemochonkDeviceError(RuntimeError):
@@ -1635,18 +1641,15 @@ def _resolve_fp8_flags(
 
 @dataclass(slots=True)
 class _NemochonkPrefixEntry:
-    tokens: tuple[int, ...]
     position: int
     gdp_entries: list[tuple[int, int]]
     pages: tuple[int, ...]
-    key: str | None = None
-    last_used: float = 0.0
     hidden_ptr: int = 0
     hidden_bytes: int = 0
     mtp_runner: Any = None
     mtp_pages: tuple[int, ...] = ()
     mtp_position: int = 0
-    visual_tags: tuple[int, ...] = ()
+    visual: bool = False
 
 
 @dataclass(slots=True)
@@ -1738,8 +1741,8 @@ class _NemochonkPagedKVStore:
             )
         for slot in range(self.num_slots):
             self._upload_block_table(slot)
-        self.hits = 0
-        self.misses = 0
+        # Called when no page is free. Returns whether it gave something up.
+        self.reclaim: Callable[[], bool] = lambda: False
 
     @property
     def used_pages(self) -> int:
@@ -1821,6 +1824,8 @@ class _NemochonkPagedKVStore:
         )
 
     def _new_page(self) -> int:
+        while not self._free_pages and self.reclaim():
+            pass
         if not self._free_pages:
             raise MemoryError(
                 f"NemoChonk paged KV pool exhausted ({self.pool_pages} pages)"
@@ -1924,6 +1929,9 @@ class _NemochonkPagedKVStore:
             if self._refcounts[page] <= 1:
                 continue
             new_page = self._new_page()
+            if self._refcounts[page] <= 1:  # Its other owner was just reclaimed.
+                self._free_pages.append(new_page)
+                continue
             self._copy_page(page, new_page)
             self._refcounts[page] -= 1
             self._refcounts[new_page] = 1
@@ -2100,9 +2108,7 @@ class NemochonkDeviceRunner:
         # busy (hipFree synchronizes and was draining ~0.5 s at 16K tokens).
         self._lowp_retired: list[int] = []
         self._decode_batch_active = False
-        self.max_prefix_entries = 4
-        self._prefix_entries: list[_NemochonkPrefixEntry] = []
-        self.prefix_checkpoint_position = 0
+        self._prefixes = PrefixStore(self._release_prefix_entry, _PREFIX_STATE_BYTES)
         self._allocate_workspace()
         self._allocate_state()
 
@@ -2333,6 +2339,7 @@ class NemochonkDeviceRunner:
             storage_dtype=DType.INT8 if self.fp8_kv_cache else DType.BF16,
             glue=self.glue,
         )
+        self.kv_store.reclaim = self._prefixes.evict
         for block in self.spec.blocks:
             if block.is_gdp:
                 continue
@@ -2363,154 +2370,15 @@ class NemochonkDeviceRunner:
             entries.append((gdp_state, state_bytes))
         return entries
 
-    def _alloc_prefix_gdp_snapshot(self, slot: int) -> list[tuple[int, int]]:
-        return [
-            (self.allocator.alloc(nbytes, zero=True), nbytes)
-            for _live, nbytes in self._state_entries_for_slot(slot)
-        ]
-
     def _release_prefix_entry(self, entry: _NemochonkPrefixEntry) -> None:
-        if entry.pages:
-            self.kv_store.release_pages(entry.pages)
-            entry.pages = ()
-        for ptr, _nbytes in entry.gdp_entries:
-            if ptr:
-                try:
-                    self.allocator.free(ptr)
-                except KeyError:
-                    pass
-        entry.gdp_entries = []
-        if entry.hidden_ptr:
-            try:
-                self.allocator.free(entry.hidden_ptr)
-            except KeyError:
-                pass
-            entry.hidden_ptr = 0
-            entry.hidden_bytes = 0
-        if entry.mtp_pages and entry.mtp_runner is not None:
+        self.kv_store.release_pages(entry.pages)
+        if entry.mtp_runner is not None:
             entry.mtp_runner.release_prefix_pages(entry.mtp_pages)
-            entry.mtp_pages = ()
-        entry.mtp_runner = None
-        entry.mtp_position = 0
-        try:
-            self._prefix_entries.remove(entry)
-        except ValueError:
-            pass
-
-    def _prepare_kv_write(self, slot: int, start_pos: int, tokens: int) -> None:
-        while True:
-            try:
-                self.kv_store.prepare_write(slot, start_pos, tokens)
-                return
-            except MemoryError:
-                if not self._prefix_entries:
-                    raise
-                victim = min(
-                    self._prefix_entries, key=lambda entry: entry.last_used
-                )
-                self._release_prefix_entry(victim)
-
-    def _save_prefix_entry(
-        self,
-        tokens: Sequence[int] | None,
-        position: int,
-        *,
-        slot: int = 0,
-        key: str | None = None,
-        hidden_prefix_ptr: int = 0,
-        mtp_runner: Any = None,
-        mtp_position: int = 0,
-        visual_tags: Sequence[int] | None = None,
-    ) -> _NemochonkPrefixEntry:
-        position = int(position)
-        if position <= 0 or position > self.context_length:
-            raise ValueError(
-                f"prefix checkpoint position {position} is outside 1..{self.context_length}"
-            )
-        token_tuple = () if tokens is None else tuple(int(token) for token in tokens)
-        if token_tuple and len(token_tuple) != position:
-            raise ValueError("prefix entry tokens must match its position")
-        tag_tuple = () if visual_tags is None else tuple(int(tag) for tag in visual_tags)
-        if tag_tuple:
-            if not token_tuple or len(tag_tuple) != position:
-                raise ValueError("prefix entry visual tags must match its position")
-            if any(tag < 0 or tag >= 1 << 64 for tag in tag_tuple):
-                raise ValueError("prefix entry visual tags must be uint64 values")
-        hidden_prefix_ptr = int(hidden_prefix_ptr)
-        if hidden_prefix_ptr < 0:
-            raise ValueError("prefix hidden source pointer must be non-negative")
-        mtp_position = int(mtp_position)
-        if mtp_position < 0:
-            raise ValueError("prefix MTP position must be non-negative")
-        if mtp_runner is not None and mtp_position > self.context_length:
-            raise ValueError("prefix MTP position exceeds context length")
-        # Replace an identical token+content entry, and evict LRU entries
-        # beyond the cap. Different images with the same placeholder token ids
-        # keep separate entries until LRU eviction.
-        for existing in list(self._prefix_entries):
-            if token_tuple and existing.tokens == token_tuple and existing.visual_tags == tag_tuple:
-                preserve = (
-                    existing.hidden_ptr and not hidden_prefix_ptr
-                ) or (
-                    existing.mtp_runner is not None and mtp_runner is None
-                )
-                if preserve:
-                    existing.last_used = time.monotonic()
-                    return existing
-                self._release_prefix_entry(existing)
-        while len(self._prefix_entries) >= self.max_prefix_entries:
-            victim = min(self._prefix_entries, key=lambda item: item.last_used)
-            self._release_prefix_entry(victim)
-        gdp_entries = self._alloc_prefix_gdp_snapshot(slot)
-        live_entries = self._state_entries_for_slot(slot)
-        for (live, live_bytes), (saved, saved_bytes) in zip(
-            live_entries, gdp_entries, strict=True
-        ):
-            if live_bytes != saved_bytes:
-                raise RuntimeError("prefix checkpoint state size changed")
-            _memcpy_async_or_sync(
-                self.runtime,
-                saved,
-                live,
-                live_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-        pages = self.kv_store.retain_prefix(slot, position)
-        hidden_bytes = position * self.spec.hidden_size * 2 if hidden_prefix_ptr else 0
-        hidden_ptr = self.allocator.alloc(hidden_bytes) if hidden_bytes else 0
-        if hidden_ptr:
-            _memcpy_async_or_sync(
-                self.runtime,
-                hidden_ptr,
-                hidden_prefix_ptr,
-                hidden_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-        mtp_pages: tuple[int, ...] = ()
-        if mtp_runner is not None and mtp_position > 0:
-            mtp_pages = mtp_runner.retain_prefix_pages(slot, mtp_position)
-        entry = _NemochonkPrefixEntry(
-            tokens=token_tuple,
-            position=position,
-            gdp_entries=gdp_entries,
-            pages=pages,
-            key=key,
-            last_used=time.monotonic(),
-            hidden_ptr=hidden_ptr,
-            hidden_bytes=hidden_bytes,
-            mtp_runner=mtp_runner,
-            mtp_pages=mtp_pages,
-            mtp_position=mtp_position,
-            visual_tags=tag_tuple,
-        )
-        self._prefix_entries.append(entry)
-        self.prefix_checkpoint_position = position
-        return entry
-
-    def save_prefix_checkpoint(self, position: int, *, slot: int = 0) -> None:
-        """Save the resident GDP state and retain the slot's paged KV prefix."""
-
-        self._save_prefix_entry(None, position, slot=slot)
+        for ptr in (*(ptr for ptr, _nbytes in entry.gdp_entries), entry.hidden_ptr):
+            if ptr:
+                self.allocator.free(ptr)
+        entry.pages = entry.mtp_pages = ()
+        entry.gdp_entries, entry.hidden_ptr, entry.mtp_runner = [], 0, None
 
     def save_prefix_tokens(
         self,
@@ -2518,22 +2386,65 @@ class NemochonkDeviceRunner:
         position: int,
         *,
         slot: int = 0,
-        key: str | None = None,
         hidden_prefix_ptr: int = 0,
         mtp_runner: Any = None,
         mtp_position: int = 0,
         visual_tags: Sequence[int] | None = None,
-    ) -> _NemochonkPrefixEntry:
-        return self._save_prefix_entry(
-            tokens,
-            position,
-            slot=slot,
-            key=key,
-            hidden_prefix_ptr=hidden_prefix_ptr,
-            mtp_runner=mtp_runner,
-            mtp_position=mtp_position,
-            visual_tags=visual_tags,
-        )
+    ) -> _NemochonkPrefixEntry | None:
+        """Store the slot's recurrent state and share its KV pages for prompts that start with ``tokens``.
+
+        Returns None when there is no memory for the state.
+        """
+
+        position = int(position)
+        if position <= 0 or position > self.context_length:
+            raise ValueError(f"prefix position {position} is outside 1..{self.context_length}")
+        if len(tokens) != position:
+            raise ValueError("prefix tokens must match the position")
+        if visual_tags is not None and len(visual_tags) != position:
+            raise ValueError("prefix visual tags must match the position")
+        hidden_prefix_ptr = int(hidden_prefix_ptr)
+        if hidden_prefix_ptr < 0:
+            raise ValueError("prefix hidden source pointer must be non-negative")
+        mtp_position = int(mtp_position)
+        if not 0 <= mtp_position <= self.context_length:
+            raise ValueError("prefix MTP position is outside the context")
+        key = prefix_keys(tokens, (position,), visual_tags)[position]
+        stored = self._prefixes.get(key)
+        if stored is not None:
+            old = stored.state
+            if (hidden_prefix_ptr and not old.hidden_ptr) or (mtp_runner is not None and old.mtp_runner is None):
+                self._prefixes.remove(stored)  # A draft head can use the new entry, and not this one.
+        live = self._state_entries_for_slot(slot)
+        hidden_bytes = position * self.spec.hidden_size * 2 if hidden_prefix_ptr else 0
+
+        def save() -> _NemochonkPrefixEntry | None:
+            entry = _NemochonkPrefixEntry(
+                position=position, gdp_entries=[], pages=(),
+                visual=visual_tags is not None and any(int(tag) for tag in visual_tags),
+            )
+            try:
+                for _live, nbytes in live:
+                    entry.gdp_entries.append((self.allocator.alloc(nbytes), nbytes))
+                entry.hidden_ptr = self.allocator.alloc(hidden_bytes)
+            except NemochonkDeviceError:
+                self._release_prefix_entry(entry)
+                return None  # Generation needs the memory more than a later prompt does.
+            entry.hidden_bytes = hidden_bytes
+            copies = [(saved, ptr, n) for (ptr, n), (saved, _n) in zip(live, entry.gdp_entries, strict=True)]
+            if hidden_bytes:
+                copies.append((entry.hidden_ptr, hidden_prefix_ptr, hidden_bytes))
+            for dst, src, nbytes in copies:
+                _memcpy_async_or_sync(self.runtime, dst, src, nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+            entry.pages = self.kv_store.retain_prefix(slot, position)
+            if mtp_runner is not None:
+                entry.mtp_runner, entry.mtp_position = mtp_runner, mtp_position
+                entry.mtp_pages = mtp_runner.retain_prefix_pages(slot, mtp_position)
+                mtp_runner.kv_store.reclaim = self._prefixes.evict
+            return entry
+
+        stored = self._prefixes.add(key, position, sum(n for _ptr, n in live) + hidden_bytes, save)
+        return None if stored is None else stored.state
 
     def match_prefix_entry(
         self,
@@ -2541,42 +2452,17 @@ class NemochonkDeviceRunner:
         *,
         require_hidden: bool = False,
         require_mtp: bool = False,
-        ttl_seconds: float | None = None,
-        now: float | None = None,
         prompt_visual_tags: Sequence[int] | None = None,
     ) -> _NemochonkPrefixEntry | None:
-        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
+        """The longest stored prefix that leaves at least one prompt token to evaluate."""
 
-        prompt = tuple(int(token) for token in prompt_tokens)
-        current = time.monotonic() if now is None else float(now)
-        best: _NemochonkPrefixEntry | None = None
-        stale: list[_NemochonkPrefixEntry] = []
-        for entry in list(self._prefix_entries):
-            if ttl_seconds is not None and current - entry.last_used > float(ttl_seconds):
-                stale.append(entry)
-                continue
-            if not entry.tokens or len(entry.tokens) >= len(prompt):
-                continue
-            if require_hidden and not entry.hidden_ptr:
-                continue
-            if require_mtp and entry.mtp_runner is None:
-                continue
-            if prompt[: len(entry.tokens)] != entry.tokens:
-                continue
-            if not visual_prefix_tags_match(
-                entry.visual_tags, prompt_visual_tags, len(entry.tokens)
-            ):
-                continue
-            if best is None or len(entry.tokens) > len(best.tokens):
-                best = entry
-        for entry in stale:
-            self._release_prefix_entry(entry)
-        if best is not None:
-            best.last_used = current
-            self.kv_store.hits += 1
-        else:
-            self.kv_store.misses += 1
-        return best
+        stored = self._prefixes.find(
+            prompt_tokens,
+            prompt_visual_tags,
+            usable=lambda entry: (entry.hidden_ptr or not require_hidden)
+            and (entry.mtp_runner is not None or not require_mtp),
+        )
+        return None if stored is None else stored.state
 
     def _restore_prefix_entry(
         self,
@@ -2588,8 +2474,8 @@ class NemochonkDeviceRunner:
         mtp_runner: Any = None,
         require_mtp: bool = False,
     ) -> bool:
-        if entry not in self._prefix_entries:
-            return False
+        if not entry.gdp_entries and not entry.pages:
+            return False  # Evicted since it was matched.
         hidden_dst = int(hidden_dst)
         if hidden_dst < 0:
             return False
@@ -2634,7 +2520,6 @@ class NemochonkDeviceRunner:
             ):
                 return False
         self.kv_store.set_live_count(slot, entry.position)
-        entry.last_used = time.monotonic()
         if int(slot) == 0:
             self.position = entry.position
         return True
@@ -2658,50 +2543,19 @@ class NemochonkDeviceRunner:
             require_mtp=require_mtp,
         )
 
-    def restore_prefix_checkpoint(
-        self,
-        position: int,
-        *,
-        slot: int = 0,
-        visual_tags: Sequence[int] | None = None,
-    ) -> bool:
-        """Restore a saved state into one slot; returns False when unavailable."""
-
-        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
-
-        position = int(position)
-        if position <= 0:
-            return False
-        candidates = [
-            entry
-            for entry in self._prefix_entries
-            if entry.position == position
-            and visual_prefix_tags_match(entry.visual_tags, visual_tags, position)
-        ]
-        if not candidates:
-            return False
-        entry = max(candidates, key=lambda item: item.last_used)
-        return self._restore_prefix_entry(entry, int(slot))
-
-    def clear_prefix_checkpoint(self) -> None:
-        for entry in list(self._prefix_entries):
-            self._release_prefix_entry(entry)
-        self.prefix_checkpoint_position = 0
+    def clear_prefixes(self) -> None:
+        self._prefixes.clear()
 
     def prefix_cache_observability(self) -> dict[str, Any]:
+        entries = [stored.state for stored in self._prefixes]
         return {
-            "entries": len(self._prefix_entries),
-            "hidden_entries": sum(
-                1 for entry in self._prefix_entries if entry.hidden_ptr
-            ),
-            "mtp_entries": sum(
-                1 for entry in self._prefix_entries if entry.mtp_runner is not None
-            ),
-            "visual_entries": sum(
-                1 for entry in self._prefix_entries if any(entry.visual_tags)
-            ),
-            "hits": int(self.kv_store.hits),
-            "misses": int(self.kv_store.misses),
+            "entries": len(entries),
+            "state_bytes": self._prefixes.nbytes,
+            "hidden_entries": sum(1 for entry in entries if entry.hidden_ptr),
+            "mtp_entries": sum(1 for entry in entries if entry.mtp_runner is not None),
+            "visual_entries": sum(1 for entry in entries if entry.visual),
+            "hits": self._prefixes.hits,
+            "misses": self._prefixes.misses,
             "used_pages": self.kv_store.used_pages,
             "free_pages": self.kv_store.free_page_count,
             "pool_pages": self.kv_store.pool_pages,
@@ -3794,7 +3648,7 @@ class NemochonkDeviceRunner:
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
         if self.kv_store.layers:
-            self._prepare_kv_write(0, start_pos, tokens)
+            self.kv_store.prepare_write(0, start_pos, tokens)
             self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
@@ -4589,7 +4443,7 @@ class NemochonkDeviceRunner:
                 )
         if self.kv_store.layers:
             for slot, _ids, start_pos, rows, _row_offset in parsed:
-                self._prepare_kv_write(slot, start_pos, rows)
+                self.kv_store.prepare_write(slot, start_pos, rows)
                 self.kv_store.set_live_count(slot, start_pos + rows)
         if len(parsed) == 1:
             all_ids = parsed[0][1]
@@ -5519,8 +5373,7 @@ class NemochonkMTPDeviceRunner:
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
         pool_pages = (
-            # Reserve four slot-widths for retained radix prefix entries,
-            # matching the target runner's prefix-entry cap.
+            # Room for the pages of stored prefixes; the pool reclaims them when it runs out.
             (self.state_slots + 4) * max_pages
             if self.kv_pool_pages is None
             else self.kv_pool_pages

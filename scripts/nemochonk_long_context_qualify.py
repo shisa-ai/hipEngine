@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Real-checkpoint NemoChonk long-context qualification checks.
 
-Covers scheduler prefill chunk-size equivalence, paged KV pool pressure
-eviction, and prefix TTL expiry at explicit context lengths.  Long-generation
+Covers scheduler prefill chunk-size equivalence and paged KV pool pressure
+eviction at explicit context lengths.  Long-generation
 throughput/parity is measured separately by ``scripts/nemochonk_bench.py``.
 """
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -228,7 +227,7 @@ def run_paged_pressure(
     generator = _load_generator(model_path, context_length)
     try:
         device = generator._ensure_runner()
-        device.clear_prefix_checkpoint()
+        device.clear_prefixes()
         prompt_prefix = _make_prompt(generator, 512)
         device.forward_batch(
             [NemochonkBatchSegment(0, prompt_prefix, 0)],
@@ -277,126 +276,12 @@ def run_paged_pressure(
         generator.close()
 
 
-def run_ttl_check(
-    model_path: Path,
-    *,
-    context_length: int,
-) -> dict[str, Any]:
-    generator = _load_generator(model_path, context_length)
-    try:
-        adapter = SubmitPollTextGenerator(
-            generator,
-            capacity=1,
-            config=EngineLoopConfig(
-                max_active_requests=1,
-                max_prefill_chunk_tokens=512,
-                prefill_decode_policy="protect_ttft",
-                prefix_cache="radix",
-            ),
-        )
-        try:
-            prompt = _make_prompt(generator, 512)
-            extended = _make_prompt(generator, 520)
-            later = _make_prompt(generator, 528)
-            first = _wait(
-                adapter,
-                adapter.submit_detailed(
-                    GenerationRequest(
-                        prompts=(prompt,),
-                        max_tokens=2,
-                        temperature=0.0,
-                        top_p=1.0,
-                        ignore_eos=True,
-                        resident_session_key="ttl-check",
-                        resident_session_cache_action="append_all",
-                    )
-                ),
-            )
-            reused = _wait(
-                adapter,
-                adapter.submit_detailed(
-                    GenerationRequest(
-                        prompts=(extended,),
-                        max_tokens=2,
-                        temperature=0.0,
-                        top_p=1.0,
-                        ignore_eos=True,
-                        resident_session_key="ttl-check",
-                        resident_session_cache_action="append_all",
-                    )
-                ),
-            )
-            fresh_extended = _wait(
-                adapter,
-                adapter.submit_detailed(
-                    GenerationRequest(
-                        prompts=(extended,),
-                        max_tokens=2,
-                        temperature=0.0,
-                        top_p=1.0,
-                        ignore_eos=True,
-                    )
-                ),
-            )
-            device = adapter._runner._device_runner
-            entries = list(device._prefix_entries)
-            if not entries:
-                raise RuntimeError("TTL check expected a retained prefix entry")
-            entries[0].last_used = time.monotonic() - 10_000.0
-            expired = _wait(
-                adapter,
-                adapter.submit_detailed(
-                    GenerationRequest(
-                        prompts=(later,),
-                        max_tokens=2,
-                        temperature=0.0,
-                        top_p=1.0,
-                        ignore_eos=True,
-                        resident_session_key="ttl-check",
-                        resident_session_cache_action="append_all",
-                    )
-                ),
-            )
-            fresh_later = _wait(
-                adapter,
-                adapter.submit_detailed(
-                    GenerationRequest(
-                        prompts=(later,),
-                        max_tokens=2,
-                        temperature=0.0,
-                        top_p=1.0,
-                        ignore_eos=True,
-                    )
-                ),
-            )
-            reused_cache = reused.telemetry.diagnostics["prefix_cache"]
-            expired_cache = expired.telemetry.diagnostics["prefix_cache"]
-            return {
-                "context_length": context_length,
-                "first_reused_tokens": first.telemetry.diagnostics["prefix_cache"].get(
-                    "reused_tokens", 0
-                ),
-                "reused_tokens": reused_cache.get("reused_tokens", 0),
-                "reused_matches_fresh": (
-                    reused.generated_token_ids == fresh_extended.generated_token_ids
-                ),
-                "expired_reused_tokens": expired_cache.get("reused_tokens", 0),
-                "expired_matches_fresh": (
-                    expired.generated_token_ids == fresh_later.generated_token_ids
-                ),
-            }
-        finally:
-            adapter.close()
-    finally:
-        generator.close()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="NemoChonk snapshot path")
     parser.add_argument(
         "--check",
-        choices=("all", "chunk", "paged", "ttl"),
+        choices=("all", "chunk", "paged"),
         default="all",
     )
     parser.add_argument("--context-length", type=int, default=8192)
@@ -415,8 +300,6 @@ def main() -> None:
         result["paged_pressure"] = run_paged_pressure(
             model_path, context_length=args.context_length
         )
-    if args.check in ("all", "ttl"):
-        result["ttl"] = run_ttl_check(model_path, context_length=args.context_length)
     print(json.dumps(result, indent=2))
 
 

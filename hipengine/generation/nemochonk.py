@@ -39,6 +39,7 @@ from hipengine.generation.sampling import (
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.loading.nemochonk import load_nemochonk_spec
 from hipengine.loading.nemochonk_gguf import NemochonkGGUFWeights
+from hipengine.kvcache.prefix_store import prefix_cache_diagnostics
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.safetensors import WeightIndex
 from hipengine.models.nemochonk import (
@@ -61,7 +62,6 @@ from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
-_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS = 600.0
 _SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 _SUFFIX_EXTEND_MIN_MATCH = 8
 _MAX_SUFFIX_VERIFY_ROWS = 7
@@ -293,14 +293,6 @@ class NemochonkGenerator:
         default_factory=lambda: resolve_prefix_cache_mode(None),
         init=False,
         repr=False,
-    )
-    _prefix_checkpoint_tokens: tuple[int, ...] = field(
-        default_factory=tuple, init=False, repr=False
-    )
-    _prefix_checkpoint_key: str | None = field(default=None, init=False, repr=False)
-    _prefix_checkpoint_at: float | None = field(default=None, init=False, repr=False)
-    _prefix_checkpoint_visual_tags: tuple[int, ...] = field(
-        default_factory=tuple, init=False, repr=False
     )
     _grammar_tokenizer: Any | None = field(default=None, init=False, repr=False)
 
@@ -561,12 +553,8 @@ class NemochonkGenerator:
             getattr(config, "prefix_cache", None)
         )
         if self._prefix_cache_mode == "off":
-            self._prefix_checkpoint_tokens = ()
-            self._prefix_checkpoint_key = None
-            self._prefix_checkpoint_at = None
-            self._prefix_checkpoint_visual_tags = ()
             if self._runner is not None:
-                self._runner.clear_prefix_checkpoint()
+                self._runner.clear_prefixes()
 
     # -- text --------------------------------------------------------------
     def tokenize(self, text: str) -> tuple[int, ...]:
@@ -730,7 +718,7 @@ class NemochonkGenerator:
                 return self._mtp_runner
             resident = self._resident_model_runner
             if resident is not None and resident._device_runner is not None:
-                resident._device_runner.clear_prefix_checkpoint()
+                resident._device_runner.clear_prefixes()
             self._mtp_runner.close()
             self._mtp_runner = None
         mtp_runner = NemochonkMTPDeviceRunner(
@@ -1020,14 +1008,9 @@ class NemochonkGenerator:
             ),
             event="generation_complete",
             diagnostics={
-                "prefix_cache": {
-                    "mode": self._prefix_cache_mode,
-                    "lookup": self._prefix_cache_mode != "off",
-                    "matched_tokens": int(reused_tokens),
-                    "reused_tokens": int(reused_tokens),
-                    "prefilled_tokens": int(prompt_tokens) - int(reused_tokens),
-                    "source_kind": "resident_session",
-                }
+                "prefix_cache": prefix_cache_diagnostics(
+                    mode=self._prefix_cache_mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
+                    source_kind="resident_session")
             },
         )
 
@@ -1039,48 +1022,10 @@ class NemochonkGenerator:
         *,
         prompt_visual_tags: Sequence[int] | None = None,
     ) -> int:
-        from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
-
-        if self._prefix_cache_mode == "off":
+        if self._prefix_cache_mode == "off" or (request.resident_session_key is None and prompt_visual_tags is None):
             return 0
-        key = request.resident_session_key
-        if key is None:
-            if prompt_visual_tags is None:
-                return 0
-            entry = runner.match_prefix_entry(
-                prompt_ids,
-                prompt_visual_tags=prompt_visual_tags,
-                ttl_seconds=_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS,
-            )
-            if entry is None or not runner.restore_prefix_entry(entry):
-                return 0
-            self._prefix_checkpoint_tokens = entry.tokens
-            self._prefix_checkpoint_key = None
-            self._prefix_checkpoint_visual_tags = entry.visual_tags
-            self._prefix_checkpoint_at = time.monotonic()
-            return len(entry.tokens)
-        tokens = self._prefix_checkpoint_tokens
-        if (
-            self._prefix_checkpoint_key != str(key)
-            or not tokens
-            or self._prefix_checkpoint_at is None
-            or time.monotonic() - self._prefix_checkpoint_at
-            > _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS
-        ):
-            return 0
-        if len(prompt_ids) <= len(tokens):
-            return 0
-        if tuple(int(token) for token in prompt_ids[: len(tokens)]) != tokens:
-            return 0
-        if not visual_prefix_tags_match(
-            self._prefix_checkpoint_visual_tags, prompt_visual_tags, len(tokens)
-        ):
-            return 0
-        if not runner.restore_prefix_checkpoint(
-            len(tokens), visual_tags=prompt_visual_tags
-        ):
-            return 0
-        return len(tokens)
+        entry = runner.match_prefix_entry(prompt_ids, prompt_visual_tags=prompt_visual_tags)
+        return entry.position if entry is not None and runner.restore_prefix_entry(entry) else 0
 
     def _maybe_save_prefix_checkpoint(
         self,
@@ -1104,26 +1049,13 @@ class NemochonkGenerator:
         position = int(runner.position)
         if position <= 0 or position % runner.max_tokens != 0:
             return
-        prompt_tuple = tuple(int(token) for token in prompt_ids)
-        if position > len(prompt_tuple):
+        if position > len(prompt_ids):
             return
-        tokens = prompt_tuple[:position]
-        prompt_tags = None
-        if visual_tags is not None:
-            tag_array = np.asarray(visual_tags, dtype=np.uint64).reshape(-1)
-            if tag_array.size < position:
-                raise ValueError("visual tags do not cover the prefix checkpoint position")
-            prompt_tags = tuple(int(tag) for tag in tag_array[:position])
         runner.save_prefix_tokens(
-            tokens,
+            prompt_ids[:position],
             position,
-            key=None if key is None else str(key),
-            visual_tags=prompt_tags,
+            visual_tags=None if visual_tags is None else visual_tags[:position],
         )
-        self._prefix_checkpoint_tokens = tokens
-        self._prefix_checkpoint_key = None if key is None else str(key)
-        self._prefix_checkpoint_at = time.monotonic()
-        self._prefix_checkpoint_visual_tags = () if prompt_tags is None else prompt_tags
 
     def _prefill(
         self,
@@ -2132,14 +2064,9 @@ class NemochonkGenerator:
             event="generation_complete",
             diagnostics={
                 "specdec2_mtp2": accounting,
-                "prefix_cache": {
-                    "mode": prefix_cache_mode,
-                    "lookup": prefix_cache_mode != "off",
-                    "matched_tokens": int(reused_tokens),
-                    "reused_tokens": int(reused_tokens),
-                    "prefilled_tokens": int(prompt_tokens) - int(reused_tokens),
-                    "source_kind": "resident_session",
-                },
+                "prefix_cache": prefix_cache_diagnostics(
+                    mode=prefix_cache_mode, prompt_tokens=prompt_tokens, reused_tokens=reused_tokens,
+                    source_kind="resident_session"),
             },
         )
 
@@ -2267,9 +2194,6 @@ class NemochonkResidentModelRunner:
         self._free_slots: list[int] = list(range(self.capacity))
         self._prepared = False
         self._closed = False
-        self._prefix_checkpoint_key: str | None = None
-        self._prefix_checkpoint_tokens: tuple[int, ...] = ()
-        self._prefix_checkpoint_at: float | None = None
 
     @property
     def active_request_ids(self) -> tuple[int, ...]:
@@ -2305,11 +2229,8 @@ class NemochonkResidentModelRunner:
             1, int(getattr(config, "max_prefill_chunk_tokens", 512))
         )
         if getattr(self.generator, "_prefix_cache_mode", "off") == "off":
-            self._prefix_checkpoint_key = None
-            self._prefix_checkpoint_tokens = ()
-            self._prefix_checkpoint_at = None
             if self._device_runner is not None:
-                self._device_runner.clear_prefix_checkpoint()
+                self._device_runner.clear_prefixes()
 
     def _device_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
         """Prompt tokens to collect before a device call.
@@ -2738,7 +2659,6 @@ class NemochonkResidentModelRunner:
             row.prompt_ids,
             require_hidden=speculative,
             require_mtp=speculative,
-            ttl_seconds=_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS,
         )
         if entry is None:
             return 0
@@ -2755,10 +2675,7 @@ class NemochonkResidentModelRunner:
         if speculative:
             row.mtp_prefill_initialized = True
             row.mtp_prefill_count = int(entry.mtp_position)
-        self._prefix_checkpoint_tokens = entry.tokens
-        self._prefix_checkpoint_key = entry.key
-        self._prefix_checkpoint_at = time.monotonic()
-        return len(entry.tokens)
+        return entry.position
 
     def _maybe_save_prefix_checkpoint(
         self,
@@ -2767,7 +2684,6 @@ class NemochonkResidentModelRunner:
     ) -> None:
         if not self._prefix_checkpoints_wanted(row):
             return
-        request = row.request
         device = self._require_device_runner()
         if position <= 0 or position % self._checkpoint_step(device) != 0:
             return
@@ -2788,20 +2704,14 @@ class NemochonkResidentModelRunner:
                 )
             hidden_prefix_ptr = int(row.prompt_hidden_ptr)
             mtp_position = int(row.mtp_prefill_count)
-        key = request.resident_session_key
-        tokens = tuple(int(token) for token in row.prompt_ids[:position])
         device.save_prefix_tokens(
-            tokens,
+            row.prompt_ids[:position],
             position,
             slot=int(row.slot),
-            key=None if key is None else str(key),
             hidden_prefix_ptr=hidden_prefix_ptr,
             mtp_runner=mtp_runner,
             mtp_position=mtp_position,
         )
-        self._prefix_checkpoint_tokens = tokens
-        self._prefix_checkpoint_key = None if key is None else str(key)
-        self._prefix_checkpoint_at = time.monotonic()
 
     def _append_speculative_pending(
         self, row: _NemochonkResidentRow, token_id: int
@@ -3692,12 +3602,9 @@ class NemochonkResidentModelRunner:
             self._rows.clear()
             self._outputs.clear()
             if self._device_runner is not None:
-                self._device_runner.clear_prefix_checkpoint()
+                self._device_runner.clear_prefixes()
                 self._device_runner.close()
                 self._device_runner = None
-            self._prefix_checkpoint_key = None
-            self._prefix_checkpoint_tokens = ()
-            self._prefix_checkpoint_at = None
             if getattr(self.generator, "_resident_model_runner", None) is self:
                 self.generator._resident_model_runner = None
             self._prepared = False

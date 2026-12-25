@@ -906,6 +906,31 @@ def test_default_stream_preserves_terminal_cancellation_after_live_chunks():
         service.close()
 
 
+@pytest.mark.parametrize("many", [False, True])
+def test_the_last_streamed_chunk_reports_the_reused_prompt(many) -> None:
+    """Models report reuse on the finished result; their stream chunks need not repeat it."""
+
+    class Driver(_FakeSoleDriver):
+        def take_result(self, submission):
+            return [replace(output, telemetry={
+                "decode_state": {"row_index": 0}, "diagnostics": {"prefix_cache": {"reused_tokens": 512}},
+            }) for output in super().take_result(submission)]
+
+    service = EngineService(Driver())
+    try:
+        request = _request("stream:3")
+        if many:
+            request = replace(request, prompts=("stream:3", "stream:3"))
+        chunks = list((service.stream_many_detailed if many else service.stream_detailed)(request))
+    finally:
+        service.close()
+    for row in range(1 + many):
+        mine = [chunk for chunk in chunks if chunk.telemetry.decode_state.row_index == row]
+        assert [chunk.text for chunk in mine] == ["stream:3:0", "stream:3:1", "stream:3:2"]
+        assert [chunk.telemetry.diagnostics for chunk in mine] == [
+            None, None, {"prefix_cache": {"reused_tokens": 512}}]
+
+
 def test_engine_service_blocking_and_streaming_share_one_driver() -> None:
     driver = _FakeSoleDriver()
     service = EngineService(driver, command_queue_size=16)
