@@ -4,7 +4,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found); prefill publication is done, and slot construction comes before G. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found), and both are done; G is next. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
@@ -268,13 +268,32 @@ J read five classes that hold mutable state several paths share, and traced one 
 
 | Class | Change traced | Verdict |
 | --- | --- | --- |
-| `Qwen35GGUFResidentSession`, 17,662 lines | `bb81d71bd`, one last hidden row per slot | **Extract how a slot is made**, below |
+| `Qwen35GGUFResidentSession`, 17,662 lines | `bb81d71bd`, one last hidden row per slot | Extract how a slot is made: **done**, below |
 | `Qwen35GGUFResidentModelRunner`, 7,035 | `8221e5ce7`, groups kept out of each other's slots | Extract how a prefill is published: **done**, below |
 | `Qwen35GGUFMTP2Adapter`, 6,568 | `de57c5e24` and `cd70e793b`, graphs closed by other work | A question for G, below |
 | `Qwen35ParoResidentSession`, 13,333 | `4d12a81de`, delayed PM4 graphs | Stay whole. Each decision was made once: when to record in the generator, and who owns the submission in the session. Its three scratch maps are re-pointed between widths, but every graph checks their addresses |
 | `Qwen35ParoDecodeState`, 9,999 | `16d561748`, residuals written straight to the next layer | Stay whole. It launches kernels and writes ten attributes of its own, mostly caches. The change passed one argument down |
 
-**How a slot is made.** `resident_slot_view` copies every field of the batch owner's session and then resets the ones that must not be shared, by hand. H removed 22 of 64 resets by moving buffers into `ResidentStateStorage`; 42 are left. A new field is shared unless somebody remembers it. That is how the last hidden row came to be shared, and its address is still set in 17 places in 5 files, and whether that row is normalized is set separately. Move the hidden row and the commit staging buffers into the slot's storage, then have the view name what it borrows. After real work a slot borrows 11 device buffers, and only the token buffer above outlives a pass. `bb81d71bd` would have been unnecessary.
+**How a slot is made.** `resident_slot_view` copied every field of the batch owner's session and then reset the ones that must not be shared, by hand. A new field was shared unless somebody remembered it, which is how the last hidden row came to be shared. Now [the view names what it takes](../../reference/QWEN-GGUF-RUNTIME.md#what-a-slot-takes-from-its-batch-owner) and everything else starts empty. `bb81d71bd` would have been unnecessary.
+
+| Step | Commit | Result |
+| --- | --- | --- |
+| Commit tables | `41d7c3abb` | One owner instead of four copies of the logic over 14 shared fields; 598 lines fewer |
+| Last hidden row | `5c19aa8f7` | Its address and whether it is normalized are one value. They were set separately, in 17 places in 5 files |
+| The view | `bf8a44723` | 48 hand-written lines become 12, and two lists of what is taken. A test fails if construction sets anything that neither list nor the test names |
+
+The first step fixed a leak: every change in the number of rows allocated a new set of tables and kept the old one until the model closed. With Qwen3.8-27B and four slots, each wave of four requests added 9 buffers, 105 to 141 over five waves. It now stays at 95 to 96. The last step fixed a second one, found by reading: a slot that prefilled through AOTriton never destroyed its stream and two events.
+
+Checked at `bf8a44723` on gfx1151: the full unit and integration tiers, and the live files for INT8 drafting, mixed groups, graph churn, draft, sampled and shared prefix reuse, and suspended prefill. Speed did not change beyond drift. With Qwen3.8-27B through the server, 48 tokens per request, in the order before, after, after, before, each run timed twice:
+
+| Workload | Before, first run | After, two runs | Before, last run |
+| --- | --- | --- | --- |
+| One default request | 4.82 s | 4.95, 4.93 s | 4.93 s |
+| Four default requests | 10.52 s | 10.63, 10.68 s | 10.67 s |
+| Four plain requests | 9.56 s | 9.72, 9.76 s | 9.73 s |
+| Two default and two plain | 12.94 s | 12.92, 12.98 s | 12.96 s |
+
+The text was the same in every run. None of this ran on gfx1100.
 
 **How a prefill is published.** Done in `42c4cc4fc` and `e0fdc5782`. Nine places each ran a prefill, set its time and chunk count and refreshed the prefix cache. `_publish_prefill` now does all three. The DMS route keeps its own cache and stays apart. Sampled prompts had two routes of their own, now one, which runs in scheduler chunks and stops at the cached boundary as greedy does. Measured on gfx1151 with Qwen3.8-27B through the server:
 
@@ -303,11 +322,16 @@ The review of this work kept it and asked for two corrections, both in code it h
 
 It also asked for more combinations. The live tests now cover greedy and sampled requests over one prefix in both orders, penalties over the whole prompt, a second seed, cancellation, and eviction under a sampled borrower.
 
-Two gaps remain, both older. A request that drafts on a mixture-of-experts model never reuses a prefix: the draft provider's record of its position says 1 at a 512-token boundary, so its checkpoint is refused, and only `HIPENGINE_MTP2_TRACE_DECLINE` shows it. A greedy hit that leaves exactly one token to prefill decodes without drafts; a sampled one keeps them.
+Two older gaps in reuse were closed afterwards. `test_live_gguf_draft_prefix_reuse.py` checks both:
+
+| Gap | Commit | Measured on gfx1151 |
+| --- | --- | --- |
+| A request that drafts on a mixture-of-experts model never reused a prefix. The drafter runs the last prompt row late, so its position read 1 at the boundary and its checkpoint was refused | `699c72bdc` | A repeated 4,202-token prompt on Qwen3.6-35B-A3B: 4.2 s to 0.22 s |
+| A greedy hit that left exactly one token to prefill decoded without drafts | `7cd6fe0a5` | Accepted drafts after a hit, 0 to 15, the same as without the cache |
 
 **Question for G.** The adapter verifies one row in `execute_target_frontier` (484 lines) and several in `_execute_target_frontier_batch` (630). They share two helper calls and commit separately, so `8221e5ce7` had to record accepted rows in one of them only. Six places decide what to do when a target graph is missing. Can one row be a group of one without losing the device-side draft handoff? If so, G has one recovery path to unify per adapter instead of two.
 
-The recommended order is slot construction, then G, then I. [K](HOST-SCALING.md) waits for all three.
+The recommended order is G, then I. [K](HOST-SCALING.md) waits for both.
 
 The five classes are a first pass, not the whole engine, and leaving the two PARO classes whole holds for the changes traced, not for every responsibility in them. The review names where to look next: `runtime/gguf_linear.py`, `runtime/qwen4_exp_runner.py`, `runtime/laguna_gguf_runner.py`, `runtime/nemochonk_device.py`, generation for Qwen GGUF and PARO, and loading and capacity planning.
 

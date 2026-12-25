@@ -174,6 +174,28 @@ no mutable compatibility containers. Prefix clone publishes its cursor only afte
 required deferred-state flushing succeeds. The numerical copy order and existing
 speculative journal interfaces are unchanged.
 
+## What a slot takes from its batch owner
+
+`resident_slot_view` makes one session per slot. The view gets the constructor arguments
+and two named lists from `hipengine/runtime/qwen35_gguf_runner.py`:
+
+- `_SLOT_VIEW_SETTINGS`: what the owner decided when it was built, the same for every slot.
+- `_SLOT_VIEW_SCRATCH`: buffers of a single pass, which the owner allocates and frees. The
+  scheduler runs one pass at a time, so nothing a slot needs later may stay in them.
+  One exception: `_token_buf` is also the next input of a lone request's recorded graph,
+  which the scheduler closes when a second request arrives.
+
+It also shares the packed workspace below. Every other field starts from its default, so a
+new field belongs to each slot until it is named. `test_unit_qwen35_gguf_slot_view.py`
+fails if construction sets something that is neither named nor listed there as the slot's own.
+
+The row the next draft starts from is `TargetHiddenRow`, its address and whether the output
+norm was applied, published as one value. It is part of the slot's `ResidentStateStorage`,
+as is `LinearCopyTables`, the address tables of the fused Conv/GDN copy. Every copy writes
+the addresses it needs. If the copy before it went to a stream of its own, the tables wait
+for the device first; they do not keep the stream, because a decode graph destroys its own.
+Recorded graphs hold their own copy of the addresses.
+
 ## What the packed slots hold
 
 Prefill, decode, verification and decode-graph replay of several requests share one
@@ -186,7 +208,7 @@ is the only record of their contents, shared by the batch owner and its slot vie
 | `kv_rows` | Leading KV rows that equal the occupant's committed rows. Rejected speculative rows never count. |
 | `linear_current` | The packed Conv/GDN states equal the occupants' states. False when a pass worked on the sessions' own state. |
 | `deferred_layout` | Set while decode results wait in the slots and the sessions do not have them. |
-| `claim` | Counts changes of contents. Verified rows left for a later commit remember it, and the commit fails if it moved. |
+| `tickets` | One per slot, renewed when its contents change hands. Verified rows left for a later commit remember theirs, and the commit fails if it is gone or the session no longer holds the slot. |
 
 Every pass follows the same order:
 

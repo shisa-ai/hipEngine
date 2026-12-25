@@ -13859,6 +13859,8 @@ _SLOT_VIEW_SETTINGS = (
 )
 # Temporary storage of one pass, which the owner allocates and frees. The scheduler runs one
 # pass at a time, so nothing a slot needs later may stay here.
+# ``_token_buf`` is the exception: a lone request's recorded graph reads its next input from
+# it. The scheduler closes that graph when a second request arrives.
 _SLOT_VIEW_SCRATCH = (
     "_token_buf",
     "_token_host",
