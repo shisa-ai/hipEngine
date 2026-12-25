@@ -8,11 +8,6 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
-- **Fixed: drafted requests ignored their sampling settings.** On a server with more
-  than one request slot, a sampled request that ran alone and drafted got the most
-  likely tokens after its first one. Temperature, top-p and seed had no effect. This
-  concerned Qwen 3.8 27B and Qwen 3.6 35B-A3B GGUF in v0.6.0 to v0.12.0. Several slots
-  are the default, and Qwen 3.8 27B drafts by default.
 - **One rule for seeds.** A seed now draws the same numbers with the GPU sampler, the
   host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
   request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.
@@ -34,6 +29,32 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   tool-call arguments as they are generated. They used to arrive in one piece at the
   end. Streamed `logprobs` were missing for NemoChonk, Gemma 4, Muse Glimmer and
   Inkling 2 chat; they are now sent with the complete reply.
+
+## v0.12.1 - 2026-12-26
+
+This release contains one fix. It was tested on Radeon 8060S (`gfx1151`) only.
+
+- **Fixed: sampled requests got greedy text on Qwen GGUF servers that draft.** After the
+  first token, temperature, top-p and seed had no effect. Upgrade if you serve
+  Qwen3.8-27B or Qwen3.6-35B-A3B GGUF with MTP. Releases v0.6.0 to v0.12.0 contain
+  the defect. It happened when all of these were true:
+  - the server had more than one request slot, which is the default;
+  - the request drafted with MTP, which Qwen3.8-27B does by default;
+  - no other request was drafting at the same time.
+
+  Greedy requests, requests that drafted together and servers with one slot were not
+  affected. If you cannot upgrade, send `"speculative_mtp": false` with sampled requests,
+  or start the server with `--speculative-mtp-serving off`.
+
+- **Withdrawn: the sampled MTP speed of 21 September.** The benchmark history gave
+  20.31 tok/s, 1.895x plain decoding, for Qwen3.8-27B at temperature 0.7. That run had
+  this defect and measured greedy text. Speeds in the README are not affected.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.12.1
+```
 
 ## v0.12.0 - 2026-12-24
 
