@@ -5,11 +5,14 @@ Mirrors ``hipengine.kernels.cpu_reference.muse_glimmer_vision`` stage for stage
 to F32 once at load; every contraction is an exact-arithmetic sgemm, so the tower
 computes the architecture's f32 semantics rather than llama.cpp's RDNA3 MMQ /
 flash-attention shortcuts (campaign doc §3.2 records the precision finding).
+Most layers attend within windows of the image; each window is a separate product,
+which equals the reference's masked softmax over all patches.
 """
 from __future__ import annotations
 
 import numpy as np
 
+from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -24,11 +27,14 @@ from hipengine.kernels.cpu_reference.muse_glimmer_vision import (
     bilinear_resize_pos,
     normalize_pixels,
     patch_columns,
-    window_mask,
     window_permutations,
 )
 from hipengine.kernels.registry import resolve
 from hipengine.loading.gguf import GGUFReader
+
+
+# Queries scored at once. With 16,384 patches the scores of one block take 1.1 GB, those of all 17 GB.
+_ATTENTION_QUERIES = 1024
 
 
 class MuseGlimmerVisionRunner:
@@ -156,8 +162,10 @@ class MuseGlimmerVisionRunner:
             )
         pos_rows = bilinear_resize_pos(pos_table, cfg.pos_grid, gw, gh)
         sp_perm, inv_perm, pos_w, pos_h, slens = window_permutations(gw, gh, cfg.pos_grid)
-        mask = window_mask(n, slens)
+        ends = np.cumsum(slens).tolist()
+        windows = list(zip([0, *ends[:-1]], ends, strict=True))
 
+        runtime = get_hip_runtime()
         buffers: list[DeviceBuffer] = []
 
         def alloc(shape, dtype=np.float32, value=None) -> int:
@@ -187,12 +195,11 @@ class MuseGlimmerVisionRunner:
             inv_buf = alloc((n,), dtype=np.int32, value=inv_perm.astype(np.int32))
             pw_buf = alloc((n,), dtype=np.int32, value=pos_w.astype(np.int32))
             ph_buf = alloc((n,), dtype=np.int32, value=pos_h.astype(np.int32))
-            mask_buf = alloc(mask.shape, value=mask)
             x, xn, permuted = [alloc((n, h)) for _ in range(3)]
             q, k, v = [alloc((n, h)) for _ in range(3)]
             q_rot, k_rot = [alloc((n, h)) for _ in range(2)]
             qh, kh, vh = [alloc((n, h)) for _ in range(3)]
-            scores = alloc((heads, n, n))
+            scores = alloc((heads, min(n, _ATTENTION_QUERIES), n))
             context, attended, projected = [alloc((n, h)) for _ in range(3)]
             ff = alloc((n, inter))
             shuffled = alloc((m, h * f * f))
@@ -210,6 +217,7 @@ class MuseGlimmerVisionRunner:
                                           np.ascontiguousarray(_debug_inject['pre_ln'], dtype=np.float32))
             scale = float(dim) ** -0.5
             for il in range(cfg.n_layers):
+                runtime.stream_synchronize(0)  # Keeps the queue short, so that a cancelled encode ends here.
                 if request is not None:
                     raise_if_generation_deadline_expired(request)
                 prefix = f'v.blk.{il}'
@@ -222,20 +230,24 @@ class MuseGlimmerVisionRunner:
                 self.ops['elementwise'](q_rot, 0, q_rot, n * h, 2, scale)
                 for src, dst in ((q_rot, qh), (k_rot, kh), (v, vh)):
                     self.ops['transpose'](src, dst, n, heads, dim, 0)
-                # scores[h] = Q[h] K[h]^T, row-major [head, query, key].
-                self.blas.sgemm_strided_batched(
-                    kh, qh, scores, m=n, n=n, k=dim,
-                    lda=dim, ldb=dim, ldc=n, stride_a=n * dim, stride_b=n * dim,
-                    stride_c=n * n, batch=heads, trans_a=True, trans_b=False,
-                )
                 is_global = il == cfg.n_layers - 1 or (il + 1) % cfg.sparse_factor == 0
-                self.ops['softmax'](scores, 0 if is_global else mask_buf, heads * n, n, n)
-                # context[h] = softmax(scores)[h] V[h], row-major [head, query, channel].
-                self.blas.sgemm_strided_batched(
-                    vh, scores, context, m=dim, n=n, k=n,
-                    lda=dim, ldb=n, ldc=dim, stride_a=n * dim, stride_b=n * n,
-                    stride_c=n * dim, batch=heads, trans_a=False, trans_b=False,
-                )
+                for start, end in [(0, n)] if is_global else windows:
+                    keys = end - start
+                    for first in range(start, end, _ATTENTION_QUERIES):
+                        queries = min(_ATTENTION_QUERIES, end - first)
+                        # scores[h] = Q[h] K[h]^T, row-major [head, query, key].
+                        self.blas.sgemm_strided_batched(
+                            kh + start * dim * 4, qh + first * dim * 4, scores, m=keys, n=queries, k=dim,
+                            lda=dim, ldb=dim, ldc=keys, stride_a=n * dim, stride_b=n * dim,
+                            stride_c=queries * keys, batch=heads, trans_a=True, trans_b=False,
+                        )
+                        self.ops['softmax'](scores, 0, heads * queries, keys, queries)
+                        # context[h] = softmax(scores)[h] V[h], row-major [head, query, channel].
+                        self.blas.sgemm_strided_batched(
+                            vh + start * dim * 4, scores, context + first * dim * 4, m=dim, n=queries, k=keys,
+                            lda=dim, ldb=keys, ldc=dim, stride_a=n * dim, stride_b=queries * keys,
+                            stride_c=n * dim, batch=heads, trans_a=False, trans_b=False,
+                        )
                 self.ops['transpose'](context, attended, n, heads, dim, 1)
                 linear(attended, prefix + '.attn_out.weight', projected)
                 self.ops['bias_add'](projected, weight(prefix + '.attn_out.bias'), projected, n, h)
