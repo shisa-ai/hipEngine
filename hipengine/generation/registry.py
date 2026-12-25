@@ -22,6 +22,9 @@ class PreparedPromptInput(Sequence[int]):
     render_ms: float = 0.0
     admission_prepare_ms: float = 0.0
     tokenizer_identity: str | None = None
+    # ``prompt_images.PromptImages`` whose tokens are among ``token_ids``. Only a
+    # model that offers ``expand_prompt_images`` receives a prompt with images.
+    media: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_text", str(self.source_text))

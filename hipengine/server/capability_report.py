@@ -15,6 +15,7 @@ from hipengine.server.config import (
 )
 from hipengine.server.engine_probes import _engine_supports_controlled_streaming
 from hipengine.server.json_schema import _JSON_SCHEMA_ANNOTATION_KEYWORDS
+from hipengine.server.multimodal import CHAT_IMAGE_FORMATS, chat_image_limits, reads_chat_images
 from hipengine.server.request_vocabulary import (
     _CONTINUATION_INELIGIBLE_WHEN,
     _CONTINUATION_UNSUPPORTED_RESUME_FIELDS,
@@ -463,6 +464,23 @@ def _multimodal_capability(config: "ServerConfig", *, engine: Any | None = None)
         config.vision_model is not None
         or (engine is not None and getattr(engine, "supports_vision", False))
     )
+    if reads_chat_images(_model_chat_protocol_target(engine)):
+        max_pixels, max_bytes = chat_image_limits(config)
+        return {
+            "available": True,
+            "transport": "data_url",
+            "endpoint": "chat_completions",
+            "content_parts": ["text", "image_url"],
+            "image_formats": [f"image/{name.lower()}" for name in CHAT_IMAGE_FORMATS],
+            "bounds": {
+                "max_bytes": max_bytes,
+                "max_pixels": max_pixels,
+                "require_base64_data_url": True,
+                "single_user_message": False,
+            },
+            "unsupported": ["continuation", "speculative_decoding", "remote_url", "video_frames"],
+            "reports": {"finish_details": True, "reasoning_content": True},
+        }
     return {
         "available": attached,
         "transport": "png_data_url",

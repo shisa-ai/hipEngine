@@ -14,6 +14,7 @@ from hipengine.chat.hy4 import (
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
     DecodeState, FinishDetails, GenerationOutput, GenerationStreamChunk, GenerationTelemetry, TokenLogprob,
     register_text_generator,
@@ -301,12 +302,12 @@ class Hy4GGUFGenerator:
         with self._lock:
             yield from self._stream_row(request)
 
-    def _stream_row(self, request, media=None):
+    def _stream_row(self, request):
         prefixes = {stop[:n] for stop in request.stop_token_sequences for n in range(1, len(stop))}
         longest = max(map(len, prefixes), default=0)
         # Text that may still turn out to belong to a stop sequence waits.
         waiting, sent = [], []
-        with closing(self._iterate_row(request, 0, media)) as steps:
+        with closing(self._iterate_row(request, 0)) as steps:
             while True:
                 try:
                     waiting.append(next(steps))
@@ -344,7 +345,7 @@ class Hy4GGUFGenerator:
         if store is None or self.prefix_cache_mode == "off" or not size:
             return self._prefill(session, ids, check=check), None
         store.budget = -(-self.max_sequence_length // rows) * size
-        tags = None if media is None else media.tags()
+        tags = None if media is None else media.rows.tags
         keys = prefix_keys(ids, range(rows, len(ids) + 1, rows), tags)
         tail, storing = store.find(ids, tags), True
         start = 0 if tail is None else tail.tokens
@@ -384,15 +385,21 @@ class Hy4GGUFGenerator:
                     done(start + len(chunk))
         return logits
 
-    def _row(self, request, row, media=None):
-        steps = self._iterate_row(request, row, media)
+    def _row(self, request, row):
+        steps = self._iterate_row(request, row)
         while True:
             try:
                 next(steps)
             except StopIteration as done:
                 return done.value
 
-    def _iterate_row(self, request, row, media=None):
+    def _media(self, prompt, check):
+        """What a session needs to read the images of ``prompt``, or None for text."""
+        if prompt_images(prompt) is not None:
+            raise NotImplementedError("this Hy4 checkpoint has no vision tower")
+        return None
+
+    def _iterate_row(self, request, row):
         """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
@@ -410,14 +417,18 @@ class Hy4GGUFGenerator:
             from hipengine.generation.grammar import GrammarSession
             grammar = GrammarSession(self.grammar_tokenizer, request.grammar)
         self.prepare()
+
+        def check():
+            raise_if_generation_deadline_expired(request)
+
+        media = self._media(request.prompts[row], check)
         session = self._open_session(needed, len(ids))
         try:
             if media is not None:
                 if not hasattr(session, "set_media"):
                     raise NotImplementedError("Hy4 images need the device session; this request uses the host session")
                 session.set_media(media)
-            logits, reused = self._prefill_reusing(
-                session, ids, media, check=lambda: raise_if_generation_deadline_expired(request))
+            logits, reused = self._prefill_reusing(session, ids, media, check=check)
             state = row_sampling_state(request, ids, row_index=row)
             details = FinishDetails("length", length_limit=request.max_tokens)
             logprobs = []

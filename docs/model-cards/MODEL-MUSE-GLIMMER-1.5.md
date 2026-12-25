@@ -6,7 +6,8 @@ owns: Muse Glimmer 1.5 30B GGUF support: ATEM chat, reasoning controls, vision, 
 
 Muse Glimmer 1.5 30B runs through `hipengine.LLM` and `hipengine serve` from
 its GGUF artifact with the embedded chat template rendered directly. See the
-[server setup](../API.md#muse-glimmer-15) for launch and vision commands.
+[server setup](../API.md#muse-glimmer-15) for launch and vision commands. With
+the projector loaded, [any message can hold images](../API.md#images-in-a-conversation).
 
 ## Reasoning controls
 

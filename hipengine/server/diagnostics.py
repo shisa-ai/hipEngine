@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from hipengine.generation import PromptInput, ThinkingBudgetState
-from hipengine.server.chat_prompt import _render_chat_prompt_for_request
+from hipengine.server.chat_prompt import (
+    _render_chat_prompt_for_request,
+    _render_prepared_chat_prompt_for_request,
+)
 from hipengine.server.config import (
     ServerConfig,
     _model_chat_protocol_target,
@@ -15,6 +18,7 @@ from hipengine.server.config import (
 )
 from hipengine.server.continuations import _session_cache_action, _session_id
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.multimodal import chat_image_limits
 from hipengine.server.prompt_tokens import _tokenize_text
 from hipengine.server.schemas import ChatCompletionRequest, TokenDiagnosticRequest
 from hipengine.server.thinking import (
@@ -105,11 +109,12 @@ def _diagnostic_thinking_budget_payload(
         return None
     if chat_request is None:
         chat_request = _chat_request_from_diagnostic(config, request)
-    _prompt, thinking = _render_chat_prompt_for_request(
+    _prompt, thinking, _prepared = _render_prepared_chat_prompt_for_request(
         chat_request,
         chat_default_max_tokens=config.chat_default_max_tokens,
         engine=engine,
         max_context_tokens=max_context_tokens,
+        image_limits=chat_image_limits(config),
     )
     has_budget_policy = any(
         value is not None

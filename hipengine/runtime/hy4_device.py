@@ -658,7 +658,7 @@ class Hy4DeviceSession:
         _EMBED[self.w.embedding_codec](self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden,
                                        runtime=self.runtime)
         if self._media is not None:
-            for offset, rows in self._media.rows(pos0, count):
+            for offset, rows in self._media.rows.runs(pos0, count):
                 streams = np.broadcast_to(rows[:, None], (len(rows), c.hc, c.hidden))
                 self._stage(streams, buf["x"] + offset * c.hc * c.hidden * 4)
         prefetch = None

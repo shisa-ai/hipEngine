@@ -6,7 +6,7 @@ import functools
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ from hipengine.generation.deadline import (
     generation_deadline_expired,
     raise_if_generation_deadline_expired,
 )
+from hipengine.generation.prompt_images import ImageRows, PromptImage, PromptImages, prompt_images
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -27,6 +28,7 @@ from hipengine.generation.registry import (
     GenerationRequest,
     GenerationStreamChunk,
     GenerationTelemetry,
+    PreparedPromptInput,
     TokenLogprob,
     register_text_generator,
 )
@@ -239,7 +241,6 @@ def render_nemochonk_chat_prompt(
     enable_thinking: bool | None = None,
     add_generation_prompt: bool = True,
     reasoning_effort: str | None = None,
-    special_markers: Mapping[str, int] | None = None,
 ) -> str:
     """Render a Mistral v15 chat transcript to prompt text plus exact ids.
 
@@ -261,7 +262,6 @@ def render_nemochonk_chat_prompt(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         add_generation_prompt=add_generation_prompt,
-        special_markers=special_markers,
     )
     rendered = tokenizer.decode(token_ids, skip_special=False)
     return _RenderedChatPrompt(rendered, token_ids)
@@ -324,18 +324,35 @@ class NemochonkGenerator:
     single_request_max_prefill_chunk_tokens = 16384
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
-    vision_media_input = "items"
-    vision_uses_chat_template = True
 
     @property
     def supports_vision(self) -> bool:
         return self.spec.vision is not None
 
-    @property
-    def vision_prompt_marker(self) -> str:
-        from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
+    def expand_prompt_images(
+        self, ids: Sequence[int], images: Sequence[PromptImage],
+    ) -> tuple[tuple[int, ...], PromptImages]:
+        """The IDs with each ``[IMG]`` expanded to its image's tokens, and where the images sit."""
 
-        return NEMOCHONK_IMAGE_MARKER
+        from hipengine.generation.nemochonk_multimodal import expand_nemochonk_images
+
+        if self.spec.vision is None:
+            raise NotImplementedError("checkpoint declares no vision_encoder")
+        return expand_nemochonk_images(ids, images, self.spec.vision)
+
+    def _image_rows(self, prompt: Any, request: Callable[[], GenerationRequest]) -> ImageRows | None:
+        """The rows of the prompt's images. ``request()`` is whose deadline and cancellation stop an encode."""
+
+        images = prompt_images(prompt)
+        if images is None:
+            return None
+        from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
+
+        def encode(image: PromptImage) -> np.ndarray:
+            vision = self._ensure_vision_runner()
+            return vision.encode(preprocess_nemochonk_image(image.pixels, self.spec.vision), request=request())
+
+        return ImageRows(images, encode, self.spec.hidden_size)
 
     @property
     def vision_max_pixels(self) -> int:
@@ -603,13 +620,6 @@ class NemochonkGenerator:
         add_generation_prompt: bool = True,
         reasoning_effort: str | None = None,
     ) -> str:
-        special_markers = None
-        if self.spec.vision is not None:
-            from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
-
-            special_markers = {
-                NEMOCHONK_IMAGE_MARKER: int(self.tokenizer.special_token_ids["[IMG]"])
-            }
         return render_nemochonk_chat_prompt(
             messages,
             self.tokenizer,
@@ -617,7 +627,6 @@ class NemochonkGenerator:
             enable_thinking=enable_thinking,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
-            special_markers=special_markers,
         )
 
     def speculative_candidate_budget_default(self) -> int:
@@ -812,8 +821,9 @@ class NemochonkGenerator:
             outputs: list[GenerationOutput] = []
             for row_index in range(len(request.prompts)):
                 raise_if_generation_deadline_expired(request)
+                images = self._image_rows(request.prompts[row_index], lambda: request)
                 reuse_tokens = self._prefix_reuse_tokens(
-                    runner, request, prompt_ids[row_index]
+                    runner, request, prompt_ids[row_index], images=images
                 )
                 outputs.append(
                     self._generate_row(
@@ -822,65 +832,40 @@ class NemochonkGenerator:
                         row_index,
                         prompt_ids[row_index],
                         reuse_tokens=reuse_tokens,
+                        images=images,
                     )
                 )
             return tuple(outputs)
 
-    def _multimodal_prompt_ids(
-        self,
-        prompt: Any,
-        grids: Sequence[tuple[int, int]],
-    ) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
-        from hipengine.generation.nemochonk_multimodal import (
-            NEMOCHONK_IMAGE_MARKER,
-            expand_nemochonk_image_tokens,
-        )
+    def _image_prompt(self, prompt: Any, media: Any) -> PreparedPromptInput:
+        """A prompt text and its images. Text that is not a rendered chat becomes one user turn."""
 
-        vision = self.spec.vision
-        if vision is None:
+        from hipengine.generation.nemochonk_multimodal import nemochonk_image_rgb, nemochonk_media_images
+
+        if self.spec.vision is None:
             raise NotImplementedError("checkpoint declares no vision_encoder")
-        image_token = int(self.tokenizer.special_token_ids["[IMG]"])
-        token_ids = getattr(prompt, "token_ids", None)
-        if token_ids is not None:
-            base = tuple(int(token) for token in token_ids)
-        else:
-            text = str(prompt)
-            marker = NEMOCHONK_IMAGE_MARKER
-            if marker not in text:
-                if len(grids) and text.count("[IMG]") == len(grids):
-                    text = text.replace("[IMG]", marker)
-                elif grids:
-                    text = "".join(marker for _ in grids) + text
-            rendered = render_nemochonk_chat_prompt(
-                [{"role": "user", "content": text}],
-                self.tokenizer,
-                enable_thinking=True,
-                add_generation_prompt=True,
-                special_markers={marker: image_token},
+        images = [PromptImage(nemochonk_image_rgb(value)) for value in nemochonk_media_images(media)]
+        ids = getattr(prompt, "token_ids", None)
+        if ids is None:
+            texts = str(prompt).split("[IMG]")
+            if len(texts) != len(images) + 1:  # No marker for each image: they come before the text.
+                texts = [""] * len(images) + [str(prompt)]
+            parts: list[dict[str, str]] = [{"type": "text", "text": texts[0]}]
+            for text in texts[1:]:
+                parts += [{"type": "image"}, {"type": "text", "text": text}]
+            prompt = render_nemochonk_chat_prompt(
+                [{"role": "user", "content": parts}], self.tokenizer, enable_thinking=True,
             )
-            base = tuple(int(token) for token in rendered.token_ids)
-        return expand_nemochonk_image_tokens(base, grids, vision)
+            ids = prompt.token_ids
+        ids, placed = self.expand_prompt_images(ids, images)
+        return PreparedPromptInput(str(prompt), ids, media=placed)
 
     def count_multimodal_tokens(self, prompt: Any, image: Any) -> int:
         """Count expanded image-prompt tokens without loading the vision tower."""
 
-        from hipengine.generation.nemochonk_multimodal import (
-            nemochonk_image_grid,
-            nemochonk_image_rgb,
-            nemochonk_media_images,
-        )
-
         with self._lock:
             self._require_open()
-            vision = self.spec.vision
-            if vision is None:
-                raise NotImplementedError("checkpoint declares no vision_encoder")
-            grids = []
-            for value in nemochonk_media_images(image):
-                rgb = nemochonk_image_rgb(value)
-                grids.append(nemochonk_image_grid(rgb.shape[0], rgb.shape[1], vision))
-            ids, _spans = self._multimodal_prompt_ids(prompt, grids)
-            return len(ids)
+            return len(self._image_prompt(prompt, image))
 
     def generate_multimodal_detailed(
         self,
@@ -888,70 +873,12 @@ class NemochonkGenerator:
         image: Any,
         request: GenerationRequest,
     ) -> GenerationOutput:
-        """Encode ordered images and generate from the image-aware prompt."""
+        """Generate from one prompt and its ordered images."""
 
-        from dataclasses import replace
-
-        from hipengine.generation.nemochonk_multimodal import (
-            nemochonk_embedding_overrides,
-            nemochonk_media_images,
-            preprocess_nemochonk_image,
-        )
-
-        self._validate_request(request)
         if len(request.prompts) != 1:
             raise ValueError("NemoChonk image generation requires one prompt per request")
-        with self._lock:
-            self._require_open()
-            vision_config = self.spec.vision
-            if vision_config is None:
-                raise NotImplementedError("checkpoint declares no vision_encoder")
-            raise_if_generation_deadline_expired(request)
-            images = tuple(
-                preprocess_nemochonk_image(value, vision_config)
-                for value in nemochonk_media_images(image)
-            )
-            if not images:
-                raise ValueError("NemoChonk image input requires at least one image")
-            ids, spans = self._multimodal_prompt_ids(prompt, [item.grid for item in images])
-            self._validate_prompt_length(len(ids), request.max_tokens)
-            if request.max_tokens == 0:
-                return GenerationOutput(
-                    text="",
-                    generated_token_ids=(),
-                    prompt_tokens=len(ids),
-                    finish_details=FinishDetails(
-                        reason="length", length_limit=0, sampler_mode="greedy", phase="decode"
-                    ),
-                )
-            vision = self._ensure_vision_runner()
-            features = [vision.encode(item, request=request) for item in images]
-            overrides = nemochonk_embedding_overrides(features, spans)
-            from hipengine.generation.multimodal_prefix import (
-                visual_content_tags,
-                visual_tags_from_positions,
-            )
-
-            visual_tags = visual_tags_from_positions(
-                len(ids),
-                spans,
-                visual_content_tags(features, namespace="nemochonk-v1"),
-            )
-            runner = self._ensure_runner()
-            reuse_tokens = self._prefix_reuse_tokens(
-                runner, request, ids, prompt_visual_tags=visual_tags
-            )
-            prepared = replace(request, prompts=(ids,))
-            result = self._generate_row(
-                runner,
-                prepared,
-                0,
-                ids,
-                reuse_tokens=reuse_tokens,
-                embedding_overrides=overrides,
-                visual_tags=visual_tags,
-            )
-            return replace(result, prompt_tokens=len(ids))
+        prepared = replace(request, prompts=(self._image_prompt(prompt, image),))
+        return self.generate_detailed(prepared)[0]
 
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
@@ -1021,11 +948,13 @@ class NemochonkGenerator:
         request: GenerationRequest,
         prompt_ids: Sequence[int],
         *,
-        prompt_visual_tags: Sequence[int] | None = None,
+        images: ImageRows | None = None,
     ) -> int:
-        if self._prefix_cache_mode == "off" or (request.resident_session_key is None and prompt_visual_tags is None):
+        if self._prefix_cache_mode == "off" or (request.resident_session_key is None and images is None):
             return 0
-        entry = runner.match_prefix_entry(prompt_ids, prompt_visual_tags=prompt_visual_tags)
+        entry = runner.match_prefix_entry(
+            prompt_ids, prompt_visual_tags=None if images is None else images.tags,
+        )
         return entry.position if entry is not None and runner.restore_prefix_entry(entry) else 0
 
     def _maybe_save_prefix_checkpoint(
@@ -1034,12 +963,12 @@ class NemochonkGenerator:
         request: GenerationRequest,
         prompt_ids: Sequence[int],
         *,
-        visual_tags: Sequence[int] | None = None,
+        images: ImageRows | None = None,
     ) -> None:
         key = request.resident_session_key
         if self._prefix_cache_mode == "off":
             return
-        if key is None and visual_tags is None:
+        if key is None and images is None:
             return
         if (
             key is not None
@@ -1055,7 +984,7 @@ class NemochonkGenerator:
         runner.save_prefix_tokens(
             prompt_ids[:position],
             position,
-            visual_tags=None if visual_tags is None else visual_tags[:position],
+            visual_tags=None if images is None else images.tags[:position],
         )
 
     def _prefill(
@@ -1065,8 +994,7 @@ class NemochonkGenerator:
         *,
         reuse_tokens: int = 0,
         request: GenerationRequest | None = None,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        visual_tags: Sequence[int] | None = None,
+        images: ImageRows | None = None,
     ) -> np.ndarray:
         start = int(reuse_tokens)
         if start:
@@ -1082,14 +1010,10 @@ class NemochonkGenerator:
             result = runner.forward(
                 part,
                 compute_logits=last,
-                embedding_overrides=embedding_overrides,
+                images=images,
             )
-            if request is not None and (
-                embedding_overrides is None or visual_tags is not None
-            ):
-                self._maybe_save_prefix_checkpoint(
-                    runner, request, prompt_ids, visual_tags=visual_tags
-                )
+            if request is not None:
+                self._maybe_save_prefix_checkpoint(runner, request, prompt_ids, images=images)
             if last:
                 logits = result
         if logits is None:
@@ -1802,8 +1726,7 @@ class NemochonkGenerator:
         prompt_ids: Sequence[int],
         *,
         reuse_tokens: int = 0,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        visual_tags: Sequence[int] | None = None,
+        images: ImageRows | None = None,
     ) -> GenerationOutput:
         """Pure greedy AR path keeping logits on device for GPU argmax."""
 
@@ -1822,13 +1745,10 @@ class NemochonkGenerator:
             logits_ptr, _ = runner.forward_device(
                 part,
                 compute_logits=last,
-                embedding_overrides=embedding_overrides,
+                images=images,
                 argmax_only=last,
             )
-            if embedding_overrides is None or visual_tags is not None:
-                self._maybe_save_prefix_checkpoint(
-                    runner, request, prompt_ids, visual_tags=visual_tags
-                )
+            self._maybe_save_prefix_checkpoint(runner, request, prompt_ids, images=images)
         if logits_ptr == 0:
             raise RuntimeError("the NemoChonk prompt pass returned no logits")
         state = RowSamplingState(
@@ -1900,8 +1820,7 @@ class NemochonkGenerator:
         prompt_ids: Sequence[int],
         *,
         reuse_tokens: int = 0,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
-        visual_tags: Sequence[int] | None = None,
+        images: ImageRows | None = None,
     ) -> GenerationOutput:
         if _greedy_device_path_allowed(request):
             return self._generate_row_greedy_gpu(
@@ -1910,8 +1829,7 @@ class NemochonkGenerator:
                 row_index,
                 prompt_ids,
                 reuse_tokens=reuse_tokens,
-                embedding_overrides=embedding_overrides,
-                visual_tags=visual_tags,
+                images=images,
             )
         started = time.perf_counter()
         row_logits = self._prefill(
@@ -1919,8 +1837,7 @@ class NemochonkGenerator:
             prompt_ids,
             reuse_tokens=reuse_tokens,
             request=request,
-            embedding_overrides=embedding_overrides,
-            visual_tags=visual_tags,
+            images=images,
         )
         state = self._row_sampling_state(request, prompt_ids, row_index)
         grammar = self._grammar_session(request)
@@ -2140,6 +2057,7 @@ class _NemochonkResidentRow:
     row_index: int
     sampling: RowSamplingState
     grammar: Any | None = None
+    images: ImageRows | None = None
     slot: int | None = None
     prefill_tokens_seen: int = 0
     position: int = 0
@@ -2407,7 +2325,7 @@ class NemochonkResidentModelRunner:
             self.generator._validate_prompt_length(
                 len(prompt_ids), int(request.max_tokens)
             )
-            self._rows[request_id] = _NemochonkResidentRow(
+            row = _NemochonkResidentRow(
                 request_id=request_id,
                 request=request,
                 prompt_ids=prompt_ids,
@@ -2417,6 +2335,12 @@ class NemochonkResidentModelRunner:
                 ),
                 grammar=self.generator._grammar_session(request),
             )
+            row.images = self.generator._image_rows(
+                request.prompts[row_index], lambda row=row: row.lifetime or row.request
+            )
+            if row.images is not None and speculative_request:
+                raise NotImplementedError("NemoChonk MTP does not draft prompts with images")
+            self._rows[request_id] = row
 
     def speculative_desired_candidate_count(self, request: GenerationRequest) -> int:
         mtp = self.generator.spec.mtp
@@ -2678,6 +2602,7 @@ class NemochonkResidentModelRunner:
             row.prompt_ids,
             require_hidden=speculative,
             require_mtp=speculative,
+            prompt_visual_tags=None if row.images is None else row.images.tags,
         )
         if entry is None:
             return 0
@@ -2730,6 +2655,7 @@ class NemochonkResidentModelRunner:
             hidden_prefix_ptr=hidden_prefix_ptr,
             mtp_runner=mtp_runner,
             mtp_position=mtp_position,
+            visual_tags=None if row.images is None else row.images.tags[:position],
         )
 
     def _append_speculative_pending(
@@ -3276,11 +3202,15 @@ class NemochonkResidentModelRunner:
                     break
             if not batch_entries:
                 break
+            for row, part, _is_last, _hidden_dst in batch_entries:
+                if row.images is not None:  # Encode before the pass, which must not fail halfway.
+                    row.images.load(int(row.position), len(part))
             segments = [
                 NemochonkBatchSegment(
                     slot=int(row.slot),
                     token_ids=part,
                     start_pos=int(row.position),
+                    images=row.images,
                 )
                 for row, part, _is_last, _hidden_dst in batch_entries
             ]
@@ -3314,6 +3244,8 @@ class NemochonkResidentModelRunner:
                     row, device, up_to=row.position
                 )
                 self._maybe_save_prefix_checkpoint(row, row.position)
+                if is_last and row.images is not None:
+                    row.images.release()
                 if is_last:
                     if logits_ptr == 0:
                         raise RuntimeError(

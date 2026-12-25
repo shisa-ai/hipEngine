@@ -25,8 +25,8 @@ finally:
 ```
 
 `hipengine serve --model <directory>` serves the same model, with streaming,
-tool calls, structured output, reasoning on (`high`) or off, and images in
-one user message.
+tool calls, structured output, reasoning on (`high`) or off, and
+[images in any message](../API.md#images-in-a-conversation).
 
 ## What stays in memory
 
@@ -105,8 +105,8 @@ other engine has scored this checkpoint.
 - **Longest real prompt tested:** 14,885 tokens on this checkpoint, and
   20,034 on the older GGUF through the same attention code.
 - **Requests:** one at a time. Others wait.
-- **Images:** no streaming, and one user message per request. Video input
-  raises `NotImplementedError`.
+- **Images:** no continuation handles. Video input raises
+  `NotImplementedError`.
 - **Drafting:** greedy and sampled requests both check every token with the
   full model. Drafted and plain greedy text can differ, because a pass over
   several rows rounds differently from a pass over one.

@@ -482,8 +482,8 @@ sidecar. The provider reads the draft architecture from the file.
 You do not need to align image dimensions yourself. Muse Glimmer preprocessing
 uses Lanczos resizing to fit each image to the 28-pixel merged patch grid and
 4,096-image-token limit before normalization. It skips resizing for aligned
-images within that limit. The server's input byte and pixel limits still apply
-before resizing.
+images within that limit. [Images in a conversation](#images-in-a-conversation)
+lists the formats and limits of the server.
 
 For text only, you can also load the original `Muse-Glimmer-1.5-30B-INT4`
 checkpoint directory without converting it to GGUF. To use DFlash2, pass the
@@ -594,9 +594,9 @@ they are sent when complete. For streamed tools,
 wait for the completed call before executing it. Send tool results back
 with the matching `tool_call_id`.
 
-- **Images:** send inline PNG `image_url` parts with `n=1` and streaming
-  off. The first image request loads Pixtral. Remote URLs, tools, grammar,
-  logprobs, sessions and continuations are not supported in image requests.
+- **Images:** any message can hold them; see
+  [Images in a conversation](#images-in-a-conversation). The first image loads
+  Pixtral.
 - **Drafting:** set `"speculative_mtp": true` on eligible text requests to
   use the built-in draft head. For grammar constraints, JSON close forcing
   or logprobs, use ordinary decoding (`"speculative_mtp": false`).
@@ -667,7 +667,7 @@ while decoding by an output grammar.
 | `POST /v1/hipengine/fit_context` | Built in | Reports prompt tokens, effective max tokens, max allowed/recommended `max_tokens`, required/overflow context, and clear/truncation policy using the same admission arithmetic as generation, including optional app-local `session.id` transcript prefixes plus `session.context_overflow_policy` for chat. Chat diagnostics include the same thinking-budget close-token metadata as `count_tokens`. |
 | `POST /v1/audio/songs` | Built in for a song model | Lyrics plus a style prompt to one song, on the model's own pipeline (`LLM.generate_song()`). Returns `audio/wav` (48 kHz stereo PCM), or a JSON provenance document with `response_format: "json"`. One request runs at a time; a second concurrent request is refused with a retryable 429. Only a model whose plugin declares the `song` surface serves it; a text model answers 501. |
 | `POST /v1/completions` | Built in | Text prompt(s), one token-ID row, or token-ID rows to `LLM.generate()`. Exact-token prompts support live SSE for one row and buffered SSE for multiple rows; they do not support `echo`, continuations, or sessions. For a single prompt with `n=1` and `echo=false`, `stream=true` uses token/chunk SSE from `LLM.stream()` when available; multi-prompt, `n>1`, and echo streaming fall back to buffered SSE. |
-| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. With Qwen4Exp `--vision-model`, one multipart user message may include bounded base64 `image/png` `image_url` parts and uses the model-owned multimodal path (`n=1`, non-streaming, no tools/session/continuation). Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
+| `POST /v1/chat/completions` | Built in | Renders text messages with roles `system`, `developer`, `user`, `assistant`, or `tool` to a Qwen-style prompt and calls `LLM.generate()` / `LLM.stream()`. Hy4.1 Flash, Muse Glimmer and NemoChonk Nano also read [images in any message](#images-in-a-conversation), with streaming and tools. With Qwen4Exp `--vision-model`, one multipart user message may include bounded base64 `image/png` `image_url` parts and uses the model-owned multimodal path (`n=1`, non-streaming, no tools/session/continuation). Text supports token-level `stream=true` SSE for `n=1`; `n>1` streaming returns buffered per-choice chunks. `<think>` spans are separated into `reasoning_content` (non-streaming) or `delta.reasoning_content` chunks (streaming). Accepts OpenAI `tools` / `tool_choice` and returns `tool_calls` from Qwen-style XML function envelopes or legacy `<tool_call>{...}</tool_call>` output. |
 
 ### Decode telemetry
 
@@ -940,6 +940,37 @@ Reading a long prompt or waiting for another request can take minutes. A stream
 with nothing to send for 15 seconds sends the comment line `: keepalive`, so that
 clients and proxies with an idle timeout stay connected. Event-stream parsers
 ignore comments. A buffered response cannot do this; stream long requests.
+
+### Images in a conversation
+
+Hy4.1 Flash, Muse Glimmer (with `--vision-model`) and NemoChonk Nano read images
+in any message, as many as fit the context. Such requests are ordinary chat
+requests: streaming, tools, structured output, `n`, logprobs and sessions work as
+they do for text. An agent can return a screenshot after a tool call and send the
+whole conversation again on each turn.
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "Attached image(s) from tool result:"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]}
+```
+
+- **Formats:** PNG, JPEG, WebP and the first frame of a GIF, inline as a base64
+  data URL. Remote URLs are not fetched. Photographs are turned upright by their
+  EXIF orientation, and transparent areas become white.
+- **Size:** up to 16,777,216 pixels and 64 MiB per image (`--vision-max-pixels`,
+  `--vision-max-image-bytes`). The model resizes an image to its own limits.
+- **Tokens:** an image takes prompt tokens according to its size.
+  `usage.prompt_tokens`, `count_tokens` and `fit_context` include them.
+- **Reuse:** stored prompt prefixes match images by content, and an image inside a
+  reused prefix is not encoded again.
+- **Drafting:** a request that names a draft provider or sets
+  `speculative_mtp: true` is refused with an image. Without that, an image prompt
+  uses ordinary decoding; Hy4.1 keeps its built-in drafter.
+- **Continuation handles** are not offered for a prompt with images.
+
+`GET /v1/hipengine/capabilities` reports this under `features.multimodal`. Other
+vision models take the images of a single user message, as below.
 
 ### Qwen4Exp bounded multimodal chat
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from subprocess import CalledProcessError
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import numpy as np
 
@@ -59,6 +59,9 @@ from hipengine.runtime.gguf_linear import (
     prefill_f16_staged_group,
     prefill_f16_staging_session,
 )
+
+if TYPE_CHECKING:
+    from hipengine.generation.prompt_images import ImageRows
 
 #: Prefill chunk bound for the bring-up scratch sizing. 1024
 #: rows amortize the Q4/Q6 WMMA prefill projections better than 512 on
@@ -151,8 +154,7 @@ class MuseGlimmerResidentSession:
         self._history = np.zeros(self.max_context, dtype=np.int64)
         self._history_tags = np.zeros(self.max_context, dtype=np.uint64)
         self._history_valid = 0
-        self._image_overrides: dict[int, np.ndarray] | None = None
-        self._prompt_visual_tags: np.ndarray | None = None
+        self._images: Any = None  # ``ImageRows`` during the prefill of a prompt with images
         self._scratch: _SessionScratch | None = None
         self._prefill_fullgemm_workspace = Q6FullGemmWorkspace()
         self._kv: list[tuple[DeviceBuffer, DeviceBuffer]] = []
@@ -259,8 +261,7 @@ class MuseGlimmerResidentSession:
         return tags[:min(self._history_valid, self._length)]
 
     def _active_visual_tags(self) -> np.ndarray | None:
-        tags = getattr(self, "_prompt_visual_tags", None)
-        return None if tags is None else np.asarray(tags, dtype=np.uint64).reshape(-1)
+        return None if self._images is None else self._images.tags
 
     def reusable_prefix(self, token_ids: Sequence[int], *, limit: int | None = None) -> int:
         """Leading tokens of ``token_ids`` a prefill may resume after.
@@ -271,8 +272,7 @@ class MuseGlimmerResidentSession:
         (bit-identical logits when the reused rows were themselves prefilled);
         the cost is at most one chunk of recompute. At least one prompt token
         is always left to prefill, since the prompt's last row produces the
-        first logits. ``limit`` caps the reuse, for example at the first image
-        position of a multimodal prompt.
+        first logits. ``limit`` caps the reuse.
         """
 
         from hipengine.generation.multimodal_prefix import visual_prefix_common_length
@@ -282,18 +282,13 @@ class MuseGlimmerResidentSession:
         bound = min(cached.size, ids.size - 1)
         if limit is not None:
             bound = min(bound, int(limit))
-        prompt_tags = self._active_visual_tags()
-        if self._image_overrides and prompt_tags is None:
-            # Legacy callers that did not supply content tags keep the
-            # truncate-at-first-image fallback.
-            bound = min(bound, min(self._image_overrides))
         if bound <= 0:
             return 0
         common = visual_prefix_common_length(
             cached,
             ids,
             cached_tags=self.history_tags,
-            prompt_tags=prompt_tags,
+            prompt_tags=self._active_visual_tags(),
             limit=bound,
         )
         return self.align_resume(common)
@@ -320,12 +315,7 @@ class MuseGlimmerResidentSession:
             tags[position_offset:keys] = row_tags
         else:
             tags[position_offset:keys] = TEXT_VISUAL_TAG
-        end = keys
-        if self._image_overrides and prompt_tags is None:
-            hits = [p for p in self._image_overrides if position_offset <= p < keys]
-            if hits:
-                end = min(hits)
-        self._history_valid = end if continuous else min(self._history_valid, position_offset)
+        self._history_valid = keys if continuous else min(self._history_valid, position_offset)
 
     def _begin_prefill(self, ids: np.ndarray, start: int) -> None:
         from hipengine.generation.multimodal_prefix import visual_prefix_tags_match
@@ -335,13 +325,7 @@ class MuseGlimmerResidentSession:
         if start:
             if start > self.history.size or not np.array_equal(self.history[:start], ids[:start]):
                 raise ValueError("prefill start exceeds the cached prefix of this prompt")
-            prompt_tags = self._active_visual_tags()
-            if self._image_overrides and prompt_tags is None:
-                if start > min(self._image_overrides):
-                    raise ValueError("prefill start exceeds the cached prefix of this prompt")
-            if not visual_prefix_tags_match(
-                self.history_tags, prompt_tags, start
-            ):
+            if not visual_prefix_tags_match(self.history_tags, self._active_visual_tags(), start):
                 raise ValueError("prefill start exceeds the cached prefix of this prompt")
         self._length = int(start)
         self._history_valid = min(self._history_valid, int(start))
@@ -358,42 +342,23 @@ class MuseGlimmerResidentSession:
             begin = end
 
     @contextmanager
-    def image_input(
-        self,
-        overrides: dict[int, np.ndarray],
-        *,
-        visual_tags: Sequence[int] | None = None,
-    ):
-        """Replace embedding rows at absolute prompt positions for one prefill.
+    def image_input(self, images: ImageRows):
+        """Prefill the prompt that ``images`` belongs to.
 
-        Overrides are projected F32 vision rows; they enter *before* the
-        weightless embedding norm, exactly as llama.cpp's external-embedding
-        path feeds the graph (the norm applies to image rows too). When
-        ``visual_tags`` is supplied it carries one content tag per prompt
-        position (zero for text), letting prefix reuse cross an image span only
-        when the image content matches. Without tags the session keeps the
-        conservative truncate-at-first-image fallback. Cleared on exit so a
-        later text-only request cannot inherit stale rows.
+        The projected F32 rows enter *before* the weightless embedding norm,
+        exactly as llama.cpp's external-embedding path feeds the graph (the norm
+        applies to image rows too). A reused prefix may cross an image only when
+        its content matches.
         """
 
         self._require_open()
-        if self._image_overrides is not None:
+        if self._images is not None:
             raise RuntimeError("nested image_input spans are not supported")
-        tags = None
-        if visual_tags is not None:
-            tags = np.asarray(visual_tags, dtype=np.uint64).reshape(-1)
-            if tags.size == 0:
-                raise ValueError("visual_tags must not be empty")
-            for position in overrides:
-                if not 0 <= int(position) < tags.size or int(tags[int(position)]) == 0:
-                    raise ValueError("visual_tags must cover every image override with a nonzero tag")
-        self._image_overrides = dict(overrides)
-        self._prompt_visual_tags = tags
+        self._images = images
         try:
             yield self
         finally:
-            self._image_overrides = None
-            self._prompt_visual_tags = None
+            self._images = None
 
     def close(self) -> None:
         if self._closed:
@@ -471,7 +436,7 @@ class MuseGlimmerResidentSession:
         if self._length >= self.max_context:
             raise ValueError("the KV cache is full; reset or raise max_context")
         self._cross_attn_split_threshold()
-        if self._image_overrides is None:
+        if self._images is None:
             graph = self._ensure_decode_graph(remaining_steps)
             if graph is not None:
                 return self._decode_step_graph(graph, int(token_id))
@@ -1110,7 +1075,7 @@ class MuseGlimmerResidentSession:
             raise ValueError("verify needs a non-empty block")
         if self._length + ids.size > self.max_context:
             raise ValueError("verify block overruns the KV cache")
-        if self._image_overrides is None:
+        if self._images is None:
             graph = self._ensure_verify_graph(int(ids.size), tuple(map(int, tap_layers)))
             if graph is not None:
                 return self._verify_with_taps_graph(
@@ -1255,18 +1220,15 @@ class MuseGlimmerResidentSession:
             backend=self.backend,
             runtime=rt,
         )
-        if self._image_overrides:
+        if self._images is not None:
             from hipengine.core.memory import DeviceBuffer
             from hipengine.loading.materialize import float_array_to_bf16_bits
 
-            for pos, row in self._image_overrides.items():
-                if position_offset <= pos < position_offset + tokens:
-                    bits = float_array_to_bf16_bits(row)
-                    local = pos - position_offset
-                    copy_host_array_to_device(
-                        DeviceBuffer(self.hidden_a.ptr + local * hidden * 2, bits.nbytes),
-                        bits, runtime=rt,
-                    )
+            for offset, rows in self._images.runs(position_offset, tokens):
+                bits = float_array_to_bf16_bits(rows)
+                copy_host_array_to_device(
+                    DeviceBuffer(self.hidden_a.ptr + offset * hidden * 2, bits.nbytes), bits, runtime=rt,
+                )
         gemma4_rmsnorm_weightless_bf16(
             self.hidden_a.ptr, self.hidden_b.ptr, tokens, hidden,
             cfg.rms_eps, runtime=rt,

@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from hipengine.generation import PromptInput
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.server.admission import _context_fit_payload, _unsupported_agentic_request_param
 from hipengine.server.chat_prompt import _render_prepared_chat_prompt_for_request
 from hipengine.server.chat_sessions import ChatSessionStore
@@ -24,6 +25,7 @@ from hipengine.server.diagnostics import (
     _diagnostic_session_payload,
 )
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.multimodal import chat_image_limits
 from hipengine.server.prompt_tokens import _prompt_token_count, _request_max_tokens
 from hipengine.server.resident_context import ResidentContext
 from hipengine.server.schemas import ChatCompletionRequest, TokenDiagnosticRequest
@@ -81,6 +83,7 @@ class ChatContext:
             chat_default_max_tokens=self.config.chat_default_max_tokens,
             engine=engine,
             max_context_tokens=self._context.effective_max_tokens(engine),
+            image_limits=chat_image_limits(self.config),
         )
         return render_request, prompt, prepared_prompt, thinking
 
@@ -207,6 +210,7 @@ class ChatContext:
                 )
             return {
                 "text": str(request.text),
+                "prompt": str(request.text),
                 "input_type": "text",
                 "chat_request": None,
                 "session": None,
@@ -231,6 +235,8 @@ class ChatContext:
         )
         return {
             "text": rendered.prompt,
+            # Images take tokens that the text does not show.
+            "prompt": rendered.prompt if prompt_images(rendered.prepared_prompt) is None else rendered.prepared_prompt,
             "input_type": "chat",
             "chat_request": rendered.render_request,
             "session": rendered.session_payload,

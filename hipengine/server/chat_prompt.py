@@ -25,9 +25,18 @@ from hipengine.server.config import (
 )
 from hipengine.server.error_payloads import _chat_validation_http_error
 from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.multimodal import (
+    CHAT_IMAGE_MAX_PIXELS,
+    MAX_VISION_MAX_BYTES,
+    reads_chat_images,
+    request_has_media,
+    split_chat_images,
+    without_image_placeholders,
+)
 from hipengine.server.prompt_tokens import _prepare_prompt_input
 from hipengine.server.schemas import ChatCompletionRequest, ChatMessage
 from hipengine.server.structured_requests import (
+    _chat_request_with_messages,
     _guided_choice_values,
     _guided_json_mode_from_value,
     _guided_json_schema_from_value,
@@ -77,6 +86,7 @@ def _render_chat_prompt_with_model_protocol(
     thinking: _ThinkingControl,
     engine: Any | None,
     validate_tool_transcript: bool,
+    has_images: bool = False,
 ) -> str:
     target = _model_chat_protocol_target(engine,initialize=True)
     renderer = getattr(target, "render_chat_prompt", None)
@@ -112,7 +122,7 @@ def _render_chat_prompt_with_model_protocol(
         # Keep the generic API's role/tool-transcript validation in front of a
         # model-owned renderer. The discarded rendering has no side effects.
         render_chat_prompt(
-            request.messages,
+            without_image_placeholders(request.messages) if has_images else request.messages,
             tools=request.tools,
             tool_choice=request.tool_choice,
             thinking=thinking,
@@ -202,9 +212,21 @@ def _render_prepared_chat_prompt_for_request(
     engine: Any | None = None,
     max_context_tokens: int | None = None,
     validate_tool_transcript: bool = True,
+    image_limits: tuple[int, int] = (CHAT_IMAGE_MAX_PIXELS, MAX_VISION_MAX_BYTES),
 ) -> tuple[str, _ThinkingControl, PromptInput]:
     render_ms = 0.0
     encode_ms = 0.0
+    target = _model_chat_protocol_target(engine, initialize=True) if engine is not None else None
+    images = ()
+    if request_has_media(request.messages) and reads_chat_images(target):
+        max_pixels, max_bytes = image_limits
+        try:
+            messages, images = split_chat_images(
+                request.messages, max_pixels=max_pixels, max_bytes=max_bytes,
+            )
+        except ChatRequestError as exc:
+            raise OpenAIHTTPError(400, str(exc), code="invalid_request", param=exc.param) from exc
+        request = _chat_request_with_messages(request, messages)
 
     def render(thinking: _ThinkingControl) -> str:
         nonlocal render_ms
@@ -214,6 +236,7 @@ def _render_prepared_chat_prompt_for_request(
             thinking=thinking,
             engine=engine,
             validate_tool_transcript=validate_tool_transcript,
+            has_images=bool(images),
         )
         render_ms += (time.perf_counter() - started) * 1_000.0
         return value
@@ -225,6 +248,12 @@ def _render_prepared_chat_prompt_for_request(
         prepared = _prepare_prompt_input(engine, prompt)
         if isinstance(prepared, PreparedPromptInput):
             encode_ms += prepared.tokenize_ms
+        if images:
+            try:
+                ids, media = target.expand_prompt_images(prepared.token_ids, images)
+            except ValueError as exc:
+                raise OpenAIHTTPError(400, str(exc), code="invalid_request", param="messages") from exc
+            prepared = replace(prepared, token_ids=ids, media=media)
         return prepared
 
     def finish(
@@ -240,7 +269,6 @@ def _render_prepared_chat_prompt_for_request(
             )
         return prompt, thinking, prepared
 
-    target = _model_chat_protocol_target(engine, initialize=True) if engine is not None else None
     supports_thinking_budget = bool(getattr(target, "supports_thinking_budget", True))
     apply_effort_defaults = supports_thinking_budget
     reasoning_spec = _reasoning_control_spec_for_target(target)

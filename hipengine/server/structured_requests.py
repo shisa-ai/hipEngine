@@ -32,10 +32,10 @@ from hipengine.server.schemas import ChatCompletionRequest, ChatMessage, Complet
 def _chat_media_placeholder_parts(message: Any) -> list[dict[str, str]]:
     """The user message's parts in order, media reduced to typed placeholders.
 
-    For an engine whose chat template renders its own media marker from a
-    typed part (``vision_chat_media_parts``). Passing a marker inside text
-    instead would be escaped by a template that neutralises control tokens in
-    user text. The decoded media travels separately, in the same order.
+    The model's chat template renders its own media marker from a typed part.
+    Passing a marker inside text instead would be escaped by a template that
+    neutralises control tokens in user text. The decoded media travels
+    separately, in the same order.
     """
 
     content = message.get("content") if isinstance(message, Mapping) else getattr(message, "content", None)

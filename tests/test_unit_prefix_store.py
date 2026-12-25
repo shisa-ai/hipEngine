@@ -9,11 +9,11 @@ import pytest
 
 from hipengine.core.hip import HipError
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
+from hipengine.generation.prompt_images import PromptImage, place_images
 from hipengine.kvcache.prefix_store import (
     PrefixStore, eviction_order, prefix_keys, save_copy, stored_prefix_budget,
 )
 from hipengine.runtime.hy4_device import Hy4DeviceSession
-from hipengine.runtime.hy4_multimodal import Hy4Media
 
 ROWS, POOL, RANK, KEY = 8, 4, 3, 2
 
@@ -265,12 +265,14 @@ def test_the_budget_is_a_quarter_of_the_free_memory():
 
 
 def test_image_prompts_differ_by_pixels_and_place():
-    def key(seed, start=3, shift=0, end=8):
-        rows = np.random.default_rng(seed).random((4, 6), np.float32)
-        media = Hy4Media(((start, rows),), np.arange(48).reshape(3, 16) + shift, (1, 1, 1))
-        return prefix_keys(range(16), (end,), media.tags())[end]
+    def key(seed, before=3, end=8):
+        image = PromptImage(np.random.default_rng(seed).integers(0, 256, (4, 6, 3), np.uint8))
+        ids = [1] * before + [9] + [1] * (12 - before)
+        ids, placed = place_images(ids, (image,), placeholder=9, row_token=9, tokens=lambda image: [9] * 4)
+        return prefix_keys(ids, (end,), placed.tags)[end]
 
-    assert len({key(0), key(1), key(0, start=2), key(0, shift=1), prefix_keys(range(16), (8,))[8]}) == 5
+    text = [1] * 3 + [9] * 4 + [1] * 9
+    assert len({key(0), key(1), key(0, before=2), prefix_keys(text, (8,))[8]}) == 4
     assert key(0) == key(0)
-    # Text after an image still belongs to that image, and text before it does not.
-    assert key(0, end=12) != key(1, end=12) and key(0, end=3) == key(1, end=3)
+    # Text after an image still belongs to that image. Text before it matches a prompt without images.
+    assert key(0, end=12) != key(1, end=12) and key(0, end=3) == key(1, end=3) == prefix_keys(text, (3,))[3]

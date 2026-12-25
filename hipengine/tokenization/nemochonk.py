@@ -344,25 +344,24 @@ class TekkenTokenizer:
             self.special_token_ids["[/MODEL_SETTINGS]"],
         ]
 
-    def _encode_content(
-        self,
-        content: str,
-        special_markers: Mapping[str, int] | None = None,
-    ) -> tuple[int, ...]:
-        if not special_markers:
-            return self.encode(content)
-        pattern = regex.compile(
-            "(" + "|".join(regex.escape(name) for name in sorted(special_markers, key=len, reverse=True)) + ")"
-        )
+    def _encode_content(self, content: Any) -> tuple[int, ...]:
+        """Token IDs of message content: text, or parts with ``{"type": "image"}`` where an image goes.
+
+        Text never becomes a control token, whatever it spells.
+        """
+
         tokens: list[int] = []
-        position = 0
-        for match in pattern.finditer(content):
-            if match.start() > position:
-                tokens.extend(self.encode(content[position:match.start()]))
-            tokens.append(int(special_markers[match.group(0)]))
-            position = match.end()
-        if position < len(content):
-            tokens.extend(self.encode(content[position:]))
+        text: list[str] = []
+        for part in content if isinstance(content, list) else (content,):
+            if not isinstance(part, Mapping):
+                text.append("" if part is None else str(part))
+            elif part.get("type") == "image":
+                tokens.extend(self.encode("".join(text)))
+                text.clear()
+                tokens.append(self.special_token_ids["[IMG]"])
+            else:
+                text.append(str(part.get("text", "")))
+        tokens.extend(self.encode("".join(text)))
         return tuple(tokens)
 
     def encode_chat(
@@ -372,7 +371,6 @@ class TekkenTokenizer:
         system: str | None = None,
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
-        special_markers: Mapping[str, int] | None = None,
     ) -> tuple[int, ...]:
         """Render one-turn v15 chat text to token ids.
 
@@ -388,11 +386,11 @@ class TekkenTokenizer:
         tokens: list[int] = [self.bos_id]
         if system is not None:
             tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
-            tokens.extend(self._encode_content(str(system), special_markers))
+            tokens.extend(self._encode_content(system))
             tokens.append(self.special_token_ids["[/SYSTEM_PROMPT]"])
         tokens.extend(self._encode_settings(reasoning_effort))
         tokens.append(self.special_token_ids["[INST]"])
-        tokens.extend(self._encode_content(str(user), special_markers))
+        tokens.extend(self._encode_content(user))
         tokens.append(self.special_token_ids["[/INST]"])
         return tuple(tokens)
 
@@ -449,17 +447,6 @@ class TekkenTokenizer:
             raise ValueError(f"tool call {tool_name!r} arguments must be an object")
         return dict(value)
 
-    @staticmethod
-    def _message_text(content: Any) -> str:
-        if content is None:
-            return ""
-        if isinstance(content, list):
-            return "".join(
-                str(part.get("text", "")) if isinstance(part, Mapping) else str(part)
-                for part in content
-            )
-        return str(content)
-
     def encode_messages(
         self,
         messages: Sequence[Any],
@@ -468,7 +455,6 @@ class TekkenTokenizer:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         add_generation_prompt: bool = False,
-        special_markers: Mapping[str, int] | None = None,
     ) -> tuple[int, ...]:
         """Encode a structured multi-turn v15 chat list as token ids.
 
@@ -515,11 +501,9 @@ class TekkenTokenizer:
                 reasoning = message.get("reasoning_content")
                 if reasoning:
                     tokens.append(self.special_token_ids["[THINK]"])
-                    tokens.extend(self._encode_content(str(reasoning), special_markers))
+                    tokens.extend(self._encode_content(str(reasoning)))
                     tokens.append(self.special_token_ids["[/THINK]"])
-                content_text = self._message_text(content)
-                if content_text:
-                    tokens.extend(self._encode_content(content_text, special_markers))
+                tokens.extend(self._encode_content(content))
                 tool_calls = message.get("tool_calls") or ()
                 if isinstance(tool_calls, Mapping):
                     tool_calls = (tool_calls,)
@@ -548,15 +532,13 @@ class TekkenTokenizer:
                 tokens.append(self.eos_id)
                 continue
             if role == "tool":
-                content_text = self._message_text(content)
                 tokens.append(self.special_token_ids["[TOOL_RESULTS]"])
-                tokens.extend(self._encode_content(content_text, special_markers))
+                tokens.extend(self._encode_content(content))
                 tokens.append(self.special_token_ids["[/TOOL_RESULTS]"])
                 continue
-            content_text = self._message_text(content)
             if role == "system":
                 tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
-                tokens.extend(self._encode_content(content_text, special_markers))
+                tokens.extend(self._encode_content(content))
                 tokens.append(self.special_token_ids["[/SYSTEM_PROMPT]"])
             elif role == "user":
                 if not settings_emitted:
@@ -564,7 +546,7 @@ class TekkenTokenizer:
                     tokens.extend(self._encode_settings(reasoning_effort))
                     settings_emitted = True
                 tokens.append(self.special_token_ids["[INST]"])
-                tokens.extend(self._encode_content(content_text, special_markers))
+                tokens.extend(self._encode_content(content))
                 tokens.append(self.special_token_ids["[/INST]"])
             else:
                 raise ValueError(f"unsupported chat role {role!r}")

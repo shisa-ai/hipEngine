@@ -10,12 +10,13 @@ refused with a named capability instead of being quietly ignored.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
-from dataclasses import dataclass, field
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +28,17 @@ from hipengine.chat.muse_glimmer import (
     render_muse_glimmer_chat, render_muse_glimmer_template,
 )
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.muse_glimmer_multimodal import (
+    expand_muse_glimmer_images, muse_glimmer_image_text, muse_glimmer_media_images,
+)
+from hipengine.generation.prompt_images import ImageRows, PromptImage, prompt_images
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
     GenerationOutput,
     GenerationRequest,
     GenerationTelemetry,
+    PreparedPromptInput,
     register_text_generator,
 )
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
@@ -95,12 +101,6 @@ class MuseGlimmerGGUFGenerator:
     supports_stream_logprobs = False
     server_plain_ar_max_active_requests = 1
     chat_template_family = "muse-glimmer"
-    vision_prompt_marker = "<|patch|>"
-    vision_uses_chat_template = True
-    # The embedded template emits <|patch|> for typed image parts and escapes
-    # control tokens in user text, so the server passes parts, not markers.
-    vision_chat_media_parts = True
-    vision_media_input = "items"
     model_owned_tool_grammar = True
     chat_template_reasoning_strength = True
     # No text-level JSON-object closer: JSON answers are validated after
@@ -270,8 +270,8 @@ class MuseGlimmerGGUFGenerator:
         store = self._prefixes
         if store is None:
             return live
-        tags, images = session._active_visual_tags(), session._image_overrides
-        entry = store.find(prompt_ids, tags, limit=min(images) if images and tags is None else None)
+        tags = session._active_visual_tags()
+        entry = store.find(prompt_ids, tags)
         start = max(live, 0 if entry is None else entry.tokens)
         if live < session.align_resume(session.history.size):
             self._store_session(session, keep=entry)
@@ -527,8 +527,13 @@ class MuseGlimmerGGUFGenerator:
         prompt_ids: Sequence[int],
     ) -> GenerationOutput:
         started = time.perf_counter()
-        reused = self.prefix_reuse_start(session, prompt_ids)
-        row_logits = np.asarray(session.prefill(prompt_ids, start=reused), dtype=np.float32)
+        images = prompt_images(request.prompts[row_index])
+        with nullcontext() if images is None else session.image_input(ImageRows(
+            images, lambda image: self._ensure_vision_runner().encode(image.pixels, request=request),
+            self.config.hidden_size,
+        )):
+            reused = self.prefix_reuse_start(session, prompt_ids)
+            row_logits = np.asarray(session.prefill(prompt_ids, start=reused), dtype=np.float32)
 
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
@@ -587,22 +592,27 @@ class MuseGlimmerGGUFGenerator:
         )
 
     # -- multimodal --------------------------------------------------------
-    def _ensure_vision_runner(self):
-        if self._vision_runner is not None:
-            return self._vision_runner
-        if self.vision_model_path is None:
-            raise NotImplementedError(
-                "Muse Glimmer images require the mmproj GGUF via vision_model="
-            )
+    @functools.cached_property
+    def _vision_config(self):
         from hipengine.kernels.cpu_reference.muse_glimmer_vision import MuseGlimmerVisionConfig
-        from hipengine.runtime.muse_glimmer_vision import MuseGlimmerVisionRunner
 
+        if self.vision_model_path is None:
+            raise NotImplementedError("Muse Glimmer images require the mmproj GGUF via vision_model=")
         self._vision_reader = GGUFReader(self.vision_model_path)
-        config = MuseGlimmerVisionConfig.from_gguf_info(self._vision_reader.info)
-        self._vision_runner = MuseGlimmerVisionRunner(
-            self._vision_reader, config, backend=self.backend
-        )
+        return MuseGlimmerVisionConfig.from_gguf_info(self._vision_reader.info)
+
+    def _ensure_vision_runner(self):
+        if self._vision_runner is None:
+            from hipengine.runtime.muse_glimmer_vision import MuseGlimmerVisionRunner
+
+            config = self._vision_config
+            self._vision_runner = MuseGlimmerVisionRunner(self._vision_reader, config, backend=self.backend)
         return self._vision_runner
+
+    def expand_prompt_images(self, ids, images):
+        """The IDs with each ``<|patch|>`` expanded to its image's tokens, and where the images sit."""
+
+        return expand_muse_glimmer_images(ids, images, self.tokenizer.token_to_id, self._vision_config)
 
     def _load_image_rgb(self, value) -> np.ndarray:
         if isinstance(value, np.ndarray):
@@ -624,44 +634,15 @@ class MuseGlimmerGGUFGenerator:
         return array.astype(np.uint8)
 
     def generate_multimodal_detailed(self, prompt, image, request):
-        """Encode ordered images and run the normal sampler over image-aware KV."""
+        """Generate from one prompt text and its ordered images."""
 
-        from dataclasses import replace
-
-        from hipengine.generation.muse_glimmer_multimodal import (
-            muse_glimmer_embedding_overrides,
-            muse_glimmer_image_prompt,
-            muse_glimmer_media_images,
-        )
-        from hipengine.generation.multimodal_prefix import (
-            visual_content_tags,
-            visual_tags_from_ranges,
-        )
-
-        self._validate_request(request)
         if len(request.prompts) != 1:
             raise ValueError("Muse Glimmer image generation requires one prompt per request")
-        with self._lock:
-            self._require_open()
-            images = [self._load_image_rgb(v) for v in muse_glimmer_media_images(image)]
-            vision = self._ensure_vision_runner()
-            features = [vision.encode(img, request=request) for img in images]
-            ids, spans = muse_glimmer_image_prompt(
-                prompt, [len(f) for f in features], self.tokenizer
-            )
-            if len(ids) + request.max_tokens > self.context_length:
-                raise ValueError("Muse Glimmer image prompt plus max_tokens exceeds context_length")
-            prepared = replace(request, prompts=(ids,))
-            session = self._ensure_session()
-            overrides = muse_glimmer_embedding_overrides(features, spans)
-            visual_tags = visual_tags_from_ranges(
-                len(ids),
-                spans,
-                visual_content_tags(features, namespace="muse-glimmer-v1"),
-            )
-            with session.image_input(overrides, visual_tags=visual_tags):
-                result = self.generate_detailed(prepared)[0]
-            return replace(result, prompt_tokens=len(ids))
+        images = [PromptImage(self._load_image_rgb(value)) for value in muse_glimmer_media_images(image)]
+        text = muse_glimmer_image_text(prompt, len(images))
+        ids, media = self.expand_prompt_images(self.tokenize(text), images)
+        prepared = PreparedPromptInput(text, ids, media=media)
+        return self.generate_detailed(replace(request, prompts=(prepared,)))[0]
 
     # -- refusals ----------------------------------------------------------
     def _validate_request(self, request: GenerationRequest) -> None:

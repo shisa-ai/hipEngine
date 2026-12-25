@@ -44,6 +44,7 @@ from hipengine.generation import (
     supports_speculative_mtp_sampling,
     thinking_budget_active,
 )
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.speculative_controls import SESSION_CONTROL
 from hipengine.runtime.memory_admission import MemoryAdmissionRefused
 from hipengine.server.config import ServerConfig, _model_chat_protocol_target
@@ -1285,6 +1286,16 @@ def _generation_route_for_request(
     prompts: Sequence[PromptInput],
     stream: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
+    if any(prompt_images(prompt) is not None for prompt in prompts):
+        # No provider or MTP route reads image rows. Automatic drafting leaves
+        # such a prompt to the model's own decoding; a named one is refused.
+        if intent.provider or intent.explicit_mtp:
+            raise SpeculationRefused(
+                SpeculationRefusal.UNSUPPORTED,
+                "speculative decoding of a prompt with images is not implemented",
+                param="speculative" if intent.provider else "speculative_mtp",
+            )
+        return _SPECULATIVE_MTP_DEFAULT_ROUTE, None
     provider_route = _speculative_provider_route_for_request(
         config,
         intent,

@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from hipengine.generation.nemochonk import NemochonkGenerator, render_nemochonk_chat_prompt
+from hipengine.generation.nemochonk import NemochonkGenerator
 from hipengine.generation.nemochonk_multimodal import (
-    NEMOCHONK_IMAGE_MARKER,
-    expand_nemochonk_image_tokens,
-    nemochonk_embedding_overrides,
+    expand_nemochonk_images,
     nemochonk_image_grid,
     nemochonk_image_rgb,
     nemochonk_media_images,
     nemochonk_patch_columns,
     preprocess_nemochonk_image,
 )
+from hipengine.generation.prompt_images import PromptImage
 from hipengine.loading.safetensors import load_weight_index
 from hipengine.models.nemochonk import (
     NEMOCHONK,
@@ -124,10 +124,15 @@ def test_patch_columns_are_raster_order():
 
 
 def test_expand_image_tokens_layout_spans_and_errors():
-    vision = _vision_config()
-    base = [5, 10, 6, 10, 7]
-    expanded, spans = expand_nemochonk_image_tokens(base, [(2, 2), (1, 3)], vision)
-    assert expanded == (
+    vision = replace(_vision_config(), max_image_size=64)
+    stride = vision.patch_merge_size
+
+    def image(rows, columns):
+        return PromptImage(np.zeros((rows * stride, columns * stride, 3), dtype=np.uint8))
+
+    images = image(2, 2), image(1, 3)
+    ids, placed = expand_nemochonk_images([5, 10, 6, 10, 7], images, vision)
+    assert ids == (
         5,
         10, 10, 12,
         10, 10, 13,
@@ -135,24 +140,12 @@ def test_expand_image_tokens_layout_spans_and_errors():
         10, 10, 10, 13,
         7,
     )
-    assert spans == ((1, 2, 4, 5), (8, 9, 10))
-    with pytest.raises(ValueError, match="more image placeholders"):
-        expand_nemochonk_image_tokens([10, 10], [(1, 1)], vision)
-    with pytest.raises(ValueError, match="do not match attached images"):
-        expand_nemochonk_image_tokens([10], [(1, 1), (1, 1)], vision)
-    with pytest.raises(ValueError, match="must be positive"):
-        expand_nemochonk_image_tokens([10], [(0, 1)], vision)
-
-
-def test_embedding_overrides_bind_rows_and_reject_mismatch():
-    features = [np.arange(12, dtype=np.float32).reshape(4, 3)]
-    overrides = nemochonk_embedding_overrides(features, [(2, 5, 7, 9)])
-    assert sorted(overrides) == [2, 5, 7, 9]
-    np.testing.assert_array_equal(overrides[7], np.array([6.0, 7.0, 8.0], dtype=np.float32))
-    with pytest.raises(ValueError, match="feature count"):
-        nemochonk_embedding_overrides(features, [(1, 2), (3, 4)])
-    with pytest.raises(ValueError, match="placeholder span"):
-        nemochonk_embedding_overrides([np.zeros((3, 3), dtype=np.float32)], [(1, 2, 3, 4)])
+    assert [span.rows.tolist() for span in placed.spans] == [[1, 2, 4, 5], [8, 9, 10]]
+    for value, span in zip(images, placed.spans, strict=True):
+        assert preprocess_nemochonk_image(value.pixels, vision).num_soft_tokens == len(span.rows)
+    for marks, given in (([10, 10], images[:1]), ([10], images)):
+        with pytest.raises(ValueError, match="image placeholders for"):
+            expand_nemochonk_images(marks, given, vision)
 
 
 def test_media_images_accepts_single_image_and_items_and_rejects_video():
@@ -167,7 +160,7 @@ def test_media_images_accepts_single_image_and_items_and_rejects_video():
         nemochonk_media_images({"items": [{"type": "image"}]})
 
 
-def test_chat_marker_maps_to_image_token_without_splitting_user_text(tmp_path: Path):
+def test_typed_image_parts_become_image_tokens_and_text_never_does(tmp_path: Path):
     params = tiny_params(pattern="M-M*E", with_vision=True, vocab_size=1256)
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
     generator = NemochonkGenerator(
@@ -179,32 +172,29 @@ def test_chat_marker_maps_to_image_token_without_splitting_user_text(tmp_path: P
     )
     try:
         assert generator.supports_vision
-        assert generator.vision_prompt_marker == NEMOCHONK_IMAGE_MARKER
-        assert generator.vision_uses_chat_template is True
-        assert generator.vision_media_input == "items"
-        rendered = generator.render_chat_prompt(
-            [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + " literal [IMG] text"}]
-        )
-        image_id = int(generator.tokenizer.special_token_ids["[IMG]"])
-        assert tuple(rendered.token_ids).count(image_id) == 1
-        # Literal control-token text in the user message is bytes, not [IMG].
-        assert "[IMG]" in str(rendered)
-        assert len(rendered.token_ids) == len(
-            render_nemochonk_chat_prompt(
-                [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + " literal [IMG] text"}],
-                generator.tokenizer,
-                special_markers={NEMOCHONK_IMAGE_MARKER: image_id},
-            ).token_ids
+        encode, special = generator.tokenizer.encode, generator.tokenizer.special_token_ids
+        seen = [{"type": "text", "text": "see [IMG] "}, {"type": "image"}, {"type": "text", "text": "ok"}]
+        rendered = generator.render_chat_prompt([
+            {"role": "user", "content": seen},
+            {"role": "assistant", "content": "a"},
+            {"role": "tool", "content": [{"type": "image"}, {"type": "text", "text": "shot"}]},
+        ])
+        # Literal control-token text in a message is bytes, not [IMG].
+        assert "see [IMG] " in str(rendered)
+        ids = rendered.token_ids
+        assert ids[ids.index(special["[INST]"]):] == (
+            special["[INST]"], *encode("see [IMG] "), special["[IMG]"], *encode("ok"), special["[/INST]"],
+            *encode("a"), generator.tokenizer.eos_id,
+            special["[TOOL_RESULTS]"], special["[IMG]"], *encode("shot"), special["[/TOOL_RESULTS]"],
         )
         rgb = np.zeros((8, 8, 3), dtype=np.uint8)
-        expanded, spans = expand_nemochonk_image_tokens(
-            rendered.token_ids, [(2, 2)], generator.spec.vision
-        )
-        count = generator.count_multimodal_tokens(
-            rendered, {"items": [{"type": "image", "data": rgb}]}
-        )
-        assert count == len(expanded)
-        assert len(spans) == 1
+        media = {"items": [{"type": "image", "data": rgb}] * 2}
+        expanded, placed = generator.expand_prompt_images(ids, [PromptImage(rgb)] * 2)
+        assert generator.count_multimodal_tokens(rendered, media) == len(expanded) == placed.length
+        # Plain text is one user turn: images at its markers, or before it.
+        marked = generator._image_prompt("a[IMG]b[IMG]", media).media.spans
+        ahead = generator._image_prompt("a[IMG]b", media).media.spans
+        assert marked[1].start - marked[0].end == 1 and ahead[1].start == ahead[0].end
     finally:
         generator.close()
 

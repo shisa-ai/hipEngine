@@ -25,6 +25,7 @@ import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -281,6 +282,8 @@ class MuseGlimmerDFlashTextProvider:
         if len(request.prompts) != 1:
             raise ValueError("Muse Glimmer DFlash serves one prompt per request")
         self.controls.require(request, provider="Muse Glimmer DFlash")
+        if prompt_images(request.prompts[0]) is not None:
+            raise NotImplementedError("Muse Glimmer DFlash does not draft prompts with images")
         prompt_ids = request.prompt_token_ids(0, self.target.tokenize)
         if not prompt_ids:
             raise ValueError("the prompt produced no token ids")

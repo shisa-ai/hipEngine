@@ -5301,7 +5301,6 @@ def test_vision_runner_matches_numpy_reference(shape: tuple[int, int]):
 
 def test_generator_multimodal_tiny_injects_image_and_matches_count(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
-    from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
@@ -5318,7 +5317,7 @@ def test_generator_multimodal_tiny_injects_image_and_matches_count(tmp_path: Pat
     )
     try:
         rendered = generator.render_chat_prompt(
-            [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + " what color?"}]
+            [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": " what color?"}]}]
         )
         red = np.zeros((8, 8, 3), dtype=np.uint8)
         red[..., 0] = 255
@@ -5351,10 +5350,7 @@ def test_generator_multimodal_tiny_injects_image_and_matches_count(tmp_path: Pat
 
 def test_generator_multimodal_prefix_reuses_image_and_rejects_different_image(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
-    from hipengine.generation.nemochonk_multimodal import (
-        NEMOCHONK_IMAGE_MARKER,
-        preprocess_nemochonk_image,
-    )
+    from hipengine.generation.prompt_images import PromptImage
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
@@ -5379,21 +5375,18 @@ def test_generator_multimodal_prefix_reuses_image_and_rejects_different_image(tm
     blue[..., 2] = 255
     text = "Describe the image in detail. " * 2
     prompt_a = make_generator().render_chat_prompt(
-        [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + text}]
+        [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}]
     )
     prompt_b = make_generator().render_chat_prompt(
-        [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + text + " Extra suffix."}]
+        [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text + " Extra suffix."}]}]
     )
     generator = make_generator()
     fresh = make_generator()
     try:
         runner = generator._ensure_runner()
         runner.max_tokens = 8
-        vision_config = generator.spec.vision
-        assert vision_config is not None
-        grid = preprocess_nemochonk_image(red, vision_config).grid
-        ids, spans = generator._multimodal_prompt_ids(prompt_a, [grid])
-        image_end = max(spans[0]) + 1
+        ids, placed = generator.expand_prompt_images(prompt_a.token_ids, [PromptImage(red)])
+        image_end = placed.spans[0].end
         assert len(ids) > image_end + 8
 
         def request_for(prompt: str) -> GenerationRequest:
@@ -5432,6 +5425,69 @@ def test_generator_multimodal_prefix_reuses_image_and_rejects_different_image(tm
         fresh_different = fresh.generate_multimodal_detailed(prompt_b, blue_media, request_for(prompt_b))
         assert different_image.generated_token_ids == fresh_different.generated_token_ids
     finally:
+        fresh.close()
+        generator.close()
+
+
+def test_resident_rows_read_their_own_images_and_encode_each_once(tmp_path: Path):
+    """The path that serves HTTP: image and text prompts share passes, and a later turn adds an image."""
+
+    from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.prompt_images import PromptImage
+    from hipengine.generation.registry import GenerationRequest, PreparedPromptInput
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_vision=True, vocab_size=1256, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path, weight_index=load_weight_index(path), model_plugin=NEMOCHONK,
+            backend="hip_gfx1151", context_length=256,
+        )
+
+    generator, fresh = make_generator(), make_generator()
+    images = [PromptImage(np.random.default_rng(seed).integers(0, 256, (8, 8, 3), np.uint8)) for seed in range(3)]
+    shot, say = {"type": "image"}, lambda text: {"type": "text", "text": text}
+
+    def prompt(messages, *shown):
+        rendered = generator.render_chat_prompt(messages)
+        ids, placed = generator.expand_prompt_images(rendered.token_ids, shown)
+        return PreparedPromptInput(str(rendered), ids, media=placed if shown else None)
+
+    first = [{"role": "user", "content": [say("Look at this picture closely. "), shot, say(" What is it?")]}]
+    later = [*first, {"role": "assistant", "content": "A cat on a mat, seen from above."},
+             {"role": "user", "content": [say("And this one?"), shot]}]
+
+    def request(*prompts):
+        return GenerationRequest(prompts=prompts, max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=True)
+
+    def alone(value):
+        return fresh.generate_detailed(request(value))[0].generated_token_ids
+
+    encoded = []
+    adapter = SubmitPollTextGenerator(generator, capacity=3, config=EngineLoopConfig(
+        max_active_requests=3, max_prefill_chunk_tokens=8, prefill_decode_policy="protect_ttft"))
+    try:
+        vision = generator._ensure_vision_runner()
+        encode = vision.encode
+        vision.encode = lambda patches, **options: (encoded.append(patches), encode(patches, **options))[1]
+        text = PreparedPromptInput("t", generator.tokenizer.encode("No picture here, only some words."))
+        together = [prompt(first, images[0]), text, prompt(first, images[1])]
+        outputs = adapter.generate_detailed(request(*together))
+        assert [out.generated_token_ids for out in outputs] == [alone(value) for value in together]
+        assert outputs[0].prompt_tokens == len(together[0]) and len(encoded) == 2
+        encoded.clear()
+        # The first image lies in the reused prefix, so only the new one is encoded.
+        turn = prompt(later, images[0], images[2])
+        (output,) = adapter.generate_detailed(request(turn))
+        assert output.telemetry.diagnostics["prefix_cache"]["reused_tokens"] >= turn.media.spans[0].end
+        assert len(encoded) == 1 and output.generated_token_ids == alone(turn)
+    finally:
+        adapter.close()
         fresh.close()
         generator.close()
 

@@ -1,4 +1,4 @@
-"""``POST /v1/chat/completions`` for text: messages in, a message or events out."""
+"""``POST /v1/chat/completions``: messages in, a message or events out."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from fastapi import Request
 from fastapi.responses import StreamingResponse
 
 from hipengine.generation import GenerationOutput, PromptInput
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.server.admission import (
     _chat_live_many_streaming_allowed,
     _engine_supports_stream_logprobs,
@@ -260,12 +261,14 @@ class ChatEndpoint:
                 choice["logprobs"] = _chat_visible_content_logprobs(
                     detail, answer.text, initially_open=turn.reasoning_initially_open,
                 )
+            prompt = turn.prompt if turn.resumed is None else turn.resumed.prompts[index]
             await self._continuations.offer(
                 choice,
                 request,
                 endpoint="chat",
                 auth_principal=turn.auth_principal,
-                prompt=turn.prompt if turn.resumed is None else turn.resumed.prompts[index],
+                # A handle stores text, which would lose the images.
+                prompt=prompt if prompt_images(turn.generation_prompt) is None else None,
                 generated_text=answer.text,
                 detail=detail,
             )

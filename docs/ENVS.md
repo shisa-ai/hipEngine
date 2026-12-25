@@ -234,9 +234,9 @@ qwen35moe fast-path safety gate.
 
 | Variable | Default | CLI flag | Values / notes |
 | --- | --- | --- | --- |
-| `HIPENGINE_VISION_MODEL` | unset | `--vision-model` | Optional Qwen4Exp mmproj GGUF enabling bounded HTTP multimodal input. |
-| `HIPENGINE_VISION_MAX_PIXELS` | unset | `--vision-max-pixels` | Decoded-pixel bound for HTTP vision input; unset takes the model plugin's bound. |
-| `HIPENGINE_VISION_MAX_IMAGE_BYTES` | unset | `--vision-max-image-bytes` | Compressed base64 PNG payload bound for HTTP vision input. |
+| `HIPENGINE_VISION_MODEL` | unset | `--vision-model` | Vision projector (`mmproj`) GGUF of a model that keeps it in a separate file, such as Qwen4Exp, Muse Glimmer or Gemma 4. |
+| `HIPENGINE_VISION_MAX_PIXELS` | unset | `--vision-max-pixels` | Decoded-pixel bound for HTTP vision input; unset takes the model plugin's bound, or 16,777,216 for a model that reads [images in a conversation](API.md#images-in-a-conversation). |
+| `HIPENGINE_VISION_MAX_IMAGE_BYTES` | unset | `--vision-max-image-bytes` | Compressed size bound of one image for HTTP vision input; unset scales with the pixel bound, or is 64 MiB for images in a conversation. |
 
 ## Song generation (companion decoder) variables
 

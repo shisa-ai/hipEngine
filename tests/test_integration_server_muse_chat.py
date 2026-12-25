@@ -8,26 +8,19 @@ from fastapi.testclient import TestClient
 
 from hipengine.chat.muse_glimmer import MuseGlimmerReasoningParser, MuseGlimmerToolParser
 from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+from hipengine.generation.prompt_images import prompt_images
 from hipengine.server.api import create_app
 from hipengine.server.config import ServerConfig
 
 
 class MuseEngine:
     max_sequence_length = None
-    vision_uses_chat_template = MuseGlimmerGGUFGenerator.vision_uses_chat_template
-    vision_prompt_marker = MuseGlimmerGGUFGenerator.vision_prompt_marker
-    vision_chat_media_parts = MuseGlimmerGGUFGenerator.vision_chat_media_parts
-
-    def generate_multimodal_detailed(self, prompt, media, sampling):
-        from hipengine.generation.registry import GenerationOutput
-        self.prompt = prompt
-        return GenerationOutput(text=self.reply, generated_token_ids=(1, 2))
 
     def __init__(self, reply):
         self.reply = reply
         target = object.__new__(MuseGlimmerGGUFGenerator)
-        # The media route reads the generator's capability, just like LLM.
         target.vision_model_path = 'fake-mmproj.gguf'
+        target.expand_prompt_images = lambda ids, images: (ids, images)
         target.chat_tool_parser = MuseGlimmerToolParser()
         target.chat_reasoning_parser = MuseGlimmerReasoningParser(
             SimpleNamespace(decode=lambda ids, skip_special=False: '<|start|>assistant')
@@ -41,8 +34,12 @@ class MuseEngine:
     def count_tokens(self, text):
         return len(text.split())
 
+    def tokenize(self, text):
+        return tuple(range(1, len(text.split()) + 1))
+
     def generate(self, prompts, sampling_params):
-        self.prompt = prompts[0]
+        self.images = prompt_images(prompts[0])
+        self.prompt = str(prompts[0])
         self.sampling = sampling_params
         return [SimpleNamespace(text=self.reply, generated_token_ids=(1, 2))]
 
@@ -280,7 +277,7 @@ def test_muse_15_image_parts_render_native_markers(parts, expected_user, images)
                                 reply=' to=user<|message|>black')
     assert response.status_code == 200, response.text
     assert f'<|start|>user<|message|>{expected_user}<|eot|>' in engine.prompt
-    assert engine.prompt.count('<|patch|>') == images
+    assert engine.prompt.count('<|patch|>') == images == len(engine.images)
     assert engine.prompt.startswith('<|begin_of_text|><|start|>system<|message|>')
     assert response.json()['choices'][0]['message']['content'] == 'black'
 

@@ -1,4 +1,8 @@
-"""Chat requests that carry images or video, for models that read them."""
+"""Chat requests that carry images or video, for models that read them in a single message.
+
+A model that takes images anywhere in a conversation (``reads_chat_images``) is
+served by the ordinary chat endpoint instead.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ from hipengine.server.logprob_payloads import _chat_visible_content_logprobs
 from hipengine.server.multimodal import (
     extract_chat_media,
     media_for_engine,
+    reads_chat_images,
     request_has_media,
     resolve_vision_http_limits,
     vision_max_side,
@@ -45,7 +50,6 @@ from hipengine.server.resident_context import ResidentContext
 from hipengine.server.schemas import ChatCompletionRequest, ChatMessage
 from hipengine.server.speculation_intent import _speculation_intent
 from hipengine.server.structured_requests import (
-    _chat_media_placeholder_parts,
     _chat_request_with_messages,
     _structured_result_validation,
 )
@@ -92,6 +96,8 @@ class ChatMediaEndpoint:
             else engine
         )
         if self._config.vision_model is None and not getattr(target, "supports_vision", False):
+            return None
+        if reads_chat_images(target):
             return None
         try:
             max_pixels, max_bytes = resolve_vision_http_limits(
@@ -212,13 +218,8 @@ class ChatMediaEndpoint:
     ) -> tuple[str, _ThinkingControl, SamplingParams]:
         """Render the model's chat template and sample as a text request would."""
 
-        content = (
-            _chat_media_placeholder_parts(request.messages[0])
-            if getattr(engine, "vision_chat_media_parts", False)
-            else prompt
-        )
         chat_request = _chat_request_with_messages(
-            request, [ChatMessage(role="user", content=content)],
+            request, [ChatMessage(role="user", content=prompt)],
         )
         capacity = self._context.effective_max_tokens(engine)
         default = self._config.chat_default_max_tokens
@@ -227,10 +228,6 @@ class ChatMediaEndpoint:
             chat_default_max_tokens=default,
             engine=engine,
             max_context_tokens=capacity,
-            # The media route admits one user message and no tools, so there is
-            # no transcript; the text-only ChatML check would reject the typed
-            # media parts.
-            validate_tool_transcript=isinstance(content, str),
         )
         counter = getattr(engine, "count_multimodal_tokens", None)
         if _request_completion_cap(chat_request) is None and callable(counter) and capacity is not None:

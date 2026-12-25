@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import struct
 from typing import Any, Mapping, Sequence
 import zlib
 
 import numpy as np
+
+from hipengine.chat.errors import ChatRequestError
+from hipengine.generation.prompt_images import PromptImage
+from hipengine.server.structured_requests import _chat_media_placeholder_parts
 
 _IMAGE_MARKER = "<|vision_start|><|image_pad|><|vision_end|>"
 _VIDEO_MARKER = "<|vision_start|><|video_pad|><|vision_end|>"
@@ -23,6 +28,13 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DEFAULT_VISION_MAX_PIXELS = 1_048_576
 DEFAULT_VISION_MAX_BYTES = 8 * 1024 * 1024
 MAX_VISION_MAX_BYTES = 64 * 1024 * 1024
+
+
+# Images of a conversation are resized by the model, so these only bound what
+# one request may make the server decode. A 12 MP photograph fits.
+CHAT_IMAGE_MAX_PIXELS = 16_777_216
+CHAT_IMAGES_TOTAL_PIXELS = 16 * CHAT_IMAGE_MAX_PIXELS
+CHAT_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
 
 
 def resolve_vision_http_limits(
@@ -196,7 +208,8 @@ def vision_prompt_markers(engine: Any) -> tuple[str, str]:
     )
 
 
-_MEDIA_PART_TYPES = frozenset({"image_url", "input_image", "video_frames"})
+_IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
+_MEDIA_PART_TYPES = _IMAGE_PART_TYPES | {"video_frames"}
 
 
 def request_has_media(messages: Sequence[Any]) -> bool:
@@ -218,6 +231,115 @@ def request_has_media(messages: Sequence[Any]) -> bool:
         ):
             return True
     return False
+
+
+def reads_chat_images(target: Any) -> bool:
+    """Whether the model takes images anywhere in a conversation.
+
+    Such a model offers ``expand_prompt_images(ids, images)``: the prompt's token
+    IDs with every image placeholder replaced by the image's tokens, and the
+    ``PromptImages`` that ``PreparedPromptInput.media`` carries to it.
+    """
+
+    return bool(getattr(target, "supports_vision", False)) and callable(
+        getattr(target, "expand_prompt_images", None)
+    )
+
+
+def chat_image_limits(config: Any) -> tuple[int, int]:
+    """(decoded pixels, compressed bytes) that one image of a conversation may have."""
+
+    return (
+        config.vision_max_pixels or CHAT_IMAGE_MAX_PIXELS,
+        config.vision_max_image_bytes or MAX_VISION_MAX_BYTES,
+    )
+
+
+def decode_image_data_url(value: Any, *, max_pixels: int, max_bytes: int) -> np.ndarray:
+    """Decode an inline PNG, JPEG, WebP or GIF to [height, width, RGB] bytes, upright and on white."""
+
+    head, _, body = value.partition(",") if isinstance(value, str) else ("", "", "")
+    if not head.startswith("data:image/") or not head.endswith(";base64"):
+        raise ValueError("an image must be inline, as a data:image/...;base64 URL; remote URLs are not fetched")
+    if len(body) > (int(max_bytes) + 2) // 3 * 4:
+        raise ValueError(f"the image is larger than this server's limit of {int(max_bytes)} bytes")
+    try:
+        payload = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("the image is not valid base64") from exc
+
+    from PIL import Image, ImageOps
+
+    try:
+        image = Image.open(io.BytesIO(payload), formats=CHAT_IMAGE_FORMATS)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"the image has more than this server's limit of {int(max_pixels)} pixels") from exc
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise ValueError(f"the image is not a readable {', '.join(CHAT_IMAGE_FORMATS)} file") from exc
+    with image:
+        if image.width * image.height > int(max_pixels):
+            raise ValueError(
+                f"the image of {image.width}x{image.height} has more than this server's limit "
+                f"of {int(max_pixels)} pixels"
+            )
+        try:
+            upright = ImageOps.exif_transpose(image)
+            if upright.has_transparency_data:
+                page = Image.new("RGBA", upright.size, "WHITE")
+                page.alpha_composite(upright.convert("RGBA"))
+                upright = page
+            return np.array(upright.convert("RGB"))
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise ValueError(f"the {image.format} image is damaged: {exc}") from exc
+
+
+def split_chat_images(
+    messages: Sequence[Any], *, max_pixels: int, max_bytes: int,
+) -> tuple[list[Any], tuple[PromptImage, ...]]:
+    """Take the images out of a conversation, leaving a typed placeholder where each one was."""
+
+    kept: list[Any] = []
+    images: list[PromptImage] = []
+    budget = max(CHAT_IMAGES_TOTAL_PIXELS, int(max_pixels))
+    for message_index, message in enumerate(messages):
+        if not request_has_media((message,)):
+            kept.append(message)
+            continue
+        mapping = isinstance(message, Mapping)
+        for part_index, part in enumerate(message["content"] if mapping else message.content):
+            param = f"messages[{message_index}].content[{part_index}]"
+            kind = part.get("type") if isinstance(part, Mapping) else None
+            if kind == "text" and isinstance(part.get("text"), str):
+                continue
+            if kind not in _IMAGE_PART_TYPES:
+                raise ChatRequestError(f"unsupported content part type {kind!r} beside an image", param=param)
+            url = part.get("image_url", part.get("image"))
+            if isinstance(url, Mapping):
+                url = url.get("url")
+            try:
+                images.append(PromptImage(decode_image_data_url(url, max_pixels=max_pixels, max_bytes=max_bytes)))
+            except ValueError as exc:
+                raise ChatRequestError(str(exc), param=param) from exc
+            budget -= images[-1].pixels.size // 3
+            if budget < 0:
+                raise ChatRequestError("the images of this request are too large together", param=param)
+        content = _chat_media_placeholder_parts(message)
+        kept.append({**message, "content": content} if mapping else message.model_copy(update={"content": content}))
+    return kept, tuple(images)
+
+
+def without_image_placeholders(messages: Sequence[Any]) -> list[Any]:
+    """The text of messages from :func:`split_chat_images`, for checks that read only text."""
+
+    kept = []
+    for message in messages:
+        mapping = isinstance(message, Mapping)
+        content = message.get("content") if mapping else message.content
+        if isinstance(content, list):
+            content = [part for part in content if not isinstance(part, Mapping) or part.get("type") != "image"]
+            message = {**message, "content": content} if mapping else message.model_copy(update={"content": content})
+        kept.append(message)
+    return kept
 
 
 def extract_chat_media(
@@ -318,14 +440,21 @@ def media_for_engine(engine: Any, media: dict[str, Any]) -> Any:
 
 
 __all__ = [
+    "CHAT_IMAGE_FORMATS",
+    "CHAT_IMAGE_MAX_PIXELS",
     "DEFAULT_VISION_MAX_BYTES",
     "DEFAULT_VISION_MAX_PIXELS",
     "MAX_VISION_MAX_BYTES",
+    "chat_image_limits",
     "decode_bounded_png_data_url",
+    "decode_image_data_url",
     "extract_chat_media",
     "media_for_engine",
+    "reads_chat_images",
     "request_has_media",
     "resolve_vision_http_limits",
+    "split_chat_images",
     "vision_max_side",
     "vision_prompt_markers",
+    "without_image_placeholders",
 ]

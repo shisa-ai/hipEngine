@@ -27,7 +27,7 @@ follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
 `indexer`, `kv`, or `both` force individual paths. The checkpoint's Pixtral
 vision tower, 2x2 patch-merge projector and language adapter are implemented
-for PNG image inputs through the shared multimodal HTTP path on `gfx1151`.
+for [images in any message](../API.md#images-in-a-conversation) on `gfx1151`.
 
 ## Reasoning controls
 
@@ -69,7 +69,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | --- | --- |
 | `hipengine/models/nemochonk.py` | spec parsing, sublayer/block mapping, weight-name mapping, vision config, model plugin and MTP serving declaration |
 | `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning, vision tensor planning/reading |
-| `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools/tool results and image marker expansion |
+| `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools, tool results and image parts |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
 | `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), WMMA sparse/dense MQA prefill attention, FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
@@ -78,7 +78,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
 | `hipengine/chat/nemochonk.py` | Mistral v15 `[THINK]`/`[TOOL_CALLS]` reasoning and tool-call parser |
 | `hipengine/generation/grammar.py` | Tekken tokenizer adapter, Mistral v15 special-token tool grammar and optional `[THINK]` prefix wrapper |
-| `hipengine/generation/nemochonk_multimodal.py` | Pixtral image preprocessing, patch columns, embedding overrides and token counting |
+| `hipengine/generation/nemochonk_multimodal.py` | Pixtral image preprocessing, patch columns and image token layout |
 | `hipengine/runtime/nemochonk_vision.py` + `hipengine/kernels/hip_gfx1100/vision/pixtral_vision.hip` + `.py` | Pixtral vision tower, patch-merge projector and language adapter on device |
 
 The device runner keeps all trunk weights, expert banks, paged KV storage, GDP
@@ -583,15 +583,12 @@ elementwise/normalization glue.
 
 ## Open limits
 
-- **Vision scope.** Pixtral vision is implemented on `gfx1151` for PNG
-  `image_url` inputs through `/v1/chat/completions`, including multiple image
-  items, the 2x2 patch-merge projector, language adapter, image-token
-  expansion and embedding overrides; the model card's HTTP multimodal surface
-  still refuses streaming, `n>1`, tools, continuation/session, grammar,
-  logprobs and remote image URLs, and uses the shared 1540x1540 / 8 MiB PNG
-  bounds. Vision weights are not used by text-only requests and are loaded
-  lazily. Real-checkpoint vision quality is sanity-qualified with a solid-red
-  image; broader visual benchmarks remain open.
+- **Vision scope.** Pixtral vision runs on `gfx1151` for images in any chat
+  message, together with streaming, tools, grammar, logprobs and sessions. A
+  prompt with images is not drafted: explicit MTP is refused. Continuation
+  handles and remote image URLs are not supported. Vision weights are loaded
+  with the first image. Real-checkpoint vision quality is sanity-qualified with
+  a solid-red image; broader visual benchmarks remain open.
 - **Backend coverage.** `gfx1151` is the only registered and validated
   NemoChonk backend. `hip_gfx1100` has no NemoChonk generator registration or
   device kernels; direct generator construction fails with
@@ -682,7 +679,7 @@ elementwise/normalization glue.
   eight concurrent requests), stateful and keyless radix prefix reuse,
   four/eight concurrent AR requests through the batched resident runner,
   multi-token stop strings, AR logprobs/top_logprobs, `n=2` live-many
-  streaming, structured outputs, tool calling and PNG vision. Named HTTP 400
+  streaming, structured outputs, tool calling and images. Named HTTP 400
   refusals cover thinking budgets, the legacy XML tool-call constraint and
   speculative-MTP logprobs.
 

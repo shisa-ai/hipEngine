@@ -8,13 +8,8 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.generation.prompt_images import PromptImage, PromptImages, place_images
 from hipengine.models.nemochonk import NemochonkVisionConfig
-
-# Server media insertion marker.  It is deliberately a private-use sentinel so
-# ordinary user text cannot collide with it, and render_chat_prompt maps it to
-# the model's [IMG] special token without ever special-token-splitting user
-# content.
-NEMOCHONK_IMAGE_MARKER = "\ue000nemochonk_image\ue001"
 
 PIXTRAL_MEAN = np.asarray((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 PIXTRAL_STD = np.asarray((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
@@ -198,73 +193,25 @@ def nemochonk_patch_columns(pixels_chw: np.ndarray, patch_size: int) -> np.ndarr
     )
 
 
-def expand_nemochonk_image_tokens(
-    base_ids: Sequence[int],
-    grids: Sequence[tuple[int, int]],
-    vision: NemochonkVisionConfig,
-) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
-    """Expand each [IMG] placeholder into the Mistral image token grid.
+def expand_nemochonk_images(
+    ids: Sequence[int], images: Sequence[PromptImage], vision: NemochonkVisionConfig,
+) -> tuple[tuple[int, ...], PromptImages]:
+    """Replace each ``[IMG]`` by its image's token grid, every row closed by a break or the end token."""
 
-    Returns ``(expanded_ids, spans)`` where each span lists the absolute
-    positions of the image's soft placeholder tokens in feature-row order.
-    Break tokens (and the final end token) stay outside the soft spans.
-    """
+    image_token, break_token, end_token = (
+        int(vision.image_token_id), int(vision.image_break_token_id), int(vision.image_end_token_id),
+    )
 
-    image_token = int(vision.image_token_id)
-    break_token = int(vision.image_break_token_id)
-    end_token = int(vision.image_end_token_id)
-    grids = tuple((int(h), int(w)) for h, w in grids)
-    if any(h <= 0 or w <= 0 for h, w in grids):
-        raise ValueError("NemoChonk image grids must be positive")
-    expanded: list[int] = []
-    spans: list[tuple[int, ...]] = []
-    cursor = 0
-    for token in base_ids:
-        token = int(token)
-        if token != image_token:
-            expanded.append(token)
-            continue
-        if cursor >= len(grids):
-            raise ValueError("prompt has more image placeholders than attached images")
-        height_tokens, width_tokens = grids[cursor]
-        positions: list[int] = []
-        for row in range(height_tokens):
-            row_start = len(expanded)
-            expanded.extend([image_token] * width_tokens)
-            positions.extend(range(row_start, row_start + width_tokens))
-            expanded.append(end_token if row == height_tokens - 1 else break_token)
-        spans.append(tuple(positions))
-        cursor += 1
-    if cursor != len(grids):
-        raise ValueError(
-            f"prompt image placeholders ({cursor}) do not match attached images ({len(grids)})"
-        )
-    return tuple(expanded), tuple(spans)
+    def tokens(image: PromptImage) -> list[int]:
+        rows, columns = nemochonk_image_grid(*image.size, vision)
+        return [*([*[image_token] * columns, break_token] * rows)[:-1], end_token]
 
-
-def nemochonk_embedding_overrides(
-    features: Sequence[np.ndarray],
-    spans: Sequence[Sequence[int]],
-) -> dict[int, np.ndarray]:
-    """Bind projected image rows to absolute prompt positions."""
-
-    if len(features) != len(spans):
-        raise ValueError("NemoChonk image feature count does not match placeholder spans")
-    overrides: dict[int, np.ndarray] = {}
-    for value, positions in zip(features, spans, strict=True):
-        array = np.asarray(value, dtype=np.float32)
-        if array.ndim != 2 or len(array) != len(positions) or not np.isfinite(array).all():
-            raise ValueError("NemoChonk image features do not match the placeholder span")
-        for offset, position in enumerate(positions):
-            overrides[int(position)] = np.ascontiguousarray(array[offset], dtype=np.float32)
-    return overrides
+    return place_images(ids, images, placeholder=image_token, row_token=image_token, tokens=tokens)
 
 
 __all__ = [
-    "NEMOCHONK_IMAGE_MARKER",
     "NemochonkImage",
-    "expand_nemochonk_image_tokens",
-    "nemochonk_embedding_overrides",
+    "expand_nemochonk_images",
     "nemochonk_image_grid",
     "nemochonk_image_rgb",
     "nemochonk_media_images",

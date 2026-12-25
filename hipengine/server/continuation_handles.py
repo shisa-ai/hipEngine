@@ -65,13 +65,13 @@ class ContinuationHandles:
         *,
         endpoint: str,
         auth_principal: str,
-        prompt: str,
+        prompt: str | None,
         generated_text: str,
         detail: GenerationOutput,
     ) -> None:
-        """Attach a new handle to ``choice``, or say that there is none."""
+        """Attach a new handle to ``choice``, or say that there is none (as for a ``None`` prompt)."""
 
-        if not _continuation_can_create(
+        if prompt is None or not _continuation_can_create(
             request,
             finish_reason=choice["finish_reason"],
             finish_details=choice["finish_details"],

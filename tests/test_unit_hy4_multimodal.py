@@ -4,43 +4,41 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from hipengine.loading.hy4_vision import Hy4Image, Hy4VisionConfig, position_rows, preprocess_image, resize_target
+from hipengine.generation.prompt_images import PromptImage
+from hipengine.loading.hy4_vision import Hy4VisionConfig, position_rows, preprocess_image, resize_target
 from hipengine.runtime.hy4_multimodal import Hy4Media, expand_image_tokens, media_images, rope_positions
 
 C = Hy4VisionConfig(1, 144, 208, 2, 16, 2, 8, 32, 1e-5, 60)
 
 
 def image(h, w):
-    return Hy4Image(np.zeros((h * w, 768), "f4"), (h, w))
+    return PromptImage(np.zeros((h * C.patch, w * C.patch, 3), np.uint8))
 
 
 def test_expansion_and_positions():
-    images = image(4, 4), image(2, 6)
-    ids, starts = expand_image_tokens((7, 60, 8, 9, 60, 5), images, C)
-    assert ids == (7, *[60] * 6, 8, 9, *[60] * 4, 5) and starts == (1, 9)
-    t, h, w = rope_positions(len(ids), starts, images, C)
+    images = image(4, 4), image(4, 6)
+    ids, placed = expand_image_tokens((7, 60, 8, 9, 60, 5), images, C)
+    assert ids == (7, *[60] * 6, 8, 9, *[60] * 8, 5) and placed.length == 18
+    assert [(span.start, span.end, span.rows.tolist()) for span in placed.spans] == [
+        (1, 7, [*range(1, 7)]), (9, 17, [*range(9, 17)])]
+    assert all(preprocess_image(i.pixels, C).rows(C.merge) == len(span.rows)
+               for i, span in zip(images, placed.spans, strict=True))
+    t, h, w = rope_positions(placed, C)
     # Rows of width + 1; text resumes after max(height, width + 1).
-    assert t.tolist() == [0, *[1] * 6, 4, 5, *[6] * 4, 10]
-    assert h.tolist() == [0, 1, 1, 1, 2, 2, 2, 4, 5, *[6] * 4, 10]
-    assert w.tolist() == [0, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert t.tolist() == [0, *[1] * 6, 4, 5, *[6] * 8, 10]
+    assert h.tolist() == [0, 1, 1, 1, 2, 2, 2, 4, 5, *[6] * 4, *[7] * 4, 10]
+    assert w.tolist() == [0, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6, 7, 8, 9, 10]
     with pytest.raises(ValueError, match="1 image placeholders for 2"):
         expand_image_tokens((60,), images, C)
 
 
 def test_rope_tables_interleave_axes_and_continue_after_the_prompt():
     positions = np.array([[0, 1, 1], [0, 1, 2], [0, 5, 6]])
-    cos, sin = Hy4Media((), positions, (12, 10, 10)).rope_tables(1e4, 64, 5)
+    cos, sin = Hy4Media(None, positions, (12, 10, 10)).rope_tables(1e4, 64, 5)
     for row, axes in enumerate(((0, 0, 0), (1, 1, 5), (1, 2, 6), (7, 7, 7), (8, 8, 8))):
         for pair in range(32):
             angle = axes[pair % 3 if pair < 30 else 0] * 1e4 ** (-pair / 32)
             assert cos[row, pair] == np.float32(np.cos(angle)) and sin[row, pair] == np.float32(np.sin(angle))
-
-
-def test_spans_are_cut_at_chunk_edges():
-    rows = np.arange(6)[:, None] * np.ones((1, 4))
-    media = Hy4Media(((3, rows),), np.zeros((3, 12), int), (12, 10, 10))
-    cut = [[(o, r[:, 0].tolist()) for o, r in media.rows(first, 4)] for first in (0, 4, 8)]
-    assert cut == [[(3, [0])], [(0, [1, 2, 3, 4])], [(0, [5])]]
 
 
 def test_preprocessing():

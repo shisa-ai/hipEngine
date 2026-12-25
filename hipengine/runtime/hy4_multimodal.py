@@ -1,18 +1,19 @@
 """Image spans of a Hy4.1 Flash prompt: token expansion, 3D positions and embedding rows."""
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from hashlib import blake2b
 from typing import Any
 
 import numpy as np
 
-from hipengine.loading.hy4_vision import Hy4Image, Hy4VisionConfig
+from hipengine.generation.prompt_images import ImageRows, PromptImage, PromptImages, place_images
+from hipengine.loading.hy4_vision import Hy4VisionConfig, resize_target
 
 
 def media_images(media: Any) -> tuple[Any, ...]:
-    """One image, or the server's ordered ``{"items": [...]}`` mapping."""
+    """One image, or an ordered ``{"items": [...]}`` mapping."""
     if not isinstance(media, Mapping):
         return (media,)
     items = tuple(media.get("items", ()))
@@ -24,35 +25,34 @@ def media_images(media: Any) -> tuple[Any, ...]:
     return tuple(item["data"] for item in items)
 
 
-def expand_image_tokens(ids: Sequence[int], images: Sequence[Hy4Image], c: Hy4VisionConfig):
-    """Repeat each image placeholder for its embedding rows. Returns the IDs and span starts."""
-    if (marks := sum(t == c.image_token for t in ids)) != len(images):
-        raise ValueError(f"Hy4 prompt has {marks} image placeholders for {len(images)} images")
-    out, starts, pending = [], [], iter(images)
-    for token in ids:
-        if token == c.image_token:
-            starts.append(len(out))
-            out.extend([token] * next(pending).rows(c.merge))
-        else:
-            out.append(token)
-    return tuple(out), tuple(starts)
+def image_grid(image: PromptImage, c: Hy4VisionConfig) -> tuple[int, int]:
+    """Merged patch rows and embedding rows per patch row, counting the newline that ends each."""
+    height, width = resize_target(*image.size, c)
+    return height // (c.patch * c.merge), width // (c.patch * c.merge) + 1
 
 
-def rope_positions(length: int, starts: Sequence[int], images: Sequence[Hy4Image], c: Hy4VisionConfig) -> np.ndarray:
+def expand_image_tokens(ids: Sequence[int], images: Sequence[PromptImage], c: Hy4VisionConfig):
+    """Repeat each image placeholder for its embedding rows."""
+    return place_images(ids, images, placeholder=c.image_token, row_token=c.image_token,
+                        tokens=lambda image: [c.image_token] * math.prod(image_grid(image, c)))
+
+
+def rope_positions(images: PromptImages, c: Hy4VisionConfig) -> np.ndarray:
     """Temporal, height and width positions ``[3, length]``.
 
     An image's rows share one temporal position, and the text after it resumes
     past the image's longer side, counting the newline column.
     """
+    length = images.length
     out, cursor, position = np.empty((3, length), np.int64), 0, 0
-    for start, image in zip(starts, images, strict=True):
-        out[:, cursor:start] = np.arange(position, position + start - cursor)
-        position += start - cursor
-        h, w = image.grid[0] // c.merge, image.grid[1] // c.merge + 1
-        cursor = start + h * w
-        out[0, start:cursor] = position
-        out[1, start:cursor] = position + np.repeat(np.arange(h), w)
-        out[2, start:cursor] = position + np.tile(np.arange(w), h)
+    for span in images.spans:
+        out[:, cursor:span.start] = np.arange(position, position + span.start - cursor)
+        position += span.start - cursor
+        h, w = image_grid(span.image, c)
+        cursor = span.end
+        out[0, span.start:cursor] = position
+        out[1, span.start:cursor] = position + np.repeat(np.arange(h), w)
+        out[2, span.start:cursor] = position + np.tile(np.arange(w), h)
         position += max(h, w)
     out[:, cursor:] = np.arange(position, position + length - cursor)
     return out
@@ -60,9 +60,13 @@ def rope_positions(length: int, starts: Sequence[int], images: Sequence[Hy4Image
 
 @dataclass(frozen=True)
 class Hy4Media:
-    """What a session needs beyond token IDs: embedding rows and positions of the prompt."""
+    """What a session needs beyond token IDs: embedding rows and positions of the prompt.
 
-    spans: tuple[tuple[int, np.ndarray], ...] = field(repr=False)
+    Positions depend only on what comes before them, so the image tags alone
+    tell the prefixes of two prompts apart.
+    """
+
+    rows: ImageRows = field(repr=False)
     positions: np.ndarray = field(repr=False)
     section: tuple[int, int, int]
 
@@ -76,21 +80,3 @@ class Hy4Media:
             owner[axis:self.section[axis] * 3:3] = axis
         angle = axes[owner].T * np.power(base, -np.arange(0, rope, 2, dtype=np.float64) / rope)
         return np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
-
-    def tags(self) -> np.ndarray:
-        """One content tag per token: a digest of its positions and, in an image, its embedding row."""
-        embedded = {start + i: row for start, rows in self.spans for i, row in enumerate(rows)}
-        tags = np.empty(self.positions.shape[1], np.uint64)
-        for i, place in enumerate(np.ascontiguousarray(self.positions.T)):
-            digest = blake2b(place.tobytes(), digest_size=8)
-            if i in embedded:
-                digest.update(np.ascontiguousarray(embedded[i]).tobytes())
-            tags[i] = int.from_bytes(digest.digest(), "little") or 1
-        return tags
-
-    def rows(self, first: int, count: int):
-        """(offset within the chunk, embedding rows) of each span overlapping ``count`` rows."""
-        for start, rows in self.spans:
-            lo, hi = max(first, start), min(first + count, start + len(rows))
-            if lo < hi:
-                yield lo - first, rows[lo - start:hi - start]

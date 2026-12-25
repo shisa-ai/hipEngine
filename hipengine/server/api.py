@@ -761,7 +761,7 @@ def create_app(
         text = str(rendered["text"])
         input_type = str(rendered["input_type"])
         tokenize_started = time.perf_counter()
-        token_count = await run_in_threadpool(_count_tokens_strict, engine, text)
+        token_count = await run_in_threadpool(_count_tokens_strict, engine, rendered["prompt"])
         tokenize_ms = max(0.0, (time.perf_counter() - tokenize_started) * 1_000.0)
         response = {
             "object": "hipengine.count_tokens",
@@ -790,13 +790,13 @@ def create_app(
         rendered = await chat_context.render_diagnostic(request, engine, apply_context_policy=True)
         text = str(rendered["text"])
         input_type = str(rendered["input_type"])
-        prompt_tokens = await run_in_threadpool(_count_tokens_strict, engine, text)
+        prompt_tokens = await run_in_threadpool(_count_tokens_strict, engine, rendered["prompt"])
         if request.max_tokens is not None:
             effective_max_tokens = max(0, int(request.max_tokens))
         elif input_type == "chat":
             effective_max_tokens = _request_max_tokens(
                 rendered["chat_request"],
-                (text,),
+                (rendered["prompt"],),
                 engine,
                 max_context,
                 chat_default_max_tokens=config.chat_default_max_tokens,

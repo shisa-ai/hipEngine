@@ -17,8 +17,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Callable, Mapping
-from typing import Any, Sequence
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
@@ -95,6 +95,8 @@ from hipengine.models.nemochonk import (
     map_nemochonk_weight_name,
 )
 
+if TYPE_CHECKING:
+    from hipengine.generation.prompt_images import ImageRows
 
 # Memory for the recurrent state of stored prefixes, 27 MB each for Nano. Their KV pages belong to the pool,
 # which takes them back when requests need them.
@@ -2011,6 +2013,7 @@ class NemochonkBatchSegment:
     slot: int
     token_ids: tuple[int, ...]
     start_pos: int
+    images: ImageRows | None = None
 
 
 @dataclass(frozen=True)
@@ -3469,7 +3472,7 @@ class NemochonkDeviceRunner:
         compute_logits: bool = True,
         save_snapshots: bool = False,
         exact_arithmetic: bool = False,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        images: ImageRows | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
         spec = self.spec
         previous_exact = self._exact_arithmetic
@@ -3483,7 +3486,7 @@ class NemochonkDeviceRunner:
                 return_hidden=return_hidden,
                 compute_logits=compute_logits,
                 save_snapshots=save_snapshots,
-                embedding_overrides=embedding_overrides,
+                images=images,
             )
         finally:
             self._exact_arithmetic = previous_exact
@@ -3500,7 +3503,7 @@ class NemochonkDeviceRunner:
         save_snapshots: bool = False,
         exact_arithmetic: bool = False,
         hidden_dst: int = 0,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        images: ImageRows | None = None,
         argmax_only: bool = False,
     ) -> tuple[int, int]:
         """Run a forward pass keeping logits and hidden rows on the device.
@@ -3524,7 +3527,7 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 device_outputs=True,
                 hidden_dst=int(hidden_dst),
-                embedding_overrides=embedding_overrides,
+                images=images,
                 argmax_only=bool(argmax_only),
             )
         finally:
@@ -3587,49 +3590,19 @@ class NemochonkDeviceRunner:
         )
         return [int(value) for value in host]
 
-    def _apply_embedding_overrides(
-        self,
-        overrides: Mapping[int, np.ndarray],
-        start_pos: int,
-        tokens: int,
+    def _write_image_rows(
+        self, images: ImageRows, start_pos: int, tokens: int, *, row: int = 0,
     ) -> None:
-        """Overwrite embedding rows for absolute positions in this chunk.
-
-        Image rows are uploaded in contiguous runs (a row of image tokens
-        between break tokens) to keep the H2D copy count small.
-        """
+        """Replace the embeddings of the image tokens among ``tokens`` positions, the first of them at ``row``."""
 
         from hipengine.core.memory import DeviceBuffer, copy_host_array_to_device
         from hipengine.loading.nemochonk import float32_to_bf16_bits
 
-        hidden = self.spec.hidden_size
-        end = start_pos + tokens
-        selected: list[tuple[int, np.ndarray]] = []
-        for raw_pos, raw_row in sorted(overrides.items()):
-            pos = int(raw_pos)
-            if pos < start_pos or pos >= end:
-                continue
-            row = np.asarray(raw_row, dtype=np.float32)
-            if row.shape != (hidden,) or not np.isfinite(row).all():
-                raise ValueError(
-                    "embedding override row must be finite and match hidden_size"
-                )
-            selected.append((pos, row))
-        index = 0
-        while index < len(selected):
-            run_start = selected[index][0]
-            rows = [selected[index][1]]
-            index += 1
-            while index < len(selected) and selected[index][0] == run_start + len(rows):
-                rows.append(selected[index][1])
-                index += 1
-            block = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float32)
-            bits = float32_to_bf16_bits(block)
-            dst = self.ws["embed"] + (run_start - start_pos) * hidden * 2
+        width = self.spec.hidden_size * 2
+        for offset, rows in images.runs(start_pos, tokens):
+            bits = float32_to_bf16_bits(np.ascontiguousarray(rows))
             copy_host_array_to_device(
-                DeviceBuffer(dst, bits.nbytes),
-                bits,
-                runtime=self.runtime,
+                DeviceBuffer(self.ws["embed"] + (row + offset) * width, bits.nbytes), bits, runtime=self.runtime,
             )
 
     def _bound_queued_work(self, block_pos: int, tokens: int) -> None:
@@ -3653,7 +3626,7 @@ class NemochonkDeviceRunner:
         save_snapshots: bool = False,
         device_outputs: bool = False,
         hidden_dst: int = 0,
-        embedding_overrides: Mapping[int, np.ndarray] | None = None,
+        images: ImageRows | None = None,
         argmax_only: bool = False,
     ) -> Any:
         spec = self.spec
@@ -3683,10 +3656,8 @@ class NemochonkDeviceRunner:
             self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], tokens)
-        if embedding_overrides:
-            self._apply_embedding_overrides(
-                embedding_overrides, start_pos, tokens
-            )
+        if images is not None:
+            self._write_image_rows(images, start_pos, tokens)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],
@@ -4482,6 +4453,9 @@ class NemochonkDeviceRunner:
             all_ids = np.concatenate([item[1] for item in parsed])
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
         w.embed_tokens(self.glue, self.ws["ids"], self.ws["embed"], total_tokens)
+        for segment, (_slot, _ids, start_pos, rows, row_offset) in zip(segments, parsed, strict=True):
+            if segment.images is not None:
+                self._write_image_rows(segment.images, start_pos, rows, row=row_offset)
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],

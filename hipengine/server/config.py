@@ -89,7 +89,8 @@ class ServerConfig:
     vae_model: str | None = None
     # HTTP vision input bounds. None means: take the decoded-pixel bound from
     # the engine's declared ``vision_max_pixels`` (falling back to the 1 MP
-    # Qwen4Exp scope), and scale the compressed-payload bound with it.
+    # Qwen4Exp scope), and scale the compressed-payload bound with it. A model
+    # that reads images anywhere in a conversation has ``chat_image_limits``.
     vision_max_pixels: int | None = None
     vision_max_image_bytes: int | None = None
     created: int = field(default_factory=lambda: int(time.time()))

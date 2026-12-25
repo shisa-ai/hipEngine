@@ -8,10 +8,12 @@ from __future__ import annotations
 from dataclasses import replace
 
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator, register_hy4_profiles
-from hipengine.generation.registry import register_text_generator
+from hipengine.generation.prompt_images import ImageRows, PromptImage, prompt_images
+from hipengine.generation.registry import PreparedPromptInput, register_text_generator
 from hipengine.loading.hy4_safetensors import build_hy4_checkpoint
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.quant.int4_g128 import INT4_G128
+from hipengine.runtime.hy4_multimodal import Hy4Media, expand_image_tokens, media_images, rope_positions
 from hipengine.runtime.hy4_weights import RoutedDecode
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
 
@@ -71,10 +73,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
         return Hy4DflySession(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length,
                               drafter=self.model.dfly)
 
-    # Images: the chat template renders placeholders from typed parts, and requests sample as text chat does.
-    vision_media_input = "items"
-    vision_uses_chat_template = True
-    vision_chat_media_parts = True
+    # Images: the chat template renders a placeholder for each typed part.
     _vision = None
 
     @property
@@ -85,52 +84,50 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
     def vision_max_pixels(self):
         return self.model.vision.config.max_pixels if self.supports_vision else None
 
+    def expand_prompt_images(self, ids, images):
+        """The IDs with each image placeholder repeated for its rows, and where the images sit."""
+        return expand_image_tokens(ids, images, self.model.vision.config)
+
     def _image_prompt(self, prompt, media):
-        from hipengine.loading.hy4_vision import preprocess_image
-        from hipengine.runtime.hy4_multimodal import expand_image_tokens, media_images
+        from hipengine.loading.gemma4_image import gemma4_vision_image_array
 
         if not self.supports_vision:
             raise NotImplementedError("this Hy4 checkpoint has no vision tower")
-        c = self.model.vision.config
-        images = tuple(preprocess_image(image, c) for image in media_images(media))
+        images = tuple(PromptImage(gemma4_vision_image_array(image)) for image in media_images(media))
         ids = self.tokenize(prompt)
-        if c.image_token not in ids:  # Plain text: one user turn with the images first.
+        if self.model.vision.config.image_token not in ids:  # Plain text: one user turn with the images first.
             ids = self.tokenize(self.render_chat_prompt([{"role": "user", "content": [
                 *({"type": "image"} for _ in images), {"type": "text", "text": prompt}]}]))
-        return images, *expand_image_tokens(ids, images, c)
+        ids, placed = self.expand_prompt_images(ids, images)
+        return PreparedPromptInput(prompt, ids, media=placed)
 
     def count_multimodal_tokens(self, prompt, image):
-        return len(self._image_prompt(prompt, image)[1])
+        return len(self._image_prompt(prompt, image))
 
-    def _encode_images(self, images, check):
+    def generate_multimodal_detailed(self, prompt, image, request):
+        return self.generate_detailed(replace(request, prompts=(self._image_prompt(prompt, image),)))[0]
+
+    def _encode_image(self, image, check):
+        from hipengine.loading.hy4_vision import preprocess_image
+
+        patches = preprocess_image(image.pixels, self.model.vision.config)
         if not self._fast_prefill:  # Strict: the FP32 reference forward.
             from hipengine.kernels.cpu_reference.hy4_vision import forward
 
-            return [forward(self.model.vision, image) for image in images]
+            return forward(self.model.vision, patches)
         if self._vision is None:
             from hipengine.runtime.hy4_vision import Hy4VisionRunner
 
             self._vision = Hy4VisionRunner(self.model.vision, self.backend)
-        return [self._vision.encode(image, check=check) for image in images]
+        return self._vision.encode(patches, check=check)
 
-    def generate_multimodal_detailed(self, prompt, image, request):
-        from hipengine.generation.deadline import raise_if_generation_deadline_expired
-        from hipengine.runtime.hy4_multimodal import Hy4Media, rope_positions
-
-        self.validate_request(request)
-        if request.eos_token_id is None:
-            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
-        images, ids, starts = self._image_prompt(prompt, image)
-        if len(ids) + max(0, request.max_tokens - 1) > self.max_sequence_length:
-            raise ValueError(f"Hy4 image prompt of {len(ids)} tokens plus the output exceeds the context of "
-                             f"{self.max_sequence_length}")
+    def _media(self, prompt, check):
+        images = prompt_images(prompt)
+        if images is None or not self.supports_vision:
+            return super()._media(prompt, check)
         c = self.model.vision.config
-        with self._lock:
-            self.prepare()
-            features = self._encode_images(images, lambda: raise_if_generation_deadline_expired(request))
-            media = Hy4Media(tuple(zip(starts, features, strict=True)),
-                             rope_positions(len(ids), starts, images, c), c.rope_section)
-            return self._row(replace(request, prompts=(ids,)), 0, media)
+        return Hy4Media(ImageRows(images, lambda image: self._encode_image(image, check), c.out_hidden),
+                        rope_positions(images, c), c.rope_section)
 
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import ReasoningControlSpec

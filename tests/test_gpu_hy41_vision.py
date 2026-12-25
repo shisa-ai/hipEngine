@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import struct
 import zlib
 from contextlib import closing
@@ -32,6 +33,7 @@ def test_image_rows_replace_token_embeddings(model):
     """Rows equal to some tokens' embeddings, at text positions, behave as those tokens."""
     from hipengine import LLM
     from hipengine.runtime.hy4_device import Hy4DeviceSession
+    from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages
     from hipengine.runtime.hy4_multimodal import Hy4Media
 
     with closing(LLM(str(model), backend="hip_gfx1151", max_sequence_length=1024, execution_profile="strict")) as llm:
@@ -55,7 +57,8 @@ def test_image_rows_replace_token_embeddings(model):
                 out = [s.prefill_chunk(tokens[:512]), s.prefill_chunk(tokens[512:610])]
                 return np.stack(out + [s.step(int(t)) for t in tokens[610:]])
 
-        rows = ((500, table[ids[500:540]]),)
+        span = ImageSpan(PromptImage(picture(0)), 500, 540, np.arange(500, 540))
+        rows = ImageRows(PromptImages(610, (span,)), lambda image: table[ids[500:540]], table.shape[1])
         expected = run(ids)
         np.testing.assert_array_equal(run(masked, Hy4Media(rows, plain, (12, 10, 10))), expected)
         assert np.abs(run(masked, Hy4Media(rows, shifted, (12, 10, 10))) - expected).max() > 1e-3
@@ -77,15 +80,17 @@ def test_public_image_generation(model):
         assert gen._vision is not None and gen.execution_profile == "production"
         # Text without a placeholder goes through the chat template.
         assert llm.generate_multimodal_detailed("what is it", picture(0), params).prompt_tokens == 10 + 18
-        with pytest.raises(ValueError, match="exceeds the context"):
+        with pytest.raises(ValueError, match="positions but context is"):
             llm.generate_multimodal_detailed("x", picture(0, 1024, 1024), params)
 
         # Production features follow the FP32 reference.
         from hipengine.kernels.cpu_reference.hy4_vision import forward
+        from hipengine.loading.hy4_vision import preprocess_image
 
-        images, _, _ = gen._image_prompt(prompt, media)
-        for image, got in zip(images, gen._encode_images(images, None), strict=True):
-            ref = forward(gen.model.vision, image, dtype=np.float64)
+        for span in gen._image_prompt(prompt, media).media.spans:
+            got = gen._encode_image(span.image, None)
+            ref = forward(gen.model.vision, preprocess_image(span.image.pixels, gen.model.vision.config),
+                          dtype=np.float64)
             assert np.linalg.norm(got - ref) < 2e-3 * np.linalg.norm(ref)
 
 
@@ -113,7 +118,42 @@ def test_server_answers_an_image_request(model):
             "model": "hy41", "messages": [{"role": "user", "content": content}], "max_tokens": 6, "temperature": 0})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["hipengine"]["multimodal"] and body["usage"]["prompt_tokens"] == 8 + 18 + 8
+    assert body["usage"]["prompt_tokens"] == 8 + 18 + 8
+
+
+def test_server_reads_an_image_added_by_a_later_turn(model):
+    """A streamed turn after a picture reuses its rows, and answers as a server that sees both anew."""
+    from fastapi.testclient import TestClient
+
+    from hipengine.server import ServerConfig, create_app
+
+    def shown(text, seed):
+        return {"role": "user", "content": [{"type": "text", "text": text},
+                                            {"type": "image_url", "image_url": {"url": png(picture(seed, 320, 480))}}]}
+
+    first = [shown("what is ", 0)]
+    later = [*first, {"role": "assistant", "content": "showing"}, shown("compare with ", 1)]
+
+    def ask(client, messages):
+        body = {"model": "hy41", "messages": messages, "max_tokens": 6, "temperature": 0, "stream": True,
+                "stream_options": {"include_usage": True}}
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        deltas = [event["choices"][0]["delta"] for event in events if event["choices"]]
+        text = "".join((d.get("reasoning_content") or "") + (d.get("content") or "") for d in deltas)
+        usage = next(event["usage"] for event in reversed(events) if event.get("usage"))
+        return text, usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"]
+
+    def serve():
+        return TestClient(create_app(ServerConfig(model=str(model), served_model_name="hy41", max_context_tokens=1024)))
+
+    with serve() as client:
+        ask(client, first)
+        text, length, reused = ask(client, later)
+    with serve() as client:
+        assert ask(client, later) == (text, length, 0)
+    assert reused > 0
 
 
 def test_server_separates_reasoning_the_prompt_opened(model, tmp_path):

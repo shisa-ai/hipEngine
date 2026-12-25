@@ -1,0 +1,150 @@
+"""Images inside a prompt: the tokens they take and the embedding rows behind those tokens.
+
+A prompt carries its images in ``PreparedPromptInput.media``. Placing them needs
+only their size, so a server can count tokens and refuse a prompt that is too
+long without touching the GPU. Rows are encoded when the prompt pass reaches an
+image: one that lies inside a reused prefix is never encoded again.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import Any
+
+import numpy as np
+
+from hipengine.generation.multimodal_prefix import visual_content_tags, visual_tags_from_ranges
+
+
+@dataclass(frozen=True, eq=False)
+class PromptImage:
+    """One decoded image, as [height, width, RGB] bytes."""
+
+    pixels: np.ndarray = field(repr=False)
+
+    def __post_init__(self) -> None:
+        pixels = np.asarray(self.pixels)
+        if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 3 or not pixels.size:
+            raise ValueError("a prompt image must be a non-empty [height, width, 3] uint8 array")
+        object.__setattr__(self, "pixels", pixels)
+
+    @property
+    def size(self) -> tuple[int, int]:
+        """(height, width)"""
+
+        return self.pixels.shape[0], self.pixels.shape[1]
+
+    @cached_property
+    def tag(self) -> int:
+        """Names the content, so that stored prefixes of different images never match."""
+
+        return visual_content_tags((self.pixels,))[0]
+
+
+@dataclass(frozen=True, eq=False)
+class ImageSpan:
+    """Where one image sits: its tokens ``start:end``, and the positions among them that take a row."""
+
+    image: PromptImage
+    start: int
+    end: int
+    rows: np.ndarray = field(repr=False)
+
+
+@dataclass(frozen=True, eq=False)
+class PromptImages:
+    """The images of one prompt of ``length`` tokens, in order."""
+
+    length: int
+    spans: tuple[ImageSpan, ...]
+
+    @cached_property
+    def tags(self) -> np.ndarray:
+        """One content tag per prompt token, 0 for text."""
+
+        return visual_tags_from_ranges(
+            self.length,
+            [(span.start, span.end) for span in self.spans],
+            [span.image.tag for span in self.spans],
+        )
+
+
+def place_images(
+    ids: Sequence[int],
+    images: Sequence[PromptImage],
+    *,
+    placeholder: int,
+    row_token: int,
+    tokens: Callable[[PromptImage], Sequence[int]],
+) -> tuple[tuple[int, ...], PromptImages]:
+    """Replace each ``placeholder`` by ``tokens(image)``, whose ``row_token``s take embedding rows."""
+
+    ids = tuple(int(token) for token in ids)
+    if (marks := ids.count(placeholder)) != len(images):
+        raise ValueError(f"the rendered prompt has {marks} image placeholders for {len(images)} images")
+    placed: list[int] = []
+    spans: list[ImageSpan] = []
+    pending = iter(images)
+    for token in ids:
+        if token != placeholder:
+            placed.append(token)
+            continue
+        image, start = next(pending), len(placed)
+        inserted = np.asarray(tokens(image), dtype=np.int64)
+        placed.extend(inserted.tolist())
+        spans.append(ImageSpan(image, start, len(placed), start + np.flatnonzero(inserted == row_token)))
+    return tuple(placed), PromptImages(len(placed), tuple(spans))
+
+
+def prompt_images(prompt: Any) -> PromptImages | None:
+    """The images of a prompt given to a model, or ``None`` for text."""
+
+    return getattr(prompt, "media", None)
+
+
+class ImageRows:
+    """The embedding rows of a prompt's images, encoded as the prompt pass reaches them."""
+
+    def __init__(self, images: PromptImages, encode: Callable[[PromptImage], np.ndarray], width: int) -> None:
+        self.images = images
+        self._encode = encode
+        self._width = int(width)
+        self._ready: dict[int, np.ndarray] = {}
+
+    @property
+    def tags(self) -> np.ndarray:
+        return self.images.tags
+
+    def load(self, first: int, count: int) -> None:
+        """Encode what positions ``first : first + count`` need, and drop what lies before them."""
+
+        for index, span in enumerate(self.images.spans):
+            if span.end <= first:
+                self._ready.pop(index, None)
+            elif span.start < first + count and index not in self._ready:
+                rows = np.asarray(self._encode(span.image), dtype=np.float32)
+                expected = (len(span.rows), self._width)
+                if rows.shape != expected or not np.isfinite(rows).all():
+                    raise ValueError(
+                        f"the image encoder must return {expected} finite values, and returned {rows.shape}"
+                    )
+                self._ready[index] = rows
+
+    def runs(self, first: int, count: int) -> Iterator[tuple[int, np.ndarray]]:
+        """(offset from ``first``, rows) of each unbroken run of image rows in ``first : first + count``."""
+
+        self.load(first, count)
+        for index, rows in sorted(self._ready.items()):
+            places = self.images.spans[index].rows
+            lo, hi = np.searchsorted(places, (first, first + count))
+            for run in np.split(np.arange(lo, hi), np.flatnonzero(np.diff(places[lo:hi]) != 1) + 1):
+                if run.size:
+                    yield int(places[run[0]]) - first, rows[run[0]:run[-1] + 1]
+
+    def release(self) -> None:
+        self._ready.clear()
+
+
+__all__ = ["ImageRows", "ImageSpan", "PromptImage", "PromptImages", "place_images", "prompt_images"]
