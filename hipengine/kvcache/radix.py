@@ -120,6 +120,8 @@ class PrefixCacheStats:
 
 @dataclass(slots=True)
 class _RadixNode:
+    parent: "_RadixNode | None" = None
+    token: int = -1
     children: dict[int, "_RadixNode"] = field(default_factory=dict)
     block_ids: tuple[int, ...] = ()
     owner_request_ids: set[int] = field(default_factory=set)
@@ -129,6 +131,21 @@ class _RadixNode:
     @property
     def live(self) -> bool:
         return bool(self.block_ids) and (bool(self.owner_request_ids) or self.cache_owned)
+
+    def child(self, token: int) -> "_RadixNode":
+        node = self.children.get(token)
+        if node is None:
+            node = self.children[token] = _RadixNode(parent=self, token=token)
+        return node
+
+    def prune(self) -> None:
+        """Drop this node and its ancestors up to the first one still in use."""
+
+        node = self
+        while node.parent is not None and not node.live and not node.children:
+            if node.parent.children.get(node.token) is node:
+                del node.parent.children[node.token]
+            node = node.parent
 
 
 class RadixCache:
@@ -186,16 +203,22 @@ class RadixCache:
             self._request_nodes[rid] = ()
             return PrefixCacheInsert(request_id=rid, cached_tokens=0, cached_blocks=0)
         full_token_count = complete_blocks * self.block_size
+        # Look for a conflict first: a refused request must not own a part of its path.
+        known: _RadixNode | None = self._root
+        for token in token_tuple[:full_token_count]:
+            known = known.children.get(token)
+            if known is None:
+                break
+            if known.live and known.block_ids != block_tuple[: len(known.block_ids)]:
+                raise ValueError("live prefix cache entry has conflicting block ids")
         node = self._root
         owned_nodes: list[_RadixNode] = []
         for depth, token in enumerate(token_tuple[:full_token_count], start=1):
-            node = node.children.setdefault(token, _RadixNode())
+            node = node.child(token)
             if depth % self.block_size != 0:
                 continue
             block_count = depth // self.block_size
             prefix_blocks = block_tuple[:block_count]
-            if node.live and node.block_ids != prefix_blocks:
-                raise ValueError("live prefix cache entry has conflicting block ids")
             if not node.owner_request_ids and not node.cache_owned:
                 node.eviction_state = "resident"
             node.block_ids = prefix_blocks
@@ -255,6 +278,8 @@ class RadixCache:
                 removed_blocks.extend(node.block_ids)
                 node.block_ids = ()
                 node.eviction_state = "empty"
+        for node in reversed(nodes):
+            node.prune()
         return PrefixCacheCancel(
             request_id=rid,
             removed_entries=removed_entries,
@@ -296,6 +321,7 @@ class RadixCache:
         node.eviction_state = "resident" if node.owner_request_ids else "empty"
         if not node.owner_request_ids:
             node.block_ids = ()
+        node.prune()
         return _entry_state_from_node(token_tuple, node)
 
     def split_entry(
@@ -334,11 +360,7 @@ class RadixCache:
             raise ValueError("live prefix cache entry has conflicting block ids")
         prefix_node = self._root
         for token in keep_tuple:
-            child = prefix_node.children.get(token)
-            if child is None:
-                child = _RadixNode()
-                prefix_node.children[token] = child
-            prefix_node = child
+            prefix_node = prefix_node.child(token)
         if prefix_node.live and prefix_node.block_ids != block_tuple:
             raise ValueError("live prefix cache entry has conflicting block ids")
         node.cache_owned = False
@@ -349,6 +371,7 @@ class RadixCache:
             prefix_node.block_ids = block_tuple
         prefix_node.cache_owned = True
         prefix_node.eviction_state = "resident"
+        node.prune()
         return _entry_state_from_node(keep_tuple, prefix_node)
 
     def entry_state(self, tokens: Iterable[int]) -> PrefixCacheEntryState:

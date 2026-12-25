@@ -211,6 +211,44 @@ def test_radix_cache_retained_entry_survives_request_cancel_until_eviction() -> 
     assert cache.match([1, 2, 9]).hit is False
 
 
+def test_radix_cache_conflicting_insert_owns_nothing() -> None:
+    """A refused insert must not keep the entries above the conflict alive."""
+
+    cache = RadixCache(block_size=2)
+    cache.insert(1, (1, 2, 3, 4), (10, 11))
+    cache.retain_entry((1, 2), (10,))
+    cache.cancel(1)
+    cache.insert(2, (1, 2, 3, 4), (10, 12))
+    with pytest.raises(ValueError, match="conflicting block ids"):
+        cache.insert(3, (1, 2, 3, 4), (10, 13))
+    assert cache.entry_state((1, 2)).owner_request_ids == (2,)
+
+    cache.cancel(3)
+    cache.cancel(2)
+    cache.evict_entry((1, 2))
+    assert cache.match((1, 2, 3)).hit is False
+    # The prefix can be cached again, on other pages.
+    cache.insert(4, (1, 2), (20,))
+    assert cache.match((1, 2, 3)).block_ids == (20,)
+
+
+def test_radix_cache_drops_the_tokens_of_finished_prompts() -> None:
+    cache = RadixCache(block_size=2)
+    cache.insert(1, (1, 2, 3, 4), (10, 11))
+    cache.insert(2, (1, 2, 5, 6), (10, 12))
+    cache.retain_entry((1, 2, 5, 6), (10, 12))
+    cache.cancel(1)
+
+    def kept(node):
+        return {token: kept(child) for token, child in node.children.items()}
+
+    assert kept(cache._root) == {1: {2: {5: {6: {}}}}}
+    cache.cancel(2)
+    assert kept(cache._root) == {1: {2: {5: {6: {}}}}}
+    cache.evict_entry((1, 2, 5, 6))
+    assert kept(cache._root) == {}
+
+
 def test_radix_cache_split_entry_keeps_prefix_and_clears_tail() -> None:
     cache = RadixCache(block_size=2)
     cache.insert(1, [1, 2, 3, 4, 5, 6], [10, 11, 12])
