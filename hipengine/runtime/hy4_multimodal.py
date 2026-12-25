@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from hashlib import blake2b
 from typing import Any
 
 import numpy as np
@@ -75,6 +76,14 @@ class Hy4Media:
             owner[axis:self.section[axis] * 3:3] = axis
         angle = axes[owner].T * np.power(base, -np.arange(0, rope, 2, dtype=np.float64) / rope)
         return np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
+
+    def chunk_key(self, first: int, count: int) -> bytes:
+        """Identifies the positions and embedding rows of a chunk beyond its token IDs."""
+        digest = blake2b(self.positions[:, first:first + count].tobytes(), digest_size=16)
+        for offset, rows in self.rows(first, count):
+            digest.update(offset.to_bytes(8, "little"))
+            digest.update(np.ascontiguousarray(rows).tobytes())
+        return digest.digest()
 
     def rows(self, first: int, count: int):
         """(offset within the chunk, embedding rows) of each span overlapping ``count`` rows."""

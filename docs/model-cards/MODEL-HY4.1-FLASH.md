@@ -66,6 +66,22 @@ Q4_K_M GGUF on the same machine at 342 and 330 tok/s prefill for 512 and 2,048
 tokens and 19.3 tok/s decode, without a drafter. That is a different checkpoint
 and quantization, so it is not a like-for-like comparison.
 
+### Follow-up turns
+
+Prompt chunks are kept between requests
+([how it works](../API.md#hy4-prefix-reuse)). Measured 2026-12-25 through the
+server app, one agent conversation, whole request including a short answer:
+
+| Request | Prompt | Reused | Time |
+| --- | ---: | ---: | ---: |
+| First turn | 7,055 | 0 | 19.5 s |
+| Third turn | 7,431 | 7,168 | 1.5 s |
+| Third turn, `--prefix-cache off` | 7,431 | 0 | 18.9 s |
+| New chat, same system prompt | 7,050 | 6,656 | 2.9 s |
+
+With a 3,300-token prompt, logits after a restored prefix equal those of a cold
+prefill bit for bit, including 24 further decoded tokens.
+
 ## Quality
 
 The [model-quality gate](../EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration)
