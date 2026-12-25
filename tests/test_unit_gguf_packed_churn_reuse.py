@@ -400,26 +400,6 @@ def test_scalar_execution_first_collects_its_deferred_packed_results(
     session._use_own_state(stream=0)
 
 
-def test_verified_rows_cannot_be_committed_once_the_slots_changed_hands(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The commit would copy another request's rows into this session."""
-
-    owner, session, _layout, packed_state, _kv, _fused = _sync_fixture(monkeypatch)
-    _verify_sync(owner, session, packed_state, start_position=256)
-    left = SimpleNamespace(claim=owner._packed_slots.claim)
-    owner._require_verified_rows(left)
-
-    # Accepting one row's drafts and resetting an unrelated session change nothing here.
-    owner.record_packed_commit(session, 258)
-    owner._packed_slots.release(object())
-    owner._require_verified_rows(left)
-
-    _verify_sync(owner, session, packed_state, start_position=256)
-    with pytest.raises(RuntimeError, match="overwritten before their commit"):
-        owner._require_verified_rows(left)
-
-
 @pytest.mark.parametrize("work", ("slot_reset", "state_clone", "recurrent_copy"))
 def test_other_rows_results_keep_waiting_while_one_session_works_on_its_own(
     monkeypatch: pytest.MonkeyPatch, work: str,

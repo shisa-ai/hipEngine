@@ -2905,13 +2905,14 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
         session._verify_hidden_seed_buf = Buffer(0x9000 + index * 0x100, 3 * 8)
         sessions.append(session)
     packed = PackedState()
+    owner._packed_slots.hold(sessions, (5, 8), linear_current=False)
     results = (
         SimpleNamespace(
             token_ids=[1, 2, 3],
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
-                claim=0,
+                ticket=owner._packed_slots.ticket(0),
                 row_start=0,
                 row_end=3,
                 slot_index=0,
@@ -2923,7 +2924,7 @@ def test_packed_owner_commits_selected_linear_rows_once_for_the_group(
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
-                claim=0,
+                ticket=owner._packed_slots.ticket(1),
                 row_start=3,
                 row_end=6,
                 slot_index=1,
@@ -3014,6 +3015,7 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
         )
         for request_id in (10, 20)
     )
+    owner._packed_slots.hold(sessions, (5, 8), linear_current=False)
     results = tuple(
         runner_mod.Qwen35GGUFPackedVerifyDeviceResult(
             request_id=request_id,
@@ -3049,7 +3051,7 @@ def test_packed_owner_device_commit_selects_from_accept_buffers_before_readback(
             deferred_packed_state=SimpleNamespace(
                 owner=owner,
                 packed_state=packed,
-                claim=0,
+                ticket=owner._packed_slots.ticket(index),
                 slot_index=index,
                 row_start=index * 3,
                 row_end=index * 3 + 3,

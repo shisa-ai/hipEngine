@@ -2245,8 +2245,8 @@ class _GGUFPackedVerifyDeferredState:
     row_end: int
     start_position: int
     end_position: int
-    # ``PackedSlots.claim`` when the rows were left there.
-    claim: int
+    # ``PackedSlots.ticket`` of the slot when the rows were left there.
+    ticket: object | None
 
 
 def _build_gguf_packed_verify_layout(
@@ -28630,11 +28630,35 @@ class Qwen35GGUFResidentSession:
         if self._packed_slots.waits_for(self):
             self._flush_packed_decode_before(work, stream=stream)
 
-    def _require_verified_rows(self, deferred: object) -> None:
-        """The slots must still hold the rows a verification left for this commit."""
+    def _require_verified_rows(self, deferred: object, session: object) -> None:
+        """The slot must still hold the rows a verification left for ``session``."""
 
-        if deferred.claim != self._packed_slots.claim:
-            raise RuntimeError("packed verifier rows were overwritten before their commit")
+        if not self._packed_slots.left_for(deferred.slot_index, deferred.ticket, session):
+            raise RuntimeError(
+                "packed verifier rows no longer belong to the session that commits them"
+            )
+
+    def _require_verified_group(
+        self, results: Sequence[object], sessions: Sequence["Qwen35GGUFResidentSession"],
+    ) -> _GGUFPackedTargetState:
+        """Check every row of a group before its commit writes to any session."""
+
+        shared_packed_state = None
+        for result, session in zip(results, sessions, strict=True):
+            deferred = result.deferred_packed_state
+            if getattr(deferred, "owner", None) is not self:
+                raise RuntimeError("deferred packed verifier state belongs to another owner")
+            if session.runner is not self.runner or session.scratch is None:
+                raise RuntimeError("packed selected-state destination is incompatible")
+            packed_state = getattr(deferred, "packed_state", None)
+            if not isinstance(packed_state, _GGUFPackedTargetState):
+                raise RuntimeError("deferred packed verifier state is invalid")
+            if shared_packed_state is None:
+                shared_packed_state = packed_state
+            elif packed_state is not shared_packed_state:
+                raise RuntimeError("physical commit rows do not share packed target state")
+            self._require_verified_rows(deferred, session)
+        return shared_packed_state
 
     def _flush_packed_decode_before(self, work: str, *, stream: int) -> None:
         if self._packed_slots.deferred and not self.flush_packed_decode_state(stream=stream):
@@ -28735,7 +28759,7 @@ class Qwen35GGUFResidentSession:
                         row_end=row_end,
                         start_position=start_position,
                         end_position=start_position + rows,
-                        claim=self._packed_slots.claim,
+                        ticket=self._packed_slots.ticket(slot_index),
                     ),
                 )
             )
@@ -28779,7 +28803,7 @@ class Qwen35GGUFResidentSession:
                     row_end=row_end,
                     start_position=start_position,
                     end_position=end_position,
-                    claim=self._packed_slots.claim,
+                    ticket=self._packed_slots.ticket(slot_index),
                 )
             session._ensure_verify_block_buffers(slot_rows, runtime=runtime)
             if linear_state_rows_captured and not defer_state_scatter:
@@ -29348,27 +29372,19 @@ class Qwen35GGUFResidentSession:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
         cfg = self.runner.weights.config
-        shared_packed_state = None
+        for result, session in zip(result_tuple, sessions, strict=True):
+            if result.request_id != int(getattr(session, "request_id", result.request_id)):
+                raise RuntimeError("packed device result request identity changed")
+            if result.pre_output_norm_hidden is None:
+                raise RuntimeError(
+                    "packed device result omitted pre-output-norm target hidden"
+                )
+        packed_state = self._require_verified_group(result_tuple, sessions)
         for index, (result, session) in enumerate(
             zip(result_tuple, sessions, strict=True)
         ):
-            if result.request_id != int(getattr(session, "request_id", result.request_id)):
-                raise RuntimeError("packed device result request identity changed")
-            deferred = result.deferred_packed_state
-            if getattr(deferred, "owner", None) is not self:
-                raise RuntimeError("deferred packed verifier state belongs to another owner")
-            packed_state = getattr(deferred, "packed_state", None)
-            if not isinstance(packed_state, _GGUFPackedTargetState):
-                raise RuntimeError("deferred packed verifier state is invalid")
-            if shared_packed_state is None:
-                shared_packed_state = packed_state
-            elif packed_state is not shared_packed_state:
-                raise RuntimeError("physical commit rows do not share packed target state")
-            self._require_verified_rows(deferred)
-            if session.runner is not self.runner or session.scratch is None:
-                raise RuntimeError("packed selected-state destination is incompatible")
             rows = int(result.rows)
-            slot_index = int(getattr(deferred, "slot_index"))
+            slot_index = int(result.deferred_packed_state.slot_index)
             for layer_id, layer_type in enumerate(cfg.layer_types):
                 if layer_type == FULL_ATTENTION:
                     self._copy_session_packed_kv_segments(
@@ -29398,10 +29414,6 @@ class Qwen35GGUFResidentSession:
                 commit_position_i32_ptr=commit_position_ptr,
                 stream=int(stream),
             )
-            if result.pre_output_norm_hidden is None:
-                raise RuntimeError(
-                    "packed device result omitted pre-output-norm target hidden"
-                )
             session._commit_external_pre_output_norm_hidden_row_device(
                 result.pre_output_norm_hidden,
                 request_id=int(result.request_id),
@@ -29448,7 +29460,14 @@ class Qwen35GGUFResidentSession:
         hidden_row_nbytes = self.runner.hidden_size * DType.FP32.itemsize
         linear_copies: list[tuple[int, int, int, int, int, int]] = []
         cursor_updates: list[tuple[Qwen35GGUFResidentSession, int]] = []
-        shared_packed_state = None
+        packed_state = self._require_verified_group(result_tuple, sessions)
+        for result, accepted_count in zip(result_tuple, accepted, strict=True):
+            deferred = result.deferred_packed_state
+            slot_rows = int(deferred.row_end) - int(deferred.row_start)
+            if accepted_count < 0 or accepted_count >= slot_rows:
+                raise ValueError("accepted count is outside deferred packed rows")
+            if len(result.token_ids) != slot_rows:
+                raise RuntimeError("packed verifier hidden-row ownership changed")
         for result, session, accepted_count in zip(
             result_tuple,
             sessions,
@@ -29456,31 +29475,13 @@ class Qwen35GGUFResidentSession:
             strict=True,
         ):
             deferred = result.deferred_packed_state
-            if getattr(deferred, "owner", None) is not self:
-                raise RuntimeError("deferred packed verifier state belongs to another owner")
-            if session.runner is not self.runner or session.scratch is None:
-                raise RuntimeError("packed selected-state destination is incompatible")
-            packed_state = getattr(deferred, "packed_state", None)
-            if not isinstance(packed_state, _GGUFPackedTargetState):
-                raise RuntimeError("deferred packed verifier state is invalid")
-            if shared_packed_state is None:
-                shared_packed_state = packed_state
-            elif packed_state is not shared_packed_state:
-                raise RuntimeError("physical commit rows do not share packed target state")
-            self._require_verified_rows(deferred)
-            row_start = int(getattr(deferred, "row_start"))
-            row_end = int(getattr(deferred, "row_end"))
-            slot_index = int(getattr(deferred, "slot_index"))
-            start_position = int(getattr(deferred, "start_position"))
-            slot_rows = row_end - row_start
-            if accepted_count < 0 or accepted_count >= slot_rows:
-                raise ValueError("accepted count is outside deferred packed rows")
+            row_start = int(deferred.row_start)
+            slot_index = int(deferred.slot_index)
+            start_position = int(deferred.start_position)
             selected_row = row_start + accepted_count
             consumed_rows = accepted_count + 1
             end_position = start_position + consumed_rows
             hidden_count = len(result.token_ids)
-            if hidden_count != slot_rows:
-                raise RuntimeError("packed verifier hidden-row ownership changed")
             session._ensure_verify_block_buffers(hidden_count, runtime=runtime)
             if self._verify_hidden_seed_buf is None or session._verify_hidden_seed_buf is None:
                 raise RuntimeError("packed verifier hidden buffers are closed")
@@ -29613,7 +29614,7 @@ class Qwen35GGUFResidentSession:
         packed_state = getattr(deferred_state, "packed_state", None)
         if not isinstance(packed_state, _GGUFPackedTargetState):
             raise RuntimeError("deferred packed verifier state is invalid")
-        self._require_verified_rows(deferred_state)
+        self._require_verified_rows(deferred_state, destination_session)
         row_start = int(getattr(deferred_state, "row_start"))
         row_end = int(getattr(deferred_state, "row_end"))
         slot_index = int(getattr(deferred_state, "slot_index"))

@@ -68,8 +68,9 @@ class PackedSlots:
     linear_current: bool = False
     # Layout of a decode whose packed results the sessions do not have yet.
     deferred_layout: object | None = None
-    # Counts changes of contents. Rows left here for a later commit remember it.
-    claim: int = field(default=0, compare=False)
+    # One per slot, new whenever the slots are taken and gone once the slot is
+    # released. Rows left in a slot for a later commit remember its ticket.
+    tickets: tuple = field(default=(), compare=False)
 
     @property
     def deferred(self) -> bool:
@@ -81,7 +82,7 @@ class PackedSlots:
         return self.deferred and any(held is session for held in self.sessions)
 
     def forget(self) -> None:
-        self.claim += 1
+        self.tickets = ()
         self.sessions = ()
         self.kv_rows = ()
         self.linear_current = False
@@ -94,7 +95,7 @@ class PackedSlots:
         self.kv_rows = tuple(int(rows) for rows in kv_rows)
         if len(self.kv_rows) != len(self.sessions):
             raise ValueError("packed slots need one KV row count per session")
-        self.claim += 1
+        self.tickets = tuple(object() for _ in self.sessions)
         self.linear_current = bool(linear_current)
         self.deferred_layout = deferred_layout
 
@@ -104,6 +105,18 @@ class PackedSlots:
         wanted = tuple(sessions)
         return len(wanted) == len(self.sessions) and all(
             held is session for held, session in zip(self.sessions, wanted, strict=True)
+        )
+
+    def ticket(self, slot: int) -> object | None:
+        return self.tickets[slot] if 0 <= slot < len(self.tickets) else None
+
+    def left_for(self, slot: int, ticket: object | None, session: object) -> bool:
+        """The rows left under ``ticket`` are still there, and are ``session``'s."""
+
+        return (
+            ticket is not None
+            and self.ticket(slot) is ticket
+            and self.sessions[slot] is session
         )
 
     def rows_held(self, slot: int, session: object) -> int:
@@ -143,6 +156,10 @@ class PackedSlots:
     def release(self, session: object) -> None:
         """``session`` was reset or replaced; its slot matches nobody."""
 
+        self.tickets = tuple(
+            None if held is session else ticket
+            for held, ticket in zip(self.sessions, self.tickets, strict=True)
+        )
         self.sessions = tuple(None if held is session else held for held in self.sessions)
 
 
