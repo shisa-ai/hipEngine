@@ -379,6 +379,7 @@ def test_clone_request_state_uploads_position_and_context_through_the_owning_hel
     destination = _slot_scratch(position=0, context=0, ptr_base=0x5000)
     device = _FakeDevice()
     executor = _executor(monkeypatch, device, {7: source, 8: destination})
+    executor._batch_sessions = [SimpleNamespace(_position=5), SimpleNamespace(_position=0)]
     executor._provider_root_state_metadata = {}
 
     uploads = []
@@ -401,6 +402,8 @@ def test_clone_request_state_uploads_position_and_context_through_the_owning_hel
     assert int(destination.context_host[0]) == 5
     assert int(source.position_host[0]) == 4
     assert int(source.context_host[0]) == 5
+    # A session's cursor is the next position, one past the last consumed one.
+    assert [session._position for session in executor._batch_sessions] == [5, 5]
 
     # Only the two cursor cells cross the owning upload boundary. Each upload
     # carries the destination buffer, the live host owner, and its exact size.
@@ -488,6 +491,76 @@ def test_restore_reproduces_the_prefix_kv_bytes_in_another_slot(monkeypatch) -> 
     )
     # The checkpoint still owns its bytes: a restore is a copy, not a move.
     assert checkpoint.key_buffers[0].tobytes() == key_pattern
+
+
+def _queueing_executor(monkeypatch, device, scratches):
+    """An executor that primes a prompt in one pass at its end, as a wide MoE provider does.
+
+    The pass itself is replaced by one that keeps the real pass's contract: it wants the
+    session's cursor on its first row, and leaves both cursors behind its last.
+    """
+
+    executor = _executor(monkeypatch, device, scratches)
+    executor._batch_sessions = [SimpleNamespace(_position=0) for _ in scratches]
+    executor._bulk_prompt_prime = True
+    executor._prompt_prime_rows = {}
+    executor._prompt_priming_staging = {}
+    passes: list[tuple[int, int, int]] = []
+
+    def one_pass(request_id: int, *, stream: int) -> None:
+        positions = sorted(executor._prompt_prime_rows.get(request_id, {}))
+        if not positions:
+            return
+        slot = executor._request_slots[request_id]
+        assert executor._batch_sessions[slot]._position == positions[0]
+        scratch = executor.scratch.for_slot(slot, span_role="decode")
+        for cache in (scratch.full_key_caches[0], scratch.full_value_caches[0]):
+            for position in positions:
+                row = cache.ptr + (slot * MAX_POSITIONS + position) * ROW_NBYTES
+                device.fill(row, ROW_NBYTES, 0x80 + position)
+        executor._batch_sessions[slot]._position = positions[-1] + 1
+        scratch.position_host[0] = positions[-1]
+        scratch.context_host[0] = positions[-1] + 1
+        passes.append((request_id, positions[0], len(positions)))
+
+    executor._prime_prompt_rows_bulk = one_pass
+    return executor, passes
+
+
+def test_a_snapshot_runs_the_prompt_rows_that_were_only_queued(monkeypatch) -> None:
+    source = _slot_scratch(position=0, context=1, ptr_base=0x1000)
+    destination = _slot_scratch(position=0, context=1, ptr_base=0x5000)
+    device = _FakeDevice()
+    executor, passes = _queueing_executor(monkeypatch, device, {7: source, 8: destination})
+    executor._prompt_prime_rows[7] = {position: 100 + position for position in range(5)}
+
+    checkpoint = executor.snapshot_prefix_state(7, prefix_len=5)
+
+    rows = b"".join(bytes([0x80 + position]) * ROW_NBYTES for position in range(5))
+    assert checkpoint.key_buffers[0].tobytes() == checkpoint.value_buffers[0].tobytes() == rows
+    assert (checkpoint.position, checkpoint.context_length) == (4, 5)
+
+    # The rest of the prompt continues behind the snapshot, in the request that took it
+    # and in one that starts from it. Neither repeats a row.
+    executor.restore_prefix_state(checkpoint, 8)
+    for request_id in (7, 8):
+        executor._prompt_prime_rows[request_id] = {5: 105, 6: 106}
+        executor.finish_prompt_priming(request_id)
+    assert passes == [(7, 0, 5), (7, 5, 2), (8, 5, 2)]
+    assert executor._prompt_prime_rows == {}
+
+
+def test_a_snapshot_that_misses_its_boundary_loses_no_queued_row(monkeypatch) -> None:
+    scratch = _slot_scratch(position=0, context=1)
+    executor, passes = _queueing_executor(monkeypatch, _FakeDevice(), {7: scratch})
+    executor._prompt_prime_rows[7] = {position: 100 + position for position in range(4)}
+
+    with pytest.raises(ValueError, match="cursor at the boundary"):
+        executor.snapshot_prefix_state(7, prefix_len=5)
+
+    executor._prompt_prime_rows.setdefault(7, {}).update({4: 104})
+    executor.finish_prompt_priming(7)
+    assert passes == [(7, 0, 4), (7, 4, 1)]
 
 
 def test_restore_refuses_a_mismatched_destination(monkeypatch) -> None:

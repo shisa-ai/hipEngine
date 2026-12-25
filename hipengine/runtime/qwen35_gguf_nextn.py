@@ -3015,6 +3015,10 @@ class Qwen35GGUFNextNExecutor:
             (int(request_id),), (positions[-1],)
         )
 
+    def _run_queued_prompt_rows(self, request_id: int, *, stream: int) -> None:
+        self._prime_prompt_rows_bulk(request_id, stream=stream)
+        self._prompt_prime_rows.pop(request_id, None)
+
     def _prompt_prime_scratch(self) -> "_NextNPromptPrimeScratch":
         """Allocate the bounded row workspace on the first batched prompt."""
 
@@ -3267,8 +3271,7 @@ class Qwen35GGUFNextNExecutor:
 
         request_id = int(request_id)
         if getattr(self, "_bulk_prompt_prime", False):
-            self._prime_prompt_rows_bulk(request_id, stream=int(stream))
-            self._prompt_prime_rows.pop(request_id, None)
+            self._run_queued_prompt_rows(request_id, stream=int(stream))
         if synchronize:
             self.runtime.stream_synchronize(int(stream))
         self._prompt_priming_staging.pop(request_id, None)
@@ -3584,6 +3587,11 @@ class Qwen35GGUFNextNExecutor:
         length = int(prefix_len)
         if length <= 0:
             raise ValueError("GGUF NextN prefix snapshot requires a positive prefix")
+        if getattr(self, "_bulk_prompt_prime", False) and rid in self._prompt_prime_rows:
+            # Bulk priming only queues the prompt rows. The cursor and K/V reach the
+            # boundary once they have run, which needs their hidden rows to have landed.
+            self.runtime.device_synchronize()
+            self._run_queued_prompt_rows(rid, stream=0)
         slot_scratch = self.scratch.for_slot(slot, span_role="decode")
         # The host mirrors are (last consumed position, consumed count), the same
         # pair ``capture_request_checkpoint`` and the after-root snapshot read,
@@ -3755,7 +3763,7 @@ class Qwen35GGUFNextNExecutor:
             )
         slot_scratch.position_host[0] = int(checkpoint.position)
         slot_scratch.context_host[0] = int(checkpoint.context_length)
-        self._set_batch_session_position(slot, int(checkpoint.position))
+        self._set_batch_session_position(slot, int(checkpoint.context_length))
         copy_host_array_to_device(
             slot_scratch.position_buf,
             slot_scratch.position_host,
@@ -3867,7 +3875,7 @@ class Qwen35GGUFNextNExecutor:
                 )
         destination.position_host[0] = position
         destination.context_host[0] = context
-        self._set_batch_session_position(destination_slot, position)
+        self._set_batch_session_position(destination_slot, context)
         copy_host_array_to_device(
             destination.position_buf,
             destination.position_host,
