@@ -560,6 +560,9 @@ def _gguf_prefix_batched_suffix_chunk_eligible(chunk: tuple[int, ...]) -> bool:
     for no speedup worth having - one token costs one step either way. The
     serial route handles it, which is also what this shape did before the
     batched route existed.
+
+    A row that primes a drafter is batched at any width: a step has no hidden rows
+    for the drafter, and a drafting miss runs the same one-row prefill.
     """
 
     return len(chunk) >= 2
@@ -12264,7 +12267,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     "prefill_batch_native",
                     None,
                 )
-                if _gguf_prefix_batched_suffix_chunk_eligible(chunk)
+                if sink is not None or _gguf_prefix_batched_suffix_chunk_eligible(chunk)
                 else None
             )
             if callable(prefill_batch):

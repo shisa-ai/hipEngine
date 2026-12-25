@@ -563,6 +563,58 @@ def test_single_token_reused_suffix_keeps_serial_capability_fallback(
     runner.close()
 
 
+def test_a_one_token_suffix_still_primes_a_drafter() -> None:
+    """A decode step has no hidden rows for the sink. A miss prefills this token too."""
+
+    owner = _FakePrefixOwner()
+    runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
+    runner.configure_engine_loop(
+        EngineLoopConfig(
+            max_active_requests=3,
+            kv_pool_initial_pages=6,
+            kv_pool_low_water_pages=6,
+            kv_pool_high_water_pages=6,
+            kv_pool_chunk_pages=6,
+            prefix_cache="radix",
+        )
+    )
+    prefix = tuple(range(1, 257))
+    runner.register_batch((1,), _request(prefix, max_tokens=3), prompt_rows=(prefix,))
+    runner.reserve_admission(SimpleNamespace(request_id=1))
+    source_row = runner._rows[1]
+    source_row.prefill_tokens_seen = len(prefix)
+    source_row.lease.session.position = len(prefix)
+    runner._refresh_prefix_cache(source_row)
+
+    prompt = (*prefix, 999)
+    runner.register_batch((2,), _request(prompt, max_tokens=2), prompt_rows=(prompt,))
+    runner.reserve_admission(SimpleNamespace(request_id=2))
+    row = runner._rows[2]
+    assert row.prefix_reused_tokens == 256
+    row.mtp2_candidate_budget = 2
+    sink, finished = object(), []
+    runner._begin_mtp2_prompt_streaming = lambda rows: (sink,)
+    runner._finish_mtp2_prompt_streaming = lambda rows, sinks, *, success, **_: finished.append(
+        (sinks, success)
+    )
+    runner._observe_mtp2_prefill = lambda *_args: None
+
+    runner.prefill_batch(
+        WorkItem(
+            kind=WorkKind.PREFILL, request_ids=(2,), row_to_request=(2,), token_rows=(prompt,)
+        ),
+        commit=True,
+    )
+
+    session = row.lease.session
+    assert session.step_calls == []
+    (call,) = session.prefill_batch_kwargs
+    assert call["target_hidden_chunk_sinks"] == (sink,)
+    assert call["target_hidden_chunk_starts"] == (0,)
+    assert finished == [((sink,), True)]
+    assert row.slot is not None
+
+
 def test_batched_reused_suffix_splits_at_an_interior_prompt_boundary(monkeypatch) -> None:
     """A suffix crossing the deepest prompt boundary captures it mid-prefill.
 
