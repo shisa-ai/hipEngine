@@ -6,7 +6,7 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
-## v0.12.1 - Unreleased
+## v0.12.1 - 2026-12-26
 
 This release contains one fix. It was tested on Radeon 8060S (`gfx1151`) only.
 
@@ -21,6 +21,10 @@ This release contains one fix. It was tested on Radeon 8060S (`gfx1151`) only.
   Greedy requests, requests that drafted together and servers with one slot were not
   affected. If you cannot upgrade, send `"speculative_mtp": false` with sampled requests,
   or start the server with `--speculative-mtp-serving off`.
+
+- **Withdrawn: the sampled MTP speed of 21 September.** The benchmark history gave
+  20.31 tok/s, 1.895x plain decoding, for Qwen3.8-27B at temperature 0.7. That run had
+  this defect and measured greedy text. Speeds in the README are not affected.
 
 ### Upgrade
 
