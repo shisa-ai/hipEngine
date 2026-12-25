@@ -13,7 +13,7 @@ from hipengine.generation.sampling import RowSamplingState, row_sampling_state, 
 from hipengine.llm import SamplingParams
 
 # Set by the row's own progress or identity, not by the request.
-ROW_OWNED = {"prompt_tokens", "seed", "request_id", "row_index", "generated_tokens", "step_index", "rng_draw_count"}
+ROW_OWNED = {"prompt_tokens", "seed", "request_id", "row_index", "generated_tokens", "step_index"}
 
 CONTROLS = {
     "stop_token_sequences": ((7, 8),),

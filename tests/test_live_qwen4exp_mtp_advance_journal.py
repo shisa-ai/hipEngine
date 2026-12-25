@@ -302,11 +302,7 @@ def test_cancelled_step_restores_every_owner_and_the_runner_keeps_serving(llm, m
     assert record["draft_after"] == record["draft_before"]
     assert record["sampling_live"] is not None
     assert record["sampling_after"] is not record["sampling_live"]
-    assert (
-        record["sampling_after"]._rng.bit_generator.state
-        == record["sampling_before"]._rng.bit_generator.state
-    )
-    assert record["sampling_after"].rng_draw_count == record["sampling_before"].rng_draw_count
+    assert record["sampling_after"].random_unit() == record["sampling_before"].random_unit()
     assert record["sampling_after"].step_index == record["sampling_before"].step_index
     # The live recurrent state is exactly the device snapshot the rollback
     # restored from, not merely equal to itself.

@@ -21,6 +21,9 @@ from hipengine.core.memory import (
     malloc,
 )
 from hipengine.generation.sampling import (
+    DRAW_ROW_FACTOR,
+    DRAW_STEP_FACTOR,
+    U64_MASK,
     RowSamplingState,
     SampleResult,
     SamplingMode,
@@ -88,11 +91,6 @@ def native_sampler_provenance(full_vocab_algorithm: str = "sorted") -> dict[str,
     return payload
 
 
-_U64 = (1 << 64) - 1
-_ROW_FACTOR = 0xBF58476D1CE4E5B9
-_STEP_FACTOR = 0x9E3779B97F4A7C15
-
-
 def native_row_seeds(seeds: Sequence[int]) -> np.ndarray:
     """Seeds that make every row of a launch draw as row 0 would.
 
@@ -100,7 +98,7 @@ def native_row_seeds(seeds: Sequence[int]) -> np.ndarray:
     shares its batch, so the seed takes the row number back out.
     """
     return np.asarray([
-        (int(seed) & _U64) ^ _ROW_FACTOR ^ (((row + 1) * _ROW_FACTOR) & _U64)
+        (int(seed) & U64_MASK) ^ DRAW_ROW_FACTOR ^ (((row + 1) * DRAW_ROW_FACTOR) & U64_MASK)
         for row, seed in enumerate(seeds)
     ], dtype=np.uint64)
 
@@ -110,7 +108,7 @@ def native_chain_seeds(seed: int, step_index: int, rows: int) -> np.ndarray:
     if rows < 1 or step_index < 0 or step_index + rows > 2**64 or not 0 <= seed < 2**64:
         raise ValueError("invalid native chain RNG identity")
     return native_row_seeds([
-        seed ^ (((step_index + row + 1) * _STEP_FACTOR) & _U64) ^ _STEP_FACTOR
+        seed ^ (((step_index + row + 1) * DRAW_STEP_FACTOR) & U64_MASK) ^ DRAW_STEP_FACTOR
         for row in range(rows)
     ])
 

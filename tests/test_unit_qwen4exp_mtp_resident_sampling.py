@@ -169,7 +169,7 @@ def test_cancelled_sampled_work_restores_rng_history_and_does_not_publish_logs(m
         assert not [e for e in events if e.kind == 'token']
         assert row.sampling_state.generated_tokens == snapshot.generated_tokens
         assert row.sampling_state.step_index == snapshot.step_index
-        assert row.sampling_state._rng.bit_generator.state == snapshot._rng.bit_generator.state
+        assert row.sampling_state.random_unit() == snapshot.random_unit()
         assert target.transactions[-1].state == 'rolled_back'
         assert target.position == draft.position
         target.on_verify = target.on_step = lambda: None

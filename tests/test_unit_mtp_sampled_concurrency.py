@@ -121,17 +121,16 @@ def test_packed_host_draws_match_serial_selection(monkeypatch, temperature, forc
     monkeypatch.setattr(module, 'copy_host_array_to_device',
                         lambda dst, src, size, runtime: ctypes.memmove(dst.ptr, src.ctypes.data, size))
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
-    draws = adapter._sample_packed_target_rows(owner, [result], [row], transaction_id=7)
-    assert state.rng_draw_count == 0 and state.forced_tokens == forced
+    adapter._sample_packed_target_rows(owner, [result], [row], transaction_id=7)
+    assert state.step_index == 0 and state.forced_tokens == forced
     serial = state.clone()
     expected = [select_token(scores, params, serial).token_id for scores in logits[:visible]]
     assert selected[:visible].tolist() == expected
     _commit_eager_cycle_row(
         row, visible=selected[:visible], accepted=1, candidate_count=1,
         plan_reason='speculative_qualified', target_position=visible + 1,
-        host_draw_counts=draws[9],
     )
-    assert state.rng_draw_count == serial.rng_draw_count
+    assert state.step_index == serial.step_index
     assert state.random_unit() == serial.random_unit()
     assert state.generated_tokens == serial.generated_tokens
 

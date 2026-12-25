@@ -2,10 +2,9 @@
 
 The MTP verifier produces one logits row per verified prefix (root plus every
 drafted token). For a request whose sampler is not greedy, the accept decision
-must be taken by sampling, not by comparing raw argmaxes: this module turns
-those rows into the per-row target distributions the request's own sampler would
-use, couples them against the drafted chain, and returns the same
-``TargetAcceptSummary`` the argmax kernel returns.
+must be taken by sampling, not by comparing raw argmaxes: this module picks each
+row's token as the request's own sampler would, accepts the drafts that match,
+and returns the same ``TargetAcceptSummary`` the argmax kernel returns.
 
 Two properties matter and both are tested:
 
@@ -13,9 +12,8 @@ Two properties matter and both are tested:
   processors (repetition/presence/frequency penalties, min-token EOS
   suppression, thinking-budget state) see exactly the tokens the autoregressive
   route would have seen at that position;
-* the acceptance walk draws from the request's own sampler stream, and only the
-  committed tokens are observed into the row's live state afterwards, so the
-  request's stream stays aligned with the autoregressive route.
+* a draw depends only on the request's seed and the token's position, so drafting
+  picks the tokens plain decoding picks and a discarded cycle leaves no trace.
 """
 
 from __future__ import annotations
@@ -25,12 +23,13 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.generation.sampling import RowSamplingState, processed_distribution, reported_logprob
-from hipengine.speculative.interfaces import TargetAcceptSummary, TargetVerifyBatch
-from hipengine.speculative.sampling import (
-    SparseDistribution,
-    sampled_accept_from_distributions,
+from hipengine.generation.sampling import (
+    RowSamplingState,
+    processed_distribution,
+    reported_logprob,
+    sample_support,
 )
+from hipengine.speculative.interfaces import TargetAcceptSummary, TargetVerifyBatch
 
 __all__ = [
     "chain_edge_rows",
@@ -340,50 +339,23 @@ def observe_published_tokens(
             observe_text(state, emitted, index)
 
 
-def _draft_distributions(batch: TargetVerifyBatch) -> tuple[SparseDistribution, ...]:
-    """Return the draft law for each row's outgoing edge.
-
-    Today's MTP proposal chain is greedy, so the draft law on the edge to a child
-    row is a point mass on that child's token. The acceptance probability is then
-    ``min(1, p(x)/1) = p(x)``, which is the sampled coupling's value for a
-    deterministic draft; a sampled proposal would supply its own distribution
-    here instead.
-    """
-
-    children: dict[int, list[int]] = {row: [] for row in range(batch.rows)}
-    for row in batch.candidate_rows:
-        if batch.active_mask[row]:
-            children[int(batch.parent_rows[row])].append(int(row))
-    drafts: list[SparseDistribution] = []
-    for row in range(batch.rows):
-        rows = children[row]
-        if len(rows) > 1:
-            raise ValueError(
-                "sampled acceptance supports a single drafted chain per request"
-            )
-        token_id = int(batch.tokens[row] if not rows else batch.tokens[rows[0]])
-        drafts.append(SparseDistribution.point_mass(token_id))
-    return tuple(drafts)
-
-
 def sampled_accept_summary(
     batch: TargetVerifyBatch,
     target_logits: np.ndarray,
     states: Mapping[int, RowSamplingState],
     *,
     params_for: Callable[[int], Any],
-    draws: Callable[[], float],
     token_text_for_id: Callable[[int], str] | None = None,
     transaction_id: int | None = None,
     remaining_decode: Sequence[int] | None = None,
     observe_text: Callable[[RowSamplingState, int, int], None] | None = None,
 ) -> TargetAcceptSummary:
-    """Accept a verified draft chain by sampling from the target's own law.
+    """Pick each verified row's token as plain decoding would; accept matching drafts.
 
     ``target_logits`` is the verifier's row-major logits matrix. ``params_for``
-    returns the request's sampling params (the same object the autoregressive
-    route samples with), and ``draws`` supplies uniforms from that request's
-    sampler stream.
+    returns the request's sampling params, the object plain decoding samples with.
+    Each row draws the number of its own position, so the published tokens are the
+    ones plain decoding picks from these logits.
     """
 
     logits = np.asarray(target_logits)
@@ -393,27 +365,21 @@ def sampled_accept_summary(
         raise ValueError("target_logits rows must align with the verified batch")
     prefix_states = row_prefix_states(batch, states, observe_text=observe_text)
     forced_ids = row_forced_token_ids(batch, states, observe_text=observe_text)
-    targets: list[SparseDistribution | None] = []
+    # A row nothing can reach has no token; -1 marks it until the walk is done.
+    selected: list[int] = []
     for row in range(batch.rows):
         request_id = int(batch.row_to_request[row])
         row_state = prefix_states[row]
         parent = int(batch.parent_rows[row])
-        if parent >= 0 and row_state.has_token_text_constraint:
-            # A permissive structural tracker can accept text that the strict
-            # parent law excluded. No descendant of that edge is reachable.
-            law = targets[parent]
-            if law is None or law.probability(int(batch.tokens[row])) == 0.0:
-                targets.append(None)
-                continue
-        if row_state.token_text_constraint_invalid:
-            # The draft token this row was advanced by violates a text-keyed
-            # constraint, so no token can follow it and the row has no law. It is
-            # also unreachable: the row before it is masked against the same DFA
-            # and excludes that token, so the accept walk rejects there and
-            # corrects. ``None`` records exactly that, and the accept walk raises
-            # if it ever steps onto the row.
-            targets.append(None)
+        if parent >= 0 and selected[parent] != int(batch.tokens[row]):
+            # The chain ends at the first draft the target did not pick. The rows
+            # after it may violate a constraint and have no token at all.
+            selected.append(-1)
             continue
+        if forced_ids[row] is None:
+            draw = row_state.random_unit()
+        else:
+            draw = 0.0
         token_ids, probabilities = processed_distribution(
             logits[row],
             params_for(request_id),
@@ -421,18 +387,10 @@ def sampled_accept_summary(
             token_text_for_id=token_text_for_id,
             forced_token_id=forced_ids[row],
         )
-        targets.append(SparseDistribution.from_pairs(token_ids, probabilities))
-    result = sampled_accept_from_distributions(
-        batch,
-        targets,
-        _draft_distributions(batch),
-        draws=draws,
+        selected.append(sample_support(token_ids, probabilities, draw)[0])
+    result = batch.accept_from_top1(
+        [max(token, 0) for token in selected],
         transaction_id=transaction_id,
         remaining_decode=remaining_decode,
-        eos_token_ids=tuple(
-            None if bool(getattr(params_for(rid), "ignore_eos", False))
-            else getattr(params_for(rid), "eos_token_id", None)
-            for rid in batch.request_ids
-        ),
     )
     return TargetAcceptSummary.from_accept_result(batch, result)

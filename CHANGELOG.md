@@ -12,6 +12,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   than one request slot, a sampled request that ran alone and drafted got the most
   likely tokens after its first one. Temperature, top-p and seed had no effect. This
   concerned Qwen 3.8 27B and Qwen 3.6 35B-A3B GGUF, also in v0.12.0.
+- **One rule for seeds.** A seed now draws the same numbers with the GPU sampler, the
+  host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
+  request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the

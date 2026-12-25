@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 import math
@@ -111,6 +110,28 @@ class SamplerPlan:
         return self.mode in {SamplingMode.PROCESSED_ARGMAX, SamplingMode.HOST_LOGITS_SAMPLE}
 
 
+# The GPU sampler hashes the same words: kernels/hip_gfx1100/sampling/sampler.hip.
+U64_MASK = (1 << 64) - 1
+DRAW_ROW_FACTOR = 0xBF58476D1CE4E5B9
+DRAW_STEP_FACTOR = 0x9E3779B97F4A7C15
+
+
+def position_draw(seed: int, step: int) -> float:
+    """The uniform number in [0, 1) that picks a request's token at ``step``.
+
+    It depends on nothing else, so every route a request may take draws the same
+    number for the same token, and a draft that is thrown away costs none.
+    """
+
+    value = (int(seed) & U64_MASK) ^ DRAW_ROW_FACTOR ^ (((int(step) + 1) * DRAW_STEP_FACTOR) & U64_MASK)
+    value = (value + 0x9E3779B97F4A7C15) & U64_MASK
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & U64_MASK
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & U64_MASK
+    value ^= value >> 31
+    # The kernel rounds to FP32, which can reach 1.0. It then picks the last token.
+    return min(float(np.float32((value >> 11) * 2.0**-53)), 1.0 - 2.0**-24)
+
+
 @dataclass(slots=True)
 class RowSamplingState:
     """Mutable per-row sampling state used by host sampling."""
@@ -121,9 +142,6 @@ class RowSamplingState:
     row_index: int = 0
     generated_tokens: Sequence[int] = ()
     step_index: int = 0
-    # None preserves legacy step-only reconstruction. New checkpoints carry
-    # actual draws: forced/greedy tokens advance step_index without drawing.
-    rng_draw_count: int | None = field(default=None, kw_only=True)
     stop_token_sequences: Sequence[Sequence[int]] = ()
     forced_tokens_pending: Sequence[int] | ForcedTokenQueue = ()
     forced_token_reason: str | None = None
@@ -134,7 +152,6 @@ class RowSamplingState:
     json_object_close_forcing: bool = False
     tool_call_constraint: ToolCallConstraintSpec | None = None
     thinking_budget: ThinkingBudgetState | None = None
-    _rng: np.random.Generator = field(init=False, repr=False)
     _stop_sequence_state: TokenSequenceDFAState = field(init=False, repr=False)
     _force_sequence_state: TokenSequenceDFAState = field(init=False, repr=False)
     _json_object_constraint: JsonObjectConstraintState | None = field(init=False, repr=False)
@@ -213,12 +230,6 @@ class RowSamplingState:
             if self.tool_call_constraint is not None
             else None
         )
-        self.rng_draw_count = self.step_index if self.rng_draw_count is None else int(self.rng_draw_count)
-        if self.rng_draw_count < 0:
-            raise ValueError("rng_draw_count must be non-negative")
-        self._rng = np.random.Generator(np.random.PCG64(self.seed))
-        if self.rng_draw_count:
-            self._rng.random(self.rng_draw_count)
 
     @property
     def history_tokens(self) -> tuple[int, ...]:
@@ -237,9 +248,9 @@ class RowSamplingState:
         return counts
 
     def random_unit(self) -> float:
-        value = float(self._rng.random())
-        self.rng_draw_count += 1
-        return value
+        """The draw for the token this request picks next. Reading it changes nothing."""
+
+        return position_draw(self.seed, self.step_index)
 
     def observe(self, token_id: int) -> None:
         token = int(token_id)
@@ -448,7 +459,6 @@ class RowSamplingState:
             row_index=self.row_index,
             generated_tokens=tuple(self.generated_tokens),
             step_index=self.step_index,
-            rng_draw_count=0,  # Restore exact generator state below, without replay.
             stop_token_sequences=self.stop_token_sequences,
             forced_tokens_pending=() if budget is not None else self.forced_tokens,
             forced_token_reason=None if budget is not None else self.forced_token_reason,
@@ -460,8 +470,6 @@ class RowSamplingState:
             tool_call_constraint=self.tool_call_constraint,
             thinking_budget=budget,
         )
-        cloned._rng.bit_generator.state = deepcopy(self._rng.bit_generator.state)
-        cloned.rng_draw_count = self.rng_draw_count
         cloned._stop_sequence_state = self._stop_sequence_state
         cloned._force_sequence_state = self._force_sequence_state
         if self._json_object_constraint is not None:
@@ -1418,7 +1426,7 @@ def processed_support(
 
 
 def sample_support(
-    retained_ids: np.ndarray,
+    retained_ids: Sequence[int] | np.ndarray,
     retained_probs: np.ndarray,
     draw: float,
 ) -> tuple[int, float]:
@@ -1426,8 +1434,7 @@ def sample_support(
 
     cumulative = np.cumsum(retained_probs)
     choice = int(np.searchsorted(cumulative, draw, side="right"))
-    if choice >= retained_ids.size:
-        choice = retained_ids.size - 1
+    choice = min(choice, len(retained_ids) - 1)
     return int(retained_ids[choice]), float(retained_probs[choice])
 
 

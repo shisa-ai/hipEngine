@@ -113,13 +113,11 @@ def test_row_prefix_states_validate_missing_requests() -> None:
 def test_sampled_accept_summary_takes_the_draft_when_the_target_agrees() -> None:
     batch = _chain_batch((2, 2))
     logits = np.stack((_point_row(2), _point_row(2), _point_row(2)))
-    draws = iter([0.0, 0.0, 0.0])
     summary = sampled_accept_summary(
         batch,
         logits,
         {5: RowSamplingState(seed=1, prompt_tokens=(1, 2))},
         params_for=lambda request_id: _params(),
-        draws=lambda: next(draws),
         remaining_decode=(4,),
     )
     assert summary.accepted_counts == (2,)
@@ -134,13 +132,11 @@ def test_sampled_accept_summary_resamples_on_rejection() -> None:
     # The target's law at the root is a point mass on token 5, so the drafted
     # token 2 rejects with probability one and the residual emits 5.
     logits = np.stack((_point_row(5), _point_row(5)))
-    draws = iter([0.0, 0.0])
     summary = sampled_accept_summary(
         batch,
         logits,
         {5: RowSamplingState(seed=1, prompt_tokens=(1, 2))},
         params_for=lambda request_id: _params(),
-        draws=lambda: next(draws),
         remaining_decode=(4,),
     )
     assert summary.accepted_counts == (0,)
@@ -154,13 +150,11 @@ def test_sampled_accept_summary_rejects_a_foreign_draft_token() -> None:
 
     batch = _chain_batch((2,))
     logits = np.stack((_point_row(0), _point_row(5)))
-    draws = iter([0.999999, 0.0])
     summary = sampled_accept_summary(
         batch,
         logits,
         {5: RowSamplingState(seed=1, prompt_tokens=(1, 2))},
         params_for=lambda request_id: _params(),
-        draws=lambda: next(draws),
         remaining_decode=(4,),
     )
     assert summary.accepted_counts == (0,)
@@ -193,7 +187,6 @@ def test_sampled_accept_summary_uses_each_requests_own_params() -> None:
         seen.append(int(request_id))
         return _params()
 
-    draws = iter([0.0] * 4)
     summary = sampled_accept_summary(
         batch,
         logits,
@@ -202,7 +195,6 @@ def test_sampled_accept_summary_uses_each_requests_own_params() -> None:
             6: RowSamplingState(seed=2, prompt_tokens=(2,)),
         },
         params_for=params_for,
-        draws=lambda: next(draws),
         remaining_decode=(4, 4),
     )
     assert set(seen) == {5, 6}
@@ -243,7 +235,6 @@ def test_sampled_accept_summary_validates_logits_shape() -> None:
             np.zeros((2,), dtype=np.float32),
             {5: RowSamplingState(seed=1)},
             params_for=lambda request_id: _params(),
-            draws=lambda: 0.0,
         )
     with pytest.raises(ValueError, match="align"):
         sampled_accept_summary(
@@ -251,11 +242,10 @@ def test_sampled_accept_summary_validates_logits_shape() -> None:
             np.zeros((3, 8), dtype=np.float32),
             {5: RowSamplingState(seed=1)},
             params_for=lambda request_id: _params(),
-            draws=lambda: 0.0,
         )
 
 
-def test_sampled_accept_summary_requires_a_linear_chain() -> None:
+def test_a_tree_follows_the_branch_the_target_picks() -> None:
     batch = TargetVerifyBatch(
         request_ids=(5,),
         tokens=(0, 2, 3),
@@ -267,18 +257,69 @@ def test_sampled_accept_summary_requires_a_linear_chain() -> None:
         draft_depths=(0, 1, 1),
         active_mask=(True, True, True),
     )
-    logits = np.stack(
-        (_point_row(2), _point_row(2), _point_row(3))
+    summary = sampled_accept_summary(
+        batch,
+        np.stack((_point_row(3), _point_row(6), _point_row(4))),
+        {5: RowSamplingState(seed=1)},
+        params_for=lambda request_id: _params(),
+        remaining_decode=(4,),
     )
-    with pytest.raises(ValueError, match="single drafted chain"):
-        sampled_accept_summary(
-            batch,
-            logits,
-            {5: RowSamplingState(seed=1)},
-            params_for=lambda request_id: _params(),
-            draws=lambda: 0.0,
-            remaining_decode=(4,),
+    assert (summary.accepted_tokens, summary.next_tokens) == (((3,),), (4,))
+
+
+def test_a_draft_past_the_end_token_changes_nothing() -> None:
+    """The end token finishes the request, whatever was drafted behind it."""
+
+    from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
+    from hipengine.speculative.streaming import limit_chain_accept_finish
+
+    texts = ("x", '{"x":7', "}", " ", "<eos>", "word", "y", "z")
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter.generator = SimpleNamespace(tokenizer=SimpleNamespace(
+        eos_token_id=4, decode=lambda ids: texts[ids[0]], encode=lambda text: [texts.index(text)],
+    ))
+    params = _params(temperature=0.8, eos_token_id=4, json_object_close_forcing=True)
+    row = SimpleNamespace(
+        sampling_state=RowSamplingState(seed=7, json_object_close_forcing=True),
+        sampling_request=params, request=params, native_sampler=False,
+    )
+    batch = _chain_batch((1, 2, 4, 5))
+    logits = np.stack([_logits_row({token: 30.0}) for token in (1, 2, 4, 5, 6)])
+    summary, _, _ = adapter._sampled_accept_summary(
+        row, SimpleNamespace(batch=batch, target_logits=logits), batch,
+        transaction_id=1, remaining_decode=20,
+    )
+    limited, finish = limit_chain_accept_finish(batch, summary, eos_token_id=4)
+    assert (limited.accepted_tokens, limited.next_tokens) == (((1, 2),), (4,))
+    assert finish.reason == "eos"
+
+
+def test_drafting_publishes_what_plain_decoding_picks() -> None:
+    """Same seed, same logits, same tokens: a client cannot tell that a request drafted."""
+
+    from hipengine.generation.sampling import select_token
+
+    rng = np.random.default_rng(4)
+    params = _params(temperature=1.3, top_p=0.95, frequency_penalty=0.3)
+    accepted = 0
+    for seed in range(60):
+        logits = rng.normal(size=(4, 8)).astype(np.float32)
+        plain = RowSamplingState(seed=seed, prompt_tokens=(1,), generated_tokens=(2,), step_index=1)
+        live = plain.clone()
+        picks = [select_token(row, params, plain).token_id for row in logits]
+        # Two drafts agree with the target; the third is wrong for most seeds.
+        batch = _chain_batch((picks[0], picks[1], 6))
+        summary = sampled_accept_summary(
+            batch, logits, {5: live}, params_for=lambda request_id: params,
+            remaining_decode=(8,),
         )
+        count = summary.accepted_counts[0]
+        assert count == (3 if picks[2] == 6 else 2)
+        published = (*summary.accepted_tokens[0], summary.next_tokens[0])
+        assert published == tuple(picks[: count + 1])
+        assert live.step_index == 1 and tuple(live.generated_tokens) == (2,)
+        accepted += count == 3
+    assert 0 < accepted < 60
 
 
 def test_sampled_accept_summary_emits_the_target_law_under_monte_carlo() -> None:
@@ -295,21 +336,15 @@ def test_sampled_accept_summary_emits_the_target_law_under_monte_carlo() -> None
     token_ids, probabilities = processed_distribution(root, params, state)
     target = {int(token): float(weight) for token, weight in zip(token_ids, probabilities, strict=True)}
 
-    rng = np.random.default_rng(17)
     counts: dict[int, int] = {}
     draws = 20000
-    for _ in range(draws):
-        values = iter(float(rng.random()) for _ in range(3))
-
-        def draw(values=values) -> float:
-            return next(values)
-
+    for seed in range(draws):
+        state = RowSamplingState(seed=seed, prompt_tokens=(1, 2, 3))
         summary = sampled_accept_summary(
             batch,
             logits,
             {5: state},
             params_for=lambda request_id: params,
-            draws=draw,
             remaining_decode=(2,),
         )
         emitted = (
@@ -361,7 +396,6 @@ def test_sampled_accept_summary_accepts_a_forced_chain() -> None:
         logits,
         {5: state},
         params_for=lambda request_id: _params(),
-        draws=lambda: 0.0,
         remaining_decode=(4,),
     )
     assert summary.accepted_counts == (2,)
@@ -387,7 +421,6 @@ def test_sampled_accept_summary_corrects_to_a_forced_token() -> None:
         logits,
         {5: state},
         params_for=lambda request_id: _params(),
-        draws=lambda: 0.0,
         remaining_decode=(4,),
     )
     assert summary.accepted_counts == (0,)
@@ -597,7 +630,7 @@ def test_impossible_json_child_is_not_sampled_after_parent_rejection():
     # The structural tracker accepts '{7' but the strict parser cannot extend it.
     summary = sampled_accept_summary(
         _chain_batch((0,)), np.array([[9., 8., 7., 1.]] * 2), {5: state},
-        params_for=lambda rid: params, draws=lambda: .5, token_text_for_id=texts.__getitem__,
+        params_for=lambda rid: params, token_text_for_id=texts.__getitem__,
         observe_text=_text_observer(params, texts, drafted=True),
     )
     assert summary.accepted_counts == (0,)
@@ -685,7 +718,6 @@ def test_the_summary_wires_the_text_observer_into_both_walks():
             logits,
             {5: state},
             params_for=lambda request_id: params,
-            draws=lambda: 0.0,
             token_text_for_id=lambda token_id: texts[int(token_id)],
             remaining_decode=(4,),
             observe_text=_text_observer(params, texts, drafted=True),

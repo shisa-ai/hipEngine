@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import os
 import sys
@@ -343,10 +342,6 @@ class _MTP2RequestState:
     proposal_device: Qwen35GGUFNextNDeviceProposal | None = None
     proposal_device_batch: Qwen35GGUFNextNBatchDeviceProposal | None = None
     sampled_accept_plan: "_DeviceSampledAcceptPlan | None" = None
-    # Host sampled-accept draws run on a private clone so the row's live
-    # sampler stream advances only when the target commits. The clone stays
-    # here until adoption and is dropped on rollback, cancel, or failure.
-    pending_sampling_accept: Any | None = None
     device_chain_prepare_error: str | None = None
 
 
@@ -432,7 +427,6 @@ def _commit_eager_cycle_row(
     target_position: int,
     eos_token_id: int | None = None,
     tokenizer: Any | None = None,
-    host_draw_counts: Sequence[int] | None = None,
 ) -> bool:
     """Commit one eager cycle's visible tokens and attribute their execution mode.
 
@@ -454,10 +448,6 @@ def _commit_eager_cycle_row(
         observe_published_tokens(
             sampling_state, tokens, forced_positions=None, observe_text=observer,
         )
-        if host_draw_counts is not None:
-            # A finish rule may have shortened the verified prefix.
-            for _ in range(host_draw_counts[len(tokens) - 1]):
-                sampling_state.random_unit()
     row.slot.generated_ids.extend(tokens)
     row.slot.prev_token = int(tokens[-1])
     row.slot.seq_position = int(target_position)
@@ -4139,7 +4129,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 row.mtp2_device_accept_calls += 1
             state.verifier.finish(prepared)
             cycle_profile_finished_ns = time.perf_counter_ns()
-            self._adopt_sampling_accept_state(row, state)
             # The target published its commit. Drop this cycle's undo before any
             # post-commit work can fail: a later exception must never roll back
             # state the scheduler is about to be told is committed.
@@ -4324,10 +4313,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         """Accept the verified chain by sampling from the request's own law.
 
         The verifier produced one logits row per verified prefix; each row is
-        processed against its own drafted history and coupled against the
-        drafted chain with ``min(1, p/q)`` plus residual resampling, drawing from
-        a private clone of the row's sampler stream. The live stream advances
-        only when the cycle commits.
+        processed against its own drafted history, and its token is the one plain
+        decoding would pick there. The live sampler state is only read.
 
         The second element is per-row logprob metadata for the rows the native
         sampler selected from, or ``None`` when the request asked for no logprobs
@@ -4435,16 +4422,11 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 else None
             )
             return TargetAcceptSummary.from_accept_result(batch, accepted), row_metadata, None
-        # Draw from a private clone so cancellation, rollback or a failure
-        # before commit leaves the live sampler stream and draw count
-        # untouched. The clone is adopted only after the target commits.
-        accept_state = sampling_state.clone()
         summary = sampled_accept_summary(
             batch,
             prepared.target_logits,
-            {int(batch.request_ids[0]): accept_state},
+            {int(batch.request_ids[0]): sampling_state},
             params_for=lambda request_id: params,
-            draws=accept_state.random_unit,
             token_text_for_id=token_text_for_id,
             transaction_id=int(transaction_id),
             remaining_decode=(int(remaining_decode),),
@@ -4452,16 +4434,11 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         )
         forced_ids = row_forced_token_ids(
             batch,
-            {int(batch.request_ids[0]): accept_state},
+            {int(batch.request_ids[0]): sampling_state},
             # The same walk the summary's own laws came from: a row's override is
             # what the text walk queued for it.
             observe_text=observe_text,
         )
-        states = getattr(self, "_states", None)
-        if states is not None:
-            state = states.get(int(batch.request_ids[0]))
-            if state is not None:
-                state.pending_sampling_accept = accept_state
         return summary, None, forced_ids
 
     def _cycle_token_logprobs(
@@ -5293,8 +5270,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             )
         return cache[key]
 
-    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id) -> dict[int, list[int]]:
-        """Select packed IDs and return cumulative host draws per reachable prefix."""
+    def _sample_packed_target_rows(self, owner, results, rows, *, transaction_id) -> None:
+        """Replace each sampled row's raw argmax with the token its sampler picks."""
         from hipengine.runtime.native_sampler import _needs_processors
         from hipengine.generation.mtp_sampled_accept import row_prefix_states
         from hipengine.speculative.interfaces import TargetVerifyBatch
@@ -5307,7 +5284,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             raise ValueError("packed sampling request/transaction identities differ")
         vocab = int(owner.runner.vocab_size)
         logits = owner._verify_logits_buf
-        host_draw_counts: dict[int, list[int]] = {}
         for result, row in zip(results, rows, strict=True):
             if not getattr(row, "native_sampled", getattr(row, "native_sampler", False)):
                 continue
@@ -5367,10 +5343,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 decode = observer = None
                 if state.has_token_text_constraint:
                     decode, observer = _packed_constraint_callbacks(row, self.generator.tokenizer)
-                # Follow the reachable chain on one private sampler. select_token
-                # consumes no draw for forced tokens or deterministic selections.
+                # Follow the reachable chain on one private sampler.
                 prefix = state.clone()
-                counts = host_draw_counts[row.request_id] = []
                 for index in range(result.rows):
                     if index and selected[-1] != tokens[index]:
                         # The chain ends at the first mismatch. Never sample a
@@ -5381,7 +5355,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                         host_logits[index], params, prefix, token_text_for_id=decode,
                     ).token_id
                     selected.append(token)
-                    counts.append(prefix.rng_draw_count - state.rng_draw_count)
                     if observer is not None:
                         observer(prefix, token, index)
                 row.full_vocab_logits_d2h = True
@@ -5393,8 +5366,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 selected.nbytes,
                 runtime=owner.runtime,
             )
-
-        return host_draw_counts
 
     def _execute_target_frontier_batch(
         self,
@@ -5625,11 +5596,10 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             row.mtp2_target_pass_end_ns.append(int(target_finished_ns))
         if len(results) != len(ids):
             raise RuntimeError("physical target verifier returned wrong result count")
-        host_draw_counts = {}
         if any(self._sampled_route_request(rid) for rid in ids):
             if not device_result:
                 raise RuntimeError("sampled physical verification requires resident device results")
-            host_draw_counts = self._sample_packed_target_rows(
+            self._sample_packed_target_rows(
                 owner, results, rows, transaction_id=transaction_id,
             )
         candidate_readback_seconds = 0.0
@@ -5964,7 +5934,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
                 target_position=int(target.position),
                 eos_token_id=_row_eos_token_id(row, getattr(self.generator, "tokenizer", None)),
                 tokenizer=getattr(self.generator, "tokenizer", None),
-                host_draw_counts=host_draw_counts.get(request_id),
             )
             finish_reasons.append("eos" if eos_finished else None)
             row.mtp2_proposal_ms += float(states[index].last_proposal_seconds) * 1000.0
@@ -6452,28 +6421,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         state.state_journal = SpeculativeStateJournal()
         return state.state_journal
 
-    @staticmethod
-    def _adopt_sampling_accept_state(row: Any, state: _MTP2RequestState) -> None:
-        """Advance the live sampler stream to the cycle's accepted draws.
-
-        Host sampled acceptance draws from a clone so a cycle that cancels or
-        rolls back cannot advance committed RNG state. Adoption copies the
-        clone's exact generator state and draw count onto the live row state
-        only once the target commit is published.
-        """
-
-        pending = state.pending_sampling_accept
-        if pending is None:
-            return
-        state.pending_sampling_accept = None
-        sampling_state = getattr(row, "sampling_state", None)
-        if sampling_state is None:
-            return
-        sampling_state._rng.bit_generator.state = deepcopy(
-            pending._rng.bit_generator.state
-        )
-        sampling_state.rng_draw_count = pending.rng_draw_count
-
     def _commit_state_journal(self, state: _MTP2RequestState) -> None:
         """Drop this cycle's undo after the target published its commit.
 
@@ -6485,7 +6432,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         """
 
         journal = state.state_journal
-        state.pending_sampling_accept = None
         if journal is None:
             return
         journal.commit()
@@ -6508,7 +6454,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         never re-run a restore that already succeeded.
         """
 
-        state.pending_sampling_accept = None
         journal = state.state_journal
         if journal is None:
             return
@@ -6605,7 +6550,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         else:
             # The packed routes capture no adapter-level target undo.
             self._restore_provider_checkpoint(state)
-        state.sampled_accept_plan = state.pending_sampling_accept = None
+        state.sampled_accept_plan = None
 
     def _restore_hidden_row(self, state: _MTP2RequestState) -> None:
         """Point the session back at the hidden row this cycle drafted from.
@@ -7279,7 +7224,6 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             # request has not released yet, turning a transient failure into a
             # leaked or corrupted request.
             try:
-                state.pending_sampling_accept = None
                 if state.state_journal is not None:
                     self._rollback_state_journal(state)
                 else:

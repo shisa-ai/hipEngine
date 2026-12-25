@@ -114,12 +114,12 @@ The target graph samples each verified prefix with temperature/top-p/min-p,
 then accepts the deterministic draft while its tokens match those draws.
 The first mismatch is the correction; full acceptance uses the final draw as
 the bonus. This has the target distribution without a separate rejection
-sampler. The native RNG is keyed to absolute token positions, so discarded
+sampler. Draws are keyed to absolute token positions, so discarded
 lookahead and rolled-back cycles do not consume the request's future draws.
 
 Bounded top-k, history-dependent processors, and the explicit strict native
 sampler use eager per-prefix selection with private history clones. Host
-sampling keeps its CPU acceptance oracle. Eager native verification also
+sampling accepts the same way, with the token the host picks for each row. Eager native verification also
 consumes resident GPU logits; only the serial debugging oracle needs a
 full-logit readback, which is reported in telemetry. The
 standalone coupled-accept kernels remain numerical test oracles, not the
@@ -534,15 +534,24 @@ argmax kernels.
 
 ### 5. RNG policy
 
-The host implementation should use a stable, explicitly seeded generator owned
-by hipEngine, not Python's process-random `hash()` or global `random` module.
-A simple first implementation can use NumPy `Generator(PCG64(seed))` per row,
-with the derived `row_seed` recorded in metadata/tests.
+A draw depends on two things: the row's seed and the position of the token in the
+output. `position_draw(seed, step)` in `hipengine/generation/sampling.py` is the
+rule, and the GPU sampler hashes the same words. So the host sampler, the GPU
+sampler and every drafting route draw the same number for the same token, and
+neither graph replay, a discarded draft nor the row a request runs in moves it.
 
-The GPU sampler uses a counter-based stream keyed by `(row_seed, step_index)`,
-so neither graph replay nor the row a request runs in changes its draws. Exact
-CPU/GPU random-stream equality is nice but not a requirement for first GPU
-promotion; fixed-seed determinism and distribution sanity are required.
+Equal draws give equal tokens because the host and the production GPU sampler go
+through the candidates in the same order, most likely first. The strict GPU
+sampler, a debugging oracle, goes through the vocabulary in token order when no
+filter is set, so it picks other tokens.
+
+What a seed promises:
+
+| | |
+| --- | --- |
+| Same seed, same route | Same text |
+| Same seed, another route | Same draws. The text can still differ where the logits differ, because a batch or a drafted chain rounds differently |
+| Same seed, another release | Not promised |
 
 ### 6. EOS and stop handling
 
@@ -779,8 +788,3 @@ Resolved for the current host-sampler milestone:
 - The public API exposes `stop_token_ids` / `stop_token_sequences`; OpenAI
   `stop` strings are post-trimmed and tokenizable stops are lowered for early
   host-path termination when tokenizer access is available.
-
-Still open:
-
-1. Should fixed-seed GPU sampling match the host RNG exactly, or is stable
-   GPU-only determinism sufficient for retained native sampling?

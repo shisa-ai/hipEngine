@@ -223,7 +223,7 @@ class Qwen4ExpServingMixed:
                 lifetime=ClaimLifetime.TRANSACTION,
             ),
             pre_target_cursors=tuple(batch.position(self._ar_batch._leases[row.request_id].slot) for row in rows),
-            pre_rng_counters=tuple(0 if state is None else state.rng_draw_count for state, _, _, _ in checkpoints),
+            pre_rng_counters=tuple(0 if state is None else state.step_index for state, _, _, _ in checkpoints),
             target_transaction_mode=plan.target_transaction_mode, target_owner=f'qwen4exp.mixed.{id(batch)}',
             target_checkpoint_ids=tuple(f'{plan.cycle_id}:{row.request_id}' for row in rows),
             pre_provider_cursors=tuple(int(row.draft.position) for row in spec),

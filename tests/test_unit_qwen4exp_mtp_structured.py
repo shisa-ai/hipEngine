@@ -186,7 +186,7 @@ def test_token_text_constraints_and_close_forcing_match_ar(monkeypatch, resident
         api.close()
 
 
-def test_forced_root_transaction_counter_counts_draws_not_output(monkeypatch):
+def test_a_transaction_records_the_position_its_draws_start_at(monkeypatch):
     api, target, draft = driver(monkeypatch)
     transactions = []
     original = api._runner._advance_mtp
@@ -199,7 +199,7 @@ def test_forced_root_transaction_counter_counts_draws_not_output(monkeypatch):
     try:
         output, _ = _finish(api, api.submit_speculative_detailed(request(forced_tokens_pending=(0,), max_tokens=8)))
         assert output.generated_token_ids[0] == 0
-        assert transactions and transactions[0].pre_rng_counters == (0,)
+        assert transactions and transactions[0].pre_rng_counters == (1,)
         assert transactions[0].pre_target_cursors == (1,)
     finally:
         api.close()
@@ -251,8 +251,8 @@ def test_resident_cancellation_restores_grammar_rng_and_published_prefix(monkeyp
         assert not [e for e in events if e.kind == 'token']
         np.testing.assert_array_equal(row.grammar.mask_logits(np.zeros(261)), mask)
         assert row.grammar.done == done
-        assert row.sampling_state._rng.bit_generator.state == state._rng.bit_generator.state
-        assert row.sampling_state.rng_draw_count == state.rng_draw_count
+        assert row.sampling_state.random_unit() == state.random_unit()
+        assert row.sampling_state.step_index == state.step_index
         assert target.transactions[-1].state == 'rolled_back'
         assert target.position == draft.position == max(1, len(before))
     finally:
@@ -284,7 +284,7 @@ def test_token_text_constraint_cancellation_restores_parser_and_queues(monkeypat
         assert actual.finish_details.cancelled
         assert actual.generated_token_ids == tuple(state.generated_tokens)
         assert not [e for e in events if e.kind == 'token']
-        assert row.sampling_state._rng.bit_generator.state == state._rng.bit_generator.state
+        assert row.sampling_state.random_unit() == state.random_unit()
         assert row.sampling_state.forced_tokens == state.forced_tokens
         field = '_json_object_constraint' if control == 'json' else '_tool_call_constraint'
         assert getattr(row.sampling_state, field).observed_text == getattr(state, field).observed_text

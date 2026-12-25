@@ -221,7 +221,7 @@ def test_cancellation_before_commit_restores_controls_and_draft_for_peer(monkeyp
     f = _cycle_fixture(monkeypatch)
     for row in f.rows:
         row.sampling_state = RowSamplingState(prompt_tokens=(1, 2), generated_tokens=(11,),
-                                              step_index=1, rng_draw_count=1, seed=row.request_id)
+                                              step_index=1, seed=row.request_id)
         row.request = replace(row.request, temperature=0.7, logprobs=True)
         row.next_result = SimpleNamespace(token_id=17, logits=np.zeros(64, dtype=np.float32))
     snapshots = [row.sampling_state.clone() for row in f.rows]
@@ -241,10 +241,9 @@ def test_cancellation_before_commit_restores_controls_and_draft_for_peer(monkeyp
     assert f.draft.position == 2
     assert all(row.generated_ids == [11] for row in f.rows)
     for row, state in zip(f.rows, snapshots, strict=True):
-        assert row.sampling_state.rng_draw_count == state.rng_draw_count
         assert row.sampling_state.step_index == state.step_index
         assert row.sampling_state.generated_tokens == state.generated_tokens
-        assert row.sampling_state._rng.bit_generator.state == state._rng.bit_generator.state
+        assert row.sampling_state.random_unit() == state.random_unit()
         assert not row.token_logprobs
 
 

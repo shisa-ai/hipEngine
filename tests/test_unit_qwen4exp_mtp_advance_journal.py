@@ -97,15 +97,15 @@ class _Draft:
 class _HostState:
     """Sampler/grammar double: ``clone`` returns an independent replacement."""
 
-    def __init__(self, events: list, name: str, *, rng_draw_count: int = 0) -> None:
+    def __init__(self, events: list, name: str, *, step_index: int = 0) -> None:
         self.events = events
         self.name = name
-        self.rng_draw_count = int(rng_draw_count)
+        self.step_index = int(step_index)
         self.clones: list = []
 
     def clone(self):
         self.events.append((f"{self.name}_capture",))
-        clone = SimpleNamespace(name=self.name, rng_draw_count=self.rng_draw_count)
+        clone = SimpleNamespace(name=self.name, step_index=self.step_index)
         self.clones.append(clone)
         return clone
 
@@ -187,7 +187,7 @@ def _row(events: list, target, draft):
         request=SimpleNamespace(max_tokens=16),
         runner=target,
         draft=draft,
-        sampling_state=_HostState(events, "sampling", rng_draw_count=3),
+        sampling_state=_HostState(events, "sampling", step_index=3),
         grammar=_HostState(events, "grammar"),
         mtp_steps=_Steps(events, _progress()),
         generated_ids=[],

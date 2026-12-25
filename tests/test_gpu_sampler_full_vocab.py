@@ -195,7 +195,6 @@ def test_floatmax_range_is_centered_before_division(gpu):
 @pytest.mark.parametrize("surface", ["state", "outputs"])
 @pytest.mark.parametrize("algorithm", ["sorted", "strict"])
 def test_invalid_batch_is_transactional_and_retryable(gpu, invalid_row, surface, algorithm):
-    from copy import deepcopy
     from types import SimpleNamespace
     from hipengine.core.memory import copy_host_to_device, host_array_ptr
     from hipengine.generation.sampling import RowSamplingState
@@ -211,7 +210,7 @@ def test_invalid_batch_is_transactional_and_retryable(gpu, invalid_row, surface,
             generated_tokens=(1,), stop_token_sequences=((1, 2),)) for row in range(2))
     def snapshot(items):
         return [(s.step_index, tuple(s.generated_tokens), s.stop_suffix_state,
-                 s.forced_tokens, deepcopy(s._rng.bit_generator.state)) for s in items]
+                 s.forced_tokens, s.random_unit()) for s in items]
     with gpu(bad, [.7]*2, [.95]*2, [0.]*2, [17, 18], top_logprobs=2) as case:
         workspace = NativeSamplerWorkspace(runtime=case.runtime, vocab_size=4,
             sampler_library=case.library, full_vocab_algorithm=algorithm)
@@ -306,6 +305,33 @@ def test_nucleus_adjacent_float_boundary(gpu, p):
         actual = case.result()
         assert actual[2][0] == (513 if p > .5 else 512)
         assert_result(actual, reference(logits, [1.], [p], [0.], [17], 8))
+
+
+@pytest.mark.parametrize("filters", [
+    {}, {"top_p": 0.9}, {"min_p": 0.05}, {"top_k": 40, "top_p": 0.95}, {"repetition_penalty": 1.2},
+])
+def test_the_host_picks_the_token_the_gpu_picks(gpu, filters):
+    """The server moves requests between the two, so a seed must mean the same on both."""
+    from hipengine.generation.sampling import RowSamplingState, select_token
+    from hipengine.llm import SamplingParams
+    from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+    params = SamplingParams(**{"max_tokens": 8, "temperature": 0.8, "top_p": 1.0, **filters})
+    rng = np.random.default_rng(6)
+    scores = rng.normal(size=4097)
+    for logits in (scores, 4 * scores, np.round(3 * scores)):  # broad, peaked, tied
+        logits = logits.astype(np.float32)
+        with gpu(logits[None], [1.], [1.], [0.], [0]) as case:
+            workspace = NativeSamplerWorkspace(runtime=case.runtime, vocab_size=4097,
+                                               sampler_library=case.library)
+            def state(step):
+                return RowSamplingState(seed=17, step_index=step, prompt_tokens=(3, 5, 9))
+            try:
+                native = [workspace.sample(case.inputs[0].ptr, params, state(step)).token_id
+                          for step in range(12)]
+            finally:
+                workspace.close()
+        assert len(set(native)) > 1
+        assert native == [select_token(logits, params, state(step)).token_id for step in range(12)]
 
 
 @pytest.mark.parametrize("algorithm,top_k", [("sorted", 0), ("strict", 0), ("sorted", 8), ("sorted", 64)])

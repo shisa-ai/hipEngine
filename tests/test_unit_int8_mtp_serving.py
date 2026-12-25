@@ -8,7 +8,6 @@ import pathlib
 import pytest
 
 import hipengine.generation.mtp_sampled_accept as mtp_sampled_accept
-import hipengine.speculative.sampling as speculative_sampling
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.models.qwen35 import Qwen35GGUFModel
 from hipengine.models.kv_capabilities import ModelArtifactIdentity
@@ -208,9 +207,8 @@ def test_sampled_accept_takes_verified_rows_and_no_storage_input() -> None:
     """The sampled accept is storage-agnostic, so INT8 is a declaration gap.
 
     ``sampled_accept_summary`` turns the verifier's row-major logits into each
-    row's processed distribution and hands them to the coupled accept.  Its
-    inputs are the verify batch, the logits matrix, the request's sampler state,
-    and the request's params and draws.  Nothing in that list is storage-shaped,
+    row's processed distribution and picks a token from it.  Its inputs are the
+    verify batch, the logits matrix, and the request's sampler state and params.  Nothing in that list is storage-shaped,
     which is why no part of the accept path is blocked on INT8 KV and why the
     refusal below can only come from admission.
 
@@ -225,7 +223,6 @@ def test_sampled_accept_takes_verified_rows_and_no_storage_input() -> None:
         "target_logits",
         "states",
         "params_for",
-        "draws",
         "token_text_for_id",
         "transaction_id",
         "remaining_decode",
@@ -239,21 +236,6 @@ def test_sampled_accept_takes_verified_rows_and_no_storage_input() -> None:
         for name in parameters
         for token in ("kv", "storage", "dtype", "device")
     )
-
-    # The coupled accept the summary calls is likewise row-and-distribution
-    # shaped: TargetVerifyBatch plus two distributions per row and a draw stream.
-    kernel_parameters = inspect.signature(
-        speculative_sampling.sampled_accept_from_distributions
-    ).parameters
-    assert set(kernel_parameters) == {
-        "batch",
-        "target_distributions",
-        "draft_distributions",
-        "draws",
-        "transaction_id",
-        "remaining_decode",
-        "eos_token_ids",
-    }
 
 
 @pytest.mark.parametrize("rows", [1, 2])

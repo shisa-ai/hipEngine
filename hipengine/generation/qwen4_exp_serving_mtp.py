@@ -276,7 +276,7 @@ class Qwen4ExpServingMTP:
                     lambda snapshot: setattr(row, "sampling_state", snapshot),
                 )
             )
-            rng_counter = 0 if sampling_checkpoint is None else sampling_checkpoint.rng_draw_count
+            rng_counter = 0 if sampling_checkpoint is None else sampling_checkpoint.step_index
             draft_checkpoint = journal.capture("draft", draft.snapshot, draft.restore)
             target_checkpoint = journal.capture(
                 "target",

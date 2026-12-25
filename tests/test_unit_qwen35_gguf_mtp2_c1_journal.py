@@ -448,8 +448,7 @@ def _sampled_harness(monkeypatch) -> _Harness:
     """A C1 harness whose row samples from a peaked target law.
 
     The logits put probability one on each next draft token and on the bonus
-    token, so the accept walk consumes four draws (three acceptances plus one
-    bonus) deterministically.
+    token, so every draw accepts all three drafts.
     """
 
     logits = np.full((4, 128), -100.0, dtype=np.float32)
@@ -462,7 +461,6 @@ def _sampled_harness(monkeypatch) -> _Harness:
         request_id=_RID,
         generated_tokens=(_ROOT_TOKEN,),
         step_index=1,
-        rng_draw_count=3,
     )
     harness.row.sampling_state = state
     harness.row.sampling_request = SamplingParams(
@@ -473,74 +471,41 @@ def _sampled_harness(monkeypatch) -> _Harness:
     harness.adapter.generator.tokenizer = None
     harness.adapter._sampled_route_request = lambda rid: True
     harness.state.proposal_device = None
+    harness.adapter._repair_provider_state = (
+        lambda state, *, accepted_count, candidate_count:
+        harness.log.add("repair:provider", int(accepted_count)))
     return harness
 
 
-def test_sampled_host_accept_cancel_after_provider_repair_preserves_rng(
-    monkeypatch,
-) -> None:
+def test_a_cancelled_sampled_cycle_leaves_the_sampler_alone(monkeypatch) -> None:
     harness = _sampled_harness(monkeypatch)
     harness.propose()
     sampling_state = harness.row.sampling_state
-    before_count = sampling_state.rng_draw_count
-    before_rng = sampling_state._rng.bit_generator.state
-    expected = sampling_state.clone()
-    repair_observations = []
-
-    def repair(state, *, accepted_count, candidate_count):
-        repair_observations.append(
-            (sampling_state.rng_draw_count, sampling_state._rng.bit_generator.state)
-        )
-        harness.log.add("repair:provider", int(accepted_count))
-
-    harness.adapter._repair_provider_state = repair
-    harness.log.events.clear()
+    before = (sampling_state.step_index, tuple(sampling_state.generated_tokens),
+              sampling_state.random_unit())
 
     result = harness.execute(cancelled_after=2)
 
     assert result.stage is SpecCycleStage.CANCELLED
-    # The accept walk drew from a private clone, so even after provider repair
-    # the live stream still holds its pre-cycle position and draw count.
-    assert repair_observations == [(before_count, before_rng)]
-    assert sampling_state.rng_draw_count == before_count
-    assert sampling_state._rng.bit_generator.state == before_rng
-    assert [sampling_state.random_unit() for _ in range(5)] == [
-        expected.random_unit() for _ in range(5)
-    ]
-    assert harness.state.pending_sampling_accept is None
+    assert before == (sampling_state.step_index, tuple(sampling_state.generated_tokens),
+                      sampling_state.random_unit())
     assert harness.row.slot.generated_ids == [_ROOT_TOKEN]
 
 
-def test_sampled_host_accept_commit_advances_rng_exactly_once(monkeypatch) -> None:
+def test_a_committed_sampled_cycle_moves_the_sampler_past_its_tokens(monkeypatch) -> None:
+    from hipengine.generation.sampling import position_draw
+
     harness = _sampled_harness(monkeypatch)
     harness.propose()
     sampling_state = harness.row.sampling_state
-    before_count = sampling_state.rng_draw_count
-    expected = sampling_state.clone()
-    repair_counts = []
-
-    def repair(state, *, accepted_count, candidate_count):
-        repair_counts.append(sampling_state.rng_draw_count)
-        harness.log.add("repair:provider", int(accepted_count))
-
-    harness.adapter._repair_provider_state = repair
-    harness.log.events.clear()
 
     result = harness.execute()
 
     assert result.stage is SpecCycleStage.COMMITTED
     assert result.accept_result.accepted_counts == (3,)
-    # Provider repair ran after the accept walk but before commit, so the live
-    # stream was still pre-cycle there.
-    assert repair_counts == [before_count]
-    # Three accepted draft tokens plus one bonus token draw are adopted once.
-    assert sampling_state.rng_draw_count == before_count + 4
-    for _ in range(4):
-        expected.random_unit()
-    assert [sampling_state.random_unit() for _ in range(5)] == [
-        expected.random_unit() for _ in range(5)
-    ]
-    assert harness.state.pending_sampling_accept is None
+    # Three drafts and the token after them.
+    assert sampling_state.step_index == 5
+    assert sampling_state.random_unit() == position_draw(17, 5)
 
 
 def test_proposal_capture_failure_leaves_no_journal_and_releases_nothing(

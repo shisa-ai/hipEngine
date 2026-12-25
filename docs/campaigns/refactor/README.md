@@ -4,7 +4,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 ---
 # Refactor roadmap: from execution decisions to resource ownership
 
-**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found), and both are done. G's [recovery rule](#what-g-changed) is in, with [three corrections](#what-the-review-of-g-found) from its review; its question about seeds is open. Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
+**25 December 2026.** E, F, H and J are complete. The review of H and J asked for [one correction](#what-the-review-of-h-and-j-found), which is in. The reviewer approved E's [second round](#what-the-review-of-e-found); the review of F asked for [three corrections](#what-the-review-of-f-found), which are in. J named [two extractions](#what-j-found), and both are done. G's [recovery rule](#what-g-changed) is in, with [six corrections](#what-the-review-of-g-found) from two reviews, and its question about seeds is [answered](#g-one-recovery-decision-after-a-failed-cycle). Use Qwen as the first implementation and a different provider or architecture to check each shared rule. A–D below record prior work. E–J do not change the [architecture](../../ARCHITECTURE.md), [scheduler](../../reference/CONCURRENCY2.md) or [speculative execution contract](../../reference/SPECDEC2.md).
 
 ## Next campaigns
 
@@ -12,7 +12,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | --- | --- | --- | --- |
 | **E. Provider controls** | [Complete](#what-e-changed) | One module owns Qwen GGUF token selection | A new sampling control is refused by every route that does not declare it, with no edits to the server, scheduler or other providers, and every declared control is shown to work |
 | **F. Decode grouping** | [Complete](#what-f-changed) | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
-| **G. Speculative recovery** | [Recovery is done](#what-g-changed); the seed question is open | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
+| **G. Speculative recovery** | [Complete](#what-g-changed) | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | [Complete](#what-h-changed) | A list of what outlives the step that wrote it, and who may overwrite it | A new execution path cannot forget to collect deferred writes, or overwrite state another cycle still reads |
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | [Complete](#what-j-found) | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
@@ -70,7 +70,7 @@ Requests that behave differently:
 
 Through `hipengine serve` on the baseline host, eight request types (greedy, filtered, sampled, penalties, logprobs, stop, tool call, thinking cap), with and without speculation, on DFlash2 and MTP, gave the same 32 answers as `0180b8f31`. Speed did not change: whichever server ran second was up to 6% slower, in either order. On DSpine, requests with filters at temperature 0 or with `ignore_eos` were refused before and now give plain decoding's text; sampling and `logit_bias` are still refused. EAGLE-4, Muse, Gemma 4, Inkling and Laguna were checked on CPU only, because their weights are not on this host.
 
-The same seed gives different text on DFlash2 and on plain decoding; that question moved to [G](#g-one-recovery-decision-after-a-failed-cycle).
+The same seed gave different text on DFlash2 and on plain decoding; that question moved to [G](#g-one-recovery-decision-after-a-failed-cycle).
 
 Out of scope: retiring whole-request compatibility (R0188) or prompt replay (R0190).
 
@@ -184,13 +184,18 @@ Steps: write a table test over failure point × adapter; move the decision, the 
 
 **Design question: what does a seed promise when the server picks the route?**
 
-| Property | Today |
+| Property | Answer |
 | --- | --- |
 | Every route samples the target's distribution | Required |
 | The same seed on the same route repeats the text | Required |
-| The same seed on another route repeats the text | Not promised by [SAMPLING.md](../../reference/SAMPLING.md). MTP agrees with plain decoding; DFlash2 does not, because plain decoding draws on the GPU and DFlash2 on the host |
+| The same seed on another route draws the same numbers | True for every route that uses `RowSamplingState` or the GPU sampler. See [SAMPLING.md](../../reference/SAMPLING.md) |
+| The same seed on another route repeats the text | Usual, not promised: a batch or a drafted chain rounds the logits differently |
 
-DFlash2 takes requests automatically when it is idle, so server load can change a seeded answer. The reviewer prefers one rule for the random draw at each position, shared by every route the server may swap between. Turning off speculation for seeded requests, or forcing them to sample on the host, would give up speed instead. First list which routes the server swaps and which generator and draw order each uses.
+DFlash2 takes requests automatically when it is idle, so server load could change a seeded answer. The routes the server swaps used three rules: the GPU sampler hashed the seed, the position and the batch row; host sampling read one sequential stream per request; and host-sampled MTP took up to two numbers per token from that stream. All now use the seed and the position.
+
+Checked on gfx1151 with Qwen3.8-27B, three prompts and two seeds at temperature 0.8: plain and MTP decoding with the GPU and the host sampler, both MTP routes with a failed cycle, and DFlash2. Five of the six texts are the same on every route. In the sixth, all drafting routes leave the plain text at the same character. Before, host sampling and DFlash2 left it at the first or second character.
+
+The comparison also found that a lone drafted request ignored its sampler on a server with several slots, in v0.12.0 too. `53f822320` fixed that.
 
 #### What G changed
 
