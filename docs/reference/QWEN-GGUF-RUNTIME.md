@@ -265,8 +265,14 @@ step on both paths. `test_live_gguf_sampled_prefix_reuse.py` checks this.
 It does not hold in two cases, for greedy and sampled requests alike. A prefix cached by
 a prompt shorter than the 512-token threshold above was prefilled by another executor
 than a longer prompt would use. And where the scheduler chunk is wider than 256 tokens,
-a hit can start inside a chunk that a miss runs whole. Both round differently and are
-within the production contract.
+a hit can start inside a chunk that a miss runs whole. Both round differently, so
+greedy text can change too.
+
+The first case was scored on Qwen3.8-27B Q4_K_M, gfx1151: ten gold answers, 1,174
+tokens, after prompts of 581 to 613 tokens whose first 256 were cached by a 330-token
+prompt. The hit costs 0.0005 nats per token more than the miss, and 0.0022 in the worst
+category. The [likelihood limits](../EXECUTION-PROFILES.md) are 0.005 and 0.02. The
+second case has not been scored.
 
 A direct INT8 prompt reads a transient BF16 copy that lasts one call, so a sampled one
 is prefilled at its last scheduler chunk, in one call up to the boundary and one after.

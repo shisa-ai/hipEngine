@@ -57,8 +57,8 @@ and prompt-token identity. Cache ownership survives source-request reclaim but
 is bounded by global/per-tenant page quotas, TTL, LRU, and cache-first pressure
 eviction. Overlapping snapshots count each physical page once in the resource
 ledger. Hits attach shared pages and advance only the generic prefill cursor;
-incompatible/stale handles miss or fail closed, and sampled reuse requires an
-explicit eligibility policy. The default remains unchanged pending C2-6
+incompatible/stale handles miss or fail closed. Sampled requests reuse prefixes
+like greedy ones; see `QWEN-GGUF-RUNTIME.md` for the seed contract. The default remains unchanged pending C2-6
 p256+s1 and 2K/8K hardware correctness/economics on both gfx11 targets.
 
 C2-6 is no longer blocked at the gfx1100 short-request adapter boundary. The

@@ -2643,7 +2643,8 @@ long-context and second-gfx11 gates pass.
       plus agentic 2K/8K correctness/economics on both gfx11 targets; the host
       rows are covered now and the hardware/default gate remains in C2-6.
 - [x] Keep sampled reuse fail-closed until exact state/KV gates explicitly
-      register an eligibility policy.
+      register an eligibility policy. Lifted for Qwen GGUF in `42c4cc4fc`:
+      `test_live_gguf_sampled_prefix_reuse.py` is the gate.
 
 Exit: shared prefixes save real device pages and never pin capacity without
 quota/eviction. `BackendRadixCache` transfers each unique cached page from its
