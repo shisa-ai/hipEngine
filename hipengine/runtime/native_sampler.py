@@ -88,18 +88,31 @@ def native_sampler_provenance(full_vocab_algorithm: str = "sorted") -> dict[str,
     return payload
 
 
+_U64 = (1 << 64) - 1
+_ROW_FACTOR = 0xBF58476D1CE4E5B9
+_STEP_FACTOR = 0x9E3779B97F4A7C15
+
+
+def native_row_seeds(seeds: Sequence[int]) -> np.ndarray:
+    """Seeds that make every row of a launch draw as row 0 would.
+
+    The kernels hash the row number into the draw. A request's row depends on who
+    shares its batch, so the seed takes the row number back out.
+    """
+    return np.asarray([
+        (int(seed) & _U64) ^ _ROW_FACTOR ^ (((row + 1) * _ROW_FACTOR) & _U64)
+        for row, seed in enumerate(seeds)
+    ], dtype=np.uint64)
+
+
 def native_chain_seeds(seed: int, step_index: int, rows: int) -> np.ndarray:
-    """Fold singleton AR positions into the existing native row/step RNG ABI."""
+    """Seeds for consecutive positions of one request, launched together at step 0."""
     if rows < 1 or step_index < 0 or step_index + rows > 2**64 or not 0 <= seed < 2**64:
         raise ValueError("invalid native chain RNG identity")
-    mask = (1 << 64) - 1
-    row_factor = 0xBF58476D1CE4E5B9
-    step_factor = 0x9E3779B97F4A7C15
-    return np.asarray([
-        (seed ^ row_factor ^ (((row + 1) * row_factor) & mask)
-         ^ (((step_index + row + 1) * step_factor) & mask) ^ step_factor)
+    return native_row_seeds([
+        seed ^ (((step_index + row + 1) * _STEP_FACTOR) & _U64) ^ _STEP_FACTOR
         for row in range(rows)
-    ], dtype=np.uint64)
+    ])
 
 
 class NativeSamplerWorkspace:
@@ -286,10 +299,7 @@ class NativeSamplerWorkspace:
         )
         seeds = self._cached_upload(
             ("row_seeds_u64", tuple(int(state.seed) for state in states)),
-            np.asarray(
-                [int(state.seed) & ((1 << 64) - 1) for state in states],
-                dtype=np.uint64,
-            ),
+            native_row_seeds([state.seed for state in states]),
         )
         out_indices = self._buffer(
             "out_indices_i32",

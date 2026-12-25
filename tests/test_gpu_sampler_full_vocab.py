@@ -199,7 +199,7 @@ def test_invalid_batch_is_transactional_and_retryable(gpu, invalid_row, surface,
     from types import SimpleNamespace
     from hipengine.core.memory import copy_host_to_device, host_array_ptr
     from hipengine.generation.sampling import RowSamplingState
-    from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+    from hipengine.runtime.native_sampler import NativeSamplerWorkspace, native_row_seeds
     good = np.array([[3., 2., 1., 0.], [0., 1., 2., 3.]], np.float32)
     bad = good.copy(); bad[invalid_row] = [np.nan, np.inf, -np.inf, np.nan]
     params = SimpleNamespace(temperature=.7, top_k=0, top_p=.95, min_p=0.,
@@ -253,7 +253,7 @@ def test_invalid_batch_is_transactional_and_retryable(gpu, invalid_row, surface,
             assert all(s.step_index == 4 for s in row_states)
             np.testing.assert_array_equal(case.read(case.outputs[5], np.int64, (2,)), [s.token_id for s in retry])
             np.testing.assert_array_equal(case.read(case.outputs[6], np.float32, (2,)), [s.logit for s in retry])
-            oracle = reference(good, [.7]*2, [.95]*2, [0.]*2, [17, 18], 2, step=3)
+            oracle = reference(good, [.7]*2, [.95]*2, [0.]*2, native_row_seeds([17, 18]), 2, step=3)
             assert [s.token_id for s in retry] == oracle[0].tolist()
             np.testing.assert_allclose([s.logprob for s in retry], oracle[1], rtol=0, atol=2e-5)
         finally:
@@ -308,10 +308,36 @@ def test_nucleus_adjacent_float_boundary(gpu, p):
         assert_result(actual, reference(logits, [1.], [p], [0.], [17], 8))
 
 
-def test_workspace_growth_shrink_commit_and_reuse(gpu):
+@pytest.mark.parametrize("algorithm,top_k", [("sorted", 0), ("strict", 0), ("sorted", 8), ("sorted", 64)])
+def test_a_request_draws_the_same_token_in_every_row_of_a_batch(gpu, algorithm, top_k):
+    """Which row a request gets depends on the other requests, so it may not matter."""
     from types import SimpleNamespace
     from hipengine.generation.sampling import RowSamplingState
     from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+    logits = np.tile(np.random.default_rng(5).normal(size=(1, 4097)).astype(np.float32), (4, 1))
+    params = SimpleNamespace(temperature=1.5, top_k=top_k, top_p=1., min_p=0.,
+        logprobs=False, top_logprobs=0, repetition_penalty=1., presence_penalty=0.,
+        frequency_penalty=0., logit_bias=(), suppress_token_ids=(), min_tokens=0,
+        eos_token_id=None, stop_token_ids=(), stop_token_sequences=())
+    with gpu(logits, [1.5]*4, [1.]*4, [0.]*4, [0]*4) as case:
+        workspace = NativeSamplerWorkspace(runtime=case.runtime, vocab_size=4097,
+            sampler_library=case.library, full_vocab_algorithm=algorithm)
+        def tokens(rows, step):
+            states = tuple(RowSamplingState(seed=17, step_index=step) for _ in range(rows))
+            return [r.token_id for r in workspace.sample_rows(case.inputs[0].ptr, (params,)*rows, states)]
+        try:
+            alone = [tokens(1, step)[0] for step in range(8)]
+            assert len(set(alone)) > 1
+            for rows in (2, 4):
+                assert [tokens(rows, step) for step in range(8)] == [[t]*rows for t in alone]
+        finally:
+            workspace.close()
+
+
+def test_workspace_growth_shrink_commit_and_reuse(gpu):
+    from types import SimpleNamespace
+    from hipengine.generation.sampling import RowSamplingState
+    from hipengine.runtime.native_sampler import NativeSamplerWorkspace, native_row_seeds
     logits = np.random.default_rng(76).normal(size=(8, 4097)).astype(np.float32)
     params = SimpleNamespace(temperature=.7, top_k=0, top_p=1., min_p=0.,
         logprobs=True, top_logprobs=8, repetition_penalty=1., presence_penalty=0.,
@@ -326,7 +352,7 @@ def test_workspace_growth_shrink_commit_and_reuse(gpu):
                 result = workspace.sample_rows(case.inputs[0].ptr, (params,)*rows, states,
                     out_indices_i64_ptr=case.outputs[5].ptr, out_values_f32_ptr=case.outputs[6].ptr,
                     stream=stream)
-                expected = reference(logits[:rows], [.7]*rows, [1.]*rows, [0.]*rows, list(range(rows)), 8)
+                expected = reference(logits[:rows], [.7]*rows, [1.]*rows, [0.]*rows, native_row_seeds(range(rows)), 8)
                 executed = workspace.provenance["last_selection"]
                 assert executed == {
                     "scope": "full_vocab_top_logprobs", "selected_variant": "sorted_rows_i32",

@@ -48,6 +48,19 @@ def test_chain_seeds_are_exact_singleton_ar_rng_inputs(seed, step):
         assert graph_input == ar_input
 
 
+def test_a_batch_row_draws_what_the_request_draws_alone():
+    """The kernels hash ``seed ^ row term ^ step term``; only the row term may cancel."""
+    from hipengine.runtime.native_sampler import native_row_seeds
+
+    mask = (1 << 64) - 1
+    row_factor = 0xBF58476D1CE4E5B9
+    seeds = (5, 5, 0, 2**64 - 1, 17)
+    folded = native_row_seeds(seeds)
+    assert folded.dtype == np.uint64 and int(folded[0]) == 5
+    for row, (seed, value) in enumerate(zip(seeds, folded, strict=True)):
+        assert int(value) ^ (((row + 1) * row_factor) & mask) == seed ^ row_factor
+
+
 @pytest.mark.parametrize("budget", [1, 2, 3])
 def test_target_draw_prefix_walk_has_the_target_law(budget):
     from tests.test_unit_mtp_sampled_accept import _chain_batch

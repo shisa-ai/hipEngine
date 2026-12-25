@@ -539,11 +539,10 @@ by hipEngine, not Python's process-random `hash()` or global `random` module.
 A simple first implementation can use NumPy `Generator(PCG64(seed))` per row,
 with the derived `row_seed` recorded in metadata/tests.
 
-The future GPU sampler should use a counter-based stream keyed by
-`(row_seed, step_index, row_index)` so graph capture and replay do not depend on
-mutable host RNG state. Exact CPU/GPU random-stream equality is nice but not a
-requirement for first GPU promotion; fixed-seed determinism and distribution
-sanity are required.
+The GPU sampler uses a counter-based stream keyed by `(row_seed, step_index)`,
+so neither graph replay nor the row a request runs in changes its draws. Exact
+CPU/GPU random-stream equality is nice but not a requirement for first GPU
+promotion; fixed-seed determinism and distribution sanity are required.
 
 ### 6. EOS and stop handling
 
