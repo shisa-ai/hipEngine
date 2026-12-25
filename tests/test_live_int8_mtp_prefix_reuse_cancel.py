@@ -20,7 +20,7 @@ seed's exact ids.
 
 Both cache configurations run, and both MTP configurations run inside each of
 them (``generate_speculative_mtp_detailed`` and the ordinary
-``generate_detailed``). Cache off is the control: the same cancellation with no
+``generate_detailed``). Greedy and seeded sampled requests both run. Cache off is the control: the same cancellation with no
 reused prefix, so a clean trace there cannot be mistaken for the reuse path
 being exercised.
 
@@ -77,6 +77,8 @@ _REUSED_TOKENS = 256
 _SEED_TOKENS = 8
 _CANCEL_TOKENS = 48
 _CANCELLATIONS = 2
+# A sampled request reuses a prefix like a greedy one, so a cancellation must be as clean.
+_SAMPLING = ({"temperature": 0.0}, {"temperature": 0.7, "seed": 3, "ignore_eos": True})
 # Long enough that admission, the prefix restore and the first tokens are all
 # done, and short enough to land inside a request that generates far more.
 _CANCEL_DELAY_SECONDS = 0.5
@@ -235,8 +237,10 @@ def _generate(
     return llm.generate_detailed([prompt], params)[0]
 
 
-def _seed(llm: LLM, prompt: str, *, mtp: bool) -> tuple[int, ...]:
-    params = SamplingParams(max_tokens=_SEED_TOKENS, temperature=0.0)
+def _seed(
+    llm: LLM, prompt: str, *, mtp: bool, sampling: Mapping[str, Any],
+) -> tuple[int, ...]:
+    params = SamplingParams(max_tokens=_SEED_TOKENS, **sampling)
     output = _generate(llm, prompt, params, mtp=mtp)
     ids = tuple(int(token) for token in (output.generated_token_ids or ()))
     assert len(ids) == _SEED_TOKENS, (
@@ -251,13 +255,14 @@ def _cancel_reused_request(
     *,
     cache_mode: str,
     mtp: bool,
+    sampling: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Reuse the prefix, cancel the request mid-generation, return what it saw."""
 
     token = GenerationCancellationToken()
     params = SamplingParams(
         max_tokens=_CANCEL_TOKENS,
-        temperature=0.0,
+        **sampling,
         cancellation_token=token,
     )
     timer = threading.Timer(_CANCEL_DELAY_SECONDS, token.cancel)
@@ -296,13 +301,16 @@ def _cancel_reused_request(
     return {"emitted": emitted, "finish": finish, "prefix": prefix}
 
 
-def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
-    label = f"cache={cache_mode} mtp={mtp}"
-    seeded_ids = _seed(llm, prompt, mtp=mtp)
+def _arm(
+    llm: LLM, prompt: str, *, cache_mode: str, mtp: bool, sampling: Mapping[str, Any],
+) -> None:
+    label = f"cache={cache_mode} mtp={mtp} sampling={dict(sampling)}"
+    seeded_ids = _seed(llm, prompt, mtp=mtp, sampling=sampling)
     seeded = _trace(llm)
 
     for attempt in range(_CANCELLATIONS):
-        observed = _cancel_reused_request(llm, prompt, cache_mode=cache_mode, mtp=mtp)
+        observed = _cancel_reused_request(
+            llm, prompt, cache_mode=cache_mode, mtp=mtp, sampling=sampling)
         after = _trace(llm)
         # Prefill releases one 36-byte block table that the next verify recreates, so
         # a cancellation between the two leaves one allocation fewer, never more.
@@ -316,7 +324,7 @@ def _arm(llm: LLM, prompt: str, *, cache_mode: str, mtp: bool) -> None:
 
     # The prefix the cancellation interrupted must still be intact: the same
     # request has to reproduce the seeded ids exactly.
-    repeated = _seed(llm, prompt, mtp=mtp)
+    repeated = _seed(llm, prompt, mtp=mtp, sampling=sampling)
     assert repeated == seeded_ids, (
         f"{label}: the request after the cancellations produced {repeated}, not "
         f"the seeded {seeded_ids}, so the reused prefix was corrupted"
@@ -349,7 +357,8 @@ def test_prefix_reuse_after_cancellation_leaves_no_orphaned_ownership(
             f"the prompt is {prompt_tokens} tokens, which does not clear the "
             "512-token two-page reuse boundary"
         )
-        for mtp in (True, False):
-            _arm(llm, prompt, cache_mode=cache_mode, mtp=mtp)
+        for sampling in _SAMPLING:
+            for mtp in (True, False):
+                _arm(llm, prompt, cache_mode=cache_mode, mtp=mtp, sampling=sampling)
     finally:
         llm.close()

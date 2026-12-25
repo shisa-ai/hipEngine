@@ -169,8 +169,8 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
         watch = _Watch(loop, tokens)
         watches.append(watch)
 
-        # Drafting and plain borrowers, beside a sampled row that computes its own prefix
-        # and prompts that make the packed workspace grow. Six requests, four slots.
+        # Drafting, sampled and plain borrowers, beside prompts that make the packed
+        # workspace grow. Six requests, four slots.
         other = "A river runs past the mill and the old stone bridge. "
         with ThreadPoolExecutor(6) as pool:
             replies = list(pool.map(lambda call: ask(*call[0], **call[1]), [
@@ -182,7 +182,7 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
                 ((QUESTIONS[3],), {}),
             ]))
         assert not failures, failures[0]
-        assert [replies[i][1] for i in (0, 2, 5)] == [len(tokens)] * 3
+        assert [replies[i][1] for i in (0, 1, 2, 5)] == [len(tokens)] * 4
         assert replies[0][0] == first
         assert watch.widest == 4 and watch.borrowers >= 10
 
