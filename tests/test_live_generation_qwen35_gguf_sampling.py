@@ -5337,6 +5337,7 @@ def test_resident_ar_packed_prefill_survives_one_over_long_lane(monkeypatch) -> 
 
     owner = FakeOwner()
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
+    runner._prefix_cache = None
     runner.generator = SimpleNamespace(_ar_packed_prefill_enabled=lambda: True)
     runner.packed_prefill_max_rows = 8
     runner._route_counts = Counter(native_full_prefill_rows=0)
@@ -5656,6 +5657,7 @@ def test_resident_ar_packed_prefill_groups_mixed_prompt_lengths(monkeypatch) -> 
 
     owner = FakeOwner()
     runner = Qwen35GGUFResidentModelRunner.__new__(Qwen35GGUFResidentModelRunner)
+    runner._prefix_cache = None
     runner.generator = SimpleNamespace(_ar_packed_prefill_enabled=lambda: True)
     runner.packed_prefill_max_rows = 8
     runner._route_counts = Counter(native_full_prefill_rows=0)
