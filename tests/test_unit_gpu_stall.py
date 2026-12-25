@@ -7,6 +7,9 @@ import ctypes
 import inspect
 import logging
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from types import SimpleNamespace
@@ -258,3 +261,28 @@ def test_the_native_graph_launcher_runs_inside_the_guard():
     with pytest.raises(RuntimeError, match="rejected"):
         launcher._invoke(ctypes.c_int())
     assert held == [True] and not guard._waits
+
+
+@pytest.mark.parametrize("ending", ["", "; raise SystemExit(3)", "; raise ValueError"])
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_process_waits_for_the_gpu_before_the_guard_stops(ending, fault):
+    """HIP waits again after Python has stopped, and nothing can free a stalled queue then."""
+
+    program = textwrap.dedent("""
+        import threading
+        from hipengine.core import hip
+        ask, answer = threading.Event(), threading.Event()
+        threading.Thread(target=lambda: ask.wait() and answer.set(), daemon=True).start()
+        class Runtime:
+            def device_synchronize(self):
+                ask.set()
+                print("waits, threads run:", answer.wait(5), flush=True)
+                if FAULT:
+                    raise hip.HipError(719, "launch failure")
+        hip.HipRuntime.load = lambda path: Runtime()
+        hip.get_hip_runtime(), hip.get_hip_runtime()
+    """).replace("FAULT", str(fault))
+    done = subprocess.run([sys.executable, "-c", program + "0" + ending], capture_output=True, text=True, timeout=60)
+    assert done.stdout.splitlines() == ["waits, threads run: True"]
+    assert done.returncode == {"": 0, "; raise SystemExit(3)": 3}.get(ending, 1)
+    assert ("before exit: HIP error 719" in done.stderr) == fault

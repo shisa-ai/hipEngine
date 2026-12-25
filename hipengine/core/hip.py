@@ -6,13 +6,16 @@ library is loaded only when ``get_hip_runtime()`` or ``HipRuntime.load()`` is ca
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import logging
 from dataclasses import dataclass, field
 from typing import Final
 
 from hipengine.core.gpu_stall import StallGuard
 from hipengine.core.runtime import MemcpyKind
 
+_LOG = logging.getLogger(__name__)
 HIP_SUCCESS: Final[int] = 0
 # hipErrorNotReady: a poll answer ("the event is still in flight"), not a
 # failure. `HipRuntime.event_query` treats it as False instead of raising.
@@ -689,7 +692,21 @@ def get_hip_runtime(path: str = DEFAULT_HIP_LIBRARY) -> HipRuntime:
 
         configure_hip_process_environment()
         _DEFAULT_RUNTIME = HipRuntime.load(path)
+        atexit.register(_finish_before_exit, _DEFAULT_RUNTIME)
     return _DEFAULT_RUNTIME
+
+
+def _finish_before_exit(runtime: HipRuntime) -> None:
+    """Wait for the GPU while the stall guard still runs.
+
+    HIP's own exit handler waits too, but after Python has stopped. A queue that stalls
+    then stays stalled, and the process never ends.
+    """
+
+    try:
+        runtime.device_synchronize()
+    except HipError as error:
+        _LOG.warning("the GPU did not finish its work before exit: %s", error)
 
 
 _COMPUTE_UNITS: dict[int, int] = {}

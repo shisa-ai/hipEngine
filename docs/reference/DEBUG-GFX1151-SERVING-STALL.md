@@ -195,13 +195,18 @@ interrupted kernel's output was correct after 5 remaps each. The guard costs
 `tests/test_unit_gpu_stall.py` fails when a new HIP call is added to `HipRuntime`
 without being classified.
 
-Three waits are not guarded:
+HIP waits for the GPU once more in its own exit handler, when Python and the guard
+have already stopped. Two test processes hung there on 25 December, with the same
+stack in both cores: the handler waited for a signal that never came. A stalled queue
+explains that, but nobody inspected the queues. `get_hip_runtime` now waits for the
+GPU just before Python stops, under the guard, so that handler finds no work left.
+
+Two waits are not guarded:
 
 - A launch into a full queue. The queue holds 16,384 packets. The captures of
   stalled queues had 32, 528 and 1,063 pending.
 - `hipFree` inside `gemma4_attention_tiled.hip` and `eagle4.hip`, which release
   scratch buffers.
-- HIP's own cleanup at process exit, which runs after Python has stopped.
 
 **Settings tried as prevention.** Two interleaved 20 s runs each, counting
 stalls freed by the rescue:
