@@ -7228,6 +7228,8 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
 
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._resident_batch_owner = None
+    runner._prefix_cache = None
+    runner._prefix_phase_add = lambda *a: None
     runner._route_counts = defaultdict(int)
     runner._packed_execution_owner = lambda lease_session: owner
     runner._prepare_sampled_prefill = lambda row: (SimpleNamespace(max_tokens=8), object())
@@ -7251,13 +7253,15 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
             slot=None,
             lease=SimpleNamespace(session=session, pool_key="pool"),
             native_sampler=False,
+            prefix_reused_tokens=0,
+            incremental_prefill=None,
             prefill_ms=0.0,
             prefill_chunk_count=0,
             mtp2_candidate_budget=budget,
         )
 
     # A due row with an admitted sink streams its hidden rows and keeps logits.
-    runner._prefill_sampled_row(_row(budget=3))
+    runner._prefill_sampled_chunk(_row(budget=3), (1, 2, 3), final_chunk=True)
     assert captured == [("batch", True, False, 1, (7,)), ("finish", 7)]
     assert finished == [((7,), True)]
     assert scalar_calls == []
@@ -7266,7 +7270,7 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
     captured.clear()
     finished.clear()
     admitted[0] = False
-    runner._prefill_sampled_row(_row(budget=3))
+    runner._prefill_sampled_chunk(_row(budget=3), (1, 2, 3), final_chunk=True)
     assert captured == [("finish", 7)]
     assert finished == []
     assert scalar_calls == [((1, 2, 3), True)]
@@ -7277,7 +7281,7 @@ def test_sampled_prefill_streams_prompt_hidden_rows_for_a_due_row(monkeypatch) -
     runner._begin_mtp2_prompt_streaming = lambda rows: pytest.fail(
         "a row with no candidate budget must not open a streaming sink"
     )
-    runner._prefill_sampled_row(_row(budget=0))
+    runner._prefill_sampled_chunk(_row(budget=0), (1, 2, 3), final_chunk=True)
     assert captured == [("finish", 7)]
     assert scalar_calls == [((1, 2, 3), True)]
 

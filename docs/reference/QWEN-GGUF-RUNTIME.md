@@ -256,9 +256,20 @@ gapped allocation follows the same choice and only changes how its pages are
 gathered. Prefill kernels read the query and gate while they write the gated output,
 so the scratch liveness plan must keep all three live together.
 
-A prefix-cache miss prefills the prompt tokens past its last 256-token boundary with
-the same packed call that a later hit uses for that suffix, so cache history does not
-change the logits. A one-token suffix is a decode step on both paths.
+Every request can reuse a cached prefix, whatever its sampling settings. A miss prefills
+in scheduler chunks that stop at the prompt's last 256-token boundary, and a hit makes
+the same calls from its boundary on. The logits are then the same bits, so a seed picks
+the same tokens whether or not the prefix was cached. A one-token suffix is a decode
+step on both paths. `test_live_gguf_sampled_prefix_reuse.py` checks this.
+
+It does not hold in two cases, for greedy and sampled requests alike. A prefix cached by
+a prompt shorter than the 512-token threshold above was prefilled by another executor
+than a longer prompt would use. And where the scheduler chunk is wider than 256 tokens,
+a hit can start inside a chunk that a miss runs whole. Both round differently and are
+within the production contract.
+
+A direct INT8 prompt reads a transient BF16 copy that lasts one call, so a sampled one
+is prefilled at its last scheduler chunk, in one call up to the boundary and one after.
 
 With MTP, a prefix is reusable only if the draft provider also has a checkpoint at that
 boundary. The prompt sink cuts its own walk at the boundary, so every prefill chunk width

@@ -2914,9 +2914,10 @@ def test_gguf_resident_sampled_prefill_uses_block_table_path_when_required(
     runner.generator = SimpleNamespace(tokenizer=_FakeTokenizer())
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._refresh_prefix_cache = lambda candidate: None
+    runner._prefix_cache = None
+    runner._prefix_phase_add = lambda *args: None
 
-    runner._prefill_sampled_row(row)
+    runner._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
 
     assert len(calls) == 1
     token_rows, sessions, kwargs = calls[0]
@@ -2926,6 +2927,7 @@ def test_gguf_resident_sampled_prefill_uses_block_table_path_when_required(
         "full_prompt_lengths": [2],
         "return_logits": True,
         "return_hidden_seeds": False,
+        "sample_output": True,
     }
     assert row.slot is not None
     assert row.slot.generated_ids == [1]

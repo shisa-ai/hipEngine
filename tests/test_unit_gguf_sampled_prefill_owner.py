@@ -62,9 +62,10 @@ def test_native_prefill_samples_from_logits_owner_and_commits_to_slot(
     runner._resident_batch_owner = owner if shared_owner else None
     runner._route_counts = Counter()
     runner._fallback_reasons = Counter()
-    runner._refresh_prefix_cache = lambda row: None
+    runner._prefix_cache = None
+    runner._prefix_phase_add = lambda *a: None
 
-    runner._prefill_sampled_row(row)
+    runner._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
 
     assert calls == [(owner, slot)]
     assert row.slot.generated_ids == [7]
@@ -95,15 +96,17 @@ def test_sampled_prefill_is_cut_to_the_row_cap(monkeypatch, native, cap, length,
 
         def prefill_batch_native(self, prompts, **kwargs):
             calls.append((prompts[0], kwargs))
+            self.position += len(prompts[0])
             return [SimpleNamespace(token_id=0, logits=None)]
 
     session = Session()
     row = SimpleNamespace(
         slot=None, request_id=1, prompt_ids=tuple(range(length)), native_sampler=native,
-        mtp2_candidate_budget=1, prefill_ms=0.0, prefill_chunk_count=0,
+        mtp2_candidate_budget=1, prefix_reused_tokens=0, incremental_prefill=None, prefill_ms=0.0, prefill_chunk_count=0,
         lease=SimpleNamespace(session=session))
     runner = gguf.Qwen35GGUFResidentModelRunner.__new__(gguf.Qwen35GGUFResidentModelRunner)
     runner._resident_batch_owner = None
+    runner._prefix_cache = None
     monkeypatch.setattr(runner, "_prepare_sampled_prefill", lambda row: (None, None), raising=False)
     monkeypatch.setattr(runner, "_packed_execution_owner", lambda s: s, raising=False)
     monkeypatch.setattr(
@@ -115,13 +118,14 @@ def test_sampled_prefill_is_cut_to_the_row_cap(monkeypatch, native, cap, length,
 
     monkeypatch.setattr(runner, "_finish_mtp2_prompt_streaming", finish, raising=False)
     with pytest.raises(Stop):
-        runner._prefill_sampled_row(row)
+        runner._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
 
     assert finished == [True]
     assert [len(tokens) for tokens, _ in calls] == widths
     assert tuple(token for tokens, _ in calls for token in tokens) == row.prompt_ids
     last = [False] * (len(widths) - 1) + [True]
-    assert [kw["finish_target_hidden_sinks"] for _, kw in calls] == last
+    # The adapter closes the sink, once the prompt is complete.
+    assert not any(kw["finish_target_hidden_sinks"] for _, kw in calls)
     assert [kw.get("sample_output", True) for _, kw in calls] == last
     assert [kw["return_logits"] for _, kw in calls] == [x and not native for x in last]
     starts = [kw["target_hidden_chunk_starts"][0] for _, kw in calls]

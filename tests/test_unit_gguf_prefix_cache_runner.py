@@ -1748,7 +1748,7 @@ def test_prefix_phase_counters_attribute_admission_refresh_and_capture() -> None
     runner.close()
 
 
-def test_prefix_reuse_falls_back_for_exact_prompt_and_sampled_boundary() -> None:
+def test_prefix_reuse_falls_back_for_the_exact_prompt_only() -> None:
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
     runner.configure_engine_loop(
@@ -1816,36 +1816,16 @@ def test_prefix_reuse_falls_back_for_exact_prompt_and_sampled_boundary() -> None
     assert single.prefix_fallback_reason is None
     runner.rollback_admission(SimpleNamespace(request_id=23))
 
+    # Sampling does not matter: a random draw reuses a greedy request's prefix.
     sampled_prompt = (*prefix, 999)
     sampled_request = _request(sampled_prompt, max_tokens=2, temperature=0.7)
     runner.register_batch((22,), sampled_request, prompt_rows=(sampled_prompt,))
     runner.reserve_admission(SimpleNamespace(request_id=22))
     sampled = runner._rows[22]
-    assert sampled.kv_allocation.reused_block_ids == ()
-    assert sampled.prefix_lookup is False
-    assert sampled.prefix_eligible is False
-    assert sampled.prefix_fallback_reason == "sampling_unsupported"
-    assert runner._prefix_request_telemetry(sampled) == {
-        "mode": "radix",
-        "block_size_tokens": 256,
-        "eligible": False,
-        "lookup": False,
-        "hit": False,
-        "source": None,
-        "matched_tokens": 0,
-        "reused_tokens": 0,
-        "avoided_prefill_tokens": 0,
-        "executed_prefill_tokens": 513,
-        "reused_pages": 0,
-        "reused_page_bytes": 0,
-        "state_clone_bytes": 0,
-        "snapshot_hit": False,
-        "admission_fallback": False,
-        "fallback_reason": "sampling_unsupported",
-        "cache_resident_entries": 1,
-        "cache_resident_pages": 0,
-        "cache_resident_bytes": 384,
-    }
+    assert sampled.native_sampled is True
+    assert sampled.kv_allocation.reused_block_ids == source.kv_allocation.block_ids[:2]
+    assert sampled.prefix_reused_tokens == 512
+    assert sampled.prefix_fallback_reason is None
     runner.rollback_admission(SimpleNamespace(request_id=22))
 
     runner.rollback_admission(SimpleNamespace(request_id=20))
@@ -2641,7 +2621,8 @@ def _cohort_pending(prompts: tuple[tuple[int, ...], ...]) -> tuple:
     )
 
 
-def test_shared_prefix_cohort_short_prefix_clones_current_state_into_private_peers() -> None:
+@pytest.mark.parametrize("temperature", (0.0, 0.7))
+def test_shared_prefix_cohort_short_prefix_clones_current_state_into_private_peers(temperature) -> None:
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=3)
     runner.configure_engine_loop(
@@ -2659,7 +2640,7 @@ def test_shared_prefix_cohort_short_prefix_clones_current_state_into_private_pee
     request = GenerationRequest(
         prompts=prompts,
         max_tokens=4,
-        temperature=0.0,
+        temperature=temperature,
         top_p=1.0,
         ignore_eos=True,
     )

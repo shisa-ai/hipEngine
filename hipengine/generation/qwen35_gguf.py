@@ -8274,7 +8274,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 or int(row.request.max_tokens) <= 0
                 or row.lease is not None
                 or row.kv_allocation is not None
-                or not self._prefix_reuse_supported(row)
             ):
                 selected.append(rid)
                 continue
@@ -8341,7 +8340,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 or int(other.request.max_tokens) <= 0
                 or other.lease is not None
                 or other.kv_allocation is not None
-                or not self._prefix_reuse_supported(other)
             ):
                 continue
             candidates.append(other)
@@ -8393,8 +8391,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row: _GGUFResidentLoopRow,
     ) -> _GGUFPrefixReuseSource | None:
         if getattr(self, "_prefix_cache", None) is None:
-            return None
-        if not self._prefix_reuse_supported(row):
             return None
         prompt = row.prompt_ids
         if len(prompt) <= MIN_COHORT_PREFIX_TOKENS:
@@ -8714,17 +8710,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row.kv_allocation = allocation
         self._sample_kv_hip_memory()
 
-    @staticmethod
-    def _prefix_reuse_supported(row: _GGUFResidentLoopRow) -> bool:
-        if row.native_greedy:
-            return True
-        plan = row.sampler_plan
-        return bool(
-            row.native_sampled
-            and plan is not None
-            and plan.mode is SamplingMode.PROCESSED_ARGMAX
-        )
-
     def _prefix_phase_add(self, name: str, start: float) -> None:
         """Accumulate one named prefix-cache phase for serving diagnostics.
 
@@ -8746,9 +8731,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         cache = getattr(self, "_prefix_cache", None)
         if cache is None:
             self._note_prefix_fallback(row, "cache_off")
-            return None
-        if not self._prefix_reuse_supported(row):
-            self._note_prefix_fallback(row, "sampling_unsupported")
             return None
         cohort_source = self._active_cohort_prefix_source(row)
         if cohort_source is not None:
@@ -9298,7 +9280,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 if callable(close):
                     close()
 
-        if not self._prefix_reuse_supported(row) or tokens in self._prefix_state_snapshots:
+        if tokens in self._prefix_state_snapshots:
             _close_snapshot()
             return
         lease = row.lease
@@ -9370,8 +9352,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             return None, 0
         if not _gguf_prefix_batched_suffix_chunk_eligible(chunk):
             return None, 0
-        if not self._prefix_reuse_supported(row):
-            return None, 0
         begin = getattr(session, "begin_prefix_state_snapshot_in_kernel", None)
         if not callable(begin):
             return None, 0
@@ -9398,9 +9378,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 raise RuntimeError(
                     "in-kernel prefix snapshot requires a live prefix cache and allocation"
                 )
-            if not self._prefix_reuse_supported(row):
-                snapshot.close()
-                return
             boundary = int(boundary)
             processed = self._processed_tokens(row)
             if len(processed) < boundary:
@@ -11031,37 +11008,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     elif final_chunk:
                         self._prefill_native_row(row)
                     raise_if_generation_deadline_expired(row.request)
-                elif (
-                    row.native_sampled
-                    and row.prefix_eligible
-                    and self._prefix_reuse_supported(row)
-                ):
+                elif row.native_sampled:
                     raise_if_generation_deadline_expired(row.request)
-                    if row.prefix_reused_tokens:
-                        if not model_chunk:
-                            if final_chunk:
-                                raise RuntimeError(
-                                    "GGUF prefix reuse requires an unmatched prompt suffix"
-                                )
-                        else:
-                            self._prefill_processed_argmax_chunk(
-                                row,
-                                model_chunk,
-                                final_chunk=final_chunk,
-                            )
+                    if model_chunk:
+                        self._prefill_sampled_chunk(row, model_chunk, final_chunk=final_chunk)
                     elif final_chunk:
-                        self._prefill_processed_argmax_chunk(
-                            row,
-                            row.prompt_ids,
-                            final_chunk=True,
-                        )
+                        raise RuntimeError("GGUF prefix reuse requires an unmatched prompt suffix")
                     raise_if_generation_deadline_expired(row.request)
                 elif final_chunk:
                     raise_if_generation_deadline_expired(row.request)
-                    if row.native_sampled:
-                        self._prefill_sampled_row(row)
-                    else:
-                        self._run_resident_fallback(row)
+                    self._run_resident_fallback(row)
                     raise_if_generation_deadline_expired(row.request)
                 self._execution_completed_prefill_request_ids.add(int(request_id))
 
@@ -12081,7 +12037,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row.samples.append(sample)
         row.full_vocab_logits_d2h = full_vocab_logits_d2h
         row.logits_d2h_bytes = logits_d2h_bytes
-        self._refresh_prefix_cache(row)
         row.slot = _GGUFARServingSlot(
             request_id=row.request_id,
             prompt_ids=list(row.prompt_ids),
@@ -12111,465 +12066,166 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         )
         self._observe_mtp2_prefill(row, result)
 
-    def _prefill_sampled_row(self, row: _GGUFResidentLoopRow) -> None:
-        if row.slot is not None:
-            return
-        lease = row.lease or self._acquire_lease()
-        row.lease = lease
-        sampling_request, sampling_state = self._prepare_sampled_prefill(row)
-        start = time.perf_counter()
-        native_compact_prefill = False
-        packed_owner = self._packed_execution_owner(lease.session)
-        # A sampled row needs the prompt's first-token logits for its host
-        # sampler, and a packed prefill refuses to return logits and host hidden
-        # rows together, so a row that owes a draft provider takes the streamed
-        # target-hidden sink the greedy path uses: the sink carries the rows and
-        # the call still returns logits. Without a sink the row keeps the shipped
-        # scalar prefill and decodes without a provider.
-        streaming_sinks = (
-            self._begin_mtp2_prompt_streaming((row,))
-            if row.mtp2_candidate_budget > 0
-            else (None,)
-        )
-        streaming = streaming_sinks[0] is not None
-        if (
-            getattr(self, "_resident_batch_owner", None) is None
-            and not _gguf_single_row_block_table_prefill_required(lease.session)
-            and not streaming
-        ):
-            result = lease.session.prefill(
-                row.prompt_ids,
-                return_logits=not row.native_sampler,
-            )
-        else:
-            prefill_batch = getattr(
-                packed_owner,
-                "prefill_batch_native",
-                None,
-            )
-            if not callable(prefill_batch):
-                raise RuntimeError(
-                    "sampled GGUF KV requires block-table-aware single-row prefill"
-                )
-            native_logits_kwargs = (
-                {"require_logits": True} if row.native_sampler else {}
-            )
-            def streaming_kwargs(at: int, last: bool) -> dict[str, Any]:
-                if not streaming:
-                    return {}
-                return {
-                    "target_hidden_chunk_sinks": streaming_sinks,
-                    "target_hidden_request_ids": (row.request_id,),
-                    "target_hidden_chunk_starts": (at,),
-                    "finish_target_hidden_sinks": last,
-                }
-
-            *leading, final_segment = _gguf_whole_prompt_segments(
-                lease.session, tuple(row.prompt_ids)
-            )
-            try:
-                at = 0
-                for segment in leading:
-                    prefill_batch(
-                        [segment],
-                        sessions=[lease.session],
-                        full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=False,
-                        return_hidden_seeds=False,
-                        sample_output=False,
-                        **streaming_kwargs(at, False),
-                    )
-                    at += len(segment)
-                results = prefill_batch(
-                    [final_segment],
-                    sessions=[lease.session],
-                    full_prompt_lengths=[len(row.prompt_ids)],
-                    return_logits=not row.native_sampler,
-                    return_hidden_seeds=False,
-                    **streaming_kwargs(at, True),
-                    **native_logits_kwargs,
-                )
-            except Exception:
-                self._finish_mtp2_prompt_streaming(
-                    (row,),
-                    streaming_sinks,
-                    success=False,
-                )
-                raise
-            self._finish_mtp2_prompt_streaming(
-                (row,),
-                streaming_sinks,
-                success=True,
-            )
-            result_list = [] if results is None else list(results)
-            if len(result_list) != 1:
-                raise RuntimeError(
-                    "shifted sampled GGUF prefill did not return exactly one result"
-                )
-            result = result_list[0]
-            native_compact_prefill = True
-        row.prefill_ms += _timing_ms_since(start)
-        row.prefill_chunk_count += 1
-        native_sample = None
-        if row.native_sampler:
-            if native_compact_prefill:
-                # Packed prefill leaves logits on its execution owner, while
-                # the selected token still belongs to the request's slot.
-                sample_native = getattr(
-                    packed_owner,
-                    "sample_native_from_packed_logits",
-                    None,
-                )
-                if not callable(sample_native):
-                    raise RuntimeError(
-                        "GGUF packed prefill has no native sampler integration"
-                    )
-                native_sample = sample_native(
-                    0,
-                    sampling_request,
-                    sampling_state,
-                    output_session=lease.session,
-                )
-            else:
-                sample_native = getattr(
-                    lease.session,
-                    "sample_native_from_last_logits",
-                    None,
-                )
-                if not callable(sample_native):
-                    raise RuntimeError(
-                        "GGUF session has no native sampler integration"
-                    )
-                native_sample = sample_native(sampling_request, sampling_state)
-        if native_sample is not None:
-            self._route_counts["native_sampler_row_launches"] += 1
-        self._finish_sampled_prefill(
-            row,
-            result,
-            native_compact_prefill=native_compact_prefill,
-            native_sample=native_sample,
-        )
-
-    def _prefill_processed_argmax_chunk(
+    def _prefill_sampled_chunk(
         self,
         row: _GGUFResidentLoopRow,
         chunk: tuple[int, ...],
         *,
         final_chunk: bool,
     ) -> None:
+        """Prefill one scheduler chunk of a sampled prompt.
+
+        The last chunk also picks the first token. A prompt is always cut at its
+        cached boundary and run in the scheduler's chunks, whether or not a prefix
+        was reused. A hit then repeats the calls a miss made from that boundary, so
+        the same seed picks the same tokens.
+        """
+
         if row.slot is not None:
-            raise RuntimeError("GGUF processed-argmax row was prefilled more than once")
-        if not chunk:
-            raise RuntimeError("GGUF processed-argmax prefill chunk must be non-empty")
-        sampling_request, _ = self._prepare_sampled_prefill(row)
-        plan = row.sampler_plan
-        if plan is None or plan.mode is not SamplingMode.PROCESSED_ARGMAX:
-            raise RuntimeError(
-                "GGUF prefix reuse only supports deterministic processed-argmax sampling"
-            )
+            raise RuntimeError("GGUF sampled row was prefilled more than once")
         lease = row.lease or self._acquire_lease()
         row.lease = lease
         session = lease.session
-        result = None
-        native_compact_prefill = False
-        final_prefix_boundary = (len(row.prompt_ids) // 256) * 256
-
-        # Processed argmax needs host logits, but its draft provider still
-        # needs every newly computed prompt hidden row. Stream both cache
-        # misses and restored suffixes through the packed prefill sink, just
-        # as the native route does, without dropping the request's processors.
+        packed_owner = self._packed_execution_owner(session)
+        prefill_batch = getattr(packed_owner, "prefill_batch_native", None)
+        needs_block_table = _gguf_single_row_block_table_prefill_required(session)
+        in_chunks = (
+            callable(prefill_batch)
+            and row.incremental_prefill is not False
+            # A direct-INT8 prompt reads a transient BF16 copy that lasts one call.
+            and getattr(session, "kv_attention_source", None) != "int8_direct"
+        )
+        if not row.prefix_reused_tokens and not in_chunks:
+            if not final_chunk:
+                return
+            chunk = row.prompt_ids
+        sampling_request, sampling_state = self._prepare_sampled_prefill(row)
+        start = time.perf_counter()
+        # A packed prefill cannot return logits and host hidden rows together, so a
+        # row that owes a draft provider streams its hidden rows into a sink. A row
+        # that is refused one still prefills here and decodes without drafts.
         sinks = (
             self._begin_mtp2_prompt_streaming((row,))
-            if row.mtp2_candidate_budget > 0 else (None,)
+            if row.mtp2_candidate_budget > 0
+            else (None,)
         )
-        if sinks[0] is not None:
-            prefill_batch = getattr(
-                self._packed_execution_owner(session), "prefill_batch_native", None
-            )
-            start = time.perf_counter()
-            session_abs_start = int(session.position)
-            chunk_start = session_abs_start - int(row.prefix_reused_tokens)
-            snapshot_target = None
-            # Always cut at the boundary, even when the kernel could capture it
-            # inside one wide chunk: a later hit prefills only the tail, and the
-            # same tail call here keeps a miss and a hit on the same logits.
-            segments = tuple(
-                piece
-                for part in _gguf_prefix_suffix_segments(
-                    session_abs_start, len(row.prompt_ids), chunk
+        streaming = sinks[0] is not None
+        position = int(getattr(session, "position", 0))
+        cut = self._prefix_prompt_boundary(row) - position
+        # One token takes a decode step, which has no hidden rows to stream.
+        cuts = 0 < cut < len(chunk) and (len(chunk) - cut > 1 or not streaming)
+        segments = tuple(
+            segment
+            for part in ((chunk[:cut], chunk[cut:]) if cuts else (chunk,))
+            for segment in _gguf_whole_prompt_segments(session, part)
+        )
+        result = None
+        packed = False
+        try:
+            for index, segment in enumerate(segments):
+                last = bool(final_chunk and index == len(segments) - 1)
+                host_logits = last and not row.native_sampler
+                scalar = (
+                    position == 0
+                    and (len(segment) == len(row.prompt_ids) or not callable(prefill_batch))
+                    and getattr(self, "_resident_batch_owner", None) is None
+                    and not needs_block_table
+                    and not streaming
                 )
-                for piece in _gguf_whole_prompt_segments(session, part)
-            )
-            try:
-                if not callable(prefill_batch):
-                    raise RuntimeError("MTP processed prefill requires packed hidden sinks")
-                for index, segment in enumerate(segments):
-                    want_output = bool(final_chunk and index == len(segments) - 1)
-                    snapshot_target, snapshot_boundary = (
-                        self._begin_in_kernel_prefix_snapshot(
-                            row, chunk_abs_start=int(session.position), chunk=segment
-                        )
-                    )
+                packed = not scalar and callable(prefill_batch) and (
+                    streaming or len(segment) > 1 or position == 0
+                )
+                if scalar:
+                    result = session.prefill(segment, return_logits=host_logits)
+                elif packed:
                     results = prefill_batch(
-                        [segment], sessions=[session],
-                        full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=want_output, return_hidden_seeds=False,
-                        sample_output=want_output,
-                        target_hidden_chunk_sinks=sinks,
-                        target_hidden_request_ids=(row.request_id,),
-                        target_hidden_chunk_starts=(chunk_start,),
-                        finish_target_hidden_sinks=False,
-                    )
-                    chunk_start += len(segment)
-                    if snapshot_target is not None:
-                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
-                        snapshot_target = None
-                        self._register_in_kernel_prefix_snapshot(
-                            row, boundary=snapshot_boundary, snapshot=snapshot
-                        )
-                    else:
-                        self._refresh_prefix_cache_at_prompt_boundary(row, lease)
-                    if want_output:
-                        result_list = [] if results is None else list(results)
-                        if len(result_list) != 1 or getattr(result_list[0], "logits", None) is None:
-                            raise RuntimeError("MTP processed prefill returned no logits")
-                        result = result_list[0]
-                if final_chunk:
-                    self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
-            except BaseException:
-                if snapshot_target is not None:
-                    abort = getattr(
-                        session, "abort_prefix_state_snapshot_in_kernel", None
-                    )
-                    if callable(abort):
-                        try:
-                            abort()
-                        except BaseException:
-                            pass
-                self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
-                raise
-            row.prefill_ms += _timing_ms_since(start)
-            row.prefill_chunk_count += len(segments)
-            self._route_counts["processed_argmax_mtp_streamed_prefill_chunks"] += len(segments)
-            if row.prefix_reused_tokens:
-                self._prefix_phase_add("suffix_prefill", start)
-            self._refresh_prefix_cache_at_prompt_boundary(row, lease)
-            if final_chunk:
-                self._finish_sampled_prefill(row, result, native_compact_prefill=True)
-            return
-
-        if row.prefix_reused_tokens:
-            # A reused prefix is never prefilled, so this row's prompt activation
-            # cannot produce the full-prompt hidden rows a provider needs. Run
-            # the same admission the miss path runs, for its recorded reason:
-            # it refuses a reused-prefix row (``prefix_reuse_k0``, or whichever
-            # gate fires first) and would otherwise leave the row with no
-            # published reason at all, so the served response reported the
-            # planner's ``no_provider`` beside a ``not_k0`` route claim and no
-            # reader could tell the row was refused at admission.
-            self._begin_mtp2_prompt_streaming((row,))
-            start = time.perf_counter()
-            prefill_batch = (
-                getattr(
-                    self._packed_execution_owner(session),
-                    "prefill_batch_native",
-                    None,
-                )
-                if _gguf_prefix_batched_suffix_chunk_eligible(chunk)
-                else None
-            )
-            if callable(prefill_batch):
-                session_abs_start = int(getattr(session, "position", 0))
-                snapshot_target, snapshot_boundary = self._begin_in_kernel_prefix_snapshot(
-                    row, chunk_abs_start=session_abs_start, chunk=chunk
-                )
-                segments = (
-                    (chunk,)
-                    if snapshot_target is not None
-                    else _gguf_prefix_suffix_segments(
-                        session_abs_start,
-                        len(row.prompt_ids),
-                        chunk,
-                    )
-                )
-                native_compact_prefill = True
-                try:
-                    for segment_index, segment in enumerate(segments):
-                        last_segment = segment_index == len(segments) - 1
-                        want_output = bool(final_chunk and last_segment)
-                        results = prefill_batch(
-                            [segment],
-                            sessions=[session],
-                            full_prompt_lengths=[len(row.prompt_ids)],
-                            return_logits=want_output,
-                            return_hidden_seeds=False,
-                            sample_output=want_output,
-                        )
-                        if not last_segment:
-                            # The segment ended exactly on the deepest prompt-
-                            # aligned boundary; capture it before continuing.
-                            self._refresh_prefix_cache(row)
-                        elif final_chunk:
-                            result_list = [] if results is None else list(results)
-                            if len(result_list) != 1 or result_list[0] is None:
-                                raise RuntimeError(
-                                    "GGUF batched reused-suffix prefill returned no result"
-                                )
-                            result = result_list[0]
-                    if snapshot_target is not None:
-                        snapshot = session.finish_prefix_state_snapshot_in_kernel()
-                        self._register_in_kernel_prefix_snapshot(
-                            row, boundary=snapshot_boundary, snapshot=snapshot
-                        )
-                except BaseException:
-                    if snapshot_target is not None:
-                        abort = getattr(
-                            session, "abort_prefix_state_snapshot_in_kernel", None
-                        )
-                        if callable(abort):
-                            try:
-                                abort()
-                            except BaseException:
-                                pass
-                    raise
-                self._route_counts["prefix_batched_suffix_prefill_chunks"] += 1
-                self._route_counts["prefix_batched_suffix_prefill_tokens"] += len(chunk)
-                self._route_counts["processed_argmax_prefix_batched_suffix_chunks"] += 1
-                self._route_counts["processed_argmax_prefix_batched_suffix_tokens"] += len(chunk)
-                row.prefill_ms += _timing_ms_since(start)
-                self._prefix_phase_add("suffix_prefill", start)
-                row.prefill_chunk_count += 1
-                self._refresh_prefix_cache_at_prompt_boundary(row, lease)
-            else:
-                for index, token_id in enumerate(chunk):
-                    result = session.step(
-                        int(token_id),
-                        return_logits=bool(final_chunk and index == len(chunk) - 1),
-                    )
-                    if int(session.position) == final_prefix_boundary:
-                        self._refresh_prefix_cache(row)
-                self._route_counts["prefix_c1_suffix_prefill_chunks"] += 1
-                self._route_counts["prefix_c1_suffix_prefill_tokens"] += len(chunk)
-                self._route_counts["processed_argmax_prefix_c1_suffix_chunks"] += 1
-                self._route_counts["processed_argmax_prefix_c1_suffix_tokens"] += len(chunk)
-                self._fallback_reasons["prefix_batched_suffix_unavailable"] += 1
-                row.prefill_ms += _timing_ms_since(start)
-                self._prefix_phase_add("suffix_prefill", start)
-                row.prefill_chunk_count += 1
-        else:
-            if not final_chunk or chunk != row.prompt_ids:
-                raise RuntimeError(
-                    "processed-argmax private radix prefill requires the complete prompt"
-                )
-            aligned_prompt = chunk[:final_prefix_boundary]
-            tail = chunk[final_prefix_boundary:]
-            if not aligned_prompt:
-                raise RuntimeError(
-                    "processed-argmax radix prefill requires an aligned prompt boundary"
-                )
-            operation_start = time.perf_counter()
-            if not _gguf_single_row_block_table_prefill_required(session):
-                result = session.prefill(
-                    aligned_prompt,
-                    return_logits=not tail,
-                )
-            else:
-                prefill_batch = getattr(session, "prefill_batch_native", None)
-                if not callable(prefill_batch):
-                    raise RuntimeError(
-                        "processed-argmax radix prefill requires block-table-aware prefill"
-                    )
-                segments = _gguf_whole_prompt_segments(session, aligned_prompt)
-                try:
-                    for index, segment in enumerate(segments):
-                        want_output = not tail and index == len(segments) - 1
-                        results = prefill_batch(
-                            [segment],
-                            sessions=[session],
-                            full_prompt_lengths=[len(row.prompt_ids)],
-                            return_logits=want_output,
-                            return_hidden_seeds=False,
-                            **({} if want_output else {"sample_output": False}),
-                        )
-                except NotImplementedError as exc:
-                    raise RuntimeError(
-                        "processed-argmax radix prefill does not support private prefill"
-                    ) from exc
-                result_list = [] if results is None else list(results)
-                if len(result_list) != 1:
-                    raise RuntimeError(
-                        "processed-argmax private prefill did not return exactly one result"
-                    )
-                result = result_list[0]
-                native_compact_prefill = True
-            if int(getattr(session, "position", -1)) != final_prefix_boundary:
-                raise RuntimeError(
-                    "processed-argmax private prefill advanced to the wrong boundary"
-                )
-            row.prefill_ms += _timing_ms_since(operation_start)
-            row.prefill_chunk_count += 1
-            self._route_counts[
-                "processed_argmax_private_aligned_prefill_rows"
-            ] += 1
-            self._refresh_prefix_cache(row)
-            if tail:
-                tail_start = time.perf_counter()
-                # A later hit on this prompt prefills the same tail as a packed
-                # suffix. Use that call here too, so a miss and a hit return the
-                # same logits; decode steps round differently and are slower.
-                prefill_tail = (
-                    getattr(
-                        self._packed_execution_owner(session),
-                        "prefill_batch_native",
-                        None,
-                    )
-                    if _gguf_prefix_batched_suffix_chunk_eligible(tail)
-                    else None
-                )
-                if callable(prefill_tail):
-                    results = prefill_tail(
-                        [tail],
+                        [segment],
                         sessions=[session],
                         full_prompt_lengths=[len(row.prompt_ids)],
-                        return_logits=True,
+                        return_logits=host_logits,
                         return_hidden_seeds=False,
-                        sample_output=True,
+                        sample_output=last,
+                        **({"require_logits": True} if last and row.native_sampler else {}),
+                        **(
+                            {
+                                "target_hidden_chunk_sinks": sinks,
+                                "target_hidden_request_ids": (row.request_id,),
+                                "target_hidden_chunk_starts": (
+                                    position - int(row.prefix_reused_tokens),
+                                ),
+                                # The adapter closes the sink after the last chunk.
+                                "finish_target_hidden_sinks": False,
+                            }
+                            if streaming
+                            else {}
+                        ),
                     )
                     result_list = [] if results is None else list(results)
-                    if len(result_list) != 1 or result_list[0] is None:
-                        raise RuntimeError(
-                            "processed-argmax packed tail prefill returned no result"
-                        )
-                    result = result_list[0]
-                    native_compact_prefill = True
-                    tail_route = "packed_tail"
+                    if last and (len(result_list) != 1 or result_list[0] is None):
+                        raise RuntimeError("GGUF sampled prefill returned no result")
+                    result = result_list[0] if result_list else None
+                elif position == 0:
+                    raise RuntimeError(
+                        "sampled GGUF KV requires block-table-aware single-row prefill"
+                    )
                 else:
-                    for index, token_id in enumerate(tail):
+                    for offset, token_id in enumerate(segment):
                         result = session.step(
                             int(token_id),
-                            return_logits=index == len(tail) - 1,
+                            return_logits=host_logits and offset == len(segment) - 1,
                         )
-                    native_compact_prefill = False
-                    tail_route = "c1_tail"
-                self._route_counts[
-                    f"processed_argmax_private_{tail_route}_chunks"
-                ] += 1
-                self._route_counts[
-                    f"processed_argmax_private_{tail_route}_tokens"
-                ] += len(tail)
-                row.prefill_ms += _timing_ms_since(tail_start)
-                row.prefill_chunk_count += 1
-
-        if final_chunk:
-            if result is None or getattr(result, "logits", None) is None:
-                raise RuntimeError(
-                    "processed-argmax final prefill did not return full-vocabulary logits"
-                )
-            self._finish_sampled_prefill(
-                row,
-                result,
-                native_compact_prefill=native_compact_prefill,
+                    self._route_counts["prefix_c1_suffix_prefill_tokens"] += len(segment)
+                position += len(segment)
+                self._refresh_prefix_cache_at_prompt_boundary(row, lease)
+        except BaseException as exc:
+            if streaming:
+                self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
+            if (
+                not isinstance(exc, NotImplementedError)
+                or row.prefix_reused_tokens
+                or not in_chunks
+            ):
+                raise
+            # The packed route refused a chunk of this shape. Start over and run the
+            # prompt in one piece, as a greedy row does.
+            row.mtp2_candidate_budget = 0
+            row.mtp2_prompt_fallback_reason = "incremental_streaming_unsupported_k0"
+            self._disable_incremental_prefill(row, final_chunk=final_chunk)
+            return
+        if final_chunk and streaming:
+            self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
+        row.prefill_ms += _timing_ms_since(start)
+        row.prefill_chunk_count += len(segments)
+        self._prefix_phase_add(
+            "suffix_prefill" if row.prefix_reused_tokens else "prefill_batched", start
+        )
+        if not final_chunk:
+            return
+        native_sample = None
+        if row.native_sampler:
+            # Packed prefill leaves its logits on the execution owner, while the
+            # selected token belongs to the request's slot.
+            sample_native = getattr(
+                packed_owner if packed else session,
+                "sample_native_from_packed_logits"
+                if packed
+                else "sample_native_from_last_logits",
+                None,
             )
+            if not callable(sample_native):
+                raise RuntimeError("GGUF session has no native sampler integration")
+            native_sample = (
+                sample_native(0, sampling_request, sampling_state, output_session=session)
+                if packed
+                else sample_native(sampling_request, sampling_state)
+            )
+            self._route_counts["native_sampler_row_launches"] += 1
+        self._finish_sampled_prefill(
+            row,
+            result,
+            native_compact_prefill=bool(packed),
+            native_sample=native_sample,
+        )
 
     def _prefill_native_chunk(
         self,
@@ -12961,7 +12617,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             row.lease.session.reset()
         row.prefill_chunk_count = 0
         row.prefill_ms = 0.0
-        if final_chunk:
+        if final_chunk and row.native_sampled:
+            self._prefill_sampled_chunk(row, row.prompt_ids, final_chunk=True)
+        elif final_chunk:
             self._prefill_native_row(row)
 
     def _finish_native_prefill(
