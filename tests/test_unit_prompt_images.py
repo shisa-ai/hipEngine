@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from hipengine.generation.prompt_images import ImageRows, PromptImage, place_images, prompt_images
+from hipengine.generation.prompt_images import ImageRows, PromptImage, RecentImages, place_images, prompt_images
 from hipengine.generation.registry import PreparedPromptInput
 
 
@@ -55,6 +55,27 @@ def test_rows_are_encoded_when_reached_and_dropped_when_passed() -> None:
     encoded.clear()
     rows = ImageRows(placed, encode, 2)
     assert cut(8, 8) and encoded == [2]
+
+
+def test_an_image_read_lately_is_not_encoded_again() -> None:
+    encoded = []
+
+    def encode(image):
+        encoded.append(int(image.pixels[0, 0, 0]))
+        return np.full((4, 2), encoded[-1], np.float32)
+
+    recent = RecentImages(max_bytes=2 * 4 * 2 * 4)  # Two images.
+
+    def read(shade):
+        encoded.clear()
+        _, placed = _place((5,), (_image(shade),))
+        ((_, rows), *_rest) = ImageRows(placed, encode, 2, recent).runs(0, 7)
+        assert rows[0, 0] == shade
+        return bool(encoded)
+
+    assert [read(shade) for shade in (1, 2, 1, 3, 1, 2)] == [True, True, False, True, False, True]
+    recent.clear()
+    assert read(1)
 
 
 @pytest.mark.parametrize("bad", [np.zeros((3, 2)), np.zeros((4, 3)), np.full((4, 2), np.nan)])

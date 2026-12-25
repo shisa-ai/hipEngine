@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
@@ -180,6 +181,7 @@ class NemochonkVisionRunner:
         pos_h = np.repeat(np.arange(gh, dtype=np.int32), gw)
         pos_w = np.tile(np.arange(gw, dtype=np.int32), gh)
 
+        runtime = get_hip_runtime()
         buffers: list[DeviceBuffer] = []
 
         def alloc(shape: tuple[int, ...], dtype: Any = np.float32, value: Any = None) -> int:
@@ -250,6 +252,7 @@ class NemochonkVisionRunner:
 
             scale = float(dim) ** -0.5
             for layer in range(int(cfg.num_hidden_layers)):
+                runtime.stream_synchronize(0)  # Keeps the queue short, so that a cancelled encode ends here.
                 if request is not None:
                     raise_if_generation_deadline_expired(request)
                 prefix = f"vision_encoder.transformer.layers.{layer}"
@@ -269,8 +272,6 @@ class NemochonkVisionRunner:
                 pixtral_vision_transpose(v, vh, n, heads, dim, 0)
                 assert self.blas is not None
                 for head in range(heads):
-                    if request is not None:
-                        raise_if_generation_deadline_expired(request)
                     k_head = kh + head * n * dim * 4
                     v_head = vh + head * n * dim * 4
                     for q_start in range(0, n, qblock):

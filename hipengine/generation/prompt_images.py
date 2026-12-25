@@ -3,11 +3,13 @@
 A prompt carries its images in ``PreparedPromptInput.media``. Placing them needs
 only their size, so a server can count tokens and refuse a prompt that is too
 long without touching the GPU. Rows are encoded when the prompt pass reaches an
-image: one that lies inside a reused prefix is never encoded again.
+image: one that lies inside a reused prefix is never encoded again, and
+``RecentImages`` keeps the rows of one that a stored prefix cuts.
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -104,13 +106,47 @@ def prompt_images(prompt: Any) -> PromptImages | None:
     return getattr(prompt, "media", None)
 
 
+class RecentImages:
+    """Embedding rows of the images read last, in host memory.
+
+    A stored prefix ends at a fixed step of the prompt, which often lies inside
+    the last image: an agent's screenshot is the end of its prompt. The next
+    turn needs the rest of that image's rows again.
+    """
+
+    def __init__(self, max_bytes: int = 512 << 20) -> None:
+        self._max_bytes = int(max_bytes)
+        self._rows: OrderedDict[tuple[int, tuple[int, int]], np.ndarray] = OrderedDict()
+
+    def get(self, image: PromptImage) -> np.ndarray | None:
+        key = image.tag, image.size
+        if key in self._rows:
+            self._rows.move_to_end(key)
+        return self._rows.get(key)
+
+    def put(self, image: PromptImage, rows: np.ndarray) -> None:
+        self._rows[image.tag, image.size] = rows
+        while sum(kept.nbytes for kept in self._rows.values()) > self._max_bytes:
+            self._rows.popitem(last=False)
+
+    def clear(self) -> None:
+        self._rows.clear()
+
+
 class ImageRows:
     """The embedding rows of a prompt's images, encoded as the prompt pass reaches them."""
 
-    def __init__(self, images: PromptImages, encode: Callable[[PromptImage], np.ndarray], width: int) -> None:
+    def __init__(
+        self,
+        images: PromptImages,
+        encode: Callable[[PromptImage], np.ndarray],
+        width: int,
+        recent: RecentImages | None = None,
+    ) -> None:
         self.images = images
         self._encode = encode
         self._width = int(width)
+        self._recent = RecentImages(0) if recent is None else recent
         self._ready: dict[int, np.ndarray] = {}
 
     @property
@@ -124,12 +160,15 @@ class ImageRows:
             if span.end <= first:
                 self._ready.pop(index, None)
             elif span.start < first + count and index not in self._ready:
-                rows = np.asarray(self._encode(span.image), dtype=np.float32)
-                expected = (len(span.rows), self._width)
-                if rows.shape != expected or not np.isfinite(rows).all():
-                    raise ValueError(
-                        f"the image encoder must return {expected} finite values, and returned {rows.shape}"
-                    )
+                rows = self._recent.get(span.image)
+                if rows is None:
+                    rows = np.asarray(self._encode(span.image), dtype=np.float32)
+                    expected = (len(span.rows), self._width)
+                    if rows.shape != expected or not np.isfinite(rows).all():
+                        raise ValueError(
+                            f"the image encoder must return {expected} finite values, and returned {rows.shape}"
+                        )
+                    self._recent.put(span.image, rows)
                 self._ready[index] = rows
 
     def runs(self, first: int, count: int) -> Iterator[tuple[int, np.ndarray]]:
@@ -147,4 +186,6 @@ class ImageRows:
         self._ready.clear()
 
 
-__all__ = ["ImageRows", "ImageSpan", "PromptImage", "PromptImages", "place_images", "prompt_images"]
+__all__ = [
+    "ImageRows", "ImageSpan", "PromptImage", "PromptImages", "RecentImages", "place_images", "prompt_images",
+]

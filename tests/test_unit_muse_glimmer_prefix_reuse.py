@@ -19,8 +19,9 @@ import pytest
 from hipengine.generation.engine_loop import _SubmitPollTextRunner
 from hipengine.generation.muse_glimmer_dflash import MuseGlimmerDFlashTextProvider
 from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator, prefix_cache_telemetry
-from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages
+from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage, PromptImages, RecentImages
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
+from hipengine.kernels.cpu_reference.muse_glimmer import MuseGlimmerConfig
 from hipengine.kvcache.prefix_store import PrefixStore
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
 from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
@@ -172,8 +173,13 @@ def _image_generator(encoded: list):
     gen = object.__new__(MuseGlimmerGGUFGenerator)
     gen._closed, gen._lock = False, threading.RLock()
     gen.context_length = gen.max_prompt_tokens = 128
-    gen.config = SimpleNamespace(hidden_size=4)
+    gen.config = MuseGlimmerConfig(
+        n_layers=1, n_embd=4, n_ff=8, n_heads=1, n_kv_heads=1, head_dim=4, vocab_size=32, rope_freq_base=1e4,
+        rms_eps=1e-5, post_norm_eps=1e-5, sliding_window=8, swa_pattern=(False,), logit_scale=1.0,
+        final_logit_softcapping=None,
+    )
     gen.tokenizer, gen._session, gen._vision_runner = Tokenizer(), s, Vision()
+    gen._recent_images = RecentImages()
     gen._vision_config = SimpleNamespace(patch_size=2, spatial_merge_size=2, max_image_tokens=16)
     gen._prefix_cache_mode, gen._prefixes, gen._speculative_provider = "radix", None, None
     gen.stop_ids = lambda request: frozenset()
@@ -187,7 +193,7 @@ def _image_request(prompt="", max_tokens=2) -> GenerationRequest:
 def test_generator_reads_images_at_their_markers_and_reuses_them_by_content() -> None:
     encoded: list[int] = []
     gen, seen = _image_generator(encoded)
-    red, blue = (np.full((8, 12, 3), shade, np.uint8) for shade in (1, 2))
+    red, blue, green = (np.full((8, 12, 3), shade, np.uint8) for shade in (1, 2, 3))
 
     def ask(prompt, *images):
         seen.clear()
@@ -204,7 +210,9 @@ def test_generator_reads_images_at_their_markers_and_reuses_them_by_content() ->
     # The same tokens over another image share only what comes before it.
     assert ask("abcd<|patch|>efghijkl and more", blue) == (29, 0) and encoded == [2]
     # A later turn adds an image: only that one is encoded.
-    assert ask("abcd<|patch|>efghijkl and more<|patch|>", blue, red) == (37, 24) and encoded == [1]
+    assert ask("abcd<|patch|>efghijkl and more<|patch|>", blue, green) == (37, 24) and encoded == [3]
+    # The prefix cache resumes inside that image, whose rows are still at hand.
+    assert ask("abcd<|patch|>efghijkl and more<|patch|>ok", blue, green) == (39, 32) and not encoded and seen
     # Without a marker the images come first.
     assert ask("hi", red)[0] == 8 + 3 and seen == [1, 2, 3, 4, 5, 6]
     with pytest.raises(ValueError, match="1 image placeholders for 2"):

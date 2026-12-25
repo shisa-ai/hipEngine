@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator, register_hy4_profiles
-from hipengine.generation.prompt_images import ImageRows, PromptImage, prompt_images
+from hipengine.generation.prompt_images import ImageRows, PromptImage, RecentImages, prompt_images
 from hipengine.generation.registry import PreparedPromptInput, register_text_generator
 from hipengine.loading.hy4_safetensors import build_hy4_checkpoint
 from hipengine.quant.gguf import GGMLQuantizationType as Q
@@ -74,7 +74,7 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
                               drafter=self.model.dfly)
 
     # Images: the chat template renders a placeholder for each typed part.
-    _vision = None
+    _vision = _recent_images = None
 
     @property
     def supports_vision(self):
@@ -126,8 +126,10 @@ class Hy4FlashGenerator(Hy4GGUFGenerator):
         if images is None or not self.supports_vision:
             return super()._media(prompt, check)
         c = self.model.vision.config
-        return Hy4Media(ImageRows(images, lambda image: self._encode_image(image, check), c.out_hidden),
-                        rope_positions(images, c), c.rope_section)
+        if self._recent_images is None:
+            self._recent_images = RecentImages()
+        rows = ImageRows(images, lambda image: self._encode_image(image, check), c.out_hidden, self._recent_images)
+        return Hy4Media(rows, rope_positions(images, c), c.rope_section)
 
     def reasoning_control_spec(self):
         from hipengine.chat.reasoning import ReasoningControlSpec

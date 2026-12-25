@@ -963,7 +963,12 @@ whole conversation again on each turn.
 - **Tokens:** an image takes prompt tokens according to its size.
   `usage.prompt_tokens`, `count_tokens` and `fit_context` include them.
 - **Reuse:** stored prompt prefixes match images by content, and an image inside a
-  reused prefix is not encoded again.
+  reused prefix is not encoded again. The rows of recent images, up to 512 MiB in
+  host memory, serve an image that the end of a stored prefix cuts.
+- **Time:** a new image is encoded once. On `gfx1151` a 1280x800 screenshot takes
+  0.3 s on Hy4.1 Flash and about 10 s on Muse Glimmer and NemoChonk Nano, whose
+  encoders do not use matrix instructions yet; a 2000x2000 one takes 2.3 s and
+  35 to 40 s.
 - **Drafting:** a request that names a draft provider or sets
   `speculative_mtp: true` is refused with an image. Without that, an image prompt
   uses ordinary decoding; Hy4.1 keeps its built-in drafter.

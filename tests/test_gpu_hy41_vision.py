@@ -127,12 +127,13 @@ def test_server_reads_an_image_added_by_a_later_turn(model):
 
     from hipengine.server import ServerConfig, create_app
 
-    def shown(text, seed):
+    def shown(text, *shape):
         return {"role": "user", "content": [{"type": "text", "text": text},
-                                            {"type": "image_url", "image_url": {"url": png(picture(seed, 320, 480))}}]}
+                                            {"type": "image_url", "image_url": {"url": png(picture(*shape))}}]}
 
-    first = [shown("what is ", 0)]
-    later = [*first, {"role": "assistant", "content": "showing"}, shown("compare with ", 1)]
+    # 520 rows, so that the first stored chunk of 512 tokens ends inside the picture.
+    first = [shown("what is ", 0, 640, 800)]
+    later = [*first, {"role": "assistant", "content": "showing"}, shown("compare with ", 1, 320, 480)]
 
     def ask(client, messages):
         body = {"model": "hy41", "messages": messages, "max_tokens": 6, "temperature": 0, "stream": True,
@@ -146,14 +147,14 @@ def test_server_reads_an_image_added_by_a_later_turn(model):
         return text, usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"]
 
     def serve():
-        return TestClient(create_app(ServerConfig(model=str(model), served_model_name="hy41", max_context_tokens=1024)))
+        return TestClient(create_app(ServerConfig(model=str(model), served_model_name="hy41", max_context_tokens=2048)))
 
     with serve() as client:
         ask(client, first)
         text, length, reused = ask(client, later)
     with serve() as client:
         assert ask(client, later) == (text, length, 0)
-    assert reused > 0
+    assert reused == 512
 
 
 def test_server_separates_reasoning_the_prompt_opened(model, tmp_path):

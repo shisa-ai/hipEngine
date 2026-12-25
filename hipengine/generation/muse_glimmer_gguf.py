@@ -31,7 +31,7 @@ from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.muse_glimmer_multimodal import (
     expand_muse_glimmer_images, muse_glimmer_image_text, muse_glimmer_media_images,
 )
-from hipengine.generation.prompt_images import ImageRows, PromptImage, prompt_images
+from hipengine.generation.prompt_images import ImageRows, PromptImage, RecentImages, prompt_images
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -84,6 +84,7 @@ class MuseGlimmerGGUFGenerator:
     _loaded: MuseGlimmerLoadedWeights | None = field(default=None, init=False, repr=False)
     _session: MuseGlimmerResidentSession | None = field(default=None, init=False, repr=False)
     _vision_runner: Any = field(default=None, init=False, repr=False)
+    _recent_images: RecentImages = field(default_factory=RecentImages, init=False, repr=False)
     _vision_reader: Any = field(default=None, init=False, repr=False)
     _speculative_provider: Any = field(default=None, init=False, repr=False)
     _prefix_cache_mode: str = field(default_factory=lambda: resolve_prefix_cache_mode(None), init=False, repr=False)
@@ -530,7 +531,7 @@ class MuseGlimmerGGUFGenerator:
         images = prompt_images(request.prompts[row_index])
         with nullcontext() if images is None else session.image_input(ImageRows(
             images, lambda image: self._ensure_vision_runner().encode(image.pixels, request=request),
-            self.config.hidden_size,
+            self.config.n_embd, self._recent_images,
         )):
             reused = self.prefix_reuse_start(session, prompt_ids)
             row_logits = np.asarray(session.prefill(prompt_ids, start=reused), dtype=np.float32)

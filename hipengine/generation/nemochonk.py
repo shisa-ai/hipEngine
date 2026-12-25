@@ -20,7 +20,13 @@ from hipengine.generation.deadline import (
     generation_deadline_expired,
     raise_if_generation_deadline_expired,
 )
-from hipengine.generation.prompt_images import ImageRows, PromptImage, PromptImages, prompt_images
+from hipengine.generation.prompt_images import (
+    ImageRows,
+    PromptImage,
+    PromptImages,
+    RecentImages,
+    prompt_images,
+)
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -285,6 +291,7 @@ class NemochonkGenerator:
     _mtp_runner: NemochonkMTPDeviceRunner | None = field(default=None, init=False, repr=False)
     _resident_model_runner: Any | None = field(default=None, init=False, repr=False)
     _vision_runner: Any | None = field(default=None, init=False, repr=False)
+    _recent_images: RecentImages = field(default_factory=RecentImages, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _load_seconds: float | None = field(default=None, init=False, repr=False)
@@ -352,7 +359,7 @@ class NemochonkGenerator:
             vision = self._ensure_vision_runner()
             return vision.encode(preprocess_nemochonk_image(image.pixels, self.spec.vision), request=request())
 
-        return ImageRows(images, encode, self.spec.hidden_size)
+        return ImageRows(images, encode, self.spec.hidden_size, self._recent_images)
 
     @property
     def vision_max_pixels(self) -> int:

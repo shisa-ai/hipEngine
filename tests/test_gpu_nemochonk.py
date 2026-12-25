@@ -5472,6 +5472,8 @@ def test_resident_rows_read_their_own_images_and_encode_each_once(tmp_path: Path
     adapter = SubmitPollTextGenerator(generator, capacity=3, config=EngineLoopConfig(
         max_active_requests=3, max_prefill_chunk_tokens=8, prefill_decode_policy="protect_ttft"))
     try:
+        adapter._runner.prepare()
+        adapter._runner._device_runner.max_tokens = 8  # Also the distance between stored positions.
         vision = generator._ensure_vision_runner()
         encode = vision.encode
         vision.encode = lambda patches, **options: (encoded.append(patches), encode(patches, **options))[1]
