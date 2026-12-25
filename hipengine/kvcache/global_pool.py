@@ -688,6 +688,16 @@ class GlobalKVPoolSet:
             previous = page_id
         return None
 
+    def run_without_cached_pages(self, count: int) -> bool:
+        """Whether a run of ``count`` pages exists if no page is kept for the cache."""
+
+        unused = {
+            page.page_id
+            for page in self._pages
+            if page.state in (KVPageState.FREE, KVPageState.CACHED_EVICTABLE)
+        }
+        return self._find_free_run(int(count), candidates=unused) is not None
+
     def _maybe_free(self, page: _Page) -> None:
         if page.state is KVPageState.FREE:
             self._free_page_ids.add(page.page_id)

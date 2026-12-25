@@ -325,6 +325,37 @@ def test_global_device_pool_pressure_can_reclaim_cached_pages_without_growth() -
     pool.close()
 
 
+@pytest.mark.parametrize("pages,busy,run,kept", [
+    (8, (), (0, 1, 2, 3), [4]),
+    (8, (2,), (3, 4, 5, 6), []),
+    (9, (3, 5), None, [6, 1, 4]),  # an empty cache would not help, so it is left alone
+])
+def test_a_request_that_needs_a_run_evicts_until_one_is_free(pages, busy, run, kept) -> None:
+    """The pages one eviction frees need not be next to other free pages."""
+
+    pool, _closed = _pool(pages=pages)
+    for page in range(pages):
+        assert pool.allocate(page, 1).block_ids == (page,)
+    cached = [6, 1, 4]  # oldest first
+    pool.retain_blocks(cached)
+    for page in set(range(pages)) - set(busy):
+        pool.release(page)
+
+    def evict(required: int) -> int:
+        if not cached:
+            return 0
+        pool.release_blocks((cached.pop(0),))
+        return 1
+
+    pool._on_pressure = evict
+    if run is None:
+        with pytest.raises(MemoryError, match="no contiguous run of 4"):
+            pool.allocate(20, 4, require_contiguous=True)
+    else:
+        assert pool.allocate(20, 4, require_contiguous=True).block_ids == run
+    assert cached == kept
+
+
 def test_global_device_pool_workspace_lease_is_pinned_accounted_and_close_guarded() -> None:
     pool, _closed = _pool(pages=6)
 

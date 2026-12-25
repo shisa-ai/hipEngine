@@ -62,7 +62,7 @@ class GlobalDeviceKVPool:
         idle_grace_seconds: float = 0.0,
         max_pages: int | None = None,
         growth_chunk_pages: int | None = None,
-        on_pressure: Callable[[int], None] | None = None,
+        on_pressure: Callable[[int], int | None] | None = None,
         physical_bytes_for_pages: Callable[[int], int] | None = None,
     ) -> None:
         if int(page_bytes) <= 0:
@@ -482,8 +482,9 @@ class GlobalDeviceKVPool:
         The long-context packed prefill path can only reach a context at or above
         the AOTriton slot threshold through a slot-local contiguous KV view, so a
         caller that will need one asks for a run here. Cached prefix pages are
-        reclaimable and can occupy the only free run, so a failed placement asks
-        for them once before reporting the failure.
+        reclaimable and can occupy the only free run. The pages one round of
+        eviction frees need not be adjacent, so a placement that needs a run asks
+        again until it fits. It asks only if an empty cache would leave a run.
         """
 
         rid = int(request_id)
@@ -495,7 +496,7 @@ class GlobalDeviceKVPool:
             if rid in self._request_allocations:
                 raise ValueError(f"request_id {rid} already has a device KV allocation")
             lease_id = self._lease_id(rid)
-            pressure_released = False
+            may_reclaim = callable(self._on_pressure)
             while True:
                 try:
                     lease = self.global_pool.allocate(
@@ -506,15 +507,18 @@ class GlobalDeviceKVPool:
                     )
                     break
                 except DeviceKVContiguityError:
-                    if pressure_released or not callable(self._on_pressure):
+                    # Enough pages, no run: give up the oldest prefix, look again.
+                    if not (
+                        may_reclaim
+                        and self.global_pool.run_without_cached_pages(count)
+                        and self._on_pressure(1)
+                    ):
                         raise
-                    pressure_released = True
-                    self._on_pressure(count)
                 except MemoryError:
-                    if not pressure_released and callable(self._on_pressure):
-                        pressure_released = True
-                        free = self.global_pool.free_pages
-                        self._on_pressure(count - free if free < count else count)
+                    if may_reclaim:
+                        may_reclaim = bool(
+                            self._on_pressure(count - self.global_pool.free_pages)
+                        )
                         continue
                     # Growth keeps one stable base, so only the aggregate
                     # free-page deficit needs new storage.
