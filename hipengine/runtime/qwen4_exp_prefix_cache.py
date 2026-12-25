@@ -35,7 +35,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from hipengine.core.hip import HipMemcpyKind
+from hipengine.core.hip import HipMemcpyKind, is_device_fault
 from hipengine.core.memory import DeviceBuffer, free, malloc
 from hipengine.kvcache.host_parking import (
     DEFAULT_SLAB_BYTES,
@@ -1016,11 +1016,13 @@ class Qwen4ExpPrefixCache:
                         HipMemcpyKind.DEVICE_TO_DEVICE,
                     )
                 offset += buffer.nbytes
-        except Exception:
+        except Exception as error:
             if segment is not None:
                 segment.close()
             if recurrent is not None:
                 _free_device(recurrent, self.runtime)
+            if is_device_fault(error):
+                raise
             self._skip("device_alloc_failed")
             return chain, None, "device_alloc_failed"
         lineage = chain.lineage or self._new_lineage()
@@ -1156,11 +1158,13 @@ class Qwen4ExpPrefixCache:
                     snapshot.recurrent.nbytes,
                     offset=offset,
                 )
-        except Exception:
+        except Exception as error:
             try:
                 arena.free(extent)
             except Exception:
                 pass
+            if is_device_fault(error):
+                raise
             self.counters["host_park_failures"] += 1
             return False
         parked = ParkedPrefixSnapshot(

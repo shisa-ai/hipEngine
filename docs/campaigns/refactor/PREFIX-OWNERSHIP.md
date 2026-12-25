@@ -132,7 +132,7 @@ Read from the code on 26 December 2026.
 | What happens when memory runs out? | Qwen's pool asks for pages. NemoChonk drops entries for pages. Hy4 drops everything when a session does not fit. Muse Glimmer and Qwen 4 are not asked | P3 |
 | The same prompt again | Qwen 4 and DMS answer from stored logits. The others compute the last tokens again | P3 |
 | Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
-| A failed restore | Qwen 4 turns every error into a cold prompt, also a device fault. The others raise it | A fix of its own |
+| A failed restore | Every family raises a device fault. Qwen 4 did not until this inventory found it: it went on with a cold prompt, or without the checkpoint. After other errors it still does, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
 
 ## A cached prompt can round differently
@@ -146,6 +146,8 @@ That costs no quality. NemoChonk stops at 512-token positions to save, so a cach
 | KL divergence to exact arithmetic, checkpoint and original steps | 1.96e-3 and 2.00e-3 | Not run |
 
 The limit for the loss is +0.005. So the restore is correct, and the checkpoint steps are not worse than the original ones. They stay, and on this evidence the coordinator needs no list of allowed step sizes. NemoChonk Flash 422B was not measured. `scripts/nemochonk_quality_gate.py` still reads prompts in fixed 512-token steps, which is neither schedule of the server.
+
+**Open for Qwen 4.** On Qwen4-35B-A3B, four agents with two turns each, 2 of 9 texts differ with the cache on. The same two differ before and after this campaign's changes, and two servers without the cache agree on all nine. The second turn takes 7.2 s with the cache and 12.7 s without. Whether the steps after a restore round differently, or the restored state differs, has not been measured. The three-way comparison above is the way to find out, and it has to come before Qwen 4 moves to the coordinator.
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 

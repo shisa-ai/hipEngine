@@ -118,6 +118,19 @@ def is_out_of_memory(error: BaseException) -> bool:
     return False
 
 
+def is_device_fault(error: BaseException | None) -> bool:
+    """Whether HIP reported anything but a lack of memory.
+
+    What the device holds is uncertain then, so work must not go on without the step that failed.
+    """
+
+    while error is not None:
+        if isinstance(error, HipError):
+            return not is_out_of_memory(error)
+        error = error.__cause__
+    return False
+
+
 @dataclass
 class HipRuntime:
     """Loaded HIP runtime library with typed entry points."""

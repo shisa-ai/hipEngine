@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.core.hip import is_device_fault
 from hipengine.kvcache import resolve_prefix_cache_mode
 from hipengine.generation.prefix_cohort import MIN_COHORT_PREFIX_TOKENS
 from hipengine.runtime.qwen4_exp_prefix_cache import (
@@ -127,6 +128,8 @@ class Qwen4ExpServingPrefix:
                     row.prefix_reason = self._prefix_unsupported
                     self._reset_after_failed_restore(row, snapshot.depth)
                 except Exception as error:  # a failed copy leaves partial state
+                    if is_device_fault(error):
+                        raise
                     row.prefix_reason = f"restore_failed: {type(error).__name__}"
                     self._reset_after_failed_restore(row, snapshot.depth)
                 else:
