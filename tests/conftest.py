@@ -92,16 +92,17 @@ def pytest_collection_finish(session: pytest.Session) -> None:  # pragma: no cov
     # keys after the teardown restore sees an incomplete registry.
     import_gfx1100_kernel_modules()
     # That helper imports the modules gfx1151 aliases, not every module that
-    # registers on import. A runtime that imports the rest lazily (Gemma 4's
-    # selected-expert prefill owners, for example) registers them during its
-    # first test; the teardown restore then drops them for every later test.
+    # registers on import. Model and drafting code registers kernels too, for
+    # example the recorded target graphs, and a server imports it while it
+    # starts. Without them in the baseline, the first server in a process works
+    # as in production, and every later one silently runs without those kernels.
     import pkgutil
     from importlib import import_module
 
-    from hipengine.kernels import hip_gfx1100
-
-    for module in pkgutil.walk_packages(hip_gfx1100.__path__, f"{hip_gfx1100.__name__}."):
-        import_module(module.name)
+    for package in ("kernels", "generation", "speculative", "runtime"):
+        root = import_module(f"hipengine.{package}")
+        for module in pkgutil.walk_packages(root.__path__, f"{root.__name__}."):
+            import_module(module.name)
 
     # gfx1151 aliases the gfx1100 key space at its own import time. A test
     # module that imports the backend before these source modules (the
