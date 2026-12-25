@@ -1194,6 +1194,55 @@ def test_moe_explicit_prompt_beyond_the_ceiling_raises_by_name(monkeypatch) -> N
         assert len(harness.draft.write_calls) == writes_before
 
 
+def _stream_prompt(harness, request_id: int, prompt_len: int, *, chunks, close: bool):
+    """Stream a prompt's rows as a prefill does, closing the sink only when asked."""
+
+    row = harness.add_row(request_id, prompt_len)
+    (sink,) = harness.adapter.begin_prompt_streaming((request_id,))
+    closed = []
+
+    def finish(*, request_id, total_rows, stream):
+        assert sink.prompt_prime_ledger.complete
+        closed.append((request_id, total_rows))
+        sink.finished = True
+
+    sink.finish = finish
+    for start, rows in chunks:
+        sink.prompt_prime_ledger.publish(chunk_start=start, rows=rows)
+    if close:
+        finish(request_id=request_id, total_rows=prompt_len, stream=0)
+    harness.adapter.finish_prompt_streaming((request_id,), success=True)
+    harness.adapter.observe_prefill_result(
+        request_id, row.prompt_ids, SimpleNamespace(token_id=1)
+    )
+    return row, closed
+
+
+@pytest.mark.parametrize("close", [True, False], ids=["prefill closes", "adapter closes"])
+def test_moe_primes_once_whoever_closes_the_prompt(monkeypatch, close) -> None:
+    """A sampled prefill leaves the close to the adapter; a greedy one does it itself."""
+
+    harness = _PrefillHarness(monkeypatch, backend="hip_gfx1100", session_rows=2048)
+    row, closed = _stream_prompt(harness, 7, 37, chunks=((0, 20), (20, 17)), close=close)
+
+    assert closed == [(7, 37)]
+    assert harness.adapter._states[7].cache_len == 37
+    assert row.mtp2_prompt_fallback_reason is None
+
+
+def test_moe_prompt_with_missing_rows_decodes_plainly(monkeypatch) -> None:
+    """It used to fail the request, and three of those turn drafting off for the server."""
+
+    harness = _PrefillHarness(monkeypatch, backend="hip_gfx1100", session_rows=2048)
+    row, closed = _stream_prompt(harness, 7, 37, chunks=((0, 20), (30, 7)), close=False)
+
+    assert closed == []
+    assert 7 not in harness.adapter._states and harness.adapter._disabled_requests == {7}
+    assert harness.adapter._prompt_sinks == {}
+    assert row.mtp2_prompt_fallback_reason == "prompt_stream_incomplete_k0"
+    assert harness.draft.write_calls == []
+
+
 def test_moe_automatic_prompt_beyond_the_ceiling_records_its_reason(
     monkeypatch,
 ) -> None:

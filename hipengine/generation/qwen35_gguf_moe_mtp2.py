@@ -352,17 +352,26 @@ class Qwen35GGUFMoEMTP2Adapter:
         success: bool,
         stream: int = 0,
     ) -> None:
-        del stream
+        """Close every complete prompt; a request that is missing rows decodes plainly.
+
+        Not every prefill closes its sink: only the caller knows which chunk was the
+        prompt's last.
+        """
+
         for request_id in tuple(int(value) for value in request_ids):
             sink = self._prompt_sinks.get(request_id)
             if sink is None:
                 continue
+            if success and not sink.finished and sink.prompt_prime_ledger.complete:
+                sink.finish(
+                    request_id=request_id, total_rows=sink.total_rows, stream=int(stream)
+                )
             if success and sink.finished:
                 continue
             self._prompt_sinks.pop(request_id, None)
             self._detach_sink(sink)
             if success:
-                raise RuntimeError("MoE target-hidden sink did not finish")
+                self._disable_request(request_id, "prompt_stream_incomplete_k0")
 
     def observe_prefill_result(
         self,
