@@ -1616,6 +1616,8 @@ class Qwen35GGUFTransactionalVerifier:
                                 request_id=int(batch.request_ids[0]),
                                 device_accept_commit=True,
                                 remaining_decode=int(budgets[0]),
+                                sampled_accept=sampled_accept is not None,
+                                sampled_accept_state=sampled_accept,
                                 **native_kwargs,
                             )
                         else:

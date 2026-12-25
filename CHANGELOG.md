@@ -8,6 +8,10 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 
 ## Unreleased
 
+- **Fixed: drafted requests ignored their sampling settings.** On a server with more
+  than one request slot, a sampled request that ran alone and drafted got the most
+  likely tokens after its first one. Temperature, top-p and seed had no effect. This
+  concerned Qwen 3.8 27B and Qwen 3.6 35B-A3B GGUF, also in v0.12.0.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the
