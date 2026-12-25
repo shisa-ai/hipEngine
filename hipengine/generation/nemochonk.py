@@ -2031,6 +2031,8 @@ class NemochonkGenerator:
             blockers.append("forced sequence completion")
         if speculative and (request.logprobs or request.top_logprobs):
             blockers.append("logprobs with speculative MTP")
+        if speculative and any(prompt_images(prompt) is not None for prompt in request.prompts):
+            blockers.append("images with speculative MTP")
         if request.resident_session_key is not None and len(request.prompts) > 1:
             blockers.append("resident session with multiple prompts")
         if (
@@ -2338,8 +2340,6 @@ class NemochonkResidentModelRunner:
             row.images = self.generator._image_rows(
                 request.prompts[row_index], lambda row=row: row.lifetime or row.request
             )
-            if row.images is not None and speculative_request:
-                raise NotImplementedError("NemoChonk MTP does not draft prompts with images")
             self._rows[request_id] = row
 
     def speculative_desired_candidate_count(self, request: GenerationRequest) -> int:
