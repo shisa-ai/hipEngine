@@ -38,7 +38,7 @@ from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.convert import f32_to_bf16
 from hipengine.kernels.hip_gfx1100.runtime import unpack_verify_chain_dynamic_metadata_i64
 from hipengine.kernels.backends import backend_package_capability
-from hipengine.runtime.qwen35_gguf_state import LinearRowCopies
+from hipengine.runtime.qwen35_gguf_state import LinearRowCopies, TargetHiddenRow
 from hipengine.kernels.hip_gfx1100.speculative import (
     ACCEPT_PACKED_PAYLOAD_FIELDS,
     build_dflash_accept,
@@ -1685,8 +1685,8 @@ class Qwen35GGUFNativeB2TargetGraph:
             )
             if self.selected_pre_output_norm_hidden_bf16 is None:
                 raise RuntimeError("N2 native selected trunk-hidden buffer is missing")
-            self.session._last_target_hidden_ptr = int(
-                self.selected_pre_output_norm_hidden_bf16.ptr
+            self.session._target_hidden_row = TargetHiddenRow(
+                int(self.selected_pre_output_norm_hidden_bf16.ptr)
             )
             end = start + visible_length
             result = replace(result, visible_output_count=visible_length)

@@ -24,6 +24,7 @@ import pytest
 
 from hipengine.core.memory import DeviceBuffer
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 
 _VERIFY_BLOCK_FIELDS = (
     "_verify_hidden_seed_buf",
@@ -798,7 +799,7 @@ def test_each_resident_slot_keeps_its_own_last_hidden_row() -> None:
     owner.scratch = scratch_owner.for_slot(0)
     owner._hidden_a = DeviceBuffer(0x1000, 3 * row_nbytes)
     owner._hidden_b = DeviceBuffer(0x2000, 3 * row_nbytes)
-    owner._last_target_hidden_ptr = 0x1000
+    owner._target_hidden_row = TargetHiddenRow(0x1000)
 
     first, second = owner.resident_slot_view(1), owner.resident_slot_view(2)
 

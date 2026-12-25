@@ -119,6 +119,7 @@ from hipengine.speculative.provider import (
     validate_staged_target_adapter,
 )
 from hipengine.speculative.serving import SpeculativeMTPStaticEligibility
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.runtime.workspace import RuntimeWorkspace
 from hipengine.core.specdec2_scope import (
     physical_target_arithmetic_session,
@@ -1956,8 +1957,8 @@ class Qwen35GGUFMTP2Adapter:
             for request_id, state in pending_states.items():
                 row = self.owner._row(request_id)
                 target = row.lease.session
-                target._last_target_hidden_ptr = int(state.root_hidden_buffer.ptr)
-                target._last_target_hidden_normalized = True
+                target._target_hidden_row = TargetHiddenRow(
+                    int(state.root_hidden_buffer.ptr), normalized=True)
                 self._states[request_id] = state
                 row.mtp2_prompt_streaming = True
                 row.mtp2_prompt_prime_rows = int(getattr(
@@ -1977,7 +1978,7 @@ class Qwen35GGUFMTP2Adapter:
                     if int(getattr(target, "_last_target_hidden_ptr", 0)) == int(
                         buffer.ptr
                     ):
-                        target._last_target_hidden_ptr = 0
+                        target._target_hidden_row = TargetHiddenRow()
                 free(buffer, runtime=target.runtime)
             self._abort_prompt_streaming(ids, stream=int(stream))
             raise
@@ -6875,8 +6876,8 @@ class Qwen35GGUFMTP2Adapter:
                 targets,
             )
             for request_id, target in zip(request_ids, targets, strict=True):
-                target._last_target_hidden_ptr = int(root_buffers[request_id].ptr)
-                target._last_target_hidden_normalized = True
+                target._target_hidden_row = TargetHiddenRow(
+                    int(root_buffers[request_id].ptr), normalized=True)
                 self._states[request_id] = _MTP2RequestState(
                     request_id=request_id,
                     provider=provider,
@@ -6930,8 +6931,7 @@ class Qwen35GGUFMTP2Adapter:
             except BaseException as cleanup_error:
                 error.add_note(f"provider refill rollback failed: {cleanup_error!r}")
             raise
-        target._last_target_hidden_ptr = int(root_hidden.ptr)
-        target._last_target_hidden_normalized = True
+        target._target_hidden_row = TargetHiddenRow(int(root_hidden.ptr), normalized=True)
         group.request_ids.add(request_id)
         return _MTP2RequestState(
             request_id=request_id,
@@ -7104,8 +7104,8 @@ class Qwen35GGUFMTP2Adapter:
                 self._prompt_hidden_rows[rid],
                 target,
             )
-            target._last_target_hidden_ptr = int(root_hidden_buffer.ptr)
-            target._last_target_hidden_normalized = True
+            target._target_hidden_row = TargetHiddenRow(
+                int(root_hidden_buffer.ptr), normalized=True)
             verifier = Qwen35GGUFTransactionalVerifier(
                 target,
                 max_candidate_budget=self.max_singleton_drafts,
@@ -7394,7 +7394,7 @@ class Qwen35GGUFMTP2Adapter:
             if int(getattr(target, "_last_target_hidden_ptr", 0)) == int(
                 state.root_hidden_buffer.ptr
             ):
-                target._last_target_hidden_ptr = 0
+                target._target_hidden_row = TargetHiddenRow()
             free(state.root_hidden_buffer, runtime=target.runtime)
             released.add("hidden")
         if "provider" not in released:

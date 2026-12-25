@@ -39,6 +39,7 @@ from hipengine.kvcache import FixedPagedKVPolicy
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.runtime.qwen35_gguf_nextn import Qwen35GGUFNextNDraftProvider
 from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.runtime.workspace import RuntimeWorkspace
 from hipengine.speculative import (
     MtpBudgetCycleResult,
@@ -959,8 +960,9 @@ class _StateJournal:
         if self.initial_state_captured:
             if not self._copy_initial_state(restore=True, stream=stream):
                 self._restore_state_index(0, stream=stream)
-        self._restore_hidden(self.initial_hidden.ptr, stream=stream)
-        self.target._last_target_hidden_normalized = self.initial_hidden_normalized
+        self._restore_hidden(
+            self.initial_hidden.ptr, normalized=self.initial_hidden_normalized, stream=stream
+        )
 
     def restore_row(self, row: int, *, stream: int = 0) -> None:
         if self.initial_state_only:
@@ -1062,12 +1064,12 @@ class _StateJournal:
                 stream=stream,
             )
 
-    def _restore_hidden(self, src_ptr: int, *, stream: int) -> None:
+    def _restore_hidden(self, src_ptr: int, *, stream: int, normalized: bool = False) -> None:
         hidden = self.target._hidden_a
         if hidden is None:
             raise RuntimeError("GGUF target hidden storage is closed")
         self._copy_d2d(hidden.ptr, int(src_ptr), self.hidden_nbytes, stream=stream)
-        self.target._last_target_hidden_ptr = int(hidden.ptr)
+        self.target._target_hidden_row = TargetHiddenRow(int(hidden.ptr), normalized=normalized)
 
     def _copy_d2d(self, dst: int, src: int, nbytes: int, *, stream: int) -> None:
         runtime = self.target.runtime

@@ -44,6 +44,7 @@ from hipengine.kvcache.backend import ResourceClaimSet
 from hipengine.speculative.transaction import SpecCycleStage
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.runtime.qwen35_gguf_nextn import Qwen35GGUFNextNBatchDeviceProposal
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 
 
 def _owner(*, backend: str, capacity: int) -> SimpleNamespace:
@@ -370,7 +371,7 @@ def test_packed_c1_prompt_finish_and_commit_preparation(monkeypatch, capacity) -
     adapter.finish_prompt_streaming((7,), success=True)
     assert adapter._states[7].verifier is None
     assert adapter._states[7].root_hidden_buffer is buffer
-    assert target._last_target_hidden_ptr == buffer.ptr
+    assert target._target_hidden_row == TargetHiddenRow(buffer.ptr, normalized=True)
     assert closed == [7]
     assert adapter._active_prompt_claims is None
     adapter.observe_prefill_result(7, row.prompt_ids, SimpleNamespace(token_id=3))

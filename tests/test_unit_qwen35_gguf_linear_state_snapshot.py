@@ -14,6 +14,7 @@ from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 from hipengine.kernels.registry import KernelKey, register, resolve, unregister
 from hipengine.runtime import qwen35_gguf_mtp as mtp_module
 from hipengine.runtime.qwen35_gguf_mtp import _StateJournal
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 
 
 class _FakeRuntime:
@@ -239,8 +240,7 @@ def test_state_journal_initial_snapshot_and_rollback_use_one_pointer_table_launc
             mtp_module.HipMemcpyKind.DEVICE_TO_DEVICE,
             9,
         )
-        assert target._last_target_hidden_ptr == 0x6000
-        assert target._last_target_hidden_normalized is True
+        assert target._target_hidden_row == TargetHiddenRow(0x6000, normalized=True)
 
         # Per-row journal capture stays on the original exact memcpy path; only
         # the once-per-cycle rollback boundary is collapsed.

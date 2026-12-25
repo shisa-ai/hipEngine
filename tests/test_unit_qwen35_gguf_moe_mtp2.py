@@ -20,6 +20,7 @@ from hipengine.generation.qwen35_gguf_mtp2_registry import (
 )
 from hipengine.speculative.provider import SpeculativeRequestSemantics
 from hipengine.runtime.qwen35_gguf_runner import _gguf_verify_f32_residual_enabled
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 
 
 class _Runtime:
@@ -73,7 +74,7 @@ def test_moe_target_hidden_sink_preserves_rows_and_publishes_final_target() -> N
     assert runtime.copies[0][:3] == (0x1008, 0x5000, 16)
     assert [call[0] for call in norm_calls] == [0x1000, 0x1008, 0x1010]
     assert target._hidden_seed_fp32_populated is True
-    assert target._last_target_hidden_ptr == 0x1010
+    assert target._target_hidden_row == TargetHiddenRow(0x1010)
     assert sink.finished is True
 
 
@@ -141,7 +142,7 @@ def test_moe_close_detaches_slab_without_a_synthetic_request(
         adapter.close()
     adapter.close()
 
-    assert target._last_target_hidden_ptr == 0
+    assert target._target_hidden_row == TargetHiddenRow()
     assert set(retired) == ({7, 8} if fail_request_release else set())
     assert freed == [0x3000, 0x2000, 0x1000]
     assert adapter._target_hidden_slabs == {}

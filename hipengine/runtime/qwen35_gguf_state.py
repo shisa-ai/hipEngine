@@ -71,6 +71,18 @@ class CanonicalLinearState:
         return tuple(sizes)
 
 
+@dataclass(frozen=True)
+class TargetHiddenRow:
+    """The row the last target token came from, which the next draft starts from.
+
+    ``ptr`` is 0 when there is none. The row is the trunk's, before the output norm, unless
+    ``normalized``. Whoever publishes a row says both at once.
+    """
+
+    ptr: int = 0
+    normalized: bool = False
+
+
 @dataclass
 class CanonicalResidentState:
     """One logical cursor/KV binding over an owning root or borrowed slot."""
@@ -82,6 +94,7 @@ class CanonicalResidentState:
     kv_pool: object | None = None
     kv_allocation: object | None = None
     owns_scratch: bool = True
+    hidden_row: TargetHiddenRow = TargetHiddenRow()
 
     def linear(self) -> CanonicalLinearState:
         if self.scratch is None:

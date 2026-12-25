@@ -31,6 +31,7 @@ from hipengine.core.memory import DeviceBuffer
 from hipengine.runtime import dms_prefill_cache
 from hipengine.runtime import qwen35_gguf_runner as gguf_runner
 from hipengine.runtime.qwen35_gguf_runner import _ExternalDMSDevicePrefillCollector
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 
 from tests.test_unit_gguf_bulk_prefill_workspace_release import _fake_session
 
@@ -142,7 +143,7 @@ def _layer_outer_dms_session(
     )
     session.runtime = runtime
     session._hidden_a = DeviceBuffer(0x40000000, session.runner.hidden_size * 2)
-    session._last_target_hidden_ptr = 0
+    session._target_hidden_row = TargetHiddenRow()
     session._allocate_bulk_prefill_workspace(runtime)
     workspace_ptr = int(session._prefill_hidden_a.ptr)
 
@@ -150,7 +151,7 @@ def _layer_outer_dms_session(
         events.append("pass2" if "dms_pack_sink" in kwargs else "pass1")
         assert "dms_pack_sink" not in kwargs or kwargs["dms_pack_sink"] is session
         # The second pass publishes the final trunk row from the bulk plane.
-        session._last_target_hidden_ptr = (
+        session._target_hidden_row = TargetHiddenRow(
             workspace_ptr + (len(token_ids) - 1) * session.runner.hidden_size * 2
         )
         return SimpleNamespace(logits=np.zeros(4, dtype=np.float32))

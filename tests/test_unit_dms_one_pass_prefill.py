@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hipengine.runtime import dms_prefill_cache
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from tests.test_unit_dms_layer_outer_lifetime import (
     _layer_outer_dms_session,
     _record_ownership_calls,
@@ -60,7 +61,7 @@ def test_exact_budget_reserves_same_capacity_and_packs_in_one_trunk(monkeypatch,
         assert kw.get("target_hidden_chunk_sink") is sink
         assert kw.get("target_hidden_request_id") == 81
         session.pack_dms_prefill_layer(0, stream=0)
-        session._last_target_hidden_ptr = (
+        session._target_hidden_row = TargetHiddenRow(
             session._prefill_hidden_a.ptr + (tokens - 1) * session.runner.hidden_size * 2
         )
         return SimpleNamespace(logits=np.arange(4, dtype=np.float32))

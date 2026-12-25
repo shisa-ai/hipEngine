@@ -31,6 +31,7 @@ from hipengine.generation.speculative_failure import (
     record_failure_reason,
 )
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.speculative.frontier import (
     CandidateGraph,
     SpeculativeKVBinding,
@@ -135,8 +136,8 @@ class _MoeTargetHiddenSink:
             int(stream),
         )
         self.target._hidden_seed_fp32_populated = True
-        self.target._last_target_hidden_ptr = int(
-            self.buffer.ptr + (self.total_rows - 1) * row_bf16
+        self.target._target_hidden_row = TargetHiddenRow(
+            int(self.buffer.ptr + (self.total_rows - 1) * row_bf16)
         )
         self.finished = True
 
@@ -1319,7 +1320,7 @@ class Qwen35GGUFMoEMTP2Adapter:
     def _detach_hidden_buffer(target: Any, buffer: DeviceBuffer) -> None:
         current = int(getattr(target, "_last_target_hidden_ptr", 0))
         if int(buffer.ptr) <= current < int(buffer.ptr + buffer.nbytes):
-            target._last_target_hidden_ptr = 0
+            target._target_hidden_row = TargetHiddenRow()
 
     def _release_state(self, request_id: int) -> None:
         rid = int(request_id)
@@ -1332,7 +1333,7 @@ class Qwen35GGUFMoEMTP2Adapter:
             if int(getattr(target, "_last_target_hidden_ptr", 0)) == int(
                 state.target_hidden_ptr
             ):
-                target._last_target_hidden_ptr = 0
+                target._target_hidden_row = TargetHiddenRow()
         self.generator._release_mtp_draft_runner(
             state.draft_pool_key,
             state.draft,

@@ -35,6 +35,7 @@ from hipengine.generation.qwen35_gguf_mtp2 import (
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kernels.policy import QWEN35_DENSE_H5120_GEOMETRY, QWEN35_MOE_H2048_E256_GEOMETRY
 from hipengine.runtime import qwen35_gguf_runner as runner_mod
+from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.runtime.qwen35_gguf_nextn import (
     Qwen35GGUFNextNBatchDeviceProposal,
     Qwen35GGUFNextNDeviceProposal,
@@ -4994,7 +4995,7 @@ def test_refill_replay_failure_releases_only_provisional_provider_request(monkey
     group = mtp2_module._MTP2ProviderGroup(
         key=(7, 8), provider=provider, provider_pool_key="pool", request_ids={8},
     )
-    target = SimpleNamespace(_last_target_hidden_ptr=123)
+    target = SimpleNamespace(_target_hidden_row=TargetHiddenRow(123))
     row = SimpleNamespace(lease=SimpleNamespace(session=target), prompt_ids=(1, 2))
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
     adapter.owner = SimpleNamespace(_row=lambda rid: row)
@@ -5012,7 +5013,7 @@ def test_refill_replay_failure_releases_only_provisional_provider_request(monkey
     assert caught.value is failure
     assert reset == released == [7]
     assert group.request_ids == {8}
-    assert target._last_target_hidden_ptr == 123
+    assert target._target_hidden_row == TargetHiddenRow(123)
 
 
 def test_batch_replay_failure_drains_provider_requests_despite_release_error():
@@ -5505,8 +5506,8 @@ def test_mtp2_streaming_prompt_success_transfers_one_carried_row_per_request(
     assert adapter._states[7].root_hidden_buffer is carried[7]
     assert adapter._states[8].root_hidden_buffer is carried[8]
     assert adapter._states[7].provider_group_key == adapter._states[8].provider_group_key
-    assert targets[7]._last_target_hidden_ptr == carried[7].ptr
-    assert targets[8]._last_target_hidden_ptr == carried[8].ptr
+    for rid in (7, 8):
+        assert targets[rid]._target_hidden_row == TargetHiddenRow(carried[rid].ptr, normalized=True)
     assert rows[7].mtp2_prompt_streaming and rows[8].mtp2_prompt_streaming
     assert rows[7].mtp2_prompt_prime_rows == 2
     assert rows[8].mtp2_prompt_carried_bytes == 8

@@ -111,7 +111,8 @@ from hipengine.runtime.qwen35_gguf_workspace import (
     StandalonePackedBackingLease,
 )
 from hipengine.runtime.qwen35_gguf_state import (
-    LinearRowCopies, RecurrentStateCopy, ResidentStateStorage, StateMemory, resident_state_field,
+    LinearRowCopies, RecurrentStateCopy, ResidentStateStorage, StateMemory, TargetHiddenRow,
+    resident_state_field,
 )
 from hipengine.runtime.qwen35_gguf_graph_lifetime import (
     Qwen35GGUFGraphLifetime,
@@ -14113,8 +14114,7 @@ class Qwen35GGUFResidentSession:
     _logits_host: np.ndarray | None = field(default=None, init=False)
     _buffers: tuple[object, ...] = field(default=(), init=False)
     _canonical_position = resident_state_field("canonical", "position")
-    _target_hidden_ptr: int = field(default=0, init=False)
-    _last_target_hidden_normalized: bool = field(default=False, init=False)
+    _target_hidden_row = resident_state_field("canonical", "hidden_row")
     _reset_current_slot_only: bool = field(default=False, init=False)
     _hidden_seed_fp32_populated: bool = field(default=False, init=False)
     _last_pre_output_norm_hidden: np.ndarray | None = field(default=None, init=False)
@@ -15234,9 +15234,7 @@ class Qwen35GGUFResidentSession:
             HipMemcpyKind.DEVICE_TO_DEVICE,
             int(stream),
         )
-        normalized = self._last_target_hidden_normalized
-        self._last_target_hidden_ptr = int(hidden.ptr)
-        self._last_target_hidden_normalized = normalized
+        self._target_hidden_row = replace(self._target_hidden_row, ptr=int(hidden.ptr))
         return True
 
     def _finalize_external_dms_prefill(
@@ -15879,8 +15877,6 @@ class Qwen35GGUFResidentSession:
         # the next cycle, after other slots have run. Each slot needs its own row.
         view._hidden_a = self._slot_hidden_row(self._hidden_a, index)
         view._hidden_b = self._slot_hidden_row(self._hidden_b, index)
-        view._target_hidden_ptr = 0
-        view._last_target_hidden_normalized = False
         view._resident_batch_owner = self
         view._resident_slot_index = index
         views = self.__dict__.setdefault("_resident_slot_views", [])
@@ -18266,14 +18262,11 @@ class Qwen35GGUFResidentSession:
 
     @property
     def _last_target_hidden_ptr(self) -> int:
-        return self._target_hidden_ptr
+        return self._target_hidden_row.ptr
 
-    @_last_target_hidden_ptr.setter
-    def _last_target_hidden_ptr(self, value: int) -> None:
-        # Most producers publish the trunk row. A producer that publishes an
-        # output-normalized row sets the flag after the pointer.
-        self._target_hidden_ptr = int(value)
-        self._last_target_hidden_normalized = False
+    @property
+    def _last_target_hidden_normalized(self) -> bool:
+        return self._target_hidden_row.normalized
 
     @property
     def last_target_hidden(self) -> Tensor:
@@ -18394,7 +18387,7 @@ class Qwen35GGUFResidentSession:
         else:
             self._target_scratch_owner.zero_states(runtime, stream=stream)
         self._position = 0
-        self._last_target_hidden_ptr = 0
+        self._target_hidden_row = TargetHiddenRow()
         self._hidden_seed_fp32_populated = False
         self._last_pre_output_norm_hidden = None
         self._last_layer_output_hidden = {}
@@ -20900,7 +20893,7 @@ class Qwen35GGUFResidentSession:
                 )
             self._check_prefill_control(stream=stream)
             gpu_stage_recorder.mark("prefill_output_norm")
-            self._last_target_hidden_ptr = int(last_src_ptr)
+            self._target_hidden_row = TargetHiddenRow(int(last_src_ptr))
             self._position = rows
             self.scratch.position_host[0] = rows
             self.scratch.context_host[0] = rows + 1
@@ -26354,8 +26347,7 @@ class Qwen35GGUFResidentSession:
                 HipMemcpyKind.DEVICE_TO_DEVICE,
                 int(stream),
             )
-            session._last_target_hidden_ptr = int(destination.ptr)
-            session._last_target_hidden_normalized = True
+            session._target_hidden_row = TargetHiddenRow(int(destination.ptr), normalized=True)
         token_host = self._read_target_block_row_tokens(rows, stream=stream)
         logits_host = None
         if return_logits:
@@ -26865,7 +26857,7 @@ class Qwen35GGUFResidentSession:
                     self.runner.hidden_size,
                     runtime=self.runtime or get_hip_runtime(),
                 )
-        self._last_target_hidden_ptr = int(src.ptr)
+        self._target_hidden_row = TargetHiddenRow(int(src.ptr))
         if capture_pre_output_norm_hidden:
             self._last_pre_output_norm_hidden = _copy_bf16_rows_to_host_f32(
                 src.ptr,
@@ -28831,7 +28823,7 @@ class Qwen35GGUFResidentSession:
             library=self._dflash_commit_library,
             runtime=self.runtime or get_hip_runtime(),
         )
-        self._last_target_hidden_ptr = int(self._hidden_a.ptr)
+        self._target_hidden_row = TargetHiddenRow(int(self._hidden_a.ptr))
 
     def _commit_deferred_packed_verify_states_batch_device(
         self,
