@@ -12,11 +12,10 @@ from __future__ import annotations
 import itertools
 import os
 import threading
-from copy import copy
 import time
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import partial, wraps
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -13811,6 +13810,74 @@ def _resolve_target_verifier_production_q4_rowtile(
     return _env_flag(TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV, False)
 
 
+# What a slot view takes from its batch owner besides the constructor arguments. Every
+# other field starts from its default in each view, so a field belongs to the slot unless
+# it is named here.
+#
+# Decided when the owner is built, and the same for every slot.
+_SLOT_VIEW_SETTINGS = (
+    "runner",
+    "_runtime_state_library",
+    "_lm_head_library",
+    "_expert_pack8_library",
+    "_q6_pack8_library",
+    "_retained_decode_kernel",
+    "_expert_sidecar_reader",
+    "_expert_sidecar_model_map",
+    "_expert_sidecar_host_layers",
+    "_host_token_embedding_reader",
+    "_host_token_embedding_raw",
+    "_host_token_embedding_cache",
+    "host_token_embedding_enabled",
+    "host_token_embedding_reason",
+    "small_weight_arena_enabled",
+    "small_weight_arena_reason",
+    "small_weight_arena_max_allocation_bytes",
+    "decode_scratch_arena_enabled",
+    "decode_scratch_arena_reason",
+    "packed_decode_max_rows",
+    "fastpath_safety",
+    "prefill_chunk_tuning",
+    "kv_capacity_estimate",
+    "kv_storage_dtype",
+    "kv_storage_layout",
+    "int8_kv_value_bf16",
+    "int8_kv_no_mirror_qualified",
+    "int8_bf16_prefix_full_attention_layers",
+    "int8_bf16_full_attention_layer_indices",
+    "default_bulk_attention_mode",
+    "verifier_prefill_gdn_capture",
+    "_device_kv_layout",
+    "_int8_prefill_lifetime_plan",
+    "_bulk_prefill_full_prompt_capacity_rows",
+    "_bulk_prefill_hidden_planes",
+    "_lm_head_threads",
+    "_lm_head_stage1_blocks",
+    "_decode_graph_min_replay_steps_cache",
+    "_native_rows_ready",
+    "_prefill_flight_recorder",
+)
+# Temporary storage of one pass, which the owner allocates and frees. The scheduler runs one
+# pass at a time, so nothing a slot needs later may stay here.
+_SLOT_VIEW_SCRATCH = (
+    "_token_buf",
+    "_token_host",
+    "_logits_buf",
+    "_logits_host",
+    "_native_cu_seqlens_buf",
+    "_native_state_indices_buf",
+    "_native_token_ids_host",
+    "_lm_block_values",
+    "_lm_block_indices",
+    "_lm_out_index",
+    "_lm_out_value",
+    "_prefill_token_buf",
+    "_prefill_hidden_a",
+    "_prefill_hidden_b",
+    "_bulk_prefill_scratch",
+)
+
+
 @dataclass
 class Qwen35GGUFResidentSession:
     """Persistent GGUF Qwen3.5 session for public greedy generation.
@@ -14083,6 +14150,9 @@ class Qwen35GGUFResidentSession:
         repr=False,
     )
     _dflash_commit_library: object | None = field(default=None, init=False)
+    # Lazily-created per-layer MoE FFN graph cache (rows==1 resident decode),
+    # gated by HIPENGINE_GGUF_MOE_GRAPH. None until first graphed decode.
+    _moe_graph: MoeGraphCache | None = field(default=None, init=False, repr=False)
     _expert_pack8_library: object | None = field(default=None, init=False)
     _q6_pack8_library: object | None = field(default=None, init=False)
     _expert_sidecar_reader: GGUFReader | None = field(default=None, init=False)
@@ -14749,9 +14819,6 @@ class Qwen35GGUFResidentSession:
             self._lm_out_value,
         )
         self._allocate_bulk_prefill_workspace(runtime)
-        # Lazily-created per-layer MoE FFN graph cache (rows==1 resident decode),
-        # gated by HIPENGINE_GGUF_MOE_GRAPH. None until first graphed decode.
-        self._moe_graph: MoeGraphCache | None = None
         if self.dms_metadata_path is not None:
             self._initialize_external_dms_serving(runtime)
         self.reset()
@@ -15805,16 +15872,28 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError(f"target hidden buffer has no row for resident slot {slot}")
         return DeviceBuffer(int(buffer.ptr) + slot * row_nbytes, row_nbytes)
 
+    def _new_slot_view(self) -> "Qwen35GGUFResidentSession":
+        """A session with this one's settings and scratch, and nothing else of it."""
+
+        view = object.__new__(type(self))
+        taken = {*_SLOT_VIEW_SETTINGS, *_SLOT_VIEW_SCRATCH}
+        for spec in fields(self):
+            if spec.init:
+                taken.add(spec.name)
+            elif spec.default_factory is not MISSING:
+                view.__dict__[spec.name] = spec.default_factory()
+            else:
+                view.__dict__[spec.name] = spec.default
+        view.__dict__.update({k: v for k, v in self.__dict__.items() if k in taken})
+        return view
+
     def resident_slot_view(self, slot: int) -> "Qwen35GGUFResidentSession":
         """Create one lightweight logical session over a preallocated state slot.
 
         The view is borrowed: close() and context exit leave it live until the
-        batch owner closes and releases its slot-local buffers. Model weights, temporary
-        execution buffers, bulk-prefill scratch, and packed workspaces remain
-        owned by this batch session; only recurrent state, the last hidden row,
-        metadata, cursor, graph bookkeeping, and the eventual KV lease are
-        slot-local. Execution is scheduler-serialized, so sharing temporary
-        buffers is intentional.
+        batch owner closes and releases its slot-local buffers. It uses the
+        owner's packed workspace and what ``_SLOT_VIEW_SETTINGS`` and
+        ``_SLOT_VIEW_SCRATCH`` name; everything else is its own.
         Repeated calls for the same physical slot return the already-registered
         view so each slot has a single logical owner for capture checks and
         teardown. A call on a slot view resolves through its physical batch
@@ -15839,40 +15918,17 @@ class Qwen35GGUFResidentSession:
         for existing in self.__dict__.get("_resident_slot_views", ()):
             if getattr(existing, "_resident_slot_index", None) == index:
                 return existing
-        view = copy(self)
-        view._prefill_fullgemm_workspace = None
-        view.__dict__["_resident_state_storage"] = ResidentStateStorage()
-        view.__dict__["_graph_lifetime_state"] = Qwen35GGUFGraphLifetime()
+        view = self._new_slot_view()
         view._state_storage().canonical.owns_scratch = False
-        # A prefix arena pool belongs to one session, never to a shallow copy.
-        view.__dict__.pop("_gguf_prefix_snapshot_arena_pool", None)
         view.max_batch_size = 1
         view.scratch = owner.for_slot(index)
         view._target_scratch_owner = owner
         view._reset_current_slot_only = True
         view._target_layout = replace(self._target_layout, max_batch_size=1)
         view._owns_runner = False
-        view._buffers = ()
-        view._position = 0
-        view._device_kv_pool = None
-        view._device_kv_allocation = None
-        # The fresh lifetime holder above owns empty graph, pin and submission
-        # context registries; slot views never inherit the batch owner's.
-        view._int8_prefill_oracle_buffers = {}
-        view._gapped_slot_block_table_cache = None
-        view._gapped_head_major_cache = None
         # Share the batch owner's packed workspace bookkeeping: views never
         # own a packed allocation and every resize/dirty check is owner-wide.
         view.__dict__["_packed_ws_state"] = self._packed_workspace_state()
-        view.__dict__.pop("_resident_slot_views", None)
-        view._native_sampler_workspace = None
-        view._last_layer_output_hidden = {}
-        view.last_verify_stage_timings_ms = {}
-        view.last_packed_verify_stage_timings_ms = {}
-        view.last_prefill_gpu_stage_timings_ms = {}
-        view.last_decode_gpu_stage_timings_ms = {}
-        view.last_packed_prefill_plan = {}
-        view.last_packed_execution_manifest = {}
         # A step leaves its last hidden row here and the draft provider reads it on
         # the next cycle, after other slots have run. Each slot needs its own row.
         view._hidden_a = self._slot_hidden_row(self._hidden_a, index)
@@ -18761,6 +18817,15 @@ class Qwen35GGUFResidentSession:
         self._prefill_aotriton_output_ready_event = 0
         self._prefill_aotriton_input_ready_event = 0
         self._prefill_aotriton_stream = 0
+
+    def _close_prefill_aotriton_bridge(self, *, runtime: HipRuntime) -> None:
+        if (
+            int(getattr(self, "_prefill_aotriton_stream", 0))
+            or int(getattr(self, "_prefill_aotriton_input_ready_event", 0))
+            or int(getattr(self, "_prefill_aotriton_output_ready_event", 0))
+        ):
+            runtime.device_synchronize()
+            self._release_prefill_aotriton_bridge()
 
     def _prefill_aotriton_bridge_for_rows(
         self,
@@ -30433,6 +30498,10 @@ class Qwen35GGUFResidentSession:
         if native_sampler is not None:
             native_sampler.close()
             self._native_sampler_workspace = None
+        if self._moe_graph is not None:
+            self._moe_graph.close()
+            self._moe_graph = None
+        self._close_prefill_aotriton_bridge(runtime=runtime)
         self._release_gapped_prefill_buffers(runtime=runtime)
         self._close_verify_state_buffers(runtime=runtime)
         for buffer in reversed(self._buffers):
@@ -30687,13 +30756,7 @@ class Qwen35GGUFResidentSession:
             runtime.device_synchronize()
             recorder.close()
             self._prefill_flight_recorder = None
-        if (
-            int(getattr(self, "_prefill_aotriton_stream", 0))
-            or int(getattr(self, "_prefill_aotriton_input_ready_event", 0))
-            or int(getattr(self, "_prefill_aotriton_output_ready_event", 0))
-        ):
-            runtime.device_synchronize()
-            self._release_prefill_aotriton_bridge()
+        self._close_prefill_aotriton_bridge(runtime=runtime)
         self._release_int8_prefill_oracle_buffers()
         self._release_gapped_prefill_buffers(runtime=runtime)
         self._t16_f16_rocblas_prefill_library = None
