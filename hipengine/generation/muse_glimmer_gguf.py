@@ -37,7 +37,9 @@ from hipengine.generation.registry import (
 )
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
 from hipengine.kernels.backends import resolve_backend
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
+from hipengine.kvcache.prefix_store import (
+    PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy, stored_prefix_budget,
+)
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader
 from hipengine.loading.muse_glimmer_gguf import (
@@ -54,13 +56,8 @@ _MUSE_GLIMMER_RESIDENT_PATH = "muse_glimmer_gguf_resident_ar"
 #: artifact declares 131072 and the cache admits any positive bound up to it.
 _DEFAULT_CONTEXT = 8192
 #: Memory for the KV of conversations that are not in the session, about 53 KB per token.
-#: A quarter of what is free is the limit on smaller devices.
 _STORED_PREFIX_BYTES = 8 << 30
 _LOG = logging.getLogger(__name__)
-
-
-def stored_prefix_budget(runtime: Any, limit: int = _STORED_PREFIX_BYTES) -> int:
-    return min(limit, runtime.mem_get_info()[0] // 4)
 
 
 @dataclass
@@ -453,7 +450,7 @@ class MuseGlimmerGGUFGenerator:
             raise
         self._loaded = loaded
         self._session = session
-        self._prefixes = PrefixStore(session.runtime.free, stored_prefix_budget(session.runtime))
+        self._prefixes = PrefixStore(session.runtime.free, stored_prefix_budget(session.runtime, _STORED_PREFIX_BYTES))
         self._load_seconds = time.perf_counter() - started
         return session
 

@@ -639,10 +639,10 @@ class GlobalKVPoolSet:
         """Choose free pages without claiming them.
 
         Continuing a shared prefix in place keeps a shared admission one contiguous
-        run and keeps the request inside a single raw-cache window. The lowest-free
-        fallback preserves the previous placement policy. ``require_contiguous``
-        selects only from a single free run and reports a placement failure when the
-        pool has enough pages but no run of the requested size.
+        run and keeps the request inside a single raw-cache window. Otherwise a
+        single free run is taken when there is one, and the lowest free pages when
+        there is none. ``require_contiguous`` reports a placement failure instead,
+        when the pool has enough pages but no run of the requested size.
         """
 
         candidates = self._free_page_ids
@@ -657,15 +657,13 @@ class GlobalKVPoolSet:
             adjacent = tuple(range(int(after) + 1, int(after) + 1 + count))
             if all(page_id in candidates for page_id in adjacent):
                 return adjacent
-        if require_contiguous:
-            run = self._find_free_run(count, candidates=candidates)
-            if run is None:
-                raise DeviceKVContiguityError(
-                    f"global KV page pool has {len(candidates)} free pages "
-                    f"but no contiguous run of {count}"
-                )
-            return run
-        return tuple(sorted(candidates)[:count])
+        run = self._find_free_run(count, candidates=candidates)
+        if run is None and require_contiguous:
+            raise DeviceKVContiguityError(
+                f"global KV page pool has {len(candidates)} free pages "
+                f"but no contiguous run of {count}"
+            )
+        return tuple(sorted(candidates)[:count]) if run is None else run
 
     def _find_free_run(
         self,

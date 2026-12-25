@@ -24,14 +24,14 @@ from typing import Any, Iterator
 import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry, stored_prefix_budget
+from hipengine.generation.muse_glimmer_gguf import prefix_cache_telemetry
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
     GenerationRequest,
     GenerationStreamChunk,
 )
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy
+from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy, stored_prefix_budget
 from hipengine.speculative.adaptive_depth import AdaptiveDepthController
 from hipengine.speculative.prompt_lookup import MIN_MATCH, PromptLookup
 from hipengine.generation.speculative_controls import ControlSupport

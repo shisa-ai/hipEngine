@@ -745,8 +745,10 @@ def final_ownership_from_server(
             )
         ):
             raise AgenticBenchmarkError("ready prefix cache ownership is invalid")
+        # An idle server holds retained entries only. Without a count limit, bytes bound them.
+        entry_limit = prefix.get("retained_snapshot_limit", snapshot_limit)
         if (
-            snapshot_entries > snapshot_limit
+            (entry_limit is not None and snapshot_entries > int(entry_limit))
             or cache_entries != snapshot_entries
             or (cache_entries == 0) != (cache_pages == 0)
             or (cache_pages == 0) != (retained_kv_bytes == 0)

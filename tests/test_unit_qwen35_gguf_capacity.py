@@ -623,6 +623,7 @@ def _resident_runner_stub(generator, *, capacity: int = 4):
     runner._resident_batch_owner_pool_key = None
     runner._max_sequence_length = None
     runner._prefix_state_snapshots = {}
+    runner._prefix_retained_state_bytes_limit = 0
     return runner
 
 

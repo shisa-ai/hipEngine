@@ -4,7 +4,7 @@
 Run against two servers that serve the same model, the same capacity and the
 same KV storage, one with prefix reuse enabled and one with it off:
 
-    HIPENGINE_PREFIX_CACHE=radix .venv/bin/python -m hipengine.server \
+    HIPENGINE_PREFIX_CACHE=radix HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=4 .venv/bin/python -m hipengine.server \
         --model <gguf> --backend hip_gfx1151 --kv-storage int8_per_token_head \
         --max-active-requests 4 --port 8098
     HIPENGINE_PREFIX_CACHE=off .venv/bin/python -m hipengine.server \
@@ -16,10 +16,9 @@ same KV storage, one with prefix reuse enabled and one with it off:
         --no-reuse-base-url http://127.0.0.1:8099 \
         --json /tmp/int8-mtp-prefix-pressure.json
 
-Why the workload is shaped this way. The retained prefix working set is bounded
-by the engine capacity -- `_prefix_retained_limit` defaults to the request
-capacity, one durable boundary per active request -- and `_trim_prefix_snapshots`
-evicts oldest-first. So seeding `2 * capacity` distinct prompts deterministically
+Why the workload is shaped this way. `HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS`
+limits the first server to one durable boundary per request slot, and
+`_trim_prefix_snapshots` evicts oldest-first. So seeding `2 * capacity` distinct prompts deterministically
 evicts the oldest `capacity` of them, and the first-seeded prompt is a guaranteed
 miss while the last-seeded one is a guaranteed hit. Seeding sequentially keeps
 that order deterministic; the final pair is issued concurrently so a real
@@ -252,7 +251,7 @@ def main():
         "--capacity",
         type=int,
         default=4,
-        help="The servers' --max-active-requests; the retained working set is one entry per request.",
+        help="The servers' --max-active-requests; set HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS to the same number.",
     )
     parser.add_argument("--prefix-tokens", type=int, default=512)
     parser.add_argument("--allow-kv-diagnostic-override", action="store_true")

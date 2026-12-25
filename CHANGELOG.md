@@ -12,6 +12,13 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   host sampler, MTP and DFlash2, so the text rarely depends on how the server runs a
   request. Seeds that were sampled on the host or drafted by DFlash2 give new text once.
   Gemma 4 keeps its own random numbers.
+- **Qwen GGUF servers remember more conversations.** They kept one finished prompt per
+  request slot, so eight agents on a default server reused nothing. Now the limit is a
+  quarter of the free memory. In that test on `gfx1151`, the second turn of about 2,600
+  tokens starts after 2.1 s instead of 11.6 s on Qwen 3.8 27B.
+- **Fixed: refused prompts with the prompt cache on.** When KV memory was short, a Qwen
+  GGUF server could answer a long prompt with HTTP 429 because its free memory was not in
+  one piece. It now uses the pieces.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the

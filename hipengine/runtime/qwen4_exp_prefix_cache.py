@@ -43,6 +43,7 @@ from hipengine.kvcache.host_parking import (
     HostParkingArena,
     HostParkingUnavailable,
 )
+from hipengine.kvcache.prefix_store import host_available_bytes as _host_available_bytes
 
 # Shortest prefix worth restoring or capturing: one KV block.
 MIN_PREFIX_TOKENS = 256
@@ -297,20 +298,6 @@ def default_limit_bytes(runtime: Any) -> int:
         return value
     free_bytes, _ = runtime.mem_get_info()
     return int(min(DEFAULT_LIMIT_CAP_BYTES, int(free_bytes) // 2))
-
-
-def _host_available_bytes() -> int | None:
-    """Linux MemAvailable, or None when the host does not publish it."""
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("MemAvailable:"):
-                    fields = line.split()
-                    if len(fields) >= 2:
-                        return int(fields[1]) * 1024
-    except (OSError, ValueError):
-        return None
-    return None
 
 
 def default_host_park_limit_bytes() -> int:

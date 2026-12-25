@@ -85,6 +85,16 @@ Read in `kvcache/prefix_store.py` and its callers after `792b03ee6`; nothing mea
 | `PrefixStore._touch` | Walks the whole parent chain |
 | Muse Glimmer's draft restore | Puts each block at the front of a list |
 
+### From Qwen's retention
+
+Read in `kvcache/prefix_store.py` and `generation/qwen35_gguf.py` when campaign L changed them; nothing measured. All of it runs when a prompt ends or when memory runs short.
+
+| Operation | Today |
+| --- | --- |
+| `eviction_order` | Compares every stored prefix with every stored turn. The last token rules most pairs out, and the rest compare their whole history. The rule needs only the parent of each prefix, which a radix tree or a chain of digests has. A pool short of pages asks for one prompt at a time and computes the order again each time |
+| `_trim_prefix_snapshots` and `_settle_stored_state` | Count the owners of all stored state again after each eviction, so dropping many prompts grows with the square of their number |
+| `keep_stored_prefixes` | Collects the pages of all stored prompts for each growth decision |
+
 ## Acceptance for a retained change
 
 - Reproduce the growth with a deterministic test before the change. Count operations rather than gating on noisy elapsed time. Check small, large and irregular inputs, plus cancellation, failure, reuse and two users of shared state.

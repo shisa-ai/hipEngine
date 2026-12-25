@@ -679,6 +679,22 @@ def test_final_ownership_maps_ready_and_session_surfaces() -> None:
     assert radix_ownership["cache_resident_bytes"] == 108_789_760
     assert radix_ownership["allowed_cache_bytes"] == 108_789_760
 
+    def entries(limit):
+        prefix = {
+            "mode": "radix", "snapshot_entries": 3, "snapshot_limit": 1, "retained_snapshot_limit": limit,
+            "snapshot_bytes": 300, "retained_kv_pages": 3, "retained_kv_bytes": 30,
+            "resident_bytes": 330, "resident_limit_bytes": 400,
+        }
+        return final_ownership_from_server(
+            {"ready": True, "queue": {"depth": 0, "worker_active": False, "active_requests": 0},
+             "kv_capacity": {"pool": {"refcounted_pages": 3, "pinned_pages": 0}}, "prefix_cache": prefix},
+            {"sessions": [], "continuations": {"active": 0}}, cache_mode="radix",
+        )["cache_resident_entries"]
+
+    assert entries(None) == entries(3) == 3
+    with pytest.raises(AgenticBenchmarkError, match="inconsistent"):
+        entries(2)
+
     persistent_ownership = final_ownership_from_server(
         {
             "ready": True,

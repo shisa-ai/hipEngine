@@ -9,7 +9,9 @@ import pytest
 
 from hipengine.core.hip import HipError
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
-from hipengine.kvcache.prefix_store import PrefixStore, prefix_keys, save_copy
+from hipengine.kvcache.prefix_store import (
+    PrefixStore, eviction_order, prefix_keys, save_copy, stored_prefix_budget,
+)
 from hipengine.runtime.hy4_device import Hy4DeviceSession
 from hipengine.runtime.hy4_multimodal import Hy4Media
 
@@ -242,6 +244,24 @@ def test_only_a_shortage_of_memory_drops_the_prompts_for_a_new_request(code, dro
         with pytest.raises(HipError, match="719"):
             generator._open_session(4, 3)
         assert tries == [2] and len(store) == 2
+
+
+def test_an_earlier_turn_goes_before_any_latest_one():
+    system = (1, 2)
+    a, b = system + (10,), system + (20,)
+    a2, a3 = a + (11,), a + (11, 12)
+    turns = [system, a, b, a2, a3]
+    # Only one conversation continues ``a`` and ``a2``. Two share ``system``.
+    assert [turns[i] for i in eviction_order(turns, turns)] == [a, a2, system, b, a3]
+    # A state inside a reply does not make the end of its prompt an earlier turn.
+    assert [turns[i] for i in eviction_order(turns, turns[:4])] == [a, system, b, a2, a3]
+    assert eviction_order([], []) == []
+
+
+def test_the_budget_is_a_quarter_of_the_free_memory():
+    runtime = SimpleNamespace(mem_get_info=lambda: (400, 1000))
+    assert stored_prefix_budget(runtime, 1000) == 100
+    assert stored_prefix_budget(runtime, 60) == 60
 
 
 def test_image_prompts_differ_by_pixels_and_place():

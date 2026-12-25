@@ -14,7 +14,9 @@ from hipengine.generation.qwen35_gguf import (
 )
 from hipengine.generation.registry import GenerationRequest
 from hipengine.dispatch import WorkItem, WorkKind
+from hipengine.core.dtype import DType
 from hipengine.kvcache import DeviceChunkedKVPool
+from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
 
 
@@ -1052,7 +1054,7 @@ def test_decode_time_capture_keeps_the_reachable_prompt_boundary() -> None:
     runner.close()
 
 
-def test_retained_budget_drops_the_decode_time_boundary_before_the_prompt_one() -> None:
+def test_retained_budget_drops_the_decode_time_boundary_before_the_prompt_one(monkeypatch) -> None:
     """Under a squeezed budget the reachable boundary is the one that survives.
 
     Retained entries are trimmed oldest-first and a decode-time capture is
@@ -1061,6 +1063,7 @@ def test_retained_budget_drops_the_decode_time_boundary_before_the_prompt_one() 
     only a verbatim continuation reaches.
     """
 
+    monkeypatch.setenv(_GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, "1")
     owner = _FakePrefixOwner()
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
     runner.configure_engine_loop(
@@ -1570,41 +1573,214 @@ def test_cancelled_request_drops_its_prefix_state_and_nothing_else(temperature) 
     runner.close()
 
 
-def test_retained_budget_defaults_to_the_pre_fix_effective_value() -> None:
-    """The wider retained working set is opt-in, not the shipped default.
+def _memory_runner(monkeypatch, *, free: int, floor: int = 384, pages: int = 64):
+    """One slot, states of 384 bytes, and ``free`` bytes of device memory."""
 
-    The count budget limits retained state and pinned KV residency. At the
-    default max(1, capacity), capacity 1 retains only one boundary, so a second
-    retained boundary evicts the first.
-    """
-
+    monkeypatch.setattr(qwen35_gguf_generation, "_PREFIX_RETAINED_STATE_BYTES_LIMIT", floor)
     owner = _FakePrefixOwner()
+    owner._get_shared_runner = lambda: SimpleNamespace(
+        runtime=SimpleNamespace(mem_get_info=lambda: (free, 2 * free)))
     runner = Qwen35GGUFResidentModelRunner(owner, capacity=1)
     runner.configure_engine_loop(
         EngineLoopConfig(
             max_active_requests=1,
-            kv_pool_initial_pages=8,
-            kv_pool_low_water_pages=8,
-            kv_pool_high_water_pages=8,
-            kv_pool_chunk_pages=8,
+            kv_pool_initial_pages=pages,
+            kv_pool_low_water_pages=pages,
+            kv_pool_high_water_pages=pages,
+            kv_pool_chunk_pages=pages,
             prefix_cache="radix",
         )
     )
-    first = tuple(range(1, 301))
-    second = tuple(range(1001, 1301))
-    _retain_boundary(runner, 40, first, 256)
-    _retain_boundary(runner, 41, second, 256)
+    return runner
 
+
+@pytest.mark.parametrize("free, kept", [(0, 1), (4 * 384 * 3, 3), (4 * 384 * 6, 5)])
+def test_free_memory_decides_how_many_prompts_one_slot_keeps(monkeypatch, free, kept) -> None:
+    runner = _memory_runner(monkeypatch, free=free)
+    prompts = [tuple(range(1 + 1000 * i, 301 + 1000 * i)) for i in range(5)]
+    for i, prompt in enumerate(prompts):
+        _retain_boundary(runner, 40 + i, prompt, 256)
     cache = runner.observability_snapshot()["prefix_cache"]
-    assert cache["retained_snapshot_entries"] == 1
-    assert cache["retained_snapshot_evictions_by_reason"] == {"trim_retained": 1}
-    assert runner._prefix_cache is not None
-    assert runner._prefix_cache.match(first).matched_token_count == 0
-    assert runner._prefix_cache.match(second).matched_token_count == 256
-
-    assert runner._evict_prefix_snapshot(second[:256]) is True
-    assert runner.kv_pool.stats.refcounted_pages == 0
+    assert cache["retained_snapshot_entries"] == kept
+    assert cache["retained_snapshot_limit"] is None
+    hits = [runner._prefix_cache.match(prompt).matched_token_count for prompt in prompts]
+    assert hits == [0] * (5 - kept) + [256] * kept
     runner.close()
+
+
+def test_agents_that_take_turns_find_their_last_turn(monkeypatch) -> None:
+    """Room for one state more than there are agents is enough, however many turns they take.
+
+    With the oldest state evicted first, each agent dropped the state of the next one.
+    """
+
+    agents, turns = 4, 3
+    runner = _memory_runner(monkeypatch, free=4 * 384 * (agents + 1))
+    for turn in range(turns):
+        for agent in range(agents):
+            prompt = tuple(range(1 + 1000 * agent, 1 + 1000 * agent + 256 * (turn + 1) + 40))
+            assert runner._prefix_cache.match(prompt).matched_token_count == 256 * turn, (turn, agent)
+            _retain_boundary(runner, 100 * turn + agent, prompt, 256 * (turn + 1))
+    assert runner.observability_snapshot()["prefix_cache"]["retained_snapshot_entries"] == agents + 1
+    runner.close()
+
+
+def test_a_long_prompt_takes_scattered_pages_rather_than_a_refusal(monkeypatch) -> None:
+    runner = _memory_runner(monkeypatch, free=0, pages=8)
+    pool, asked = runner.kv_pool, []
+    allocate = pool.allocate
+
+    def scattered(request_id, pages, *, now_seconds=0.0, require_contiguous=False):
+        asked.append(require_contiguous)
+        if require_contiguous:
+            raise DeviceKVContiguityError("enough pages, but no run")
+        return allocate(request_id, pages, now_seconds=now_seconds)
+
+    monkeypatch.setattr(pool, "allocate", scattered)
+    prompt = tuple(range(1024))
+    runner.register_batch((5,), _request(prompt, max_tokens=1), prompt_rows=(prompt,))
+    runner.reserve_admission(SimpleNamespace(request_id=5))
+    assert asked == [True, False] and runner._rows[5].kv_allocation is not None
+    runner.rollback_admission(SimpleNamespace(request_id=5))
+    # With the gathered route there is no reason to ask for a run, or to evict for one.
+    monkeypatch.setattr(qwen35_gguf_generation, "_gguf_prefix_gapped_fast_route_available", lambda lease, n: True)
+    for session in runner._resident_sessions():
+        session.kv_storage_dtype = DType.BF16
+    asked.clear()
+    runner.register_batch((6,), _request(prompt, max_tokens=1), prompt_rows=(prompt,))
+    runner.reserve_admission(SimpleNamespace(request_id=6))
+    assert asked == [False]
+    runner.rollback_admission(SimpleNamespace(request_id=6))
+    runner.close()
+
+
+def test_stored_state_counts_in_the_pool_and_gives_way_to_requests() -> None:
+    """State beyond what sizing set aside takes pages from the pool's budget until a request needs them."""
+
+    pool, grown = _guard_pressure_pool()
+    runner = _pressure_guard_runner(pool)
+    pool._on_pressure, pool._keep_cached = runner.evict_prefix_cache_for_pressure, runner.keep_stored_prefixes
+    runner._prefix_retained_state_bytes_limit = 1 << 20
+    prompts = [tuple(range(1000 * i, 1000 * i + 512)) for i in range(3)]
+    for i, tokens in enumerate(prompts):
+        allocation = pool.allocate(i, 2)
+        _retain_pressure_prefix(runner, pool, request_id=i, tokens=tokens, block_ids=allocation.block_ids)
+        runner._prefix_state_snapshots[tokens].snapshot.nbytes = 6 * 4096
+        pool.release(i)
+    # One state was set aside. The other two take what the 12 pages leave of the budget of 24.
+    assert runner._settle_stored_state(prompts) and pool.accounted_bytes == pool.budget_bytes
+    assert runner.keep_stored_prefixes()
+    # Six pages are free. A request for eight takes those of the oldest prompt, and its state is room again.
+    pool.allocate(9, 8)
+    assert list(runner._prefix_state_snapshots) == prompts[1:]
+    assert grown == [] and pool.private_workspace_bytes == 6 * 4096
+    # Scratch memory of a request has the same right. It stops when no charge is left to give back.
+    scratch = pool.reserve_resident_bytes("scratch", 10 * 4096)
+    assert list(runner._prefix_state_snapshots) == prompts[2:]
+    with pytest.raises(MemoryError, match="scratch"):
+        pool.reserve_resident_bytes("scratch", 10 * 4096)
+    assert list(runner._prefix_state_snapshots) == prompts[2:]
+    pool.release_private_workspace(scratch)
+    pool.release(9)
+    runner._clear_prefix_snapshots()
+    pool.close()
+
+
+class _CountingRuntime:
+    """Device memory that is really allocated, by pointer."""
+
+    def __init__(self) -> None:
+        self.live, self._next = {}, 0x6F00_0000_0000
+
+    def malloc(self, nbytes: int) -> int:
+        self._next += 1 << 24
+        self.live[self._next] = int(nbytes)
+        return self._next
+
+    def free(self, ptr: int) -> None:
+        del self.live[int(ptr)]
+
+
+@pytest.mark.parametrize("first, kept", [("release", 2), ("quarantine", 1)])
+def test_scratch_memory_waits_until_the_device_has_the_state_back(first, kept) -> None:
+    """An evicted state is not free memory while its arena is idle or in quarantine."""
+
+    from hipengine.runtime.qwen35_gguf_prefix_state import _GGUFPrefixSnapshotArenaPool
+
+    unit = 6 * 4096
+    pool, _grown = _guard_pressure_pool()
+    runner = _pressure_guard_runner(pool)
+    pool._on_pressure = runner.evict_prefix_cache_for_pressure
+    runner._prefix_retained_state_bytes_limit = 1 << 20
+    runtime = _CountingRuntime()
+    arenas = _GGUFPrefixSnapshotArenaPool(runtime)
+
+    def snapshot(close="release"):
+        arena = arenas.acquire(unit)
+        return SimpleNamespace(nbytes=unit, arena_pool=arenas, close=lambda: getattr(arenas, close)(arena),
+                               device_allocations=((arena.owner.ptr, arena.owner.nbytes),))
+
+    prompts = [tuple(range(1000 * i, 1000 * i + 256)) for i in range(3)]
+    for i, tokens in enumerate(prompts):
+        allocation = pool.allocate(i, 1)
+        _retain_pressure_prefix(runner, pool, request_id=i, tokens=tokens, block_ids=allocation.block_ids)
+        runner._prefix_state_snapshots[tokens].snapshot = snapshot("release" if i else first)
+        pool.release(i)
+    # Two captures of running requests use the rest of what sizing set aside for one slot.
+    for i in range(2):
+        runner._prefix_state_snapshots[(-1 - i,)] = SimpleNamespace(
+            snapshot=snapshot(), retained=False, prompt_boundary=False, block_ids=(), tokens=(-1 - i,))
+    set_aside = 3 * unit
+    beyond = lambda: sum(runtime.live.values()) - set_aside
+    assert runner._settle_stored_state(prompts)
+    assert beyond() == pool.private_workspace_bytes == 2 * unit and pool.accounted_bytes == pool.budget_bytes
+    report = runner._prefix_cache_observability()
+    assert (report["retained_checkpoint_owner_device_bytes"], report["idle_state_device_bytes"]) == (3 * unit, 0)
+    assert report["retained_kv_bytes"] == report["reclaimable_kv_bytes"] == 3 * 4096
+    scratch = pool.reserve_resident_bytes("scratch", unit)
+    assert runner._prefix_cache_observability()["idle_state_device_bytes"] == (unit if first == "quarantine" else 0)
+    assert [key for key in runner._prefix_state_snapshots if key[0] >= 0] == prompts[3 - kept:]
+    assert beyond() + unit <= pool.private_workspace_bytes
+    # Pages of requests see the same truth: the budget is full, so there is nothing to grow into.
+    assert pool.accounted_bytes == pool.budget_bytes and pool._growth_within_budget(1) == 0
+    pool.release_private_workspace(scratch)
+    # Turning the cache off gives back all but what is in quarantine, and that still counts.
+    for key in ((-1,), (-2,)):
+        runner._evict_prefix_snapshot(key, reason="test")
+    runner._clear_prefix_snapshots()
+    arenas.trim_idle(0)
+    assert sum(runtime.live.values()) == (unit if first == "quarantine" else 0)
+    pool.close()
+
+
+def test_stored_state_counts_even_when_it_does_not_fit() -> None:
+    pool, _grown = _guard_pressure_pool()
+    assert pool.set_cached_bytes("stored_prompts", 12 * 4096) is True
+    assert pool.set_cached_bytes("stored_prompts", 13 * 4096) is False
+    assert pool.accounted_bytes == pool.budget_bytes + 4096 and pool._growth_within_budget(1) == 0
+    assert [item.name for item in pool.resident_consumers] == ["kv_arena", "stored_prompts"]
+    assert pool.set_cached_bytes("stored_prompts", 0) is True and pool.private_workspace_bytes == 0
+    pool.close()
+
+
+def test_what_a_drafter_stores_on_the_host_does_not_use_up_the_device() -> None:
+    pool, _grown = _guard_pressure_pool()
+    runner = _pressure_guard_runner(pool)
+    prompt = tuple(range(256))
+    allocation = pool.allocate(1, 1)
+    _retain_pressure_prefix(runner, pool, request_id=1, tokens=prompt, block_ids=allocation.block_ids)
+    pool.release(1)
+    trimmed = []
+    runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
+        host_nbytes=1 << 30, device_owner_charges_for=lambda key: (), token_keys=lambda: (prompt,),
+        trim_host_bytes=trimmed.append))
+    runner._prefix_snapshot_limit, runner._prefix_retained_limit = 1, None
+    runner._prefix_retained_state_bytes_limit, runner._prefix_host_bytes_limit = 1 << 20, 1 << 31
+    assert runner.keep_stored_prefixes()
+    runner._trim_prefix_snapshots()
+    assert trimmed == [1 << 31] and list(runner._prefix_state_snapshots) == [prompt]
+    runner._clear_prefix_snapshots()
+    pool.close()
 
 
 def test_reuse_chain_deepens_across_three_turns() -> None:
@@ -2313,12 +2489,14 @@ def _pressure_guard_runner(pool) -> Qwen35GGUFResidentModelRunner:
     from hipengine.kvcache.radix import RadixCache
 
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
+    runner.capacity = 1
     runner._kv_pool = pool
     runner._prefix_cache = RadixCache(block_size=256)
     runner._prefix_state_snapshots = {}
     runner._prefix_snapshot_evictions = 0
     runner._prefix_retained_evictions_by_reason = {}
     runner._mtp2_adapter = None
+    runner._prefix_retained_state_bytes_limit = 1 << 20
     return runner
 
 

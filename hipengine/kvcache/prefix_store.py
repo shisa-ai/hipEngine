@@ -162,6 +162,41 @@ class PrefixStore:
             raise failed
 
 
+def stored_prefix_budget(runtime: Any, limit: int) -> int:
+    """Memory for stored prompts: a quarter of what is free, and at most ``limit``."""
+    return min(limit, int(runtime.mem_get_info()[0]) // 4)
+
+
+def host_available_bytes() -> int | None:
+    """Linux MemAvailable, or None when the host does not publish it."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as lines:
+            for line in lines:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def eviction_order(prefixes: Sequence[Sequence[int]], turns: Sequence[Sequence[int]]) -> list[int]:
+    """Which complete states to give up first, as positions in ``prefixes``.
+
+    ``prefixes`` go from least to most recently used, and ``turns`` are those that
+    end where a prompt did. An earlier turn of a single conversation goes before
+    any conversation's latest one. Otherwise agents that take turns would each
+    evict the one that is next. A beginning that several conversations share is
+    worth as much as a latest turn.
+    """
+    def continues(longer: Sequence[int], prefix: Sequence[int]) -> bool:
+        n = len(prefix)
+        # Its last token tells most prompts apart, which saves the long comparison.
+        return n < len(longer) and longer[n - 1] == prefix[-1] and longer[:n] == prefix
+
+    latest = [turn for turn in turns if not any(continues(other, turn) for other in turns)]
+    return sorted(range(len(prefixes)), key=lambda i: sum(continues(turn, prefixes[i]) for turn in latest) != 1)
+
+
 def save_copy(runtime: Any, nbytes: int, copy: Callable[[int], None]) -> int | None:
     """A new device block filled by ``copy(block)``. None without memory: generation needs it more than a later prompt."""
     try:

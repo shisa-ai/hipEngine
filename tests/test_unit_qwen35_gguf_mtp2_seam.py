@@ -7678,10 +7678,12 @@ def test_prefix_capture_overwrite_applies_owner_host_bound(monkeypatch):
     adapter = _prefix_capture_adapter(monkeypatch, executor)
     from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
     owner = object.__new__(Qwen35GGUFResidentModelRunner)
+    owner.capacity = 1
     owner._mtp2_adapter = adapter
     owner._prefix_state_snapshots = {
         tuple(range(100, 108)): SimpleNamespace(
             snapshot=SimpleNamespace(nbytes=10), retained=True)}
+    owner._kv_pool = None
     owner._prefix_retained_state_bytes_limit = 50
     owner._prefix_retained_limit = 2
     owner._prefix_snapshot_limit = 2

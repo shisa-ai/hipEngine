@@ -9,6 +9,7 @@ from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 def _runner(entries, discard):
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._mtp2_adapter = SimpleNamespace(discard_prefix_checkpoint=discard)
+    runner._kv_pool, runner.capacity, runner._prefix_retained_state_bytes_limit = None, 1, 0
     runner._prefix_state_snapshots = entries
     runner._prefix_snapshot_evictions = 0
     runner._prefix_retained_evictions_by_reason = {}
@@ -31,6 +32,18 @@ def test_clear_attempts_every_prefix_after_one_release_failure():
     assert runner._prefix_state_snapshots == {}
     assert events == [("provider", (1,)), ("state", (1,)),
                       ("provider", (2,)), ("state", (2,))]
+
+
+def test_a_failed_release_is_reported_although_the_account_fails_too():
+    def discard(tokens):
+        raise RuntimeError("prefix release failed")
+    def settle(retained):
+        raise MemoryError("arena release failed")
+    runner = _runner({(1,): SimpleNamespace(retained=False, snapshot=None)}, discard)
+    runner._settle_stored_state = settle
+    with pytest.raises(RuntimeError, match="prefix release failed") as caught:
+        runner._clear_prefix_snapshots()
+    assert "arena release failed" in "".join(caught.value.__notes__)
 
 
 def test_provider_discard_failure_does_not_leak_target_prefix():

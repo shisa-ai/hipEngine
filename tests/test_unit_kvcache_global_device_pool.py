@@ -172,6 +172,19 @@ def test_global_device_pool_preserves_cache_and_pin_ownership() -> None:
     pool.close()
 
 
+def test_the_pool_closes_while_the_prompt_cache_still_holds_state() -> None:
+    """State in quarantine is not the pool's memory, but a request's scratch memory is a user of it."""
+
+    pool, closed = _pool(pages=2)
+    pool.set_cached_bytes("stored_prompts", 1 << 20)
+    scratch = pool.reserve_resident_bytes("scratch", 64)
+    with pytest.raises(RuntimeError, match="private workspace"):
+        pool.close()
+    pool.release_private_workspace(scratch)
+    pool.close()
+    assert closed == [True]
+
+
 def test_global_device_pool_rejects_capacity_and_live_close() -> None:
     pool, _closed = _pool(pages=2)
     pool.allocate(1, 2)
@@ -379,7 +392,7 @@ def test_an_empty_pool_evicts_one_prefix_at_a_time_before_it_grows(counts) -> No
 
     pool._on_pressure = evict
     assert pool.allocate(20, 2, require_contiguous=True).block_ids == (0, 1)
-    assert asked == [2, 1, 1] and pool.stats.grow_events == 0
+    assert asked == [1, 1, 1] and pool.stats.grow_events == 0
 
 
 @pytest.mark.parametrize("answer", (0, None))
@@ -687,6 +700,95 @@ def _growth_provider(grown: list[int]):
     return grow
 
 
+def _cached_pool(*, keep, max_pages: int, provider=None):
+    """Six pages: two hold a cached prefix, two belong to a request, two are free."""
+
+    pool, _ = _pool(pages=6)
+    grown: list[int] = []
+    pool._max_pages, pool._growth_chunk_pages = max_pages, 1
+    pool._grow_storage = provider or _stable_growth(grown)
+    cached = pool.allocate(1, 2).block_ids
+    pool.retain_blocks(cached)
+    pool.release(1)
+    pool.allocate(2, 2)
+    evicted: list[int] = []
+
+    def evict(pages):
+        if evicted:
+            return 0
+        evicted.append(pages)
+        pool.release_blocks(cached)
+        return len(cached)
+
+    pool._on_pressure, pool._keep_cached = evict, lambda: keep
+    return pool, grown, evicted
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("keep, max_pages, grows, evicts", [
+    (True, 14, [1], 0),   # The cache is within its share, and there is memory.
+    (False, 14, [], 1),   # It is above its share: it makes room.
+    (True, 13, [], 1),    # Half of the budget is for requests.
+    (True, 6, [], 1),
+])
+def test_a_short_pool_grows_before_it_drops_a_cached_prefix(shared, keep, max_pages, grows, evicts) -> None:
+    pool, grown, evicted = _cached_pool(keep=keep, max_pages=max_pages)
+    if shared:
+        pool.admit_with_shared_prefix(3, pool.allocations[2].block_ids[:1], suffix_pages=3)
+    else:
+        pool.allocate(3, 3)
+    assert grown == grows and len(evicted) == evicts
+    pool.global_pool.assert_conserved()
+
+
+def test_growth_for_the_cache_takes_the_part_of_a_chunk_that_leaves_half() -> None:
+    """Stored state beside the pages is not in that half, because a request can have it back."""
+
+    pool, grown, evicted = _cached_pool(keep=True, max_pages=20)
+    pool._growth_chunk_pages = 64
+    assert pool.set_cached_bytes("stored_prompts", 8 * pool.page_bytes)
+    pages = pool.current_pages
+    pool.allocate(3, 3)
+    assert grown == [10 - pages] and not evicted
+    # A request that finds nothing left to evict may use the other half too.
+    assert pool.set_cached_bytes("stored_prompts", 0)
+    pool._on_pressure = lambda required: None
+    pool.allocate(4, pool.stats.free_pages + 1)
+    assert pool.current_pages == 20
+
+
+def test_a_request_that_needs_a_run_gets_new_pages_before_a_cached_prefix_goes() -> None:
+    pool, grown, evicted = _cached_pool(keep=True, max_pages=14)
+    pool.release(2)
+    pool.allocate(4, 1)
+    pool.allocate(5, 1)
+    pool.release(4)
+    # Free are 2, 4 and 5: three pages, and no run of three.
+    assert pool.stats.free_pages == 3
+    assert pool.allocate(3, 3, require_contiguous=True).block_ids == (4, 5, 6)
+    assert grown == [1] and not evicted
+
+
+def test_a_free_run_is_preferred_to_lower_scattered_pages() -> None:
+    pool, _ = _pool(pages=6)
+    for request, pages in ((1, 1), (2, 1), (3, 4)):
+        pool.allocate(request, pages)
+    pool.release(1)
+    pool.release(3)
+    assert pool.allocate(4, 2).block_ids == (2, 3)
+    # There is no run of three left, so any three will do.
+    assert pool.allocate(5, 3).block_ids == (0, 4, 5)
+
+
+def test_a_growth_without_memory_drops_a_cached_prefix_instead() -> None:
+    def fail(count, start):
+        raise MemoryError("the memory went to another program")
+
+    pool, _, evicted = _cached_pool(keep=True, max_pages=14, provider=fail)
+    pool.allocate(3, 3)
+    assert evicted == [1]
+
+
 def test_growth_refuses_padded_physical_before_calling_the_provider() -> None:
     """A granularity-padded growth is refused before any provider call.
 
@@ -741,9 +843,13 @@ def test_ensure_free_pages_caps_at_the_padded_physical_budget() -> None:
     grown: list[int] = []
     pool._grow_storage = _growth_provider(grown)
 
-    pool._ensure_free_pages(8)
-    # Uncapped the target would be 2 + 6 = 8 pages; padded physical pricing caps
-    # it at four (4 * 2048 = 8192 == budget, 5 * 2048 > budget).
+    # Eight pages would need 16384 bytes. Nothing is mapped for a request that cannot fit.
+    with pytest.raises(MemoryError):
+        pool._ensure_free_pages(8)
+    assert grown == []
+    # A chunk of 100 pages is cut to the two that padded physical pricing allows.
+    pool._growth_chunk_pages = 100
+    pool._ensure_free_pages(3)
     assert grown == [2]
     assert pool.global_pool.page_capacity == 4
     pool.close()

@@ -123,6 +123,7 @@ from hipengine.models.kv_capabilities import (
     resolve_kv_capability,
 )
 from hipengine.kvcache.pool import DeviceKVContiguityError
+from hipengine.kvcache.prefix_store import eviction_order, host_available_bytes, stored_prefix_budget
 from hipengine.kvcache import (
     FixedPagedKVPolicy,
     RadixCache,
@@ -443,13 +444,20 @@ def _gguf_serving_width_dense_flag_overrides(capacity_bound: int | None) -> dict
     return {"dense_q5_raw_mmq_ssm_out": False, "dense_q5_qmicro_planar_ssm_out": False}
 
 # A retained prefix snapshot holds one full hybrid Conv/GDN state clone (~64 MiB
-# for a 35B-A3B checkpoint) plus its KV pages. Retained boundaries are the
-# cross-request working set: a conversation's next turn can only match a boundary
-# that survived every intervening request's captures. The default count budget is
-# max(1, capacity), limiting both state clones and pinned KV residency. A wider
-# working set is explicitly selectable. The state-byte budget may further limit
-# its entry count; it does not include the retained KV pages.
+# for a 35B-A3B checkpoint, 159 MB for 27B) plus its KV pages. Retained boundaries
+# are the cross-request working set: a conversation's next turn can only match a
+# boundary that survived every intervening request's captures. How many there are
+# depends on memory, not on the request slots, because agents that wait for a tool
+# hold no slot. Context sizing sets state for one per slot aside, up to this size;
+# the server starts with it, and it is also the least that stored state may use.
 _PREFIX_RETAINED_STATE_BYTES_LIMIT = 1 << 30
+# With more memory free, stored prompts may use a quarter of it, and at most this.
+# State beyond what sizing set aside counts in the KV pool's budget, so requests
+# that need the memory get it back.
+_STORED_PREFIX_BYTES = 32 << 30
+# Drafter checkpoints keep their KV rows on the host. That is other memory than the
+# device's, so it has a limit of its own: a quarter of what is available, and at most this.
+_STORED_PREFIX_HOST_BYTES = 8 << 30
 # DMS extension snapshots also own cold dense prompt KV, predictor planes and
 # trunk hidden rows. Give that host working set a separate, bounded budget;
 # allocations remain lazy and the existing explicit byte limit overrides both.
@@ -459,13 +467,17 @@ _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS"
 _GGUF_PREFIX_RETAINED_STATE_BYTES_ENV = "HIPENGINE_GGUF_PREFIX_RETAINED_STATE_BYTES"
 
 
-def _gguf_prefix_retained_snapshot_limit(capacity: int) -> int:
-    """Retained-snapshot count budget: pre-fix effective default, opt-in wider."""
+def _gguf_prefix_retained_snapshot_limit() -> int | None:
+    """Largest number of retained snapshots, if the operator names one."""
 
-    default = max(1, int(capacity))
-    return _gguf_auto_context_int_env(
-        _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, default, minimum=default
-    )
+    return _gguf_auto_context_int_env(_GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV, 0, minimum=1) or None
+
+
+def _gguf_prefix_reserved_state_bytes(capacity: int, per_snapshot: int) -> int:
+    """Retained state that context sizing sets aside."""
+
+    count = _gguf_prefix_retained_snapshot_limit() or max(1, int(capacity))
+    return min(count * int(per_snapshot), _gguf_prefix_retained_state_bytes_limit())
 
 
 def _gguf_prefix_retained_state_bytes_limit(*, dms: bool = False) -> int:
@@ -3206,10 +3218,7 @@ class Qwen35GGUFBringupGenerator:
             # transient captures plus the retained set within its byte budget,
             # and one more while a new capture exists before the trim runs.
             per_snapshot = _gguf_packed_state_linear_bytes(shared_runner, slot_count=1)
-            retained = min(
-                _gguf_prefix_retained_snapshot_limit(capacity) * per_snapshot,
-                _gguf_prefix_retained_state_bytes_limit(),
-            )
+            retained = _gguf_prefix_reserved_state_bytes(capacity, per_snapshot)
             snapshot_bytes = (capacity + 1) * per_snapshot + retained
 
         def checkpoint_bytes(max_positions: int) -> int:
@@ -7396,14 +7405,15 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         # Retained snapshots are the durable, cross-request working set; transient
         # ones are the current request's captures. They are trimmed separately so
         # a request's own capture can never evict the boundary that served it.
-        # The retained count limits pinned residency; users can select a wider
-        # working set within the independent state-byte budget.
-        self._prefix_retained_limit = _gguf_prefix_retained_snapshot_limit(capacity)
+        self._prefix_retained_limit = _gguf_prefix_retained_snapshot_limit()
         self._prefix_retained_state_bytes_limit = (
             _gguf_prefix_retained_state_bytes_limit(
                 dms=getattr(generator, "dms_metadata_path", None) is not None,
             )
         )
+        self._prefix_host_bytes_limit = self._prefix_retained_state_bytes_limit
+        self._prefix_state_unit_bytes = 0
+        self._prefix_arena_pools: dict[int, Any] = {}
         self._prefix_retained_evictions_by_reason: dict[str, int] = {}
         self._prefix_snapshot_promotions = 0
         self._prefix_snapshot_hits = 0
@@ -7982,6 +7992,21 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._kv_pool_memory_budget_mib = getattr(
             config, "kv_pool_memory_budget_mib", None
         )
+        if (
+            not os.environ.get(_GGUF_PREFIX_RETAINED_STATE_BYTES_ENV, "").strip()
+            and getattr(self.generator, "dms_metadata_path", None) is None
+        ):
+            self._prefix_host_bytes_limit = max(
+                _PREFIX_RETAINED_STATE_BYTES_LIMIT,
+                min(_STORED_PREFIX_HOST_BYTES, (host_available_bytes() or 0) // 4),
+            )
+            # The weights are loaded and the pool is not there yet.
+            runtime = getattr(self._shared_runner, "runtime", None)
+            if callable(getattr(runtime, "mem_get_info", None)):
+                self._prefix_retained_state_bytes_limit = max(
+                    _PREFIX_RETAINED_STATE_BYTES_LIMIT,
+                    stored_prefix_budget(runtime, _STORED_PREFIX_BYTES),
+                )
         low_water_pages = min(int(config.kv_pool_low_water_pages), initial_pages)
         requested_high = getattr(config, "kv_pool_high_water_pages", None)
         high_water_pages = None if requested_high is None else int(requested_high)
@@ -8674,16 +8699,21 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 self._sample_kv_hip_memory()
                 return
 
+        # A long prompt on scattered pages is gathered into one run at no measured
+        # cost (BF16). Other storage prefers a run, and gives up stored prompts for it.
+        needs_run = len(row.prompt_ids) >= PACKED_AR_PREFILL_CONTEXT_LIMIT and not (
+            getattr(lease.session, "kv_storage_dtype", None) == DType.BF16
+            and _gguf_prefix_gapped_fast_route_available(lease, positions)
+        )
         try:
             start = time.perf_counter()
-            allocation = pool.allocate(
-                row.request_id,
-                pages,
-                now_seconds=time.monotonic(),
-                require_contiguous=(
-                    len(row.prompt_ids) >= PACKED_AR_PREFILL_CONTEXT_LIMIT
-                ),
-            )
+            try:
+                allocation = pool.allocate(
+                    row.request_id, pages, now_seconds=time.monotonic(), require_contiguous=needs_run,
+                )
+            except DeviceKVContiguityError:
+                # Other requests hold the pages between. The paged route is slow, but it runs.
+                allocation = pool.allocate(row.request_id, pages, now_seconds=time.monotonic())
         except MemoryError as exc:
             stats = pool.stats
             raise GenerationAdmissionRejected(
@@ -9093,13 +9123,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "snapshot_limit": int(
                 getattr(self, "_prefix_snapshot_limit", getattr(self, "capacity", 0))
             ),
-            "retained_snapshot_limit": int(
-                getattr(
-                    self,
-                    "_prefix_retained_limit",
-                    getattr(self, "_prefix_snapshot_limit", 0),
-                )
-            ),
+            # None: only memory limits how many there are.
+            "retained_snapshot_limit": getattr(self, "_prefix_retained_limit", None),
             "retained_snapshot_state_limit_bytes": int(
                 getattr(
                     self,
@@ -9140,9 +9165,19 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             ),
             "provider_checkpoint_device_bytes": provider_device_bytes,
             "provider_checkpoint_host_bytes": provider_host_bytes,
+            "provider_checkpoint_host_limit_bytes": int(getattr(self, "_prefix_host_bytes_limit", 0)),
             "retained_checkpoint_owner_device_bytes": retained_owner_bytes,
+            # Allocated for state, but without a prompt: idle or in quarantine.
+            "idle_state_device_bytes": sum(
+                size for arenas in self._known_prefix_arena_pools()
+                for _ptr, size in getattr(arenas, "device_allocations", ())
+            ),
             "retained_kv_pages": len(retained_blocks),
             "retained_kv_bytes": retained_kv_bytes,
+            # The part that no request uses now, so that dropping the prompts frees it.
+            "reclaimable_kv_bytes": sum(
+                not pool.actively_leased(page) for page in retained_blocks
+            ) * page_bytes if callable(getattr(pool, "actively_leased", None)) else 0,
             "resident_bytes": snapshot_bytes + retained_kv_bytes,
             "resident_limit_bytes": (
                 int(
@@ -9153,6 +9188,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     )
                 )
                 * max_snapshot_bytes
+                + int(getattr(self, "_prefix_retained_state_bytes_limit", 0))
                 + pool_capacity_bytes
             ),
         }
@@ -9483,22 +9519,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             # snapshots already consume part of this host allowance.
             dms_cache = getattr(self, "_dms_prefix_cache", None)
             host_remaining = max(
-                0, self._prefix_retained_state_bytes_limit
+                0, getattr(self, "_prefix_host_bytes_limit", self._prefix_retained_state_bytes_limit)
                 - (0 if dms_cache is None else int(dms_cache.nbytes)),
             )
             provider_store.trim_host_bytes(host_remaining)
-        pools: dict[int, Any] = {}
-        for entry in self._prefix_state_snapshots.values():
-            pool = getattr(entry.snapshot, "arena_pool", None)
-            if pool is not None:
-                pools[id(pool)] = pool
-        sessions = [lease.session for lease in getattr(self, "_available", ())]
-        sessions.extend(row.lease.session for row in getattr(self, "_rows", {}).values()
-                        if row.lease is not None)
-        for session in sessions:
-            pool = getattr(session, "_gguf_prefix_snapshot_arena_pool", None)
-            if pool is not None:
-                pools[id(pool)] = pool
+        self._known_prefix_arena_pools()  # Before an eviction, which can remove the last link to one.
         transient = [
             tokens
             for tokens, entry in self._prefix_state_snapshots.items()
@@ -9521,19 +9546,91 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     break
                 if key not in retained:
                     provider_store.drop(key)
-        while retained and (
-            len(retained) > self._prefix_retained_limit
-            or self._retained_prefix_device_bytes(retained, all_provider=True) > self._prefix_retained_state_bytes_limit
-        ):
-            tokens = retained.pop(0)
-            self._evict_prefix_snapshot(tokens, reason="trim_retained")
-        remaining = max(0, self._prefix_retained_state_bytes_limit
-                        - self._retained_prefix_device_bytes(retained, all_provider=True))
-        for pool in pools.values():
-            pool.trim_idle(remaining)
+        limit = self._prefix_retained_limit
+
+        def fits() -> bool:
+            charged = self._settle_stored_state(retained)
+            return charged and (limit is None or len(retained) <= limit) and (
+                self._retained_prefix_device_bytes(retained, all_provider=True)
+                <= self._prefix_retained_state_bytes_limit
+            )
+
+        if not fits():
+            retained[:] = self._prefix_eviction_order(retained)
+            while retained:
+                self._evict_prefix_snapshot(retained.pop(0), reason="trim_retained")
+                if fits():
+                    break
+
+    def _known_prefix_arena_pools(self) -> list[Any]:
+        """Every arena pool a snapshot came from, also after the snapshot is gone."""
+
+        known = self.__dict__.setdefault("_prefix_arena_pools", {})
+        entries = getattr(self, "_prefix_state_snapshots", {})
+        found = [getattr(entry.snapshot, "arena_pool", None) for entry in entries.values()]
+        sessions = [lease.session for lease in getattr(self, "_available", ())]
+        sessions.extend(row.lease.session for row in getattr(self, "_rows", {}).values()
+                        if row.lease is not None)
+        found.extend(getattr(session, "_gguf_prefix_snapshot_arena_pool", None) for session in sessions)
+        known.update({id(pool): pool for pool in found if pool is not None})
+        for key in [key for key, pool in known.items() if getattr(pool, "closed", False)]:
+            del known[key]
+        return list(known.values())
+
+    def _settle_stored_state(self, retained: Sequence[tuple[int, ...]]) -> bool:
+        """Free idle arenas, and charge the pool for all state the device still holds.
+
+        Sizing set state aside for one retained prompt per slot and for the captures
+        of running requests. What is beyond that counts in the pool's budget. An
+        evicted snapshot is not free memory yet: its arena waits for the next capture,
+        and one whose copies may still run waits in quarantine. False when the pool is
+        over its budget.
+        """
+
+        entries = self._prefix_state_snapshots
+        keep = set(retained)
+        others = [key for key in entries if key not in keep]
+        sizes = [self._retained_prefix_device_bytes((key,)) for key in entries]
+        unit = self._prefix_state_unit_bytes = max([getattr(self, "_prefix_state_unit_bytes", 0), *sizes])
+        slots = max(1, int(self.capacity))
+        state = self._retained_prefix_device_bytes(retained, all_provider=True)
+        captures = self._retained_prefix_device_bytes(others)
+        room = _gguf_prefix_reserved_state_bytes(slots, unit) - state
+        capture_room = (slots + 1) * unit - captures
+        idle_room = max(0, room) + max(0, capture_room)
+        # An operator's limit covers idle arenas too.
+        allowed = min(idle_room, max(0, self._prefix_retained_state_bytes_limit - state))
+        held = 0
+        for arenas in self._known_prefix_arena_pools():
+            arenas.trim_idle(max(0, allowed - held))
             # Quarantine remains charged but is never freed before retirement.
-            remaining = max(0, remaining - sum(size for _ptr, size in
-                                              getattr(pool, "device_allocations", ())))
+            held += sum(size for _ptr, size in getattr(arenas, "device_allocations", ()))
+        charge = getattr(self._kv_pool, "set_cached_bytes", None)
+        if not callable(charge):
+            return True
+        return charge("stored_prompts", max(0, -room) + max(0, -capture_room) + max(0, held - idle_room))
+
+    def _prefix_eviction_order(self, tokens: Sequence[tuple[int, ...]]) -> list[tuple[int, ...]]:
+        entries = self._prefix_state_snapshots
+        order = eviction_order(tokens, [key for key in tokens if entries[key].prompt_boundary])
+        return [tokens[position] for position in order]
+
+    def keep_stored_prefixes(self) -> bool:
+        """Whether stored prompts, with their KV pages, are within their share of the device.
+
+        The pool then grows for a request instead of dropping one of them. Pages that a
+        request uses too do not count: they stay without the cache. Neither does what a
+        drafter stores on the host, which has a limit of its own.
+        """
+
+        pool = self._kv_pool
+        retained = [key for key, entry in self._prefix_state_snapshots.items() if entry.retained]
+        pages = {int(page) for key in retained for page in self._prefix_state_snapshots[key].block_ids}
+        stored = (
+            self._retained_prefix_device_bytes(retained, all_provider=True)
+            + sum(not pool.actively_leased(page) for page in pages) * int(pool.page_bytes)
+        )
+        return stored <= self._prefix_retained_state_bytes_limit
 
     def _promote_prefix_snapshots(self, row: _GGUFResidentLoopRow) -> None:
         cache = self._prefix_cache
@@ -9651,6 +9748,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 self._evict_prefix_snapshot(tokens, reason="clear")
             except BaseException as exc:
                 failures.append(exc)
+        try:
+            self._settle_stored_state(())
+        except BaseException as exc:
+            failures.append(exc)
         if failures:
             for extra in failures[1:]:
                 failures[0].add_note(f"additional prefix eviction failure: {extra!r}")
@@ -9678,19 +9779,20 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         # prompts: a long prompt's transient capture otherwise pins its pages
         # after the request ends, and packed decode for the next requests
         # could not grow (24 GB card, BF16, radix on).
-        for retained_pass in (True, False):
-            for tokens, entry in tuple(self._prefix_state_snapshots.items()):
-                if bool(entry.retained) != retained_pass:
-                    continue
-                if callable(actively_leased) and any(
-                    actively_leased(int(block_id)) for block_id in entry.block_ids
-                ):
-                    continue
-                pages = len(tuple(entry.block_ids))
-                if self._evict_prefix_snapshot(tokens, reason="pool_pressure"):
-                    released += pages
-                if released >= needed:
-                    return released
+        entries = self._prefix_state_snapshots
+        self._known_prefix_arena_pools()  # Before an eviction, which can remove the last link to one.
+        order = self._prefix_eviction_order([key for key, entry in entries.items() if entry.retained])
+        order += [key for key, entry in entries.items() if not entry.retained]
+        for tokens in order:
+            block_ids = entries[tokens].block_ids
+            if callable(actively_leased) and any(actively_leased(int(block_id)) for block_id in block_ids):
+                continue
+            if self._evict_prefix_snapshot(tokens, reason="pool_pressure"):
+                released += len(block_ids)
+            if released >= needed:
+                break
+        # The state that went with them is room for pages too, once the device has it back.
+        self._settle_stored_state([key for key, entry in entries.items() if entry.retained])
         return released
 
     def rollback_admission(self, request: RequestState) -> None:

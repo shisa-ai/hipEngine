@@ -16994,6 +16994,12 @@ class Qwen35GGUFResidentSession:
             return None
         return int(evict(int(required_pages)))
 
+    def _keep_cached_prefixes(self) -> bool:
+        """Whether the pool should grow rather than ask for cached pages."""
+
+        keep = getattr(getattr(self, "_kv_pool_pressure_owner", None), "keep_stored_prefixes", None)
+        return bool(callable(keep) and keep())
+
     def create_global_device_kv_pool(
         self,
         *,
@@ -17699,6 +17705,7 @@ class Qwen35GGUFResidentSession:
             max_pages=max_pages,
             growth_chunk_pages=growth_chunk_pages,
             on_pressure=self._on_device_kv_pool_pressure,
+            keep_cached=self._keep_cached_prefixes,
             physical_bytes_for_pages=physical_bytes_for_pages,
         )
 

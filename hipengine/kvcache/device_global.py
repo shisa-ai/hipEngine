@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from hipengine.core.hip import is_out_of_memory
 from hipengine.kvcache.global_pool import GlobalKVPoolSet
 from hipengine.kvcache.pool import (
     DeviceKVContiguityError,
@@ -15,6 +16,10 @@ from hipengine.kvcache.pool import (
     KVStorageFault,
     KVPoolChunk,
 )
+
+
+# The prefix cache's entry among the charges of a pool.
+_CACHED = object()
 
 
 class GlobalDeviceKVPool:
@@ -63,6 +68,7 @@ class GlobalDeviceKVPool:
         max_pages: int | None = None,
         growth_chunk_pages: int | None = None,
         on_pressure: Callable[[int], int | None] | None = None,
+        keep_cached: Callable[[], bool] | None = None,
         physical_bytes_for_pages: Callable[[int], int] | None = None,
     ) -> None:
         if int(page_bytes) <= 0:
@@ -141,7 +147,10 @@ class GlobalDeviceKVPool:
             if growth_chunk_pages is not None
             else 1
         )
+        # When pages run short, ``keep_cached`` decides between new storage and
+        # pages of the prefix cache: True grows first, as long as the budget lasts.
         self._on_pressure = on_pressure
+        self._keep_cached = keep_cached
         self._primary_plane = sorted(planes)[0]
         self._request_allocations: dict[int, DeviceKVPoolAllocation] = {}
         self._workspace_leases: dict[str, tuple[int, ...]] = {}
@@ -219,19 +228,20 @@ class GlobalDeviceKVPool:
             return count * self.page_bytes
         return max(0, self._physical_bytes(self.current_pages + count) - self._arena_physical_bytes)
 
-    def _max_pages_within_budget(self, upper: int) -> int:
+    def _max_pages_within_budget(self, upper: int, *, budget: int | None = None) -> int:
         """Largest page count at or below ``upper`` whose physical bytes fit.
 
         The remaining budget is ``budget_bytes`` minus every private-workspace
-        charge. Binary search inverts the monotonic prospective pricing so a
-        granularity boundary is respected before any commit.
+        charge, unless the caller names a smaller one. Binary search inverts the
+        monotonic prospective pricing so a granularity boundary is respected before
+        any commit.
         """
 
         ceiling = max(0, int(upper))
-        if self._physical_bytes_for_pages is None:
+        if budget is None:
             budget = self.budget_bytes - self.private_workspace_bytes
+        if self._physical_bytes_for_pages is None:
             return max(0, min(ceiling, budget // self.page_bytes))
-        budget = self.budget_bytes - self.private_workspace_bytes
         if budget <= 0:
             return 0
         low, high = 0, ceiling
@@ -265,6 +275,21 @@ class GlobalDeviceKVPool:
         with self._lock:
             return self._arena_physical_bytes + self.private_workspace_bytes
 
+    def set_cached_bytes(self, name: str, nbytes: int) -> bool:
+        """Record what the prefix cache holds on the device beside its pages.
+
+        That memory is there already, so it counts even when it does not fit. False
+        then: the cache has to free some. Every other claim on the budget goes before it.
+        """
+
+        with self._lock:
+            self._require_open()
+            if int(nbytes) > 0:
+                self._private_workspace_reservations[_CACHED] = (str(name), int(nbytes))
+            else:
+                self._private_workspace_reservations.pop(_CACHED, None)
+            return self.budget_bytes is None or self.accounted_bytes <= self.budget_bytes
+
     def reserve_resident_bytes(self, name: str, nbytes: int) -> object:
         """Charge a resident device consumer before allocating it.
 
@@ -282,7 +307,14 @@ class GlobalDeviceKVPool:
             raise ValueError("resident consumer needs a name")
         with self._lock:
             self._require_open()
-            self._check_byte_budget(count, name=label)
+            while True:
+                try:
+                    self._check_byte_budget(count, name=label)
+                    break
+                except MemoryError:
+                    # Stored prompts give way, as long as they hold any of the budget.
+                    if _CACHED not in self._private_workspace_reservations or not self._reclaim(1):
+                        raise
             token = object()
             self._private_workspace_reservations[token] = (label, count)
             return token
@@ -506,25 +538,26 @@ class GlobalDeviceKVPool:
                     )
                     break
                 except DeviceKVContiguityError:
-                    # Enough pages, no run: give up the oldest prefix, look again.
+                    # Enough pages, no run: add to the free end of the pool, or
+                    # give up a prefix, and look again.
+                    tail = self.current_pages - self.global_pool.free_tail_boundary()
+                    if not self.global_pool.run_without_cached_pages(count):
+                        raise
                     if not (
-                        self.global_pool.run_without_cached_pages(count)
-                        and self._reclaim(1)
+                        self._grow_instead(count - tail, now_seconds=now_seconds)
+                        or self._reclaim(1)
                     ):
                         raise
                 except MemoryError:
-                    if self._reclaim(count - self.global_pool.free_pages):
+                    missing = max(1, count - self.global_pool.free_pages)
+                    if self._grow_instead(
+                        missing, now_seconds=now_seconds
+                    ) or self._reclaim(1):
                         continue
                     # Growth keeps one stable base, so only the aggregate
                     # free-page deficit needs new storage.
-                    needed = max(1, count - self.global_pool.free_pages)
-                    growth = max(self._growth_chunk_pages, needed)
-                    if self.budget_bytes is not None:
-                        remaining = (
-                            self.budget_bytes - self.accounted_bytes
-                        ) // self.page_bytes
-                        growth = min(growth, remaining)
-                    if growth < needed:
+                    growth = self._growth_within_budget(missing)
+                    if not growth:
                         self._allocation_failures += 1
                         raise MemoryError(
                             f"cannot allocate {count} KV pages within the pool budget"
@@ -600,28 +633,65 @@ class GlobalDeviceKVPool:
         free = self.global_pool.free_pages
         return bool(self._on_pressure(int(pages))) or self.global_pool.free_pages > free
 
+    def _growth_within_budget(self, missing: int) -> int:
+        """Pages to add for ``missing`` more: a chunk if it fits, 0 if ``missing`` does not."""
+
+        target = self.current_pages + max(self._growth_chunk_pages, int(missing))
+        if self._max_pages is not None:
+            target = min(target, self._max_pages_within_budget(self._max_pages))
+        growth = target - self.current_pages
+        return growth if growth >= int(missing) else 0
+
+    def _grow_instead(self, missing: int, *, now_seconds: float) -> bool:
+        """Add storage and keep the cached prefixes. False if they have to make room.
+
+        Storage returns to the device only when the pool is idle, so pages and scratch
+        memory use at most half of the budget here. What the cache holds beside its
+        pages is not part of that half: a request can have it back at any time.
+        """
+
+        if not callable(self._keep_cached) or not callable(self._grow_storage):
+            return False
+        missing = max(1, int(missing))
+        growth = self._growth_within_budget(missing)
+        if growth and self._max_pages is not None:
+            _name, cached = self._private_workspace_reservations.get(_CACHED, ("", 0))
+            half = self.budget_bytes // 2 - (self.private_workspace_bytes - cached)
+            growth = min(growth, self._max_pages_within_budget(self._max_pages, budget=half) - self.current_pages)
+        if growth < missing or not self._keep_cached():
+            return False
+        try:
+            self.grow(growth, now_seconds=now_seconds)
+        except Exception as error:
+            # The budget was fixed when the pool was made. Something else may
+            # hold that memory now, and then the cache is what can give way.
+            if not is_out_of_memory(error):
+                raise
+            return False
+        return True
+
     def _ensure_free_pages(self, pages: int, *, now_seconds: float = 0.0) -> None:
         """Make enough unowned pages available within the configured budget."""
 
         needed = int(pages)
         if needed <= 0 or self.global_pool.free_pages >= needed:
             return
-        if callable(self._on_pressure):
-            self._on_pressure(needed - self.global_pool.free_pages)
-        missing = needed - self.global_pool.free_pages
+        # One prefix at a time. It may share its pages with one that stays, and then
+        # frees none, but the state that goes with it can be room to grow.
+        while (missing := needed - self.global_pool.free_pages) > 0:
+            if self._grow_instead(missing, now_seconds=now_seconds):
+                return
+            if not self._reclaim(1):
+                break
         if missing <= 0:
             return
-        target = self.global_pool.page_capacity + max(
-            self._growth_chunk_pages, missing
-        )
-        if self._max_pages is not None:
-            target = min(target, self._max_pages_within_budget(self._max_pages))
-        if target <= self.global_pool.page_capacity:
+        growth = self._growth_within_budget(missing)
+        if not growth:
             self._allocation_failures += 1
             raise MemoryError(
                 f"cannot allocate {needed} KV pages within the pool budget"
             )
-        self.grow(target - self.global_pool.page_capacity, now_seconds=now_seconds)
+        self.grow(growth, now_seconds=now_seconds)
 
     def fork_copy_on_write(
         self,
@@ -868,7 +938,8 @@ class GlobalDeviceKVPool:
                 raise RuntimeError(
                     "cannot close global device KV pool with live request allocations"
                 )
-            if self._private_workspace_reservations:
+            # What the prefix cache holds beside its pages is not the pool's memory.
+            if any(token is not _CACHED for token in self._private_workspace_reservations):
                 raise RuntimeError("cannot close global device KV pool with private workspace")
             snapshot = self.global_pool.snapshot()
             if int(snapshot["free_pages"]) != int(snapshot["page_capacity"]):

@@ -17,7 +17,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | [Complete](#what-j-found) | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
 | **[K. Repeated host work](HOST-SCALING.md)** | After all currently scheduled work and reviews | Re-review then-current main for avoidable linear and superlinear work, including new regressions | Recheck old examples, rank current costs and verify retained changes end to end |
-| **[L. Prompt reuse](PREFIX-OWNERSHIP.md)** | P1 is [complete](PREFIX-OWNERSHIP.md#what-p1-changed); the rest when the lead says so | Trace how each family reuses prompts today | An ordinary paged-attention model reuses prompts with no prefix code of its own |
+| **[L. Prompt reuse](PREFIX-OWNERSHIP.md)** | In progress: P1 and Qwen's [retention](PREFIX-OWNERSHIP.md#retention-follows-memory) are done | Trace how each family reuses prompts today | An ordinary paged-attention model reuses prompts with no prefix code of its own |
 
 I is an investigation, not a planned rewrite. Do not run G and H at once.
 
@@ -389,7 +389,7 @@ Two older gaps in reuse were closed afterwards. `test_live_gguf_draft_prefix_reu
 
 **Question for G.** The adapter verifies one row in `execute_target_frontier` (484 lines) and several in `_execute_target_frontier_batch` (630). They share two helper calls and commit separately, so `8221e5ce7` had to record accepted rows in one of them only. Six places decide what to do when a target graph is missing. Can one row be a group of one without losing the device-side draft handoff? If so, G has one recovery path to unify per adapter instead of two.
 
-G is complete, so I is next. [L](PREFIX-OWNERSHIP.md) can start before or after I. [K](HOST-SCALING.md) waits for both.
+[L](PREFIX-OWNERSHIP.md) is in progress. I follows, so that it builds on shared prompt reuse and not on the present copies. [K](HOST-SCALING.md) waits for both.
 
 The five classes are a first pass, not the whole engine, and leaving the two PARO classes whole holds for the changes traced, not for every responsibility in them. The review names where to look next: `runtime/gguf_linear.py`, `runtime/qwen4_exp_runner.py`, `runtime/laguna_gguf_runner.py`, `runtime/nemochonk_device.py`, generation for Qwen GGUF and PARO, and loading and capacity planning.
 

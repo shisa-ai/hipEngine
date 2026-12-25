@@ -10,9 +10,10 @@ Shape: more conversations than the retained budget, each about 900 prompt
 tokens so the captured boundary sits strictly inside the prompt and is
 reusable.  Every conversation runs cold, then the newest ones are re-requested
 (they must reuse their boundary) and the oldest ones are re-requested (their
-boundary was evicted, so they must miss cleanly).  The default retained budget
-is ``max(1, capacity)`` entries, so six conversations against a four-request
-server evict the two oldest.
+boundary was evicted, so they must miss cleanly).  Only memory limits the
+retained prompts by default, so start the server with
+``HIPENGINE_GGUF_PREFIX_RETAINED_SNAPSHOTS=4``: six conversations then evict the
+two oldest.
 
 Every re-request must reproduce its cold run's generated text token for token:
 prefix reuse is only correct if the reused boundary produces the same
