@@ -145,6 +145,37 @@ def gguf_q6_k_embedding_bf16_out(
     )
 
 
+def gguf_q6_k_embedding_i32_ids_bf16_out(
+    token_ids_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    hidden_size: int,
+    vocab_size: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """The same lookup for 32-bit token ids."""
+
+    _launch_embedding(
+        "gguf_q6_k",
+        "hipengine_gguf_q6_k_embedding_i32_ids_bf16_out",
+        token_ids_ptr,
+        qweight_ptr,
+        out_ptr,
+        rows,
+        hidden_size,
+        vocab_size,
+        threads=threads,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
 def gguf_q8_0_embedding_bf16_out(
     token_ids_ptr: int,
     qweight_ptr: int,

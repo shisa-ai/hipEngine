@@ -15,6 +15,7 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from hipengine.quant import gguf_ternary
 from hipengine.quant.gguf_iq_s_tables import IQ2_S_GRID, IQ3_S_GRID
 
 QK_K = 256
@@ -55,6 +56,10 @@ class GGMLQuantizationType(IntEnum):
     MXFP4 = 39
     NVFP4 = 40
     Q1_0 = 41
+    # TernaryNet/llama.cpp ids, not assigned upstream.
+    U27_1 = 66
+    T3_2 = 67
+    U9_2 = 73
 
 
 class GGUFValueType(IntEnum):
@@ -294,6 +299,27 @@ GGUF_QUANT_LAYOUTS: dict[GGMLQuantizationType, GGUFQuantLayout] = {
     ),
     GGMLQuantizationType.Q1_0: _layout(
         GGMLQuantizationType.Q1_0, 128, 2 + 16, "uint8_blocks"
+    ),
+    GGMLQuantizationType.U27_1: _layout(
+        GGMLQuantizationType.U27_1,
+        gguf_ternary.U27_1_BLOCK,
+        gguf_ternary.U27_1_BYTES,
+        "uint8_blocks",
+        dequant_supported=True,
+    ),
+    GGMLQuantizationType.T3_2: _layout(
+        GGMLQuantizationType.T3_2,
+        gguf_ternary.T3_2_BLOCK,
+        gguf_ternary.T3_2_BYTES,
+        "uint8_blocks",
+        dequant_supported=True,
+    ),
+    GGMLQuantizationType.U9_2: _layout(
+        GGMLQuantizationType.U9_2,
+        gguf_ternary.U9_2_BLOCK,
+        gguf_ternary.U9_2_BYTES,
+        "uint8_blocks",
+        dequant_supported=True,
     ),
 }
 
@@ -912,6 +938,9 @@ _DEQUANT_BLOCKS: dict[GGMLQuantizationType, Callable[[np.ndarray], np.ndarray]] 
     GGMLQuantizationType.IQ4_XS: _dequant_iq4_xs_blocks,
     GGMLQuantizationType.MXFP4: _dequant_mxfp4_blocks,
     GGMLQuantizationType.NVFP4: _dequant_nvfp4_blocks,
+    GGMLQuantizationType.U27_1: gguf_ternary.dequant_u27_1_blocks,
+    GGMLQuantizationType.T3_2: gguf_ternary.dequant_t3_2_blocks,
+    GGMLQuantizationType.U9_2: gguf_ternary.dequant_u9_2_blocks,
 }
 
 

@@ -12,6 +12,7 @@
     "2026-12-20-gfx1151-release-q4": "2026-12-22-gfx1151-release-q4",
     "2026-12-20-gfx1151-release-ud": "2026-12-22-gfx1151-release-ud",
     "2026-12-20-gfx1151-mtp-dense": "2026-12-22-gfx1151-mtp-dense",
+    "2026-12-22-gfx1151-mtp-dense": "2026-12-24-gfx1151-mtp-dense",
     "2026-12-20-gfx1151-mtp-flash": "2026-12-22-gfx1151-mtp-flash",
     "2026-12-20-gfx1151-mtp-gemma": "2026-12-22-gfx1151-mtp-gemma",
     "2026-12-20-gfx1151-mtp-muse": "2026-12-22-gfx1151-mtp-muse",
@@ -19,7 +20,8 @@
     "2026-12-20-gfx1151-mtp-packed": "2026-12-22-gfx1151-mtp-packed",
     "2026-12-20-gfx1151-mtp-q4": "2026-12-22-gfx1151-mtp-q4",
     "2026-12-20-gfx1151-mtp-ud": "2026-12-22-gfx1151-mtp-ud",
-    "2026-12-21-nemochonk-gfx1151-release": "2026-12-22-gfx1151-release-nemo"
+    "2026-12-21-nemochonk-gfx1151-release": "2026-12-22-gfx1151-release-nemo",
+    "2026-12-22-gfx1151-release-nemo": "2026-12-25-gfx1151-nemochonk-release-nemo"
   },
   "description": "Dependency selectors for benchmark freshness classification. Paths are repo-relative globs. Refresh means a relevant execution path changed; review means a shared or ambiguous path changed.",
   "benchmarks": {
@@ -129,6 +131,15 @@
       "hipengine/loading/nemochonk*",
       "hipengine/kernels/**/*nemochonk*",
       "hipengine/quant/nemochonk*"
+    ],
+    "nemochonk_ternary": [
+      "hipengine/generation/nemochonk*",
+      "hipengine/chat/nemochonk*",
+      "hipengine/runtime/nemochonk*",
+      "hipengine/loading/nemochonk*",
+      "hipengine/kernels/**/*nemochonk*",
+      "hipengine/quant/nemochonk*",
+      "hipengine/kernels/hip_gfx1151/ternary_g128*"
     ],
     "ornith": [
       "hipengine/generation/ornith*",

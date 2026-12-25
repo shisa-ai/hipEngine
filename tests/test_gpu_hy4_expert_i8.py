@@ -261,6 +261,76 @@ def test_hy4_decode_panel_q8(k):
             free(allocation, runtime=rt)
 
 
+@pytest.mark.parametrize('rows', range(2, 9))
+def test_hy4_decode_panel_rows_equal_single_rows(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_decode_panel_q8, hy4_decode_panel_q8_rows, hy4_pack_dense_panel,
+    )
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rng = np.random.default_rng(rows)
+    rt, allocations = get_hip_runtime(), []
+    try:
+        for n, m, k in ((48, 32, 192), (32, 0, 1536), (16, 48, 3072)):
+            x = rng.standard_normal((rows, k), dtype=np.float32)
+            x[0, :16], x[-1, 16:32] = 0, 1e3
+            raw = _q8_0_pack(rng.standard_normal((n + m, k), dtype=np.float32))
+            packed = _alloc(raw.shape, np.uint8, rt, allocations)
+            hy4_pack_dense_panel(_upload(raw, rt, allocations), packed, n + m, k, runtime=rt)
+            scratch = _alloc((rows, k // 16, 5), np.int32, rt, allocations)
+            xp = _upload(x, rt, allocations)
+            one = _alloc((rows, n + m), np.float32, rt, allocations)
+            for r in range(rows):
+                hy4_decode_panel_q8(xp + r * k * 4, packed, scratch, one + r * (n + m) * 4, n + m, k, runtime=rt)
+            left, right = (_upload(np.full(rows * w + 1, np.nan, np.float32), rt, allocations) for w in (n, m))
+            pair = (packed + raw.nbytes // (n + m) * n, right, m) if m else None
+            hy4_decode_panel_q8_rows(xp, packed, scratch, left, rows, n, k, pair=pair, runtime=rt)
+            want = _download(one, (rows, n + m), np.float32, rt)
+            for ptr, w, part in ((left, n, want[:, :n]), (right, m, want[:, n:])):
+                got = _download(ptr, (rows * w + 1,), np.float32, rt)
+                assert np.isnan(got[-1])
+                np.testing.assert_array_equal(got[:-1].reshape(rows, w), part)
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
+@pytest.mark.parametrize('rows', range(1, 9))
+def test_hy4_decode_heads_equal_one_head_at_a_time(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_decode_heads_q8_rows, hy4_decode_panel_q8, hy4_pack_dense_panel,
+    )
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rng = np.random.default_rng(rows)
+    rt, allocations = get_hip_runtime(), []
+    try:
+        for heads, n, k in ((3, 32, 192), (5, 16, 512)):
+            x = rng.standard_normal((rows, heads, k), dtype=np.float32)
+            raw = _q8_0_pack(rng.standard_normal((heads * n, k), dtype=np.float32))
+            packed = _alloc(raw.shape, np.uint8, rt, allocations)
+            hy4_pack_dense_panel(_upload(raw, rt, allocations), packed, heads * n, k, runtime=rt)
+            scratch = _alloc((rows * heads, k // 16, 5), np.int32, rt, allocations)
+            xp, one = _upload(x, rt, allocations), _alloc((rows, heads, n), np.float32, rt, allocations)
+            for r in range(rows):
+                for h in range(heads):
+                    at = r * heads + h
+                    hy4_decode_panel_q8(xp + at * k * 4, packed + raw.nbytes // heads * h, scratch, one + at * n * 4,
+                                        n, k, runtime=rt)
+            out = _upload(np.full(rows * heads * n + 1, np.nan, np.float32), rt, allocations)
+            hy4_decode_heads_q8_rows(xp, packed, scratch, out, rows, heads, k, n, runtime=rt)
+            got = _download(out, (rows * heads * n + 1,), np.float32, rt)
+            assert np.isnan(got[-1])
+            np.testing.assert_array_equal(got[:-1].reshape(rows, heads, n), _download(one, (rows, heads, n), np.float32, rt))
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('live', [1, 7, 15, 16, 17, 31, 32, 33, 127, 128, 129, 512, 4096])
 def test_hy4_single_plane_q8(live):
     from hipengine.core.hip import get_hip_runtime
@@ -308,8 +378,10 @@ def test_hy4_single_plane_q8(live):
             free(allocation, runtime=rt)
 
 
-@pytest.mark.parametrize('k,force_sliced', [(192, False), (2112, True)])
-def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
+# The last shape is over the 32 MB limit and runs as launches of 256 and 32 rows.
+@pytest.mark.parametrize('rows,n,k,force_sliced', [(64, 48, 192, False), (64, 48, 2112, True),
+                                                   (288, 16384, 3072, False)])
+def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(rows, n, k, force_sliced):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import free
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
@@ -319,7 +391,7 @@ def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
     from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
     from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
 
-    rows, n = 64, 48  # 2112 exercises a short final K slice after 2048 inputs.
+    # k = 2112 exercises a short final K slice after 2048 inputs.
     rng = np.random.default_rng(29410)
     x = rng.standard_normal((rows, k), dtype=np.float32)
     raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))

@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Ternary dense prefill | Constant loop indices when storing results, so float accumulators stay in registers | U27_1 30720x5632, 4096 rows: 17.0 -> 35.6 TFLOP/s in the ablation harness; scratch 272 -> 0 bytes | pass (`tests/test_gpu_ternary_g128.py`) | kept | `hipengine/kernels/hip_gfx1151/ternary_g128.hip`

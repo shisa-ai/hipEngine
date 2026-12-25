@@ -1,0 +1,648 @@
+{
+  "gpu": "Radeon 8060S",
+  "cpu": "AMD RYZEN AI MAX+ 395",
+  "prompt_tokens": 512,
+  "outputs": 129,
+  "decode_steps": 128,
+  "capacity": 1,
+  "context": 4096,
+  "prefix_cache": "off",
+  "temperature": 0,
+  "ignore_eos": true,
+  "warmups_per_category": 1,
+  "repeats_per_category": 3,
+  "commit": "7584a08de2ef1bc912b8acae6de95116216248d0",
+  "host": {
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "tuned_active": "Current active profile: accelerator-performance",
+    "cpu_governors": {
+      "performance": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.2.0",
+    "hipcc_version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+  },
+  "environment": {
+    "argv": [
+      "/tmp/claude-1000/s/722742449037/scratchpad/bench/scripts/bench_host_env.py",
+      "--output",
+      "/tmp/claude-1000/s/722742449037/scratchpad/rates/dense-mtp/environment.json"
+    ],
+    "driver": {
+      "amdgpu_modinfo": "modinfo: ERROR: Module alias amdgpu: No such file or directory.",
+      "amdgpu_sysfs_version": null,
+      "kernel_release": "7.3.8-1-cachyos",
+      "kernel_version": "#1 SMP PREEMPT_DYNAMIC Sun, 06 Dec 2026 16:10:49 +0000",
+      "rocm_smi_driver_version": "Driver version: 7.3.8-1-cachyos"
+    },
+    "environment": {
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/claude-1000/s/722742449037/scratchpad/rates/dense-mtp/hipcc.txt",
+      "HIPENGINE_HIP_ARCH": "gfx1151",
+      "HIP_INCLUDE_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/include",
+      "HIP_LIB_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib",
+      "HIP_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel",
+      "LD_LIBRARY_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib:/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/../_rocm_sdk_core/lib:/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/../_rocm_sdk_libraries/lib",
+      "OPENBLAS_NUM_THREADS": "1",
+      "PYTHONPATH": "/tmp/claude-1000/s/722742449037/scratchpad/bench",
+      "ROCM_PATH": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel"
+    },
+    "gpu": {
+      "gfx_targets": [
+        "Name:                    amdgcn-amd-amdhsa--gfx1151",
+        "Name:                    amdgcn-amd-amdhsa--gfx11-generic"
+      ],
+      "gpu_busy_percent": "37",
+      "mem_info_gtt_total": "128849018880",
+      "mem_info_gtt_used": "17313792",
+      "mem_info_vram_total": "536870912",
+      "mem_info_vram_used": "188465152",
+      "names": [
+        "Name:                    AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "Marketing Name:          AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "Vendor Name:             CPU",
+        "Name:                    gfx1151",
+        "Marketing Name:          AMD Radeon 8060S Graphics",
+        "Vendor Name:             AMD",
+        "Name:                    amdgcn-amd-amdhsa--gfx1151",
+        "Name:                    amdgcn-amd-amdhsa--gfx11-generic"
+      ],
+      "power_dpm_force_performance_level": "auto",
+      "rocminfo_command": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocminfo",
+      "sysfs_card": "card1",
+      "sysfs_device": "/sys/class/drm/card1/device"
+    },
+    "hipcc": {
+      "source": "/tmp/claude-1000/s/722742449037/scratchpad/rates/dense-mtp/hipcc.txt",
+      "version": "HIP version: 7.17.26434-0000000\nAMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\nConfiguration file: /home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++.cfg"
+    },
+    "hostname": "gfx1151",
+    "kernel": "7.3.8-1-cachyos",
+    "machine": "x86_64",
+    "module_origins": {
+      "hipengine": "/tmp/claude-1000/s/722742449037/scratchpad/bench/hipengine/__init__.py",
+      "numpy": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/numpy/__init__.py"
+    },
+    "packages": {
+      "hipengine": "0.9.1",
+      "jinja2": "3.1.6",
+      "numpy": "2.4.6",
+      "packaging": "26.2",
+      "pyyaml": "6.0.3",
+      "rocm": "10.2.0",
+      "scipy": "1.18.1"
+    },
+    "platform": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+    "power": {
+      "ac_online": "1",
+      "cpu_governors": {
+        "performance": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "platform_profile": "performance",
+      "platform_profile_choices": "low-power balanced performance",
+      "tuned_active": "Current active profile: accelerator-performance"
+    },
+    "python": {
+      "executable": "/home/lhl/miniforge3/envs/therock102/bin/python3",
+      "prefix": "/home/lhl/miniforge3/envs/therock102",
+      "python_version": "3.12.13",
+      "version": "3.12.13 | packaged by conda-forge | (main, Mar  5 2026, 16:50:00) [GCC 14.3.0]"
+    },
+    "repo": {
+      "branch": "",
+      "commit": "7584a08de2ef1bc912b8acae6de95116216248d0",
+      "cwd": "/tmp/claude-1000/s/722742449037/scratchpad/bench",
+      "dirty": false,
+      "status": ""
+    },
+    "rocm": {
+      "rocm_package_version": "10.2.0",
+      "rocm_sdk_root": "/home/lhl/miniforge3/envs/therock102/lib/python3.12/site-packages/_rocm_sdk_devel",
+      "rocm_sdk_targets": "gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1200;gfx1201;gfx1150;gfx1151;gfx1152;gfx1153;gfx908;gfx90a;gfx942;gfx950;gfx1250",
+      "rocm_sdk_version": "10.2.0"
+    },
+    "schema": "bench_host_env.v1"
+  },
+  "models": {
+    "dense": {
+      "model": "Qwen3.8-27B Dense",
+      "quant": "GGUF `Q4_K_M`",
+      "revision": "65ca473c4b541e5be2d509e2407b7d43988dfc90",
+      "model_path": "/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf",
+      "command": [
+        "benchmarks/results/2026-12-22-gfx1151-mtp/w7900.py",
+        "dense",
+        "/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf",
+        "/tmp/claude-1000/s/722742449037/scratchpad/rates/dense-mtp.json",
+        "--mtp"
+      ],
+      "commit": "7584a08de2ef1bc912b8acae6de95116216248d0",
+      "dirty": false,
+      "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+      "manifest": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+      "peak_allocated_bytes": 26696900372,
+      "execution_profile": "production",
+      "peak_device_plus_anon_gib": 26.438777923583984,
+      "driver_sha256": "b54971a103da2959157e491b8244b79b7b2bfbbe1bd8f4512d7a83d6b211592a",
+      "by_category": {
+        "code": {
+          "min": 33.42112237111766,
+          "median": 33.42396340254146,
+          "max": 33.49645241214175,
+          "relative_stdev": 0.001042257821188515
+        },
+        "general_en": {
+          "min": 28.576504964195458,
+          "median": 28.586636726163146,
+          "max": 28.592002048623808,
+          "relative_stdev": 0.00022479002589419707
+        },
+        "general_ja": {
+          "min": 26.52012749238769,
+          "median": 26.52531958275662,
+          "max": 26.53329121912373,
+          "relative_stdev": 0.000204094298221672
+        },
+        "mixed_ja_en": {
+          "min": 30.127941273143804,
+          "median": 30.134244816478056,
+          "max": 30.14546546488931,
+          "relative_stdev": 0.00024049366859723106
+        }
+      },
+      "decode_tok_s": {
+        "min": 26.52012749238769,
+        "median": 29.359971660883808,
+        "max": 33.49645241214175,
+        "relative_stdev": 0.08516459159094124
+      },
+      "rows": [
+        {
+          "category": "code",
+          "visit": -1,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "prefill_s": 1.4200651019928046,
+          "decode_s": 4.017303134023678,
+          "wall_s": 5.437368236016482,
+          "cycles": 32,
+          "generated_draft_tokens": 133,
+          "accepted_draft_tokens": 95
+        },
+        {
+          "category": "general_en",
+          "visit": -1,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "ac2d56d4685c2e163c5445ce6d87893278ab65c4b1a0bc5d0fb41a9cb57fcb45",
+          "unique": 92,
+          "prefill_s": 0.9404052990139462,
+          "decode_s": 4.476534832967445,
+          "wall_s": 5.4169401319813915,
+          "cycles": 38,
+          "generated_draft_tokens": 148,
+          "accepted_draft_tokens": 90
+        },
+        {
+          "category": "general_ja",
+          "visit": -1,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "d0d89bc89f341b06648512555b1cf7361a08fe5f43321db3728ff42c65dd46e9",
+          "unique": 86,
+          "prefill_s": 0.9419330880045891,
+          "decode_s": 4.82698477699887,
+          "wall_s": 5.768917865003459,
+          "cycles": 41,
+          "generated_draft_tokens": 151,
+          "accepted_draft_tokens": 86
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": -1,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "prefill_s": 0.9377725810045376,
+          "decode_s": 4.237503782031126,
+          "wall_s": 5.175276363035664,
+          "cycles": 35,
+          "generated_draft_tokens": 141,
+          "accepted_draft_tokens": 92
+        },
+        {
+          "category": "code",
+          "visit": 0,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "prefill_s": 0.9442482540034689,
+          "decode_s": 3.8213001909898594,
+          "wall_s": 4.765548444993328,
+          "cycles": 31,
+          "generated_draft_tokens": 130,
+          "accepted_draft_tokens": 96
+        },
+        {
+          "category": "general_en",
+          "visit": 0,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "ac2d56d4685c2e163c5445ce6d87893278ab65c4b1a0bc5d0fb41a9cb57fcb45",
+          "unique": 92,
+          "prefill_s": 0.9364592970232479,
+          "decode_s": 4.476776399998926,
+          "wall_s": 5.4132356970221736,
+          "cycles": 38,
+          "generated_draft_tokens": 148,
+          "accepted_draft_tokens": 90
+        },
+        {
+          "category": "general_ja",
+          "visit": 0,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "d0d89bc89f341b06648512555b1cf7361a08fe5f43321db3728ff42c65dd46e9",
+          "unique": 86,
+          "prefill_s": 0.9415756800444797,
+          "decode_s": 4.825578051968478,
+          "wall_s": 5.767153732012957,
+          "cycles": 41,
+          "generated_draft_tokens": 151,
+          "accepted_draft_tokens": 86
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 0,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "prefill_s": 0.9465645840391517,
+          "decode_s": 4.2460780759574845,
+          "wall_s": 5.192642659996636,
+          "cycles": 35,
+          "generated_draft_tokens": 141,
+          "accepted_draft_tokens": 92
+        },
+        {
+          "category": "code",
+          "visit": 1,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "prefill_s": 0.9500270319986157,
+          "decode_s": 3.829587725980673,
+          "wall_s": 4.779614757979289,
+          "cycles": 31,
+          "generated_draft_tokens": 130,
+          "accepted_draft_tokens": 96
+        },
+        {
+          "category": "general_en",
+          "visit": 1,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "ac2d56d4685c2e163c5445ce6d87893278ab65c4b1a0bc5d0fb41a9cb57fcb45",
+          "unique": 92,
+          "prefill_s": 0.9488118219887838,
+          "decode_s": 4.477616629970726,
+          "wall_s": 5.426428451959509,
+          "cycles": 38,
+          "generated_draft_tokens": 148,
+          "accepted_draft_tokens": 90
+        },
+        {
+          "category": "general_ja",
+          "visit": 1,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "d0d89bc89f341b06648512555b1cf7361a08fe5f43321db3728ff42c65dd46e9",
+          "unique": 86,
+          "prefill_s": 0.9581347400089726,
+          "decode_s": 4.82652279996546,
+          "wall_s": 5.784657539974432,
+          "cycles": 41,
+          "generated_draft_tokens": 151,
+          "accepted_draft_tokens": 86
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 1,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "prefill_s": 0.9568642160156742,
+          "decode_s": 4.247659126005601,
+          "wall_s": 5.204523342021275,
+          "cycles": 35,
+          "generated_draft_tokens": 141,
+          "accepted_draft_tokens": 92
+        },
+        {
+          "category": "code",
+          "visit": 2,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "prefill_s": 0.9566708939964883,
+          "decode_s": 3.8299132679821923,
+          "wall_s": 4.786584161978681,
+          "cycles": 31,
+          "generated_draft_tokens": 130,
+          "accepted_draft_tokens": 96
+        },
+        {
+          "category": "general_en",
+          "visit": 2,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "ac2d56d4685c2e163c5445ce6d87893278ab65c4b1a0bc5d0fb41a9cb57fcb45",
+          "unique": 92,
+          "prefill_s": 0.9562331730267033,
+          "decode_s": 4.479204163013492,
+          "wall_s": 5.435437336040195,
+          "cycles": 38,
+          "generated_draft_tokens": 148,
+          "accepted_draft_tokens": 90
+        },
+        {
+          "category": "general_ja",
+          "visit": 2,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "d0d89bc89f341b06648512555b1cf7361a08fe5f43321db3728ff42c65dd46e9",
+          "unique": 86,
+          "prefill_s": 0.9588595129898749,
+          "decode_s": 4.82412825996289,
+          "wall_s": 5.782987772952765,
+          "cycles": 41,
+          "generated_draft_tokens": 151,
+          "accepted_draft_tokens": 86
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 2,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "prefill_s": 0.9621693349909037,
+          "decode_s": 4.24854784598574,
+          "wall_s": 5.210717180976644,
+          "cycles": 35,
+          "generated_draft_tokens": 141,
+          "accepted_draft_tokens": 92
+        }
+      ]
+    },
+    "dense-dflash2": {
+      "model": "Qwen3.8-27B Dense",
+      "quant": "GGUF `Q4_K_M`",
+      "revision": "65ca473c4b541e5be2d509e2407b7d43988dfc90",
+      "model_path": "/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf",
+      "command": [
+        "benchmarks/results/2026-12-24-gfx1151-mtp/dflash2.py",
+        "dense",
+        "/models/gguf/cross-182329/dense/Qwen3.8-27B-Q4_K_M.gguf",
+        "/tmp/claude-1000/s/722742449037/scratchpad/rates/dense-dflash2.json",
+        "/models/hf-hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4"
+      ],
+      "commit": "b384662543449f5311fd4c9a4c7c7c8611903e24",
+      "dirty": false,
+      "source_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+      "manifest": "1ea8480c878695fc7110e8e0ed17623ecb7108c9964a5e2a9b86c9518c82d4ff",
+      "peak_allocated_bytes": 28318049282,
+      "execution_profile": "production",
+      "peak_device_plus_anon_gib": 36.12619400024414,
+      "driver_sha256": "4718cdf20e72ff03ebf34ab06217a155a0ae652abd49431c5e395304f38afc07",
+      "draft": {
+        "path": "/models/hf-hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+        "repository": "z-lab/Qwen3.8-27B-DFlash2",
+        "revision": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4"
+      },
+      "by_category": {
+        "code": {
+          "min": 41.17255670268758,
+          "median": 41.18972633460129,
+          "max": 41.19115545943266,
+          "relative_stdev": 0.00020519511647983416
+        },
+        "general_en": {
+          "min": 31.939418580833816,
+          "median": 31.941719912344098,
+          "max": 31.957007702306655,
+          "relative_stdev": 0.00024434659789681864
+        },
+        "general_ja": {
+          "min": 21.18228679589014,
+          "median": 21.184778219267294,
+          "max": 21.187249672692225,
+          "relative_stdev": 9.5639050522681e-05
+        },
+        "mixed_ja_en": {
+          "min": 32.83741519076298,
+          "median": 32.85254084749806,
+          "max": 32.85606343550577,
+          "relative_stdev": 0.00024626378509894927
+        }
+      },
+      "decode_tok_s": {
+        "min": 21.18228679589014,
+        "median": 32.39721144653482,
+        "max": 41.19115545943266,
+        "relative_stdev": 0.22346238934023632
+      },
+      "rows": [
+        {
+          "category": "code",
+          "visit": -1,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "decode_s": 3.3067770889610983,
+          "wall_s": 12.10308900399832,
+          "draft_forwards": 24,
+          "accepted_draft_tokens": 104,
+          "proposed_draft_tokens": 153
+        },
+        {
+          "category": "general_en",
+          "visit": -1,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "e39fdc640d188aa7b77943f3e677f6123c9275e132b5d7ae856d7472c7f3bd0f",
+          "unique": 77,
+          "decode_s": 4.063275280990638,
+          "wall_s": 5.322007815993857,
+          "draft_forwards": 33,
+          "accepted_draft_tokens": 95,
+          "proposed_draft_tokens": 152
+        },
+        {
+          "category": "general_ja",
+          "visit": -1,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "f01d11da1eef74b5f9a94906793520d9935ae9307956873120206742462169d3",
+          "unique": 91,
+          "decode_s": 6.042273568047676,
+          "wall_s": 7.303697062015999,
+          "draft_forwards": 51,
+          "accepted_draft_tokens": 77,
+          "proposed_draft_tokens": 203
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": -1,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "decode_s": 3.896107497974299,
+          "wall_s": 5.15660490503069,
+          "draft_forwards": 32,
+          "accepted_draft_tokens": 96,
+          "proposed_draft_tokens": 150
+        },
+        {
+          "category": "code",
+          "visit": 0,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "decode_s": 3.1088669310556725,
+          "wall_s": 4.3668338090064935,
+          "draft_forwards": 24,
+          "accepted_draft_tokens": 104,
+          "proposed_draft_tokens": 153
+        },
+        {
+          "category": "general_en",
+          "visit": 0,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "e39fdc640d188aa7b77943f3e677f6123c9275e132b5d7ae856d7472c7f3bd0f",
+          "unique": 77,
+          "decode_s": 4.007587040949147,
+          "wall_s": 5.270166848029476,
+          "draft_forwards": 33,
+          "accepted_draft_tokens": 95,
+          "proposed_draft_tokens": 152
+        },
+        {
+          "category": "general_ja",
+          "visit": 0,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "f01d11da1eef74b5f9a94906793520d9935ae9307956873120206742462169d3",
+          "unique": 91,
+          "decode_s": 6.041369313024916,
+          "wall_s": 7.306942050985526,
+          "draft_forwards": 51,
+          "accepted_draft_tokens": 77,
+          "proposed_draft_tokens": 203
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 0,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "decode_s": 3.895780157938134,
+          "wall_s": 5.162135151040275,
+          "draft_forwards": 32,
+          "accepted_draft_tokens": 96,
+          "proposed_draft_tokens": 150
+        },
+        {
+          "category": "code",
+          "visit": 1,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "decode_s": 3.1075710229342803,
+          "wall_s": 4.3692954540019855,
+          "draft_forwards": 24,
+          "accepted_draft_tokens": 104,
+          "proposed_draft_tokens": 153
+        },
+        {
+          "category": "general_en",
+          "visit": 1,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "e39fdc640d188aa7b77943f3e677f6123c9275e132b5d7ae856d7472c7f3bd0f",
+          "unique": 77,
+          "decode_s": 4.005381266993936,
+          "wall_s": 5.268028842983767,
+          "draft_forwards": 33,
+          "accepted_draft_tokens": 95,
+          "proposed_draft_tokens": 152
+        },
+        {
+          "category": "general_ja",
+          "visit": 1,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "f01d11da1eef74b5f9a94906793520d9935ae9307956873120206742462169d3",
+          "unique": 91,
+          "decode_s": 6.042074109776877,
+          "wall_s": 7.305216652981471,
+          "draft_forwards": 51,
+          "accepted_draft_tokens": 77,
+          "proposed_draft_tokens": 203
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 1,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "decode_s": 3.8979925568564795,
+          "wall_s": 5.162578077986836,
+          "draft_forwards": 32,
+          "accepted_draft_tokens": 96,
+          "proposed_draft_tokens": 150
+        },
+        {
+          "category": "code",
+          "visit": 2,
+          "prompt": "30999185375faf64a69c36656feb378a8924224e6d0150143dcb13eb49e2109b",
+          "output": "75de99af8e4ecacd2ebf44f0772dffacbd0898aa74c2c66679ce490eb036bc08",
+          "unique": 82,
+          "decode_s": 3.107463205931708,
+          "wall_s": 4.368353141006082,
+          "draft_forwards": 24,
+          "accepted_draft_tokens": 104,
+          "proposed_draft_tokens": 153
+        },
+        {
+          "category": "general_en",
+          "visit": 2,
+          "prompt": "f0c689ee79ff6f388fc09103833c6729a299cfefb0366a379bcff7ed672ba210",
+          "output": "e39fdc640d188aa7b77943f3e677f6123c9275e132b5d7ae856d7472c7f3bd0f",
+          "unique": 77,
+          "decode_s": 4.007298303011339,
+          "wall_s": 5.278225185000338,
+          "draft_forwards": 33,
+          "accepted_draft_tokens": 95,
+          "proposed_draft_tokens": 152
+        },
+        {
+          "category": "general_ja",
+          "visit": 2,
+          "prompt": "e5b622ecc7c8655159b9764737bd5d88a388b9c236d3713e7106f84f09087309",
+          "output": "f01d11da1eef74b5f9a94906793520d9935ae9307956873120206742462169d3",
+          "unique": 91,
+          "decode_s": 6.042784767923877,
+          "wall_s": 7.307608950999565,
+          "draft_forwards": 51,
+          "accepted_draft_tokens": 77,
+          "proposed_draft_tokens": 203
+        },
+        {
+          "category": "mixed_ja_en",
+          "visit": 2,
+          "prompt": "57990ea0aa6858b2b7f75c76c21c1ed598b4a87b3dfdc41e12a7050539c06a01",
+          "output": "01d061966b1b5dbc56c97d65127833cb45a537b6e1b4df30b4d48531c3969a3b",
+          "unique": 103,
+          "decode_s": 3.8961978799197823,
+          "wall_s": 5.158171403978486,
+          "draft_forwards": 32,
+          "accepted_draft_tokens": 96,
+          "proposed_draft_tokens": 150
+        }
+      ]
+    }
+  }
+}

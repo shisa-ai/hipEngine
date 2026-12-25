@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Ternary dense prefill | Shared-memory-only fence plus s_barrier instead of __syncthreads, to keep the L0 cache | Ablation harness: 35.6 vs 35.2 TFLOP/s | n/a (kernel timing) | rejected (no gain) | `hipengine/kernels/hip_gfx1151/ternary_g128.hip`

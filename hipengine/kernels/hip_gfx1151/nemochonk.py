@@ -169,32 +169,34 @@ class NemochonkGlue:
 
     def gdp_recurrence(self, convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
                        tokens, v_heads, qk_dim, v_dim, householder, decay_stride=None, beta_stride=None,
-                       state_snapshots=0, snapshot_tokens=0):
+                       state_snapshots=0, snapshot_tokens=0,
+                       decay_min=float("-inf")):
         if decay_stride is None:
             decay_stride = v_heads
         if beta_stride is None:
             beta_stride = v_heads * householder
         self._call(
             "hipengine_nemochonk_gdp_recurrence_bf16",
-            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I),
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I, _F),
             (convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
              tokens, v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-             state_snapshots, snapshot_tokens),
+             state_snapshots, snapshot_tokens, decay_min),
         )
 
     def gdp_recurrence_prefill(self, convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
                                tokens, v_heads, qk_dim, v_dim, householder, decay_stride=None,
-                               beta_stride=None, state_snapshots=0, snapshot_tokens=0):
+                               beta_stride=None, state_snapshots=0, snapshot_tokens=0,
+                       decay_min=float("-inf")):
         if decay_stride is None:
             decay_stride = v_heads
         if beta_stride is None:
             beta_stride = v_heads * householder
         self._call(
             "hipengine_nemochonk_gdp_recurrence_prefill_bf16",
-            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I),
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I, _F),
             (convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
              tokens, v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
-             state_snapshots, snapshot_tokens),
+             state_snapshots, snapshot_tokens, decay_min),
         )
 
     def mqa_kv_append(self, k, v, k_cache, v_cache, start_pos, tokens, width):

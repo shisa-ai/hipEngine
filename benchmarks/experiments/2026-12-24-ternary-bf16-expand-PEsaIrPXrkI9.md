@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Ternary dense prefill | Unpack weights to BF16 per launch and run the existing BF16 panel product | U27_1 30720x5632, int8 vs BF16 ms: 512 rows 5.2 / 5.8, 1024 rows 10.4 / 9.3, 4096 rows 41.4 / 30.8 | pass (`tests/test_gpu_ternary_g128.py`) | kept from 1024 rows | `hipengine/runtime/nemochonk_ternary.py`

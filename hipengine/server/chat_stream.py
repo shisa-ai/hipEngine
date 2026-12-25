@@ -37,6 +37,7 @@ from hipengine.server.chat_output import (
     _xml_parameter_is_string_typed,
 )
 from hipengine.server.chat_prompt import _reasoning_initially_open_for_prompt
+from hipengine.server.chat_result_policy import tool_function
 from hipengine.server.config import _LOGGER, _model_chat_protocol_target
 from hipengine.server.continuations import _session_cache_action
 from hipengine.server.engine_calls import (
@@ -111,23 +112,17 @@ def _phase(field: str) -> str:
 
 
 class _LiveToolCalls:
-    """Tool calls streamed from the model's XML while it is still writing them."""
+    """Text and tool calls streamed while the model is still writing them."""
 
     def __init__(
         self,
-        request: ChatCompletionRequest,
-        constraint: ToolCallConstraintSpec,
+        calls: Any,
         stream: GenerationStream,
         accounting: StreamTokenAccounting | None,
     ) -> None:
         self._stream = stream
         self._accounting = accounting
-        self._xml = XMLToolStream(
-            names=constraint.tool_names,
-            string_typed=lambda name, key: _xml_parameter_is_string_typed(
-                request.tools, tool_name=name, key=key,
-            ),
-        )
+        self._calls = calls
         self.calls: dict[int, _ParsedToolCall] = {}
 
     def feed(self, parts: Iterable[Any], chunk: GenerationStreamChunk | None) -> Iterator[str]:
@@ -136,7 +131,7 @@ class _LiveToolCalls:
                 if part.field == "reasoning_content":
                     yield from self._events([(part.field, -1, "", part.text)], chunk)
                 else:
-                    yield from self._events(self._xml.feed(part.text), chunk)
+                    yield from self._events(self._calls.feed(part.text), chunk)
         except ToolStreamError as exc:
             _LOGGER.warning("Tool stream rejected: %s", exc)
             raise tool_validation_error(
@@ -175,14 +170,14 @@ class _LiveToolCalls:
 
         if answer.finish_reason == "length":
             return
-        buffered = self._xml.buffered
+        buffered = self._calls.buffered
         if buffered and not self.calls:
             return
         final_calls = answer.parsed.tool_calls
         if buffered:
             final_calls = final_calls[: len(self.calls)]
         try:
-            matches = (buffered or self._xml.state == "text") and [
+            matches = (buffered or self._calls.state == "text") and [
                 (call.name, json.loads(call.arguments)) for call in self.calls.values()
             ] == [(call.name, json.loads(call.arguments)) for call in final_calls]
         except ValueError:
@@ -193,7 +188,7 @@ class _LiveToolCalls:
             "Tool stream validation failed: parser_failed=%s stream_state=%s "
             "streamed_calls=%d parsed_calls=%d",
             answer.validation.failed,
-            self._xml.state,
+            self._calls.state,
             len(self.calls),
             len(answer.parsed.tool_calls),
         )
@@ -204,19 +199,22 @@ class _LiveToolCalls:
     def finish(self, chunk: GenerationStreamChunk | None) -> Iterator[str]:
         """Send held-back text, unless it belongs to a call that was cut short."""
 
-        if not self._xml.buffered and self._xml.state == "text":
-            yield from self._events(self._xml.finish(), chunk)
+        if not self._calls.buffered and self._calls.state == "text":
+            yield from self._events(self._calls.finish(), chunk)
 
     def unsent(self, parsed: _ParsedChatOutput) -> _ParsedChatOutput:
         """What the client has not received yet."""
 
-        if not self._xml.buffered:
+        if not self._calls.buffered:
             return replace(parsed, text="", tool_calls=(), reasoning_initially_open=False)
         content = _split_reasoning(
             parsed.text, initially_open=parsed.reasoning_initially_open,
         ).content
-        remainder = content.removeprefix(self._xml.content)
-        if content.strip() == self._xml.content.strip():
+        sent = self._calls.content
+        remainder = content.removeprefix(sent)
+        if sent and remainder == content:  # the stream leaves out space before the first word
+            remainder = content.lstrip().removeprefix(sent.lstrip())
+        if content.strip() == sent.strip():
             remainder = ""
         return replace(
             parsed,
@@ -299,6 +297,27 @@ class _LiveText:
             )
 
 
+def _live_call_stream(
+    request: ChatCompletionRequest, constraint: ToolCallConstraintSpec | None, parser: Any,
+) -> Any | None:
+    """What reads calls out of unfinished output: the model's own stream, else the XML one."""
+
+    model_stream = getattr(parser, "tool_stream", None)
+    if callable(model_stream):
+        return model_stream(
+            name for tool in request.tools or ()
+            if isinstance(name := tool_function(tool).get("name"), str) and name
+        )
+    if constraint is None or constraint.envelope != "xml":
+        return None
+    return XMLToolStream(
+        names=constraint.tool_names,
+        string_typed=lambda name, key: _xml_parameter_is_string_typed(
+            request.tools, tool_name=name, key=key,
+        ),
+    )
+
+
 async def live_chat_events(
     request: ChatCompletionRequest,
     live: LiveGeneration,
@@ -313,14 +332,14 @@ async def live_chat_events(
 
     engine = live.admitted.engine
     accounting = _stream_token_accounting(engine) if stream.include_hipengine else None
-    splitter = _ReasoningSplitter(initially_open=reasoning_initially_open)
     parser = getattr(_model_chat_protocol_target(engine), "chat_tool_parser", None)
+    splitter = _ReasoningSplitter(
+        initially_open=reasoning_initially_open, model_tags=getattr(parser, "reasoning_tags", None),
+    )
     # Some protocols frame even ordinary text with recipient markers.
     parse_whole = bool(request.tools) or getattr(parser, "buffer_chat_stream", False)
-    constraint = live.admitted.sampling.tool_call_constraint
-    tools = None
-    if parse_whole and constraint is not None and constraint.envelope == "xml":
-        tools = _LiveToolCalls(request, constraint, stream, accounting)
+    calls = _live_call_stream(request, live.admitted.sampling.tool_call_constraint, parser)
+    tools = None if calls is None or not parse_whole else _LiveToolCalls(calls, stream, accounting)
     text_deltas = _LiveText(request, splitter, stream, accounting)
     yield stream.event(chat_role)
 

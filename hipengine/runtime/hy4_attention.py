@@ -63,7 +63,7 @@ def _score_rectangles(tokens, seq, pos0, ring_rows):
 
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
                       seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None,
-                      score_product=None, score_scratch=None, active=None):
+                      score_product=None, score_scratch=None, active=None, active_stride=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
 
     query is token-major [tokens, heads, head_dim]; the rocBLAS leading
@@ -85,9 +85,10 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores
             score_product = full_scores
         score_product(blas, query, keys, scores, tokens, heads, head_dim, seq,
-                      _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime)
+                      _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime,
+                      view=(pos0, window, ring_rows))
     if active is not None:
-        hy4_sparse_mask(scores, active, pos0, tokens, heads, runtime=runtime)
+        hy4_sparse_mask(scores, active, pos0, tokens, heads, stride=active_stride, runtime=runtime)
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
                           runtime=runtime, library=library)
     if tokens == 1:
@@ -98,7 +99,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
         )
     else:
         if value_product is not None and value_product(blas, keys, scores, values, tokens, heads, head_dim,
-                                                       kv_rank, seq, scratch=score_scratch):
+                                                       kv_rank, seq, scratch=score_scratch,
+                                                       view=(pos0, window, ring_rows)):
             return
         # C[h] = K[:, :kv_rank]^T P[h]: ldc strides tokens, so values lands token-major.
         blas.sgemm_strided_batched(

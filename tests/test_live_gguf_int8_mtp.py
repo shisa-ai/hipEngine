@@ -97,6 +97,7 @@ _MAX_TIES = 2
 def _distance(actual, expected, dtype, size):
     left, right = (_read(DeviceBuffer(b.ptr, size)).view(dtype).astype(np.float64)
                    for b in (actual, expected))
+    assert np.isfinite(left).all() and np.isfinite(right).all()
     return float(np.linalg.norm(left - right) / max(np.linalg.norm(right), 1e-30))
 
 
@@ -134,6 +135,18 @@ def _assert_live_state(target, reference, *, exact=False, kv_bound=_KV_BOUND):
     for name, distance in distances.items():
         bound = _LINEAR_STATE_BOUND if name.startswith("layer_") else kv_bound
         assert distance <= (0 if exact else bound), distances
+
+
+def test_state_bounds_detect_a_state_one_token_off(sessions):
+    target, reference = sessions
+    prompt = (9707, 11, 220, 264)
+    root = int(target.prefill(prompt, use_bulk=False, return_logits=False).token_id)
+    target.step(root, return_logits=False)
+    reference.prefill(prompt + (root + 1,), use_bulk=False, return_logits=False)
+    distances = _state_distances(target, reference)
+    assert max(distances.values()) > 2 * _LINEAR_STATE_BOUND, distances
+    with pytest.raises(AssertionError):
+        _assert_live_state(target, reference)
 
 
 def _step_scores(session, token):

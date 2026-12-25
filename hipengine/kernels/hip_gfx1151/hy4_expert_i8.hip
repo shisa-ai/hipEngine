@@ -161,30 +161,32 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false, bool SharedScale = false>
+template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false, bool SharedScale = false,
+          bool RowsFirst = false>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_row0, const int32_t* __restrict__ tile_cnt,
     const int32_t* __restrict__ out_row, float* __restrict__ out, int rows, int n, int k, int begin = 0, int end = 0) {
   const int lane = threadIdx.x;
+  const int column = RowsFirst ? blockIdx.y : blockIdx.x, pair = RowsFirst ? blockIdx.x : blockIdx.y;
   const int r = lane & 15;
   const int nb = k >> 5;
-  const int tile = blockIdx.y * 2 + (lane >> 4);
+  const int tile = pair * 2 + (lane >> 4);
   const int expert = tile_expert[tile];
   const int srow = tile_row0[tile] + r;
   const bool row_ok = r < tile_cnt[tile];
   const int64_t plane_stride = (int64_t)nb * rows * 32;
   const int64_t row_bytes = Q8 ? static_cast<int64_t>(nb) * 34 : static_cast<int64_t>(nb >> 3) * 144;
   const int64_t expert_bytes = row_bytes * n;
-  const int cbase = blockIdx.x * 16;
+  const int cbase = column * 16;
 
   // A side: lanes 2s (lower half) and 17+2s (upper half) hold weight column
   // cbase + s of their half's expert.
   const bool a_low = (lane & 1) == 0 && lane < 16;
   const bool a_high = (lane & 1) == 1 && lane >= 17;
   const int a_s = a_low ? (lane >> 1) : (a_high ? ((lane - 17) >> 1) : 0);
-  const int a_expert = tile_expert[blockIdx.y * 2 + (a_low ? 0 : 1)];
+  const int a_expert = tile_expert[pair * 2 + (a_low ? 0 : 1)];
 
   float sum[2][8];
 #pragma unroll
@@ -210,7 +212,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int col = cbase + c * 8 + a_s;
     if constexpr (Panel) {
       // Each head owns whole panels; the two half-waves can address different heads.
-      wbase[c] = qweight + (PerHead ? a_expert * expert_bytes : 0) + (int64_t)blockIdx.x * nb * 544;
+      wbase[c] = qweight + (PerHead ? a_expert * expert_bytes : 0) + (int64_t)column * nb * 544;
     } else {
       wbase[c] = qweight + a_expert * expert_bytes + static_cast<int64_t>(col < n ? col : 0) * row_bytes;
     }
@@ -336,6 +338,22 @@ int launch_gemm(const int8_t* planes, const float* da, const float* xsum, const 
                 const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt,
                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles, hipStream_t stream) {
   const dim3 block(32);
+  if constexpr (Panel && !PerHead) {
+    // A matrix larger than the 32 MB last-level cache would be read from DRAM
+    // again for every 32 rows. All rows of a panel run together instead, 256 at
+    // a time so that their activations stay cached too.
+    if (static_cast<int64_t>(n) * k > (int64_t{32} << 20)) {
+      for (int first = 0; first < tiles; first += 16) {
+        const int count = tiles - first < 16 ? tiles - first : 16;
+        hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel, PerHead, false, false, true>),
+                           dim3(count / 2, n / 16), block, 0, stream, planes, da, xsum, qweight, tile_expert + first,
+                           tile_row0 + first, tile_cnt + first, out_row, out, rows, n, k, 0, 0);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess) return static_cast<int>(status);
+      }
+      return 0;
+    }
+  }
   const dim3 grid(static_cast<unsigned>((n + 15) / 16), static_cast<unsigned>(tiles / 2));
   hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel, PerHead>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
                      tile_row0, tile_cnt, out_row, out, rows, n, k);
@@ -596,6 +614,107 @@ extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* pane
   if (status != hipSuccess) return status;
   hy4_decode_panel<<<n / 16 + m / 16, 256, 0, stream>>>(reinterpret_cast<const i32x4*>(scratch), scales,
                                                        panels, out, k / 32, n / 16, second, other);
+  return hipGetLastError();
+}
+
+// hy4_decode_panel for R activation rows: each weight is read once for all of them.
+// With per_head > 0, that many consecutive panels belong to one head and every
+// row carries one activation vector per head.
+template <int R>
+__global__ void hy4_decode_panel_rows(const i32x4* codes, const float* scales, const uint8_t* panels, float* out,
+                                      int nb, int split, const uint8_t* second, float* other, int n, int m,
+                                      int per_head) {
+  int index = blockIdx.x, width = n;
+  if (index >= split) {
+    index -= split;
+    panels = second;
+    out = other;
+    width = m;
+  }
+  const int stride = per_head ? split / per_head * 2 * nb : 2 * nb, first = per_head ? index / per_head * 2 * nb : 0;
+  __shared__ float partial[R][8][16];
+  const int wave = threadIdx.x / 32, col = threadIdx.x & 15, side = (threadIdx.x >> 4) & 1;
+  const uint8_t* panel = panels + (int64_t)index * nb * 544;
+  float sum[R] = {};
+  for (int b = wave; b < nb; b += 8) {
+    const i32x4 w = reinterpret_cast<const i32x4*>(panel + b * 512)[threadIdx.x & 31];
+    const float d = (float)reinterpret_cast<const _Float16*>(panel + nb * 512)[b * 16 + col];
+    i32x4 x[R];
+    float s[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const int at = r * stride + first + 2 * b + side;
+      x[r] = codes[at];
+      s[r] = scales[at];
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      int dot = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dot = __builtin_amdgcn_sudot4(true, w[j], true, x[r][j], dot, false);
+      sum[r] += s[r] * d * dot;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    sum[r] += __shfl_xor(sum[r], 16);
+    if (!side) partial[r][wave][col] = sum[r];
+  }
+  __syncthreads();
+  const int r = threadIdx.x / 16;
+  if (r < R) {  // R <= 8 fits the block's 16 groups of 16.
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[r][i][col];
+    out[(int64_t)r * width + index * 16 + col] = total;
+  }
+}
+
+extern "C" int hipengine_hy4_decode_panel_q8_rows(const float* x, const uint8_t* panels, int8_t* scratch, float* out,
+                                                  int rows, int n, int k, const uint8_t* second, float* other, int m,
+                                                  hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || rows < 2 || rows > 8 || n <= 0 || n % 16 || k <= 0 || k % 64 ||
+      k / 32 > 65535 || m < 0 || m % 16 || (m && (!second || !other)))
+    return hipErrorInvalidValue;
+  float* scales = reinterpret_cast<float*>(scratch + (int64_t)rows * k);
+  hy4_decode_stage<16><<<(rows * k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, rows * (k / 16));
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const i32x4* codes = reinterpret_cast<const i32x4*>(scratch);
+  switch (rows) {
+#define ROWS(R) \
+  case R: \
+    hy4_decode_panel_rows<R><<<n / 16 + m / 16, 256, 0, stream>>>(codes, scales, panels, out, k / 32, n / 16, second, \
+                                                                  other, n, m, 0); \
+    break;
+    ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8)
+#undef ROWS
+  }
+  return hipGetLastError();
+}
+
+// out[r, h] = w[h] @ x[r, h] for a head-major panel matrix [heads, n, k].
+extern "C" int hipengine_hy4_decode_heads_q8_rows(const float* x, const uint8_t* panels, int8_t* scratch, float* out,
+                                                  int rows, int heads, int n, int k, hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || rows < 1 || rows > 8 || heads <= 0 || heads > 1024 || n <= 0 || n % 16 ||
+      n > 65535 || k <= 0 || k % 64 || k > 65535)
+    return hipErrorInvalidValue;
+  const int64_t values = (int64_t)rows * heads * k;
+  float* scales = reinterpret_cast<float*>(scratch + values);
+  hy4_decode_stage<16><<<(values + 127) / 128, 128, 0, stream>>>(x, scratch, scales, values / 16);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const i32x4* codes = reinterpret_cast<const i32x4*>(scratch);
+  const int count = heads * (n / 16);
+  switch (rows) {
+#define ROWS(R) \
+  case R: \
+    hy4_decode_panel_rows<R><<<count, 256, 0, stream>>>(codes, scales, panels, out, k / 32, count, nullptr, nullptr, \
+                                                        heads * n, 0, n / 16); \
+    break;
+    ROWS(1) ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6) ROWS(7) ROWS(8)
+#undef ROWS
+  }
   return hipGetLastError();
 }
 

@@ -4,8 +4,8 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.11.0.** A broad GPU kernel optimization and tuning pass, fixes from a correctness review of model prompts and reasoning, and native tool calls for Hy4 Flash and Gemma 4.
-See the [release notes](CHANGELOG.md#v0110---2026-12-22) for scope and limitations.
+**Current release: v0.12.0.** DFlash2 speculative decoding for Qwen3.8-27B on Radeon 8060S, automatic recovery from GPU stalls, and correct output when plain and MTP requests overlap.
+See the [release notes](CHANGELOG.md#v0120---2026-12-24) for scope and limitations.
 
 ## Why use hipEngine?
 
@@ -37,10 +37,11 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | --- | --- | --- |
 | [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | BF16 safetensors | `gfx1100`, `gfx1151` (untested) |
 | [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
-| [Hy4 Flash](docs/API.md#hy4-flash-text-inference) (requires SSD) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | `gfx1151` |
+| [Hy4 / Hy4.1 Flash](docs/model-cards/MODEL-HY4.1-FLASH.md) (requires SSD) | [Native INT4 (4.1)](https://huggingface.co/tencent/Hy4.1-flash-INT4), GGUF [`Q4_K_M` (4.0)](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | `gfx1151` |
 | [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) with NVFP4 experts | `gfx1100`, `gfx1151` |
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | `gfx1151` |
 | [Maple-Preview 20B-A1B](docs/campaigns/MAPLE.md) | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | `gfx1100`, `gfx1151`, `sm_120a` |
+| [Mistral 5 Flash 422B-A24B](docs/model-cards/MODEL-NEMOCHONK-FLASH.md) | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | `gfx1151` |
 | [Mistral 5 Nano 95B-A7B](docs/model-cards/MODEL-NEMOCHONK.md) | [BF16 + MXFP4 safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `gfx1151` |
 | [Muse Glimmer 1.5 30B](docs/API.md#muse-glimmer-15) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | `gfx1100`, `gfx1151` |
 | [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | GGUF [`Q4_K_M`](https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF?show_file_info=Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf) | `gfx1151` |
@@ -52,7 +53,7 @@ for exact checkpoints, additional quantizations and GPU-specific feature limits.
 | [Qwen4 35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | `gfx1100`, `gfx1151` |
 
 For images, [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer need separate
-vision files. [NemoChonk](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
+vision files. [NemoChonk Nano](docs/API.md#nemochonk-on-strix-halo) includes vision weights.
 [Flash-Next](docs/API.md#qwen4exp-bounded-multimodal-chat) also accepts short videos.
 
 ### Other models
@@ -125,7 +126,7 @@ decode steps.
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
 
-Prompt processing uses 4,096 input tokens except Hy4 (8K), Laguna and Maple.
+Prompt processing uses 4,096 input tokens except Laguna and Maple.
 Text generation uses 512 input tokens and 128 decode steps; the MTP column
 uses separate workloads. Compare decoding modes using matched runs in the
 benchmark report, not adjacent columns.
@@ -133,18 +134,19 @@ benchmark report, not adjacent columns.
 | Model | Quant | Prompt processing | Text generation | With MTP |
 | --- | --- | ---: | ---: | ---: |
 | Gemma 4 26B-A4B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF?show_file_info=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) | **1923.3** | **43.0** | **78.9** |
-| Hy4 Flash (8K) | GGUF [`Q4_K_M`](https://huggingface.co/nace-ai/Hy4-flash-GGUF?show_file_info=Hy4-flash-Q4_K_M-00001-of-00003.gguf) | 233.64 | 15.26 | — |
+| Hy4.1 Flash | [Native INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) | **427.1** | **19.0** | **37.0** (DFly) |
 | Inkling 2 Mini | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF?show_file_info=Inkling-2-Mini-UD-Q4_K_M.gguf) | **861.9** | **41.1** | 34.8 (DSpark) |
 | Laguna S 2.1 | GGUF [`Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF?show_file_info=laguna-s-2.1-Q4_K_M.gguf) | **654.2** | **23.2** | — |
 | Maple-Preview | [2-bit](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | **754.5** | **153.2** | — |
 | Muse Glimmer 1.5 30B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF?show_file_info=Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf) | **616.5** | **14.0** | 36.8 (DFlash2) |
+| NemoChonk Flash 422B-A24B | [Ternary GGUF](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF) | **628.3** | **15.3** | — |
 | NemoChonk Nano 95B-A7B | [W8 + MXFP4](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | **2441.1** | **44.7** | 63.3 |
 | Ornith 1.5 35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-Q4_K_M.gguf) | **2498.5** | **68.5** | 60.5 |
 | Qwen3.6-35B-A3B | GGUF [`Q4_K_M`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-Q4_K_M.gguf) | **2500.3** | **68.4** | — |
 | Qwen3.6-35B-A3B | GGUF [`UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF?show_file_info=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf) | **2472.4** | **60.7** | 67.2 |
 | Qwen3.6-35B-A3B | [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | **1793.2** | **68.7** | **70.7** |
 | Qwen3.8 Flash-Next | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF?show_file_info=UD-Q4_K_XL%2FQwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf) | **1628.2** | **18.9** | **43.3** |
-| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **27.5** |
+| Qwen3.8-27B Dense | GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/65ca473?show_file_info=Qwen3.8-27B-Q4_K_M.gguf) | **570.7** | **12.1** | **32.4** (DFlash2) |
 | Qwen4-35B-A3B | GGUF [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF?show_file_info=UD-Q4_K_XL%2FQwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf) | **2852.3** | **56.9** | 64.1 |
 
 ### NVIDIA RTX PRO 6000 Blackwell — 96 GB (`sm_120a`)

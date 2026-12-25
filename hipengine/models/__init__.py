@@ -4,7 +4,7 @@ from hipengine.models.base import DEFAULT_GENERATION_SURFACES, ModelPlugin, gene
 from hipengine.models.vibevoice_asr import VIBEVOICE_ASR, VibeVoiceASRModel
 from hipengine.models.vibevoice_tts import VIBEVOICE_TTS, VibeVoiceTTSModel
 from hipengine.models.gemma4 import GEMMA4_GGUF, Gemma4GGUFModel
-from hipengine.models.hy4 import HY4_GGUF, Hy4GGUFModel
+from hipengine.models.hy4 import HY4_FLASH, HY4_GGUF, Hy4FlashModel, Hy4GGUFModel
 from hipengine.models.inkling2_mini import INKLING2_MINI
 from hipengine.models.kv_capabilities import (
     KVCapabilityDeclaration,
@@ -107,7 +107,9 @@ __all__ = [
     "DEFAULT_GENERATION_SURFACES",
     "GEMMA4_GGUF",
     "Gemma4GGUFModel",
+    "HY4_FLASH",
     "HY4_GGUF",
+    "Hy4FlashModel",
     "Hy4GGUFModel",
     "LAGUNA_GGUF",
     "LLAMA_ARCHITECTURE",

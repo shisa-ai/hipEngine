@@ -241,3 +241,17 @@ def test_bench_tables_check_committed_readme():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_nemochonk_checkpoints_get_their_own_labels():
+    flash = "/models/gguf/TernaryNet-T-NemoChonk-Flash-422B"
+    assert registry._infer_model_name(flash, "nemo-flash") == "NemoChonk Flash 422B-A24B"
+    assert registry._infer_quant(flash, "nemo-flash") == "GGUF ternary (2.0 bpw)"
+    assert registry._infer_model_name("/models/NemoChonk-Nano-95B-A7B-Preview", "nemo") == "NemoChonk Nano 95B-A7B"
+    paths = {
+        family: registry.dependency_paths(registry.load_catalog(REPO_ROOT), "release-rates", family, "gfx1151")[0]
+        for family in ("nemochonk", "nemochonk_ternary")
+    }
+    assert registry._infer_family("NemoChonk Flash 422B-A24B", "GGUF ternary (2.0 bpw)") == "nemochonk_ternary"
+    assert registry._infer_family("NemoChonk Nano 95B-A7B", "W8 + MXFP4") == "nemochonk"
+    assert set(paths["nemochonk_ternary"]) - set(paths["nemochonk"]) == {"hipengine/kernels/hip_gfx1151/ternary_g128*"}

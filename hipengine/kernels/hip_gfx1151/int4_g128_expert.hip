@@ -1,0 +1,474 @@
+// Routed experts on symmetric INT4 group-128 weights for gfx1151.
+//
+// One expert is [n][k / 2] code bytes followed by [n][k / 128] BF16 scales. A
+// code byte holds the even value in its low nibble and the odd value in its high
+// nibble, both offset binary (q + 8). Decode moves a nibble to the top of its
+// byte and flips the sign bit, giving 16 * q as a signed byte. Prefill applies
+// the offset and scale in one FP16 fma. Neither needs a sum correction.
+//
+// Activations are reordered to match: each 32-value block is staged as its even
+// values, then its odd values, and one 16-byte weight load feeds both halves.
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+using h16 = _Float16 __attribute__((ext_vector_type(16)));
+using u8v = uint8_t __attribute__((ext_vector_type(16)));
+using f8 = float __attribute__((ext_vector_type(8)));
+
+namespace {
+constexpr int kSuper = 256;  // values sharing one activation scale in prefill
+
+__device__ __forceinline__ float bf16_at(const uint16_t *p, int i) { return __uint_as_float((uint32_t)p[i] << 16); }
+__device__ __forceinline__ uint32_t low_codes(uint32_t v) { return ((v << 4) & 0xF0F0F0F0u) ^ 0x80808080u; }
+__device__ __forceinline__ uint32_t high_codes(uint32_t v) { return (v & 0xF0F0F0F0u) ^ 0x80808080u; }
+__device__ __forceinline__ int64_t expert_size(int n, int k) { return (int64_t)n * (k / 2 + k / 128 * 2); }
+
+__device__ __forceinline__ float swiglu(float g, float u, float limit) {
+  if (limit != 0.f) {
+    g = fminf(g, limit);
+    u = fminf(fmaxf(u, -limit), limit);
+  }
+  // Same stable sigmoid and multiply order as hy4_swiglu_f32.
+  const float z = expf(-fabsf(g));
+  const float sigmoid = g >= 0.f ? 1.f / (1.f + z) : z / (1.f + z);
+  return (g * sigmoid) * u;
+}
+
+// ---------------------------------------------------------------- prefill
+
+// One wave per (compact row, 256 values). A power-of-two scale puts |v| < 512.
+__global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ map, const int *__restrict__ mask,
+                           _Float16 *__restrict__ parts, float *__restrict__ scale, int rows, int ns) {
+  const int lane = threadIdx.x & 31, slot = (lane >> 1) | ((lane & 1) << 4);
+  const int64_t ix = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (ix >= (int64_t)rows * ns) return;
+  const int row = ix / ns, sb = ix % ns;
+  float v[8] = {}, peak = 0.f;
+  if (mask[row]) {
+    const float *in = x + ((int64_t)(map ? map[row] : row) * ns + sb) * kSuper + lane;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = in[j * 32];
+      peak = fmaxf(peak, fabsf(v[j]));
+    }
+  }
+#pragma unroll
+  for (int m = 16; m; m >>= 1) peak = fmaxf(peak, __shfl_xor(peak, m, 32));
+  const int exponent = max(-118, (int)(__float_as_uint(peak) >> 23) - 127 - 8);
+  const float inv = __uint_as_float((uint32_t)(127 - exponent) << 23);
+  if (!lane) scale[(int64_t)sb * rows + row] = __uint_as_float((uint32_t)(127 + exponent - 4) << 23);
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    parts[(((int64_t)sb * 8 + j) * rows + row) * 32 + slot] = (_Float16)(v[j] * inv);
+}
+
+__device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
+
+// B matrices project one input through B weight tensors over the same 32 columns
+// and up to four groups of eight compact rows.
+template <int B, int Groups>
+__device__ __forceinline__ void accumulate(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
+                                           const uint8_t *const (&codes)[B], const uint16_t *const (&ws)[B],
+                                           f8 (&acc)[B][Groups], int rows, int ra, int ns) {
+  for (int sb = 0; sb < ns; ++sb) {
+    float ad[Groups][8];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+      const float a = scale[(int64_t)sb * rows + ra + 8 * g];
+#pragma unroll
+      for (int s = 0; s < 8; ++s) ad[g][s] = __shfl(a, 2 * s, 32);
+    }
+    // One scale for the block: the smaller group's ratio goes into its FP16 weights.
+    float d[B];
+    _Float16 ratio[B][2];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const float d0 = bf16_at(ws[b], sb * 2), d1 = bf16_at(ws[b], sb * 2 + 1);
+      d[b] = fmaxf(fmaxf(fabsf(d0), fabsf(d1)), 0x1p-126f);
+      const float inv = 1.f / d[b];
+      ratio[b][0] = (_Float16)(d0 * inv);
+      ratio[b][1] = (_Float16)(d1 * inv);
+    }
+    f8 sum[B][Groups] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      h16 even[B], odd[B];
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        u8v w;
+        __builtin_memcpy(&w, codes[b] + (sb * 8 + j) * 16, 16);
+        const _Float16 r = ratio[b][j / 4] * (_Float16)16, zero = r * (_Float16)-8;
+        even[b] = __builtin_elementwise_fma(__builtin_convertvector(w & (uint8_t)15, h16), (h16)r, (h16)zero);
+        odd[b] = __builtin_elementwise_fma(__builtin_convertvector(w >> (uint8_t)4, h16), (h16)r, (h16)zero);
+      }
+#pragma unroll
+      for (int g = 0; g < Groups; ++g) {
+        const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 32);
+#pragma unroll
+        for (int b = 0; b < B; ++b) sum[b][g] = dot(a[1], odd[b], dot(a[0], even[b], sum[b][g]));
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b)
+#pragma unroll
+      for (int g = 0; g < Groups; ++g)
+#pragma unroll
+        for (int s = 0; s < 8; ++s) acc[b][g][s] = fmaf(ad[g][s] * d[b], sum[b][g][s], acc[b][g][s]);
+  }
+}
+
+template <int Groups>
+__device__ __forceinline__ void project(const _Float16 *parts, const float *scale, const uint8_t *raw, const int *te,
+                                        const int *tr, const int *tc, const int *route, float *out, int rows, int n,
+                                        int k) {
+  const int lane = threadIdx.x, col = blockIdx.x * 32 + lane, tile = blockIdx.y, r0 = tr[tile];
+  const uint8_t *expert = raw + te[tile] * expert_size(n, k);
+  const int c = col < n ? col : 0;
+  const uint8_t *const codes[1] = {expert + (int64_t)c * (k / 2)};
+  const uint16_t *const ws[1] = {reinterpret_cast<const uint16_t *>(expert + (int64_t)n * (k / 2)) + c * (k / 128)};
+  f8 acc[1][Groups] = {};
+  accumulate<1, Groups>(parts, scale, codes, ws, acc, rows, r0 + ((lane & 15) >> 1), k / kSuper);
+  if (col >= n) return;
+  const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
+#pragma unroll
+  for (int g = 0; g < Groups; ++g)
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const int rel = 8 * g + s;
+      if (rel < count) {
+        const int y = route ? route[r0 + rel] : r0 + rel;
+        if (y >= 0) out[(int64_t)y * n + col] = acc[0][g][s];
+      }
+    }
+}
+
+// Adjacent tiles of one expert share their weight loads: the even tile writes both.
+// Returns the row groups this wave owns, zero when its partner covers the tile.
+__device__ __forceinline__ int owned_groups(const int *te, const int *tr, const int *tc, int tile, int tiles) {
+  const int count = tc[tile], first = tile & ~1;
+  if (count == 0) return 0;
+  if (first + 1 < tiles && te[first] == te[first + 1] && tc[first] == 16 && tc[first + 1] > 0 &&
+      tr[first + 1] == tr[first] + 16)
+    return tile != first ? 0 : (tc[first + 1] <= 8 ? 3 : 4);
+  return count <= 8 ? 1 : 2;
+}
+
+__global__ __launch_bounds__(32) void expert_g128(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
+                                                  const uint8_t *__restrict__ raw, const int *__restrict__ te,
+                                                  const int *__restrict__ tr, const int *__restrict__ tc,
+                                                  const int *__restrict__ route, float *__restrict__ out, int rows,
+                                                  int n, int k) {
+  switch (owned_groups(te, tr, tc, blockIdx.y, gridDim.y)) {
+    case 1: return project<1>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 2: return project<2>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 3: return project<3>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+    case 4: return project<4>(parts, scale, raw, te, tr, tc, route, out, rows, n, k);
+  }
+}
+
+template <int Groups>
+__device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float *scale, const uint8_t *gate,
+                                             const uint8_t *up, const int *te, const int *tr, const int *tc, float *out,
+                                             int rows, int n, int k, float limit) {
+  const int lane = threadIdx.x, col = blockIdx.x * 32 + lane, tile = blockIdx.y, r0 = tr[tile];
+  const int64_t base = te[tile] * expert_size(n, k), c = col < n ? col : 0;
+  const int64_t code = base + c * (k / 2), sc = base + (int64_t)n * (k / 2) + c * (k / 128) * 2;
+  const uint8_t *const codes[2] = {gate + code, up + code};
+  const uint16_t *const ws[2] = {reinterpret_cast<const uint16_t *>(gate + sc),
+                                 reinterpret_cast<const uint16_t *>(up + sc)};
+  f8 acc[2][Groups] = {};
+  accumulate<2, Groups>(parts, scale, codes, ws, acc, rows, r0 + ((lane & 15) >> 1), k / kSuper);
+  if (col >= n) return;
+  const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
+#pragma unroll
+  for (int g = 0; g < Groups; ++g)
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+      if (8 * g + s < count)
+        out[((int64_t)r0 + 8 * g + s) * n + col] = swiglu(acc[0][g][s], acc[1][g][s], limit);
+}
+
+__global__ __launch_bounds__(32) void expert_gate_up_g128(
+    const _Float16 *__restrict__ parts, const float *__restrict__ scale, const uint8_t *__restrict__ gate,
+    const uint8_t *__restrict__ up, const int *__restrict__ te, const int *__restrict__ tr, const int *__restrict__ tc,
+    float *__restrict__ out, int rows, int n, int k, float limit) {
+  switch (owned_groups(te, tr, tc, blockIdx.y, gridDim.y)) {
+    case 1: return gate_up_tile<1>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 2: return gate_up_tile<2>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 3: return gate_up_tile<3>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+    case 4: return gate_up_tile<4>(parts, scale, gate, up, te, tr, tc, out, rows, n, k, limit);
+  }
+}
+
+// ----------------------------------------------------------------- decode
+
+// int8 codes with one FP32 scale per 32 values. Each eight values are stored as
+// four even then four odd ones, matching the two nibble planes of a weight word.
+__global__ void stage_dot4(const float *__restrict__ x, int8_t *__restrict__ codes, float *__restrict__ scales,
+                           int64_t blocks) {
+  const int lane = threadIdx.x & 31;
+  const int64_t b = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (b >= blocks) return;
+  const float v = x[b * 32 + lane];
+  float peak = fabsf(v);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+  const float scale = peak / 127.f, inv = scale > 0.f ? 1.f / scale : 0.f;
+  codes[b * 32 + ((lane & ~7) | ((lane & 7) >> 1) | ((lane & 1) << 2))] =
+      max(-127, min(127, __float2int_rn(isfinite(inv) ? v * inv : (scale > 0.f ? v / scale : 0.f))));
+  if (!lane) scales[b] = scale;
+}
+
+// A wave owns one output column. Each lane reads eight code bytes per 512 inputs.
+__device__ __forceinline__ float column_dot4(const int4 *codes, const float *scales, const uint2 *w, const uint16_t *ws,
+                                             int k) {
+  const int lane = threadIdx.x & 31;
+  float sum = 0.f;
+  for (int b = 0; b < k / 512; ++b) {
+    const int i = b * 32 + lane;
+    const uint2 p = w[i];
+    const int4 x = codes[i];
+    int d = __builtin_amdgcn_sudot4(true, low_codes(p.x), true, x.x, 0, false);
+    d = __builtin_amdgcn_sudot4(true, high_codes(p.x), true, x.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, low_codes(p.y), true, x.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, high_codes(p.y), true, x.w, d, false);
+    sum = fmaf(scales[i >> 1] * bf16_at(ws, i >> 3), (float)d, sum);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_down(sum, o, 32);
+  return sum * 0.0625f;
+}
+
+// The same column for M activation rows, so that its weights are read once.
+template <int M>
+__device__ __forceinline__ void column_shared(const int4 *codes, const float *scales, const int *rows, const uint2 *w,
+                                              const uint16_t *ws, int k, float *out) {
+  const int lane = threadIdx.x & 31;
+  float sum[M] = {};
+  for (int b = 0; b < k / 512; ++b) {
+    const int i = b * 32 + lane;
+    const uint2 p = w[i];
+    const uint32_t q[4] = {low_codes(p.x), high_codes(p.x), low_codes(p.y), high_codes(p.y)};
+    const float s = bf16_at(ws, i >> 3);
+    int4 x[M];
+    float xs[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      x[m] = codes[(int64_t)rows[m] * (k / 16) + i];
+      xs[m] = scales[(int64_t)rows[m] * (k / 32) + (i >> 1)];
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      int d = __builtin_amdgcn_sudot4(true, q[0], true, x[m].x, 0, false);
+      d = __builtin_amdgcn_sudot4(true, q[1], true, x[m].y, d, false);
+      d = __builtin_amdgcn_sudot4(true, q[2], true, x[m].z, d, false);
+      d = __builtin_amdgcn_sudot4(true, q[3], true, x[m].w, d, false);
+      sum[m] = fmaf(xs[m] * s, (float)d, sum[m]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum[m] += __shfl_down(sum[m], o, 32);
+    out[m] = sum[m] * 0.0625f;
+  }
+}
+
+// The same traversal with unquantized activations.
+__device__ __forceinline__ float column_f32(const float *x, const uint2 *w, const uint16_t *ws, int k) {
+  const int lane = threadIdx.x & 31;
+  float sum = 0.f;
+  for (int b = 0; b < k / 512; ++b) {
+    const int i = b * 32 + lane;
+    const uint2 p = w[i];
+    const float4 *in = reinterpret_cast<const float4 *>(x + i * 16);
+    float part = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const float4 v = in[h];
+      const uint32_t q = (h < 2 ? p.x : p.y) >> (16 * (h & 1));
+      part = fmaf((float)((int)(q & 15) - 8), v.x, part);
+      part = fmaf((float)((int)((q >> 4) & 15) - 8), v.y, part);
+      part = fmaf((float)((int)((q >> 8) & 15) - 8), v.z, part);
+      part = fmaf((float)((int)((q >> 12) & 15) - 8), v.w, part);
+    }
+    sum = fmaf(bf16_at(ws, i >> 3), part, sum);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_down(sum, o, 32);
+  return sum;
+}
+
+template <bool Dot4, bool Fused>
+__global__ void selected_g128(const void *__restrict__ x, const float *__restrict__ scales,
+                              const int64_t *__restrict__ ids, const uint8_t *__restrict__ w,
+                              const uint8_t *__restrict__ up, float *__restrict__ out, int lanes, int experts, int n,
+                              int k, float limit) {
+  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  const int64_t expert = ids[route];
+  if (col >= n || expert < 0 || expert >= experts) return;
+  const int64_t row = route / lanes, base = expert * expert_size(n, k);
+  const int64_t code = base + (int64_t)col * (k / 2), sc = base + (int64_t)n * (k / 2) + (int64_t)col * (k / 128) * 2;
+  const auto column = [&](const uint8_t *p) {
+    const uint2 *cw = reinterpret_cast<const uint2 *>(p + code);
+    const uint16_t *ws = reinterpret_cast<const uint16_t *>(p + sc);
+    if constexpr (Dot4)
+      return column_dot4(static_cast<const int4 *>(x) + row * (k / 16), scales + row * (k / 32), cw, ws, k);
+    else
+      return column_f32(static_cast<const float *>(x) + row * k, cw, ws, k);
+  };
+  float y = column(w);
+  if constexpr (Fused) y = swiglu(y, column(up), limit);
+  if (!(threadIdx.x & 31)) out[(int64_t)route * n + col] = y;
+}
+
+constexpr int kShare = 8;
+
+// members[r] = {count, route...} for the first route of each expert, else a zero count.
+__global__ void share_routes(const int64_t *__restrict__ ids, int *__restrict__ members, int routes) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= routes) return;
+  const int64_t id = ids[r];
+  int found[kShare], count = 0;
+  bool first = true;
+  for (int j = 0; j < routes; ++j) {
+    if (ids[j] != id) continue;
+    if (j < r) first = false;
+    if (count < kShare) found[count++] = j;
+  }
+  members[r * (kShare + 1)] = first ? count : 0;
+  for (int j = 0; j < kShare; ++j) members[r * (kShare + 1) + 1 + j] = j < count ? found[j] : -1;
+}
+
+template <bool Fused, int M>
+__device__ __forceinline__ void shared_columns(const int4 *codes, const float *scales, const int *routes,
+                                               const uint8_t *w, const uint8_t *up, float *out, int64_t code,
+                                               int64_t sc, int lanes, int n, int k, int col, float limit) {
+  int rows[M];
+  float g[M], u[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) rows[m] = routes[m] / lanes;
+  column_shared<M>(codes, scales, rows, reinterpret_cast<const uint2 *>(w + code),
+                   reinterpret_cast<const uint16_t *>(w + sc), k, g);
+  if constexpr (Fused)
+    column_shared<M>(codes, scales, rows, reinterpret_cast<const uint2 *>(up + code),
+                     reinterpret_cast<const uint16_t *>(up + sc), k, u);
+  if (threadIdx.x & 31) return;
+#pragma unroll
+  for (int m = 0; m < M; ++m) out[(int64_t)routes[m] * n + col] = Fused ? swiglu(g[m], u[m], limit) : g[m];
+}
+
+template <bool Fused>
+__global__ void selected_shared_g128(const int4 *__restrict__ codes, const float *__restrict__ scales,
+                                     const int64_t *__restrict__ ids, const int *__restrict__ members,
+                                     const uint8_t *__restrict__ w, const uint8_t *__restrict__ up,
+                                     float *__restrict__ out, int lanes, int experts, int n, int k, float limit) {
+  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  const int *list = members + route * (kShare + 1);
+  const int64_t expert = ids[route];
+  if (col >= n || !list[0] || expert < 0 || expert >= experts) return;
+  const int64_t base = expert * expert_size(n, k);
+  const int64_t code = base + (int64_t)col * (k / 2), sc = base + (int64_t)n * (k / 2) + (int64_t)col * (k / 128) * 2;
+  switch (list[0]) {
+#define SHARED(M) \
+  case M: return shared_columns<Fused, M>(codes, scales, list + 1, w, up, out, code, sc, lanes, n, k, col, limit);
+    SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(5) SHARED(6) SHARED(7) SHARED(8)
+#undef SHARED
+  }
+}
+}  // namespace
+
+// Routes of one call that name the same expert share its weight reads. Scratch
+// holds k * 9 / 8 bytes per row; members holds 36 bytes per route.
+extern "C" int hipengine_int4_g128_selected_shared(const float *x, const int64_t *ids, const uint8_t *w,
+                                                   const uint8_t *up, float *out, int8_t *scratch, int *members,
+                                                   int tokens, int rows, int routes, int experts, int n, int k,
+                                                   float limit, hipStream_t stream) {
+  // Experts are distinct within a token, so no list exceeds the token count.
+  if (!x || !ids || !w || !out || !scratch || !members || tokens <= 0 || tokens > kShare || rows <= 0 ||
+      routes <= 0 || routes > 65535 || routes % rows || routes % tokens || experts <= 0 || n <= 0 || k <= 0 || k % 512)
+    return hipErrorInvalidValue;
+  float *scales = reinterpret_cast<float *>(scratch + (int64_t)rows * k);
+  const int64_t blocks = (int64_t)rows * (k / 32);
+  hipLaunchKernelGGL(stage_dot4, dim3((unsigned)((blocks + 3) / 4)), dim3(128), 0, stream, x, scratch, scales, blocks);
+  hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return (int)status;
+  if (up) {  // The down projection of the same routes reuses the lists.
+    hipLaunchKernelGGL(share_routes, dim3((routes + 63) / 64), dim3(64), 0, stream, ids, members, routes);
+    status = hipGetLastError();
+    if (status != hipSuccess) return (int)status;
+  }
+  const dim3 grid((n - 1) / 4 + 1, routes);
+  const int4 *codes = reinterpret_cast<const int4 *>(scratch);
+  if (up)
+    hipLaunchKernelGGL((selected_shared_g128<true>), grid, dim3(128), 0, stream, codes, scales, ids, members, w, up, out,
+                       routes / rows, experts, n, k, limit);
+  else
+    hipLaunchKernelGGL((selected_shared_g128<false>), grid, dim3(128), 0, stream, codes, scales, ids, members, w, up,
+                       out, routes / rows, experts, n, k, limit);
+  return (int)hipGetLastError();
+}
+
+extern "C" int hipengine_int4_g128_stage(const float *x, const int *map, const int *mask, _Float16 *parts, float *scale,
+                                         int rows, int k, hipStream_t stream) {
+  if (!x || !mask || !parts || !scale || rows <= 0 || k <= 0 || k % kSuper) return hipErrorInvalidValue;
+  const int64_t blocks = ((int64_t)rows * (k / kSuper) + 3) / 4;
+  if (blocks > 0x7fffffff) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(stage_g128, dim3((unsigned)blocks), dim3(128), 0, stream, x, map, mask, parts, scale, rows,
+                     k / kSuper);
+  return (int)hipGetLastError();
+}
+
+extern "C" int hipengine_int4_g128_gemm(const _Float16 *parts, const float *scale, const uint8_t *raw, const int *te,
+                                        const int *tr, const int *tc, const int *route, float *out, int rows, int n,
+                                        int k, int tiles, hipStream_t stream) {
+  if (!parts || !scale || !raw || !te || !tr || !tc || !out || n <= 0 || k <= 0 || k % kSuper || tiles <= 0 ||
+      rows != (int64_t)tiles * 16)
+    return hipErrorInvalidValue;
+  hipLaunchKernelGGL(expert_g128, dim3(1 + (n - 1) / 32, tiles), dim3(32), 0, stream, parts, scale, raw, te, tr, tc,
+                     route, out, rows, n, k);
+  return (int)hipGetLastError();
+}
+
+extern "C" int hipengine_int4_g128_gate_up(const _Float16 *parts, const float *scale, const uint8_t *gate,
+                                           const uint8_t *up, const int *te, const int *tr, const int *tc, float *out,
+                                           int rows, int n, int k, int tiles, float limit, hipStream_t stream) {
+  if (!parts || !scale || !gate || !up || !te || !tr || !tc || !out || n <= 0 || k <= 0 || k % kSuper || tiles <= 0 ||
+      rows != (int64_t)tiles * 16)
+    return hipErrorInvalidValue;
+  hipLaunchKernelGGL(expert_gate_up_g128, dim3(1 + (n - 1) / 32, tiles), dim3(32), 0, stream, parts, scale, gate, up, te,
+                     tr, tc, out, rows, n, k, limit);
+  return (int)hipGetLastError();
+}
+
+// Without scratch the activations stay FP32. With it (k * 9 / 8 bytes per row)
+// they are staged once as int8 for every route of their row.
+extern "C" int hipengine_int4_g128_selected(const float *x, const int64_t *ids, const uint8_t *w, const uint8_t *up,
+                                            float *out, int8_t *scratch, int rows, int routes, int experts, int n,
+                                            int k, float limit, hipStream_t stream) {
+  if (!x || !ids || !w || !out || rows <= 0 || routes <= 0 || routes > 65535 || routes % rows || experts <= 0 ||
+      n <= 0 || k <= 0 || k % 512)
+    return hipErrorInvalidValue;
+  const dim3 grid((n - 1) / 4 + 1, routes);
+  const int lanes = routes / rows;
+  if (scratch) {
+    float *scales = reinterpret_cast<float *>(scratch + (int64_t)rows * k);
+    const int64_t blocks = (int64_t)rows * (k / 32);
+    hipLaunchKernelGGL(stage_dot4, dim3((unsigned)((blocks + 3) / 4)), dim3(128), 0, stream, x, scratch, scales, blocks);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) return (int)status;
+    if (up)
+      hipLaunchKernelGGL((selected_g128<true, true>), grid, dim3(128), 0, stream, scratch, scales, ids, w, up, out,
+                         lanes, experts, n, k, limit);
+    else
+      hipLaunchKernelGGL((selected_g128<true, false>), grid, dim3(128), 0, stream, scratch, scales, ids, w, up, out,
+                         lanes, experts, n, k, limit);
+  } else if (up) {
+    hipLaunchKernelGGL((selected_g128<false, true>), grid, dim3(128), 0, stream, x, nullptr, ids, w, up, out, lanes,
+                       experts, n, k, limit);
+  } else {
+    hipLaunchKernelGGL((selected_g128<false, false>), grid, dim3(128), 0, stream, x, nullptr, ids, w, up, out, lanes,
+                       experts, n, k, limit);
+  }
+  return (int)hipGetLastError();
+}

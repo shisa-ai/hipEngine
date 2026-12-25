@@ -38,11 +38,13 @@ from hipengine.generation.sampling import (
 )
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.loading.nemochonk import load_nemochonk_spec
+from hipengine.loading.nemochonk_gguf import NemochonkGGUFWeights
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.safetensors import WeightIndex
 from hipengine.models.nemochonk import (
     NEMOCHONK,
     NEMOCHONK_DEFAULT_QUANT,
+    NEMOCHONK_TERNARY_QUANT,
     NemochonkCapabilityMiss,
     NemochonkSpec,
 )
@@ -55,6 +57,7 @@ from hipengine.runtime.nemochonk_device import (
     resolve_lowp_draft_head_bits,
     resolve_lowp_trunk_enabled,
 )
+from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
@@ -62,6 +65,20 @@ _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS = 600.0
 _SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 _SUFFIX_EXTEND_MIN_MATCH = 8
 _MAX_SUFFIX_VERIFY_ROWS = 7
+
+
+# KV storage is allocated up front: about 8 KiB per token and slot for the 422B model. It costs no speed.
+DEFAULT_CONTEXT_LENGTH = 32768
+# Requests share a KV pool of this size, or of one full context if that is larger. Each reserves room for its
+# prompt and output limit, and waits in the queue until that is free.
+_KV_POOL_BYTES = 4 << 30
+# Rejected drafts are written past the last token of a request.
+_KV_DRAFT_TOKENS = 16
+# Prompt tokens per device call while other requests generate, and the spacing of prefix checkpoints.
+_PREFILL_STEP = 512
+# The same while none does. The 422B model gains nothing from larger calls, and only between calls can a request
+# be cancelled.
+_WIDE_PREFILL_TOKENS = 4096
 
 
 class _AdaptiveMTPDepth:
@@ -302,13 +319,15 @@ class NemochonkGenerator:
     chat_template_reasoning_effort = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
-    # A single resident request uses 2048-token prefill chunks to amortize
-    # expert weight reads, grouping and matrix-core launches; concurrent fair
-    # serving keeps the 512-token chunk that matches the prior production path.
-    # LLM applies the single-request override only when resident capacity is
-    # one. 16384 matches the 32 MiB decoded KV window and the 32K context
-    # workspace; larger single requests still split at the runner max_tokens.
-    engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
+    # The scheduler hands out 512-token slices. The resident runner collects
+    # them into wide calls, which amortize weight reads, and runs them as they
+    # come while other requests generate. LLM applies the single-request
+    # override only when resident capacity is one. ``fair`` alternates a slice
+    # with a decode step, so a new request joins the ones already generating.
+    engine_loop_config_defaults = {
+        "max_prefill_chunk_tokens": _PREFILL_STEP,
+        "prefill_decode_policy": "fair",
+    }
     single_request_max_prefill_chunk_tokens = 16384
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
@@ -408,7 +427,6 @@ class NemochonkGenerator:
         return selection
 
     def __post_init__(self) -> None:
-        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
         self.backend = resolve_backend(self.backend)
         if not self.backend.startswith("hip_"):
             raise NemochonkCapabilityMiss(
@@ -419,21 +437,36 @@ class NemochonkGenerator:
                 "NemoChonk device runtime supports hip_gfx1151 only, "
                 f"got {self.backend!r}"
             )
-        self.spec = load_nemochonk_spec(self.weight_index)
+        self._open_checkpoint()
         if self.execution_profile not in (None, "strict", "default"):
             raise ValueError(
                 f"unsupported NemoChonk execution profile {self.execution_profile!r}"
             )
         self.context_length = (
-            min(self.spec.max_position_embeddings, 8192)
+            min(self.spec.max_position_embeddings, DEFAULT_CONTEXT_LENGTH)
             if self.context_length is None
             else self._validate_context(self.context_length)
         )
-        self.tokenizer = TekkenTokenizer.from_model_path(self.model_path)
         self.max_prompt_tokens = self.context_length
         self.supports_speculative_mtp = self.spec.mtp is not None
 
     # -- construction ------------------------------------------------------
+    def _open_checkpoint(self) -> None:
+        """Set ``model_path``, ``spec`` and ``tokenizer``."""
+        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
+        self.spec = load_nemochonk_spec(self.weight_index)
+        self.tokenizer = TekkenTokenizer.from_model_path(self.model_path)
+
+    def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
+        use_w8_trunk = self.execution_profile != "strict"
+        return NemochonkDeviceWeights(
+            self.spec,
+            self.weight_index,
+            target_arch=target_arch,
+            use_w8_trunk=use_w8_trunk,
+            use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
+        )
+
     def _validate_context(self, tokens: int) -> int:
         context = int(tokens)
         if context <= 0:
@@ -661,30 +694,20 @@ class NemochonkGenerator:
         )
 
     # -- lifecycle ---------------------------------------------------------
+    def _ensure_weights(self) -> NemochonkDeviceWeights:
+        if self._weights is None:
+            started = time.perf_counter()
+            self._weights = self._load_weights(hip_target_arch_for_backend(self.backend))
+            self._load_seconds = time.perf_counter() - started
+        return self._weights
+
     def _ensure_runner(self) -> NemochonkDeviceRunner:
-        if self._runner is not None:
-            return self._runner
-        started = time.perf_counter()
-        target_arch = hip_target_arch_for_backend(self.backend)
-        use_w8_trunk = self.execution_profile != "strict"
-        weights = NemochonkDeviceWeights(
-            self.spec,
-            self.weight_index,
-            target_arch=target_arch,
-            use_w8_trunk=use_w8_trunk,
-            use_lowp_trunk=use_w8_trunk and resolve_lowp_trunk_enabled(),
-        )
-        try:
-            runner = NemochonkDeviceRunner(
-                self.spec, weights, context_length=self.context_length
+        """The one-request runner of the direct paths; serving has its own and never needs this one."""
+        if self._runner is None:
+            self._runner = NemochonkDeviceRunner(
+                self.spec, self._ensure_weights(), context_length=self.context_length
             )
-        except Exception:
-            weights.free()
-            raise
-        self._weights = weights
-        self._runner = runner
-        self._load_seconds = time.perf_counter() - started
-        return runner
+        return self._runner
 
     def _ensure_mtp_runner(
         self,
@@ -710,11 +733,9 @@ class NemochonkGenerator:
                 resident._device_runner.clear_prefix_checkpoint()
             self._mtp_runner.close()
             self._mtp_runner = None
-        self._ensure_runner()
-        assert self._weights is not None
         mtp_runner = NemochonkMTPDeviceRunner(
             self.spec,
-            self._weights,
+            self._ensure_weights(),
             context_length=self.context_length,
             state_slots=requested_slots,
             kv_pool_pages=kv_pool_pages,
@@ -2266,13 +2287,13 @@ class NemochonkResidentModelRunner:
         with self.generator._lock:
             if self._closed or self.generator._closed:
                 raise RuntimeError("NemoChonk resident runner is closed")
-            shared = self.generator._ensure_runner()
-            assert self.generator._weights is not None
+            weights = self.generator._ensure_weights()
             self._device_runner = NemochonkDeviceRunner(
                 self.generator.spec,
-                self.generator._weights,
+                weights,
                 context_length=self.generator.context_length,
                 state_slots=self.capacity,
+                kv_pool_bytes=_KV_POOL_BYTES,
             )
             self._prepared = True
 
@@ -2291,17 +2312,75 @@ class NemochonkResidentModelRunner:
                 self._device_runner.clear_prefix_checkpoint()
 
     def _device_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
-        """Effective per-call prefill token budget.
+        """Prompt tokens to collect before a device call.
 
-        Concurrent fair serving keeps the prior 512-token device chunk even
-        when the scheduler hands out smaller slices, so route selection and
-        parity stay unchanged. Only the single-request 2048-token policy (or
-        an explicit larger chunk) widens the device call.
+        Calls are wide until a request generates. From then on they stay at
+        512 tokens, or at an explicit larger chunk, so that its output does not
+        stop for seconds. Waiting requests gain nothing from short calls:
+        prompts are read in order of arrival.
         """
 
-        configured = int(self._prefill_chunk_size)
-        effective = 512 if configured <= 512 else configured
-        return max(1, min(int(device.max_tokens), effective))
+        if self._prefill_chunk_size <= _PREFILL_STEP and not any(
+            row.slot is not None and row.position >= len(row.prompt_ids) for row in self._rows.values()
+        ):
+            return max(1, min(int(device.max_tokens), _WIDE_PREFILL_TOKENS))
+        return self._shared_prefill_budget(device)
+
+    def _shared_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
+        return max(1, min(int(device.max_tokens), max(_PREFILL_STEP, int(self._prefill_chunk_size))))
+
+    @staticmethod
+    def _checkpoint_step(device: NemochonkDeviceRunner) -> int:
+        return max(1, min(_PREFILL_STEP, int(device.max_tokens)))
+
+    def _prefill_take(self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner) -> int:
+        """Tokens of the slices collected for ``row`` to run in one device call; 0 to wait for more."""
+
+        collected = row.prefill_tokens_seen - row.position
+        complete = row.prefill_tokens_seen == len(row.prompt_ids)
+        if collected <= 0 or (not complete and collected < self._device_prefill_budget(device)):
+            return 0
+        take = min(collected, int(device.max_tokens))
+        step = self._checkpoint_step(device)
+        aligned = (row.position + take) // step * step - row.position
+        if not complete:
+            return aligned if aligned > 0 else take
+        if aligned <= 0 or not self._prefix_checkpoints_wanted(row):
+            return take
+        # Stop at the last two checkpoint positions: the next prompt often differs shortly before the end.
+        return aligned - step if aligned > step else aligned
+
+    def _prefix_checkpoints_wanted(self, row: _NemochonkResidentRow) -> bool:
+        action = row.request.resident_session_cache_action
+        return getattr(self.generator, "_prefix_cache_mode", "off") != "off" and (
+            action is None or action in _SAFE_RESIDENT_CACHE_ACTIONS
+        )
+
+    def _kv_pages_needed(self, row: _NemochonkResidentRow, device: NemochonkDeviceRunner) -> int:
+        tokens = len(row.prompt_ids) + int(row.request.max_tokens) + _KV_DRAFT_TOKENS
+        store = device.kv_store
+        return min(store.max_pages_per_slot, store.prefix_pages_for_position(tokens))
+
+    def plan_admission(self, pending: Sequence[RequestState], *, max_items: int) -> tuple[int, ...]:
+        """The next requests, in order, whose prompt and output limit fit the free part of the KV pool.
+
+        Stops at the first that does not fit, so that small requests cannot starve a large one. Pages held only
+        by prefix checkpoints count as free: writing evicts those.
+        """
+
+        device = self._require_device_runner()
+        free = device.kv_store.pool_pages - sum(
+            self._kv_pages_needed(row, device) for row in self._rows.values() if row.slot is not None
+        )
+        selected: list[int] = []
+        for request in tuple(pending)[: max(0, int(max_items))]:
+            row = self._rows.get(int(request.request_id))
+            if row is not None and int(row.request.max_tokens) > 0:
+                free -= self._kv_pages_needed(row, device)
+                if free < 0:
+                    break
+            selected.append(int(request.request_id))
+        return tuple(selected)
 
     @property
     def packed_prefill_max_rows(self) -> int:
@@ -2315,7 +2394,7 @@ class NemochonkResidentModelRunner:
             return max(1, min(int(self._packed_prefill_override), self.capacity))
         if self._device_runner is None:
             return 1
-        budget = self._device_prefill_budget(self._device_runner)
+        budget = self._shared_prefill_budget(self._device_runner)
         chunk_size = max(1, int(self._prefill_chunk_size))
         rows = [
             row
@@ -2551,6 +2630,8 @@ class NemochonkResidentModelRunner:
         row.pending = deque()
         row.mtp_ready = False
         row.verify_root = None
+        if self._device_runner is not None:
+            self._device_runner.kv_store.reset_slot(slot)  # the pages are shared with the other slots
         if slot not in self._free_slots:
             self._free_slots.append(slot)
             self._free_slots.sort()
@@ -2684,15 +2765,11 @@ class NemochonkResidentModelRunner:
         row: _NemochonkResidentRow,
         position: int,
     ) -> None:
-        request = row.request
-        action = request.resident_session_cache_action
-        if (
-            getattr(self.generator, "_prefix_cache_mode", "off") == "off"
-            or (action is not None and action not in _SAFE_RESIDENT_CACHE_ACTIONS)
-        ):
+        if not self._prefix_checkpoints_wanted(row):
             return
+        request = row.request
         device = self._require_device_runner()
-        if position <= 0 or position % self._device_prefill_budget(device) != 0:
+        if position <= 0 or position % self._checkpoint_step(device) != 0:
             return
         if position > len(row.prompt_ids) or row.slot is None:
             return
@@ -3251,21 +3328,10 @@ class NemochonkResidentModelRunner:
             for row in active_rows:
                 deadline_request = row.lifetime or row.request
                 raise_if_generation_deadline_expired(deadline_request)
-                prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
-                if prompt_complete:
-                    remaining = row.prefill_tokens_seen - row.position
-                    if remaining <= 0:
-                        continue
-                    take = min(chunk_budget, remaining)
-                    is_last = row.position + take == row.prefill_tokens_seen
-                else:
-                    # Buffer scheduler prefill chunks until a full effective
-                    # device chunk is available so W8/BF16 route selection
-                    # matches serial prefill regardless of scheduler chunk size.
-                    if row.prefill_tokens_seen - row.position < chunk_budget:
-                        continue
-                    take = chunk_budget
-                    is_last = False
+                take = self._prefill_take(row, device)
+                if not take:
+                    continue
+                is_last = row.position + take == len(row.prompt_ids)
                 if batch_entries and total_tokens + take > chunk_budget:
                     continue
                 part = row.prompt_ids[row.position : row.position + take]
@@ -3636,6 +3702,30 @@ class NemochonkResidentModelRunner:
                 self.generator._resident_model_runner = None
             self._prepared = False
 
+@dataclass
+class NemochonkTernaryGenerator(NemochonkGenerator):
+    """NemoChonk text generator on the packed weights of a ternary GGUF."""
+
+    _host: NemochonkGGUFWeights = field(init=False, repr=False)
+
+    def _open_checkpoint(self) -> None:
+        if self.execution_profile == "strict":
+            raise NemochonkCapabilityMiss(
+                "ternary NemoChonk weights have no strict profile: every product uses int8 activations or BF16 weights"
+            )
+        self.model_path = Path(self.model_path).expanduser().resolve()
+        self._host = NemochonkGGUFWeights(self.model_path)
+        self.spec = self._host.spec
+        self.tokenizer = TekkenTokenizer.from_gguf_metadata(self._host.metadata)
+        if self.tokenizer.vocab_size != self.spec.vocab_size:
+            raise NemochonkCapabilityMiss(
+                f"the GGUF has {self.tokenizer.vocab_size} tokens for a vocabulary of {self.spec.vocab_size}"
+            )
+
+    def _load_weights(self, target_arch: str) -> NemochonkDeviceWeights:
+        return NemochonkTernaryDeviceWeights(self._host, target_arch=target_arch)
+
+
 def _make_generator(
     *,
     model_path: str | Path,
@@ -3644,8 +3734,9 @@ def _make_generator(
     backend: str,
     max_sequence_length: int | None = None,
     execution_profile: str | None = None,
+    generator_type: type[NemochonkGenerator] = NemochonkGenerator,
 ) -> NemochonkGenerator:
-    generator = NemochonkGenerator(
+    generator = generator_type(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
@@ -3661,15 +3752,27 @@ def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
     return _make_generator(backend="hip_gfx1151", **kwargs)
 
 
+def make_nemochonk_ternary_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
+    return _make_generator(backend="hip_gfx1151", generator_type=NemochonkTernaryGenerator, **kwargs)
+
+
 register_text_generator(
     model=NEMOCHONK.name,
     backend="hip_gfx1151",
     quant=NEMOCHONK_DEFAULT_QUANT,
     factory=make_nemochonk_generator_gfx1151,
 )
+register_text_generator(
+    model=NEMOCHONK.name,
+    backend="hip_gfx1151",
+    quant=NEMOCHONK_TERNARY_QUANT,
+    factory=make_nemochonk_ternary_generator_gfx1151,
+)
 
 __all__ = [
     "NemochonkGenerator",
+    "NemochonkTernaryGenerator",
     "make_nemochonk_generator_gfx1151",
+    "make_nemochonk_ternary_generator_gfx1151",
     "render_nemochonk_chat_prompt",
 ]

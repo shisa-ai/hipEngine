@@ -568,6 +568,7 @@ curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 | Target | What to pass | Request limits |
 | --- | --- | --- |
 | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | Directory with both target shards; optional Q8 MTP head or DFlash2 GGUF (`qwen4_exp_dflash2` on `gfx1100` only) | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Qwen3.8-27B](model-cards/MODEL-QWEN3.8-27B.md#dflash2-speculative-decoding) | `Q4_K_M` GGUF; optional DFlash2 drafter directory with `--speculative-provider dflash2 --draft-model` on `gfx1151` | The drafter serves one request at a time; others join the ordinary batch. |
 | [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
 | [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
 | Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |
@@ -587,7 +588,9 @@ hipengine serve --model /models/NemoChonk-Nano-95B-A7B-Preview \
 ```
 
 For text chat, use `/v1/chat/completions`. The server separates reasoning
-from answer text and parses Mistral v15 tool calls. For streamed tools,
+from answer text and parses Mistral v15 tool calls. Streamed replies send
+reasoning, text and tool-call arguments as they are generated; with `logprobs`
+they are sent when complete. For streamed tools,
 wait for the completed call before executing it. Send tool results back
 with the matching `tool_call_id`.
 
@@ -597,9 +600,13 @@ with the matching `tool_call_id`.
 - **Drafting:** set `"speculative_mtp": true` on eligible text requests to
   use the built-in draft head. For grammar constraints, JSON close forcing
   or logprobs, use ordinary decoding (`"speculative_mtp": false`).
-- **Capacity:** the default context is 8,192 tokens. Up to eight requests
-  can share the resident model. The [model card](model-cards/MODEL-NEMOCHONK.md#open-limits)
+- **Capacity:** the default context is 32,768 tokens. Up to eight requests
+  can share the resident model and its KV pool. The [model card](model-cards/MODEL-NEMOCHONK.md#open-limits)
   distinguishes long-context retrieval tests from short generation checks.
+
+The ternary GGUF of [NemoChonk Flash 422B](model-cards/MODEL-NEMOCHONK-FLASH.md)
+is served the same way, from the directory that holds its shards. It has no
+image input or draft head.
 
 ### Hy4 Flash text inference
 
@@ -627,7 +634,10 @@ for prompt attention, with FP16 inputs and FP32 accumulation. `strict` uses
 FP32 products. Both store the latent cache in FP32. Engram offload does not
 offload the expert weights. Greedy output is not necessarily identical to
 llama.cpp: the two runtimes use different projection arithmetic. The
-implementation does not include speculative drafting or vision.
+GGUF route does not include speculative drafting or vision.
+
+[Hy4.1 Flash INT4](model-cards/MODEL-HY4.1-FLASH.md) runs from its published
+safetensors directory instead, with its drafter and image input.
 
 `hipengine serve` supports [tool calling](#tool-calling), JSON schema, regex
 and choice output on Hy4, with reasoning on or off. All of them are enforced

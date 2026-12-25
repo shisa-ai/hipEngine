@@ -1,0 +1,1 @@
+2026-12-24 | NemoChonk Flash 422B shapes, random weights / 8060S gfx1151 | Output head | Raw Q6_K product instead of its BF16 expansion | 262144x5632: 1 row 12.9 -> 8.3 ms, 4 rows 13.3 -> 11.2 ms, 8 rows 13.6 -> 18.8 ms | pass (float64 reference, 1.4e-7) | kept up to 4 rows | `hipengine/runtime/nemochonk_ternary.py`

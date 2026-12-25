@@ -1,4 +1,4 @@
-"""EOS selection must restore the same live state as the AR prefix."""
+"""EOS selection must restore the AR prefix's live state, up to rounding."""
 
 import pytest
 

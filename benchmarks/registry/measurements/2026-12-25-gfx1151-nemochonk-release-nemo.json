@@ -1,0 +1,82 @@
+{
+ "schema_version": 1,
+ "id": "2026-12-25-gfx1151-nemochonk-release-nemo",
+ "model": "NemoChonk Nano 95B-A7B",
+ "quant": "W8 + MXFP4",
+ "family": "nemochonk",
+ "benchmark": "release-rates",
+ "host": "gfx1151",
+ "measured_at": "2026-12-25",
+ "commit": "6141da776cfc949da8b95e2a5ee3f5d2902dc107",
+ "release": "unreleased",
+ "artifact": "benchmarks/results/2026-12-25-gfx1151-nemochonk-release/rates.json",
+ "artifact_key": "nemo",
+ "workload": {
+  "capacity": 1,
+  "context": 4096,
+  "prompt_tokens": 512,
+  "output_tokens": 129,
+  "decode_transitions": 128,
+  "prefix_cache": "off",
+  "temperature": 0,
+  "ignore_eos": true,
+  "warmups_per_category": 1,
+  "repeats_per_category": 3
+ },
+ "results": {
+  "prefill_tok_s": {
+   "min": 1395.839060967613,
+   "median": 1428.8317981713558,
+   "max": 1493.5461189680648,
+   "relative_stdev": 0.024639120779803025
+  },
+  "wall_s": {
+   "min": 3.2057283730246127,
+   "median": 3.2220544535375666,
+   "max": 3.233136426017154,
+   "relative_stdev": 0.0027992389383941674
+  },
+  "decode_tok_s": {
+   "min": 44.656376770497644,
+   "median": 44.68423798896352,
+   "max": 44.73562674344198,
+   "relative_stdev": 0.0005134454424045576
+  }
+ },
+ "refresh_paths": [
+  "hipengine/generation/nemochonk*",
+  "hipengine/chat/nemochonk*",
+  "hipengine/runtime/nemochonk*",
+  "hipengine/loading/nemochonk*",
+  "hipengine/kernels/**/*nemochonk*",
+  "hipengine/quant/nemochonk*"
+ ],
+ "review_paths": [
+  "hipengine/benchmark/**",
+  "scripts/release_bench.py",
+  "scripts/release_bench_report.py",
+  "hipengine/llm.py",
+  "hipengine/execution_profiles.py",
+  "hipengine/core/**",
+  "hipengine/dispatch/**",
+  "hipengine/generation/registry.py",
+  "hipengine/generation/construction.py",
+  "hipengine/kernels/hip_gfx1151/**"
+ ],
+ "command": [
+  "scripts/bench_prefill_lengths.py",
+  "--family",
+  "nemo",
+  "--model",
+  "/models/NemoChonk-Nano-95B-A7B-Preview",
+  "--output",
+  "/tmp/claude-1000/s/336206879309/scratchpad/rel/t2/nano-plain.json",
+  "--lengths",
+  "512",
+  "--output-tokens",
+  "129",
+  "--max-sequence-length",
+  "4096"
+ ],
+ "notes": ""
+}
