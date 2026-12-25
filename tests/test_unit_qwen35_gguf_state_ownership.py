@@ -34,20 +34,6 @@ _VERIFY_BLOCK_FIELDS = (
     "_verify_token_counter_i64",
 )
 
-_VERIFY_LINEAR_STAGING_FIELDS = (
-    "_verify_linear_state_src_conv_table_buf",
-    "_verify_linear_state_src_recurrent_table_buf",
-    "_verify_linear_state_dst_conv_table_buf",
-    "_verify_linear_state_dst_recurrent_table_buf",
-    "_verify_linear_state_commit_row_i32_buf",
-    "_verify_linear_state_src_conv_host",
-    "_verify_linear_state_src_recurrent_host",
-    "_verify_linear_state_src_conv_cached",
-    "_verify_linear_state_src_recurrent_cached",
-    "_verify_linear_state_dst_conv_host",
-    "_verify_linear_state_dst_recurrent_host",
-)
-
 _INJECTED_FAILURE = "injected device allocation failure"
 
 
@@ -220,11 +206,6 @@ def _minimal_session(**overrides: object) -> gguf_runner.Qwen35GGUFResidentSessi
     session._verify_linear_conv_initial_snapshots = ()
     session._verify_linear_recurrent_initial_snapshots = ()
     session._verify_linear_initial_snapshot_users = 0
-    for name in _VERIFY_LINEAR_STAGING_FIELDS:
-        setattr(session, name, None)
-    session._verify_linear_state_conv_row_nbytes = 0
-    session._verify_linear_state_recurrent_row_nbytes = 0
-    session._verify_linear_state_layer_count = 0
     for name, value in overrides.items():
         setattr(session, name, value)
     return session

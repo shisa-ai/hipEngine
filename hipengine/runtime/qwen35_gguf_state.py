@@ -9,7 +9,9 @@ are storage backends, not a second speculative transaction coordinator.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Sequence
+
+import numpy as np
 
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind
@@ -237,6 +239,98 @@ class LinearStateStorage:
         memory.free_all(old)
 
 
+@dataclass(frozen=True)
+class LinearRowCopies:
+    """Conv/recurrent rows of one size each, as the address lists a fused copy takes."""
+
+    conv_sources: np.ndarray
+    conv_destinations: np.ndarray
+    recurrent_sources: np.ndarray
+    recurrent_destinations: np.ndarray
+    conv_row_nbytes: int
+    recurrent_row_nbytes: int
+
+    @classmethod
+    def of(cls, copies: Sequence[tuple]) -> "LinearRowCopies | None":
+        """Take (conv source, destination, recurrent source, destination, conv bytes,
+        recurrent bytes) per row. None if one kernel cannot copy them all."""
+
+        if len({(int(copy[4]), int(copy[5])) for copy in copies}) != 1:
+            return None
+        addresses = (np.asarray(column, dtype=np.uint64) for column in list(zip(*copies))[:4])
+        return cls(*addresses, int(copies[0][4]), int(copies[0][5]))
+
+    def __len__(self) -> int:
+        return len(self.conv_sources)
+
+    @property
+    def tables(self) -> tuple:
+        return (self.conv_sources, self.conv_destinations,
+                self.recurrent_sources, self.recurrent_destinations)
+
+
+@dataclass
+class LinearCopyTables:
+    """Device tables of the fused recurrent-state copy: four address lists and a row index.
+
+    Every copy writes all its addresses here first, so none depends on what the one before
+    left. The buffers only grow. ``queued`` says that the last copy went to a stream which
+    uploads do not wait for, so it may still have to read the tables. The stream itself is
+    not kept: a decode graph destroys its own.
+    """
+
+    buffers: tuple = ()
+    capacity: int = 0
+    written: tuple = ()  # what the device holds, per buffer
+    queued: bool = False
+
+    def reserve(self, entries: int, memory: StateMemory) -> None:
+        entries = int(entries)
+        if entries <= self.capacity:
+            return
+        size = entries * np.dtype(np.uint64).itemsize
+        new = memory.allocate_all((size, size, size, size, DType.INT32.itemsize))
+        self._settle(memory.runtime)
+        old, self.buffers = self.buffers, new
+        self.capacity, self.written = entries, (None,) * len(new)
+        memory.free_all(old)
+
+    def write(self, copies: LinearRowCopies, *, row: int | None, stream: int,
+              memory: StateMemory, upload: Callable) -> tuple:
+        """Return the buffers for one copy on ``stream``.
+
+        ``row`` offsets every source by that many rows. None leaves the index alone, for a
+        copy that takes it from a device buffer of its own.
+        """
+
+        self.reserve(len(copies), memory)
+        values = (*copies.tables, None if row is None else np.asarray([row], dtype=np.int32))
+        changed = [index for index, value in enumerate(values)
+                   if value is not None and not np.array_equal(value, self.written[index])]
+        if changed:
+            self._settle(memory.runtime)
+            written = list(self.written)
+            for index in changed:
+                written[index] = None  # unknown if the upload fails
+                self.written = tuple(written)
+                upload(self.buffers[index], values[index], values[index].nbytes,
+                       runtime=memory.runtime)
+                written[index] = values[index]
+            self.written = tuple(written)
+        self.queued = bool(stream)
+        return self.buffers
+
+    def _settle(self, runtime) -> None:
+        if self.queued:
+            runtime.device_synchronize()
+            self.queued = False
+
+    def close(self, memory: StateMemory) -> None:
+        old, self.buffers = self.buffers, ()
+        self.capacity, self.written, self.queued = 0, (), False
+        memory.free_all(old)
+
+
 @dataclass
 class LinearRollbackStorage:
     """Reusable device backups; transaction commit/rollback stays with callers."""
@@ -324,6 +418,7 @@ class ResidentStateStorage:
     linear_rows: LinearStateStorage = field(default_factory=LinearStateStorage)
     initial: LinearStateStorage = field(default_factory=LinearStateStorage)
     rollback: LinearRollbackStorage = field(default_factory=LinearRollbackStorage)
+    copy_tables: LinearCopyTables = field(default_factory=LinearCopyTables)
 
 
 def resident_state_field(section: str, name: str) -> property:

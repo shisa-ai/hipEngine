@@ -1307,7 +1307,7 @@ def _capture_commit_rows(
     """Read the selected captured row and the committed destination per layer.
 
     The source rows are the verifier's own captured linear-state rows, the same
-    buffers ``_ensure_verify_linear_state_commit_tables`` hands to
+    buffers ``_captured_row_copies`` hands to
     ``linear_commit_kernel``. Row 0 is also read when it is not the selected
     row, so a wrong-row copy can be named instead of only detected.
 

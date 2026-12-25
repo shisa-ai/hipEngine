@@ -21,6 +21,7 @@ from hipengine.core.tensor import Tensor
 from hipengine.runtime import qwen35_gguf_layer_attn as layer_attn
 from hipengine.runtime import gguf_native_spec_cycle as native_cycle_mod
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
+from hipengine.runtime.qwen35_gguf_state import LinearRowCopies
 from hipengine.runtime.gguf_native_spec_cycle import (
     NativeSpecTargetGraphUnsupportedError,
     Qwen35GGUFNativeAcceptCommitResult,
@@ -337,7 +338,7 @@ def test_native_graph_binding_tracks_conv_handoff_reallocation() -> None:
     assert native_cycle_mod._native_target_binding_signature(session) != initial
 
 
-def test_native_target_graph_snapshots_mutable_linear_commit_tables(
+def test_native_target_graph_keeps_its_own_linear_commit_tables(
     monkeypatch,
 ) -> None:
     device = Device("hip", 0)
@@ -358,23 +359,19 @@ def test_native_target_graph_snapshots_mutable_linear_commit_tables(
             (int(tensor.ptr), np.asarray(values).copy())
         ),
     )
-    session = SimpleNamespace(
-        _verify_linear_state_src_conv_host=np.asarray([11, 12], dtype=np.uint64),
-        _verify_linear_state_src_recurrent_host=np.asarray([21, 22], dtype=np.uint64),
-        _verify_linear_state_dst_conv_host=np.asarray([31, 32], dtype=np.uint64),
-        _verify_linear_state_dst_recurrent_host=np.asarray([41, 42], dtype=np.uint64),
-    )
+    rows = LinearRowCopies.of([(11, 31, 21, 41, 64, 128), (12, 32, 22, 42, 64, 128)])
 
     tables = native_cycle_mod._allocate_native_linear_state_tables(
-        Workspace(),
-        session,
-        runtime=object(),
+        Workspace(), rows, runtime=object()
     )
-    session._verify_linear_state_src_conv_host[:] = 99
 
     assert tuple(table.ptr for table in tables) == (0x1000, 0x2000, 0x3000, 0x4000)
     assert all(shape == (2,) and dtype is DType.INT64 for _name, shape, dtype in reservations)
-    np.testing.assert_array_equal(staged[0][1], np.asarray([11, 12], dtype=np.uint64))
+    assert [name for name, _shape, _dtype in reservations] == [
+        f"native_spec_linear_state_{name}_table"
+        for name in ("src_conv", "dst_conv", "src_recurrent", "dst_recurrent")
+    ]
+    assert [values.tolist() for _ptr, values in staged] == [[11, 12], [31, 32], [21, 22], [41, 42]]
 
 
 def test_k1_f32_override_is_explicit_and_leaves_environment_untouched(

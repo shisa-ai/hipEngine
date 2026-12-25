@@ -52,20 +52,6 @@ def _fake_gguf_commit_session() -> Qwen35GGUFResidentSession:
         DeviceBuffer(0xC000, 2 * 128),
     )
     session._verify_linear_state_rows_capacity = 2
-    session._verify_linear_state_src_conv_table_buf = None
-    session._verify_linear_state_src_recurrent_table_buf = None
-    session._verify_linear_state_dst_conv_table_buf = None
-    session._verify_linear_state_dst_recurrent_table_buf = None
-    session._verify_linear_state_commit_row_i32_buf = None
-    session._verify_linear_state_src_conv_host = None
-    session._verify_linear_state_src_recurrent_host = None
-    session._verify_linear_state_src_conv_cached = None
-    session._verify_linear_state_src_recurrent_cached = None
-    session._verify_linear_state_dst_conv_host = None
-    session._verify_linear_state_dst_recurrent_host = None
-    session._verify_linear_state_conv_row_nbytes = 0
-    session._verify_linear_state_recurrent_row_nbytes = 0
-    session._verify_linear_state_layer_count = 0
     session._dflash_commit_library = object()
     session._runtime_state_library = object()
     session._buffers = ()
@@ -163,60 +149,6 @@ def test_gguf_verify_linear_state_commit_rejects_partial_captured_rows(monkeypat
     assert chunked_calls == []
 
 
-@pytest.mark.parametrize("retired", [None, "0", "false", "1"])
-def test_gguf_packed_commit_selects_each_slots_final_row(monkeypatch, retired) -> None:
-    session = _fake_gguf_commit_session()
-    session._verify_linear_conv_state_rows = tuple(
-        None if buffer is None else DeviceBuffer(buffer.ptr, 4 * 64)
-        for buffer in session._verify_linear_conv_state_rows
-    )
-    session._verify_linear_recurrent_state_rows = tuple(
-        None if buffer is None else DeviceBuffer(buffer.ptr, 4 * 128)
-        for buffer in session._verify_linear_recurrent_state_rows
-    )
-    session._verify_linear_state_rows_capacity = 4
-    session.runner.weights = SimpleNamespace(config=SimpleNamespace(
-        layer_types=(gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION),
-    ))
-    allocations = []
-    uploads = {}
-    launches = []
-
-    def allocate(nbytes, **kwargs):
-        buffer = DeviceBuffer(0xD000 + 0x100 * len(allocations), nbytes)
-        allocations.append(buffer)
-        return buffer
-
-    if retired is None:
-        monkeypatch.delenv("HIPENGINE_FUSED_LINEAR_STATE_COMMIT", raising=False)
-    else:
-        monkeypatch.setenv("HIPENGINE_FUSED_LINEAR_STATE_COMMIT", retired)
-    monkeypatch.setattr(gguf_runner, "malloc", allocate)
-    monkeypatch.setattr(gguf_runner, "copy_host_array_to_device",
-                        lambda buffer, array, *a, **k: uploads.update({buffer.ptr: array.copy()}))
-    monkeypatch.setattr(gguf_runner, "linear_state_pair_commit_chunked_i32",
-                        lambda *a, **k: launches.append((a, k)))
-    destinations = {
-        0: (DeviceBuffer(0x100000, 128), DeviceBuffer(0x200000, 256)),
-        2: (DeviceBuffer(0x300000, 128), DeviceBuffer(0x400000, 256)),
-    }
-    session._commit_packed_decode_linear_state_rows(
-        SimpleNamespace(slot_count=2, cu_seqlens=(0, 1, 4)),
-        SimpleNamespace(linear_state_pair=destinations.__getitem__),
-        runtime=session.runtime, stream=7,
-    )
-    assert len(launches) == 1
-    args, kwargs = launches[0]
-    assert args[2] == 64 and args[5] == 128 and args[7] == 4
-    assert kwargs["stream"] == 7
-    np.testing.assert_array_equal(uploads[args[0]], [0x9000, 0x9000 + 3 * 64, 0xA000, 0xA000 + 3 * 64])
-    np.testing.assert_array_equal(uploads[args[3]], [0xB000, 0xB000 + 3 * 128, 0xC000, 0xC000 + 3 * 128])
-    np.testing.assert_array_equal(uploads[args[1]], [0x100000, 0x100040, 0x300000, 0x300040])
-    np.testing.assert_array_equal(uploads[args[4]], [0x200000, 0x200080, 0x400000, 0x400080])
-    np.testing.assert_array_equal(uploads[args[6]], [0])
-    assert session.runtime.memcpy_async_calls == []
-
-
 def test_gguf_commit_preserves_nonuniform_per_layer_copy_fallback(monkeypatch) -> None:
     session = _fake_gguf_commit_session()
     session.scratch.layer_conv_states = (DeviceBuffer(0x1000, 64), None, DeviceBuffer(0x2000, 96))
@@ -232,40 +164,9 @@ def test_gguf_commit_preserves_nonuniform_per_layer_copy_fallback(monkeypatch) -
     assert session.position == 17
 
 
-def test_gguf_packed_commit_preserves_nonuniform_per_layer_copy_fallback(monkeypatch) -> None:
-    session = _fake_gguf_commit_session()
-    session.runner.weights = SimpleNamespace(config=SimpleNamespace(
-        layer_types=(gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION),
-    ))
-    session.scratch.layer_conv_states = (DeviceBuffer(0x1000, 64), None, DeviceBuffer(0x2000, 96))
-    session._verify_linear_conv_state_rows = (DeviceBuffer(0x9000, 4 * 64), None, DeviceBuffer(0xA000, 4 * 96))
-    session._verify_linear_recurrent_state_rows = (DeviceBuffer(0xB000, 4 * 128), None, DeviceBuffer(0xC000, 4 * 128))
-    session._verify_linear_state_rows_capacity = 4
-    monkeypatch.setattr(gguf_runner, "linear_state_pair_commit_chunked_i32",
-                        lambda *a, **k: pytest.fail("nonuniform packed state launched fused commit"))
-    destinations = {
-        0: (DeviceBuffer(0x100000, 128), DeviceBuffer(0x200000, 256)),
-        2: (DeviceBuffer(0x300000, 192), DeviceBuffer(0x400000, 256)),
-    }
-    session._commit_packed_decode_linear_state_rows(
-        SimpleNamespace(slot_count=2, cu_seqlens=(0, 1, 4)),
-        SimpleNamespace(linear_state_pair=destinations.__getitem__),
-        runtime=session.runtime, stream=7,
-    )
-    assert [(dst, src, size) for dst, src, size, _, _ in session.runtime.memcpy_async_calls] == [
-        (0x100000, 0x9000, 64), (0x200000, 0xB000, 128),
-        (0x100040, 0x90C0, 64), (0x200080, 0xB180, 128),
-        (0x300000, 0xA000, 96), (0x400000, 0xC000, 128),
-        (0x300060, 0xA120, 96), (0x400080, 0xC180, 128),
-    ]
-
-
 def test_gguf_fused_commit_failure_does_not_retry_or_publish_hidden_cursor(monkeypatch) -> None:
     session = _fake_gguf_commit_session()
-    for index, name in enumerate(("src_conv", "dst_conv", "src_recurrent", "dst_recurrent")):
-        setattr(session, f"_verify_linear_state_{name}_table_buf", DeviceBuffer(0xD000 + index * 0x100, 16))
-    session._verify_linear_state_commit_row_i32_buf = DeviceBuffer(0xD400, 4)
-    session._ensure_verify_linear_state_commit_tables = lambda **kwargs: True
+    monkeypatch.setattr(gguf_runner, "malloc", lambda nbytes, **k: DeviceBuffer(0xD000, nbytes))
     monkeypatch.setattr(gguf_runner, "copy_host_array_to_device", lambda *a, **k: None)
 
     def fail(*args, **kwargs):
@@ -277,3 +178,126 @@ def test_gguf_fused_commit_failure_does_not_retry_or_publish_hidden_cursor(monke
     assert session.runtime.memcpy_async_calls == []
     assert session.position == 0
     assert not session._hidden_seed_fp32_populated
+
+
+class _Device:
+    """Buffers that hold what was uploaded, and copies that read them when they run.
+
+    A copy queued on the default stream runs before the next upload, as HIP orders it. One
+    on another stream runs only when that stream or the device is waited for. A decode graph
+    destroys its stream, and nothing may name it afterwards.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        self.live: dict[int, DeviceBuffer] = {}
+        self.memory: dict[int, np.ndarray] = {}
+        self.queued: list = []
+        self.copied: list[list[tuple[int, int, int, int]]] = []
+        self.made = 0
+        self.destroyed: set[int] = set()
+        monkeypatch.setattr(gguf_runner, "malloc", self.malloc)
+        monkeypatch.setattr(gguf_runner, "free", self.free)
+        monkeypatch.setattr(gguf_runner, "copy_host_array_to_device", self.upload)
+        monkeypatch.setattr(gguf_runner, "linear_state_pair_commit_chunked_i32", self.launch)
+        monkeypatch.setattr(gguf_runner, "set_decode_position_i64", lambda *a, **k: None)
+
+    def malloc(self, nbytes, *, runtime):
+        self.made += 1
+        buffer = DeviceBuffer(0x10000 * self.made, int(nbytes))
+        self.live[buffer.ptr] = buffer
+        return buffer
+
+    def free(self, buffer, *, runtime):
+        self.stream_synchronize(0)
+        del self.live[buffer.ptr]
+
+    def upload(self, buffer, array, nbytes=None, *, runtime):
+        self.stream_synchronize(0)
+        assert array.nbytes <= self.live[buffer.ptr].nbytes
+        self.memory[buffer.ptr] = array.copy()
+
+    def launch(self, src, dst, _size, src2, dst2, _size2, row, entries, *, stream, **_kwargs):
+        def run():
+            offset = int(self.memory[row][0]) if row in self.memory else 0
+            columns = (self.memory[table][:entries].tolist() for table in (src, dst, src2, dst2))
+            self.copied.append([(*copy, offset) for copy in zip(*columns, strict=True)])
+        self.queued.append((stream, run))
+
+    def stream_destroy(self, stream):
+        self.stream_synchronize(stream)
+        self.destroyed.add(stream)
+
+    def device_synchronize(self):
+        for stream in sorted({queued for queued, _run in self.queued}):
+            self.stream_synchronize(stream)
+
+    def stream_synchronize(self, stream):
+        assert stream not in self.destroyed
+        ready = [run for queued, run in self.queued if queued == stream]
+        self.queued = [item for item in self.queued if item[0] != stream]
+        for run in ready:
+            run()
+
+    def memcpy_async(self, *_args):
+        return None
+
+
+def _group(rows: int, base: int) -> list[tuple[int, int, int, int, int, int]]:
+    return [(base + row, base + 100 + row, base + 200 + row, base + 300 + row, 64, 128)
+            for row in range(rows)]
+
+
+@pytest.mark.parametrize("streams", ("default", "one", "one per graph"))
+def test_copies_of_changing_size_share_one_set_of_tables(monkeypatch, streams) -> None:
+    device = _Device(monkeypatch)
+    session = _fake_gguf_commit_session()
+    session.runtime = device
+    session.runner.weights = SimpleNamespace(config=SimpleNamespace(layer_types=(
+        gguf_runner.LINEAR_ATTENTION, gguf_runner.FULL_ATTENTION, gguf_runner.LINEAR_ATTENTION)))
+    session._fused_linear_state_transfer_enabled = lambda: True
+    own = [(0x9000, 0x1000, 0xB000, 0x3000, 1), (0xA000, 0x2000, 0xC000, 0x4000, 1)]
+    expected = []
+    # Groups of two to four slots (two linear layers each) between this session's own
+    # commits, as when requests come and go beside a drafting one.
+    for turn, slots in enumerate((2, 3, 4, 3, 2, 4) * 3):
+        stream = {"default": 0, "one": 7, "one per graph": 100 + turn}[streams]
+        copies = _group(2 * slots, 0x100000 * (turn + 1))
+        assert session._fused_linear_state_pair_copy(copies, runtime=device, stream=stream)
+        session._commit_verify_linear_state_row(1, position=17, stream=stream)
+        expected += [[(*copy[:4], 0) for copy in copies], own]
+        if streams == "one per graph":
+            device.stream_destroy(stream)
+    device.device_synchronize()
+
+    assert device.copied == expected
+    assert len(device.live) == 5
+    session._state_storage().copy_tables.close(
+        gguf_runner.StateMemory(device, device.malloc, device.free))
+    assert device.live == {}
+
+
+def test_a_failed_table_upload_is_repeated(monkeypatch) -> None:
+    device = _Device(monkeypatch)
+    session = _fake_gguf_commit_session()
+    session.runtime = device
+    session._commit_verify_linear_state_row(0, position=17)
+    upload, broken = device.upload, [True]
+
+    def fail_once(buffer, array, nbytes=None, *, runtime):
+        if broken and array.size == 2:
+            broken.clear()
+            device.stream_synchronize(0)
+            device.memory[buffer.ptr] = np.zeros_like(array)  # half written
+            raise RuntimeError("upload failed")
+        upload(buffer, array, nbytes, runtime=runtime)
+
+    monkeypatch.setattr(gguf_runner, "copy_host_array_to_device", fail_once)
+    rows = session._verify_linear_conv_state_rows
+    session._verify_linear_conv_state_rows = tuple(
+        None if row is None else DeviceBuffer(row.ptr + 0x80, row.nbytes) for row in rows)
+    with pytest.raises(RuntimeError, match="upload failed"):
+        session._commit_verify_linear_state_row(0, position=17)
+    session._verify_linear_conv_state_rows = rows  # what the table held before the failure
+    session._commit_verify_linear_state_row(0, position=17)
+    device.stream_synchronize(0)
+    assert device.copied[0] == device.copied[1]

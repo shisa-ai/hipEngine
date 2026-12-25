@@ -38,6 +38,7 @@ from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.convert import f32_to_bf16
 from hipengine.kernels.hip_gfx1100.runtime import unpack_verify_chain_dynamic_metadata_i64
 from hipengine.kernels.backends import backend_package_capability
+from hipengine.runtime.qwen35_gguf_state import LinearRowCopies
 from hipengine.kernels.hip_gfx1100.speculative import (
     ACCEPT_PACKED_PAYLOAD_FIELDS,
     build_dflash_accept,
@@ -332,38 +333,19 @@ def _copy_array_to_tensor(tensor: Tensor, values: np.ndarray, *, runtime) -> Non
 
 def _allocate_native_linear_state_tables(
     workspace: RuntimeWorkspace,
-    session: Any,
+    rows: LinearRowCopies,
     *,
     runtime: Any,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Snapshot mutable session pointer tables into graph-owned storage."""
+    """Store a commit's addresses in the graph: every replay reads them again."""
 
-    table_specs = (
-        (
-            "native_spec_linear_state_src_conv_table",
-            session._verify_linear_state_src_conv_host,
-        ),
-        (
-            "native_spec_linear_state_src_recurrent_table",
-            session._verify_linear_state_src_recurrent_host,
-        ),
-        (
-            "native_spec_linear_state_dst_conv_table",
-            session._verify_linear_state_dst_conv_host,
-        ),
-        (
-            "native_spec_linear_state_dst_recurrent_table",
-            session._verify_linear_state_dst_recurrent_host,
-        ),
-    )
-    if any(values is None for _name, values in table_specs):
-        raise RuntimeError("GGUF native target graph pointer tables are incomplete")
+    names = ("src_conv", "dst_conv", "src_recurrent", "dst_recurrent")
     graph_tables: list[Tensor] = []
-    for name, values in table_specs:
-        assert values is not None
-        array = np.ascontiguousarray(values, dtype=np.uint64)
-        table = workspace.reserve_tensor(name, (array.size,), DType.INT64)
-        _copy_array_to_tensor(table, array, runtime=runtime)
+    for name, values in zip(names, rows.tables, strict=True):
+        table = workspace.reserve_tensor(
+            f"native_spec_linear_state_{name}_table", (values.size,), DType.INT64
+        )
+        _copy_array_to_tensor(table, values, runtime=runtime)
         graph_tables.append(table)
     return (
         graph_tables[0],
@@ -1959,7 +1941,8 @@ def capture_qwen35_gguf_native_b2_target_graph(
     hidden_commit_kernel = None
     linear_commit_kernel = None
     if device_accept_commit:
-        if not session._ensure_verify_linear_state_commit_tables(runtime=runtime):
+        linear_rows = LinearRowCopies.of(session._captured_row_copies(session))
+        if linear_rows is None:
             raise NativeSpecTargetGraphUnsupportedError(
                 "N2 device accept/commit requires uniform fused linear-state commit tables"
             )
@@ -2145,12 +2128,12 @@ def capture_qwen35_gguf_native_b2_target_graph(
         if device_accept_commit:
             (
                 linear_state_src_conv_table,
-                linear_state_src_recurrent_table,
                 linear_state_dst_conv_table,
+                linear_state_src_recurrent_table,
                 linear_state_dst_recurrent_table,
             ) = _allocate_native_linear_state_tables(
                 workspace,
-                session,
+                linear_rows,
                 runtime=runtime,
             )
         accept_buffers = None
@@ -2467,12 +2450,12 @@ def capture_qwen35_gguf_native_b2_target_graph(
                 linear_commit_kernel(
                     linear_state_src_conv_table.ptr,
                     linear_state_dst_conv_table.ptr,
-                    int(session._verify_linear_state_conv_row_nbytes),
+                    linear_rows.conv_row_nbytes,
                     linear_state_src_recurrent_table.ptr,
                     linear_state_dst_recurrent_table.ptr,
-                    int(session._verify_linear_state_recurrent_row_nbytes),
+                    linear_rows.recurrent_row_nbytes,
                     accept_buffers.commit_rows.ptr,
-                    int(session._verify_linear_state_layer_count),
+                    len(linear_rows),
                     stream=stream,
                     library=commit_library,
                     runtime=runtime,

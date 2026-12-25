@@ -20,7 +20,7 @@ def test_native_graph_always_resolves_chunked_commit(monkeypatch, retired):
         _ensure_verify_block_buffers=lambda *a, **k: None,
         _ensure_verify_lm_head_buffers=lambda *a, **k: None,
         _ensure_verify_linear_state_row_buffers=lambda *a, **k: None,
-        _ensure_verify_linear_state_commit_tables=lambda **k: True,
+        _captured_row_copies=lambda source: [(1, 2, 3, 4, 64, 128)],
     )
     monkeypatch.setattr(native, "_validate_capture_admission", lambda *a, **k: None)
     monkeypatch.setattr(native, "resolve", lambda **kwargs: calls.append(kwargs) or None)

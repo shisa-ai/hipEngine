@@ -570,20 +570,6 @@ def test_gguf_fused_linear_state_pair_copy_batches_and_caches_tables(monkeypatch
     owner._dflash_commit_library = None
     owner.compiler_version = "test"
     owner.require_cached_build = True
-    owner._verify_linear_state_src_conv_table_buf = None
-    owner._verify_linear_state_src_recurrent_table_buf = None
-    owner._verify_linear_state_dst_conv_table_buf = None
-    owner._verify_linear_state_dst_recurrent_table_buf = None
-    owner._verify_linear_state_commit_row_i32_buf = None
-    owner._verify_linear_state_src_conv_host = None
-    owner._verify_linear_state_src_recurrent_host = None
-    owner._verify_linear_state_src_conv_cached = None
-    owner._verify_linear_state_src_recurrent_cached = None
-    owner._verify_linear_state_dst_conv_host = None
-    owner._verify_linear_state_dst_recurrent_host = None
-    owner._verify_linear_state_layer_count = 0
-    owner._verify_linear_state_conv_row_nbytes = 0
-    owner._verify_linear_state_recurrent_row_nbytes = 0
     owner._fused_linear_state_transfer_enabled = MethodType(lambda self: True, owner)
 
     allocations: list[DeviceBuffer] = []
@@ -623,7 +609,7 @@ def test_gguf_fused_linear_state_pair_copy_batches_and_caches_tables(monkeypatch
     assert owner._fused_linear_state_pair_copy(copies, runtime=object(), stream=7)
     assert launches == [(64, 128, 2), (64, 128, 2)]
     assert len(allocations) == 5
-    assert len(uploads) == 7
+    assert len(uploads) == 5  # the same addresses again
 
 def test_gfx1100_fused_linear_state_transfer_policy_is_default_on(
     monkeypatch,
@@ -1194,7 +1180,6 @@ def test_gguf_packed_ar_prefill_keeps_only_final_segment_state() -> None:
     assert plan.state_slots == 4
     assert plan.transient_state_rows == 0
     assert not plan.capture_token_state_rows
-    assert not plan.commit_captured_state_rows
 
 
 def test_gguf_packed_verify_layout_honors_slot_capacity() -> None:

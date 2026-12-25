@@ -111,7 +111,7 @@ from hipengine.runtime.qwen35_gguf_workspace import (
     StandalonePackedBackingLease,
 )
 from hipengine.runtime.qwen35_gguf_state import (
-    RecurrentStateCopy, ResidentStateStorage, StateMemory, resident_state_field,
+    LinearRowCopies, RecurrentStateCopy, ResidentStateStorage, StateMemory, resident_state_field,
 )
 from hipengine.runtime.qwen35_gguf_graph_lifetime import (
     Qwen35GGUFGraphLifetime,
@@ -1736,7 +1736,6 @@ class _GGUFPackedARPrefillLinearStatePlan:
     state_slots: int
     transient_state_rows: int
     capture_token_state_rows: bool
-    commit_captured_state_rows: bool
 
 
 @dataclass(frozen=True)
@@ -2203,7 +2202,6 @@ def _packed_ar_prefill_linear_state_plan(
         state_slots=int(layout.slot_count),
         transient_state_rows=0,
         capture_token_state_rows=False,
-        commit_captured_state_rows=False,
     )
 
 
@@ -13951,20 +13949,6 @@ class Qwen35GGUFResidentSession:
     _verify_linear_conv_initial_snapshots = resident_state_field("initial", "conv")
     _verify_linear_recurrent_initial_snapshots = resident_state_field("initial", "recurrent")
     _verify_linear_initial_snapshot_users = resident_state_field("initial", "users")
-    _verify_linear_state_src_conv_table_buf: object | None = field(default=None, init=False)
-    _verify_linear_state_src_recurrent_table_buf: object | None = field(default=None, init=False)
-    _verify_linear_state_dst_conv_table_buf: object | None = field(default=None, init=False)
-    _verify_linear_state_dst_recurrent_table_buf: object | None = field(default=None, init=False)
-    _verify_linear_state_commit_row_i32_buf: object | None = field(default=None, init=False)
-    _verify_linear_state_src_conv_host: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_src_recurrent_host: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_src_conv_cached: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_src_recurrent_cached: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_dst_conv_host: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_dst_recurrent_host: np.ndarray | None = field(default=None, init=False)
-    _verify_linear_state_conv_row_nbytes: int = field(default=0, init=False)
-    _verify_linear_state_recurrent_row_nbytes: int = field(default=0, init=False)
-    _verify_linear_state_layer_count: int = field(default=0, init=False)
     # Packed verify/decode workspace bookkeeping lives in one shared
     # _PackedWorkspaceState holder so the batch owner and its resident slot
     # views observe the same allocations, geometry, and deferred-scatter
@@ -15879,23 +15863,6 @@ class Qwen35GGUFResidentSession:
         view._int8_prefill_oracle_buffers = {}
         view._gapped_slot_block_table_cache = None
         view._gapped_head_major_cache = None
-        # Packed prefill/verify may grow slot-local result buffers after this
-        # view is created. Those in the fresh storage above start empty; the
-        # rest must not inherit the owner's pointers, which the owner closes.
-        view._verify_linear_state_src_conv_table_buf = None
-        view._verify_linear_state_src_recurrent_table_buf = None
-        view._verify_linear_state_dst_conv_table_buf = None
-        view._verify_linear_state_dst_recurrent_table_buf = None
-        view._verify_linear_state_commit_row_i32_buf = None
-        view._verify_linear_state_src_conv_host = None
-        view._verify_linear_state_src_recurrent_host = None
-        view._verify_linear_state_src_conv_cached = None
-        view._verify_linear_state_src_recurrent_cached = None
-        view._verify_linear_state_dst_conv_host = None
-        view._verify_linear_state_dst_recurrent_host = None
-        view._verify_linear_state_conv_row_nbytes = 0
-        view._verify_linear_state_recurrent_row_nbytes = 0
-        view._verify_linear_state_layer_count = 0
         # Share the batch owner's packed workspace bookkeeping: views never
         # own a packed allocation and every resize/dirty check is owner-wide.
         view.__dict__["_packed_ws_state"] = self._packed_workspace_state()
@@ -25237,9 +25204,7 @@ class Qwen35GGUFResidentSession:
                                 if linear_state_plan.capture_token_state_rows
                                 else None
                             ),
-                            commit_final_linear_state=bool(
-                                linear_state_plan.commit_captured_state_rows
-                            ),
+                            commit_final_linear_state=False,
                             hidden_f32_ptr=None,
                             out_f32_ptr=None,
                             stage_timings=None,
@@ -25440,13 +25405,6 @@ class Qwen35GGUFResidentSession:
                         hidden_rows=selected_hidden_rows,
                     )
 
-            if linear_state_plan.commit_captured_state_rows:
-                self._commit_packed_decode_linear_state_rows(
-                    layout,
-                    packed_state,
-                    runtime=runtime,
-                    stream=stream,
-                )
             streaming_hidden_seed_rows = any(
                 sink is not None for sink in sink_tuple
             )
@@ -28040,14 +27998,9 @@ class Qwen35GGUFResidentSession:
 
         if not copies or not self._fused_linear_state_transfer_enabled():
             return False
-        conv_row_nbytes = int(copies[0][4])
-        recurrent_row_nbytes = int(copies[0][5])
-        if any(
-            int(copy[4]) != conv_row_nbytes or int(copy[5]) != recurrent_row_nbytes
-            for copy in copies
-        ):
+        rows = LinearRowCopies.of(copies)
+        if rows is None:
             return False
-        n_entries = len(copies)
         linear_layer_count = sum(
             layer_type == LINEAR_ATTENTION
             for layer_type in self.runner.weights.config.layer_types
@@ -28056,94 +28009,29 @@ class Qwen35GGUFResidentSession:
         # commit leaf on gfx1151 even while every source/destination range is
         # live and in bounds. Return the existing strict per-layer D2D chain for
         # this activation-only shape. Multi-slot imports retain the fused helper.
-        if n_entries == linear_layer_count:
+        if len(rows) == linear_layer_count:
             return False
-        tables_ready = (
-            self._verify_linear_state_src_conv_table_buf is not None
-            and self._verify_linear_state_src_recurrent_table_buf is not None
-            and self._verify_linear_state_dst_conv_table_buf is not None
-            and self._verify_linear_state_dst_recurrent_table_buf is not None
-            and self._verify_linear_state_commit_row_i32_buf is not None
-            and int(self._verify_linear_state_layer_count) == n_entries
-            and int(self._verify_linear_state_conv_row_nbytes) == conv_row_nbytes
-            and int(self._verify_linear_state_recurrent_row_nbytes) == recurrent_row_nbytes
+        self._launch_linear_row_copies(rows, row=0, runtime=runtime, stream=stream)
+        return True
+
+    def _launch_linear_row_copies(
+        self,
+        rows: LinearRowCopies,
+        *,
+        row: int | None = None,
+        row_ptr: int = 0,
+        runtime: HipRuntime,
+        stream: int,
+    ) -> None:
+        """Queue one fused copy. ``row``, or the index at ``row_ptr``, offsets every source."""
+
+        *tables, row_index = self._state_storage().copy_tables.write(
+            rows,
+            row=row,
+            stream=stream,
+            memory=StateMemory(runtime, malloc, free),
+            upload=copy_host_array_to_device,
         )
-        if not tables_ready:
-            table_nbytes = n_entries * np.dtype(np.uint64).itemsize
-            new_buffers = (
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(DType.INT32.itemsize, runtime=runtime),
-            )
-            self._verify_linear_state_src_conv_table_buf = new_buffers[0]
-            self._verify_linear_state_src_recurrent_table_buf = new_buffers[1]
-            self._verify_linear_state_dst_conv_table_buf = new_buffers[2]
-            self._verify_linear_state_dst_recurrent_table_buf = new_buffers[3]
-            self._verify_linear_state_commit_row_i32_buf = new_buffers[4]
-            self._verify_linear_state_src_conv_host = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_src_recurrent_host = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_src_conv_cached = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_src_recurrent_cached = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_dst_conv_host = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_dst_recurrent_host = np.zeros((n_entries,), dtype=np.uint64)
-            self._verify_linear_state_conv_row_nbytes = conv_row_nbytes
-            self._verify_linear_state_recurrent_row_nbytes = recurrent_row_nbytes
-            self._verify_linear_state_layer_count = n_entries
-            self._buffers = (*self._buffers, *new_buffers)
-            copy_host_array_to_device(
-                self._verify_linear_state_commit_row_i32_buf,
-                np.asarray([0], dtype=np.int32),
-                DType.INT32.itemsize,
-                runtime=runtime,
-            )
-        assert self._verify_linear_state_src_conv_host is not None
-        assert self._verify_linear_state_src_recurrent_host is not None
-        assert self._verify_linear_state_src_conv_cached is not None
-        assert self._verify_linear_state_src_recurrent_cached is not None
-        assert self._verify_linear_state_dst_conv_host is not None
-        assert self._verify_linear_state_dst_recurrent_host is not None
-        self._verify_linear_state_src_conv_host[:] = np.asarray(
-            [copy[0] for copy in copies], dtype=np.uint64
-        )
-        self._verify_linear_state_dst_conv_host[:] = np.asarray(
-            [copy[1] for copy in copies], dtype=np.uint64
-        )
-        self._verify_linear_state_src_recurrent_host[:] = np.asarray(
-            [copy[2] for copy in copies], dtype=np.uint64
-        )
-        self._verify_linear_state_dst_recurrent_host[:] = np.asarray(
-            [copy[3] for copy in copies], dtype=np.uint64
-        )
-        for host, cached, device in (
-            (
-                self._verify_linear_state_src_conv_host,
-                self._verify_linear_state_src_conv_cached,
-                self._verify_linear_state_src_conv_table_buf,
-            ),
-            (
-                self._verify_linear_state_src_recurrent_host,
-                self._verify_linear_state_src_recurrent_cached,
-                self._verify_linear_state_src_recurrent_table_buf,
-            ),
-        ):
-            if not np.array_equal(host, cached):
-                copy_host_array_to_device(device, host, host.nbytes, runtime=runtime)
-                np.copyto(cached, host)
-        copy_host_array_to_device(
-            self._verify_linear_state_dst_conv_table_buf,
-            self._verify_linear_state_dst_conv_host,
-            self._verify_linear_state_dst_conv_host.nbytes,
-            runtime=runtime,
-        )
-        copy_host_array_to_device(
-            self._verify_linear_state_dst_recurrent_table_buf,
-            self._verify_linear_state_dst_recurrent_host,
-            self._verify_linear_state_dst_recurrent_host.nbytes,
-            runtime=runtime,
-        )
-        assert self._verify_linear_state_commit_row_i32_buf is not None
         if self._dflash_commit_library is None:
             self._dflash_commit_library = build_dflash_commit(
                 load=True,
@@ -28151,19 +28039,44 @@ class Qwen35GGUFResidentSession:
                 require_cached=self.require_cached_build,
             )
         linear_state_pair_commit_chunked_i32(
-            self._verify_linear_state_src_conv_table_buf.ptr,
-            self._verify_linear_state_dst_conv_table_buf.ptr,
-            conv_row_nbytes,
-            self._verify_linear_state_src_recurrent_table_buf.ptr,
-            self._verify_linear_state_dst_recurrent_table_buf.ptr,
-            recurrent_row_nbytes,
-            self._verify_linear_state_commit_row_i32_buf.ptr,
-            n_entries,
+            tables[0].ptr,
+            tables[1].ptr,
+            rows.conv_row_nbytes,
+            tables[2].ptr,
+            tables[3].ptr,
+            rows.recurrent_row_nbytes,
+            row_index.ptr if row is not None else int(row_ptr),
+            len(rows),
             stream=stream,
             library=self._dflash_commit_library,
             runtime=runtime,
         )
-        return True
+
+    def _captured_row_copies(
+        self, source: "Qwen35GGUFResidentSession", *, row_start: int = 0
+    ) -> list[tuple[int, int, int, int, int, int]]:
+        """Copies of ``source``'s captured rows into this session's recurrent states."""
+
+        if self.scratch is None:
+            raise RuntimeError("GGUF resident session is closed")
+        copies = []
+        for layer_id, (conv, recurrent) in enumerate(
+            zip(self.scratch.layer_conv_states, self.scratch.layer_recurrent_states, strict=True)
+        ):
+            if conv is None or recurrent is None:
+                continue
+            pair = source._verify_linear_state_row_pair(layer_id)
+            if pair is None:
+                raise RuntimeError(f"linear-state rows for layer {layer_id} were not captured")
+            sizes = int(conv.nbytes), int(recurrent.nbytes)
+            copies.append((
+                int(pair[0].ptr) + int(row_start) * sizes[0],
+                int(conv.ptr),
+                int(pair[1].ptr) + int(row_start) * sizes[1],
+                int(recurrent.ptr),
+                *sizes,
+            ))
+        return copies
 
     def _sync_packed_decode_initial_state(
         self,
@@ -28287,194 +28200,6 @@ class Qwen35GGUFResidentSession:
                 linear_current=False,
             )
         return tuple(imported_slot_indices)
-
-    def _commit_packed_decode_linear_state_rows(
-        self,
-        layout: _GGUFPackedVerifyLayout,
-        packed_state: _GGUFPackedTargetState,
-        *,
-        runtime: HipRuntime,
-        stream: int,
-    ) -> None:
-        if self.runner is None or self.runner.weights is None or self.scratch is None:
-            raise RuntimeError("GGUF resident session is closed")
-        cfg = self.runner.weights.config
-        used_fused_commit = False
-        conv_sources: list[int] = []
-        recurrent_sources: list[int] = []
-        conv_dests: list[int] = []
-        recurrent_dests: list[int] = []
-        conv_row_nbytes = 0
-        recurrent_row_nbytes = 0
-        for layer_id, layer_type in enumerate(cfg.layer_types):
-            if layer_type != LINEAR_ATTENTION:
-                continue
-            src_pair = self._verify_linear_state_row_pair(layer_id)
-            if src_pair is None:
-                raise RuntimeError(f"linear-state rows for layer {layer_id} were not captured")
-            src_conv_rows, src_recurrent_rows = src_pair
-            dst_conv, dst_recurrent = packed_state.linear_state_pair(layer_id)
-            single_conv_state = self.scratch.layer_conv_states[layer_id]
-            single_recurrent_state = self.scratch.layer_recurrent_states[layer_id]
-            if single_conv_state is None or single_recurrent_state is None:
-                raise RuntimeError(f"session layer {layer_id} missing linear state")
-            conv_nbytes = int(single_conv_state.nbytes)
-            recurrent_nbytes = int(single_recurrent_state.nbytes)
-            if conv_row_nbytes not in {0, conv_nbytes}:
-                conv_sources = []
-                break
-            if recurrent_row_nbytes not in {0, recurrent_nbytes}:
-                conv_sources = []
-                break
-            conv_row_nbytes = conv_nbytes
-            recurrent_row_nbytes = recurrent_nbytes
-            for slot_index in range(int(layout.slot_count)):
-                final_row = int(layout.cu_seqlens[slot_index + 1]) - 1
-                if final_row < int(layout.cu_seqlens[slot_index]):
-                    raise RuntimeError("packed AR decode slot has no final row to commit")
-                conv_sources.append(int(src_conv_rows.ptr) + final_row * conv_nbytes)
-                recurrent_sources.append(int(src_recurrent_rows.ptr) + final_row * recurrent_nbytes)
-                conv_dests.append(int(dst_conv.ptr) + slot_index * conv_nbytes)
-                recurrent_dests.append(int(dst_recurrent.ptr) + slot_index * recurrent_nbytes)
-        n_entries = len(conv_sources)
-        if n_entries > 0 and n_entries == len(recurrent_sources):
-            tables_ready = (
-                self._verify_linear_state_src_conv_table_buf is not None
-                and self._verify_linear_state_src_recurrent_table_buf is not None
-                and self._verify_linear_state_dst_conv_table_buf is not None
-                and self._verify_linear_state_dst_recurrent_table_buf is not None
-                and self._verify_linear_state_commit_row_i32_buf is not None
-                and int(self._verify_linear_state_layer_count) == n_entries
-                and int(self._verify_linear_state_conv_row_nbytes) == conv_row_nbytes
-                and int(self._verify_linear_state_recurrent_row_nbytes) == recurrent_row_nbytes
-            )
-            if not tables_ready:
-                table_nbytes = n_entries * np.dtype(np.uint64).itemsize
-                new_buffers = (
-                    malloc(table_nbytes, runtime=runtime),
-                    malloc(table_nbytes, runtime=runtime),
-                    malloc(table_nbytes, runtime=runtime),
-                    malloc(table_nbytes, runtime=runtime),
-                    malloc(DType.INT32.itemsize, runtime=runtime),
-                )
-                self._verify_linear_state_src_conv_table_buf = new_buffers[0]
-                self._verify_linear_state_src_recurrent_table_buf = new_buffers[1]
-                self._verify_linear_state_dst_conv_table_buf = new_buffers[2]
-                self._verify_linear_state_dst_recurrent_table_buf = new_buffers[3]
-                self._verify_linear_state_commit_row_i32_buf = new_buffers[4]
-                self._verify_linear_state_src_conv_host = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_src_recurrent_host = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_src_conv_cached = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_src_recurrent_cached = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_dst_conv_host = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_dst_recurrent_host = np.zeros((n_entries,), dtype=np.uint64)
-                self._verify_linear_state_conv_row_nbytes = conv_row_nbytes
-                self._verify_linear_state_recurrent_row_nbytes = recurrent_row_nbytes
-                self._verify_linear_state_layer_count = n_entries
-                self._buffers = (*self._buffers, *new_buffers)
-            assert self._verify_linear_state_src_conv_host is not None
-            assert self._verify_linear_state_src_recurrent_host is not None
-            assert self._verify_linear_state_src_conv_cached is not None
-            assert self._verify_linear_state_src_recurrent_cached is not None
-            assert self._verify_linear_state_dst_conv_host is not None
-            assert self._verify_linear_state_dst_recurrent_host is not None
-            self._verify_linear_state_src_conv_host[:] = np.asarray(conv_sources, dtype=np.uint64)
-            self._verify_linear_state_src_recurrent_host[:] = np.asarray(recurrent_sources, dtype=np.uint64)
-            self._verify_linear_state_dst_conv_host[:] = np.asarray(conv_dests, dtype=np.uint64)
-            self._verify_linear_state_dst_recurrent_host[:] = np.asarray(recurrent_dests, dtype=np.uint64)
-            if not np.array_equal(self._verify_linear_state_src_conv_host, self._verify_linear_state_src_conv_cached):
-                copy_host_array_to_device(
-                    self._verify_linear_state_src_conv_table_buf,
-                    self._verify_linear_state_src_conv_host,
-                    self._verify_linear_state_src_conv_host.nbytes,
-                    runtime=runtime,
-                )
-                np.copyto(self._verify_linear_state_src_conv_cached, self._verify_linear_state_src_conv_host)
-            if not np.array_equal(
-                self._verify_linear_state_src_recurrent_host,
-                self._verify_linear_state_src_recurrent_cached,
-            ):
-                copy_host_array_to_device(
-                    self._verify_linear_state_src_recurrent_table_buf,
-                    self._verify_linear_state_src_recurrent_host,
-                    self._verify_linear_state_src_recurrent_host.nbytes,
-                    runtime=runtime,
-                )
-                np.copyto(self._verify_linear_state_src_recurrent_cached, self._verify_linear_state_src_recurrent_host)
-            copy_host_array_to_device(
-                self._verify_linear_state_dst_conv_table_buf,
-                self._verify_linear_state_dst_conv_host,
-                self._verify_linear_state_dst_conv_host.nbytes,
-                runtime=runtime,
-            )
-            copy_host_array_to_device(
-                self._verify_linear_state_dst_recurrent_table_buf,
-                self._verify_linear_state_dst_recurrent_host,
-                self._verify_linear_state_dst_recurrent_host.nbytes,
-                runtime=runtime,
-            )
-            assert self._verify_linear_state_commit_row_i32_buf is not None
-            commit_row = np.asarray([0], dtype=np.int32)
-            copy_host_array_to_device(
-                self._verify_linear_state_commit_row_i32_buf,
-                commit_row,
-                commit_row.nbytes,
-                runtime=runtime,
-            )
-            if self._dflash_commit_library is None:
-                self._dflash_commit_library = build_dflash_commit(
-                    load=True,
-                    compiler_version=self.compiler_version,
-                    require_cached=self.require_cached_build,
-                )
-            linear_state_pair_commit_chunked_i32(
-                self._verify_linear_state_src_conv_table_buf.ptr,
-                self._verify_linear_state_dst_conv_table_buf.ptr,
-                int(conv_row_nbytes),
-                self._verify_linear_state_src_recurrent_table_buf.ptr,
-                self._verify_linear_state_dst_recurrent_table_buf.ptr,
-                int(recurrent_row_nbytes),
-                self._verify_linear_state_commit_row_i32_buf.ptr,
-                int(n_entries),
-                stream=stream,
-                library=self._dflash_commit_library,
-                runtime=runtime,
-            )
-            used_fused_commit = True
-        if used_fused_commit:
-            return
-        for layer_id, layer_type in enumerate(cfg.layer_types):
-            if layer_type != LINEAR_ATTENTION:
-                continue
-            src_pair = self._verify_linear_state_row_pair(layer_id)
-            if src_pair is None:
-                raise RuntimeError(f"linear-state rows for layer {layer_id} were not captured")
-            src_conv_rows, src_recurrent_rows = src_pair
-            dst_conv, dst_recurrent = packed_state.linear_state_pair(layer_id)
-            single_conv_state = self.scratch.layer_conv_states[layer_id]
-            single_recurrent_state = self.scratch.layer_recurrent_states[layer_id]
-            if single_conv_state is None or single_recurrent_state is None:
-                raise RuntimeError(f"session layer {layer_id} missing linear state")
-            conv_nbytes = int(single_conv_state.nbytes)
-            recurrent_nbytes = int(single_recurrent_state.nbytes)
-            for slot_index in range(int(layout.slot_count)):
-                final_row = int(layout.cu_seqlens[slot_index + 1]) - 1
-                if final_row < int(layout.cu_seqlens[slot_index]):
-                    raise RuntimeError("packed AR decode slot has no final row to commit")
-                runtime.memcpy_async(
-                    dst_conv.ptr + slot_index * conv_nbytes,
-                    src_conv_rows.ptr + final_row * conv_nbytes,
-                    conv_nbytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                    stream,
-                )
-                runtime.memcpy_async(
-                    dst_recurrent.ptr + slot_index * recurrent_nbytes,
-                    src_recurrent_rows.ptr + final_row * recurrent_nbytes,
-                    recurrent_nbytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                    stream,
-                )
 
     def _scatter_packed_decode_state(
         self,
@@ -28921,233 +28646,15 @@ class Qwen35GGUFResidentSession:
         return results
 
     def prepare_external_verify_state_commit(self) -> None:
-        """Allocate stable external selected-row pointer tables before cycles."""
+        """Allocate the tables of this session's commits before its first cycle."""
 
-        if self.runner is None or self.runner.weights is None or self.scratch is None:
+        if self.runner is None or self.scratch is None:
             raise RuntimeError("GGUF resident session is closed")
         runtime = self.runtime or get_hip_runtime()
-        conv_dests: list[int] = []
-        recurrent_dests: list[int] = []
-        conv_row_nbytes = 0
-        recurrent_row_nbytes = 0
-        for layer_id, layer_type in enumerate(
-            self.runner.weights.config.layer_types
-        ):
-            if layer_type != LINEAR_ATTENTION:
-                continue
-            conv_state = self.scratch.layer_conv_states[layer_id]
-            recurrent_state = self.scratch.layer_recurrent_states[layer_id]
-            if conv_state is None or recurrent_state is None:
-                raise RuntimeError(
-                    f"destination layer {layer_id} missing linear state"
-                )
-            conv_nbytes = int(conv_state.nbytes)
-            recurrent_nbytes = int(recurrent_state.nbytes)
-            if conv_row_nbytes not in {0, conv_nbytes} or recurrent_row_nbytes not in {
-                0,
-                recurrent_nbytes,
-            }:
-                raise RuntimeError("external linear-state row geometry is not uniform")
-            conv_row_nbytes = conv_nbytes
-            recurrent_row_nbytes = recurrent_nbytes
-            conv_dests.append(int(conv_state.ptr))
-            recurrent_dests.append(int(recurrent_state.ptr))
-        n_layers = len(conv_dests)
-        if n_layers <= 0:
-            return
-        tables_ready = (
-            self._verify_linear_state_src_conv_table_buf is not None
-            and self._verify_linear_state_src_recurrent_table_buf is not None
-            and self._verify_linear_state_dst_conv_table_buf is not None
-            and self._verify_linear_state_dst_recurrent_table_buf is not None
-            and int(self._verify_linear_state_layer_count) == n_layers
-            and int(self._verify_linear_state_conv_row_nbytes) == conv_row_nbytes
-            and int(self._verify_linear_state_recurrent_row_nbytes)
-            == recurrent_row_nbytes
+        self._state_storage().copy_tables.reserve(
+            sum(state is not None for state in self.scratch.layer_conv_states),
+            StateMemory(runtime, malloc, free),
         )
-        if tables_ready:
-            if (
-                self._verify_linear_state_dst_conv_host is None
-                or self._verify_linear_state_dst_recurrent_host is None
-                or not np.array_equal(
-                    self._verify_linear_state_dst_conv_host,
-                    np.asarray(conv_dests, dtype=np.uint64),
-                )
-                or not np.array_equal(
-                    self._verify_linear_state_dst_recurrent_host,
-                    np.asarray(recurrent_dests, dtype=np.uint64),
-                )
-            ):
-                raise RuntimeError(
-                    "external verify destination binding generation changed"
-                )
-            return
-        # A resident slot may already own pointer tables for a different
-        # source/entry geometry. Keep those buffers in its close-owned list and
-        # install one exact external-row table set during activation; later
-        # cycles reuse this geometry without reallocating.
-        table_nbytes = n_layers * np.dtype(np.uint64).itemsize
-        new_buffers = tuple(
-            malloc(table_nbytes, runtime=runtime) for _index in range(4)
-        )
-        self._verify_linear_state_src_conv_table_buf = new_buffers[0]
-        self._verify_linear_state_src_recurrent_table_buf = new_buffers[1]
-        self._verify_linear_state_dst_conv_table_buf = new_buffers[2]
-        self._verify_linear_state_dst_recurrent_table_buf = new_buffers[3]
-        self._verify_linear_state_src_conv_host = np.zeros(
-            (n_layers,), dtype=np.uint64
-        )
-        self._verify_linear_state_src_recurrent_host = np.zeros(
-            (n_layers,), dtype=np.uint64
-        )
-        self._verify_linear_state_src_conv_cached = np.zeros(
-            (n_layers,), dtype=np.uint64
-        )
-        self._verify_linear_state_src_recurrent_cached = np.zeros(
-            (n_layers,), dtype=np.uint64
-        )
-        self._verify_linear_state_dst_conv_host = np.asarray(
-            conv_dests, dtype=np.uint64
-        )
-        self._verify_linear_state_dst_recurrent_host = np.asarray(
-            recurrent_dests, dtype=np.uint64
-        )
-        self._verify_linear_state_conv_row_nbytes = conv_row_nbytes
-        self._verify_linear_state_recurrent_row_nbytes = recurrent_row_nbytes
-        self._verify_linear_state_layer_count = n_layers
-        self._buffers = (*self._buffers, *new_buffers)
-        copy_host_array_to_device(
-            self._verify_linear_state_dst_conv_table_buf,
-            self._verify_linear_state_dst_conv_host,
-            self._verify_linear_state_dst_conv_host.nbytes,
-            runtime=runtime,
-        )
-        copy_host_array_to_device(
-            self._verify_linear_state_dst_recurrent_table_buf,
-            self._verify_linear_state_dst_recurrent_host,
-            self._verify_linear_state_dst_recurrent_host.nbytes,
-            runtime=runtime,
-        )
-
-    def _bind_external_verify_linear_state_tables(
-        self,
-        source_owner: "Qwen35GGUFResidentSession",
-        *,
-        row_start: int,
-        runtime: HipRuntime,
-    ) -> tuple[int, int, int]:
-        """Bind stable per-layer tables for a device-selected external row."""
-
-        if self.runner is None or self.runner.weights is None or self.scratch is None:
-            raise RuntimeError("GGUF resident session is closed")
-        if source_owner.runner is not self.runner:
-            raise RuntimeError("external verify state must share the destination runner")
-        cfg = self.runner.weights.config
-        conv_sources: list[int] = []
-        recurrent_sources: list[int] = []
-        conv_dests: list[int] = []
-        recurrent_dests: list[int] = []
-        conv_row_nbytes = 0
-        recurrent_row_nbytes = 0
-        for layer_id, layer_type in enumerate(cfg.layer_types):
-            if layer_type != LINEAR_ATTENTION:
-                continue
-            source_pair = source_owner._verify_linear_state_row_pair(layer_id)
-            if source_pair is None:
-                raise RuntimeError(
-                    f"external linear-state rows for layer {layer_id} were not captured"
-                )
-            src_conv, src_recurrent = source_pair
-            dst_conv = self.scratch.layer_conv_states[layer_id]
-            dst_recurrent = self.scratch.layer_recurrent_states[layer_id]
-            if dst_conv is None or dst_recurrent is None:
-                raise RuntimeError(
-                    f"destination layer {layer_id} missing linear state"
-                )
-            conv_nbytes = int(dst_conv.nbytes)
-            recurrent_nbytes = int(dst_recurrent.nbytes)
-            if conv_row_nbytes not in {0, conv_nbytes} or recurrent_row_nbytes not in {
-                0,
-                recurrent_nbytes,
-            }:
-                raise RuntimeError("external linear-state row geometry is not uniform")
-            conv_row_nbytes = conv_nbytes
-            recurrent_row_nbytes = recurrent_nbytes
-            conv_sources.append(int(src_conv.ptr) + int(row_start) * conv_nbytes)
-            recurrent_sources.append(
-                int(src_recurrent.ptr) + int(row_start) * recurrent_nbytes
-            )
-            conv_dests.append(int(dst_conv.ptr))
-            recurrent_dests.append(int(dst_recurrent.ptr))
-        n_layers = len(conv_sources)
-        if n_layers <= 0:
-            return 0, 0, 0
-        tables_ready = (
-            self._verify_linear_state_src_conv_table_buf is not None
-            and self._verify_linear_state_src_recurrent_table_buf is not None
-            and self._verify_linear_state_dst_conv_table_buf is not None
-            and self._verify_linear_state_dst_recurrent_table_buf is not None
-            and int(self._verify_linear_state_layer_count) == n_layers
-            and int(self._verify_linear_state_conv_row_nbytes) == conv_row_nbytes
-            and int(self._verify_linear_state_recurrent_row_nbytes)
-            == recurrent_row_nbytes
-        )
-        if not tables_ready:
-            self.prepare_external_verify_state_commit()
-        if (
-            self._verify_linear_state_dst_conv_host is None
-            or self._verify_linear_state_dst_recurrent_host is None
-            or not np.array_equal(
-                self._verify_linear_state_dst_conv_host,
-                np.asarray(conv_dests, dtype=np.uint64),
-            )
-            or not np.array_equal(
-                self._verify_linear_state_dst_recurrent_host,
-                np.asarray(recurrent_dests, dtype=np.uint64),
-            )
-        ):
-            raise RuntimeError("external verify destination binding generation changed")
-        assert self._verify_linear_state_src_conv_host is not None
-        assert self._verify_linear_state_src_recurrent_host is not None
-        assert self._verify_linear_state_src_conv_cached is not None
-        assert self._verify_linear_state_src_recurrent_cached is not None
-        assert self._verify_linear_state_src_conv_table_buf is not None
-        assert self._verify_linear_state_src_recurrent_table_buf is not None
-        self._verify_linear_state_src_conv_host[:] = np.asarray(
-            conv_sources, dtype=np.uint64
-        )
-        self._verify_linear_state_src_recurrent_host[:] = np.asarray(
-            recurrent_sources, dtype=np.uint64
-        )
-        if not np.array_equal(
-            self._verify_linear_state_src_conv_host,
-            self._verify_linear_state_src_conv_cached,
-        ):
-            copy_host_array_to_device(
-                self._verify_linear_state_src_conv_table_buf,
-                self._verify_linear_state_src_conv_host,
-                self._verify_linear_state_src_conv_host.nbytes,
-                runtime=runtime,
-            )
-            np.copyto(
-                self._verify_linear_state_src_conv_cached,
-                self._verify_linear_state_src_conv_host,
-            )
-        if not np.array_equal(
-            self._verify_linear_state_src_recurrent_host,
-            self._verify_linear_state_src_recurrent_cached,
-        ):
-            copy_host_array_to_device(
-                self._verify_linear_state_src_recurrent_table_buf,
-                self._verify_linear_state_src_recurrent_host,
-                self._verify_linear_state_src_recurrent_host.nbytes,
-                runtime=runtime,
-            )
-            np.copyto(
-                self._verify_linear_state_src_recurrent_cached,
-                self._verify_linear_state_src_recurrent_host,
-            )
-        return n_layers, conv_row_nbytes, recurrent_row_nbytes
 
     def _commit_external_verify_state_row_device(
         self,
@@ -29185,36 +28692,18 @@ class Qwen35GGUFResidentSession:
             HipMemcpyKind.DEVICE_TO_DEVICE,
             int(stream),
         )
-        n_layers, conv_nbytes, recurrent_nbytes = (
-            self._bind_external_verify_linear_state_tables(
-                source_owner,
-                row_start=row_start,
+        if source_owner.runner is not self.runner:
+            raise RuntimeError("external verify state must share the destination runner")
+        copies = self._captured_row_copies(source_owner, row_start=row_start)
+        if copies:
+            linear_rows = LinearRowCopies.of(copies)
+            if linear_rows is None:
+                raise RuntimeError("external linear-state row geometry is not uniform")
+            self._launch_linear_row_copies(
+                linear_rows,
+                row_ptr=int(commit_row_i32_ptr),
                 runtime=runtime,
-            )
-        )
-        if n_layers:
-            assert self._verify_linear_state_src_conv_table_buf is not None
-            assert self._verify_linear_state_src_recurrent_table_buf is not None
-            assert self._verify_linear_state_dst_conv_table_buf is not None
-            assert self._verify_linear_state_dst_recurrent_table_buf is not None
-            if self._dflash_commit_library is None:
-                self._dflash_commit_library = build_dflash_commit(
-                    load=True,
-                    compiler_version=self.compiler_version,
-                    require_cached=self.require_cached_build,
-                )
-            linear_state_pair_commit_chunked_i32(
-                self._verify_linear_state_src_conv_table_buf.ptr,
-                self._verify_linear_state_dst_conv_table_buf.ptr,
-                conv_nbytes,
-                self._verify_linear_state_src_recurrent_table_buf.ptr,
-                self._verify_linear_state_dst_recurrent_table_buf.ptr,
-                recurrent_nbytes,
-                int(commit_row_i32_ptr),
-                n_layers,
                 stream=int(stream),
-                library=self._dflash_commit_library,
-                runtime=runtime,
             )
         device = Device("hip", 0)
         accepted = Tensor.from_handle(
@@ -29763,113 +29252,6 @@ class Qwen35GGUFResidentSession:
             )
         )
 
-    def _ensure_verify_linear_state_commit_tables(self, *, runtime: HipRuntime) -> bool:
-        if self.scratch is None:
-            raise RuntimeError("GGUF resident session is closed")
-        conv_sources: list[int] = []
-        recurrent_sources: list[int] = []
-        conv_dests: list[int] = []
-        recurrent_dests: list[int] = []
-        conv_row_nbytes = 0
-        recurrent_row_nbytes = 0
-        for layer_id, (conv_state, recurrent_state) in enumerate(
-            zip(self.scratch.layer_conv_states, self.scratch.layer_recurrent_states, strict=True)
-        ):
-            if conv_state is None or recurrent_state is None:
-                continue
-            pair = self._verify_linear_state_row_pair(layer_id)
-            if pair is None:
-                return False
-            conv_rows, recurrent_rows = pair
-            conv_nbytes = int(conv_state.nbytes)
-            recurrent_nbytes = int(recurrent_state.nbytes)
-            if conv_row_nbytes not in {0, conv_nbytes}:
-                return False
-            if recurrent_row_nbytes not in {0, recurrent_nbytes}:
-                return False
-            conv_row_nbytes = conv_nbytes
-            recurrent_row_nbytes = recurrent_nbytes
-            conv_sources.append(int(conv_rows.ptr))
-            recurrent_sources.append(int(recurrent_rows.ptr))
-            conv_dests.append(int(conv_state.ptr))
-            recurrent_dests.append(int(recurrent_state.ptr))
-        n_layers = len(conv_sources)
-        if n_layers <= 0:
-            return False
-        tables_ready = (
-            self._verify_linear_state_src_conv_table_buf is not None
-            and self._verify_linear_state_src_recurrent_table_buf is not None
-            and self._verify_linear_state_dst_conv_table_buf is not None
-            and self._verify_linear_state_dst_recurrent_table_buf is not None
-            and self._verify_linear_state_commit_row_i32_buf is not None
-            and int(self._verify_linear_state_layer_count) == n_layers
-            and int(self._verify_linear_state_conv_row_nbytes) == conv_row_nbytes
-            and int(self._verify_linear_state_recurrent_row_nbytes) == recurrent_row_nbytes
-        )
-        if not tables_ready:
-            table_nbytes = n_layers * np.dtype(np.uint64).itemsize
-            new_buffers = (
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(table_nbytes, runtime=runtime),
-                malloc(DType.INT32.itemsize, runtime=runtime),
-            )
-            self._verify_linear_state_src_conv_table_buf = new_buffers[0]
-            self._verify_linear_state_src_recurrent_table_buf = new_buffers[1]
-            self._verify_linear_state_dst_conv_table_buf = new_buffers[2]
-            self._verify_linear_state_dst_recurrent_table_buf = new_buffers[3]
-            self._verify_linear_state_commit_row_i32_buf = new_buffers[4]
-            self._verify_linear_state_src_conv_host = np.zeros((n_layers,), dtype=np.uint64)
-            self._verify_linear_state_src_recurrent_host = np.zeros((n_layers,), dtype=np.uint64)
-            self._verify_linear_state_src_conv_cached = np.zeros((n_layers,), dtype=np.uint64)
-            self._verify_linear_state_src_recurrent_cached = np.zeros((n_layers,), dtype=np.uint64)
-            self._verify_linear_state_dst_conv_host = np.asarray(conv_dests, dtype=np.uint64)
-            self._verify_linear_state_dst_recurrent_host = np.asarray(recurrent_dests, dtype=np.uint64)
-            self._verify_linear_state_conv_row_nbytes = conv_row_nbytes
-            self._verify_linear_state_recurrent_row_nbytes = recurrent_row_nbytes
-            self._verify_linear_state_layer_count = n_layers
-            self._buffers = (*self._buffers, *new_buffers)
-            copy_host_array_to_device(
-                self._verify_linear_state_dst_conv_table_buf,
-                self._verify_linear_state_dst_conv_host,
-                self._verify_linear_state_dst_conv_host.nbytes,
-                runtime=runtime,
-            )
-            copy_host_array_to_device(
-                self._verify_linear_state_dst_recurrent_table_buf,
-                self._verify_linear_state_dst_recurrent_host,
-                self._verify_linear_state_dst_recurrent_host.nbytes,
-                runtime=runtime,
-            )
-
-        assert self._verify_linear_state_src_conv_host is not None
-        assert self._verify_linear_state_src_recurrent_host is not None
-        assert self._verify_linear_state_src_conv_cached is not None
-        assert self._verify_linear_state_src_recurrent_cached is not None
-        self._verify_linear_state_src_conv_host[:] = np.asarray(conv_sources, dtype=np.uint64)
-        self._verify_linear_state_src_recurrent_host[:] = np.asarray(recurrent_sources, dtype=np.uint64)
-        if not np.array_equal(self._verify_linear_state_src_conv_host, self._verify_linear_state_src_conv_cached):
-            copy_host_array_to_device(
-                self._verify_linear_state_src_conv_table_buf,
-                self._verify_linear_state_src_conv_host,
-                self._verify_linear_state_src_conv_host.nbytes,
-                runtime=runtime,
-            )
-            np.copyto(self._verify_linear_state_src_conv_cached, self._verify_linear_state_src_conv_host)
-        if not np.array_equal(
-            self._verify_linear_state_src_recurrent_host,
-            self._verify_linear_state_src_recurrent_cached,
-        ):
-            copy_host_array_to_device(
-                self._verify_linear_state_src_recurrent_table_buf,
-                self._verify_linear_state_src_recurrent_host,
-                self._verify_linear_state_src_recurrent_host.nbytes,
-                runtime=runtime,
-            )
-            np.copyto(self._verify_linear_state_src_recurrent_cached, self._verify_linear_state_src_recurrent_host)
-        return True
-
     def _commit_verify_linear_state_row(
         self,
         row_index: int,
@@ -29887,57 +29269,25 @@ class Qwen35GGUFResidentSession:
         if row_index < 0 or row_index >= int(self._verify_linear_state_rows_capacity):
             raise ValueError("row_index is outside captured linear-state rows")
         runtime = self.runtime or get_hip_runtime()
-        used_fused_commit = False
-        if self._ensure_verify_linear_state_commit_tables(runtime=runtime):
-            assert self._verify_linear_state_commit_row_i32_buf is not None
-            commit_row = np.asarray([row_index], dtype=np.int32)
-            copy_host_array_to_device(
-                self._verify_linear_state_commit_row_i32_buf,
-                commit_row,
-                commit_row.nbytes,
-                runtime=runtime,
+        copies = self._captured_row_copies(self)
+        linear_rows = LinearRowCopies.of(copies)
+        if linear_rows is not None:
+            self._launch_linear_row_copies(
+                linear_rows, row=row_index, runtime=runtime, stream=stream
             )
-            if self._dflash_commit_library is None:
-                self._dflash_commit_library = build_dflash_commit(
-                    load=True,
-                    compiler_version=self.compiler_version,
-                    require_cached=self.require_cached_build,
-                )
-            linear_state_pair_commit_chunked_i32(
-                self._verify_linear_state_src_conv_table_buf.ptr,
-                self._verify_linear_state_dst_conv_table_buf.ptr,
-                int(self._verify_linear_state_conv_row_nbytes),
-                self._verify_linear_state_src_recurrent_table_buf.ptr,
-                self._verify_linear_state_dst_recurrent_table_buf.ptr,
-                int(self._verify_linear_state_recurrent_row_nbytes),
-                self._verify_linear_state_commit_row_i32_buf.ptr,
-                int(self._verify_linear_state_layer_count),
-                stream=stream,
-                library=self._dflash_commit_library,
-                runtime=runtime,
-            )
-            used_fused_commit = True
-        if not used_fused_commit:
-            for layer_id, (conv_state, recurrent_state) in enumerate(
-                zip(self.scratch.layer_conv_states, self.scratch.layer_recurrent_states, strict=True)
-            ):
-                if conv_state is None or recurrent_state is None:
-                    continue
-                pair = self._verify_linear_state_row_pair(layer_id)
-                if pair is None:
-                    raise RuntimeError(f"linear-state rows for layer {layer_id} were not captured")
-                conv_rows, recurrent_rows = pair
+        else:
+            for conv, own_conv, recurrent, own_recurrent, conv_nbytes, recurrent_nbytes in copies:
                 runtime.memcpy_async(
-                    conv_state.ptr,
-                    conv_rows.ptr + row_index * int(conv_state.nbytes),
-                    int(conv_state.nbytes),
+                    own_conv,
+                    conv + row_index * conv_nbytes,
+                    conv_nbytes,
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                     stream,
                 )
                 runtime.memcpy_async(
-                    recurrent_state.ptr,
-                    recurrent_rows.ptr + row_index * int(recurrent_state.nbytes),
-                    int(recurrent_state.nbytes),
+                    own_recurrent,
+                    recurrent + row_index * recurrent_nbytes,
+                    recurrent_nbytes,
                     HipMemcpyKind.DEVICE_TO_DEVICE,
                     stream,
                 )
@@ -31071,6 +30421,7 @@ class Qwen35GGUFResidentSession:
         state.linear_rows.close(memory)
         state.block.close(memory)
         state.head.close(memory)
+        state.copy_tables.close(memory)
 
     def _close_prefill_fullgemm_workspace(self) -> None:
         owner = self._prefill_fullgemm_workspace
@@ -31099,20 +30450,6 @@ class Qwen35GGUFResidentSession:
         self._prefill_f16_staging_buf = None
         self._iq_dense_mmq_buf = None
         self._q6_integer_mmq_library = None
-        self._verify_linear_state_src_conv_table_buf = None
-        self._verify_linear_state_src_recurrent_table_buf = None
-        self._verify_linear_state_dst_conv_table_buf = None
-        self._verify_linear_state_dst_recurrent_table_buf = None
-        self._verify_linear_state_commit_row_i32_buf = None
-        self._verify_linear_state_src_conv_host = None
-        self._verify_linear_state_src_recurrent_host = None
-        self._verify_linear_state_src_conv_cached = None
-        self._verify_linear_state_src_recurrent_cached = None
-        self._verify_linear_state_dst_conv_host = None
-        self._verify_linear_state_dst_recurrent_host = None
-        self._verify_linear_state_conv_row_nbytes = 0
-        self._verify_linear_state_recurrent_row_nbytes = 0
-        self._verify_linear_state_layer_count = 0
 
     def _rollback_construction(self, *, cause: BaseException) -> tuple[BaseException, ...]:
         """Release every resource this constructor acquired, exactly once.
@@ -31287,7 +30624,7 @@ class Qwen35GGUFResidentSession:
                 record(label, error)
 
         memory = StateMemory(runtime, malloc, best_effort_release)
-        for name in ("rollback", "initial", "linear_rows", "block", "head"):
+        for name in ("rollback", "initial", "linear_rows", "block", "head", "copy_tables"):
             section = getattr(state, name)
             attempt(f"state-{name}", lambda s=section: s.close(memory))
         attempt(
