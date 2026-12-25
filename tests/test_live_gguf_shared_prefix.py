@@ -202,15 +202,19 @@ def test_a_shared_prefix_is_never_written_and_is_freed_once(monkeypatch):
             evicted.append([self._kv_pool.refcount(page) for page in watch.pages])
             return True
 
+        # The borrower is sampled: its seed must give the same text once nothing is cached.
+        sampled = {"temperature": 0.7, "seed": 3, "ignore_eos": True}
         jobs.append(evict)
-        again, cached = ask(QUESTIONS[0])
+        borrowed, cached = ask(QUESTIONS[1], **sampled)
         assert not failures, failures[0]
-        assert (again, cached) == (first, len(tokens))
+        assert cached == len(tokens)
         assert evicted == [[1] * len(watch.pages)]
         watches.clear()
 
         # Nothing is left to share, so the same prompt is computed again.
         assert not any(loop._kv_pool.refcount(page) for page in watch.pages)
-        assert ask(QUESTIONS[0]) == (first, 0)
+        assert ask(QUESTIONS[1], **sampled) == (borrowed, 0)
+        # That sampled request cached the prefix again, for a greedy one.
+        assert ask(QUESTIONS[0]) == (first, len(tokens))
         assert not failures, failures[0]
     print(f"{watch.checks} checks, {watch.borrowers} with a borrower, widest {watch.widest}")

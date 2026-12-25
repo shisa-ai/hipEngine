@@ -1,8 +1,8 @@
 """A sampled request reuses a cached prefix, and its seed picks the same tokens either way.
 
-Each case runs a prompt and repeats it. Then a request with another seed, which shares only
-the cached pages, runs from the cache and again with the cache emptied: it must not inherit
-the first one's draws or penalty counts. The first prompt is longer than 512 tokens on purpose: the prefill picks its
+Each case runs a prompt and repeats it. Then another request, which shares only the cached
+pages, runs from the cache and again with the cache emptied: it must not inherit the first
+one's draws, penalty counts or way of picking tokens. The first prompt is longer than 512 tokens on purpose: the prefill picks its
 attention route by the length of the whole prompt, so a prefix cached by a shorter prompt
 rounds differently from the same tokens inside a longer one.
 """
@@ -31,12 +31,15 @@ pytestmark = pytest.mark.skipif(
     not (_hip_available() and MODEL.is_file()), reason="requires ROCm and the dense 27B GGUF")
 
 SAMPLED = {"temperature": 0.7, "seed": 3}
+RESEEDED = {"temperature": 0.7, "seed": 5}
+PLAIN = {"speculative_mtp": False}
+# Who fills the cache, and who reuses it. Penalties count the whole prompt, cached or not.
 KINDS = {
-    "drafting": SAMPLED,
-    # The penalties count the tokens of the whole prompt, cached or not.
-    "plain": {**SAMPLED, "speculative_mtp": False, "repetition_penalty": 1.2},
-    "host sampler": {**SAMPLED, "speculative_mtp": False, "top_k": 100,
-                     "presence_penalty": 0.8, "frequency_penalty": 0.4},
+    "drafting": (SAMPLED, RESEEDED),
+    "greedy, then sampled": (PLAIN, {**RESEEDED, **PLAIN, "repetition_penalty": 1.2}),
+    "host sampler, then greedy": (
+        {**SAMPLED, **PLAIN, "top_k": 100, "presence_penalty": 0.8, "frequency_penalty": 0.4},
+        PLAIN),
 }
 NOTES = "The crew logs each crate before it is loaded onto the ship. " * 45
 
@@ -68,7 +71,7 @@ def test_a_seed_picks_the_same_tokens_from_a_cached_prefix(monkeypatch):
     with TestClient(create_app(config)) as client:
         def ask(messages, options, tokens):
             response = client.post("/v1/chat/completions", json={
-                "model": "m", "max_tokens": tokens, "ignore_eos": True,
+                "model": "m", "max_tokens": tokens, "ignore_eos": True, "temperature": 0,
                 "reasoning_effort": "none", "messages": messages, **options})
             assert response.status_code == 200, response.text
             return response.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
@@ -79,22 +82,21 @@ def test_a_seed_picks_the_same_tokens_from_a_cached_prefix(monkeypatch):
             while not rows or loops[0]._rows:  # the row is released after its response
                 time.sleep(0.01)
             (row, tokens), = rows
-            assert row.native_sampled or options.get("temperature", 0) == 0
+            assert row.native_sampled == ("temperature" in options)
             return cached, tokens, tuple(row.mtp2_accepted_counts)
 
-        for name, options in KINDS.items():
+        for name, (options, others) in KINDS.items():
             first = [{"role": "user", "content": f"Log {name}. {NOTES}\nDescribe the harbour."}]
             other = [{"role": "user", "content": f"Log {name}. {NOTES}\nName three ships."},
                      {"role": "assistant", "content": "It is quiet and grey. " * 20},
                      {"role": "user", "content": "Now describe it at night, in the rain. " * 12}]
-            reseeded = {**options, "seed": 5}
             miss, repeat = run(first, options), run(first, options)
             assert (miss[0], repeat[0]) == (0, 512), name
-            branch = run(other, reseeded)
+            branch = run(other, others)
             empty_cache.append(True)
             run([{"role": "user", "content": "Hello"}], {}, 1)
             assert not empty_cache
-            uncached = run(other, reseeded)
+            uncached = run(other, others)
             assert (branch[0], uncached[0]) == (512, 0), name
             assert repeat[1] == miss[1], name
             assert branch[1] == uncached[1], name
@@ -107,6 +109,6 @@ def test_a_seed_picks_the_same_tokens_from_a_cached_prefix(monkeypatch):
         together = [[{"role": "user", "content": f"Shift. {NOTES}\nQuestion {n}: what is item {n}?"}]
                     for n in range(4)]
         with ThreadPoolExecutor(4) as pool:
-            cached = list(pool.map(lambda text: ask(text, KINDS["plain"], 8), together))
+            cached = list(pool.map(lambda text: ask(text, {**SAMPLED, **PLAIN}, 8), together))
         # The first two may start before the others have arrived.
         assert cached.count(512) >= 2, cached

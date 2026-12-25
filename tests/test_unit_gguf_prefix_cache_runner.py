@@ -1441,7 +1441,8 @@ def test_retained_working_set_under_pressure_evicts_oldest_and_keeps_survivors(
     runner.close()
 
 
-def test_cancelled_request_drops_its_prefix_state_and_nothing_else() -> None:
+@pytest.mark.parametrize("temperature", (0.0, 0.7))
+def test_cancelled_request_drops_its_prefix_state_and_nothing_else(temperature) -> None:
     """Cancellation releases the cancelled row's boundary, not the cache.
 
     A cancelled request releases its lease without promoting its capture, so its
@@ -1467,7 +1468,7 @@ def test_cancelled_request_drops_its_prefix_state_and_nothing_else() -> None:
     _retain_boundary(runner, 300, kept, 768)
 
     cancelled = tuple(range(5001, 5901))
-    request = _request(cancelled, max_tokens=4)
+    request = _request(cancelled, max_tokens=4, temperature=temperature)
     runner.register_batch((301,), request, prompt_rows=(cancelled,))
     runner.reserve_admission(SimpleNamespace(request_id=301))
     row = runner._rows[301]

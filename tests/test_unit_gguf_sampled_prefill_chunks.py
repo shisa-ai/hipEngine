@@ -18,6 +18,7 @@ class _Run:
 
     def __init__(self, monkeypatch, prompt, reused=0, *, sink=None, native=False, chunk=256,
                  width=0, cached=True, int8=False, refuse=(), one_slot=False):
+        _Run.latest = self
         self.calls, self.finishes, self.captures, self.sampled = [], [], [], []
         self.sinks, self.resets, run = [], 0, self
         monkeypatch.setattr(
@@ -167,3 +168,7 @@ def test_a_refused_suffix_is_an_error(monkeypatch) -> None:
 
     with pytest.raises(NotImplementedError):
         _Run(monkeypatch, tuple(range(600)), 256, refuse=(256,))
+    failed = _Run.latest
+    # The boundary at 512 was never reached, so nothing may offer it to others.
+    assert failed.captures == [] and failed.finishes == [] and failed.calls == []
+    assert failed.row.prefill_chunk_count == 0
