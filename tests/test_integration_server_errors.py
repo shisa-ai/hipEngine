@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import replace
@@ -792,6 +793,8 @@ def test_server_rejects_requests_beyond_preallocated_context() -> None:
     assert response.status_code == 400
     error = response.json()["error"]
     assert error["code"] == "context_length_exceeded"
+    # The wording agents look for before they shorten a conversation and retry.
+    assert re.search(r"maximum context length is \d+ tokens", error["message"])
     assert error["hipengine"] == {
         "code": "context_overflow",
         "status_code": 400,

@@ -231,11 +231,12 @@ def _validate_context_budget(
             extra = {"fit_context": fit_context}
             if error_extra is not None:
                 extra.update(dict(error_extra))
+            # OpenAI's wording: agents look for it to know that they should shorten the conversation and retry.
             raise OpenAIHTTPError(
                 400,
-                f"request requires {required} context tokens (prompt {prompt_tokens} + "
-                f"max_tokens {max_tokens} + 1), exceeding this server's "
-                f"preallocated max_context_tokens={max_context}",
+                f"This model's maximum context length is {max_context} tokens. However, you requested {required} "
+                f"tokens ({prompt_tokens} in the prompt, {max_tokens} for the output, and 1). "
+                "Please reduce the length of the messages or max_tokens.",
                 code="context_length_exceeded",
                 param=f"prompts[{index}].max_tokens" if len(prompts) > 1 else "max_tokens",
                 extra=extra,
