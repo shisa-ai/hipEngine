@@ -605,8 +605,9 @@ class _WiringHost:
         # split never applies and the resumable path is exercised directly.
         return 0
 
-    def _refresh_prefix_cache(self, row):
-        return None
+    def _publish_prefill(self, row, elapsed_ms, *, calls=1):
+        row.prefill_ms += elapsed_ms
+        row.prefill_chunk_count += calls
 
     def _finish_native_prefill(self, row, result, *, native_compact_prefill):
         self.finished.append(result)

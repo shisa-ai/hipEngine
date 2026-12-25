@@ -8976,8 +8976,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise RuntimeError(
                 "GGUF INT8 boundary split prefill returned no result"
             )
-        row.prefill_ms += _timing_ms_since(start)
-        row.prefill_chunk_count += 2
+        self._publish_prefill(row, _timing_ms_since(start), calls=2)
         self._route_counts["int8_boundary_split_rows"] += 1
         self._route_counts["int8_boundary_split_prefill_calls"] += 2
         self._prefix_phase_add("int8_boundary_split", start)
@@ -9244,6 +9243,16 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             if isinstance(payload, Mapping):
                 diagnostics["kv_layout"] = copy.deepcopy(dict(payload))
         return diagnostics
+
+    def _publish_prefill(
+        self, row: _GGUFResidentLoopRow, elapsed_ms: float, *, calls: int = 1
+    ) -> None:
+        """Record prefill work that just ran, and cache its boundary if it ends on one."""
+
+        row.prefill_ms += float(elapsed_ms)
+        row.prefill_chunk_count += int(calls)
+        if row.lease is not None:
+            self._refresh_prefix_cache_at_prompt_boundary(row, row.lease)
 
     def _refresh_prefix_cache_at_prompt_boundary(
         self,
@@ -10507,9 +10516,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         for row, chunk, result in zip(rows, chunks, result_rows, strict=True):
             row.prefill_tokens_seen = len(chunk)
             row.incremental_prefill = False
-            row.prefill_ms += elapsed_ms
-            row.prefill_chunk_count += 1
-            self._refresh_prefix_cache(row)
+            self._publish_prefill(row, elapsed_ms)
             self._finish_native_prefill(
                 row,
                 result,
@@ -10892,10 +10899,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     f"{len(result_list)} result(s) for {len(prompts)} row(s)"
                 )
             prefill_row.prefill_tokens_seen = start + len(chunk)
-            prefill_row.prefill_ms += _timing_ms_since(started)
-            prefill_row.prefill_chunk_count += 1
+            self._publish_prefill(prefill_row, _timing_ms_since(started))
             self._route_counts["flat_token_prefill_rows"] += 1
-            self._refresh_prefix_cache_at_prompt_boundary(prefill_row, lease)
             if final_chunk:
                 self._finish_native_prefill(
                     prefill_row,
@@ -11945,9 +11950,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             result = result_list[0]
             native_compact_prefill = not packed_prefill_declined
         self._route_counts["native_full_prefill_rows"] += 1
-        row.prefill_ms += _timing_ms_since(start)
-        row.prefill_chunk_count += 1
-        self._refresh_prefix_cache(row)
+        self._publish_prefill(row, _timing_ms_since(start))
         self._finish_native_prefill(
             row,
             result,
@@ -12121,6 +12124,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         )
         result = None
         packed = False
+        segment_start = start
         try:
             for index, segment in enumerate(segments):
                 last = bool(final_chunk and index == len(segments) - 1)
@@ -12176,7 +12180,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                         )
                     self._route_counts["prefix_c1_suffix_prefill_tokens"] += len(segment)
                 position += len(segment)
-                self._refresh_prefix_cache_at_prompt_boundary(row, lease)
+                self._publish_prefill(row, _timing_ms_since(segment_start))
+                segment_start = time.perf_counter()
         except BaseException as exc:
             if streaming:
                 self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
@@ -12194,8 +12199,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             return
         if final_chunk and streaming:
             self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
-        row.prefill_ms += _timing_ms_since(start)
-        row.prefill_chunk_count += len(segments)
         self._prefix_phase_add(
             "suffix_prefill" if row.prefix_reused_tokens else "prefill_batched", start
         )
@@ -12339,10 +12342,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     raise
                 self._route_counts["prefix_batched_suffix_prefill_chunks"] += 1
                 self._route_counts["prefix_batched_suffix_prefill_tokens"] += len(chunk)
-                row.prefill_ms += _timing_ms_since(start)
                 self._prefix_phase_add("suffix_prefill", start)
-                row.prefill_chunk_count += 1
-                self._refresh_prefix_cache_at_prompt_boundary(row, lease)
+                self._publish_prefill(row, _timing_ms_since(start))
                 if final_chunk:
                     if sink is not None:
                         # Commit the streamed suffix: the provider is now at the
@@ -12367,10 +12368,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._route_counts["prefix_c1_suffix_prefill_chunks"] += 1
             self._route_counts["prefix_c1_suffix_prefill_tokens"] += len(chunk)
             self._fallback_reasons["prefix_batched_suffix_unavailable"] += 1
-            row.prefill_ms += _timing_ms_since(start)
             self._prefix_phase_add("suffix_prefill", start)
-            row.prefill_chunk_count += 1
-            self._refresh_prefix_cache_at_prompt_boundary(row, lease)
+            self._publish_prefill(row, _timing_ms_since(start))
             if final_chunk:
                 self._finish_native_prefill(
                     row,
@@ -12458,10 +12457,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._route_counts["native_incremental_prefill_chunks"] += 1
         if not final_chunk:
             self._route_counts["native_incremental_prefill_unsampled_chunks"] += 1
-        row.prefill_ms += _timing_ms_since(start)
         self._prefix_phase_add("prefill_batched", start)
-        row.prefill_chunk_count += 1
-        self._refresh_prefix_cache_at_prompt_boundary(row, lease)
+        self._publish_prefill(row, _timing_ms_since(start))
         if final_chunk:
             self._finish_native_prefill(
                 row,
@@ -12579,9 +12576,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             if any(sink is not None for sink in streaming_sinks):
                 self._finish_mtp2_prompt_streaming((row,), streaming_sinks, success=False)
             raise
-        row.prefill_ms += _timing_ms_since(started)
-        row.prefill_chunk_count += 1
-        self._refresh_prefix_cache(row)
+        self._publish_prefill(row, _timing_ms_since(started))
         if isinstance(result, _GGUFResumablePrefillState):
             row.resumable_prefill = result
             self._route_counts["resumable_int8_prefill_segments"] += 1

@@ -97,6 +97,7 @@ class _Run:
         assert session.position == len(prompt)
         assert [call[-1] for call in self.calls].count(True) == 1 and self.calls[-1][-1]
         assert len(self.finishes) == 1
+        assert row.prefill_chunk_count == len(self.calls) and row.prefill_ms > 0
 
 
 @pytest.mark.parametrize("native", [False, True])
