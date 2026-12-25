@@ -6,6 +6,27 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.12.1 - Unreleased
+
+This release contains one fix. It was tested on Radeon 8060S (`gfx1151`) only.
+
+- **Fixed: some drafted requests ignored their sampling settings.** A sampled request
+  got the most likely tokens after its first one. Temperature, top-p and seed had no
+  effect on them. This happened when all of these were true:
+  - the model was a Qwen GGUF that drafts with MTP. We saw it on Qwen3.8-27B and
+    Qwen3.6-35B-A3B;
+  - the server had more than one request slot;
+  - the request drafted while no other request was drafting.
+
+  Greedy requests, requests that drafted together and servers with one slot were not
+  affected. If you cannot upgrade, send `"speculative_mtp": false` with sampled requests.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.12.1
+```
+
 ## v0.12.0 - 2026-12-24
 
 This release was tested on Radeon 8060S (`gfx1151`) only. Radeon Pro W7900 and

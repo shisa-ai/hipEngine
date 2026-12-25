@@ -538,6 +538,50 @@ def test_device_proposal_tail_stays_on_device_accept_commit(budget, remaining) -
     assert calls == [(proposal, remaining)]
 
 
+@pytest.mark.parametrize("plan", [None, SimpleNamespace(seed=7, step_index=3)])
+def test_host_drafts_are_accepted_by_the_requests_own_sampler(plan) -> None:
+    """The graph that accepts host drafts must sample when the request samples."""
+
+    calls = []
+
+    def host_target(_tokens, **kwargs):
+        calls.append((kwargs["sampled_accept"], kwargs["sampled_accept_state"]))
+        raise RuntimeError("target reached")
+
+    verifier = mtp_module.Qwen35GGUFTransactionalVerifier.__new__(
+        mtp_module.Qwen35GGUFTransactionalVerifier
+    )
+    verifier.capture_prefill_gdn = None
+    verifier.target = SimpleNamespace(position=25, verify_target_block_native_cycle=host_target)
+    verifier.backend = "hip_gfx1100"
+    verifier.target_verify_mode = "native"
+    verifier.max_candidate_budget = 3
+    verifier.closed = False
+    verifier._prepared = None
+    verifier.journal = verifier._primary_journal = SimpleNamespace(
+        initial_state_only=True, capture_initial=lambda **_kw: None,
+        restore_initial=lambda **_kw: None,
+    )
+    verifier._serial_journal = None
+    verifier._validate_chain = lambda _batch: None
+    verifier._publish_position = lambda *_a, **_kw: None
+    verifier._synchronize = lambda _stream: None
+    batch = SimpleNamespace(
+        mode="verify_chain", rows=3, request_ids=(0,), positions=(25, 26, 27),
+        root_rows=(0,), tokens=(7, 8, 9),
+    )
+    bucket = SimpleNamespace(
+        replay_count=0,
+        owner=SimpleNamespace(spec=SimpleNamespace(mode="verify_chain", max_rows=3)),
+    )
+    with pytest.raises(RuntimeError, match="target reached"):
+        verifier.prepare(
+            batch, transaction_id=1, graph_bucket=bucket,
+            remaining_decode=(8,), sampled_accept=plan,
+        )
+    assert calls == [(plan is not None, plan)]
+
+
 def test_verifier_closes_both_journals_once() -> None:
     closed = []
     verifier = mtp_module.Qwen35GGUFTransactionalVerifier.__new__(
