@@ -772,7 +772,8 @@ def create_app(
         }
         if rendered["session"] is not None:
             response["session"] = rendered["session"]
-        thinking_budget = _diagnostic_thinking_budget_payload(
+        thinking_budget = await run_in_threadpool(
+            _diagnostic_thinking_budget_payload,
             config,
             request,
             engine=engine,
@@ -822,7 +823,8 @@ def create_app(
         }
         if rendered["session"] is not None:
             response["session"] = rendered["session"]
-        thinking_budget = _diagnostic_thinking_budget_payload(
+        thinking_budget = await run_in_threadpool(
+            _diagnostic_thinking_budget_payload,
             config,
             request,
             engine=engine,
