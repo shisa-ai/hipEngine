@@ -170,6 +170,53 @@ def test_completion_deadline_interrupts_stream_preparation(monkeypatch) -> None:
     asyncio.run(run())
 
 
+class _SilentThenAnswerLLM(FakeLLM):
+    """Reads its prompt for a while, as a long one takes, and then answers."""
+
+    def __init__(self, silence: float) -> None:
+        super().__init__()
+        self.silence = silence
+
+    def stream_detailed(self, prompt: str, sampling_params: Any):
+        del prompt, sampling_params
+        time.sleep(self.silence)
+        yield GenerationStreamChunk(text="alpha")
+        yield GenerationStreamChunk(text=" beta")
+
+
+@pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
+@pytest.mark.parametrize("silence,sent", [(0.5, True), (0.0, False)])
+def test_a_silent_stream_sends_comments_until_it_has_an_event(monkeypatch, chat, silence, sent) -> None:
+    from hipengine.server import generation_stream
+
+    monkeypatch.setattr(generation_stream, "_KEEPALIVE_SECONDS", 0.1 if sent else 5.0)
+    app = create_app(
+        ServerConfig(model="fake", served_model_name="fake-model", eager_load=False), llm=_SilentThenAnswerLLM(silence),
+    )
+    frames: list[str] = []
+    status, raw = asyncio.run(_asgi_stream(app, _endpoint(chat), _body(chat, stream=True), on_body=frames.append))
+    assert status == 200 and raw.endswith("data: [DONE]\n\n")
+    comments = [frame for frame in frames if frame.startswith(":")]
+    assert set(comments) == ({": keepalive\n\n"} if sent else set())
+    assert not sent or 2 <= len(comments) <= 6
+    # Each frame is one whole event or one whole comment, and the answer is intact.
+    assert all(frame.startswith(("data: ", ": ")) and frame.endswith("\n\n") for frame in frames)
+    assert "".join(
+        _choice_content_text(choice, chat) for payload in _sse_payloads(raw) for choice in payload["choices"]
+    ) == "alpha beta"
+
+
+def test_a_client_that_leaves_during_the_silence_ends_the_request(monkeypatch) -> None:
+    from hipengine.server import generation_stream
+
+    monkeypatch.setattr(generation_stream, "_KEEPALIVE_SECONDS", 0.05)
+    fake = _DisconnectableLLM(())
+    app = create_app(ServerConfig(model="fake", served_model_name="fake-model", eager_load=False), llm=fake)
+    asyncio.run(_asgi_stream(app, _endpoint(True), _body(True, stream=True), should_disconnect=lambda f: f[0] == ":"))
+    assert fake.cancel_seen.wait(2.0) and fake.closed.wait(2.0)
+    assert app.state.hipengine_generation_batcher.queue_depth() == 0
+
+
 class _FailingAfterChunksLLM(FakeLLM):
     def __init__(self, chunks: tuple[str, ...], error: BaseException) -> None:
         super().__init__()

@@ -18,7 +18,7 @@ from typing import Any
 from anyio import CancelScope
 from fastapi import Request
 from fastapi.responses import StreamingResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from hipengine.generation import GenerationOutput, GenerationStreamChunk, PromptInput
 from hipengine.server.chat_output import _split_reasoning
@@ -51,6 +51,10 @@ from hipengine.server.stream_events import (
 from hipengine.server.usage import _set_reasoning_usage, _stream_speculative_mtp_metadata, _usage
 
 _DONE = "data: [DONE]\n\n"
+# Clients and proxies drop a stream that stays silent, often after 60 or 300 seconds. Reading a long prompt, or
+# waiting for another request, can take longer. Event-stream parsers skip a line that starts with a colon.
+_KEEPALIVE = b": keepalive\n\n"
+_KEEPALIVE_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -71,8 +75,36 @@ CHAT_STREAM = _StreamSurface(
 )
 
 
+class _KeptAlive:
+    """A response channel that fills long silences between whole events."""
+
+    def __init__(self, send: Send) -> None:
+        self._send = send
+        self._lock = asyncio.Lock()
+        self._open = False
+        self._sent_at = time.monotonic()
+
+    async def send(self, message: Message) -> None:
+        async with self._lock:
+            self._open = bool(message.get("more_body", message["type"] == "http.response.start"))
+            await self._send(message)
+            self._sent_at = time.monotonic()
+
+    async def run(self) -> None:
+        while True:
+            async with self._lock:
+                idle = time.monotonic() - self._sent_at
+                if self._open and idle >= _KEEPALIVE_SECONDS:
+                    await self._send({"type": "http.response.body", "body": _KEEPALIVE, "more_body": True})
+                    self._sent_at, idle = time.monotonic(), 0.0
+            await asyncio.sleep(max(0.0, _KEEPALIVE_SECONDS - idle) or _KEEPALIVE_SECONDS)
+
+
 class _OwnedStreamingResponse(StreamingResponse):
-    """Ends its request even if the client left before the first event was sent."""
+    """Ends its request even if the client left before the first event was sent.
+
+    Sends a comment whenever the stream has been silent for ``_KEEPALIVE_SECONDS``.
+    """
 
     def __init__(self, events: AsyncGenerator[str, None], lifecycle: _RequestLifecycle) -> None:
         super().__init__(events, media_type="text/event-stream")
@@ -80,10 +112,14 @@ class _OwnedStreamingResponse(StreamingResponse):
         self._lifecycle = lifecycle
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        channel = _KeptAlive(send)
+        keepalive = asyncio.create_task(channel.run())
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, channel.send)
         finally:
+            keepalive.cancel()
             with CancelScope(shield=True):
+                await asyncio.gather(keepalive, return_exceptions=True)
                 await self._events.aclose()
                 await self._lifecycle.cancel()
 

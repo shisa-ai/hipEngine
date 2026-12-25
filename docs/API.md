@@ -934,6 +934,13 @@ omitted rather than retokenized when unavailable. Capabilities advertise the
 prompt contract under `features.exact_token_prompts` and the SSE surface under
 `features.stream_metadata.choice_generated_token_ids`.
 
+### Silent streams
+
+Reading a long prompt or waiting for another request can take minutes. A stream
+with nothing to send for 15 seconds sends the comment line `: keepalive`, so that
+clients and proxies with an idle timeout stay connected. Event-stream parsers
+ignore comments. A buffered response cannot do this; stream long requests.
+
 ### Qwen4Exp bounded multimodal chat
 
 Start the server with the separate mmproj artifact:
