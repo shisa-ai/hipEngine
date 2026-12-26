@@ -4429,9 +4429,8 @@ class Qwen35GGUFFullStackRunner:
                     rows,
                 )
             )
-            if (
-                rowsplit_max_rows > 0
-                and max(int(rows), prefill_total_rows) > rowsplit_max_rows
+            if not _gguf_gdn_rowsplit_fits(
+                self.backend, rows=rows, live_count=prefill_total_rows
             ):
                 if not plan.has_exact_chain_lds32_direct_nonvolatile:
                     raise RuntimeError(
@@ -16244,7 +16243,9 @@ class Qwen35GGUFResidentSession:
             stream=stream,
         )
 
-    def _prefix_snapshot_in_kernel_route_supported(self, *, rows: int) -> bool:
+    def _prefix_snapshot_in_kernel_route_supported(
+        self, *, chunk_start: int, chunk_rows: int
+    ) -> bool:
         """Whether the selected GGUF prefill route can write a boundary snapshot."""
 
         if self.scratch is None or self.runner is None:
@@ -16284,12 +16285,12 @@ class Qwen35GGUFResidentSession:
             "chain_rowsplit",
         }:
             return False
-        if effective_mode == "chain_rowsplit":
-            rowsplit_max_rows = _gguf_gdn_prefill_backend_rowsplit_max_rows(
-                self.runner.backend
-            )
-            if rowsplit_max_rows > 0 and int(rows) > rowsplit_max_rows:
-                return False
+        if effective_mode == "chain_rowsplit" and not _gguf_gdn_rowsplit_fits(
+            self.runner.backend,
+            rows=chunk_rows,
+            live_count=int(chunk_start) + int(chunk_rows),
+        ):
+            return False
         try:
             plan = self.runner._gdn_prefill_plan()
         except Exception:
@@ -16345,7 +16346,9 @@ class Qwen35GGUFResidentSession:
             return False
         if int(getattr(self._bulk_prefill_scratch, "gdn_active_segments", 1)) != 1:
             return False
-        if not self._prefix_snapshot_in_kernel_route_supported(rows=chunk_rows):
+        if not self._prefix_snapshot_in_kernel_route_supported(
+            chunk_start=chunk_start, chunk_rows=chunk_rows
+        ):
             return False
         conv_mode = _gguf_linear_attn_conv_prefill_mode(self.runner.backend)
         if conv_mode not in {"baseline", "tile32x128"}:
@@ -33896,6 +33899,16 @@ def _gguf_gdn_prefill_backend_rowsplit_max_rows(backend: str) -> int:
             "backend GGUF GDN row-split max rows must be non-negative"
         )
     return rows
+
+
+def _gguf_gdn_rowsplit_fits(backend: str, *, rows: int, live_count: int) -> bool:
+    """Whether a slab of ``rows`` that ends at ``live_count`` runs row-split.
+
+    Past the cap the exact direct recurrence runs, which writes no snapshot.
+    """
+
+    cap = _gguf_gdn_prefill_backend_rowsplit_max_rows(backend)
+    return cap <= 0 or max(int(rows), int(live_count)) <= cap
 
 
 def _gguf_gdn_prefill_backend_exact_mode(backend: str) -> str:
