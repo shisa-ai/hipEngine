@@ -548,6 +548,12 @@ def test_hidden_tiles_never_reach_the_result(tokens, pos0, window, ring):
         got = _download(v, ref.shape, np.float32, rt)
         assert np.isfinite(got).all()
         assert np.linalg.norm(got - ref) <= 2e-3 * np.linalg.norm(ref)
+        # A restored ring lacks the keys that no query sees. They must not even change the rounding.
+        ptrs.append(_upload(np.where(seen.any(0)[:, None], keys, np.float32(np.nan)), rt)[0])
+        strided_attention(get_rocblas(), q, ptrs[-1], s, v, sink, tokens, heads, dim, rank, seq, pos0, window, ring,
+                          scale, runtime=rt, value_product=half_values, score_product=wmma_scores,
+                          score_scratch=scratch)
+        np.testing.assert_array_equal(_download(v, ref.shape, np.float32, rt), got)
     finally:
         _release(rt, *ptrs)
 
