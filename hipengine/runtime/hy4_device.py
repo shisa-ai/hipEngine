@@ -40,7 +40,7 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     hy4_write_keys,
     rope_tables,
 )
-from hipengine.kvcache.prompt_reuse import KVRows
+from hipengine.kvcache.prompt_parts import KVRows
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.quant.int4_g128 import INT4_G128
 from hipengine.loading.hy4_engram import engram_prefetch_tasks

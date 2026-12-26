@@ -23,7 +23,8 @@ from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
 from hipengine.kernels.cpu_reference.muse_glimmer import MuseGlimmerConfig
 from hipengine.kvcache.prefix_store import PrefixStore
-from hipengine.kvcache.prompt_reuse import PromptReuse, block_bytes
+from hipengine.kvcache.prompt_parts import block_bytes
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
 from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
 from hipengine.runtime.muse_glimmer_context import read_meta, write_meta

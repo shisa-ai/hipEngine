@@ -51,7 +51,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_grouped_gemv import (
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.backends import backend_package_capability, hip_target_arch_for_backend
-from hipengine.kvcache.prompt_reuse import KVRows
+from hipengine.kvcache.prompt_parts import KVRows
 from hipengine.loading.muse_glimmer_gguf import MuseGlimmerLoadedWeights
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (

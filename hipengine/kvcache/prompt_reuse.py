@@ -1,44 +1,41 @@
 """Reuse of stored prompts: the one owner of its decisions.
 
-A session describes its K/V arrays (``KVRows``), the tokens they hold, and how to
-continue after a given beginning. It needs all of that to run at all. Everything
-else is decided here: whether the cache is on, which beginning a prompt can use, when
-rows are copied out and back, how much stays, what goes first, and what a failure
-may cost.
+A session states where its K/V cache is, what other state it has, the tokens it holds, and
+how to continue after a given beginning. It needs all of that to run at all. Everything
+else is decided here: whether the cache is on, which beginning a prompt can use, where to
+save, how much stays, what goes first when memory runs out, and what a failure may cost.
+How each kind of state is kept is up to its part (``prompt_parts.py``), and nothing here
+depends on which parts there are.
 
-Every prompt takes the same steps: find the longest usable beginning, borrow it,
-restore it or start cold, save each full prefill step, return what was borrowed.
+Every prompt takes the same steps: find the longest usable beginning, borrow it, restore
+it or start cold, save at the ends of prefill steps, return what was borrowed. Several
+prompts may be under way at once.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from threading import RLock
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
 from hipengine.core.failure import is_device_fault, is_out_of_memory
-from hipengine.core.hip import HipMemcpyKind
 from hipengine.kvcache.prefix_store import (
     PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, stored_prefix_budget,
 )
+from hipengine.kvcache.prompt_parts import KVRows, SessionState, StatePart, StoredState
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 
 STORED_PROMPT_BYTES = 32 << 30
 
 
-class KVRows(NamedTuple):
-    """One array of a K/V cache. Row ``n`` is at ``n % held`` and belongs to ``tokens`` positions from ``n * tokens`` on."""
-
-    ptr: int
-    row_bytes: int
-    held: int
-    tokens: int = 1
-
-
 class PromptSession(Protocol):
-    """What reuse needs to know about the K/V cache of one conversation."""
+    """What reuse needs to know about the state of one conversation.
+
+    Its K/V cache is either in memory of its own (``kv_rows``) or in a pool (``kv_pages``).
+    Only an architecture with more state than that has ``other_state``.
+    """
 
     runtime: Any
     prefill_rows: int  # Tokens of a full prefill step. A resumed prompt keeps the steps of a cold one.
@@ -50,79 +47,70 @@ class PromptSession(Protocol):
 
     def kv_rows(self) -> Sequence[KVRows]: ...
 
+    kv_pages: tuple[Any, int]  # The pool and the slot in it.
+
+    def other_state(self) -> Sequence[StatePart]: ...
+
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
-        """Continue after ``tokens``, whose rows are in place. No tokens: start over."""
-
-
-def block_bytes(layout: Sequence[KVRows], step: int) -> int:
-    """Size of the rows that one prefill step adds, or 0 when they cannot be stored in one piece."""
-
-    if step <= 1 or not layout or any(step % a.tokens or a.held * a.tokens < step for a in layout):
-        return 0
-    return sum(step // a.tokens * a.row_bytes for a in layout)
-
-
-def _scope(layout: Sequence[KVRows], step: int) -> bytes:
-    """What a stored step has to have in common with the session it goes back to, besides the model."""
-
-    return repr((step, [(a.row_bytes, a.tokens) for a in layout])).encode()
-
-
-def _copies(layout: Sequence[KVRows], block: int, first: int, step: int, end: int) -> Iterator[tuple[int, int, int]]:
-    """(address in the session, address in the block, bytes) for the step at ``first`` in a session that ends at ``end``.
-
-    A ring holds only its latest rows, so an early step may have none left there.
-    """
-
-    for array in layout:
-        base, rows = first // array.tokens, step // array.tokens
-        row = max(base, end // array.tokens - array.held)
-        while row < base + rows:
-            at = row % array.held
-            count = min(base + rows - row, array.held - at)
-            yield array.ptr + at * array.row_bytes, block + (row - base) * array.row_bytes, count * array.row_bytes
-            row += count
-        block += rows * array.row_bytes
-
-
-def _common_steps(session: PromptSession, ids: np.ndarray, tags: np.ndarray) -> int:
-    """How much of a prompt the session itself still holds, in full prefill steps.
-
-    A ring that has dropped rows cannot go back: it lacks those before its new end.
-    """
-
-    held, held_tags = session.held_tokens
-    held = np.asarray(held, np.int64)
-    wrapped = any(len(held) > a.held * a.tokens for a in session.kv_rows())
-    n = min(len(held), len(ids) - 1)  # The last token is always read: its logits choose the first output token.
-    same = held[:n] == ids[:n]
-    same &= tags[:n] == (0 if held_tags is None else np.asarray(held_tags, np.uint64)[:n])
-    common = n if same.all() else int(np.argmin(same))
-    common -= common % session.prefill_rows
-    return 0 if wrapped and common < len(held) else common
+        """Continue after ``tokens``, whose state is in place. No tokens: start over."""
 
 
 class PromptRun:
-    """One prompt: where its prefill starts, and what is saved while it runs."""
+    """One prompt: where its prefill starts, where it stops, and what is saved while it runs."""
 
-    def __init__(self, reuse: PromptReuse, session: Any, ids: Sequence[int], start: int | None,
-                 tail: StoredPrefix | None = None, keys: dict[int, bytes] | None = None):
-        self._reuse, self._session, self._tail, self._keys = reuse, session, tail, keys or {}
-        self.prompt_tokens, self.looked_up, self.start = len(ids), start is not None, start or 0
+    def __init__(self, reuse: PromptReuse, prompt_tokens: int, state: SessionState | None = None):
+        self._reuse, self._state, self.prompt_tokens, self.start = reuse, state, prompt_tokens, 0
+        self._names: dict[int, bytes] = {}  # Of every beginning that ends with a full step.
+        self._saved = 0  # What ends before was stored when it was read, or never will be.
+        self._tail: StoredPrefix | None = None  # What the next step to be saved continues.
+        self._loan: Any = None
+
+    def take(self, at: int, most: int) -> int:
+        """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.
+
+        This is above all the state at the last two full steps, because the next prompt
+        often differs shortly before the end. A state that cannot be had later has to be
+        taken where a call ends. But a call that ends at the last full step anyway is not
+        split when the one before it would save the next prompt no more than a step.
+        A generator that reads single steps does not have to ask.
+        """
+
+        most = min(most, self.prompt_tokens - at)
+        if not self._names:
+            return most
+        step, last = self._state.step, max(self._names)
+        end = (at + most) // step * step
+        if self._state.follows:
+            return min(most, step - at % step)
+        if end <= at or self._state.reaches(max(at, last - step), at + most):
+            return most
+        if end == last and last - step > at and (end < at + most or last - at > 2 * step):
+            end -= step
+        return end - at
 
     def done(self, end: int) -> None:
         """The prefill has reached ``end``."""
 
-        key = self._keys.pop(end, None)
-        if key is not None:
-            self._tail = self._reuse._save(self._session, key, end, end, self._tail)
-            if self._tail is None:
-                self._keys.clear()  # No room: a later step is useless without this one.
+        if self._names:
+            self._tail = self._reuse._save(self._state, self._names, self._saved, end, self._tail)
+            self._saved = end
+            if self._state.follows and self._tail is None and end >= self._state.step:
+                self._names = {}  # No room: a later step is useless without this one.
+
+    def close(self) -> None:
+        """The prompt has been read, or given up."""
+
+        self._names, self._tail = {}, None
+        loan, self._loan = self._loan, None
+        if loan is not None:
+            with self._reuse._lock:
+                loan.__exit__(None, None, None)
 
     def diagnostics(self) -> dict[str, Any]:
         return prefix_cache_diagnostics(
             mode=self._reuse.mode, prompt_tokens=self.prompt_tokens, reused_tokens=self.start,
-            source_kind="prefill_chunks", lookup=self.looked_up)
+            source_kind="prefill_chunks" if self._state is None or self._state.follows else "checkpoint",
+            lookup=self._state is not None)
 
 
 class PromptReuse:
@@ -130,14 +118,14 @@ class PromptReuse:
 
     One thread runs the model. Another may turn the cache off or close it at any
     time, also while a prompt is being restored: what that prompt reads is borrowed.
+    Pages of a pool are only safe with the thread that runs the model, so a model
+    that shares them passes the ``lock`` that this thread holds.
     """
 
-    def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES):
+    def __init__(self, context: int, *, limit: int = STORED_PROMPT_BYTES, lock: Any = None):
         self.context, self.mode = context, resolve_prefix_cache_mode(None)
-        self._limit, self._lock = limit, RLock()
-        self._runtime: Any = None  # That of the sessions. The mode is set before there is one.
-        self._store = PrefixStore(lambda block: self._runtime.free(block), 0)
-        self._sized = 0
+        self._limit, self._lock = limit, RLock() if lock is None else lock
+        self._store, self._sized = PrefixStore(StoredState.release, 0), 0
 
     def __len__(self) -> int:
         return len(self._store)
@@ -154,100 +142,135 @@ class PromptReuse:
             if self.mode == "off":
                 self._store.clear()
 
+    def clear(self) -> None:
+        """Release everything that is stored, for instance before its pool goes."""
+
+        with self._lock:
+            self._store.clear()
+
     def close(self) -> None:
         with self._lock:
             self.mode = "off"
             self._store.clear()
 
-    def _size(self, session: Any, step: int, size: int) -> None:
+    def _size(self, state: SessionState) -> None:
         """A quarter of the free memory. One full context stays storable while half of it is enough for that."""
 
         if self._sized != self.context:
-            self._runtime = session.runtime
-            free, one = int(self._runtime.mem_get_info()[0]) + self._store.nbytes, -(-self.context // step) * size
-            share = stored_prefix_budget(self._runtime, self._limit)
+            runtime = state.session.runtime
+            free, one = int(runtime.mem_get_info()[0]) + self._store.nbytes, state.bytes_of(self.context)
+            share = stored_prefix_budget(runtime, self._limit)
             self._store.budget, self._sized = max(share, min(one, free // 2, self._limit)), self.context
+
+    def unread(self, ids: Sequence[int]) -> PromptRun:
+        """A prompt that has not looked for a stored beginning."""
+
+        return PromptRun(self, len(ids))
 
     @contextmanager
     def prompt(self, session: Any, ids: Sequence[int], tags: Any = None) -> Iterator[PromptRun]:
-        """Prepare ``session`` for ``ids``. The caller runs the prefill from ``start`` on and reports each step.
+        """``begin``, for a prompt that is read in one go."""
+
+        run = self.begin(session, ids, tags)
+        try:
+            yield run
+        finally:
+            run.close()
+
+    def begin(self, session: Any, ids: Sequence[int], tags: Any = None) -> PromptRun:
+        """Prepare ``session`` for ``ids``. The caller runs the prefill from ``start`` on, reports each
+        step, and closes the run when the prompt has been read or has ended in any other way.
 
         ``tags`` name the content of images, one per token, 0 for text.
         """
 
-        step = int(getattr(session, "prefill_rows", 1))
-        layout = session.kv_rows() if self.mode != "off" and hasattr(session, "kv_rows") else ()
-        size = block_bytes(layout, step)
-        if not size:
-            yield PromptRun(self, session, ids, None)
-            return
-        ids = np.asarray(ids, np.int64)
-        row_tags = np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64)
-        live = _common_steps(session, ids, row_tags)
+        state = SessionState(session) if self.mode != "off" else None
+        if state is None or not state.parts:
+            return self.unread(ids)
+        ids, run = np.asarray(ids, np.int64), PromptRun(self, len(ids), state)
+        live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
         with self._lock:
-            self._size(session, step, size)
-            entry = self._store.find(ids, tags, scope=_scope(layout, step))
-            loan = self._store.borrow(entry)
-            loan.__enter__()
+            self._size(state)
+            for part in state.parts:
+                part.ask(self.give_way)
+            entry = self._store.find(ids, tags, scope=state.scope, usable=state.fits)
+            run._loan = self._store.borrow(entry)
+            run._loan.__enter__()
         try:
-            held = len(session.held_tokens[0]) // step * step
+            held = len(session.held_tokens[0]) // state.step * state.step
             if live < held:
-                self._keep_overwritten(session, held)
-            start, tail = live, None
+                self._keep_overwritten(state, held)
+            run.start, tail = live, None
             if entry is not None and entry.tokens > live:
-                start = entry.tokens if self._restore(session, entry, ids, tags, live, step) else 0
-                tail = entry if start else None
-            # A session that stays keeps its own rows. They are copied when another prompt overwrites them.
-            ends = () if session.stays else range(step, len(ids) + 1, step)
-            keys = {end: key for end, key in prefix_keys(ids, ends, tags, _scope(layout, step)).items() if end > start}
-            yield PromptRun(self, session, ids, start, tail, keys)
-        finally:
-            with self._lock:
-                loan.__exit__(None, None, None)
+                run.start = entry.tokens if self._restore(state, entry, ids, tags, live) else 0
+                tail = entry if run.start and state.follows else None
+        except BaseException:
+            run.close()
+            raise
+        if tail is None:
+            run.close()  # Nothing reads from the entry any more.
+        if not session.stays:  # One that stays keeps its state. It is copied when another prompt overwrites it.
+            run._names = prefix_keys(ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
+            run._tail, run._saved = tail, run.start
+        return run
 
-    def _restore(self, session: Any, entry: StoredPrefix, ids: np.ndarray, tags: Any, live: int, step: int) -> bool:
-        """Copy the steps after ``live`` back. False when that failed and the session has started over."""
+    def _restore(self, state: SessionState, entry: StoredPrefix, ids: np.ndarray, tags: Any, live: int) -> bool:
+        """Put back what comes after ``live``. False when that failed and the session has started over."""
 
-        layout, end = session.kv_rows(), entry.tokens
+        end, resume = entry.tokens, state.session.resume
         try:
-            session.resume(ids[:live], None if tags is None else tags[:live])
-            for link in entry.chain()[live // step:]:
-                for held, saved, size in _copies(layout, link.state, link.tokens - step, step, end):
-                    session.runtime.memcpy(held, saved, size, HipMemcpyKind.DEVICE_TO_DEVICE)
-            session.resume(ids[:end], None if tags is None else tags[:end])
+            resume(ids[:live], None if tags is None else tags[:live])
+            state.restore([link.state for link in entry.chain()], live, end)
+            resume(ids[:end], None if tags is None else tags[:end])
         except Exception as error:
             if is_device_fault(error):
                 raise
-            session.resume(ids[:0], None)  # The prompt starts cold only if this succeeds.
+            resume(ids[:0], None)  # The prompt starts cold only if this succeeds.
             return False
         return True
 
-    def _keep_overwritten(self, session: Any, held: int) -> None:
+    def _keep_overwritten(self, state: SessionState, held: int) -> None:
         """Save what the session holds of another prompt."""
 
-        tokens, tags = session.held_tokens
-        step, tail, cursor = session.prefill_rows, None, len(tokens)
-        keys = prefix_keys(tokens, range(step, held + 1, step), tags, _scope(session.kv_rows(), step))
-        for end, key in keys.items():
-            tail = self._save(session, key, end, cursor, tail)
-            if tail is None:
-                return
+        tokens, tags = state.session.held_tokens
+        names = prefix_keys(tokens, range(state.step, held + 1, state.step), tags, state.scope)
+        self._save(state, names, 0, len(tokens), None)
 
-    def _save(self, session: Any, key: bytes, end: int, cursor: int, parent: StoredPrefix | None) -> StoredPrefix | None:
-        layout, step = session.kv_rows(), session.prefill_rows
-        size, first = block_bytes(layout, step), end - step
-        if any(first // a.tokens < cursor // a.tokens - a.held for a in layout):
-            return None  # A ring has dropped some of these rows already.
+    def _save(self, state: SessionState, names: dict[int, bytes], after: int, cursor: int,
+              tail: StoredPrefix | None) -> StoredPrefix | None:
+        """Store the beginnings that end behind ``after``, of a session that stands at ``cursor``. Returns the last one.
 
-        def copy(block: int) -> None:
-            for held, saved, count in _copies(layout, block, first, step, cursor):
-                session.runtime.memcpy(saved, held, count, HipMemcpyKind.DEVICE_TO_DEVICE)
+        ``tail`` is stored already. Where a step needs the one before it, all have to
+        continue ``tail``, and None says that no later step can be stored.
+        """
 
+        for end in names:
+            if after < end <= cursor and state.reaches(end, cursor):
+                if state.follows and end - state.step != (tail.tokens if tail else 0):
+                    return None
+                tail = self._save_one(state, names, end, cursor, tail if state.follows else None)
+                if tail is None and state.follows:
+                    return None
+        return tail
+
+    def _save_one(self, state: SessionState, names: dict[int, bytes], end: int, cursor: int,
+                  parent: StoredPrefix | None) -> StoredPrefix | None:
         with self._lock:
             if self.mode == "off":
                 return None
-            save = lambda: self._store.save_copy(session.runtime, size, copy)
-            return self._store.add(key, end, size, save, parent=parent)
+            old = self._store.get(names[end])
+            if old is not None and not state.fits(old.state):  # An ordinary request stored it, and this one drafts.
+                if old.children:
+                    return None
+                self._store.remove(old)
+            return self._store.add(names[end], end, state.nbytes, lambda: state.save(end, cursor, self._store.discard),
+                                   parent=parent, names=names)
+
+    def give_way(self, frees: Callable[[StoredState], bool] | None = None) -> bool:
+        """Drop the stored state that is worth least, first among those that free what is short. False without any."""
+
+        with self._lock:
+            return self._store.evict(frees=frees)
 
     def with_room(self, make: Callable[[], Any]) -> Any:
         """``make()``. Each time memory runs out, stored prompts give way, twice as many as before."""
@@ -259,10 +282,9 @@ class PromptReuse:
             except Exception as error:
                 if not is_out_of_memory(error):
                     raise
-                with self._lock:
-                    if not self._store.evict():
-                        raise
-                    for _ in range(count - 1):
-                        if not self._store.evict():
-                            break
+                if not self.give_way():
+                    raise
+                for _ in range(count - 1):
+                    if not self.give_way():
+                        break
                 count *= 2

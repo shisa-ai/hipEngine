@@ -13,7 +13,8 @@ from hipengine.generation.prompt_images import PromptImage, place_images
 from hipengine.kvcache.prefix_store import (
     PrefixStore, eviction_order, prefix_keys, stored_prefix_budget,
 )
-from hipengine.kvcache.prompt_reuse import PromptReuse, block_bytes
+from hipengine.kvcache.prompt_parts import SessionState, block_bytes
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.hy4_device import Hy4DeviceSession
 
 ROWS, POOL, RANK, KEY = 8, 4, 3, 2
@@ -64,7 +65,7 @@ def test_restored_rows_equal_a_cold_prefill(source_ring, ring):
     runtime, reuse = HostMemory(), PromptReuse(47)
     with reuse.prompt(session(runtime, 40, source_ring), range(33)) as run:
         for end in range(ROWS, 33, ROWS):
-            run._session = session(runtime, 40, source_ring, end)
+            run._state = SessionState(session(runtime, 40, source_ring, end))
             run.done(end)
     assert len(reuse) == 4
     for chunks in range(1, 5):

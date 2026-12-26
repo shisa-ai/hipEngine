@@ -9,6 +9,8 @@ form that suits its architecture:
 * A recurrent state together with references to shared KV pages. One entry is
   complete, so it has no parent.
 
+``prompt_parts.py`` has these forms, and ``prompt_reuse.py`` decides what to do with them.
+
 Prefixes are named by a digest of their token ids and image tags, so prompts
 share the entries of their common beginning and different images never match.
 Models whose whole state lives in the shared page pool use ``RadixCache``.
@@ -42,11 +44,15 @@ def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, sc
 
 
 class StoredPrefix:
-    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "children", "used", "leases")
+    __slots__ = ("key", "tokens", "state", "nbytes", "parent", "names", "children", "used", "leases")
 
-    def __init__(self, key, tokens, state, nbytes, parent):
+    def __init__(self, key, tokens, state, nbytes, parent, names=None):
         self.key, self.tokens, self.state, self.nbytes, self.parent = key, tokens, state, nbytes, parent
+        self.names = names or {}  # Of the prompt's beginnings, by their length.
         self.children = self.used = self.leases = 0
+
+    def continues(self, other: StoredPrefix) -> bool:
+        return other.tokens < self.tokens and self.names.get(other.tokens) == other.key
 
     def chain(self) -> list[StoredPrefix]:
         """This entry and those it continues, first chunk first."""
@@ -107,8 +113,10 @@ class PrefixStore:
         return None
 
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
-            parent: StoredPrefix | None = None) -> StoredPrefix | None:
+            parent: StoredPrefix | None = None, names: dict[int, bytes] | None = None) -> StoredPrefix | None:
         """Store what ``save()`` returns, or find it already stored.
+
+        ``names`` are those of the prompt's beginnings, for ``evict`` to tell what continues what.
 
         Returns None when there is no room: ``save`` returned None, or only ``parent``,
         borrowed entries and those that others continue are left to evict. Also when
@@ -124,7 +132,7 @@ class PrefixStore:
             state = save()
             if state is None:
                 return None
-            entry = self._entries[key] = StoredPrefix(key, tokens, state, nbytes, parent)
+            entry = self._entries[key] = StoredPrefix(key, tokens, state, nbytes, parent, names)
             self.nbytes += nbytes
             if parent is not None:
                 parent.children += 1
@@ -143,12 +151,17 @@ class PrefixStore:
                 link.leases -= 1
             self._leave([link for link in links if link in self._leaving])
 
-    def evict(self, keep: StoredPrefix | None = None) -> bool:
-        """Drop the least recently used entry that no other entry continues and nobody borrows."""
-        ends = [e for e in self if not e.children and not e.leases and e is not keep]
+    def evict(self, keep: StoredPrefix | None = None, frees: Callable[[Any], bool] | None = None) -> bool:
+        """Drop the entry that is worth least, of those that no other needs and nobody borrows.
+
+        ``eviction_order`` says which. The first whose state ``frees`` what is short goes before all others.
+        """
+        whole = [e for e in self if not e.children]
+        ends = sorted((e for e in whole if not e.leases and e is not keep), key=lambda e: e.used)
         if not ends:
             return False
-        self.remove(min(ends, key=lambda e: e.used))
+        ends = [ends[i] for i in eviction_order(ends, whole, StoredPrefix.continues)]
+        self.remove(next((e for e in ends if frees is not None and frees(e.state)), ends[0]))
         return True
 
     def remove(self, entry: StoredPrefix) -> None:
@@ -228,20 +241,23 @@ def host_available_bytes() -> int | None:
     return None
 
 
-def eviction_order(prefixes: Sequence[Sequence[int]], turns: Sequence[Sequence[int]]) -> list[int]:
+def _continues(longer: Sequence[int], prefix: Sequence[int]) -> bool:
+    n = len(prefix)
+    # Its last token tells most prompts apart, which saves the long comparison.
+    return n < len(longer) and longer[n - 1] == prefix[-1] and longer[:n] == prefix
+
+
+def eviction_order(prefixes: Sequence[Any], turns: Sequence[Any],
+                   continues: Callable[[Any, Any], bool] = _continues) -> list[int]:
     """Which complete states to give up first, as positions in ``prefixes``.
 
     ``prefixes`` go from least to most recently used, and ``turns`` are those that
-    end where a prompt did. An earlier turn of a single conversation goes before
-    any conversation's latest one. Otherwise agents that take turns would each
-    evict the one that is next. A beginning that several conversations share is
+    end where a prompt did. Both are token sequences, or anything else that
+    ``continues(longer, prefix)`` can compare. An earlier turn of a single conversation
+    goes before any conversation's latest one. Otherwise agents that take turns would
+    each evict the one that is next. A beginning that several conversations share is
     worth as much as a latest turn.
     """
-    def continues(longer: Sequence[int], prefix: Sequence[int]) -> bool:
-        n = len(prefix)
-        # Its last token tells most prompts apart, which saves the long comparison.
-        return n < len(longer) and longer[n - 1] == prefix[-1] and longer[:n] == prefix
-
     latest = [turn for turn in turns if not any(continues(other, turn) for other in turns)]
     return sorted(range(len(prefixes)), key=lambda i: sum(continues(turn, prefixes[i]) for turn in latest) != 1)
 

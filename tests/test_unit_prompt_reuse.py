@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_reuse import KVRows, PromptReuse, block_bytes
+from hipengine.kvcache.prompt_parts import KVRows, block_bytes
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
 STEP, WIDTH = 4, 3
@@ -21,6 +22,7 @@ class Memory:
     def __init__(self, room=1 << 20, free=1 << 20):
         self.live, self.room, self.available, self.copies = {}, room, free, 0
         self.fail = None  # Raised by the copy with this number, counted down.
+        self.busy = False  # Whether releasing memory fails.
 
     def mem_get_info(self):
         return self.available, self.available
@@ -33,6 +35,8 @@ class Memory:
         return ctypes.addressof(owner)
 
     def free(self, ptr):
+        if self.busy:
+            raise OSError("busy")
         del self.live[ptr]
 
     def memcpy(self, dst, src, size, kind):
@@ -173,7 +177,7 @@ def test_a_layout_that_cannot_be_stored_runs_cold(setup):
     assert not block_bytes([KVRows(0, 8, 48, tokens=3)], STEP)  # A pooled row across two steps.
     assert block_bytes([KVRows(0, 8, 48), KVRows(0, 2, 12, tokens=4)], STEP) == 34
     with reuse.prompt(object(), A) as run:
-        assert run.start == 0 and not run.looked_up
+        assert run.start == 0 and not run.diagnostics()["lookup"]
 
 
 def test_without_memory_a_prompt_runs_and_stores_what_fits():
@@ -224,11 +228,10 @@ def test_a_step_that_can_neither_be_copied_nor_released_is_released_later(setup)
     """L-R8."""
     memory, reuse = setup
     check(reuse, Model(memory), A, 0)
-    memory.fail, free, stored = (1, ValueError("layout")), memory.free, len(memory.live)
-    memory.free = lambda ptr: (_ for _ in ()).throw(OSError("busy"))
+    memory.fail, memory.busy, stored = (1, ValueError("layout")), True, len(memory.live)
     with pytest.raises(OSError, match="busy"):
         generate(reuse, Model(memory), [5] + A)
-    memory.free = free
+    memory.busy = False
     assert len(memory.live) == stored + 1 and reuse.nbytes == sum(map(len, memory.live.values()))
     check(reuse, Model(memory), [5] + A, 0)
     check(reuse, Model(memory), A, 20)
@@ -283,3 +286,121 @@ def test_what_a_request_reads_does_not_give_way(setup):
         with pytest.raises(HipError, match="memory"):
             reuse.with_room(lambda: (_ for _ in ()).throw(shortage()))
         assert run.start == 20 and len(reuse) == 5
+
+
+class Pool:
+    """K/V pages with reference counts, as a paged attention backend has them."""
+
+    page = 2
+
+    def __init__(self, pages, slots=2):
+        self.rows, self.refs = np.full((pages, self.page, WIDTH), np.nan, np.float32), [0] * pages
+        self.tables, self.reclaim = [[] for _ in range(slots)], lambda: False
+
+    def refcount(self, page):
+        return self.refs[page]
+
+    def _new(self):
+        while 0 not in self.refs and self.reclaim():
+            pass
+        if 0 not in self.refs:
+            raise MemoryError("no page")
+        page = self.refs.index(0)
+        self.refs[page] = 1
+        return page
+
+    def row(self, slot, at):
+        """The row to write at ``at``, on a page of the slot's own."""
+        table = self.tables[slot]
+        if at // self.page == len(table):
+            table.append(self._new())
+        elif self.refs[table[-1]] > 1:
+            page = self._new()
+            self.rows[page] = self.rows[table[-1]]
+            self.release_pages(table[-1:])
+            table[-1] = page
+        return self.rows[table[-1]][at % self.page]
+
+    def retain_prefix(self, slot, end):
+        pages = tuple(self.tables[slot][:-(-end // self.page)])
+        for page in pages:
+            self.refs[page] += 1
+        return pages
+
+    def release_pages(self, pages):
+        for page in pages:
+            self.refs[page] -= 1
+
+    def restore_prefix(self, slot, pages):
+        self.release_pages(self.tables[slot])
+        self.tables[slot] = list(pages)
+        for page in pages:
+            self.refs[page] += 1
+        return True
+
+
+class Paged:
+    """An ordinary model with paged attention. All it says is where its pages are."""
+
+    prefill_rows, stays, held_tokens = STEP, False, (np.empty(0, np.int64), None)
+
+    def __init__(self, runtime, pool, slot=0):
+        self.runtime, self.pool, self.slot, self.kv_pages, self.end = runtime, pool, slot, (pool, slot), 0
+        pool.restore_prefix(slot, ())
+
+    def resume(self, tokens, tags):
+        self.end = len(tokens)
+        if not self.end:
+            self.pool.restore_prefix(self.slot, ())
+
+    def read(self, tokens):
+        for at, token in enumerate(tokens, self.end):
+            self.pool.row(self.slot, at)[:] = token, at, 1
+        self.end += len(tokens)
+        rows = np.concatenate([self.pool.rows[page] for page in self.pool.tables[self.slot]])[:self.end]
+        return np.sin(rows @ np.float32([1, 3, 7])).sum()
+
+
+def read_all(reuse, model, ids, most=64):
+    calls, run = [], reuse.begin(model, ids)
+    at = run.start
+    while at < len(ids):
+        calls.append(run.take(at, most))
+        logits = model.read(ids[at:at + calls[-1]])
+        at += calls[-1]
+        run.done(at)
+    run.close()
+    return logits, run.start, calls
+
+
+def test_a_paged_model_reuses_prompts_without_cache_code_and_without_extra_calls(setup):
+    memory, reuse = setup
+    pool = Pool(40)
+    cold = lambda ids: Paged(memory, Pool(40)).read(ids)
+    # Every beginning is stored, although each prompt is read in one call. Pages can be shared at any step.
+    for ids, start in ((A, 0), (A, 20), (A + [1, 2, 3, 4], 20), (B, 8), (A[:9], 8), ([5] + A, 0)):
+        assert read_all(reuse, Paged(memory, pool), ids) == (cold(ids), start, [len(ids) - start])
+    assert not reuse.nbytes and not memory.live  # The pages belong to the pool.
+    # Two running prompts and a pool that is short of pages.
+    first, second = Paged(memory, pool), Paged(memory, pool, 1)
+    one, two = (reuse.begin(model, ids) for model, ids in ((first, A + [6]), (second, B + [7])))
+    assert (one.start, two.start) == (20, 20)
+    ids, more = A + [6] + list(range(20)), len(reuse)
+    assert first.read(ids[20:]) == cold(ids) and second.read((B + [7])[20:]) == cold(B + [7]) and len(reuse) < more
+    one.close()
+    two.close()
+    for slot in range(2):
+        pool.restore_prefix(slot, ())
+    reuse.close()
+    assert not any(pool.refs)
+
+
+def test_a_step_that_ends_early_does_not_stop_the_storing(setup):
+    memory, reuse = setup
+    model = Model(memory)
+    with reuse.prompt(model, A) as run:
+        for at in (3, 4, 8):
+            model.step(A[len(model.tokens):at], [0] * (at - len(model.tokens)))
+            run.done(at)
+    assert [entry.tokens for entry in reuse._store] == [4, 8]
+    check(reuse, Model(memory), A, 8)
