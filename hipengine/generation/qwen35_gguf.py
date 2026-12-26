@@ -8476,7 +8476,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
         session = lease.session
         slot = PromptSlot(self, row, session, self._prompt_pages)
-        cohort = self._active_cohort_prefix_source(row)
+        cohort, run = self._active_cohort_prefix_source(row), None
         try:
             if cohort is not None and cohort[1] % PAGE_TOKENS:
                 # Too short to share pages. The running request's state is copied with its rows.
@@ -8499,7 +8499,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             if not self._available or self._available[-1] is not lease:
                 raise RuntimeError("GGUF available-session order changed during admission")
         except BaseException:
-            self.release_request_pages(row, session)
+            try:
+                self.release_request_pages(row, session)
+            finally:
+                if run is not None:
+                    run.close()  # Nobody reads this prompt now.
             raise
         self._available.pop()
         row.lease, row.prompt_run, row.drafter.ends = lease, run, run.ends

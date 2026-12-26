@@ -11,7 +11,7 @@ import pytest
 from hipengine.core.hip import HipError
 from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, SessionState, StatePart, Stops, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
-from tests.support.failures import FAULTS, shortage
+from tests.support.failures import FAULTS, fault, shortage
 
 STEP, WIDTH = 4, 3
 
@@ -969,6 +969,33 @@ def test_without_memory_for_a_late_part_the_rest_is_stored(late_model, setup):
     assert ask(A, drafting(make())) == (last, (0, last))
     setup[1].clear()
     assert not setup[0].live or all(not getattr(entry, "nbytes", 0) for entry in setup[1]._store)
+
+
+@pytest.mark.parametrize("error", [ValueError("no"), fault()])
+@pytest.mark.parametrize("held", [0, 2 * STEP])
+def test_a_prompt_that_could_not_begin_is_not_waited_for(setup, close_stops, held, error):
+    """P5-R1. Nobody gets the run of a ``begin`` that fails, so nobody could close it."""
+
+    memory, reuse = setup
+    pool, ids = Pool(200), SYSTEM + [1] * 40
+    read_all(reuse, Hybrid(memory, pool), SYSTEM[:9])  # So the failure comes after a restore, with a loan.
+    waiting = tuple(SYSTEM + [2] * 40)
+    reuse.waiting = lambda: [(waiting, None)]
+    model = drafting(Hybrid(memory, pool))
+
+    def refuse(kept, known, end):
+        raise error
+
+    model.behind.resume = refuse
+    with pytest.raises(type(error)):
+        reuse.begin(model, ids, held=held)
+    assert not reuse._reading and not reuse.later(waiting) and not any(entry.leases for entry in reuse._store)
+    with reuse.prompt(Hybrid(memory, pool, 1), ids):
+        assert reuse.later(waiting)  # As it is while somebody does read it.
+    pool.restore_prefix(0, ())
+    pool.restore_prefix(1, ())
+    reuse.close()
+    assert not memory.live and not any(pool.refs)
 
 
 def test_a_late_part_can_have_the_session_read_again_only_if_that_can_go_back(late_model, setup):

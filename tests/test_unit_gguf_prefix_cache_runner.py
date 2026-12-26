@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from hipengine.generation import qwen35_gguf as qwen35_gguf_generation
-from hipengine.generation.engine_loop import EngineLoopConfig
+from hipengine.generation.engine_loop import EngineLoopConfig, GenerationAdmissionRejected
 from hipengine.generation.qwen35_gguf import (
     _GGUF_PREFIX_RETAINED_SNAPSHOTS_ENV,
     Qwen35GGUFResidentModelRunner,
@@ -1572,6 +1572,23 @@ def test_a_long_prompt_takes_scattered_pages_rather_than_a_refusal(monkeypatch) 
     runner.reserve_admission(SimpleNamespace(request_id=6))
     assert asked == [False]
     runner.rollback_admission(SimpleNamespace(request_id=6))
+    runner.close()
+
+
+def test_a_request_that_finds_no_pages_leaves_no_prompt_that_others_wait_for(monkeypatch) -> None:
+    runner = _memory_runner(monkeypatch, free=0, pages=8)
+    monkeypatch.setattr(runner.kv_pool, "allocate", lambda *args, **how: (_ for _ in ()).throw(MemoryError("no page")))
+    prompt = tuple(range(1024))
+    runner.register_batch((5,), _request(prompt, max_tokens=1), prompt_rows=(prompt,))
+    with pytest.raises(GenerationAdmissionRejected):
+        runner.reserve_admission(SimpleNamespace(request_id=5))
+    waiting = runner._rows[5].prompt_ids
+    assert not runner._prompts._reading and not runner._prompts.later(waiting)
+    monkeypatch.undo()
+    runner.reserve_admission(SimpleNamespace(request_id=5))
+    assert runner._prompts.later(waiting)
+    runner.rollback_admission(SimpleNamespace(request_id=5))
+    assert not runner._prompts._reading
     runner.close()
 
 

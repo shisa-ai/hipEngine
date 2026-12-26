@@ -467,7 +467,18 @@ class PromptReuse:
             run = self.unread(ids)
             run.missed = "cache_off" if state is None else "unsupported_layout"
             return run
-        ids, run = np.asarray(ids, np.int64), PromptRun(self, len(ids), state)
+        run = PromptRun(self, len(ids), state)
+        try:
+            self._begin(run, np.asarray(ids, np.int64), tags, held, shared, repeat)
+        except BaseException:
+            run.close()  # The caller never gets it.
+            raise
+        return run
+
+    def _begin(self, run: PromptRun, ids: np.ndarray, tags: Any, held: int, shared: int,
+               repeat: Callable[[Answer], bool] | None) -> None:
+        state = run._state
+        session = state.session
         with self._lock:
             self._size(state)
         for part in state.parts:
@@ -477,10 +488,10 @@ class PromptReuse:
         self._grid = state.step, state.scope
         if held:
             run.start = run._saved = held
+            self._resume_late(state, names, held)
             run._names, run._ids = names, (ids, tags)
             self._reading[id(run)] = run
-            self._resume_late(state, names, held)
-            return run
+            return
         live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
         with self._lock:
             if state.stops is not None:
@@ -494,28 +505,24 @@ class PromptReuse:
             run.matched = self._agrees(state, ids, tags, names)
             run.missed = "miss" if entry is None else None
             run._borrow(entry)
-        try:
-            held = len(session.held_tokens[0]) // state.step * state.step
-            if live < held:
-                self._keep_overwritten(state, held)
-            run.start, tail = live, None
-            if entry is not None and entry.tokens > live:
-                run.start = entry.tokens if self._restore(state, entry, ids, tags, live) else 0
-                if run.start:
-                    links = entry.chain() if state.follows else [entry]
-                    run.copied = sum(link.nbytes + link.hosted for link in links)
-                    if state.window is not None:  # Only the last one goes back.
-                        run.copied -= sum(state.window.nbytes for link in links[:-1] if state.window.fits(link.state))
-                    run.hosted = any(link.hosted for link in links)
-                else:
-                    run.answer, run.missed = None, "restore_failed"
-                tail = entry if run.start and state.follows else None
-            run.start = self._resume_late(state, names, run.start, (ids, tags))
-            while tail is not None and tail.tokens > run.start:
-                tail = tail.parent
-        except BaseException:
-            run.close()
-            raise
+        held = len(session.held_tokens[0]) // state.step * state.step
+        if live < held:
+            self._keep_overwritten(state, held)
+        run.start, tail = live, None
+        if entry is not None and entry.tokens > live:
+            run.start = entry.tokens if self._restore(state, entry, ids, tags, live) else 0
+            if run.start:
+                links = entry.chain() if state.follows else [entry]
+                run.copied = sum(link.nbytes + link.hosted for link in links)
+                if state.window is not None:  # Only the last one goes back.
+                    run.copied -= sum(state.window.nbytes for link in links[:-1] if state.window.fits(link.state))
+                run.hosted = any(link.hosted for link in links)
+            else:
+                run.answer, run.missed = None, "restore_failed"
+            tail = entry if run.start and state.follows else None
+        run.start = self._resume_late(state, names, run.start, (ids, tags))
+        while tail is not None and tail.tokens > run.start:
+            tail = tail.parent
         if tail is None:
             run.close()  # Nothing reads from the entry any more.
         if not session.stays:  # One that stays keeps its state. It is copied when another prompt overwrites it.
@@ -526,7 +533,6 @@ class PromptReuse:
                 self._reading[id(run)] = run
             elif run.start < len(ids):
                 run._sparse = SparseStops(state.stops, len(ids), run.start, run.matched, shared)
-        return run
 
     def later(self, ids: Sequence[int], tags: Any = None) -> bool:
         """Whether one of the ``waiting`` prompts should wait longer.
