@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
-from hipengine.runtime.nemochonk_residency import ExpertResidency
+from hipengine.runtime.nemochonk_residency import ExpertResidency, host_expert_budget
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.failure import is_device_fault
@@ -117,9 +117,9 @@ NEMO_DEDUP_MOE_MAX_TOKENS = 8
 def _stage_grouped_experts(weights, block, ws, glue, tokens, top_k, latent, hidden, clamp):
     """Run oversized grouped routes in cache-sized slices on the owning stream."""
     tier = weights.residency
-    if block not in tier.caches or glue.stream or tokens * top_k <= tier.slots:
+    if block not in tier.caches or glue.stream or tokens * top_k <= tier.limit:
         return False
-    step = tier.slots // top_k
+    step = tier.limit // top_k
     if not step:
         return False
     for start in range(0, tokens, step):
@@ -177,6 +177,46 @@ def _run_mxfp4_dedup_small(
         expert_hidden,
         latent,
     )
+
+
+def _run_sorted_experts(runner, block, tokens, top_k, latent, expert_hidden) -> None:
+    """Sort a large batch by expert and read each expert's weights once."""
+    glue, ws, spec, weights = runner.glue, runner.ws, runner.spec, runner.weights
+    exact, pairs = runner._exact_arithmetic, tokens * top_k
+    glue.sort_pairs_by_expert(
+        ws["router_ids"], ws["router_weights"], pairs, spec.num_experts, top_k,
+        ws["expert_offsets"], ws["sorted_tokens"], ws["sorted_weights"], ws["sorted_orig"],
+        ws["chunk_expert"], ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"],
+        NEMO_SORTED_MOE_EXACT_CHUNK_ROWS if exact else NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
+    )
+    max_chunks = max(
+        1, spec.num_experts + (pairs + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS - 1) // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
+    )
+    parts = weights.residency.sorted_banks(weights, block, ws, pairs, glue)
+    for (w1, s1, _, _), experts in parts:
+        chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
+        if exact:
+            glue.sorted_mxfp4_relu2(
+                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks,
+                ws["pair_hidden"], latent, expert_hidden, spec.activation_clamp_scale,
+            )
+        else:
+            glue.sorted_mxfp4_panel_relu2(
+                ws["routed_in"], w1, s1, ws["sorted_tokens"], *chunks, ws["moe_activation"],
+                ws["pair_hidden"], latent, expert_hidden, pairs, max_chunks,
+            )
+    for (_, _, w2, s2), experts in parts:
+        chunks = experts, ws["chunk_start"], ws["chunk_rows"], ws["chunk_count"]
+        if exact:
+            glue.sorted_mxfp4_accum(
+                ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
+                ws["pair_accum"], expert_hidden, latent,
+            )
+        else:
+            glue.sorted_mxfp4_panel_accum(
+                ws["pair_hidden"], w2, s2, ws["sorted_orig"], ws["sorted_weights"], *chunks,
+                ws["pair_accum"], expert_hidden, latent, pairs, max_chunks,
+            )
 
 
 def _reduce_moe_output(
@@ -1211,6 +1251,7 @@ class NemochonkDeviceWeights:
             self.residency.plan(
                 blocks, bank_bytes=bank, budget=free - reserve,
                 experts=spec.num_experts, top_k=spec.num_experts_per_tok,
+                host_budget=None if (host := host_expert_budget()) is None else host - embed_bytes,
             )
             for b in blocks:
                 self._upload_expert_banks(
@@ -2329,6 +2370,9 @@ class NemochonkDeviceRunner:
         self._alloc_i32("chunk_expert", max_pairs)
         self._alloc_i32("chunk_start", max_pairs)
         self._alloc_i32("chunk_rows", max_pairs)
+        if self.weights.residency.caches:
+            self._alloc_i32("chunk_pooled", max_pairs)
+            self._alloc_i32("chunk_host", max_pairs)
         self._alloc_i32("chunk_count", 1)
         grouped_t = self.GROUPED_MAX_TOKENS
         self._alloc_bf16(
@@ -3943,7 +3987,9 @@ class NemochonkDeviceRunner:
                 )
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, tokens, self.glue)
-                if not packed:
+                # Sorting needs the original expert IDs, so it finds pooled weights itself.
+                in_order = tokens <= self.GROUPED_MAX_TOKENS
+                if in_order and not packed:
                     bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
                         w, b, self.ws["router_ids"], tokens * top_k, self.glue
                     )
@@ -3994,97 +4040,7 @@ class NemochonkDeviceRunner:
                     )
                     moe_accum_ptr = self.ws["grouped_accum"]
                 else:
-                    pairs = tokens * top_k
-                    self.glue.sort_pairs_by_expert(
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        pairs,
-                        spec.num_experts,
-                        top_k,
-                        self.ws["expert_offsets"],
-                        self.ws["sorted_tokens"],
-                        self.ws["sorted_weights"],
-                        self.ws["sorted_orig"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
-                        if self._exact_arithmetic
-                        else NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
-                    )
-                    if self._exact_arithmetic:
-                        self.glue.sorted_mxfp4_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["sorted_tokens"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_hidden"],
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.sorted_mxfp4_accum(
-                            self.ws["pair_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["sorted_orig"],
-                            self.ws["sorted_weights"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_accum"],
-                            expert_hidden,
-                            latent,
-                        )
-                    else:
-                        max_chunks = max(
-                            1,
-                            spec.num_experts
-                            + (
-                                tokens * top_k
-                                + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
-                                - 1
-                            )
-                            // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
-                        )
-                        self.glue.sorted_mxfp4_panel_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["sorted_tokens"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["moe_activation"],
-                            self.ws["pair_hidden"],
-                            latent,
-                            expert_hidden,
-                            pairs,
-                            max_chunks,
-                        )
-                        self.glue.sorted_mxfp4_panel_accum(
-                            self.ws["pair_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["sorted_orig"],
-                            self.ws["sorted_weights"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_accum"],
-                            expert_hidden,
-                            latent,
-                            pairs,
-                            max_chunks,
-                        )
+                    _run_sorted_experts(self, b, tokens, top_k, latent, expert_hidden)
                 _reduce_moe_output(
                     self.glue,
                     self.ws,
@@ -4754,7 +4710,9 @@ class NemochonkDeviceRunner:
                     use_grouped_moe = False
                 moe_accum_ptr = self.ws["pair_accum"]
                 packed = w.packed_experts(b, self.ws, total_tokens, self.glue)
-                if not packed:
+                # Sorting needs the original expert IDs, so it finds pooled weights itself.
+                in_order = use_grouped_moe or 3 <= total_tokens <= NEMO_DEDUP_MOE_MAX_TOKENS
+                if in_order and not packed:
                     bank_w1, bank_s1, bank_w2, bank_s2 = w.residency.banks(
                         w, b, self.ws["router_ids"], total_tokens * top_k, self.glue
                     )
@@ -4805,97 +4763,7 @@ class NemochonkDeviceRunner:
                     )
                     moe_accum_ptr = self.ws["grouped_accum"]
                 else:
-                    pairs = total_tokens * top_k
-                    self.glue.sort_pairs_by_expert(
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        pairs,
-                        spec.num_experts,
-                        top_k,
-                        self.ws["expert_offsets"],
-                        self.ws["sorted_tokens"],
-                        self.ws["sorted_weights"],
-                        self.ws["sorted_orig"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        NEMO_SORTED_MOE_EXACT_CHUNK_ROWS
-                        if self._exact_arithmetic
-                        else NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
-                    )
-                    if self._exact_arithmetic:
-                        self.glue.sorted_mxfp4_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["sorted_tokens"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_hidden"],
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.sorted_mxfp4_accum(
-                            self.ws["pair_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["sorted_orig"],
-                            self.ws["sorted_weights"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_accum"],
-                            expert_hidden,
-                            latent,
-                        )
-                    else:
-                        max_chunks = max(
-                            1,
-                            spec.num_experts
-                            + (
-                                total_tokens * top_k
-                                + NEMO_SORTED_MOE_PANEL_CHUNK_ROWS
-                                - 1
-                            )
-                            // NEMO_SORTED_MOE_PANEL_CHUNK_ROWS,
-                        )
-                        self.glue.sorted_mxfp4_panel_relu2(
-                            self.ws["routed_in"],
-                            bank_w1,
-                            bank_s1,
-                            self.ws["sorted_tokens"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["moe_activation"],
-                            self.ws["pair_hidden"],
-                            latent,
-                            expert_hidden,
-                            pairs,
-                            max_chunks,
-                        )
-                        self.glue.sorted_mxfp4_panel_accum(
-                            self.ws["pair_hidden"],
-                            bank_w2,
-                            bank_s2,
-                            self.ws["sorted_orig"],
-                            self.ws["sorted_weights"],
-                            self.ws["chunk_expert"],
-                            self.ws["chunk_start"],
-                            self.ws["chunk_rows"],
-                            self.ws["chunk_count"],
-                            self.ws["pair_accum"],
-                            expert_hidden,
-                            latent,
-                            pairs,
-                            max_chunks,
-                        )
+                    _run_sorted_experts(self, b, total_tokens, top_k, latent, expert_hidden)
                 _reduce_moe_output(
                     self.glue,
                     self.ws,

@@ -4518,6 +4518,7 @@ __global__ void nemochonk_sorted_mxfp4_relu2_kernel(
   const int num_chunks = chunk_count[0];
   for (int c = worker; c < num_chunks; c += workers) {
     const int expert = chunk_expert[c];
+    if (expert < 0) continue;  // read from the other bank
     const int start = chunk_start[c];
     const int rows = chunk_rows[c];
     int tokens_local[NEMO_SORT_CHUNK_ROWS];
@@ -4611,6 +4612,7 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
   const int num_chunks = chunk_count[0];
   for (int c = worker; c < num_chunks; c += workers) {
     const int expert = chunk_expert[c];
+    if (expert < 0) continue;  // read from the other bank
     const int start = chunk_start[c];
     const int rows = chunk_rows[c];
     int orig_local[NEMO_SORT_CHUNK_ROWS];
@@ -5085,6 +5087,7 @@ __global__ void __launch_bounds__(Threads) nemochonk_moe_panel_kernel(
   if (rows <= 0 || rows > 128) return;
   const int32_t start = chunk_start[task];
   const int expert = chunk_expert[task];
+  if (expert < 0) return;  // read from the other bank
   __shared__ typename NemoPanelStageSelect<Accum>::type stages[2];
 #define NEMO_PANEL_BODY(M)                                                     \
   if constexpr (Accum) {                                                       \
@@ -5263,6 +5266,7 @@ __global__ void __launch_bounds__(128) nemochonk_moe_panel128_w1_kernel(
   if (rows <= 0 || rows > 128) return;
   const int32_t start = chunk_start[task];
   const int expert = chunk_expert[task];
+  if (expert < 0) return;  // read from the other bank
   __shared__ NemoPanel128Stage stage;
 #define NEMO_PANEL128_W1_BODY(M)                                               \
   nemochonk_moe_panel128_w1_body<M>(                                           \
@@ -5398,51 +5402,93 @@ extern "C" int hipengine_nemochonk_repack_mxfp4_weights(
   return static_cast<int>(hipGetLastError());
 }
 
-// Cache metadata and copies are ordered with the expert readers on the same
-// stream. Slots are one-based in the list; zero denotes an empty link. The
-// caller bounds pairs by capacity, so a slot touched in this batch cannot be
-// evicted before the two projections finish. Duplicate routes copy only once.
-__global__ void nemo_route_cache(int* ids, int* state, int experts, int slots, int pairs) {
-  extern __shared__ int data[];
-  int size = 3 + experts + 3 * (slots + 1);
-  for (int i = threadIdx.x; i < size; i += blockDim.x) data[i] = state[i];
+// Every spilled bank shares one pool of slots. Cache metadata and copies are
+// ordered with the expert readers on the same stream.
+//   state: clock, lookup[keys] (slot + 1), owner[slots] (key + 1), stamp[slots],
+//          misses[NEMO_POOL_PAIRS]
+// A thread proposes the least recently used slot among those congruent to its
+// index, and the oldest proposals are evicted. Slots this batch uses are never
+// proposed. With pairs <= min(NEMO_POOL_PAIRS, slots) enough threads always
+// have one: h hits exhaust at most h of the classes, and at most pairs - h
+// slots are needed. Duplicate routes copy only once.
+#define NEMO_POOL_PAIRS 256
+__global__ void __launch_bounds__(NEMO_POOL_PAIRS) nemo_route_pool(
+    int* ids, int* state, int keys, int slots, int pairs, int base) {
+  __shared__ int id[NEMO_POOL_PAIRS];
+  __shared__ int slot[NEMO_POOL_PAIRS];
+  __shared__ int miss[NEMO_POOL_PAIRS];
+  __shared__ uint32_t age[NEMO_POOL_PAIRS];
+  __shared__ int victim[NEMO_POOL_PAIRS];
+  extern __shared__ uint32_t used[];
+  const int t = threadIdx.x;
+  const uint32_t clock = static_cast<uint32_t>(state[0]) + 1;
+  int* lookup = state + 1;
+  int* owner = lookup + keys;
+  uint32_t* stamp = reinterpret_cast<uint32_t*>(owner + slots);
+  int* misses = owner + 2 * slots;
+  for (int i = t; i < (slots + 31) / 32; i += NEMO_POOL_PAIRS) used[i] = 0;
+  id[t] = t < pairs ? ids[t] : -1;
   __syncthreads();
-  if (threadIdx.x == 0) {
-    int& used = data[0];
-    int& first = data[1];
-    int& last = data[2];
-    int* lookup = data + 3;
-    int* owner = lookup + experts;
-    int* prev = owner + slots + 1;
-    int* next = prev + slots + 1;
-    for (int i = 0; i < pairs; ++i) {
-      int id = ids[i];
-      int slot = lookup[id];
-      state[size + i] = slot ? -1 : id;
-      if (!slot) {
-        if (used < slots) slot = ++used;
-        else {
-          slot = first;
-          lookup[owner[slot]] = 0;
-        }
-        owner[slot] = id;
-        lookup[id] = slot;
-      }
-      if (slot != last) {
-        if (prev[slot]) next[prev[slot]] = next[slot];
-        else if (slot == first) first = next[slot];
-        if (next[slot]) prev[next[slot]] = prev[slot];
-        if (last) next[last] = slot;
-        else first = slot;
-        prev[slot] = last;
-        next[slot] = 0;
-        last = slot;
-      }
-      ids[i] = slot - 1;
+  int first = t;
+  if (t < pairs) {
+    for (int j = 0; j < t; ++j) {
+      if (id[j] == id[t]) { first = j; break; }
     }
   }
+  const bool leads = t < pairs && first == t;
+  const int found = leads ? lookup[base + id[t]] : 0;
+  if (found) {
+    stamp[found - 1] = clock;
+    atomicOr(&used[(found - 1) >> 5], 1u << ((found - 1) & 31));
+  }
+  slot[t] = found;
+  miss[t] = leads && !found;
   __syncthreads();
-  for (int i = threadIdx.x; i < size; i += blockDim.x) state[i] = data[i];
+  uint32_t oldest = 0;
+  int candidate = -1;
+  for (int i = t; i < slots; i += NEMO_POOL_PAIRS) {
+    if ((used[i >> 5] >> (i & 31)) & 1u) continue;
+    const uint32_t a = clock - stamp[i];
+    if (candidate < 0 || a > oldest) { oldest = a; candidate = i; }
+  }
+  age[t] = oldest;
+  victim[t] = -1;
+  __syncthreads();
+  if (candidate >= 0) {
+    int rank = 0;
+    for (int j = 0; j < NEMO_POOL_PAIRS; ++j) rank += age[j] > oldest || (age[j] == oldest && j < t);
+    victim[rank] = candidate;
+  }
+  __syncthreads();
+  if (miss[t]) {
+    int rank = 0;
+    for (int j = 0; j < t; ++j) rank += miss[j];
+    const int taken = victim[rank];
+    const int key = base + id[t];
+    if (owner[taken]) lookup[owner[taken] - 1] = 0;
+    owner[taken] = key + 1;
+    lookup[key] = taken + 1;
+    stamp[taken] = clock;
+    slot[t] = taken + 1;
+  }
+  __syncthreads();
+  if (t < pairs) {
+    ids[t] = slot[first] - 1;
+    misses[t] = miss[t] ? id[t] : -1;
+  }
+  if (t == 0) state[0] = static_cast<int>(clock);
+}
+
+// Large batches sort by expert and read each expert once. Send chunks whose
+// expert has a slot to the pool and the others to the bank in host memory.
+__global__ void nemo_split_chunks_kernel(const int* chunk_expert, const int* chunk_count,
+    const int* lookup, int* pooled, int* host) {
+  for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < chunk_count[0]; c += gridDim.x * blockDim.x) {
+    const int expert = chunk_expert[c];
+    const int slot = lookup[expert];
+    pooled[c] = slot - 1;
+    host[c] = slot ? -1 : expert;
+  }
 }
 
 __global__ void nemo_promote_experts(const int* ids, const int* misses,
@@ -5468,16 +5514,26 @@ __global__ void nemo_promote_experts(const int* ids, const int* misses,
 
 extern "C" int hipengine_nemo_promote(int* ids, int* state, const uint4* w1,
     const uint4* s1, const uint4* w2, const uint4* s2, uint4* dest,
-    int experts, int slots, int pairs, int vectors, hipStream_t stream) {
+    int keys, int slots, int pairs, int vectors, int base, hipStream_t stream) {
+  const int words = (slots + 31) / 32;
   if (!ids || !state || !w1 || !s1 || !w2 || !s2 || !dest || pairs < 1 ||
-      pairs > slots || slots > experts || experts > NEMO_ROUTER_MAX_EXPERTS ||
-      vectors <= 0 || vectors % 16) return hipErrorInvalidValue;
-  int size = 3 + experts + 3 * (slots + 1);
-  nemo_route_cache<<<1, 256, size * sizeof(int), stream>>>(ids, state, experts, slots, pairs);
+      pairs > slots || pairs > NEMO_POOL_PAIRS || base < 0 || base >= keys ||
+      words > 4096 || vectors <= 0 || vectors % 16) return hipErrorInvalidValue;
+  nemo_route_pool<<<1, NEMO_POOL_PAIRS, words * sizeof(uint32_t), stream>>>(
+      ids, state, keys, slots, pairs, base);
   hipError_t status = hipGetLastError();
   if (status != hipSuccess) return status;
   nemo_promote_experts<<<dim3(128, pairs), 256, 0, stream>>>(
-      ids, state + size, w1, s1, w2, s2, dest, slots, vectors);
+      ids, state + 1 + keys + 2 * slots, w1, s1, w2, s2, dest, slots, vectors);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_nemo_split_chunks(const int* chunk_expert, const int* chunk_count,
+    const int* lookup, int* pooled, int* host, int max_chunks, hipStream_t stream) {
+  if (!chunk_expert || !chunk_count || !lookup || !pooled || !host || max_chunks < 1)
+    return hipErrorInvalidValue;
+  nemo_split_chunks_kernel<<<(max_chunks + 255) / 256, 256, 0, stream>>>(
+      chunk_expert, chunk_count, lookup, pooled, host);
   return hipGetLastError();
 }
 
