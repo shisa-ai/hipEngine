@@ -34,6 +34,7 @@ from hipengine.generation.speculative_failure import (
     has_device_fault,
 )
 from hipengine.core.dtype import DType
+from hipengine.core.failure import raise_all
 from hipengine.core.hip import HipError
 from hipengine.core.memory import free, malloc, memory_stats
 from hipengine.dispatch import (
@@ -9738,10 +9739,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         if entry.retained:
             by_reason = self._prefix_retained_evictions_by_reason
             by_reason[reason] = int(by_reason.get(reason, 0)) + 1
-        if failures:
-            for extra in failures[1:]:
-                failures[0].add_note(f"additional prefix release failure: {extra!r}")
-            raise failures[0]
+        raise_all(failures)
         return True
 
     def _clear_prefix_snapshots(self) -> None:
@@ -9755,10 +9753,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._settle_stored_state(())
         except BaseException as exc:
             failures.append(exc)
-        if failures:
-            for extra in failures[1:]:
-                failures[0].add_note(f"additional prefix eviction failure: {extra!r}")
-            raise failures[0]
+        raise_all(failures)
 
     def evict_prefix_cache_for_pressure(self, required_pages: int) -> int:
         """Release reclaimable prefix pages before device-pool growth.

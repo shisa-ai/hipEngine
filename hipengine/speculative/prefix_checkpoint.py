@@ -39,6 +39,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from hipengine.core.failure import raise_all
+
 __all__ = ["PrefixCheckpointStore", "PrefixCheckpointStoreStats"]
 
 
@@ -310,10 +312,7 @@ class PrefixCheckpointStore:
                 self._release_entry(entry)
             except BaseException as exc:
                 failures.append(exc)
-        if failures:
-            for extra in failures[1:]:
-                failures[0].add_note(f"additional checkpoint release failure: {extra!r}")
-            raise failures[0]
+        raise_all(failures)
         return count
 
     # -- internals -------------------------------------------------------

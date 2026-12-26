@@ -36,13 +36,13 @@ def error_chain(error: BaseException | None) -> Iterator[BaseException]:
             pending.extend(current.exceptions)
 
 
-def raise_all(failures: Sequence[Exception]) -> None:
+def raise_all(failures: Sequence[BaseException]) -> None:
     """Raise what independent steps have reported, if anything. Several become a group, so that none hides another."""
 
     if len(failures) == 1:
         raise failures[0]
     if failures:
-        raise ExceptionGroup("; ".join(map(str, failures)), failures)
+        raise BaseExceptionGroup("; ".join(map(str, failures)), failures)
 
 
 def is_device_fault(error: BaseException | None) -> bool:
