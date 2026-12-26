@@ -148,27 +148,43 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void 
     if (b + 1 < nb) put(slot ^ 1, w);
     sync();
   }
+  const int64_t origin = ((int64_t)head * out_steps + (c0 + c) / 16) * pitch * 16 + col;
+  const auto target = [&](int r, int j) { return origin + ((int64_t)j * pitch + r) * 16; };
+  const int top = r0 + (wave >> 1) * 32 + (lane >> 4);
+  _Float16 gates[2][8][4];
+  if constexpr (Packed) {
+    if (gate) {  // All loads before the first use: one at a time, each would wait for memory.
+#pragma unroll
+      for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int l = 0; l < 8; ++l)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int r = top + i * 16 + 2 * l;
+            if (r < rows && c0 + c + j * 16 < n) gates[i][l][j] = gate[target(r, j)];
+          }
+    }
+  }
 #pragma unroll
   for (int i = 0; i < 2; ++i)
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
-      const int r = r0 + (wave >> 1) * 32 + i * 16 + 2 * l + (lane >> 4);
+      const int r = top + i * 16 + 2 * l;
       if (r >= rows) continue;
       const float d = scale ? scale[(int64_t)head * rows + r] : 1.f;
       if constexpr (Packed) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (c0 + c + j * 16 >= n) continue;
-          const int64_t to = ((int64_t)head * out_steps + (c0 + c) / 16 + j) * pitch * 16 + r * 16 + col;
           float v = acc[i][j][l] * d;
-          if (gate) v *= sigmoid(gate[to]);
-          static_cast<_Float16*>(out)[to] = (_Float16)v;
+          if (gate) v *= sigmoid(gates[i][l][j]);
+          static_cast<_Float16*>(out)[target(r, j)] = (_Float16)v;
         }
       } else {
-        float* target = static_cast<float*>(out) + ((int64_t)r * heads + head) * n + c0 + c;
+        float* line = static_cast<float*>(out) + ((int64_t)r * heads + head) * n + c0 + c;
 #pragma unroll
         for (int j = 0; j < 4; ++j)
-          if (c0 + c + j * 16 < n) target[j * 16] = acc[i][j][l] * d;
+          if (c0 + c + j * 16 < n) line[j * 16] = acc[i][j][l] * d;
       }
     }
 }
