@@ -120,8 +120,8 @@ the six is an agent test.
   same copy for every run. It runs inside the task's container, calls tools and
   shortens its own history when the window fills up. Extra skills, extensions
   and project context files are switched off.
-- **Same for every model:** reasoning high, a 65,536-token window, 16,384 output
-  tokens, one task at a time, the official eight-hour limit, server defaults and
+- **Same for every model:** reasoning high, a 262,144-token window, up to 32,768
+  tokens written per turn, one task at a time, the official eight-hour limit, server defaults and
   each model's recommended sampling.
 - **Recorded per task:** solved or not, minutes, turns, tokens read, share from
   the cache, tokens written, history shortenings, and the totals per solved task.
