@@ -5,7 +5,9 @@ import numpy as np
 import pytest
 
 from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt
+from hipengine.kvcache import prompt_reuse
 from tests.support.gguf_prompts import begin_prompt, drafter_copy, prompt_runner, store_prompt, stored
+from tests.support.gguf_prompts import without_header  # noqa: F401  (for all tests here)
 
 TOKENS = (1,) * 513
 
@@ -74,3 +76,10 @@ def test_copies_have_one_limit_on_the_host_and_none_on_the_device():
     assert stored(runner) == [(3,) * 256, (4,) * 256]
     assert runner._retained_prefix_device_bytes(runner._prompts.states()) == 0
     assert isinstance(_begin(runner, (4,) * 300)[0].drafter.copy.rows[0], np.ndarray)
+
+
+@pytest.mark.parametrize("length, last", [(512, 256), (519, 256), (520, 512), (263, 0)])
+def test_a_prompt_that_ends_in_its_header_is_stored_a_step_before(monkeypatch, length, last):
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 8)
+    row, run = _begin(prompt_runner(), (1,) * length)
+    assert (run.last, run.ends()) == (last, [last] if last else [])

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
+from hipengine.kvcache import prompt_reuse
 from hipengine.kvcache.prompt_parts import (
     CopiedArrays, CopiedRows, HostValue, KVRows, SessionState, StatePart, Stops, StoredState, block_bytes,
 )
@@ -115,7 +116,8 @@ A, B = list(range(100, 122)), list(range(100, 109)) + list(range(300, 313))
 
 
 @pytest.fixture
-def setup():
+def setup(monkeypatch):
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 0)  # Two steps of these models.
     memory = Memory()
     return memory, PromptReuse(48)
 
@@ -650,6 +652,20 @@ def test_a_costly_state_is_taken_once_at_the_last_full_step(setup):
     # Nothing is stored in the middle of a prompt.
     model = Hybrid(memory, pool)
     assert read_all(reuse, model, [7] * 21, most=4)[2] == [4] * 5 + [1] and model.copies == [20]
+
+
+@pytest.mark.parametrize("header", [1, 3])
+def test_a_costly_state_is_not_taken_in_the_header_that_ends_a_prompt(setup, monkeypatch, header):
+    """The next turn has another header there, and went back a whole turn if the last step ended in it."""
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 3)
+    memory, reuse = setup
+    pool, cold = Pool(60), lambda ids: Hybrid(memory, Pool(60)).read(ids)
+    said = list(range(40, 60))
+    for turn, tokens in enumerate((20, 28, 36)):  # Each ends with a full step.
+        ids, model = [*said[:tokens - header], *[90] * header], Hybrid(memory, pool)
+        said = said[:tokens - header] + list(range(60 + 10 * turn, 70 + 10 * turn))
+        logits, start, _ = read_all(reuse, model, ids)
+        assert logits == cold(ids) and (start, model.copies) == ((0, 16, 24)[turn], [(16, 24, 32)[turn]])
 
 
 @pytest.fixture

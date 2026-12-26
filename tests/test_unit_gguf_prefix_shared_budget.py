@@ -7,6 +7,7 @@ from hipengine.core.failure import is_device_fault
 from hipengine.kvcache.prompt_parts import HostCopy, StoredState
 from tests.support.failures import FAULTS
 from tests.support.gguf_prompts import drafter_copy, prompt, prompt_runner, store_prompt, stored
+from tests.support.gguf_prompts import without_header  # noqa: F401  (for all tests here)
 
 
 def test_a_full_host_drops_whole_prompts():

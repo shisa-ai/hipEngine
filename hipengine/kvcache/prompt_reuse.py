@@ -30,6 +30,7 @@ from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePa
 STORED_PROMPT_BYTES = 32 << 30
 STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.
 REWRITTEN_TOKENS = 32  # A chat template ends a prompt with a header, which the next turn may render differently.
+HEADER_TOKENS = 8  # The part of it that usually does: whether the model shall think.
 
 
 class PromptSession(Protocol):
@@ -157,9 +158,13 @@ class PromptRun:
 
     @property
     def last(self) -> int:
-        """Where the last full step of the prompt ends, or 0 if nothing is stored."""
+        """Where the last full step of the prompt ends, or 0 if nothing is stored.
 
-        return self.prompt_tokens // self._state.step * self._state.step if self._names else 0
+        Where a copy is costly there is one near the end, and it is not in the header: the next turn could not use it.
+        """
+
+        most = self.prompt_tokens - HEADER_TOKENS * self._state.costly
+        return max(0, most) // self._state.step * self._state.step if self._names else 0
 
     def take(self, at: int, most: int) -> int:
         """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.
@@ -185,7 +190,7 @@ class PromptRun:
 
         This is the last full step. A prompt that ends shortly after it also needs the one
         before: the next prompt often differs in its last few tokens. Not where a copy is
-        costly. And where a stored or a waiting prompt parts from this one, because the next
+        costly, see ``last``. And where a stored or a waiting prompt parts from this one, because the next
         prompts with the same beginning go on from there.
         """
 

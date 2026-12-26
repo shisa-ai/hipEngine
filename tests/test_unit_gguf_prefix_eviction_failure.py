@@ -2,6 +2,7 @@
 import pytest
 
 from tests.support.gguf_prompts import drafter_copy, prompt, prompt_runner, store_prompt, stored
+from tests.support.gguf_prompts import without_header  # noqa: F401  (for all tests here)
 
 
 def _runner(release):

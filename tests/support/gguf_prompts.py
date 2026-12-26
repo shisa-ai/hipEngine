@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 
 from hipengine.generation.qwen35_gguf import Qwen35GGUFResidentModelRunner
 from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt, PromptPages, PromptSlot
@@ -25,6 +26,13 @@ def _noted(tokens: Any, *args: Any, **how: Any) -> dict[int, bytes]:
 
 
 prompt_reuse.prefix_keys = _noted
+
+
+@pytest.fixture(autouse=True)
+def without_header(monkeypatch: Any) -> None:
+    """The prompts of these tests end with a full step, and no chat template has added a header to them."""
+
+    monkeypatch.setattr(prompt_reuse, "HEADER_TOKENS", 0)
 
 
 class Pages:

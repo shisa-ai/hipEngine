@@ -18,6 +18,7 @@ from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
 from tests.support.gguf_prompts import drafter_copy, prompt_runner, store_prompt, stored
+from tests.support.gguf_prompts import without_header  # noqa: F401  (for all tests here)
 
 _MANY_PROMPTS = 16
 
