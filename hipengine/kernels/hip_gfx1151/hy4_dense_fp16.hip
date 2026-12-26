@@ -188,6 +188,65 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void 
       }
     }
 }
+
+// gemm for a few rows of Q8_0 panels, with the same order of operations and so the same bits. Tiles of 128 by 128
+// would be about one workgroup for each processor, too few to keep the memory busy: 128 rows of an attention output
+// took longer than 512. Here a wave has 16 columns and up to 32 rows to itself.
+template <bool Packed, int Groups>
+__global__ __launch_bounds__(32) void few_rows(const h16* __restrict__ x, const float* __restrict__ scale,
+                                               const _Float16* __restrict__ gate, const uint8_t* __restrict__ panels,
+                                               void* __restrict__ out, int rows, int pitch, int heads, int n, int k,
+                                               int steps, int out_steps) {
+  const int lane = threadIdx.x, col = lane & 15, head = blockIdx.z, panel = head * n / 16 + blockIdx.x;
+  const int r0 = blockIdx.y * 32, nb = k / 32;
+  const uint8_t* codes = panels + (int64_t)panel * nb * 544;
+  const _Float16* scales = reinterpret_cast<const _Float16*>(codes + (int64_t)nb * 512) + col;
+  const h16* in = x + (int64_t)head * steps * pitch;
+  uint4 code[2];
+  _Float16 d;
+  h16 left[Groups][2];
+  const auto load = [&](int b) {
+    d = scales[b * 16];
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      __builtin_memcpy(&code[s], codes + (int64_t)b * 512 + s * 256 + col * 16, 16);
+#pragma unroll
+      for (int g = 0; g < Groups; ++g) left[g][s] = in[(int64_t)(b * 2 + s) * pitch + min(r0 + g * 16 + col, rows - 1)];
+    }
+  };
+  f8 acc[Groups] = {};
+  load(0);
+  for (int b = 0; b < nb; ++b) {
+    const uint4 now[2] = {code[0], code[1]};
+    const _Float16 by = d;
+    h16 a[Groups][2];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) a[g][0] = left[g][0], a[g][1] = left[g][1];
+    if (b + 1 < nb) load(b + 1);
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const uint4 bytes = {now[s].x ^ 0x80808080u, now[s].y ^ 0x80808080u, now[s].z ^ 0x80808080u, now[s].w ^ 0x80808080u};
+      const h16 right = (widen(bytes) - (_Float16)1152) * by;
+#pragma unroll
+      for (int g = 0; g < Groups; ++g) acc[g] = dot(a[g][s], right, acc[g]);
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < Groups; ++g)
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      const int r = r0 + g * 16 + 2 * l + (lane >> 4);
+      if (r >= rows) continue;
+      float v = acc[g][l] * (scale ? scale[(int64_t)head * rows + r] : 1.f);
+      if constexpr (Packed) {
+        const int64_t to = ((int64_t)head * out_steps + blockIdx.x) * pitch * 16 + r * 16 + col;
+        if (gate) v *= sigmoid(gate[to]);
+        static_cast<_Float16*>(out)[to] = (_Float16)v;
+      } else {
+        static_cast<float*>(out)[((int64_t)r * heads + head) * n + blockIdx.x * 16 + col] = v;
+      }
+    }
+}
 }  // namespace
 
 extern "C" int hipengine_hy4_dense_fp16_stage(const float* x, h16* out, float* scale, int rows, int pitch, int heads,
@@ -205,6 +264,18 @@ extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, c
       steps < k / 16 || out_steps < n / 16 || (gate && !packed) || weights < kPanels || weights > kBlocks || (weights && packed))
     return hipErrorInvalidValue;
   const int down = (rows + kRows - 1) / kRows, across = (n + kCols - 1) / kCols;
+  if (weights == kPanels && (rows <= 32 || (int64_t)down * across * heads <= 24)) {
+    const dim3 few(n / 16, (rows + 31) / 32, heads);
+    if (packed && rows <= 16)
+      few_rows<true, 1><<<few, 32, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    else if (packed)
+      few_rows<true, 2><<<few, 32, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    else if (rows <= 16)
+      few_rows<false, 1><<<few, 32, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    else
+      few_rows<false, 2><<<few, 32, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+    return hipGetLastError();
+  }
   const dim3 grid(min(down, across), max(down, across), heads);
   if (weights == kFloats)
     gemm<false, kFloats><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);

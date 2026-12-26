@@ -86,7 +86,8 @@ def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
 
 
 @pytest.mark.parametrize("rows, heads, n, k", [
-    (1, 1, 128, 64), (129, 1, 1536, 3072), (300, 1, 48, 1536), (512, 1, 3072, 256), (200, 3, 512, 192), (130, 2, 256, 512)])
+    (1, 1, 128, 64), (129, 1, 1536, 3072), (300, 1, 48, 1536), (512, 1, 3072, 256), (200, 3, 512, 192), (130, 2, 256, 512),
+    (300, 1, 3072, 192), (700, 1, 1040, 128), (513, 3, 528, 64), (2, 40, 48, 192)])
 def test_dense_fp16_matches_float64(rows, heads, n, k):
     from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_fp16, dense_scratch_bytes
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
@@ -107,6 +108,38 @@ def test_dense_fp16_matches_float64(rows, heads, n, k):
     norm = np.linalg.norm(want, axis=-1)
     error = np.linalg.norm(got - want, axis=-1)[norm > 0] / norm[norm > 0]
     assert not got[0, 0].any() and (error < 1e-3).all()
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_a_row_gets_the_same_bits_in_any_batch(packed):
+    """Batches choose between kernels by their number of tiles, and a prompt can resume with any number of rows."""
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import PANELS, _kernel
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
+
+    rng, rows, heads, n, k, pitch = np.random.default_rng(7), 700, 4, 256, 512, 704
+    blocks = np.zeros((heads * n, k // 32), np.dtype([("d", "<f2"), ("q", "i1", 32)]))
+    blocks["d"] = rng.uniform(1e-3, 3e-3, blocks.shape)
+    blocks["q"] = rng.integers(-128, 128, (*blocks.shape, 32))
+    x = rng.standard_normal((heads, k // 16, pitch, 16), np.float32).astype(np.float16)
+    gate = rng.standard_normal((heads, n // 16, pitch, 16), np.float32).astype(np.float16)
+    with closing(Device()) as d:
+        panels, inputs, gates = d.alloc(heads * n * (k // 32) * 34), d.put(x), d.put(gate)
+        hy4_pack_dense_panel(d.put(blocks), panels, heads * n, k)
+
+        def run(first, count):
+            size = pitch * heads * n * (2 if packed else 4)
+            out = d.alloc(size)
+            d.runtime.memset(out, 0xFF, size)
+            d.runtime.check(_kernel("_gemm", 5, 9)(
+                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, count, pitch, heads, n, k,
+                k // 16, n // 16, int(packed), PANELS, 0))
+            if packed:
+                return d.get(out, (size // 4,)).view(np.uint16).reshape(heads, n // 16, pitch, 16)[:, :, :count]
+            return d.get(out, (pitch, heads, n)).view(np.uint32)[:count].transpose(1, 2, 0)[..., None]
+
+        whole = run(0, rows)
+        for first, count in ((0, 1), (3, 9), (512, 31), (512, 33), (100, 140), (512, 188)):
+            assert np.array_equal(run(first, count), whole[:, :, first:first + count]), (first, count)
 
 
 def unpack(blocks, heads, rows):
