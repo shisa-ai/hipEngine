@@ -36,7 +36,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   error `invalid_tool_call`. The reply now ends after its calls.
 - **NemoChonk remembers longer conversations.** With one request slot, two conversations
   of 50,000 tokens that take turns on Nano now start after 1.6 s instead of 23 s on
-  `gfx1151`. Stored prompts can use up to 2 GiB of state instead of 1.
+  `gfx1151`. Stored prompts can use up to a quarter of the free memory instead of 1 GiB.
+  When it runs out, earlier turns of a conversation go before instructions that several
+  conversations share.
 - **Full context.** The error now uses OpenAI's words, "maximum context length is N
   tokens", which agents recognize to shorten a conversation.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
