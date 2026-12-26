@@ -19,6 +19,23 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
 - **Fixed: refused prompts with the prompt cache on.** When KV memory was short, a Qwen
   GGUF server could answer a long prompt with HTTP 429 because its free memory was not in
   one piece. It now uses the pieces.
+- **Images anywhere in a chat.** Hy4.1 Flash, Muse Glimmer and NemoChonk Nano read images
+  in any message, also with streaming and tools, so agents can return screenshots.
+  PNG, JPEG, WebP and GIF work. See
+  [Images in a conversation](docs/API.md#images-in-a-conversation). Pillow is now a
+  required package.
+- **Long waits no longer cut a stream.** A stream with nothing to send for 15 seconds
+  sends a comment line. Some agents close a reply after 300 silent seconds.
+- **Fixed: tool-call arguments in another order.** NemoChonk, Hy4, Qwen 4 and Inkling 2
+  could only write arguments in the order in which the tool declares them. NemoChonk
+  could run on until the token or time limit, and Hy4 left the argument out.
+- **Fixed: refused NemoChonk tool calls.** Text after a tool call ended the reply with the
+  error `invalid_tool_call`. The reply now ends after its calls.
+- **NemoChonk remembers longer conversations.** With one request slot, two conversations
+  of 50,000 tokens that take turns on Nano now start after 1.6 s instead of 23 s on
+  `gfx1151`. Stored prompts can use up to 2 GiB of state instead of 1.
+- **Full context.** The error now uses OpenAI's words, "maximum context length is N
+  tokens", which agents recognize to shorten a conversation.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary
   GGUF, for text, tools and structured output. On a 4,096-token prompt it reads
   628 tok/s and then generates about 15 tok/s. See the
