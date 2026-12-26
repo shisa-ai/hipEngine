@@ -9464,10 +9464,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         except BaseException:
             close = getattr(snapshot, "close", None)
             if callable(close):
-                try:
-                    close()
-                except BaseException:
-                    pass
+                close()
             raise
 
     def _retained_prefix_device_bytes(

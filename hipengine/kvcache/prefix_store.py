@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.core.hip import is_out_of_memory
+from hipengine.core.failure import is_out_of_memory
 
 
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None) -> dict[int, bytes]:

@@ -9,6 +9,7 @@ from hipengine.chat.qwen4_exp import decode_generated_text
 from hipengine.generation.decode_groups import decode_work_subset
 from hipengine.generation.qwen4_exp_mtp_stages import prepare_proposal, consume_proposal_rows
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
+from hipengine.generation.speculative_failure import has_device_fault
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
 from hipengine.runtime.qwen4_exp_mixed_layout import Qwen4ExpMixedRequest, compile_mixed_layout
 from hipengine.runtime.qwen4_exp_mixed_target import Qwen4ExpMixedTargetPass
@@ -41,25 +42,6 @@ class Qwen4ExpMixedCycleError(RuntimeError):
         super().__init__(f'Flash-Next mixed target failed for requests {list(self.request_ids)}: {cause}')
 
 
-def _device_fault(error):
-    """Return the ``HipError`` in ``error``'s cause chain, or ``None``.
-
-    Only ``__cause__`` is followed. A wrapper that reports a device fault keeps
-    the original error there by construction, while ``__context__`` can name an
-    unrelated exception the same frame happened to handle earlier.
-    """
-
-    from hipengine.core.hip import HipError
-    seen = set()
-    cause = error
-    while cause is not None and id(cause) not in seen:
-        if isinstance(cause, HipError):
-            return cause
-        seen.add(id(cause))
-        cause = cause.__cause__
-    return None
-
-
 def _mixed_failure_mutation(*, commit_started, error):
     """Name a mixed-pass failure's mutation window, or ``'unknown'`` for none.
 
@@ -76,7 +58,7 @@ def _mixed_failure_mutation(*, commit_started, error):
     over-narrow claim the moment that ordering changes. Unresolved stays fatal.
     """
 
-    if _device_fault(error) is not None:
+    if has_device_fault(error):
         return 'unknown'
     return 'unknown' if commit_started else 'partial'
 
@@ -491,8 +473,8 @@ class Qwen4ExpServingMixed:
             return None
         if (
             error.mutation == 'unknown'
-            or _device_fault(error) is not None
-            or _device_fault(error.cause) is not None
+            or has_device_fault(error)
+            or has_device_fault(error.cause)
         ):
             # A device fault or unresolved mutation window cannot support a
             # request-local containment claim, regardless of wrapper metadata.

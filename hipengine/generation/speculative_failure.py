@@ -29,11 +29,12 @@ is quiet before it retires anything. See ``docs/reference/EXECUTION-OWNERSHIP.md
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from hipengine.core.failure import error_chain
 from hipengine.core.hip import HipError
 from hipengine.core.hipblaslt import HipblasLtError
 from hipengine.generation.engine_loop import ExecutionFailure
@@ -68,23 +69,11 @@ class TargetReplayOwnershipError(RuntimeError):
     """KV lease ownership is inconsistent, so no row can be safely retired."""
 
 
-def error_chain(error: BaseException) -> Iterator[BaseException]:
-    """Walk every cause, context and group member of a failure once."""
-    pending: list[BaseException | None] = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        yield current
-        pending.extend((current.__cause__, current.__context__))
-        if isinstance(current, BaseExceptionGroup):
-            pending.extend(current.exceptions)
-
-
 def has_device_fault(error: BaseException) -> bool:
-    """Whether a failure involves a device fault or a non-recoverable interrupt."""
+    """Whether a failure involves the device or a non-recoverable interrupt.
+
+    A cycle has no optional part, so here a lack of memory counts too.
+    """
     return any(
         not isinstance(item, Exception) or isinstance(item, (HipError, HipblasLtError))
         for item in error_chain(error)

@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from hipengine.core.hip import is_out_of_memory
+from hipengine.core.failure import is_out_of_memory
 from hipengine.kvcache.global_pool import GlobalKVPoolSet
 from hipengine.kvcache.pool import (
     DeviceKVContiguityError,

@@ -24,7 +24,8 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
-from hipengine.core.hip import HipMemcpyKind, get_hip_runtime, is_out_of_memory
+from hipengine.core.failure import is_out_of_memory
+from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     lm_head_argmax_stage1_blocks,

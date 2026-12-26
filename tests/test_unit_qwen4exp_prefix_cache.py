@@ -14,7 +14,6 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import pytest
 
-from hipengine.core.hip import HipError
 from hipengine.core.memory import DeviceBuffer
 from hipengine.dispatch import RequestState
 from hipengine.generation.engine_loop import EngineLoopConfig, SubmitPollTextGenerator
@@ -27,10 +26,12 @@ from hipengine.generation.qwen4_exp_gguf import (
 from hipengine.generation.registry import GenerationRequest
 from hipengine.runtime.qwen4_exp_prefix_cache import (
     ParkedPrefixSnapshot,
+    PrefixCacheUnsupported,
     PrefixChain,
     Qwen4ExpPrefixCache,
     capture_targets,
 )
+from tests.support.failures import FAULTS, shortage
 
 ROW = 8  # K/V bytes per token per layer
 INDEX = 4  # raw index bytes per token
@@ -1614,16 +1615,20 @@ def test_empty_cache_shared_prefix_cohort_admits_one_representative_and_reuses_p
     assert observability["mode"] == "radix"
 
 
-FAULT, NO_MEMORY = HipError(719, "unspecified launch failure"), HipError(2, "out of memory")
+RECOVERABLE = {"memory": shortage, "host": lambda: ValueError("layout"), "unsupported": lambda: PrefixCacheUnsupported("x")}
 
 
-@pytest.mark.parametrize("error", [FAULT, NO_MEMORY, ValueError("layout")], ids=["fault", "memory", "host"])
-def test_a_restore_becomes_a_cold_prompt_unless_the_device_failed(monkeypatch, error) -> None:
+@pytest.mark.parametrize("name", [*FAULTS, *RECOVERABLE, "failed-reset"])
+def test_a_restore_becomes_a_cold_prompt_unless_the_device_failed(monkeypatch, name) -> None:
+    error = {**FAULTS, **RECOVERABLE, "failed-reset": RECOVERABLE["host"]}[name]()
     driver, generator = _serving(monkeypatch, prefix_cache="radix")
     native = generator._resident_model_runner
 
     def restore(*_args):
         raise error
+
+    def reset(*_args):
+        raise OSError("state is unknown")
 
     try:
         first, second = _turns()
@@ -1633,22 +1638,27 @@ def test_a_restore_becomes_a_cold_prompt_unless_the_device_failed(monkeypatch, e
         native.register_batch((901,), GenerationRequest(
             prompts=(second,), max_tokens=1, temperature=0.0, top_p=1.0, ignore_eos=True), prompt_rows=(ids,))
         monkeypatch.setattr(native._prefix, "restore", restore)
+        if name == "failed-reset":
+            monkeypatch.setattr(native, "_reset_after_failed_restore", reset)
         state, row, free = RequestState.from_tokens(901, ids, max_new_tokens=1), native._row(901), len(native._available)
-        if error is FAULT:
-            with pytest.raises(HipError, match="719"):
-                native.reserve_admission(state)
-            assert row.runner is None and len(native._available) == free
-        else:
+        if name in RECOVERABLE:
             assert native.reserve_admission(state) is None
-            assert row.prefix_reason == f"restore_failed: {type(error).__name__}" and row.runner.position == 0
+            expected = "unsupported_layout: x" if name == "unsupported" else f"restore_failed: {type(error).__name__}"
+            assert row.prefix_reason == expected and row.runner.position == 0
+        else:
+            with pytest.raises(OSError if name == "failed-reset" else type(error)) as caught:
+                native.reserve_admission(state)
+            assert name == "failed-reset" or caught.value is error
+            assert row.runner is None and len(native._available) == free
         native.discard((901,))
     finally:
         driver.close()
 
 
-@pytest.mark.parametrize("error", [FAULT, NO_MEMORY], ids=["fault", "memory"])
-@pytest.mark.parametrize("stage", ["capture", "park"])
-def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(stage, error) -> None:
+@pytest.mark.parametrize("name", [*FAULTS, "memory"])
+@pytest.mark.parametrize("stage", ["capture", "park", "park-allocation"])
+def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(monkeypatch, stage, name) -> None:
+    error = {**FAULTS, "memory": shortage}[name]()
     arena = _HostArena()
     cache = Qwen4ExpPrefixCache(
         arena, limit_bytes=1 << 20, max_entries=1, host_limit_bytes=1 << 20, host_slab_bytes=4096)
@@ -1660,21 +1670,28 @@ def test_a_failed_save_costs_a_checkpoint_unless_the_device_failed(stage, error)
 
     copy = arena.memcpy
 
-    def fail(dst, src, nbytes, kind):
+    def fail(*_args, **_kwargs):
+        raise error
+
+    def fail_copy(dst, src, nbytes, kind):
         if stage == "capture" or dst >= _HOST_BASE:
             raise error
         copy(dst, src, nbytes, kind)
 
     try:
-        if stage == "park":  # The next capture moves this one to the host.
+        if stage != "capture":  # The next capture moves this one to the host.
             chain, _snapshot, _reason = capture(71)
             cache.release_chain(chain)
         held = cache.resident_bytes
-        arena.memcpy = fail
-        if error is FAULT:
-            with pytest.raises(HipError, match="719"):
+        if stage == "park-allocation":
+            monkeypatch.setattr(cache._host_arena, "allocate", fail)
+        else:
+            arena.memcpy = fail_copy
+        if name in FAULTS:
+            with pytest.raises(type(error)) as caught:
                 capture(72)
-            assert cache.resident_bytes == held and cache.entries == (stage == "park")
+            assert caught.value is error
+            assert cache.resident_bytes == held and cache.entries == (stage != "capture")
         else:
             chain, _snapshot, reason = capture(72)
             assert reason == ("device_alloc_failed" if stage == "capture" else None)

@@ -34,7 +34,7 @@ Every fix or stage lands alone, and the default path keeps working after each.
 | Turning the cache off in Muse Glimmer or NemoChonk could free blocks that a restore was reading | Configuration, clearing and shutdown take the generator's lock, as in Hy4. NemoChonk's resident steps take it too. Turning the cache off also empties the drafter's store |
 | A NemoChonk save that failed late kept its memory and pages, with no entry to evict | Each hold is on the entry as soon as it exists. A failure releases all of them |
 | When one release failed, `clear` lost the other entries, and `remove` stopped counting the entry | The store tries every entry. One that fails can no longer be matched, still counts in its bytes and is tried again by the next `clear`. The first error is raised |
-| Any `RuntimeError` counted as a lack of memory, also a device fault | `is_out_of_memory` in `core/hip.py` recognizes only a real shortage. Everything else is raised |
+| Any `RuntimeError` counted as a lack of memory, also a device fault | `is_out_of_memory` in `core/failure.py` recognizes only a real shortage. Everything else is raised |
 
 `test_unit_prefix_store.py`, `test_unit_nemochonk_prefix.py` and `test_unit_muse_glimmer_prefix_reuse.py` cover each case and fail on the old code. No ordinary server request is known to reach the first one, because the engine loop is the only driver.
 
@@ -132,8 +132,22 @@ Read from the code on 26 December 2026.
 | What happens when memory runs out? | Qwen's pool asks for pages. NemoChonk drops entries for pages. Hy4 drops everything when a session does not fit. Muse Glimmer and Qwen 4 are not asked | P3 |
 | The same prompt again | Qwen 4 and DMS answer from stored logits. The others compute the last tokens again | P3 |
 | Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
-| A failed restore | Every family raises a device fault. Qwen 4 did not until this inventory found it: it went on with a cold prompt, or without the checkpoint. After other errors it still does, and the others raise them | P3 |
+| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors Qwen 4 starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
+
+### What a failure may cost
+
+The first version of this inventory said that every family raises a device fault. That was wrong. Qwen GGUF's MTP adapter skipped the checkpoint after any error, on save, lookup and restore, and the sink of a streamed prompt had a second handler that did the same. Qwen 4 looked only at explicit causes, so it missed a fault that was raised while another error was handled, or that was in an exception group. It also ignored one while it made room on the host.
+
+The rules are now in `core/failure.py`. A scan of all handlers in the package that drop an error found no other one that saves, looks up or restores a stored prompt for a generator:
+
+| Failure | Result |
+| --- | --- |
+| A device fault anywhere: the error itself, its causes and contexts, the members of a group | Raised |
+| A lack of memory, with no fault behind it | The optional step is skipped |
+| Another error during a restore | A cold prompt, only after the reset has succeeded |
+
+Tests put each shape of fault into save, host parking, lookup and restore. Recording a graph ahead of time is optional too and still skips after any error. It touches no stored prompt, so it is not part of this campaign.
 
 ## A cached prompt can round differently
 

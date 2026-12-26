@@ -20,7 +20,7 @@ from hipengine.generation.registry import (
     register_text_generator,
 )
 from hipengine.generation.sampling import row_sampling_state, select_token
-from hipengine.core.hip import is_out_of_memory
+from hipengine.core.failure import is_out_of_memory
 from hipengine.kvcache.prefix_store import PrefixStore, prefix_cache_diagnostics, prefix_keys, save_copy
 from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader

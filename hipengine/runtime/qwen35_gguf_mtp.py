@@ -15,6 +15,7 @@ import numpy as np
 from hipengine.runtime.gguf_target_graph_alias import native_target_graph_alias
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind, HipRuntime
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -410,9 +411,12 @@ class _StreamingNextNPromptSink:
                         self.capture_boundary,
                         draft_hidden_ptr + (count - 1) * self.hidden_nbytes,
                     )
-                except Exception:
+                except Exception as error:
                     # A checkpoint is an optimization: a row must not fail
                     # because one could not be taken.
+                    if is_device_fault(error):
+                        self._failed = True
+                        raise
                     self._capture_failed = True
                 else:
                     self._captured = True
