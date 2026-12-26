@@ -162,6 +162,24 @@ def test_tekken_stream_keeps_only_complete_utf8_prefixes(tmp_path: Path):
     assert tokenizer.decode((*ids[:3], ids[0]), final=False) == "a�a"
 
 
+def test_tekken_stream_decoder_adds_up_to_the_full_decode(tmp_path: Path):
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    offset = tokenizer.num_special_tokens
+    rng = np.random.default_rng(5)
+    # Bytes that start, continue, break or cannot appear in UTF-8 sequences.
+    alphabet = [offset + b for b in (0x41, 0x80, 0xA0, 0xBF, 0xC3, 0xE2, 0xED, 0xF0, 0xF4, 0xFF)]
+    alphabet += [tokenizer.bos_id, tokenizer.eos_id]
+    for _ in range(300):
+        ids = [int(token) for token in rng.choice(alphabet, size=12)]
+        stream, text = tokenizer.stream_decoder(), ""
+        for count, token in enumerate(ids, 1):
+            text += stream.push(token)
+            assert text == tokenizer.decode(ids[:count], final=False)
+        assert text + stream.finish() == tokenizer.decode(ids)
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        stream.push(tokenizer.vocab_size)
+
+
 def test_tekken_tokenizer_roundtrip_and_chat(tmp_path: Path):
     path, params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
     tokenizer = TekkenTokenizer.from_model_path(path)

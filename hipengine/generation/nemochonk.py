@@ -69,7 +69,7 @@ from hipengine.runtime.nemochonk_device import (
     resolve_lowp_trunk_enabled,
 )
 from hipengine.runtime.nemochonk_ternary import NemochonkTernaryDeviceWeights
-from hipengine.tokenization.nemochonk import TekkenTokenizer
+from hipengine.tokenization.nemochonk import TekkenStreamDecoder, TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
 _SUFFIX_EXTEND_MIN_MATCH = 8
@@ -1994,7 +1994,7 @@ class _NemochonkResidentRow:
     generated_ids: list[int] = field(default_factory=list)
     generated_logprobs: list[TokenLogprob] = field(default_factory=list)
     next_token_logprob: TokenLogprob | None = None
-    decoded_text: str = ""
+    text_stream: TekkenStreamDecoder | None = None
     finish_details: FinishDetails | None = None
     sampler_mode: str = "greedy"
     lifetime: GenerationRequest | None = None
@@ -2361,7 +2361,7 @@ class NemochonkResidentModelRunner:
         row.position = 0
         row.next_token = None
         row.generated_ids = []
-        row.decoded_text = ""
+        row.text_stream = self.generator.tokenizer.stream_decoder()
         row.finish_details = None
         row.sampler_mode = "greedy"
         row.pending = deque()
@@ -3190,22 +3190,15 @@ class NemochonkResidentModelRunner:
                 row.generated_logprobs.append(token_logprob)
                 row.next_token_logprob = None
             finish = self._finish_details_for(row, token_id)
-            decode_ids = row.generated_ids
-            if (
+            ends_at_eos = (
                 finish is not None
                 and finish.reason == "stop"
                 and int(token_id) == int(self.generator.tokenizer.eos_id)
-            ):
-                decode_ids = row.generated_ids[:-1]
-            full_text = self.generator.tokenizer.decode(
-                decode_ids, skip_special=False, final=finish is not None
             )
-            if not full_text.startswith(row.decoded_text):
-                raise RuntimeError(
-                    "NemoChonk incremental decode diverged from full decode"
-                )
-            piece = full_text[len(row.decoded_text) :]
-            row.decoded_text = full_text
+            assert row.text_stream is not None
+            piece = "" if ends_at_eos else row.text_stream.push(token_id)
+            if finish is not None:
+                piece += row.text_stream.finish()
             if finish is not None:
                 row.finish_details = finish
             elif not row.speculative:
