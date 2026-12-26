@@ -48,7 +48,7 @@ class FakeSession:
     closed = 0
     fail_after = None
 
-    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None):
+    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None, make_room=None):
         self.kind = type(self).__name__
         self.needed, self.prompt_length = needed, prompt_length
         self.steps = 0
@@ -117,7 +117,7 @@ def test_sparse_device_capacity_tracks_supported_geometry():
                           kv_rank=512, rope=64, indexed=(True, False), sliding=(False, True), window=512)
     assert sparse_limit(cfg) == 65536
     cfg.context = 1 << 20
-    assert sparse_limit(cfg) == 131072
+    assert sparse_limit(cfg) == 1 << 20
     cfg.context = 8704
     assert sparse_limit(cfg) == 8704
     cfg.pool = 2

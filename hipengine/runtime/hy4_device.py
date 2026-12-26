@@ -81,13 +81,13 @@ _ROOT_CONSTANTS = ("output_hc_fn.weight", "output_hc_scale.weight", "output_hc_b
 
 
 def sparse_limit(cfg) -> int:
-    """Device capacity: a history of 8 parts, each sorted in shared memory."""
+    """Device capacity: the model's own length where the sparse history kernels fit its geometry."""
     if not any(cfg.indexed):
         return cfg.context
     if (cfg.index_top_k == 2048 and cfg.pool == 4 and cfg.index_key == 128 and cfg.index_heads == 16
             and cfg.kv_rank == 512 and cfg.rope == 64 and cfg.window <= 2048
             and all(a != b for a, b in zip(cfg.indexed, cfg.sliding, strict=True))):
-        return min(cfg.context, 131072)
+        return cfg.context
     return cfg.index_top_k
 
 
@@ -174,8 +174,11 @@ class Hy4DeviceSession:
     _pool_launch = staticmethod(hy4_indexer_pool)
 
     def __init__(self, cfg, weights, engram, capacity: int, *, prompt_length: int | None = None,
-                 rows: int = HY4_PREFILL_ROWS):
-        """Same argument order as ``Hy4Session``; `rows` is the largest prefill chunk."""
+                 rows: int = HY4_PREFILL_ROWS, make_room=None):
+        """Same argument order as ``Hy4Session``; `rows` is the largest prefill chunk.
+
+        ``make_room`` is called with the bytes this session is about to allocate.
+        """
         limit = sparse_limit(cfg)
         if not 0 < rows <= 65535:
             raise ValueError("Hy4 device session rows must be between 1 and 65535")
@@ -198,6 +201,7 @@ class Hy4DeviceSession:
         self._const = device_constants(weights, cfg)
         self._arena = 0
         self._upload_ptr = self._upload_used = 0
+        self._make_room = make_room
         try:
             self._allocate()
         except BaseException:
@@ -331,6 +335,8 @@ class Hy4DeviceSession:
         for count in self._key_rows:
             self._keys.append(total)
             total += _align(count * self._rank * 4)
+        if self._make_room is not None:
+            self._make_room(total)
         self._arena = runtime.malloc(total)
         self._buf = {name: self._arena + offset for name, offset, _ in plan}
         self._bytes = {name: size for name, _, size in plan}

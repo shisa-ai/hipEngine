@@ -435,7 +435,7 @@ def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
 # ---------------------------------------------------- strided attention
 
 @pytest.mark.parametrize('tokens,seq', [(1, 17), (7, 63), (33, 64), (127, 65), (128, 512), (129, 1023),
-                                        (17, 8192), (4096, 33)])
+                                        (17, 8192), (4096, 33), (1, 1 << 20)])
 def test_hy4_half_values(tokens, seq):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, value_scratch_bytes
@@ -745,7 +745,8 @@ def test_sparse_history_score_precision(count):
 
 
 @pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1), (16385, 1), (16390, 7),
-                                       (40001, 3), (131071, 1)])
+                                       (40001, 3), (131071, 1), (131072, 1), (131070, 7), (147457, 1), (262143, 3),
+                                       (600001, 2), ((1 << 20) - 1, 1), (1500001, 3)])
 def test_sparse_history_selection(pos, count):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.cpu_reference.hy4 import selected_positions
