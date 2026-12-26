@@ -387,7 +387,8 @@ class Hy4DeviceSession:
 
     def kv_rows(self):
         c, groups, width = self.cfg, self.capacity // self.cfg.pool, self.cfg.index_key * 4
-        return [*(KVRows(keys, self._rank * 4, held) for keys, held in zip(self._keys, self._key_rows, strict=True)),
+        return [*(KVRows(keys, self._rank * 4, held, window=c.window if sliding else 0)
+                  for keys, held, sliding in zip(self._keys, self._key_rows, c.sliding, strict=True)),
                 *(KVRows(self._buf["pools"] + n * groups * width, width, groups, c.pool)
                   for n in range(len(self._indexed)))]
 

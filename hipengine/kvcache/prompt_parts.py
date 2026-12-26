@@ -100,6 +100,7 @@ class KVRows(NamedTuple):
     row_bytes: int
     held: int
     tokens: int = 1
+    window: int = 0  # Logical attention span in tokens, independent of physical ring capacity.
 
 
 def block_bytes(layout: Sequence[KVRows], step: int) -> int:
@@ -157,6 +158,21 @@ class CopiedRows(StatePart):
         for step in range(done // self.step, len(kept)):
             for held, saved, size in self._copies(kept[step], step * self.step, end):
                 self.runtime.memcpy(held, saved, size, HipMemcpyKind.DEVICE_TO_DEVICE)
+
+
+class WindowRows(CopiedRows):
+    """Only the last step is visible. The ring may also hold slack for a whole incoming chunk."""
+
+    def __init__(self, runtime, layout, step):
+        super().__init__(runtime, layout, step)
+        self.kind = ('window', self.kind)
+
+    def restore(self, kept: Sequence[int], done: int, end: int) -> None:
+        # Masked slots still enter value products. Never multiply a zero weight by stale NaNs.
+        for array in self.layout:
+            self.runtime.memset(array.ptr, 0, array.held * array.row_bytes)
+        for held, saved, size in self._copies(kept[-1], end - self.step, end):
+            self.runtime.memcpy(held, saved, size, HipMemcpyKind.DEVICE_TO_DEVICE)
 
 
 class SharedPages(StatePart):
@@ -235,12 +251,16 @@ class SessionState:
 
     def __init__(self, session: Any):
         self.session, self.step, self.parts = session, int(getattr(session, "prefill_rows", 1)), ()
+        self.window = None
         kv = self._kv()
         if kv is not None:
             self.parts = (kv, *(session.other_state() if hasattr(session, "other_state") else ()))
         self.nbytes = sum(part.nbytes for part in self.parts)
         self.follows = any(part.follows for part in self.parts)
-        self.scope = repr((self.step, [part.kind for part in self.parts if not part.extra])).encode()
+        kinds = [part.kind for part in self.parts if not part.extra]
+        if self.window:
+            kinds.append(self.window.kind)
+        self.scope = repr((self.step, kinds)).encode()
 
     def _kv(self) -> StatePart | None:
         """The K/V cache in the form it has. None if it cannot be stored."""
@@ -248,18 +268,30 @@ class SessionState:
         if hasattr(self.session, "kv_pages"):
             return SharedPages(*self.session.kv_pages)
         layout = self.session.kv_rows() if hasattr(self.session, "kv_rows") else ()
-        return CopiedRows(self.session.runtime, layout, self.step) if block_bytes(layout, self.step) else None
+        if not block_bytes(layout, self.step):
+            return None
+        if not self.session.stays:
+            windows = [row for row in layout if 0 < row.window <= self.step]
+            if windows and len(windows) < len(layout):
+                self.window = WindowRows(self.session.runtime, windows, self.step)
+                layout = [row for row in layout if not 0 < row.window <= self.step]
+        return CopiedRows(self.session.runtime, layout, self.step)
 
     def reaches(self, end: int, cursor: int) -> bool:
-        return all(part.reaches(end, cursor) for part in self.parts)
+        return (not self.window or self.window.reaches(end, cursor)) and all(
+            part.reaches(end, cursor) for part in self.parts)
 
     def fits(self, stored: StoredState) -> bool:
         return all(part.kind in stored.kept for part in self.parts)
 
+    def resumable(self, stored: StoredState) -> bool:
+        return self.fits(stored) and (not self.window or self.window.kind in stored.kept)
+
     def bytes_of(self, tokens: int) -> int:
         """Memory to store a prompt of this length once."""
 
-        return self.nbytes * (-(-tokens // self.step) if self.follows else 1)
+        steps = -(-tokens // self.step) if self.follows else 1
+        return self.nbytes * steps + (self.window.nbytes * min(steps, 6) if self.window else 0)
 
     def common(self, ids: np.ndarray, tags: np.ndarray) -> int:
         """How much of a prompt the session itself still holds and can go on from, in full prefill steps."""
@@ -273,12 +305,17 @@ class SessionState:
         common -= common % self.step
         return common if common == len(held) or all(part.rewinds(len(held)) for part in self.parts) else 0
 
-    def save(self, end: int, cursor: int, discard: Callable[[StoredState, int], None]) -> StoredState | None:
+    def save(self, end: int, cursor: int, discard: Callable[[StoredState, int], None], *,
+             snapshot: bool = False, window_only: bool = False) -> StoredState | None:
         """The state at ``end`` of a session that stands at ``cursor``. ``discard`` gets one that is not complete."""
 
         stored = StoredState()
+        parts = () if window_only else self.parts
+        if snapshot:
+            parts = (*parts, self.window)
+        size = sum(part.nbytes for part in parts)
         try:
-            for part in self.parts:
+            for part in parts:
                 kept = part.save(stored, end, cursor)
                 if kept is None:
                     break
@@ -286,11 +323,21 @@ class SessionState:
             else:
                 return stored
         except BaseException:
-            discard(stored, self.nbytes)
+            discard(stored, size)
             raise
-        discard(stored, self.nbytes)
+        discard(stored, size)
         return None
+
+    def attach_window(self, stored: StoredState, end: int, cursor: int, discard) -> bool:
+        window = self.save(end, cursor, discard, snapshot=True, window_only=True)
+        if window is None:
+            return False
+        stored.own(window, StoredState.release)
+        stored.kept.update(window.kept)
+        return True
 
     def restore(self, steps: Sequence[StoredState], done: int, end: int) -> None:
         for part in self.parts:
             part.restore([stored.kept[part.kind] for stored in steps], done, end)
+        if self.window:
+            self.window.restore([steps[-1].kept[self.window.kind]], done, end)

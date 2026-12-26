@@ -1,0 +1,1 @@
+2026-12-26 | Hy4.1 Flash / gfx1151 host | Stored prompt | Keep sliding keys at selected restore points | CPU allocation replay: 17.67 → 5.44 GiB for 377 chunks, 193024 cached on follow-up | operator n/a, CPU cache checks pass | candidate, no latency claim | tests/test_unit_prefix_store.py::test_hy41_long_turn_under_the_previous_cache_budget

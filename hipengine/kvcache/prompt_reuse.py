@@ -200,7 +200,7 @@ class PromptReuse:
             self._size(state)
             for part in state.parts:
                 part.ask(self.give_way)
-            entry = self._store.find(ids, tags, scope=state.scope, usable=state.fits)
+            entry = self._store.find(ids, tags, scope=state.scope, usable=state.resumable)
             run._loan = self._store.borrow(entry)
             run._loan.__enter__()
         try:
@@ -270,7 +270,23 @@ class PromptReuse:
                 if old.children:
                     return None
                 self._store.remove(old)
-            return self._store.add(names[end], end, state.nbytes, lambda: state.save(end, cursor, self._store.discard),
+                old = None
+            # Keep early shared instructions and both possible ends of a turn. A replay
+            # through a previously unseen fork can now supply its missing window too.
+            size, snapshot = state.nbytes, False
+            if state.window:
+                step = state.step
+                snapshot = (end <= 4 * step or end >= (len(names) - 1) * step
+                            or (old is not None and not self._store.contains(names[end + step])))
+                if snapshot and old is not None:
+                    if not state.resumable(old.state):
+                        self._store.extend(old, state.window.nbytes,
+                                           lambda: state.attach_window(old.state, end, cursor, self._store.discard))
+                    return old
+                if snapshot:
+                    size += state.window.nbytes
+            return self._store.add(names[end], end, size,
+                                   lambda: state.save(end, cursor, self._store.discard, snapshot=snapshot),
                                    parent=parent, names=names)
 
     def give_way(self, frees: Callable[[StoredState], bool] | None = None) -> bool:

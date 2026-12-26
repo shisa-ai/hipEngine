@@ -112,6 +112,23 @@ class PrefixStore:
         self.misses += 1
         return None
 
+    def contains(self, key: bytes) -> bool:
+        return key in self._entries
+
+    def _room(self, nbytes: int, keep: StoredPrefix | None) -> bool:
+        while self.nbytes + nbytes > self.budget:
+            if nbytes > self.budget or not self.evict(keep):
+                return False
+        return True
+
+    def extend(self, entry: StoredPrefix, nbytes: int, attach: Callable[[], bool]) -> bool:
+        """Add a missing part without replacing a link that other entries still need."""
+        if self._entries.get(entry.key) is not entry or not self._room(nbytes, entry) or not attach():
+            return False
+        entry.nbytes += nbytes
+        self.nbytes += nbytes
+        return True
+
     def add(self, key: bytes, tokens: int, nbytes: int, save: Callable[[], Any], *,
             parent: StoredPrefix | None = None, names: dict[int, bytes] | None = None) -> StoredPrefix | None:
         """Store what ``save()`` returns, or find it already stored.
@@ -126,9 +143,8 @@ class PrefixStore:
         if entry is None:
             if parent is not None and self._entries.get(parent.key) is not parent:
                 return None
-            while self.nbytes + nbytes > self.budget:
-                if nbytes > self.budget or not self.evict(parent):
-                    return None
+            if not self._room(nbytes, parent):
+                return None
             state = save()
             if state is None:
                 return None
