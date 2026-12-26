@@ -56,7 +56,7 @@ from hipengine.kernels.hip_gfx1151.attention.hy4_fused import (
 from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import (
     BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch,
 )
-from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
+from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage, int4_g128_weighted_sum
 
 _ALIGN = 256
 # One request-local pinned buffer. Large Engram uploads can span multiple fills.
@@ -1060,7 +1060,10 @@ class Hy4DeviceSession:
             self._stage(plan[key], self._buf[name])
 
     def _experts_g128(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
-        """``_experts_grouped`` for INT4 group-128 weights: no sums, one activation part."""
+        """``_experts_grouped`` for INT4 group-128 weights: no sums, one activation part.
+
+        "summed" says that the weighted sum is done too.
+        """
         w, buf = self.w, self._buf
         plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
         if plan is None or k % 256 or n % 256:
@@ -1072,10 +1075,20 @@ class Hy4DeviceSession:
         te, units, tc = buf["exp_te"], buf["exp_units"], buf["exp_tc"]
         opts = dict(runtime=self.runtime, library=self._library(INT4_G128.name))
         int4_g128_stage(buf["z"], buf["exp_rs"], buf["exp_rm"], parts, scale, rows, k, **opts)
-        w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, units, tc, act, rows, n, k, count,
-                        self.cfg.clamps[layer], **opts)
-        int4_g128_stage(act, None, buf["exp_rm"], parts, scale, rows, n, **opts)
-        w._g128_gemm(parts, scale, down_ptr, te, units, tc, buf["exp_rr"], buf["down"], rows, n, n, count, **opts)
+        limit = self.cfg.clamps[layer]
+        packed = getattr(w, '_fused_attention', None) is not None and 0 < limit < 1e4
+        out_scale = act + rows * n * 2 if packed else 0
+        w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, units, tc, act, rows, n, k, count, limit,
+                        packed_scale=out_scale, **opts)
+        if packed:
+            parts, scale = act, out_scale
+        else:
+            int4_g128_stage(act, None, buf["exp_rm"], parts, scale, rows, n, **opts)
+        w._g128_gemm(parts, scale, down_ptr, te, units, tc, buf["exp_rr"], buf["down"], rows, n, n, count,
+                     half=packed, **opts)
+        if packed:
+            int4_g128_weighted_sum(buf["down"], buf["route_w"], buf["sum"], len(ids), ids.shape[1], n, **opts)
+            return "summed"
         return True
 
     def _packed_input(self, i, count):
@@ -1177,8 +1190,9 @@ class Hy4DeviceSession:
                 down_opts = {'library': self._library(down_q), **down_opts}
                 down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
                             runtime=runtime, **down_opts)
-            w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
-                          library=w._routed_sum_library)
+            if grouped != "summed":
+                w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
+                              library=w._routed_sum_library)
             self._dense(p + "ffn_routed_up.weight", buf["sum"], buf["routed"], count)
             if not shared_input:
                 self._dense_group((p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"), buf["y"],
