@@ -64,25 +64,17 @@ def _rows(attention: Any, index: Any) -> list[KVRows]:
 
 
 class FlashNextStops(Stops):
-    """A long prompt is read in wide calls of a fixed grid, and goes on only from there. A shorter one is read in one
-    call, which may stop early where enough of it is left."""
+    """A prompt can go on, and a call can stop early, where enough of the prompt is left for a wide step."""
 
     least = PAGE_TOKENS
 
-    def __init__(self, runner: Any, prompt_tokens: int):
+    def __init__(self, runner: Any):
         self.call = max(1, int(runner.prefill_chunk_size))
-        grid = getattr(runner, "prefill_chunk_grid", None)
-        self.grid = grid(prompt_tokens) if callable(grid) else None
 
     def resumes(self, at: int, prompt_tokens: int, whole: bool) -> bool:
-        if self.grid is None:
-            return whole or prompt_tokens - at >= WIDE_ROWS
-        stride, last = self.grid
-        return at == last or at < last and at % stride == 0
+        return whole or prompt_tokens - at >= WIDE_ROWS
 
     def split(self, start: int, limit: int, end: int) -> int:
-        if self.grid is not None:
-            return start
         limit = min(limit, end - WIDE_ROWS)
         return max(start, limit - (limit - start) % SPLIT_CYCLE)
 
@@ -96,7 +88,7 @@ class FlashNextPrompt:
     def __init__(self, runner: Any, prompt_tokens: int, row: Any = None):
         self.runner, self.row, self.prompt_tokens = runner, row, prompt_tokens
         self.draft = None if row is None else row.draft
-        self.runtime, self.stops = runner.runtime, FlashNextStops(runner, prompt_tokens)
+        self.runtime, self.stops = runner.runtime, FlashNextStops(runner)
         self.prefill_rows = min(PAGE_TOKENS, self.stops.call)
         self._ngrams: Any = {}
         self._begun = False

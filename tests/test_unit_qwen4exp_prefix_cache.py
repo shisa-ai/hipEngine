@@ -407,7 +407,7 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     second = [*first, *_tokens(300, seed=7)]
     _read(reuse, runner, first)
     plain = reuse.nbytes
-    # A drafting request reads the end of its prompt itself, and the grid has no earlier place to go on here.
+    # A drafting request reads the end of its prompt itself, and there is no earlier place to go on here.
     # What is stored of the ordinary prompt stays and gets the draft's rows.
     assert _read(reuse, runner, first, draft=draft).start == 0
     rows = 700 * (2 * ROW + INDEX) + 700 // RATIO * INDEX
@@ -573,27 +573,23 @@ def test_an_unusual_layout_is_not_stored():
     assert run.missed == "unsupported_layout" and not len(reuse)
 
 
-def _wide(prompt_tokens, *, grid=None, chunk=2048):
-    return FlashNextStops(SimpleNamespace(prefill_chunk_size=chunk, prefill_chunk_grid=lambda length: grid), prompt_tokens)
+STOPS = FlashNextStops(SimpleNamespace(prefill_chunk_size=2048))
 
 
-def test_a_long_prompt_goes_on_only_where_a_cold_one_stops():
-    stops = _wide(6300, grid=(2048, 5632))
-    assert [at for at in (256, 2048, 4096, 5120, 5632, 6144) if stops.resumes(at, 6300, True)] == [2048, 4096, 5632]
-    assert stops.split(4096, 5000, 6144) == 4096
+def test_a_long_prompt_follows_the_same_rule_as_a_short_one():
+    assert [at for at in (256, 2048, 5120, 5788, 5789) if STOPS.resumes(at, 6300, False)] == [256, 2048, 5120, 5788]
+    assert STOPS.resumes(6299, 6300, True) and STOPS.split(4096, 5000, 6144) == 4996
 
 
 @pytest.mark.parametrize("length, split", [(1027, 0), (1028, 516), (1080, 564), (1537, 768)])
 def test_a_call_that_stops_where_two_prompts_part_leaves_a_wide_rest(length, split):
-    stops = _wide(length)
-    at = stops.split(0, 769, length)
+    at = STOPS.split(0, 769, length)
     assert at == {1027: 504}.get(length, split)
     assert length - at >= 512 and at % 12 == 0
 
 
 def test_a_narrow_rest_goes_on_only_from_the_end_of_a_prompt():
-    stops = _wide(1500)
-    assert stops.resumes(988, 1500, False) and not stops.resumes(989, 1500, False) and stops.resumes(1400, 1500, True)
+    assert STOPS.resumes(988, 1500, False) and not STOPS.resumes(989, 1500, False) and STOPS.resumes(1400, 1500, True)
 
 
 @pytest.mark.parametrize("name", [*FAULTS, "memory", "layout", "failed-reset"])

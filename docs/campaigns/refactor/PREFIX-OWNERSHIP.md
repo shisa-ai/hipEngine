@@ -643,7 +643,22 @@ The 120 prompts were fixed before the run and evaluated once, at the end. Their 
 | Production against strict, whole | 0.062 | 1.84 |
 | Production against strict, two parts | 0.070 | 2.94 |
 
-So the model does not depend on the steps, and the production kernels do. NemoChonk's are at 0.002. Both ways of reading are about equally far from strict, so the cache does not make it worse. This was so before this campaign. The divergence from strict is a diagnostic and no gate; the loss on known text against strict is, and was not measured here.
+So the model does not depend on the steps, and the production kernels do. NemoChonk's are at 0.002. Both ways of reading are about equally far from strict, so the cache does not make it worse. This was so before this campaign. The divergence from strict is a diagnostic and no gate. The gate is the loss on known text, and Qwen 4 passes it: `scripts/quality_gate.py` on `zbook` at `bb98157ac` gives -0.0013 nats per token for production less strict over 3,358 tokens (95% interval -0.0068 to +0.0039, limit +0.005). The worst category is +0.0015, all 16 retrieval answers are right in both, and three runs are the same.
+
+**A long prompt goes on wherever a short one does.** Qwen 4 reads a cold prompt of more than 4,096 tokens in steps of a fixed grid, and it went on only from positions of that grid. So a conversation that grew past 4,096 tokens read up to 4,096 tokens again at each turn. The rule kept the steps of a cold run (`05744eb36`); no loss of quality was behind it. Without it, on 80 prompts of 4,200 to 8,000 tokens from ten texts (documents, Python code, retrieval prompts in English and Japanese), with 32 real next tokens each, `zbook` (gfx1151), production:
+
+| | Loss after going on, less loss of the cold run, nats per token |
+| --- | --- |
+| All 80 | -0.0058, 95% interval -0.0115 to -0.0006 |
+| The best and the worst text, 8 prompts each | -0.0185 and +0.0071 |
+
+The limit is +0.005, and +0.02 for one category. The old rule would have gone on in none of the 80. What users get, through the server with drafts, one run each:
+
+| | Before | Now |
+| --- | --- | --- |
+| A conversation of six turns with thinking | 19.7 s | 12.9 s |
+| Its turns past 4,100 tokens, each | 5.2 to 5.7 s | 2.1 s |
+| Six chats behind a system prompt of about 4,040 tokens | 28.0 s | 22.8 s |
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 
