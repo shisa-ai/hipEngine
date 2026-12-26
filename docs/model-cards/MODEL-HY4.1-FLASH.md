@@ -115,8 +115,10 @@ other engine has scored this checkpoint.
   262,144. A request that does not fit fails with an out-of-memory error. Without
   `--max-context-tokens` the server picks a
   [length that fits](../API.md#context-length).
-- **Longest real prompt tested:** 14,885 tokens on this checkpoint, and
-  20,034 on the older GGUF through the same attention code.
+- **Longest real prompt tested:** 193,297 tokens through the server on
+  2026-12-26, with a 262,144-token window. The first token came after 256 s
+  (756 tok/s). A follow-up reused 193,024 tokens and took 1.5 s. Both answers
+  recalled a code word from the prompt.
 - **Requests:** one at a time. Others wait.
 - **Images:** no continuation handles. Video input raises
   `NotImplementedError`.
