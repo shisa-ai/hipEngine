@@ -35,16 +35,21 @@ __device__ __forceinline__ float swiglu(float g, float u, float limit) {
 
 // ---------------------------------------------------------------- prefill
 
-// One wave per (compact row, 256 values). A power-of-two scale puts |v| < 512.
-__global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ map, const int *__restrict__ mask,
-                           _Float16 *__restrict__ parts, float *__restrict__ scale, int rows, int ns) {
+// Staged activations are [step][row][32], or [row][step][32] if experts pick their rows from them: then one row fills
+// whole cache lines. Those rows are a line further apart than they are long, or rows read together would meet in a
+// quarter of the memory channels.
+__device__ __forceinline__ int picked_pitch(int ns) { return (8 * ns + 2) * 32; }
+
+// One wave per (row, 256 values). A power-of-two scale puts |v| < 512.
+__global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ mask, _Float16 *__restrict__ parts,
+                           float *__restrict__ scale, int rows, int ns, bool by_row) {
   const int lane = threadIdx.x & 31, slot = (lane >> 1) | ((lane & 1) << 4);
   const int64_t ix = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (ix >= (int64_t)rows * ns) return;
   const int row = ix / ns, sb = ix % ns;
   float v[8] = {}, peak = 0.f;
-  if (mask[row]) {
-    const float *in = x + ((int64_t)(map ? map[row] : row) * ns + sb) * kSuper + lane;
+  if (!mask || mask[row]) {
+    const float *in = x + ((int64_t)row * ns + sb) * kSuper + lane;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       v[j] = in[j * 32];
@@ -58,7 +63,8 @@ __global__ void stage_g128(const float *__restrict__ x, const int *__restrict__ 
   if (!lane) scale[(int64_t)sb * rows + row] = __uint_as_float((uint32_t)(127 + exponent - 4) << 23);
 #pragma unroll
   for (int j = 0; j < 8; ++j)
-    parts[(((int64_t)sb * 8 + j) * rows + row) * 32 + slot] = (_Float16)(v[j] * inv);
+    parts[(by_row ? (int64_t)row * picked_pitch(ns) + (sb * 8 + j) * 32 : (((int64_t)sb * 8 + j) * rows + row) * 32) + slot] =
+        (_Float16)(v[j] * inv);
 }
 
 
@@ -76,17 +82,44 @@ __device__ __forceinline__ h16 widen(uint4 w) {
 
 __device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
 
+// Picks compact rows from rows staged by_row: [row][step][32] into [step][row][32].
+__global__ void gather_g128(const _Float16 *__restrict__ parts, const float *__restrict__ scale, const int *__restrict__ source,
+                            _Float16 *__restrict__ out, float *__restrict__ out_scale, int sources, int rows, int ns) {
+  using h8 = _Float16 __attribute__((ext_vector_type(8)));
+  const int lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, sb = blockIdx.y;
+  if (row >= rows) return;
+  const int from = source[row], step = lane >> 2, quarter = lane & 3;
+  reinterpret_cast<h8 *>(out)[(((int64_t)sb * 8 + step) * rows + row) * 4 + quarter] =
+      reinterpret_cast<const h8 *>(parts + (int64_t)from * picked_pitch(ns) + sb * 256)[lane];
+  if (!lane) out_scale[(int64_t)sb * rows + row] = scale[(int64_t)sb * sources + from];
+}
+
+// Where a lane finds its row of each group of eight. Both forms leave the compiler one 32-bit offset that differs
+// between lanes, which a load adds for free. A full address for each row takes half as long again.
+struct Tile {
+  int rows, first;
+  __device__ __forceinline__ int row(int g) const { return first + 8 * g; }
+  __device__ __forceinline__ int64_t at(int sb, int j, int g) const { return (((int64_t)sb * 8 + j) * rows + first + 8 * g) * 32; }
+};
+template <int Groups>
+struct Picked {
+  int rows, source[Groups];
+  uint32_t offset[Groups];
+  __device__ __forceinline__ int row(int g) const { return source[g]; }
+  __device__ __forceinline__ int64_t at(int sb, int j, int g) const { return (int64_t)(sb * 256 + j * 32) + offset[g]; }
+};
+
 // B matrices project one input through B weight tensors over the same 32 columns
-// and up to four groups of eight compact rows.
-template <int B, int Groups>
+// and up to four groups of eight rows.
+template <int B, int Groups, typename Rows>
 __device__ __forceinline__ void accumulate(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
                                            const uint8_t *const (&codes)[B], const uint16_t *const (&ws)[B],
-                                           f8 (&acc)[B][Groups], int rows, int ra, int ns) {
+                                           f8 (&acc)[B][Groups], const Rows &from, int ns) {
   for (int sb = 0; sb < ns; ++sb) {
     float ad[Groups][8];
 #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-      const float a = scale[(int64_t)sb * rows + ra + 8 * g];
+      const float a = scale[(int64_t)sb * from.rows + from.row(g)];
 #pragma unroll
       for (int s = 0; s < 8; ++s) ad[g][s] = __shfl(a, 2 * s, 32);
     }
@@ -116,7 +149,7 @@ __device__ __forceinline__ void accumulate(const _Float16 *__restrict__ parts, c
       }
 #pragma unroll
       for (int g = 0; g < Groups; ++g) {
-        const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 32);
+        const h16 *a = reinterpret_cast<const h16 *>(parts + from.at(sb, j, g));
 #pragma unroll
         for (int b = 0; b < B; ++b) sum[b][g] = dot(a[1], odd[b], dot(a[0], even[b], sum[b][g]));
       }
@@ -153,7 +186,7 @@ __device__ __forceinline__ void project(const _Float16 *parts, const float *scal
   const uint8_t *const codes[1] = {expert + (int64_t)c * (k / 2)};
   const uint16_t *const ws[1] = {reinterpret_cast<const uint16_t *>(expert + (int64_t)n * (k / 2)) + c * (k / 128)};
   f8 acc[1][Groups] = {};
-  accumulate<1, Groups>(parts, scale, codes, ws, acc, rows, r0 + ((lane & 15) >> 1), k / kSuper);
+  accumulate<1, Groups>(parts, scale, codes, ws, acc, Tile{rows, r0 + ((lane & 15) >> 1)}, k / kSuper);
   if (col >= n) return;
   const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
 #pragma unroll
@@ -184,10 +217,10 @@ __global__ __launch_bounds__(32) void expert_g128(const _Float16 *__restrict__ p
   }
 }
 
-template <int Groups>
+template <int Groups, bool Pick>
 __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float *scale, const uint8_t *gate,
-                                             const uint8_t *up, const int *te, const int *tc, float *out, int rows, int n,
-                                             int k, float limit, float *packed_scale, float pack, Unit unit) {
+                                             const uint8_t *up, const int *te, const int *tc, const int *source,
+                                             int sources, float *out, int rows, int n, int k, float limit, float *packed_scale, float pack, Unit unit) {
   const int lane = threadIdx.x, col = unit.col, tile = unit.tile, r0 = tile * 16;
   const int64_t base = te[tile] * expert_size(n, k), c = col < n ? col : 0;
   const int64_t code = base + c * (k / 2), sc = base + (int64_t)n * (k / 2) + c * (k / 128) * 2;
@@ -195,7 +228,18 @@ __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float 
   const uint16_t *const ws[2] = {reinterpret_cast<const uint16_t *>(gate + sc),
                                  reinterpret_cast<const uint16_t *>(up + sc)};
   f8 acc[2][Groups] = {};
-  accumulate<2, Groups>(parts, scale, codes, ws, acc, rows, r0 + ((lane & 15) >> 1), k / kSuper);
+  const Tile own{rows, r0 + ((lane & 15) >> 1)};
+  if constexpr (Pick) {
+    Picked<Groups> from{sources};
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+      from.source[g] = source[own.row(g)];
+      from.offset[g] = (uint32_t)from.source[g] * picked_pitch(k / kSuper);
+    }
+    accumulate<2, Groups>(parts, scale, codes, ws, acc, from, k / kSuper);
+  } else {
+    accumulate<2, Groups>(parts, scale, codes, ws, acc, own, k / kSuper);
+  }
   if (col >= n) return;
   const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
 #pragma unroll
@@ -215,17 +259,19 @@ __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float 
       }
 }
 
+template <bool Pick>
 __global__ __launch_bounds__(32) void expert_gate_up_g128(
     const _Float16 *__restrict__ parts, const float *__restrict__ scale, const uint8_t *__restrict__ gate,
     const uint8_t *__restrict__ up, const int *__restrict__ te, const int4 *__restrict__ units, const int *__restrict__ tc,
-    float *__restrict__ out, int rows, int n, int k, float limit, float *__restrict__ packed_scale, float pack) {
+    const int *__restrict__ source, int sources, float *__restrict__ out, int rows, int n, int k, float limit,
+    float *__restrict__ packed_scale, float pack) {
   const int columns = 1 + (n - 1) / 32;
   const Unit unit = unit_of(units, tc, columns);
   switch (unit.groups) {
-    case 1: return gate_up_tile<1>(parts, scale, gate, up, te, tc, out, rows, n, k, limit, packed_scale, pack, unit);
-    case 2: return gate_up_tile<2>(parts, scale, gate, up, te, tc, out, rows, n, k, limit, packed_scale, pack, unit);
-    case 3: return gate_up_tile<3>(parts, scale, gate, up, te, tc, out, rows, n, k, limit, packed_scale, pack, unit);
-    case 4: return gate_up_tile<4>(parts, scale, gate, up, te, tc, out, rows, n, k, limit, packed_scale, pack, unit);
+    case 1: return gate_up_tile<1, Pick>(parts, scale, gate, up, te, tc, source, sources, out, rows, n, k, limit, packed_scale, pack, unit);
+    case 2: return gate_up_tile<2, Pick>(parts, scale, gate, up, te, tc, source, sources, out, rows, n, k, limit, packed_scale, pack, unit);
+    case 3: return gate_up_tile<3, Pick>(parts, scale, gate, up, te, tc, source, sources, out, rows, n, k, limit, packed_scale, pack, unit);
+    case 4: return gate_up_tile<4, Pick>(parts, scale, gate, up, te, tc, source, sources, out, rows, n, k, limit, packed_scale, pack, unit);
   }
 }
 
@@ -461,13 +507,22 @@ extern "C" int hipengine_int4_g128_selected_shared(const float *x, const int64_t
   return (int)hipGetLastError();
 }
 
-extern "C" int hipengine_int4_g128_stage(const float *x, const int *map, const int *mask, _Float16 *parts, float *scale,
-                                         int rows, int k, hipStream_t stream) {
-  if (!x || !mask || !parts || !scale || rows <= 0 || k <= 0 || k % kSuper) return hipErrorInvalidValue;
+extern "C" int hipengine_int4_g128_stage(const float *x, const int *mask, _Float16 *parts, float *scale, int rows, int k,
+                                         int by_row, hipStream_t stream) {
+  if (!x || !parts || !scale || rows <= 0 || k <= 0 || k % kSuper) return hipErrorInvalidValue;
   const int64_t blocks = ((int64_t)rows * (k / kSuper) + 3) / 4;
   if (blocks > 0x7fffffff) return hipErrorInvalidValue;
-  hipLaunchKernelGGL(stage_g128, dim3((unsigned)blocks), dim3(128), 0, stream, x, map, mask, parts, scale, rows,
-                     k / kSuper);
+  hipLaunchKernelGGL(stage_g128, dim3((unsigned)blocks), dim3(128), 0, stream, x, mask, parts, scale, rows,
+                     k / kSuper, by_row != 0);
+  return (int)hipGetLastError();
+}
+
+extern "C" int hipengine_int4_g128_gather(const _Float16 *parts, const float *scale, const int *source, _Float16 *out,
+                                          float *out_scale, int sources, int rows, int k, hipStream_t stream) {
+  if (!parts || !scale || !source || !out || !out_scale || sources <= 0 || rows <= 0 || k <= 0 || k % kSuper)
+    return hipErrorInvalidValue;
+  hipLaunchKernelGGL(gather_g128, dim3((rows + 7) / 8, k / kSuper), dim3(256), 0, stream, parts, scale, source, out,
+                     out_scale, sources, rows, k / kSuper);
   return (int)hipGetLastError();
 }
 
@@ -503,16 +558,22 @@ extern "C" int hipengine_int4_g128_gemm(const _Float16 *parts, const float *scal
 }
 
 extern "C" int hipengine_int4_g128_gate_up(const _Float16 *parts, const float *scale, const uint8_t *gate,
-                                           const uint8_t *up, const int *te, const int4 *units, const int *tc, float *out,
-                                           int rows, int n, int k, int count, float limit, float *packed_scale, hipStream_t stream) {
-  if (!parts || !scale || !gate || !up || !te || !units || !tc || !out || n <= 0 || k <= 0 || k % kSuper || count <= 0 || rows <= 0 ||
+                                           const uint8_t *up, const int *te, const int4 *units, const int *tc,
+                                           const int *source, float *out, int sources, int rows, int n, int k, int count,
+                                           float limit, float *packed_scale, hipStream_t stream) {
+  if (!parts || !scale || !gate || !up || !te || !units || !tc || !out || (source && sources <= 0) || n <= 0 || k <= 0 || k % kSuper || count <= 0 || rows <= 0 ||
       rows % 16)
     return hipErrorInvalidValue;
   // Clamped outputs stay below limit * limit. That is packed to less than 512.
   if (packed_scale && (!(limit > 0.f && limit < 1e4f) || n % kSuper)) return hipErrorInvalidValue;
   const float pack = packed_scale ? exp2f(8.f - ceilf(2.f * log2f(limit))) : 1.f;
-  hipLaunchKernelGGL(expert_gate_up_g128, dim3((1 + (n - 1) / 32) * count), dim3(32), 0, stream, parts, scale, gate, up, te,
-                     units, tc, out, rows, n, k, limit, packed_scale, pack);
+  const dim3 grid((1 + (n - 1) / 32) * count);
+  if (source)
+    hipLaunchKernelGGL(expert_gate_up_g128<true>, grid, dim3(32), 0, stream, parts, scale, gate, up, te, units, tc, source,
+                       sources, out, rows, n, k, limit, packed_scale, pack);
+  else
+    hipLaunchKernelGGL(expert_gate_up_g128<false>, grid, dim3(32), 0, stream, parts, scale, gate, up, te, units, tc, source,
+                       sources, out, rows, n, k, limit, packed_scale, pack);
   return (int)hipGetLastError();
 }
 

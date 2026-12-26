@@ -58,7 +58,9 @@ from hipengine.kernels.hip_gfx1151.attention.hy4_fused import (
 from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import (
     BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch,
 )
-from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_route_tiles, int4_g128_stage, int4_g128_weighted_sum
+from hipengine.kernels.hip_gfx1151.int4_g128_expert import (
+    int4_g128_gather, int4_g128_route_tiles, int4_g128_stage, int4_g128_weighted_sum,
+)
 
 _ALIGN = 256
 # One request-local pinned buffer. Large Engram uploads can span multiple fills.
@@ -70,6 +72,9 @@ _UPLOAD_BYTES = 4 << 20
 _GROUPED_MIN_ROWS = 32
 # Up to so many rows, reading a shared expert once for each route costs less than planning on the host.
 _DIRECT_ROWS = 3
+# INT4 group-128 experts pick the input rows of so many tokens from one copy. Measured with random routes, that saves
+# 9% of the experts' time at 512 tokens and 2 to 5% at 1,024, and costs 1% at 2,048 and 4% at 4,096.
+_PICK_ROWS = 1024
 # Rows from which the FP16 products, with tiles of 64 and 128 rows, take over.
 # A prompt whose last tokens join the chunk before them uses these products for any number of rows.
 _FP16_MIN_ROWS = 32
@@ -334,8 +339,9 @@ class Hy4DeviceSession:
             rmax = self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
             width = max(c.latent, c.expert_ff)
             self._grouped_experts[INT4_G128.name] = self._experts_g128
-            float_bytes.update(act_c=rmax * c.expert_ff, exp_da=rmax * (width // 256))
-            other_bytes.update(exp_planes=2 * rmax * width, exp_te=self._expert_tiles_max * 4, exp_units=self._expert_tiles_max * 16,
+            # Compact rows, then the tokens they are picked from.
+            float_bytes.update(act_c=rmax * c.expert_ff, exp_da=(rmax + chunk) * (width // 256))
+            other_bytes.update(exp_planes=2 * (rmax * width + chunk * (width + 64)), exp_te=self._expert_tiles_max * 4, exp_units=self._expert_tiles_max * 16,
                                exp_tr=self._expert_tiles_max * 4, exp_tc=self._expert_tiles_max * 4,
                                exp_rr=rmax * 4, exp_rs=rmax * 4, exp_rm=rmax * 4)
         self._dense_plan_ready = False
@@ -1203,16 +1209,21 @@ class Hy4DeviceSession:
             int4_g128_route_tiles(buf["ids"], buf["exp_te"], tokens * top_k, **opts)
         parts, scale, act = buf["exp_planes"], buf["exp_da"], buf["act_c"]
         te, units, tc = buf["exp_te"], buf["exp_units"], buf["exp_tc"]
-        int4_g128_stage(buf["z"], buf["exp_rs"], buf["exp_rm"], parts, scale, rows, k, **opts)
-        limit = self.cfg.clamps[layer]
+        # The input of a token is staged once. Few tokens are picked by the products themselves; many are faster copied
+        # into the tiles of their experts first.
+        pick, limit = tokens <= _PICK_ROWS, self.cfg.clamps[layer]
         packed = getattr(w, '_fused_attention', None) is not None and 0 < limit < 1e4
+        source, source_scale = (parts, scale) if pick else (parts + rows * k * 2, scale + rows * (k // 256) * 4)
+        int4_g128_stage(buf["z"], 0, source, source_scale, tokens, k, by_row=True, **opts)
+        if not pick:
+            int4_g128_gather(source, source_scale, buf["exp_rs"], parts, scale, tokens, rows, k, **opts)
         out_scale = act + rows * n * 2 if packed else 0
         w._g128_gate_up(parts, scale, gate_ptr, up_ptr, te, units, tc, act, rows, n, k, count, limit,
-                        packed_scale=out_scale, **opts)
+                        row_src=buf["exp_rs"] if pick else 0, tokens=tokens, packed_scale=out_scale, **opts)
         if packed:
             parts, scale = act, out_scale
         else:
-            int4_g128_stage(act, None, buf["exp_rm"], parts, scale, rows, n, **opts)
+            int4_g128_stage(act, buf["exp_rm"], parts, scale, rows, n, **opts)
         w._g128_gemm(parts, scale, down_ptr, te, units, tc, buf["exp_rr"], buf["down"], rows, n, n, count,
                      half=packed, **opts)
         if packed:
