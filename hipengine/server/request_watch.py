@@ -7,7 +7,8 @@ that show it.
 
 Something finishes when a wait for the GPU ends, or a request begins or ends. Every step of a
 model waits for the GPU at least once, so a slow answer is not a stuck one. Without a HIP GPU
-the engine's own steps count instead.
+the engine's own steps count instead. A client that gives up does not end what was reported:
+as long as the engine is blocked in the same place, it stays stuck.
 """
 from __future__ import annotations
 
@@ -86,24 +87,29 @@ class RequestWatch:
         return end
 
     def _watch(self) -> None:
-        seen, since, next_report = None, time.monotonic(), self._limit_s
+        seen, since, next_report = (None, None), time.monotonic(), self._limit_s
         while True:
             self._idle.wait(self._limit_s / 6)
             now, steps = time.monotonic(), self._steps()
+            stays = next_report > self._limit_s and steps == seen[1] and self._blocked_s() >= self._limit_s / 2
             with self._lock:
-                if not self._running:
+                if not self._running and not stays:
                     self._thread = None
                     break
                 state = self._changes, steps
-            if state != seen:
+            if state != seen and not stays:
                 self._over(now - since, next_report)
                 seen, since, next_report = state, now, self._limit_s
-            elif now - since >= next_report:
+                continue
+            seen = state
+            if now - since >= next_report:
                 next_report *= 2
                 try:
                     _LOG.warning("%s", self.report(now - since))
                 except Exception:  # A report must never cost the server anything.
                     _LOG.exception("could not report a stuck request")
+            if self._idle.is_set():
+                time.sleep(self._limit_s / 6)
         self._over(time.monotonic() - since, next_report)
 
     def _driver(self) -> Any:
@@ -111,6 +117,13 @@ class RequestWatch:
 
         activity = getattr(getattr(self._llm(), "_text_generator", None), "driver_activity", None)
         return None if activity is None else activity()
+
+    def _blocked_s(self) -> float:
+        """How long the longest wait for the GPU, or the engine's current step, has taken."""
+
+        guard, activity = self._guard(), self._driver()
+        return max((0.0 if activity is None else activity.busy_s,
+                    *(wait.seconds for wait in (() if guard is None else guard.waiting()))))
 
     def _steps(self) -> int | None:
         guard = self._guard()

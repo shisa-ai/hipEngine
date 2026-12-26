@@ -93,6 +93,25 @@ def test_a_gpu_that_does_not_finish_is_named(stuck, caplog, remap, tried):
     end()
 
 
+@pytest.mark.parametrize("on_gpu", [True, False])
+def test_a_client_that_gives_up_does_not_end_the_hang(stuck, caplog, on_gpu):
+    """The log said that it was over, and the engine stayed in the same wait."""
+    guard = StallGuard(limit_s=0.05, remap=lambda: 1) if on_gpu else None
+    driver = Driver(guard)
+    service, watch, end = stuck(driver, guard)
+    caller = threading.Thread(target=lambda: service._control("step"), daemon=True)
+    caller.start()
+    _report(caplog)
+    end()
+    _until(lambda: "with 0 request(s) running" in caplog.text)
+    watch.begin()()  # Another one comes and gives up too.
+    time.sleep(LIMIT)
+    assert "is over" not in caplog.text and watch._thread is not None
+    driver.go.set()
+    caller.join(5)
+    _until(lambda: "REQUEST_STUCK is over" in caplog.text and watch._thread is None)
+
+
 def test_an_engine_that_is_busy_without_the_gpu_is_named(stuck, caplog):
     guard = StallGuard(remap=lambda: 1)
     driver = Driver()
@@ -146,8 +165,8 @@ def test_a_slow_request_that_gets_on_is_not_reported(caplog, on_gpu):
     steps = iter(range(10**9))
     llm = SimpleNamespace(_text_generator=SimpleNamespace(
         driver_activity=lambda: DriverActivity(1, True, 0.0, next(steps), 1, 0)))
-    end = RequestWatch(lambda: llm, limit_s=LIMIT, guard=lambda: guard).begin()
-    for _ in range(40):
+    end = RequestWatch(lambda: llm, limit_s=0.6, guard=lambda: guard).begin()  # A busy host can pause this for a while.
+    for _ in range(100):
         if guard is not None:
             with guard:
                 time.sleep(0.01)
