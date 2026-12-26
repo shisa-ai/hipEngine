@@ -107,7 +107,7 @@ Read from the code on 26 December 2026.
 | Qwen 4 | Shared row segments and a private recurrent copy, on the device or the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it; 8 GiB more on the host |
 | Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
 | Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
-| NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last two multiples of 512 tokens | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
+| NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last multiple of 512 tokens, and the one before if the prompt ends just behind it | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
@@ -235,7 +235,7 @@ NemoChonk keeps a recurrent state that cannot go back, shares K/V pages between 
 
 A session says where its K/V cache is: in arrays of its own (`kv_rows`) or in a pool (`kv_pages`). Only an architecture with more state than that adds `other_state`. `NemochonkSlot` does, in about twenty lines.
 
-The coordinator never asks which parts there are. It asks the state as a whole: can it be had at this position, does a step need the one before it, does this stored one fit, does dropping it free what is short? From the answers follow three things that NemoChonk used to do itself: which calls end at the last two full steps, an ordinary stored prompt that is replaced when a drafting request brings the drafter's part, and stored prompts that make room for pages.
+The coordinator never asks which parts there are. It asks the state as a whole: can it be had at this position, does a step need the one before it, does this stored one fit, does dropping it free what is short? From the answers follow three things that NemoChonk used to do itself: which calls end where a state is worth storing, an ordinary stored prompt that is replaced when a drafting request brings the drafter's part, and stored prompts that make room for pages.
 
 `test_unit_prompt_reuse.py` now has a second ordinary model, with paged attention. All it says is where its pages are, and its prompts resume with no extra device call.
 
@@ -258,12 +258,18 @@ Measured on Nano (95B), gfx1151 (`zbook`), 14 prompts of real text from 700 to 9
 | One eviction with 128 and with 512 stored prompts, host time | 0.7 ms and 7 ms |
 | Default server with four slots, eight agents, 32 requests, before and after | Same texts, 32 of 32. The same 75,776 tokens from the cache. Eight at once: 5.23 s to the first token in both |
 
-Where the calls of a prompt end is now one rule of the coordinator. The old code depended on how much of the prompt had arrived. A call that ends at the last full step anyway is split only if the stop before it is more than two steps back:
+Where the calls of a prompt end is now one rule of the coordinator. The old code depended on how much of the prompt had arrived.
 
-| Prompt | Calls of 1,024 tokens, the library's default | Calls of up to 4,096 tokens, as on the server |
-| --- | --- | --- |
-| 1,100 tokens | As before. A split would take 0.2 s, and save a later prompt 512 tokens at most | As before |
-| 4,200 tokens | Not measured | One more stop, at 3,584. Cold 3.32 s and not 3.10 s, but a prompt that differs shortly before the end no longer starts from nothing |
+**A second state only where it helps.** At first each prompt was stored at its last two steps, for a next prompt that differs shortly before the end. But the second one needs one more call, and helps only if the last step is behind that difference. So it is now stored only if the prompt ends less than 32 tokens behind its last step (`REWRITTEN_TOKENS`). Measured on Nano through the server (`zbook`, gfx1151), 552 requests, each prompt with all three rules in turn:
+
+| Workload | One state | Always two | Now |
+| --- | --- | --- | --- |
+| Prompts that are used once, 1,980 tokens on average | 1.82 s | 1.97 s | 1.82 s |
+| Follow-ups that differ near the end, extend the whole prompt, or branch (54) | 0.46 to 0.51 s | The same | The same |
+| Follow-ups to prompts that end 4 to 8 tokens behind a step, and differ before it | 2.36 s | 0.68 s | 0.68 s |
+| Ten conversations with room for five states, 30 requests | 55 s, 11,794 tokens read again | 72 s, 25,106 tokens | 55 s, 11,794 tokens |
+
+The texts are the same with each rule. The last row is why more states are not simply better: they take the place of other conversations.
 
 Rereading this change showed that the pool checked only whole pages when a prompt was stored. It now refuses to share rows that the slot does not hold, so a drafter that has fallen behind cannot be stored.
 
@@ -287,7 +293,7 @@ Qwen 4 freed a recurrent copy in its own error handlers, without an owner if tha
 
 Two things in the shared code are new, and neither names Qwen:
 
-- **A copy can be costly.** Copying this recurrent state waits for the device, so a part can say `costly`. Then a prompt is stored once, at its last full page, and not at the last two.
+- **A copy can be costly.** Copying this recurrent state waits for the device, so a part can say `costly`. Then a prompt is stored once, at its last full page, wherever it ends.
 - **What a session generates never pushes out its own prompt.** A state saved while decoding takes the place of the one before it. If only one state fits, the prompt's stays, because more clients send that again.
 
 What changed for users:

@@ -859,11 +859,14 @@ disable the cache.
 #### NemoChonk prefix reuse
 
 With the default `--prefix-cache radix`, NemoChonk saves its recurrent state at
-512-token positions of a prompt, always including the last two, and shares the KV
-pages before them. A prompt continues from the longest stored position it starts
-with. The states use up to 1 GiB, 27 MB each on Nano and 59 MB on Flash, and the least
-recently used go first. The pages belong to the KV pool, which takes them back
-when running requests need them. Set `--prefix-cache off` to disable the cache.
+512-token positions of a prompt, always including the last one, and shares the KV
+pages before them. A prompt that ends less than 32 tokens behind that position also
+has the one before saved, because the next turn may render its end differently. A
+prompt continues from the longest stored position it starts with. The states use up
+to a quarter of the free device memory, at most 32 GiB, with 28 MB each on Nano and
+59 MB on Flash. Earlier turns of a conversation go first, then the least recently
+used. The pages belong to the KV pool, which takes them back when running requests
+need them. Set `--prefix-cache off` to disable the cache.
 
 #### Muse Glimmer prefix reuse
 

@@ -29,6 +29,7 @@ from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePa
 
 STORED_PROMPT_BYTES = 32 << 30
 STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.
+REWRITTEN_TOKENS = 32  # A chat template ends a prompt with a header, which the next turn may render differently.
 
 
 class PromptSession(Protocol):
@@ -151,12 +152,11 @@ class PromptRun:
     def take(self, at: int, most: int) -> int:
         """How many of the next ``most`` tokens to read in one call, so that what is worth storing can be stored.
 
-        This is above all the state at the last two full steps, because the next prompt
-        often differs shortly before the end. A state that cannot be had later has to be
-        taken where a call ends. But a call that ends at the last full step anyway is not
-        split when the one before it would save the next prompt no more than a step.
-        A state whose copy is costly is taken once, at the last full step. A generator
-        that reads single steps does not have to ask.
+        A state that cannot be had later has to be taken where a call ends, and each more
+        call costs time. So this is the state at the last full step. A prompt that ends
+        shortly after it also needs the one before: the next prompt often differs in its
+        last few tokens. Not where a copy is costly. A generator that reads single steps
+        does not have to ask.
         """
 
         most = min(most, self.prompt_tokens - at)
@@ -165,16 +165,13 @@ class PromptRun:
         if not self._names:
             return most
         step, last = self._state.step, self.last
-        end = (at + most) // step * step
-        if self._state.costly:
-            return last - at if at < last < at + most and not self._state.reaches(last, at + most) else most
         if self._state.follows:
             return min(most, step - at % step)
-        if end <= at or self._state.reaches(max(at, last - step), at + most):
-            return most
-        if end == last and last - step > at and (end < at + most or last - at > 2 * step):
-            end -= step
-        return end - at
+        close = self.prompt_tokens - last < REWRITTEN_TOKENS and not self._state.costly
+        for stop in (last - step, last) if close else (last,):
+            if at < stop < at + most and not self._state.reaches(stop, at + most):
+                return stop - at
+        return most
 
     def plan(self, ends: Sequence[int]) -> list[int]:
         """Where to store the prompt, for a prefill that will stop at ``ends`` and can only copy its state on the way."""
