@@ -58,6 +58,11 @@ def int4_g128_gate_up(parts, scale, gate, up, tile_expert, units, tile_cnt, out,
           stream, library, runtime)
 
 
+def int4_g128_route_tiles(ids, tile_expert, routes, *, stream=0, library=None, runtime=None):
+    """``tile_expert`` of a plan where each of at most 1,024 routes has a tile of its own, from the int64 routes."""
+    _call('hipengine_int4_g128_route_tiles', (_P,) * 2 + (_I,), (ids, tile_expert, routes), stream, library, runtime)
+
+
 def int4_g128_weighted_sum(values, weights, out, tokens, routes, n, *, stream=0, library=None, runtime=None):
     """Sum FP16 ``[tokens, routes, n]`` with FP32 weights ``[tokens, routes]`` into FP32 rows."""
     _call('hipengine_int4_g128_weighted_sum', (_P,) * 3 + (_I,) * 3, (values, weights, out, tokens, routes, n),

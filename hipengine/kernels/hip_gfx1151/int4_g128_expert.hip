@@ -230,6 +230,10 @@ __global__ __launch_bounds__(32) void expert_gate_up_g128(
 }
 
 // out[token] = sum of weight * values over the token's routes.
+__global__ void route_tiles(const int64_t *__restrict__ ids, int *__restrict__ tile_expert, int routes) {
+  if ((int)threadIdx.x < routes) tile_expert[threadIdx.x] = (int)ids[threadIdx.x];
+}
+
 __global__ void weighted_sum(const _Float16 *__restrict__ values, const float *__restrict__ weights,
                              float *__restrict__ out, int routes, int n) {
   using h4 = _Float16 __attribute__((ext_vector_type(4)));
@@ -464,6 +468,13 @@ extern "C" int hipengine_int4_g128_stage(const float *x, const int *map, const i
   if (blocks > 0x7fffffff) return hipErrorInvalidValue;
   hipLaunchKernelGGL(stage_g128, dim3((unsigned)blocks), dim3(128), 0, stream, x, map, mask, parts, scale, rows,
                      k / kSuper);
+  return (int)hipGetLastError();
+}
+
+// The experts of a plan with one tile for each of at most 1,024 routes.
+extern "C" int hipengine_int4_g128_route_tiles(const int64_t *ids, int *tile_expert, int routes, hipStream_t stream) {
+  if (!ids || !tile_expert || routes <= 0 || routes > 1024) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(route_tiles, dim3(1), dim3((routes + 31) / 32 * 32), 0, stream, ids, tile_expert, routes);
   return (int)hipGetLastError();
 }
 

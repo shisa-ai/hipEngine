@@ -57,7 +57,7 @@ from hipengine.kernels.hip_gfx1151.attention.hy4_fused import (
 from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import (
     BLOCKS, FLOATS, dense_packed, dense_scratch_bytes, dense_stage, row_pitch,
 )
-from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage, int4_g128_weighted_sum
+from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_route_tiles, int4_g128_stage, int4_g128_weighted_sum
 
 _ALIGN = 256
 # One request-local pinned buffer. Large Engram uploads can span multiple fills.
@@ -67,6 +67,8 @@ _UPLOAD_BYTES = 4 << 20
 # pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
 # 512). Evidence: benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json.
 _GROUPED_MIN_ROWS = 32
+# Up to so many rows, reading a shared expert once for each route costs less than planning on the host.
+_DIRECT_ROWS = 3
 # Rows from which the FP16 products, with tiles of 64 and 128 rows, take over.
 # A prompt whose last tokens join the chunk before them uses these products for any number of rows.
 _FP16_MIN_ROWS = 32
@@ -337,6 +339,7 @@ class Hy4DeviceSession:
                                exp_rr=rmax * 4, exp_rs=rmax * 4, exp_rm=rmax * 4)
         self._dense_plan_ready = False
         self._head_plans = {}
+        self._route_plan = None  # Rows of the plan in the expert buffers, if each route has a tile of its own.
         self._head_plan_uploaded = None
         self._head_cm_uploaded = None
         if self.w._head_grouped_i8 is not None:
@@ -1121,21 +1124,32 @@ class Hy4DeviceSession:
                           ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
             self._stage(plan[key], self._buf[name])
 
-    def _experts_g128(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
+    def _experts_g128(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k, tokens=None):
         """``_experts_grouped`` for INT4 group-128 weights: no sums, one activation part.
 
-        "summed" says that the weighted sum is done too.
+        "summed" says that the weighted sum is done too. Without ``ids``, the routes of ``tokens`` rows stay on the
+        device and each reads its expert for itself.
         """
         w, buf = self.w, self._buf
-        plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
-        if plan is None or k % 256 or n % 256:
+        if k % 256 or n % 256:
             return False
-        self._stage_expert_plan(plan)
-        self._stage(plan["units"], buf["exp_units"])
-        rows, count = plan["rows"], len(plan["units"])
+        tokens, top_k = tokens or len(ids), self.cfg.top_k
+        opts = dict(runtime=self.runtime, library=self._library(INT4_G128.name))
+        if ids is not None or self._route_plan != tokens:
+            plan = expert_tile_plan(np.arange(tokens * top_k).reshape(tokens, top_k) if ids is None else ids,
+                                    max_tiles=self._expert_tiles_max)
+            if plan is None:
+                return False
+            self._stage_expert_plan(plan)
+            self._stage(plan["units"], buf["exp_units"])
+            self._route_plan = tokens if ids is None else None
+            rows, count = plan["rows"], len(plan["units"])
+        else:
+            rows, count = tokens * top_k * EXPERT_TILE, tokens * top_k
+        if ids is None:
+            int4_g128_route_tiles(buf["ids"], buf["exp_te"], tokens * top_k, **opts)
         parts, scale, act = buf["exp_planes"], buf["exp_da"], buf["act_c"]
         te, units, tc = buf["exp_te"], buf["exp_units"], buf["exp_tc"]
-        opts = dict(runtime=self.runtime, library=self._library(INT4_G128.name))
         int4_g128_stage(buf["z"], buf["exp_rs"], buf["exp_rm"], parts, scale, rows, k, **opts)
         limit = self.cfg.clamps[layer]
         packed = getattr(w, '_fused_attention', None) is not None and 0 < limit < 1e4
@@ -1149,7 +1163,7 @@ class Hy4DeviceSession:
         w._g128_gemm(parts, scale, down_ptr, te, units, tc, buf["exp_rr"], buf["down"], rows, n, n, count,
                      half=packed, **opts)
         if packed:
-            int4_g128_weighted_sum(buf["down"], buf["route_w"], buf["sum"], len(ids), ids.shape[1], n, **opts)
+            int4_g128_weighted_sum(buf["down"], buf["route_w"], buf["sum"], tokens, top_k, n, **opts)
             return "summed"
         return True
 
@@ -1181,6 +1195,12 @@ class Hy4DeviceSession:
             self._dense(p + "ffn_down.weight", buf["act"], buf["ffn_out"], count)
         else:
             shared_input = self._packed_input(i, count)
+            gate_ptr, gate_shape, gate_q, _ = w._device[p + "ffn_gate_exps.weight"]
+            up_ptr = w._device[p + "ffn_up_exps.weight"][0]
+            down_ptr, down_shape, down_q, _ = w._device[p + "ffn_down_exps.weight"]
+            experts, n, k = gate_shape
+            run_grouped = self._grouped_experts.get(gate_q) if gate_q == down_q else None
+            direct = bool(shared_input) and count <= _DIRECT_ROWS and run_grouped == self._experts_g128
             # rocBLAS picks a GEMM tile for this one-row FP32 product; a streaming GEMV reads the 6 MB weight once.
             if shared_input:
                 packed, scale, panels = shared_input
@@ -1202,29 +1222,27 @@ class Hy4DeviceSession:
                             c.experts, c.top_k, c.expert_scale, runtime=runtime)
             if shared_input:
                 # The device computes the shared expert while the host plans the routed ones.
-                uploaded = self._queue_routes(count * c.top_k)
+                uploaded = None if direct else self._queue_routes(count * c.top_k)
                 self._shared_expert(p, count)
             else:
                 self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
-            gate_ptr, gate_shape, gate_q, _ = w._device[p + "ffn_gate_exps.weight"]
-            up_ptr = w._device[p + "ffn_up_exps.weight"][0]
-            down_ptr, down_shape, down_q, _ = w._device[p + "ffn_down_exps.weight"]
-            experts, n, k = gate_shape
             routes = count * c.top_k
-            if decode:
+            grouped = direct and run_grouped(i, None, gate_ptr, up_ptr, down_ptr, n, k, tokens=count)
+            if grouped:
+                pass
+            elif decode:
                 grouped = False
                 # Routes are already staged as int64 [top_k]; nothing crosses to the host.
                 launch, gate_opts = self._decode_launch(gate_q, n, k, count, count)
                 gate_indices = down_indices = buf["ids"]
             else:
                 # Pairing needs the route map on the host: the one host read of a prefill chunk.
-                if shared_input:
+                if shared_input and not direct:
                     ids = self._routes(routes, uploaded)
                 else:
                     self._synchronize()
                     ids = np.empty(routes, dtype=np.int64)
                     runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
-                run_grouped = self._grouped_experts.get(gate_q) if gate_q == down_q else None
                 grouped = (
                     run_grouped is not None and count >= min(self._least_rows, _GROUPED_MIN_ROWS)
                     and run_grouped(i, ids.reshape(count, c.top_k), gate_ptr, up_ptr, down_ptr, n, k)
