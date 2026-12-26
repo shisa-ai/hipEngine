@@ -36,7 +36,7 @@ Related source-of-truth documents:
 | C2-1 sole engine service | Independent blocking/SSE/library children, terminal reclaim, per-child rejection/cancellation. | Closed. |
 | C2-2 resource admission | Format-neutral atomic ledger, fit-aware bounded lookahead, named pressure telemetry. | Closed. |
 | C2-3 global pool/dense | Stable `GlobalKVPoolSet`; gfx1100 Qwen GGUF BF16 uses `global-arbitrary-pages:g1`. | Dense short route retained; legacy chunk path remains for unported packages. |
-| C2-4 prefix cache | Generation-checked immutable snapshots, COW, quotas, LRU/TTL, pressure eviction. | Dense host conformance closed; DMS prefix remains deliberately off. |
+| C2-4 prefix cache | Generation-checked immutable snapshots, COW, quotas, LRU/TTL, pressure eviction. | Closed by `PromptReuse`, for DMS from a metadata path too. |
 | C2-5 token budget/c1-c32 | Logical c1-c32, certified physical c1-c8 grouping on gfx1100 Qwen3.8 (other models/backends retain their own registered sets), same-round prefill/decode fairness. | Physical c1-c8 and direct-width lifecycle are qualified; cost-aware D2 is explicit-config pending the actual-server c1-c32 SLO/performance gate. |
 | C2-6 production | Exact c1-c32, live refill, actual c2 1K/4K/16K/32K/64K, mixed context, pressure, changed-page graphs, and the canonical W7900 production packet. | W7900 load/default scope closed. Independent gfx1151 mechanical support passes, but final c32 streaming is 0/3 SLO (TTFT/ITL 18.617/2.125 s) and c2 64K remains unsupported; production closure is blocked. Matched external GPU comparison remains unavailable/invalid. |
 | C2-7 compact DMS | Strict schema-v1/v2 metadata, compact extents, no-shadow host/device BF16 pack/decode, c1-c32 lifecycle, fixture-qualified INT8 composition, and the frozen Qwen3.8 W8192 sidecar with wave-cooperative attention. | Source-disjoint 32K/128K quality, explicit c1 post-pack savings, and 128K dense-decode parity pass; sampled peak controls, public admission, c>N lifecycle/soak, and serving SLOs remain open, so dense stays default. |
@@ -961,7 +961,7 @@ failures.
 | Row-scoped cancellation and reclaim callbacks | Keep. Move command handling into the sole engine service. |
 | `KVPolicy`, `KVLiveSpans`, and speculative `begin/commit/rollback` | Keep the liveness and transaction invariants. Evolve the fixed-page `KVPolicy` shim into the `KVCacheBackend` contract below so storage codecs do not leak into the scheduler. |
 | `DeviceChunkedKVPool` refcounts, COW tests, and pointer-stability checks | Reuse their invariants and fixtures. Replace one-backing/contiguous-per-request constraints with the production global pool substrate. |
-| `RadixCache` complete-page matching scaffolding | Reuse token-prefix semantics. Integrate cache-owned eviction, generation checks, quotas, and the real device arena. |
+| `RadixCache` complete-page matching scaffolding | Replaced by `PromptReuse`, which has cache-owned eviction, generation checks and the real device arena. |
 | Per-row sampler and stop state | Keep. Attach it to child request records rather than submission-wide completion. |
 | Exact lifecycle/profiler/evidence gates from `CONCURRENCY.md` | Keep as migration gates. |
 
@@ -2647,11 +2647,11 @@ long-context and second-gfx11 gates pass.
       `test_live_gguf_sampled_prefix_reuse.py` is the gate.
 
 Exit: shared prefixes save real device pages and never pin capacity without
-quota/eviction. `BackendRadixCache` transfers each unique cached page from its
-source lease to one cache ledger owner, reference-counts overlapping snapshots,
-and transfers or frees that ownership on eviction. Dense admission advances
-only the generic prefill cursor after a compatible complete-page hit. No prefix
-default or hardware performance claim changes in C2-4.
+quota/eviction. The index of this stage, `BackendRadixCache`, never got a
+generator that used it. `PromptReuse` in `hipengine/kvcache/prompt_reuse.py` has
+its rules now: scope, lease and generation. It has no quotas for tenants, because
+nothing in the server names a tenant. The dense backend still shares complete
+pages and refuses those of another generation, codec or prompt.
 
 ### C2-5 — token-budget scheduling and c1-c32
 

@@ -111,7 +111,7 @@ Read from the code on 26 December 2026.
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
-`BackendRadixCache` in `kvcache/backend_prefix.py` has scopes, leases, limits per tenant and a ledger. Only `DenseKVAdmissionManager` uses it, and no generator uses that. [P3](#one-coordinator) takes over its rules and removes it.
+Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that used them. They [are gone](#the-two-old-indexes).
 
 ### Differences with a reason in the architecture
 
@@ -146,8 +146,8 @@ Decided on 26 December 2026, before any code of P3. There is one coordinator, in
 | Today | Becomes |
 | --- | --- |
 | `PrefixStore` | The coordinator's index of entries. An entry's state stays opaque, so pages, copied blocks and recurrent copies all fit |
-| `RadixCache` | The page index inside the shared-page strategy. It owns references to pages and decides nothing |
-| `BackendRadixCache` | Removed, once Qwen's paged path has moved. Until then it gets no new user. Its entries can only be pages of one global pool, so it cannot hold the other kinds of state |
+| `RadixCache` | Removed. The shared-page strategy needs no index of its own: an entry names its pages |
+| `BackendRadixCache` | Removed. Its entries could only be pages of one global pool, so it could not hold the other kinds of state |
 | Lookup, budget, checkpoints, eviction and reports in the generators | The coordinator |
 
 Three rules of `BackendRadixCache` carry over:
@@ -220,7 +220,7 @@ A recurrent snapshot or a drafter's state is a part that the architecture adds t
 | Before | Required |
 | --- | --- |
 | NemoChonk is done | [Shown](#nemochonk-and-the-parts-of-a-state). Two running requests borrow prefixes that overlap. One is cancelled, memory runs short, and its slot is used again. The other one's logits are those of a cold run. Hy4 and Muse Glimmer run one prompt at a time, so their tests do not show this |
-| `BackendRadixCache` goes | State never crosses an execution generation, a K/V layout, a model's state, the content of an image or the owner of the storage. Today the scope names the step and the kind of each part, with the pool for pages. The rest follows from one `PromptReuse` for each loaded model |
+| `BackendRadixCache` goes | [Shown](#the-two-old-indexes). State never crosses an execution generation, a K/V layout, a model's state, the content of an image or the owner of the storage |
 | P6 is done | A model on a supported attention backend does not create a `PromptReuse`, wrap its prefill loop, pass on the configuration or publish the report |
 
 ### NemoChonk, and the parts of a state
@@ -342,6 +342,20 @@ Measured on `zbook` (gfx1151) with Qwen4-35B-A3B Q4_K_XL through the server, the
 | 12 follow-ups to six conversations that do not fit, 300 MiB on the device | 11 of them continue from the host. The texts are those of a restore from the device, and those of the old code |
 
 All 12 follow-ups differ from the text without the cache, before as now. That is [rounding](#a-cached-prompt-can-round-differently): the rest of a follow-up is short, and its step is narrower than the one that a cold prompt takes there.
+
+### The two old indexes
+
+`BackendRadixCache` and `RadixCache` are gone, with 1,150 lines. Before that, tests had to show that their guarantees hold in the coordinator, for sessions that all store the same prompt in one place:
+
+| State never crosses | What prevents it | Test in `test_unit_prompt_reuse.py` |
+| --- | --- | --- |
+| An execution generation | The scope names the pool. A stored prompt keeps its pool alive, so no later one gets the same id | Twenty pools, each built after the one before was dropped |
+| A K/V layout | Row sizes, tokens per row and the prefill step are in the scope | Rows of another type, and steps of another length |
+| A model's state | Each kind of state has a name and its sizes in the scope. Each loaded model has a `PromptReuse` of its own | Recurrences with another name or size |
+| The content of an image | A tag for each token is part of the name | The same tokens with another image, and without one |
+| The owner of the storage | As for the generation. The parts of Qwen also name their runner | The same twenty pools |
+
+Each test fails when its part of the name is left out. The dense backend still refuses pages of another generation, codec or prompt on its own.
 
 ### What Qwen needs from the contracts
 

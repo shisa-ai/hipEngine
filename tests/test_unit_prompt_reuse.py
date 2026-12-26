@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import KVRows, StatePart, block_bytes
+from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, StatePart, block_bytes
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, shortage
 
@@ -170,6 +170,54 @@ def test_images_name_a_prompt(setup):
     check(reuse, Model(memory), A, 20, tags(7))
     check(reuse, Model(memory), A, 4, tags(8))
     check(reuse, Model(memory), A, 4)
+
+
+class Wide(Model):
+    """The same tokens and steps in rows of another type."""
+
+    def __init__(self, runtime):
+        super().__init__(runtime)
+        self.keys = [keys.astype(np.float64) for keys in self.keys]
+
+    def kv_rows(self):
+        return [KVRows(k.ctypes.data, WIDTH * 8, len(k)) for k in self.keys]
+
+
+class Short(Model):
+    prefill_rows = STEP // 2
+
+
+class Extra(Model):
+    """With a state of its own beside the rows: ``name`` and size are the model's."""
+
+    def __init__(self, runtime, name, size):
+        super().__init__(runtime)
+        self.sum = np.zeros(size, np.float32)
+        self.part = CopiedArrays(runtime, name, lambda end: [(self.sum.ctypes.data, self.sum.nbytes)])
+
+    def other_state(self):
+        return [self.part]
+
+    def step(self, tokens, tags):
+        for token in tokens:
+            self.sum[:] = self.sum * .5 + token
+        return super().step(tokens, tags) + self.sum.sum()
+
+
+def test_no_state_goes_to_another_layout_step_or_model(setup):
+    memory, reuse = setup
+    kinds = [Model, Wide, Short, lambda m: Extra(m, "sums", 2), lambda m: Extra(m, "sums", 3), lambda m: Extra(m, "other", 2)]
+    # All of them store the same prompt in one place, and each finds only its own.
+    for start in (0, 20):
+        for kind in kinds:
+            tags = np.zeros(len(A), np.uint64)
+            logits, run = generate(reuse, kind(memory), A)
+            cold = kind(memory)
+            for at in range(0, len(A), STEP):
+                expected = cold.step(A[at:at + STEP], tags[at:at + STEP])
+            assert run.start == start and logits == expected
+    # Another loaded model has a store of its own.
+    check(PromptReuse(48), Model(memory), A, 0)
 
 
 def test_off_stores_nothing_and_says_so(setup):
@@ -409,6 +457,19 @@ def test_a_paged_model_reuses_prompts_without_cache_code_and_without_extra_calls
         pool.restore_prefix(slot, ())
     reuse.close()
     assert not any(pool.refs)
+
+
+def test_no_state_goes_to_a_pool_that_was_built_again(setup):
+    memory, reuse = setup
+    seen = set()
+    for _ in range(20):  # Nothing but a stored prompt holds the pool before, so only that keeps its id from the next one.
+        pool = Pool(40)
+        assert read_all(reuse, Paged(memory, pool), A)[:2] == (Paged(memory, Pool(40)).read(A), 0)
+        assert read_all(reuse, Paged(memory, pool), A)[1] == 20
+        seen.add(id(pool))
+        del pool
+    assert len(seen) == 20
+    reuse.close()
 
 
 def test_a_short_pool_keeps_prompts_whose_pages_a_running_request_holds(setup):

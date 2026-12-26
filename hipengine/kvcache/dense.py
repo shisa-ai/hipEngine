@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import ceil
 from types import SimpleNamespace
-from collections.abc import Callable
 from typing import Any, Mapping, Sequence
 
 from hipengine.core import DType, Device, Tensor
@@ -21,11 +20,6 @@ from hipengine.kvcache.backend import (
     ResourceClaim,
     ResourceClaimSet,
     ResourceDelta,
-)
-from hipengine.kvcache.backend_prefix import (
-    BackendRadixCache,
-    KVSnapshotHandle,
-    PrefixCompatibilityKey,
 )
 from hipengine.kvcache.global_pool import GlobalKVPoolSet, GlobalPageLease
 from hipengine.kvcache.graph_binding import (
@@ -596,34 +590,13 @@ class DenseKVAdmissionManager:
         *,
         lookahead: int = 32,
         max_bypasses: int = 8,
-        prefix_cache: BackendRadixCache | None = None,
-        prefix_scope: PrefixCompatibilityKey | None = None,
-        tenant_resolver: Callable[[Any], str] | None = None,
-        reuse_eligibility: Callable[[Any], bool] | None = None,
     ) -> None:
-        if (prefix_cache is None) != (prefix_scope is None):
-            raise ValueError("prefix_cache and prefix_scope must be configured together")
-        if prefix_cache is not None and prefix_cache.spec != backend.spec:
-            raise ValueError("prefix cache backend does not match dense backend")
-        if prefix_cache is not None and reuse_eligibility is None:
-            raise ValueError(
-                "prefix cache requires an explicit deterministic reuse eligibility policy"
-            )
         self.backend = backend
-        self.prefix_cache = prefix_cache
-        self.prefix_scope = prefix_scope
-        self.tenant_resolver = tenant_resolver or (
-            lambda request: str(getattr(request, "tenant_id", "default"))
-        )
-        self.reuse_eligibility = reuse_eligibility or (lambda request: False)
         self.controller = FitAwareAdmissionController(
             backend.ledger,
             lookahead=lookahead,
             max_bypasses=max_bypasses,
         )
-        self._pending_snapshots: dict[int, KVSnapshotHandle] = {}
-        self._tenant_by_request: dict[int, str] = {}
-        self._cacheable_by_request: dict[int, bool] = {}
 
     def plan_admission(
         self,
@@ -637,9 +610,6 @@ class DenseKVAdmissionManager:
         for request_id in self.controller.pending_request_ids:
             if request_id not in pending_by_id:
                 self.controller.cancel(request_id)
-                self._pending_snapshots.pop(request_id, None)
-                self._tenant_by_request.pop(request_id, None)
-                self._cacheable_by_request.pop(request_id, None)
         known = set(self.controller.pending_request_ids)
         known.update(
             request_id
@@ -649,47 +619,13 @@ class DenseKVAdmissionManager:
         for request_id, request in pending_by_id.items():
             if request_id in known:
                 continue
-            snapshot = None
-            cacheable = self.reuse_eligibility(request)
-            self._cacheable_by_request[request_id] = bool(cacheable)
-            if (
-                cacheable
-                and self.prefix_cache is not None
-                and self.prefix_scope is not None
-            ):
-                match = self.prefix_cache.lookup(
-                    self.prefix_scope,
-                    tuple(int(token) for token in request.prompt_tokens),
-                )
-                snapshot = match.snapshot
-                if snapshot is not None:
-                    self._pending_snapshots[request_id] = snapshot
-                self._tenant_by_request[request_id] = self.tenant_resolver(request)
-            claims = self.backend.estimate(
-                request,
-                snapshot,
-                {"kind": "admission"},
-            )
+            claims = self.backend.estimate(request, None, {"kind": "admission"})
             self.controller.enqueue(
                 request_id,
                 claims,
                 owner_id=f"lease:{request_id}",
             )
         grants = self.controller.admit(max_items=max_items)
-        if not grants and self.prefix_cache is not None and self.controller.pending_count:
-            required_pages = 0
-            for request_id in self.controller.pending_request_ids:
-                claims = self.controller.pending_state(request_id).claims
-                required_pages = max(
-                    required_pages,
-                    max(
-                        (claims.units_by_pool().get(pool_id, 0) for pool_id in self.backend.page_pool_ids),
-                        default=0,
-                    ),
-                )
-            if required_pages:
-                self.prefix_cache.evict_for_pressure(required_pages)
-                grants = self.controller.admit(max_items=max_items)
         materialized: list[int] = []
         for grant in grants:
             try:
@@ -704,22 +640,15 @@ class DenseKVAdmissionManager:
             materialized.append(grant.request_id)
         return tuple(materialized)
 
-    def reserve_admission(self, request: Any) -> Any:
+    def reserve_admission(self, request: Any) -> None:
         request_id = int(request.request_id)
         if not self.backend.has_request(request_id):
             raise RuntimeError(
                 f"request_id {request_id} has no materialized dense KV lease"
             )
-        snapshot = self._pending_snapshots.pop(request_id, None)
-        if snapshot is None:
-            return None
-        return replace(request, next_prompt_index=snapshot.matched_token_count)
 
     def rollback_admission(self, request: Any) -> None:
         request_id = int(request.request_id)
-        self._pending_snapshots.pop(request_id, None)
-        self._tenant_by_request.pop(request_id, None)
-        self._cacheable_by_request.pop(request_id, None)
         if self.backend.has_request(request_id):
             self.backend.reclaim(self.backend.lease_for_request(request_id))
         else:
@@ -727,42 +656,14 @@ class DenseKVAdmissionManager:
 
     def reclaim_request(self, request: Any) -> ResourceDelta | None:
         request_id = int(request.request_id)
-        self._pending_snapshots.pop(request_id, None)
         if not self.backend.has_request(request_id):
             self.controller.cancel(request_id)
-            self._tenant_by_request.pop(request_id, None)
-            self._cacheable_by_request.pop(request_id, None)
             return None
-        lease = self.backend.lease_for_request(request_id)
-        finish_reason = str(getattr(request, "finish_reason", ""))
-        cacheable = self._cacheable_by_request.get(request_id, False) and finish_reason not in {
-            "cancel",
-            "disconnect",
-            "timeout",
-            "error",
-            "shutdown",
-        }
-        if (
-            cacheable
-            and self.prefix_cache is not None
-            and self.prefix_scope is not None
-        ):
-            self.prefix_cache.publish(
-                self.prefix_scope,
-                lease,
-                tuple(int(token) for token in getattr(request, "prompt_tokens", ())),
-                tenant_id=self._tenant_by_request.get(request_id, "default"),
-            )
-        self._tenant_by_request.pop(request_id, None)
-        self._cacheable_by_request.pop(request_id, None)
-        return self.backend.reclaim(lease)
+        return self.backend.reclaim(self.backend.lease_for_request(request_id))
 
     def resource_observability_snapshot(self) -> dict[str, Any]:
         snapshot = self.backend.observability_snapshot()
         snapshot["admission"] = self.controller.snapshot()
-        snapshot["prefix_cache"] = (
-            None if self.prefix_cache is None else self.prefix_cache.snapshot()
-        )
         return snapshot
 
 

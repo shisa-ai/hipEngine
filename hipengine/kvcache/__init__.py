@@ -21,12 +21,6 @@ from hipengine.kvcache.backend import (
     ResourceClaimSet,
     ResourceDelta,
 )
-from hipengine.kvcache.backend_prefix import (
-    BackendPrefixMatch,
-    BackendRadixCache,
-    KVSnapshotHandle,
-    PrefixCompatibilityKey,
-)
 from hipengine.kvcache.dense import (
     DenseKVAdmissionManager,
     DenseKVArtifactQualification,
@@ -145,21 +139,13 @@ from hipengine.kvcache.pool import (
     KVPoolSharedAdmission,
     KVPoolStats,
 )
-from hipengine.kvcache.radix import (
+from hipengine.kvcache.prefix_store import (
     PREFIX_CACHE_CHOICES,
-    PrefixCacheCancel,
-    PrefixCacheEntryState,
-    PrefixCacheInsert,
-    PrefixCacheMatch,
-    PrefixCacheStats,
-    RadixCache,
     PREFIX_CACHE_DEFAULT,
     resolve_prefix_cache_mode,
 )
 __all__ = [
     "AdmissionGrant",
-    "BackendPrefixMatch",
-    "BackendRadixCache",
     "ClaimConfidence",
     "ClaimLifetime",
     "ColdCodecResult",
@@ -224,21 +210,13 @@ __all__ = [
     "KVReservation",
     "KVScaleMetadata",
     "KVStorageFault",
-    "KVSnapshotHandle",
     "KVStorageView",
     "KVTransaction",
     "LedgerAdmissionCoordinator",
     "KV_SCALE_DTYPE_CHOICES",
     "KV_SCALE_GRANULARITY_CHOICES",
     "PREFIX_CACHE_CHOICES",
-    "PrefixCacheCancel",
-    "PrefixCacheEntryState",
-    "PrefixCacheInsert",
-    "PrefixCacheMatch",
     "PendingAdmission",
-    "PrefixCacheStats",
-    "PrefixCompatibilityKey",
-    "RadixCache",
     "ReservationState",
     "ResourceBlock",
     "ResourceFit",

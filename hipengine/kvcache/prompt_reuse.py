@@ -23,10 +23,9 @@ import numpy as np
 from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
 from hipengine.kvcache.host_parking import HostParkingArena, HostParkingUnavailable
 from hipengine.kvcache.prefix_store import (
-    PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, stored_prefix_budget,
+    PrefixStore, StoredPrefix, prefix_cache_diagnostics, prefix_keys, resolve_prefix_cache_mode, stored_prefix_budget,
 )
 from hipengine.kvcache.prompt_parts import Answer, KVRows, SessionState, StatePart, Stops, StoredState
-from hipengine.kvcache.radix import resolve_prefix_cache_mode
 
 STORED_PROMPT_BYTES = 32 << 30
 STORED_ANSWER_BYTES = 32 << 20  # On the host. An answer is the logits of one position.

@@ -30,6 +30,19 @@ import numpy as np
 from hipengine.core.failure import is_device_fault, is_out_of_memory, raise_all
 
 
+PREFIX_CACHE_CHOICES = ("off", "radix")
+PREFIX_CACHE_DEFAULT = "radix"  # HIPENGINE_PREFIX_CACHE=off or --prefix-cache off turns it off.
+
+
+def resolve_prefix_cache_mode(value: str | None) -> str:
+    """The mode that ``value`` names, and the default without one."""
+
+    mode = str(value or PREFIX_CACHE_DEFAULT).strip().lower()
+    if mode not in PREFIX_CACHE_CHOICES:
+        raise ValueError(f"prefix cache must be one of {PREFIX_CACHE_CHOICES!r}")
+    return mode
+
+
 def prefix_keys(tokens: Sequence[int], ends: Iterable[int], tags: Any = None, scope: bytes = b"") -> dict[int, bytes]:
     """The name of each beginning ``tokens[:end]``. ``tags`` holds one content tag per token, 0 for text.
 
