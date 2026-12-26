@@ -20,9 +20,15 @@ import numpy as np
 from hipengine.generation.multimodal_prefix import visual_content_tags, visual_tags_from_ranges
 
 
+def _own(array: np.ndarray) -> np.ndarray:
+    """A copy that nobody can change. Tags name contents, so what they were made from has to stay as it was."""
+
+    return np.frombuffer(array.tobytes(), array.dtype).reshape(array.shape)
+
+
 @dataclass(frozen=True, eq=False)
 class PromptImage:
-    """One decoded image, as [height, width, RGB] bytes."""
+    """One decoded image, as [height, width, RGB] bytes. It keeps its own copy of them."""
 
     pixels: np.ndarray = field(repr=False)
 
@@ -30,7 +36,7 @@ class PromptImage:
         pixels = np.asarray(self.pixels)
         if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 3 or not pixels.size:
             raise ValueError("a prompt image must be a non-empty [height, width, 3] uint8 array")
-        object.__setattr__(self, "pixels", pixels)
+        object.__setattr__(self, "pixels", _own(pixels))
 
     @property
     def size(self) -> tuple[int, int]:
@@ -54,6 +60,9 @@ class ImageSpan:
     end: int
     rows: np.ndarray = field(repr=False)
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rows", _own(np.asarray(self.rows)))
+
 
 @dataclass(frozen=True, eq=False)
 class PromptImages:
@@ -66,11 +75,11 @@ class PromptImages:
     def tags(self) -> np.ndarray:
         """One content tag per prompt token, 0 for text."""
 
-        return visual_tags_from_ranges(
+        return _own(visual_tags_from_ranges(
             self.length,
             [(span.start, span.end) for span in self.spans],
             [span.image.tag for span in self.spans],
-        )
+        ))
 
 
 def place_images(
@@ -168,6 +177,7 @@ class ImageRows:
                         raise ValueError(
                             f"the image encoder must return {expected} finite values, and returned {rows.shape}"
                         )
+                    rows = _own(rows)  # Later prompts read them too.
                     self._recent.put(span.image, rows)
                 self._ready[index] = rows
 
