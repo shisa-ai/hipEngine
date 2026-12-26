@@ -1,10 +1,8 @@
 """Native Hy4 Flash text generation with file-backed Engram lookups."""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, nullcontext
-from dataclasses import replace
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from threading import RLock
 from typing import NamedTuple
 
 import numpy as np
@@ -12,16 +10,9 @@ import numpy as np
 from hipengine.chat.hy4 import (
     HY4_GRAMMAR_MARKERS, HY4_THINK_CLOSE, HY4_THINK_OPEN, HY4_TOOL_CALLS_OPEN, Hy4ToolParser,
 )
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import finish_details_with_sampling_state
-from hipengine.generation.prompt_images import prompt_images
-from hipengine.generation.registry import (
-    DecodeState, FinishDetails, GenerationOutput, GenerationStreamChunk, GenerationTelemetry, TokenLogprob,
-    register_text_generator,
-)
-from hipengine.generation.sampling import row_sampling_state, select_token
+from hipengine.generation.registry import register_text_generator
+from hipengine.generation.session_text import SessionTextGenerator
 from hipengine.kvcache.prefix_store import host_available_bytes
-from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
 from hipengine.runtime.context_length import default_context_length, weight_file_bytes
@@ -87,22 +78,18 @@ class Hy4ForcingRunner:
                 raise
 
 
-class Hy4GGUFGenerator:
-    supports_stream_many = False
-    supports_stream_logprobs = False
-    server_plain_ar_max_active_requests = 1
+class Hy4GGUFGenerator(SessionTextGenerator):
+    family = "Hy4"
 
     def __init__(self, *, model_path, weight_index, backend, max_sequence_length=None):
-        self.model, self.tokenizer = self._open_model(Path(model_path), weight_index)
+        self.model, tokenizer = self._open_model(Path(model_path), weight_index)
         self.backend = backend
         self.context_length = self.model.config.context
-        self.max_sequence_length = self._default_context(model_path) if max_sequence_length is None else max_sequence_length
-        self._check_capacity(self.max_sequence_length)
-        self._lock = RLock()
-        self.reuse = PromptReuse(self.max_sequence_length, available=lambda: self._free_bytes() - _KEEP_FREE)
+        capacity = self._default_context(model_path) if max_sequence_length is None else max_sequence_length
+        self._check_capacity(capacity)
+        super().__init__(tokenizer, capacity, available=lambda: self._free_bytes() - _KEEP_FREE)
         self.runner = Hy4ForcingRunner(self)
         self._owner = None
-        self._closed = False
         self._fast_prefill = False
         self._fast_decode = False
         self._fast_routes = False
@@ -137,11 +124,9 @@ class Hy4GGUFGenerator:
             resolve(backend=self.backend, layer='linear', quant='gguf_q4_k', variant=_ROUTED_DECODE),
             weights._expert_i8_library, lambda k: k == 1536)
 
-    def tokenize(self, text):
-        return tuple(self.tokenizer.encode(text))
-
-    def detokenize(self, token_ids, *, skip_special=False):
-        return self.tokenizer.decode(token_ids, skip_special=skip_special)
+    @property
+    def vocab_size(self):
+        return self.model.config.vocab
 
     chat_template_reasoning_effort = True
     # Hy4 reasons between single special tokens, not <think>...</think>.
@@ -151,12 +136,10 @@ class Hy4GGUFGenerator:
     # mask (hipengine/generation/grammar.py). The text-level JSON closer could
     # force a token the schema forbids, so it is never requested.
     supports_grammar = True
-    supports_json_object_close_forcing = False
     model_owned_tool_grammar = True
     model_owned_tool_grammar_format = "hy4_tools"
     chat_tool_parser = Hy4ToolParser()
     tool_call_start_marker = HY4_TOOL_CALLS_OPEN
-    _grammar_tokenizer = None
 
     @property
     def grammar_special_token_ids(self):
@@ -165,13 +148,6 @@ class Hy4GGUFGenerator:
         if missing:
             raise ValueError("Hy4 tokenizer is missing grammar control tokens: " + ", ".join(missing))
         return {role: int(token_id) for role, token_id in ids.items()}
-
-    @property
-    def grammar_tokenizer(self):
-        if self._grammar_tokenizer is None:
-            from hipengine.generation.grammar import make_tokenizer
-            self._grammar_tokenizer = make_tokenizer(self.tokenizer)
-        return self._grammar_tokenizer
 
     @property
     def chat_reasoning_parser(self):
@@ -203,9 +179,6 @@ class Hy4GGUFGenerator:
             self.tokenizer.chat_template, messages, tools=tools,
             reasoning_effort=reasoning_effort, add_generation_prompt=add_generation_prompt,
         )
-
-    def configure_engine_loop(self, config):
-        self.reuse.configure(config)
 
     def _default_context(self, model_path):
         c = self.model.config
@@ -310,64 +283,6 @@ class Hy4GGUFGenerator:
         if request.resident_session_key is not None:
             raise NotImplementedError("Hy4 does not implement reusable resident sessions")
 
-    def generate(self, request):
-        return [out.text for out in self.generate_detailed(request)]
-
-    def generate_detailed(self, request):
-        self.validate_request(request)
-        if request.eos_token_id is None:
-            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
-        with self._lock:
-            return [self._row(request, i) for i in range(len(request.prompts))]
-
-    def stream(self, request):
-        for chunk in self.stream_detailed(request):
-            yield chunk.text
-
-    def stream_detailed(self, request):
-        """Yield text as tokens are chosen. The last chunk carries the finish and every token ID."""
-        self.validate_request(request)
-        if len(request.prompts) != 1:
-            raise ValueError("Hy4 streaming requires exactly one prompt")
-        if request.eos_token_id is None:
-            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
-        with self._lock:
-            yield from self._stream_row(request)
-
-    def _stream_row(self, request):
-        prefixes = {stop[:n] for stop in request.stop_token_sequences for n in range(1, len(stop))}
-        longest = max(map(len, prefixes), default=0)
-        # Text that may still turn out to belong to a stop sequence waits.
-        waiting, sent = [], []
-        with closing(self._iterate_row(request, 0)) as steps:
-            while True:
-                try:
-                    waiting.append(next(steps))
-                except StopIteration as done:
-                    output = done.value
-                    break
-                tokens = tuple(token for token, _ in waiting)
-                hold = next((n for n in range(min(len(tokens), longest), 0, -1) if tokens[-n:] in prefixes), 0)
-                ready = len(waiting) - hold
-                text = "".join(piece for _, piece in waiting[:ready])
-                del waiting[:ready]
-                if text:
-                    sent.append(text)
-                    yield GenerationStreamChunk(text=text)
-        sent = "".join(sent)
-        if not output.text.startswith(sent):
-            raise RuntimeError("Hy4 streamed text disagrees with the complete decoding")
-        yield GenerationStreamChunk(text=output.text[len(sent):], finish_details=output.finish_details,
-                                    telemetry=output.telemetry, generated_token_ids=output.generated_token_ids)
-
-    def _open_session(self, needed, prompt_length):
-        return self.reuse.with_room(lambda: self._make_session(needed, prompt_length))
-
-    def _prefill_reusing(self, session, ids, media, *, check):
-        """``_prefill`` from the longest stored beginning. Returns the logits and what the cache did."""
-        with self.reuse.prompt(session, ids, None if media is None else media.rows.tags) as run:
-            return self._prefill(session, ids, check=check, start=run.start, run=run), run
-
     def _prefill(self, session, ids, *, check, start=0, run=None):
         chunk_rows = getattr(self.weights, 'prefill_rows', 1)
         chunk_rows = min(chunk_rows, getattr(session, 'rows', chunk_rows))
@@ -392,116 +307,6 @@ class Hy4GGUFGenerator:
                     logits = session.prefill_chunk(ids[start:end], logits=end == len(ids), check=check)
                 start = end
         return logits
-
-    def _row(self, request, row):
-        steps = self._iterate_row(request, row)
-        while True:
-            try:
-                next(steps)
-            except StopIteration as done:
-                return done.value
-
-    def _media(self, prompt, check):
-        """What a session needs to read the images of ``prompt``, or None for text."""
-        if prompt_images(prompt) is not None:
-            raise NotImplementedError("this Hy4 checkpoint has no vision tower")
-        return None
-
-    def _iterate_row(self, request, row):
-        """Yield (token, new text) for each token that does not end the row; return its GenerationOutput."""
-        ids = request.prompt_token_ids(row, self.tokenize)
-        if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
-            raise ValueError("Hy4 needs a nonempty prompt with valid token IDs")
-        # The last sampled token is not evaluated unless the user requests one more.
-        needed = len(ids) + max(0, request.max_tokens - 1)
-        if needed > self.max_sequence_length:
-            raise ValueError(f"Hy4 needs {needed} positions but context is {self.max_sequence_length}")
-        raise_if_generation_deadline_expired(request)
-        if not request.max_tokens:
-            return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),
-                                    generated_token_ids=(), prompt_tokens=len(ids))
-        grammar = None
-        if request.grammar is not None:
-            from hipengine.generation.grammar import GrammarSession
-            grammar = GrammarSession(self.grammar_tokenizer, request.grammar)
-        self.prepare()
-
-        def check():
-            raise_if_generation_deadline_expired(request)
-
-        media = self._media(request.prompts[row], check)
-        session = self._open_session(needed, len(ids))
-        try:
-            if media is not None:
-                if not hasattr(session, "set_media"):
-                    raise NotImplementedError("Hy4 images need the device session; this request uses the host session")
-                session.set_media(media)
-            logits, run = self._prefill_reusing(session, ids, media, check=check)
-            state = row_sampling_state(request, ids, row_index=row)
-            details = FinishDetails("length", length_limit=request.max_tokens)
-            logprobs = []
-            suppressed = 0
-            decode = self.detokenize
-            incremental = self.tokenizer.incremental_decoder()
-            for i in range(request.max_tokens):
-                raise_if_generation_deadline_expired(request)
-                scores = logits if grammar is None else grammar.mask_logits(logits)
-                sample = select_token(scores, request, state, token_text_for_id=lambda token: decode((token,)))
-                token = sample.token_id
-                if grammar is not None:
-                    if not np.isfinite(scores[token]):
-                        raise ValueError("Hy4 selected a token outside the output grammar")
-                    grammar.accept_token(token)
-                piece = incremental.feed((token,))
-                state.observe_selected_token_text(piece, remaining_tokens=request.max_tokens - i - 1,
-                                                  encode_text=self.tokenize)
-                generated = state.generated_tokens
-                if request.logprobs:
-                    logprobs.append(TokenLogprob(
-                        token, decode((token,)), sample.logprob,
-                        tuple((t, decode((t,)), p) for t, p in sample.top_logprobs),
-                        tuple(self.tokenizer.decode_token_bytes(token)),
-                        tuple(tuple(self.tokenizer.decode_token_bytes(t)) for t, _ in sample.top_logprobs),
-                    ))
-                if grammar is not None and grammar.done:
-                    if token == request.eos_token_id:
-                        details, suppressed = FinishDetails("eos", eos_token_id=token), 1
-                    else:
-                        details = FinishDetails("stop")
-                    break
-                if len(generated) >= request.min_tokens:
-                    if not request.ignore_eos and token == request.eos_token_id:
-                        details, suppressed = FinishDetails("eos", eos_token_id=token), 1
-                        break
-                    if token in request.stop_token_ids:
-                        details, suppressed = FinishDetails("stop", stop_sequence=(token,)), 1
-                        break
-                    for stop in request.stop_token_sequences:
-                        if len(stop) <= len(generated) and tuple(generated[-len(stop):]) == stop:
-                            details, suppressed = FinishDetails("stop", stop_sequence=stop), len(stop)
-                            break
-                    if suppressed:
-                        break
-                yield token, piece
-                if i + 1 < request.max_tokens:
-                    logits = session.step(token)
-        finally:
-            close = getattr(session, "close", None)
-            if close is not None:
-                close()
-        mode = sample.mode.value
-        if grammar is not None:
-            mode = "grammar_greedy" if request.temperature == 0 else "grammar_host_logits_sample"
-        details = finish_details_with_sampling_state(replace(details, sampler_mode=mode), state)
-        visible = len(state.generated_tokens) - suppressed
-        return GenerationOutput(
-            text=decode(state.generated_tokens[:visible]), token_logprobs=tuple(logprobs[:visible]),
-            finish_details=details, generated_token_ids=tuple(state.generated_tokens), prompt_tokens=len(ids),
-            telemetry=GenerationTelemetry(
-                decode_state=DecodeState(prompt_tokens=len(ids), generated_tokens=len(state.generated_tokens),
-                                         step_index=len(state.generated_tokens)),
-                event="generation_complete", diagnostics={"prefix_cache": run.diagnostics()}),
-        )
 
     def close(self):
         with self._lock:

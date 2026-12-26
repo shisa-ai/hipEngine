@@ -20,7 +20,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it, and so do [all drafters](#a-drafter-may-be-behind) | Generators no longer implement common policy |
 | **P4. Storage strategies** | [Complete](#what-closes-p4). [Shared pages and copied blocks](#nemochonk-and-the-parts-of-a-state), [shared segments and storage on the host](#qwen-4-on-copied-rows), [compact snapshots](#dms-on-the-host) and [sliding windows](#hy4s-sliding-windows) behind one contract, with [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | [Complete](#a-drafter-may-be-behind). A drafter may know less of a prompt than its target, and says what it needs to go on. Every drafter that shares its target's session does this: those of Qwen GGUF, DMS, Muse Glimmer, NemoChonk and Qwen 4 | Drafting does not turn off reuse of the target's state |
-| **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
+| **P6. Inheritance** | [Complete](#a-model-without-a-line-about-prefixes). A model states where its K/V cache is and how to read tokens. A shared loop does the rest | An ordinary new model reuses prompts with no prefix code |
 | **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the families that moved | Correct output, real reuse, safe eviction and true accounting |
 
 P3 to P5 overlap, and work done in one of them is not repeated in another. What counts is the last column.
@@ -583,6 +583,23 @@ The rules are now in `core/failure.py`. A scan of all handlers in the package th
 
 Tests put each shape of fault into save, host parking, lookup and restore. Recording a graph ahead of time is optional too and still skips after any error. It touches no stored prompt, so it is not part of this campaign.
 
+## A model without a line about prefixes
+
+The first stages took the cache policy out of the generators. A new model still had to create the coordinator, wrap its prefill loop, pass on `--prefix-cache` and report what was reused. `generation/session_text.py` does that now, with everything else between a request and its text. A model brings:
+
+| What | How |
+| --- | --- |
+| A tokenizer and its context | Arguments of `SessionTextGenerator` |
+| Its K/V cache | `kv_rows()` for arrays, or `kv_pages` for a pool of pages |
+| Prefill and decode | `prefill_chunk(ids, logits, check)` and `step(token)`, which return logits |
+| More state than that | `other_state()`, only for an architecture that has it |
+
+It gets matching, stored states, restores, eviction, a limit in proportion to free memory, `--prefix-cache off` and the reused tokens in telemetry and in the server's `usage`. It also gets streaming, stop sequences, log-probabilities, the sampler with all its controls, and grammars where the tokenizer allows them.
+
+The acceptance test is `tests/test_integration_session_text.py`. It registers a synthetic model with paged attention, which has 40 lines and no word about prefixes, and runs it through `hipengine.LLM` and the HTTP server: the texts with and without the cache, the calls that were saved, a pool that is too short, streaming, several clients at once and the reported tokens. A second model with one array for its whole life runs the same tests.
+
+Hy4 is the first real one. Its generator lost 200 lines and kept what is its own: loading, vision, and a prefill schedule that reads ahead from the SSD.
+
 ## A cached prompt can round differently
 
 That costs no quality. NemoChonk stops at 512-token positions to save, so a cached prompt and one without the cache can run in different steps. Measured on Nano, gfx1151 (`zbook`), on prompts of real text and the known text after them:
@@ -639,4 +656,4 @@ Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-sto
 | A slot is used again while a prefix outlives it | NemoChonk |
 | Streaming and non-streaming report the same reused tokens | Open for all families |
 | The same prompt twice: direct, resident, streaming, completion, chat, drafting | Open |
-| **A synthetic paged-attention model with no prefix methods reuses its prompt** | Small form in the coordinator's tests, with K/V arrays and with pages; the full one is the acceptance test of P6 |
+| **A synthetic paged-attention model with no prefix methods reuses its prompt** | `test_integration_session_text.py`, through `LLM` and the server; small forms in the coordinator's tests |

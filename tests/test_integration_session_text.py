@@ -1,0 +1,203 @@
+"""An ordinary new model: paged attention, a tokenizer, a prefill and a step. It gets everything else from the engine.
+
+``PagedModel`` and ``Paged`` are what such a model has to write. Nothing in them is about stored prompts, and
+the tests run them where users do: through ``LLM`` and through the HTTP server.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from hipengine import LLM, SamplingParams
+from hipengine.generation import register_text_generator
+from hipengine.generation.session_text import SessionTextGenerator, TextSession
+from hipengine.server import create_app
+from hipengine.server.config import ServerConfig
+from tests.test_unit_prompt_reuse import Memory, Pool
+
+VOCAB, STEP = 128, 8
+
+
+class Characters:
+    """A token for each character."""
+
+    eos_token_id = 0
+
+    def encode(self, text):
+        return [ord(c) for c in text]
+
+    def decode(self, tokens, *, skip_special=False):
+        return "".join(map(chr, tokens))
+
+
+class Paged(TextSession):
+    prefill_rows = STEP
+
+    def __init__(self, model):
+        self.runtime, self.model, self.kv_pages = model.memory, model, (model.pool, 0)
+
+    def prefill_chunk(self, ids, *, logits, check):
+        pool = self.model.pool
+        for at, token in enumerate(ids, self.position):
+            pool.row(0, at)[:] = token, at, 1
+        self.position += len(ids)
+        self.model.read += len(ids)
+        if logits:  # They depend on every row.
+            rows = np.concatenate([pool.rows[page] for page in pool.tables[0]])[:self.position]
+            seen = np.sin(rows @ np.float32([1, 3, 7])).sum(dtype=np.float64)
+            scores = np.sin(np.arange(VOCAB) * (seen + 1)).astype(np.float32)
+            scores[:32] = -9  # Only characters that can be seen.
+            return scores
+
+    def step(self, token):
+        return self.prefill_chunk([token], logits=True, check=None)
+
+    def close(self):
+        self.model.pool.restore_prefix(0, ())
+
+
+class PagedModel(SessionTextGenerator):
+    vocab_size = VOCAB
+
+    def __init__(self, *, max_sequence_length=None, pages=400, **_):
+        super().__init__(Characters(), max_sequence_length or 512)
+        self.memory, self.pool, self.read = Memory(), Pool(pages), 0
+
+    def _make_session(self, needed, prompt_length):
+        return Paged(self)
+
+
+@pytest.fixture
+def made(monkeypatch):
+    import hipengine.generation as generation
+    import hipengine.loading as loading
+    import hipengine.models as models
+
+    monkeypatch.setattr(generation, "register_builtin_generators", lambda: None)
+    monkeypatch.setattr(loading, "load_weight_index", lambda model: SimpleNamespace(
+        config={"architectures": ["NewForCausalLM"]}, model_path="/tmp/unused-model"))
+    monkeypatch.setattr(models, "resolve_model", lambda architecture: SimpleNamespace(name="new"))
+    made = []
+
+    def factory(*, model_path, weight_index, model_plugin, **options):
+        made.append(PagedModel(**options))
+        return made[-1]
+
+    register_text_generator(model="new", backend="fake_backend", quant="fake_quant", factory=factory, replace=True)
+    yield made
+    for model in made:
+        assert not any(model.pool.refs) and not model.memory.live
+
+
+A = "The system text that all of these requests share. "
+PROMPTS = [A + "First?", A + "First?", A + "And a second one?", A + "First? Then more of it.", "Something else."]
+
+
+def llm(**options):
+    return closing(LLM("unused", backend="fake_backend", quant="fake_quant", **options))
+
+
+def cached(output):
+    return output.telemetry.diagnostics["prefix_cache"]["reused_tokens"]
+
+
+def test_a_new_model_reuses_its_prompts(made):
+    params = SamplingParams(max_tokens=12, temperature=0)
+    cold = []
+    for prompt in PROMPTS:
+        with llm(prefix_cache="off") as one:
+            (output,) = one.generate_detailed([prompt], params)
+            cold.append((output.text, output.generated_token_ids))
+            assert not cached(output) and made[-1].read == len(prompt) + 11
+    with llm() as one:
+        outputs, read = [], []
+        for prompt in PROMPTS:
+            before = made[-1].read if len(made) > len(PROMPTS) else 0
+            outputs += one.generate_detailed([prompt], params)
+            read.append(made[-1].read - before)
+        assert [(o.text, o.generated_token_ids) for o in outputs] == cold
+        assert [cached(o) for o in outputs] == [0, 48, 48, 56, 0]
+        # What is not read again is all that differs.
+        assert read == [len(p) + 11 - cached(o) for p, o in zip(PROMPTS, outputs, strict=True)]
+
+
+def test_a_closed_model_answers_nothing(made):
+    with llm() as one:
+        one.generate_detailed(["Hello there"], SamplingParams(max_tokens=2, temperature=0))
+        made[-1].close()
+        with pytest.raises(RuntimeError, match="closed"):
+            one.generate_detailed(["Hello there"], SamplingParams(max_tokens=2, temperature=0))
+
+
+def test_streaming_says_the_same(made):
+    params = SamplingParams(max_tokens=12, temperature=0)
+    with llm() as one:
+        whole = [one.generate_detailed([prompt], params)[0] for prompt in PROMPTS]
+    with llm() as one:
+        for prompt, output in zip(PROMPTS, whole, strict=True):
+            chunks = list(one.stream_detailed(prompt, params))
+            assert "".join(chunk.text for chunk in chunks) == output.text and len(chunks) > 2
+            assert cached(chunks[-1]) == cached(output)
+
+
+def test_a_short_pool_gives_up_stored_prompts_and_not_requests(made):
+    params = SamplingParams(max_tokens=4, temperature=0)
+    with llm() as roomy, llm() as short:
+        one = [roomy.generate_detailed([p], params)[0].text for p in PROMPTS * 2]
+        short.generate_detailed(["x"], params)
+        model = made[-1]
+        model.pool.refs[45:] = [1] * len(model.pool.refs[45:])  # 45 pages of 2 tokens. The longest request needs 39.
+        assert [short.generate_detailed([p], params)[0].text for p in PROMPTS * 2] == one
+        model.pool.refs[45:] = [0] * len(model.pool.refs[45:])
+
+
+def server(**options):
+    return TestClient(create_app(ServerConfig(model="unused", served_model_name="new", backend="fake_backend",
+                                              quant="fake_quant", eager_load=True, **options)))
+
+
+def ask(client, prompt, *, stream=False, **body):
+    body = {"model": "new", "prompt": prompt, "max_tokens": 12, "temperature": 0, "stream": stream, **body}
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    response = client.post("/v1/completions", json=body)
+    assert response.status_code == 200, response.text
+    if not stream:
+        payload = response.json()
+        return payload["choices"][0]["text"], payload["usage"]["prompt_tokens_details"]["cached_tokens"]
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    (usage,) = [event["usage"] for event in events if event.get("usage")]
+    text = "".join(choice.get("text", "") for event in events for choice in event["choices"])
+    return text, usage["prompt_tokens_details"]["cached_tokens"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_server_reports_what_was_reused(made, stream):
+    with server(prefix_cache="off") as client:
+        cold = [ask(client, prompt, stream=stream) for prompt in PROMPTS]
+    assert not any(reused for _text, reused in cold)
+    with server() as client:
+        assert [ask(client, prompt, stream=stream) for prompt in PROMPTS] == [
+            (text, reused) for (text, _), reused in zip(cold, [0, 48, 48, 56, 0], strict=True)]
+        with ThreadPoolExecutor(4) as pool:  # They take turns.
+            assert [text for text, _ in pool.map(lambda p: ask(client, p, stream=stream), PROMPTS)] == [text for text, _ in cold]
+
+
+def test_the_rest_of_a_request_works_too(made):
+    with llm() as one:
+        plain = one.generate_detailed(["Hello there"], SamplingParams(max_tokens=12, temperature=0))[0]
+        assert plain.finish_details.reason == "length"
+        stop = plain.generated_token_ids[4:6]
+        ended = one.generate_detailed(["Hello there"], SamplingParams(
+            max_tokens=12, temperature=0, stop_token_sequences=(stop,), logprobs=True, top_logprobs=2))[0]
+        assert ended.text == plain.text[:plain.text.index("".join(map(chr, stop)))] and ended.finish_details.reason == "stop"
+        assert [entry.token_id for entry in ended.token_logprobs] == list(plain.generated_token_ids[:len(ended.text)])
+        sampled = [one.generate_detailed(["Hello there"], SamplingParams(max_tokens=12, temperature=0.9, seed=n))[0].text
+                   for n in (1, 1, 2)]
+        assert sampled[0] == sampled[1] != sampled[2]

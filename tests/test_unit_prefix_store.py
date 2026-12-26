@@ -536,7 +536,7 @@ def test_hy4_refuses_a_session_that_does_not_fit(monkeypatch):
 
     gib = 1 << 30
     generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
-    generator.reuse = hy4_gguf.PromptReuse(4096)
+    generator.reuse = PromptReuse(4096)
     generator.weights = SimpleNamespace(runtime=SimpleNamespace(mem_get_info=lambda: (11 * gib, 120 * gib)))
     monkeypatch.setattr(hy4_gguf, "host_available_bytes", lambda: None)
     generator._make_room(9 * gib)
