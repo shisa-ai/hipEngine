@@ -58,7 +58,8 @@ def attention(query, keys, sinks, pos0, window, scale):
 @pytest.mark.parametrize("pos0, tokens, window, ring", [
     (0, 1, 0, 0), (0, 200, 0, 0), (0, 512, 512, 1023), (512, 512, 0, 0), (512, 512, 512, 1023), (1500, 70, 0, 0),
     (3 * 512, 512, 512, 1023), (3 * 512, 37, 512, 1023), (7001, 130, 512, 1023), (90, 65, 50, 200),
-    (0, 60, 512, 100), (40, 60, 512, 100)])
+    (0, 60, 512, 100), (40, 60, 512, 100),
+    (0, 1, 0, 0), (4096, 1, 512, 1023), (4096, 9, 512, 1023), (1536, 9, 0, 0)])
 @pytest.mark.parametrize("sharp", [1., 12.])
 def test_fused_attention_matches_float64(pos0, tokens, window, ring, sharp):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention, fused_scratch_bytes
@@ -113,9 +114,10 @@ def unpack(blocks, heads, rows):
     return blocks.reshape(heads, -1, (rows + 63) // 64 * 64, 16)[:, :, :rows].transpose(2, 0, 1, 3).reshape(rows, heads, -1)
 
 
-@pytest.mark.parametrize("rows, pos0", [(32, 0), (130, 5), (512, 1024)])
-def test_packed_attention_chain_matches_float64(rows, pos0):
-    """Projections, rotary queries, attention and gated values, handed on as FP16 blocks."""
+@pytest.mark.parametrize("rows, pos0, part", [(1, 0, 1), (9, 700, 9), (32, 0, 32), (130, 5, 130), (512, 1024, 512),
+                                              (137, 1024, 128), (521, 3, 512)])
+def test_packed_attention_chain_matches_float64(rows, pos0, part):
+    """Projections, rotary queries, attention and gated values, handed on as FP16 blocks. Attention goes ``part`` by part."""
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention, fused_scratch_bytes, rope_queries
     from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
@@ -144,9 +146,13 @@ def test_packed_attention_chain_matches_float64(rows, pos0):
         dense_packed(stage, scale, q_b, q, rows, heads * qk, hidden)
         dense_packed(stage, scale, gate, g, rows, heads * value, hidden)
         dense_packed(q, 0, k_b, query, rows, 512, qk - 64, heads=heads, steps=qk // 16, out_steps=36)
-        rope_queries(q, query, d.put(cos), d.put(sin), rows, heads, qk, 64, pos0)
-        fused_attention(query, d.put(keys), d.put(sinks), v, d.alloc(fused_scratch_bytes(rows, heads, end)), rows, heads,
-                        pos0, 0, 0, 1 / 16, packed=True)
+        cosines, sines, history, sink = (d.put(a) for a in (cos, sin, keys, sinks))
+        scratch = d.alloc(fused_scratch_bytes(rows, heads, end))
+        for at in range(0, rows, part):
+            some = min(part, rows - at)
+            rope_queries(q + at * 32, query + at * 32, cosines, sines, some, heads, qk, 64, pos0 + at, pitch=pitch)
+            fused_attention(query + at * 32, history, sink, v + at * 32, scratch, some, heads, pos0 + at, 0, 0, 1 / 16,
+                            packed=True, pitch=pitch)
         dense_packed(v, 0, v_b, out, rows, value, 512, heads=heads, gate=g)
         dense_packed(out, 0, last, y, rows, 256, heads * value, packed=False)
         got = d.get(y, (rows, 256))
@@ -183,7 +189,7 @@ def test_dense_with_other_weight_layouts_matches_float64(floats):
     assert np.linalg.norm(got - want) < 1e-3 * np.linalg.norm(want)
 
 
-@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2049, 70), (7001, 33)])
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2049, 70), (7001, 33), (2048, 1), (4096, 9)])
 def test_selected_attention_matches_float64(pos0, tokens):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_selected_attention, selected_scratch_bytes
     from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import row_pitch
@@ -210,7 +216,7 @@ def test_selected_attention_matches_float64(pos0, tokens):
     assert np.isfinite(got).all() and error.max() < 3e-3 and np.sqrt((error ** 2).mean()) < 1e-3
 
 
-@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70)])
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2050, 33), (20001, 70), (2048, 1), (4096, 9)])
 @pytest.mark.parametrize("ties", [False, True])
 def test_index_history_keeps_the_best_groups(pos0, tokens, ties):
     from hipengine.kernels.hip_gfx1151.attention.hy4_fused import index_history
