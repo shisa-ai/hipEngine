@@ -94,7 +94,7 @@ brought down projection from 6.81 to 5.51 ms. Test locality before adding prefet
 
 ### 3. Size batches independently of state checkpoints
 
-Hy4 runs projections and experts on 4,096 rows while attention advances in
+Hy4 runs feed-forward projections and experts on 4,096 rows while attention advances in
 512-token pieces and saves sliding windows as it goes. Trace the actual rows
 at each stage, not just the configured maximum. Compare larger outer batches
 at fixed attention, recurrence and prefix snapshot boundaries. Then vary the
@@ -151,7 +151,7 @@ production plan actually selected before attributing old costs to the new path.
 | First | [Gemma 4 MoE](../model-cards/MODEL-GEMMA4.md) | Can the parallel dense branch cover planning? Preserve GELU, expert scales and separate normalization. |
 | Next | [Qwen3.8-27B](../model-cards/MODEL-QWEN3.8-27B.md) | Which dense matrix loads and repacks remain around the fused gate/up path? |
 | Next | Qwen3.5 MoE / PARO | Compare the [existing compact and fused paths](../KERNELS.md) before changing expert order or sharing rotated activations. |
-| Next | Gemma 4 dense | Can large projections span sliding-window pieces without raising scratch excessively? |
+| Next | Gemma 4 dense and Laguna | Do sliding layers reread queries across key tiles? Check whether projections already fill the GPU before widening them. |
 | Later | [NemoChonk Nano](../model-cards/MODEL-NEMOCHONK.md) | Audit BF16 trunk and MXFP4 expert handoffs. This is not Flash's ternary route. |
 | Later | OCR and vision encoders | Profile dense projections and attention at real image shapes; do not assume causal text masks. |
 
@@ -274,6 +274,60 @@ verification time, first-token latency and output rate. Match weights and KV
 format before attributing cross-engine differences to hardware. The later
 [wide prefill gate](../../worklog/entries/20261217T192415.715028Z-lhl-qwen4-prefill-d72f8d.md)
 ran on the 8060S; shared plan selection did not validate W7900 numerics.
+
+## Third pass: what to test after Hy4.1 crossed 1,000 tokens/s
+
+These are development results from `hy41-prefill` on gfx1151, not release
+numbers. See `git show 6cf69cff1` for the experiment records and `git show -s`
+for the later commits cited below. Start with the shapes the target model runs.
+
+### Check how many workgroups finish together
+
+**Qwen4 wide Q8 and Qwen3.8 dense projections.** Count row and column tiles,
+resident workgroups and how many run in the last round. In one Hy4 projection,
+80 of 96 workgroups could run together. Delaying code conversion alone made it
+slower. Reusing registers, changing tile order and fitting the last workgroups
+alongside the others helped (`fed9d9657`): `bench_prefill_lengths.py` at 4,096
+tokens went from 949 to 1,009 tokens/s. Check spills and time both matrix
+orientations on each GPU. More resident waves did not always help.
+
+Two cheap tests can rule out larger changes (`6cf69cff1`):
+
+- **Wider calls:** compare time per 512 rows at fixed useful work. Hy4's gate
+  and output projections were already flat from 512 to 4,096 rows in a replay;
+  gate scratch alone grew from 16 to 128 MiB. No runtime change was tested.
+- **Weight expansion:** estimate how much conversion costs by timing a diagnostic
+  kernel that skips it. This produces wrong answers and cannot be a candidate.
+  Hy4 Q8_0 saved only 1–6% of stage time before paying for expansion. Retest by
+  format: the Flash ternary result above went the other way at large row counts.
+
+### Separate short follow-ups from full chunks
+
+**Qwen3.8 resumed prompts and Qwen4 narrow verification.** Compare a small
+one-wave tile with the bulk kernel at equal row counts but different output
+widths and head counts. On Hy4, 128 rows took 1.33 → 0.48 ms, but 512 took
+1.31 → 2.03 ms for the same projection (`b87e1129c`). Test both sides of the
+workgroup crossover. Measure restored latency and verification separately.
+
+**Gemma 4 MoE and NemoChonk Flash.** If a trace shows host planning waits,
+replay recorded routes to bound the saving. For large batches, issue the router
+first and fill the wait with independent projections (`070fb2eb0`). For tiny
+batches with little expert reuse, compare one device tile per route against
+grouping (`29e490a04`). Include skewed routes and count wasted rows. Skip this
+experiment if planning is already off the critical path.
+
+### Match attention reuse to the history
+
+- **Gemma 4 and Laguna sliding layers:** try more key tiles per query load to
+  cut barriers and rounds (`d5a24e50c`). Measure masked work near the start and
+  at ring wrap. Test full layers separately. The Hy4 reduction order changed.
+- **Qwen4 and NemoChonk Flash sparse layers:** if resident queries limit parallel
+  work, stream them through local memory when probabilities no longer need it
+  (`fd8cc8227`). Replay real selections. If successive pieces convert the same
+  history, append only new keys to layer-local scratch within a chunk
+  (`e1e7804ce`). For tiny tails, compare gathering only selected positions
+  (`12e480106`). Keep the original cache authoritative. Test partial groups,
+  page changes, restore and scratch reuse; measure memory at maximum context.
 
 ## How to decide a transfer
 
