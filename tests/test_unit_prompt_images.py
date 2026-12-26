@@ -7,7 +7,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from hipengine.generation.prompt_images import ImageRows, PromptImage, RecentImages, place_images, prompt_images
+from hipengine.generation.prompt_images import (
+    ImageRows, ImageSpan, PromptImage, PromptImages, RecentImages, place_images, prompt_images,
+)
 from hipengine.generation.registry import PreparedPromptInput
 
 
@@ -55,6 +57,50 @@ def test_rows_are_encoded_when_reached_and_dropped_when_passed() -> None:
     encoded.clear()
     rows = ImageRows(placed, encode, 2)
     assert cut(8, 8) and encoded == [2]
+
+
+def test_what_a_tag_names_cannot_change() -> None:
+    """MERGE-R2: the caller goes on using its arrays."""
+
+    source, staging, positions = np.zeros((2, 3, 3), np.uint8), np.empty((4, 2), np.float32), np.array([1, 2, 3, 4])
+    recent, encoded = RecentImages(), []
+
+    def encode(image):
+        encoded.append(int(image.pixels[0, 0, 0]))
+        staging[:] = image.pixels[0, 0, 0]  # An encoder may use its output buffer again.
+        return staging
+
+    def read(image):
+        placed = PromptImages(6, (ImageSpan(image, 0, 6, positions),))
+        return placed, ImageRows(placed, encode, 2, recent)
+
+    def values(rows):
+        return [(offset, float(run[0, 0]), len(run)) for offset, run in rows.runs(0, 6)]
+
+    black = PromptImage(source)
+    placed, rows = read(black)
+    tags = placed.tags
+    assert values(rows) == [(1, 0.0, 4)]
+    source[:], positions[:] = 255, 0
+    white = PromptImage(source)
+    assert black.tag == PromptImage(np.zeros((2, 3, 3), np.uint8)).tag != white.tag and not black.pixels.any()
+    positions[:] = [1, 2, 3, 4]
+    assert values(read(white)[1]) == [(1, 255.0, 4)] and encoded == [0, 255]
+    assert values(rows) == values(read(black)[1]) == [(1, 0.0, 4)] and encoded == [0, 255]
+    (_, kept), = rows.runs(0, 6)
+    for array in (black.pixels, placed.spans[0].rows, tags, kept):
+        with pytest.raises(ValueError):
+            array[:] = 1
+        with pytest.raises(ValueError):
+            array.flags.writeable = True
+
+
+@pytest.mark.parametrize("view", [lambda a: a[::-1], lambda a: a[:, ::2], lambda a: np.asfortranarray(a)])
+def test_an_image_from_a_view_keeps_its_pixels(view) -> None:
+    pixels = view(np.random.default_rng(1).integers(0, 256, (4, 6, 3), np.uint8))
+    image = PromptImage(pixels)
+    np.testing.assert_array_equal(image.pixels, pixels)
+    assert image.pixels.flags.c_contiguous and image.tag == PromptImage(pixels.copy()).tag
 
 
 def test_an_image_read_lately_is_not_encoded_again() -> None:

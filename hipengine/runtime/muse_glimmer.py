@@ -51,6 +51,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_grouped_gemv import (
 )
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.backends import backend_package_capability, hip_target_arch_for_backend
+from hipengine.kvcache.prompt_parts import KVRows
 from hipengine.loading.muse_glimmer_gguf import MuseGlimmerLoadedWeights
 from hipengine.runtime.gguf_embedding import launch_gguf_embedding
 from hipengine.runtime.gguf_linear import (
@@ -263,36 +264,6 @@ class MuseGlimmerResidentSession:
     def _active_visual_tags(self) -> np.ndarray | None:
         return None if self._images is None else self._images.tags
 
-    def reusable_prefix(self, token_ids: Sequence[int], *, limit: int | None = None) -> int:
-        """Leading tokens of ``token_ids`` a prefill may resume after.
-
-        This is the cached common prefix rounded down to a prefill-chunk
-        boundary. The prefill projections depend on the chunk's row count, so
-        only a chunk-aligned resume runs the same arithmetic as a fresh prefill
-        (bit-identical logits when the reused rows were themselves prefilled);
-        the cost is at most one chunk of recompute. At least one prompt token
-        is always left to prefill, since the prompt's last row produces the
-        first logits. ``limit`` caps the reuse.
-        """
-
-        from hipengine.generation.multimodal_prefix import visual_prefix_common_length
-
-        ids = np.asarray(token_ids, dtype=np.int64)
-        cached = self.history
-        bound = min(cached.size, ids.size - 1)
-        if limit is not None:
-            bound = min(bound, int(limit))
-        if bound <= 0:
-            return 0
-        common = visual_prefix_common_length(
-            cached,
-            ids,
-            cached_tags=self.history_tags,
-            prompt_tags=self._active_visual_tags(),
-            limit=bound,
-        )
-        return self.align_resume(common)
-
     def align_resume(self, tokens: int) -> int:
         return (int(tokens) // self.prefill_chunk) * self.prefill_chunk
 
@@ -404,7 +375,7 @@ class MuseGlimmerResidentSession:
     def prefill(self, token_ids: Sequence[int], *, start: int = 0) -> np.ndarray:
         """Run the prompt in chunks; return the final row's logits (F32).
 
-        ``start`` resumes after a cached prefix (see :meth:`reusable_prefix`):
+        ``start`` resumes after a cached prefix (see ``PromptReuse``):
         positions below it keep their KV and only the suffix is computed.
         """
 
@@ -1105,37 +1076,31 @@ class MuseGlimmerResidentSession:
     def kv_geometry(self) -> dict[str, int]:
         return {"n_layers": int(self.config.n_layers), "kv_dim": int(self.config.kv_dim)}
 
+    # What prompt reuse needs to know. See ``PromptSession`` in ``kvcache/prompt_reuse.py``.
+    stays = True
+
     @property
-    def prefix_block_bytes(self) -> int:
-        """Size of the KV one full prefill chunk adds."""
+    def prefill_rows(self) -> int:
+        """The projections depend on a chunk's row count, so only whole chunks repeat a cold prefill's arithmetic."""
 
-        return self.config.n_layers * 2 * self.prefill_chunk * self.config.kv_dim * 2
+        return self.prefill_chunk
 
-    def save_prefix(self, block: int, first: int) -> None:
-        """Copy the KV of the chunk at ``first`` into ``block``."""
+    @property
+    def held_tokens(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.history, self.history_tags
 
-        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+    def kv_rows(self) -> list[KVRows]:
+        return [KVRows(buf.ptr, self.config.kv_dim * 2, self.max_context) for pair in self._kv for buf in pair]
 
-        self._require_open()
-        if first < 0 or first + self.prefill_chunk > self.history.size:
-            raise ValueError("only cached chunks can be saved")
-        copy_kv_rows(self._kv, first, block, self.prefill_chunk, self.config.kv_dim * 2, runtime=self.runtime)
-
-    def load_prefix(self, blocks: Sequence[int], tokens: Sequence[int], *, kept: int = 0,
-                    tags: np.ndarray | None = None) -> None:
-        """Hold ``tokens``: the first ``kept`` are cached already, ``blocks`` have the chunks after them."""
-
-        from hipengine.runtime.muse_glimmer_context import copy_kv_rows
+    def resume(self, tokens: Sequence[int], tags: np.ndarray | None = None) -> None:
+        """Continue after ``tokens``, whose rows are in place."""
 
         self._require_open()
-        rows, end = self.prefill_chunk, len(tokens)
-        if kept > self.history.size or kept + len(blocks) * rows != end or end > self.max_context:
-            raise ValueError("stored chunks do not continue the cached prefix")
-        self._length = self._history_valid = kept
-        for at, block in zip(range(kept, end, rows), blocks, strict=True):
-            copy_kv_rows(self._kv, at, block, rows, self.config.kv_dim * 2, runtime=self.runtime, load=True)
-        self._history[kept:end] = tokens[kept:]
-        self._history_tags[kept:end] = 0 if tags is None else tags[kept:end]
+        end = len(tokens)
+        if end > self.max_context:
+            raise ValueError("the tokens exceed the resident context")
+        self._history[:end] = tokens
+        self._history_tags[:end] = 0 if tags is None else tags[:end]
         self._length = self._history_valid = end
 
     def save_kv(self, path: Path) -> int:

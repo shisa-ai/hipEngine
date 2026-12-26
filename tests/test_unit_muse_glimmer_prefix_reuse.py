@@ -23,6 +23,8 @@ from hipengine.generation.prompt_images import ImageRows, ImageSpan, PromptImage
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
 from hipengine.kernels.cpu_reference.muse_glimmer import MuseGlimmerConfig
 from hipengine.kvcache.prefix_store import PrefixStore
+from hipengine.kvcache.prompt_parts import block_bytes
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.muse_glimmer import MuseGlimmerResidentSession
 from hipengine.runtime.muse_glimmer_dflash import MuseGlimmerDFlashDrafter
 from hipengine.runtime.muse_glimmer_context import read_meta, write_meta
@@ -52,6 +54,14 @@ def _images(length: int, start: int, end: int, shade: int, encoded: list | None 
     return ImageRows(PromptImages(length, (span,)), encode, 4)
 
 
+def _held(s, prompt) -> int:
+    """What the session itself still holds of a prompt."""
+    gen = object.__new__(MuseGlimmerGGUFGenerator)
+    gen._reuse, s.runtime, s.config = PromptReuse(s.max_context), _HostMemory(), SimpleNamespace(kv_dim=1)
+    s.arrays, s._kv = _kv(1, s.max_context, 1)
+    return gen.prefix_reuse_start(s, prompt)
+
+
 def _write(s, ids, offset: int) -> None:
     ids = np.asarray(ids, dtype=np.int64)
     s._record_history(ids, offset)
@@ -62,10 +72,9 @@ def test_reuse_is_the_common_prefix_rounded_to_a_chunk() -> None:
     s = _session()
     _write(s, range(100, 130), 0)
     prompt = list(range(100, 125)) + [7, 8, 9]
-    assert s.reusable_prefix(prompt) == 24  # common 25 -> chunk boundary 24
-    assert s.reusable_prefix(list(range(100, 105))) == 0  # one token always prefilled
-    assert s.reusable_prefix([1, 2, 3] + list(range(103, 130))) == 0
-    assert s.reusable_prefix(list(range(100, 140)), limit=20) == 16
+    assert _held(s, prompt) == 24  # common 25 -> chunk boundary 24
+    assert _held(s, list(range(100, 105))) == 0  # one token always prefilled
+    assert _held(s, [1, 2, 3] + list(range(103, 130))) == 0
 
 
 def test_truncate_and_rewrite_bound_the_reusable_history() -> None:
@@ -89,12 +98,12 @@ def test_an_image_is_reused_only_for_the_same_content() -> None:
     # image rows and text before it.
     same_prompt = list(ids[:12]) + [999]
     with s.image_input(_images(13, 2, 8, 12)):
-        assert s.reusable_prefix(same_prompt) == 8
+        assert _held(s, same_prompt) == 8
     # A different image, or none, behind identical token ids stops reuse at
     # the image start.
     with s.image_input(_images(13, 2, 8, 56)):
-        assert s.reusable_prefix(same_prompt) == 0
-    assert s.reusable_prefix(same_prompt) == 0
+        assert _held(s, same_prompt) == 0
+    assert _held(s, same_prompt) == 0
 
 
 def test_a_prefill_may_resume_inside_an_image() -> None:
@@ -106,7 +115,7 @@ def test_a_prefill_may_resume_inside_an_image() -> None:
     with s.image_input(_images(15, 2, 12, 43)):
         # Common prefix is 14; the chunk boundary at 8 lies inside the image,
         # but all cached visual tags through 8 match.
-        assert s.reusable_prefix(prompt) == 8
+        assert _held(s, prompt) == 8
         s._begin_prefill(np.asarray(prompt, dtype=np.int64), 8)
     with s.image_input(_images(15, 2, 12, 99)):
         with pytest.raises(ValueError, match="cached prefix"):
@@ -181,7 +190,9 @@ def _image_generator(encoded: list):
     gen.tokenizer, gen._session, gen._vision_runner = Tokenizer(), s, Vision()
     gen._recent_images = RecentImages()
     gen._vision_config = SimpleNamespace(patch_size=2, spatial_merge_size=2, max_image_tokens=16)
-    gen._prefix_cache_mode, gen._prefixes, gen._speculative_provider = "radix", None, None
+    gen._reuse, gen._speculative_provider = PromptReuse(s.max_context), None
+    s.runtime, s.config = _HostMemory(), SimpleNamespace(kv_dim=3)
+    s.arrays, s._kv = _kv(1, s.max_context, 3)
     gen.stop_ids = lambda request: frozenset()
     return gen, seen
 
@@ -232,7 +243,7 @@ def test_snapshot_metadata_round_trip(tmp_path) -> None:
 
 def test_serving_prefix_mode_reaches_the_generator() -> None:
     gen = object.__new__(MuseGlimmerGGUFGenerator)
-    gen._prefix_cache_mode, gen._lock = "radix", threading.RLock()
+    gen._reuse, gen._lock, gen._speculative_provider = PromptReuse(64), threading.RLock(), None
     runner = _SubmitPollTextRunner(gen, capacity=1)
     runner.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
     assert gen.prefix_cache_mode == "off"
@@ -242,8 +253,12 @@ def test_serving_prefix_mode_reaches_the_generator() -> None:
 class _HostMemory:
     """Device calls over host buffers."""
 
-    def __init__(self) -> None:
+    def __init__(self, free: int = 1 << 24) -> None:
+        self.available = free
         self.live: dict[int, ctypes.Array] = {}
+
+    def mem_get_info(self):
+        return self.available, self.available
 
     def malloc(self, size):
         owner = ctypes.create_string_buffer(size)
@@ -273,13 +288,13 @@ def _kv(layers: int, rows: int, width: int):
     return arrays, list(zip(buffers[::2], buffers[1::2], strict=True))
 
 
-def _conversations(chunk: int = 8, budget: int = 1 << 20):
+def _conversations(chunk: int = 8, free: int = 1 << 24):
     """A generator whose KV rows spell their token, as a prefill would leave them."""
     s = _session(chunk=chunk)
-    s.runtime, s.config = _HostMemory(), SimpleNamespace(n_layers=2, kv_dim=3)
+    s.runtime, s.config = _HostMemory(free), SimpleNamespace(n_layers=2, kv_dim=3)
     s.arrays, s._kv = _kv(2, s.max_context, 3)
     gen = object.__new__(MuseGlimmerGGUFGenerator)
-    gen._prefix_cache_mode, gen._prefixes = "radix", PrefixStore(s.runtime.free, budget)
+    gen._reuse, gen._speculative_provider = PromptReuse(s.max_context), None
     gen._lock, gen._closed = threading.RLock(), False
 
     def prefill(ids, start):
@@ -304,45 +319,42 @@ def test_a_conversation_returns_after_another_used_the_session() -> None:
     first, second = system + list(range(200, 220)), system + list(range(300, 320))
     assert ask(first) == 0
     assert ask(first + [1, 2]) == 32
-    assert len(gen._prefixes) == 0  # One conversation is never copied.
+    assert len(gen._reuse) == 0  # One conversation is never copied.
     assert ask(second) == 8
     assert ask(first + [1, 2, 3]) == 32
     assert ask(second + [4]) == 32
-    assert len(gen._prefixes) == 7  # The shared chunk is stored once.
+    assert len(gen._reuse) == 7  # The shared chunk is stored once.
     gen.configure_engine_loop(SimpleNamespace(prefix_cache="off"))
     assert not s.runtime.live
 
 
 def test_a_full_store_keeps_the_prefix_the_prompt_needs() -> None:
-    gen, s, ask = _conversations(budget=3 * 2 * 2 * 8 * 3 * 2)
-    assert s.prefix_block_bytes == 192
+    assert block_bytes(_conversations()[1].kv_rows(), 8) == 192
+    gen, s, ask = _conversations(free=6 * 192)  # Half of it is less than one context.
     prompts = [list(range(at, at + 25)) for at in (100, 200, 300)]
     assert [ask(p) for p in prompts] == [0, 0, 0]
     assert ask(prompts[1]) == 24  # Storing the third prompt must not evict the second.
-    assert gen._prefixes.nbytes <= gen._prefixes.budget
+    assert gen._reuse.nbytes == 3 * 192
 
 
 @pytest.mark.parametrize("ending", ["off", "close"])
-def test_the_store_is_not_emptied_while_a_prompt_is_restored(ending) -> None:
+def test_a_restore_keeps_what_it_reads(ending) -> None:
     """Another thread turns the cache off, or closes the model, in the middle of a copy."""
     gen, s, ask = _conversations()
     first, copy = list(range(100, 132)), s.runtime.memcpy
     ask(first)
     ask(list(range(200, 232)))
     gen._session = SimpleNamespace(close=lambda: None)
-    waiting, others, blocks = threading.Event(), [], _Blocks(s.runtime)
+    others, blocks = [], _Blocks(s.runtime)
 
     def end():
-        waiting.set()
         gen.configure_engine_loop(SimpleNamespace(prefix_cache="off")) if ending == "off" else gen.close()
 
     def memcpy(dst, src, size, kind):
         if not others:
             others.append(threading.Thread(target=end))
             others[0].start()
-            assert waiting.wait(5)
-            others[0].join(0.05)
-            assert others[0].is_alive()
+            others[0].join(0.2)  # It waits for the request, or leaves what the request has borrowed.
         assert src in blocks or dst in blocks
         copy(dst, src, size, kind)
 
@@ -350,7 +362,7 @@ def test_the_store_is_not_emptied_while_a_prompt_is_restored(ending) -> None:
     with gen._lock:  # As a request does.
         assert ask(first + [1]) == 32
     others[0].join(5)
-    assert not others[0].is_alive() and not s.runtime.live and not len(gen._prefixes)
+    assert not others[0].is_alive() and not s.runtime.live and not len(gen._reuse)
 
 
 def test_another_image_does_not_restore_a_stored_prefix() -> None:

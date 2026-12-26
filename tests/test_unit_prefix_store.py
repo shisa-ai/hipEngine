@@ -7,13 +7,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipError
 from hipengine.generation.hy4_gguf import Hy4GGUFGenerator
 from hipengine.generation.prompt_images import PromptImage, place_images
 from hipengine.kvcache.prefix_store import (
-    PrefixStore, eviction_order, prefix_keys, save_copy, stored_prefix_budget,
+    PrefixStore, eviction_order, prefix_keys, stored_prefix_budget,
 )
+from hipengine.kvcache.prompt_parts import SessionState, block_bytes
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.runtime.hy4_device import Hy4DeviceSession
+from tests.support.failures import FAULTS
 
 ROWS, POOL, RANK, KEY = 8, 4, 3, 2
 
@@ -34,11 +38,11 @@ class HostMemory:
     def free(self, ptr):
         del self.live[ptr]
 
-    def memcpy_async(self, dst, src, size, kind, stream):
+    def memcpy(self, dst, src, size, kind):
         ctypes.memmove(dst, src, size)
 
-    def stream_synchronize(self, stream):
-        pass
+    def mem_get_info(self):
+        return 1 << 20, 1 << 20
 
 
 def session(runtime, capacity, ring, position=0):
@@ -60,36 +64,30 @@ def session(runtime, capacity, ring, position=0):
 
 @pytest.mark.parametrize("source_ring, ring", [(13, 13), (13, 9), (9, 15), (40, 11), (8, 40)])
 def test_restored_rows_equal_a_cold_prefill(source_ring, ring):
-    runtime, blocks = HostMemory(), []
-    for end in range(ROWS, 33, ROWS):
-        s = session(runtime, 40, source_ring, end)
-        blocks.append(runtime.malloc(s.prefix_block_bytes))
-        s.save_prefix(blocks[-1])
+    runtime, reuse = HostMemory(), PromptReuse(47)
+    with reuse.prompt(session(runtime, 40, source_ring), range(33)) as run:
+        for end in range(ROWS, 33, ROWS):
+            run._state = SessionState(session(runtime, 40, source_ring, end))
+            run.done(end)
+    assert len(reuse) == 4
     for chunks in range(1, 5):
         cold, warm = session(runtime, 47, ring, chunks * ROWS), session(runtime, 47, ring)
-        warm.load_prefix(blocks[:chunks], range(chunks * ROWS))
+        with reuse.prompt(warm, range(chunks * ROWS + 1)) as run:
+            assert run.start == chunks * ROWS
         for a, b in zip((*cold.arrays, cold.pools), (*warm.arrays, warm.pools), strict=True):
             np.testing.assert_array_equal(a, b)
         assert warm.position == chunks * ROWS and warm.history == (chunks * ROWS - 2, chunks * ROWS - 1)
-
-
-def test_partial_chunks_and_used_sessions_are_refused():
-    runtime = HostMemory()
-    with pytest.raises(RuntimeError, match="full prefill chunk"):
-        session(runtime, 40, 13, ROWS + 1).save_prefix(0)
-    for s, tokens in ((session(runtime, 40, 13, ROWS), ROWS), (session(runtime, 40, 13), ROWS - 1),
-                      (session(runtime, ROWS, 8), ROWS)):
-        with pytest.raises(RuntimeError, match="fresh session"):
-            s.load_prefix([0], range(tokens))
     # A ring shorter than a chunk has already lost some of the chunk's rows.
-    assert not session(runtime, 40, ROWS - 1).prefix_block_bytes
+    assert not block_bytes(session(runtime, 40, ROWS - 1).kv_rows(), ROWS)
+    with pytest.raises(RuntimeError, match="cannot continue"):
+        session(runtime, ROWS, 8).resume(range(ROWS))
 
 
-def store_chunks(store, runtime, prompt, size=16, keep=None):
+def store_chunks(store, runtime, prompt, size=16):
     """Store ``prompt`` one token at a time, each continuing the one before."""
     parent = None
     for end, key in prefix_keys(prompt, range(1, len(prompt) + 1)).items():
-        parent = store.add(key, end, size, lambda: save_copy(runtime, size, lambda block: None), parent=parent, keep=keep)
+        parent = store.add(key, end, size, lambda: store.save_copy(runtime, size, lambda block: None), parent=parent)
         if parent is None:
             break
 
@@ -134,12 +132,47 @@ def test_a_prompt_longer_than_the_store_keeps_its_beginning():
     assert len(store) == 3 and matched(store, range(6)) == 3
 
 
-def test_a_prefix_in_use_is_not_evicted():
+def test_a_borrowed_prefix_is_not_evicted():
     runtime, store = make(3)
     store_chunks(store, runtime, (1, 2))
-    needed = store.find((1, 2, 3))
-    store_chunks(store, runtime, (5, 6, 7), keep=needed)
-    assert matched(store, (1, 2)) == 2 and matched(store, (5, 6, 7)) == 1
+    with store.borrow(store.find((1, 2, 3))):
+        store_chunks(store, runtime, (5, 6, 7))
+        assert matched(store, (1, 2)) == 2 and matched(store, (5, 6, 7)) == 1
+    store_chunks(store, runtime, (5, 6, 7))
+    assert matched(store, (5, 6, 7)) == 3 and not matched(store, (1, 2))
+    with store.borrow(None):
+        pass
+
+
+def test_a_borrowed_prefix_outlives_a_clear():
+    runtime, store = make(9)
+    store_chunks(store, runtime, (1, 2, 3))
+    store_chunks(store, runtime, (7,))
+    entry = store.find((1, 2, 0))
+    states = {link.state for link in entry.chain()}
+    with store.borrow(entry), store.borrow(entry.parent):
+        store.clear()
+        assert set(runtime.live) == states and store.nbytes == 32 and not len(store)
+        assert not matched(store, (1, 2))
+        # Nothing may continue it: a later prompt could not be restored without it.
+        assert store.add(b"x", 3, 16, lambda: pytest.fail("its beginning is gone"), parent=entry) is None
+        store_chunks(store, runtime, (1, 2))  # The same tokens again are new entries.
+        assert len(runtime.live) == 4
+        store.clear()
+        assert set(runtime.live) == states
+    assert not runtime.live and not store.nbytes
+
+
+def test_a_borrowed_prefix_that_cannot_be_released_stays_counted():
+    runtime, store, tried, broken = failing_release()
+    with pytest.raises(OSError, match="busy"):
+        with store.borrow(store.find((1, 0))):
+            store.clear()
+            assert len(tried) == 2  # Not the borrowed one.
+    assert store.nbytes == 16 and set(runtime.live) == broken
+    broken.clear()
+    store.clear()
+    assert not runtime.live and not store.nbytes
 
 
 def test_an_entry_larger_than_the_store_evicts_nothing():
@@ -152,7 +185,7 @@ def test_an_entry_larger_than_the_store_evicts_nothing():
 def test_complete_entries_leave_in_any_order():
     runtime, store = make(2)
     for end, key in prefix_keys(range(3), (1, 2, 3)).items():
-        store.add(key, end, 16, lambda: save_copy(runtime, 16, lambda block: None))
+        store.add(key, end, 16, lambda: store.save_copy(runtime, 16, lambda block: None))
     assert sorted(entry.tokens for entry in store) == [2, 3]
 
 
@@ -162,7 +195,7 @@ def test_failures_store_nothing_and_leak_nothing():
     assert len(store) == 1 and matched(store, (1, 2)) == 1
     runtime.room = 9
     with pytest.raises(TimeoutError):
-        store.add(b"x", 2, 16, lambda: save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
+        store.add(b"x", 2, 16, lambda: store.save_copy(runtime, 16, lambda block: (_ for _ in ()).throw(TimeoutError())))
     assert len(store) == len(runtime.live) == 1 and store.nbytes == 16
 
 
@@ -178,7 +211,38 @@ def test_a_device_fault_is_not_a_shortage_of_memory():
     assert not len(store) and not store.nbytes
 
 
-def failing_release(blocks=9):
+@pytest.mark.parametrize("copy_error", [ValueError("layout"), HipError(719, "launch failure"), KeyboardInterrupt()])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_failed_copy_that_is_not_released_still_has_an_owner(copy_error, known):
+    """L-R8. Nobody but the store knows of the block: it never became an entry."""
+    runtime, store = make(9)
+    store_chunks(store, runtime, (1,))
+    tried, free = [], store._release
+
+    def release(block):
+        tried.append(block)
+        if len(tried) == 1:
+            raise OSError("busy") if known else HipError(709, "context is destroyed")
+        free(block)
+
+    def fail(block):
+        raise copy_error
+
+    store._release = release
+    with pytest.raises((OSError, HipError)) as caught:
+        store.add(b"x", 2, 16, lambda: store.save_copy(runtime, 16, fail))
+    assert caught.value.__context__ is copy_error
+    assert len(store) == 1 and len(runtime.live) == 2 and store.nbytes == 32
+    store.clear()
+    known = known and not isinstance(copy_error, HipError)
+    # A release that may have happened is not repeated: the address may belong to somebody else by now.
+    assert len(runtime.live) == (0 if known else 1) and store.nbytes == (0 if known else 16)
+    assert tried.count(tried[0]) == (2 if known else 1)
+    store.clear()
+    assert len(tried) == (3 if known else 2)
+
+
+def failing_release(blocks=9, error=OSError("busy")):
     """A store of three one-token prompts whose first block cannot be released until ``broken`` is empty."""
     runtime, store = make(blocks)
     for token in (1, 2, 3):
@@ -188,7 +252,7 @@ def failing_release(blocks=9):
     def release(block):
         tried.append(block)
         if block in broken:
-            raise HipError(719, "launch failure")
+            raise error
         free(block)
 
     store._release = release
@@ -197,11 +261,11 @@ def failing_release(blocks=9):
 
 def test_a_failed_release_keeps_neither_the_others_nor_the_record_of_it():
     runtime, store, tried, broken = failing_release()
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store.clear()
     assert len(tried) == 3 and not len(store) and matched(store, (1,)) == 0
     assert set(runtime.live) == broken and store.nbytes == 16  # Still held, and still counted.
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store.clear()
     broken.clear()
     store.clear()
@@ -210,11 +274,50 @@ def test_a_failed_release_keeps_neither_the_others_nor_the_record_of_it():
     assert len(tried) == 5
 
 
+def test_a_release_that_faults_is_counted_and_not_repeated():
+    runtime, store, tried, broken = failing_release(error=HipError(719, "launch failure"))
+    with pytest.raises(HipError):
+        store.clear()
+    broken.clear()
+    store.clear()
+    assert len(tried) == 3 and len(runtime.live) == 1 and store.nbytes == 16
+    store_chunks(store, runtime, (4,))  # The store goes on with the rest of its budget.
+    assert matched(store, (4,)) == 1 and store.nbytes == 32
+
+
+@pytest.mark.parametrize("fault_first", [False, True])
+@pytest.mark.parametrize("name", FAULTS)
+def test_no_failed_release_hides_a_device_fault(fault_first, name):
+    """L-R11. Whatever failed before or after it."""
+    runtime, store = make(9)
+    for token in (1, 2, 3):
+        store_chunks(store, runtime, (token,))
+    first, second, third = (store.find((token, 0)).state for token in (1, 2, 3))
+    errors = dict(zip((first, second), (FAULTS[name](), OSError("busy"))[:: 1 if fault_first else -1], strict=True))
+    tried, free = [], store._release
+
+    def release(block):
+        tried.append(block)
+        if block in errors:
+            raise errors[block]
+        free(block)
+
+    store._release = release
+    with pytest.raises(ExceptionGroup) as caught:
+        store.clear()
+    assert is_device_fault(caught.value) and set(caught.value.exceptions) == set(errors.values())
+    assert third not in runtime.live and store.nbytes == 32
+    busy = second if fault_first else first
+    del errors[busy]
+    store.clear()  # Only what is known to have failed is tried again.
+    assert tried == [first, second, third, busy] and store.nbytes == 16
+
+
 def test_an_evicted_prefix_that_is_not_released_uses_the_budget():
     runtime, store, tried, broken = failing_release(3)
     for token in (2, 3):  # The first is the oldest.
         store.find((token, 0))
-    with pytest.raises(HipError):
+    with pytest.raises(OSError):
         store_chunks(store, runtime, (4,))
     assert len(store) == 2 and store.nbytes == 48 and matched(store, (1,)) == 0
     store_chunks(store, runtime, (4,))
@@ -229,7 +332,8 @@ def test_only_a_shortage_of_memory_drops_the_prompts_for_a_new_request(code, dro
     runtime, store = make(9)
     store_chunks(store, runtime, (1, 2))
     generator, tries = object.__new__(Hy4GGUFGenerator), []
-    generator._prefixes = store
+    generator.reuse = PromptReuse(64)
+    generator.reuse._store = store
 
     def make_session(needed, prompt_length):
         tries.append(len(store))
@@ -239,7 +343,7 @@ def test_only_a_shortage_of_memory_drops_the_prompts_for_a_new_request(code, dro
 
     generator._make_session = make_session
     if dropped:
-        assert generator._open_session(4, 3) == "session" and tries == [2, 0]
+        assert generator._open_session(4, 3) == "session" and tries == [2, 1]
     else:
         with pytest.raises(HipError, match="719"):
             generator._open_session(4, 3)
@@ -292,7 +396,7 @@ def test_hy4_gives_up_stored_prefixes_before_a_session_takes_the_last_memory(mon
     for n in range(4):
         parent = store.add(bytes([n]), n + 1, gib, lambda: "state", parent=parent)
     generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
-    generator._prefixes = store
+    generator.reuse = store
     # System memory is what runs out here: the GPU's own limit still looks fine.
     generator.weights = SimpleNamespace(runtime=SimpleNamespace(mem_get_info=lambda: (90 * gib, 120 * gib)))
     monkeypatch.setattr(hy4_gguf, "host_available_bytes", lambda: memory["free"])
@@ -306,6 +410,7 @@ def test_hy4_refuses_a_session_that_does_not_fit(monkeypatch):
 
     gib = 1 << 30
     generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    generator.reuse = hy4_gguf.PromptReuse(4096)
     generator.weights = SimpleNamespace(runtime=SimpleNamespace(mem_get_info=lambda: (11 * gib, 120 * gib)))
     monkeypatch.setattr(hy4_gguf, "host_available_bytes", lambda: None)
     generator._make_room(9 * gib)

@@ -12,7 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -21,7 +21,7 @@ from hipengine.generation.nemochonk import NemochonkGenerator
 from hipengine.generation.registry import GenerationRequest
 from hipengine.loading.safetensors import load_weight_index
 from hipengine.models.nemochonk import NEMOCHONK
-from hipengine.runtime.nemochonk_device import NemochonkBatchSegment
+from hipengine.runtime.nemochonk_device import NemochonkBatchSegment, NemochonkSlot
 
 _PROMPT_TEXT = (
     "The capital of France is Paris. In the beginning, the universe was small "
@@ -51,7 +51,7 @@ def _load_generator(model_path: Path, context_length: int) -> NemochonkGenerator
         backend="hip_gfx1151",
         context_length=context_length,
     )
-    generator._prefix_cache_mode = "radix"
+    generator._reuse.mode = "radix"
     return generator
 
 
@@ -227,18 +227,18 @@ def run_paged_pressure(
     generator = _load_generator(model_path, context_length)
     try:
         device = generator._ensure_runner()
-        device.clear_prefixes()
+        reuse = generator._reuse
         prompt_prefix = _make_prompt(generator, 512)
-        device.forward_batch(
-            [NemochonkBatchSegment(0, prompt_prefix, 0)],
-            compute_logits=False,
-        )
-        entry = device.save_prefix_tokens(
-            prompt_prefix, len(prompt_prefix), slot=0
-        )
-        if entry is None:
+        device.reset_slot(0)
+        with reuse.prompt(NemochonkSlot(device, step=512), prompt_prefix) as run:
+            device.forward_batch(
+                [NemochonkBatchSegment(0, prompt_prefix, 0)],
+                compute_logits=False,
+            )
+            run.done(len(prompt_prefix))
+        if len(reuse) != 1:
             raise RuntimeError("prefix checkpoint was not saved")
-        prefix_pages = len(entry.pages)
+        prefix_pages = device.kv_store.prefix_pages_for_position(len(prompt_prefix))
         device.reset_slot(0)
         used_after_prefix = device.kv_store.used_pages
         prompt_full = _make_prompt(generator, context_length)
@@ -255,7 +255,7 @@ def run_paged_pressure(
             raise RuntimeError("full-context prefill returned no logits")
         used_after_full = device.kv_store.used_pages
         free_after_full = device.kv_store.free_page_count
-        entries_after_full = device.prefix_cache_observability()["entries"]
+        entries_after_full = len(reuse)
         max_pages = (context_length + device.kv_page_size - 1) // device.kv_page_size
         device.reset_slot(0)
         used_after_reset = device.kv_store.used_pages

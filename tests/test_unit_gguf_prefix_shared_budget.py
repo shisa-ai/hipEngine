@@ -48,6 +48,7 @@ def test_unpaired_provider_owners_consume_shared_idle_allowance():
     runner._prefix_snapshot_limit = 4
     runner._prefix_retained_limit = 4
     runner._prefix_retained_state_bytes_limit = 50
+    runner._prefix_state_reserved_bytes = (60, 30)
     runner._trim_prefix_snapshots()
     assert calls == [10]
 
@@ -115,6 +116,7 @@ def test_trim_prices_idle_pool_against_remaining_byte_budget():
     runner._prefix_snapshot_limit = 4
     runner._prefix_retained_limit = 4
     runner._prefix_retained_state_bytes_limit = 50
+    runner._prefix_state_reserved_bytes = (60, 30)
     runner._available = []
     runner._rows = {}
     runner._trim_prefix_snapshots()

@@ -2990,8 +2990,12 @@ class Qwen35GGUFBringupGenerator:
         outside the pool: packed execution scratch, the prefill transient, the
         speculative draft footprint, and the untracked-memory reserve. ``None``
         when the route cannot be priced (the pool keeps its fixed reserve).
+
+        ``prefix_state_reserved_bytes`` then holds the part of it that is for the
+        state of prompt prefixes: that of captures, and that of retained prompts.
         """
 
+        self.prefix_state_reserved_bytes = (0, 0)
         signature = getattr(self, "_prepared_kv_signature", None) or ("bf16",)
         try:
             terms = self._capacity_route_terms(
@@ -3022,7 +3026,9 @@ class Qwen35GGUFBringupGenerator:
                     reserve += int(resolver(positions))
             if terms.get("transient_bytes_resolver") is None:
                 reserve += int(terms["transient_bytes_per_token"]) * positions
-            return reserve + int(terms.get("transient_fixed_bytes", 0) or 0)
+            reserve += int(terms.get("transient_fixed_bytes", 0) or 0)
+            self.prefix_state_reserved_bytes = terms["_prefix_state_reserved_bytes"]
+            return reserve
         except Exception as exc:  # noqa: BLE001 - the pool keeps its fixed reserve
             _LOGGER.warning("GGUF KV pool execution reserve unavailable: %s", exc)
             return None
@@ -3212,14 +3218,14 @@ class Qwen35GGUFBringupGenerator:
             )
 
         prefix_mode = self._sizing_prefix_cache_mode()
-        snapshot_bytes = 0
+        capture_bytes = retained_bytes = 0
         if server_pool and prefix_mode != "off":
             # Prefix snapshots clone one slot's hybrid state: up to ``capacity``
             # transient captures plus the retained set within its byte budget,
             # and one more while a new capture exists before the trim runs.
             per_snapshot = _gguf_packed_state_linear_bytes(shared_runner, slot_count=1)
-            retained = _gguf_prefix_reserved_state_bytes(capacity, per_snapshot)
-            snapshot_bytes = (capacity + 1) * per_snapshot + retained
+            retained_bytes = _gguf_prefix_reserved_state_bytes(capacity, per_snapshot)
+            capture_bytes = (capacity + 1) * per_snapshot
 
         def checkpoint_bytes(max_positions: int) -> int:
             plan = lifetime_plan(max_positions)
@@ -3258,7 +3264,7 @@ class Qwen35GGUFBringupGenerator:
 
         def post_pool_workspace(max_positions: int) -> int:
             return (
-                packed_scratch(max_positions) + snapshot_bytes
+                packed_scratch(max_positions) + capture_bytes + retained_bytes
                 + checkpoint_bytes(max_positions) + gapped_scratch(max_positions)
             )
 
@@ -3381,6 +3387,7 @@ class Qwen35GGUFBringupGenerator:
             # creation, for the pool's execution reserve.
             "_gapped_scratch_bytes_resolver": gapped_scratch,
             "_packed_scratch_bytes_resolver": post_pool_workspace,
+            "_prefix_state_reserved_bytes": (capture_bytes, retained_bytes),
             # ``configure_engine_loop`` caps the pool's idle floor at one
             # full-context request, which the KV term already prices.
             "kv_pool_floor_pages": 0,
@@ -7358,6 +7365,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     # qualified; this capability alone prevents long-prefill ITL starvation.
     supports_prefill_decode_same_round = True
     supports_multiple_prefill_quanta_per_round = False
+    # Device memory that sizing left out of the KV pool for the state of prompt
+    # prefixes: that of captures, and that of retained prompts.
+    _prefix_state_reserved_bytes = (0, 0)
 
     def __init__(
         self,
@@ -7412,7 +7422,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             )
         )
         self._prefix_host_bytes_limit = self._prefix_retained_state_bytes_limit
-        self._prefix_state_unit_bytes = 0
         self._prefix_arena_pools: dict[int, Any] = {}
         self._prefix_retained_evictions_by_reason: dict[str, int] = {}
         self._prefix_snapshot_promotions = 0
@@ -7979,6 +7988,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 max_positions=int(scratch.max_positions),
                 serving_capacity=int(self.capacity),
             )
+            self._prefix_state_reserved_bytes = self.generator.prefix_state_reserved_bytes
         setattr(factory_session, "kv_pool_execution_reserve_bytes", execution_reserve)
         # The global pool releases a fully idle grown tail after the same grace
         # period the legacy chunk pool uses; without it an idle barrier would
@@ -9464,10 +9474,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         except BaseException:
             close = getattr(snapshot, "close", None)
             if callable(close):
-                try:
-                    close()
-                except BaseException:
-                    pass
+                close()
             raise
 
     def _retained_prefix_device_bytes(
@@ -9580,23 +9587,19 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _settle_stored_state(self, retained: Sequence[tuple[int, ...]]) -> bool:
         """Free idle arenas, and charge the pool for all state the device still holds.
 
-        Sizing set state aside for one retained prompt per slot and for the captures
-        of running requests. What is beyond that counts in the pool's budget. An
-        evicted snapshot is not free memory yet: its arena waits for the next capture,
-        and one whose copies may still run waits in quarantine. False when the pool is
-        over its budget.
+        Sizing left memory out of the pool for the captures of running requests and for
+        one retained prompt per slot. What is beyond that counts in the pool's budget,
+        whatever holds it. An evicted snapshot is not free memory yet: its arena waits
+        for the next capture, and one whose copies may still run waits in quarantine.
+        False when the pool is over its budget.
         """
 
-        entries = self._prefix_state_snapshots
-        keep = set(retained)
-        others = [key for key in entries if key not in keep]
-        sizes = [self._retained_prefix_device_bytes((key,)) for key in entries]
-        unit = self._prefix_state_unit_bytes = max([getattr(self, "_prefix_state_unit_bytes", 0), *sizes])
-        slots = max(1, int(self.capacity))
+        capture_reserve, retained_reserve = self._prefix_state_reserved_bytes
         state = self._retained_prefix_device_bytes(retained, all_provider=True)
-        captures = self._retained_prefix_device_bytes(others)
-        room = _gguf_prefix_reserved_state_bytes(slots, unit) - state
-        capture_room = (slots + 1) * unit - captures
+        # Memory that a capture shares with a retained prompt counts once.
+        captures = self._retained_prefix_device_bytes(tuple(self._prefix_state_snapshots), all_provider=True) - state
+        room = retained_reserve - state
+        capture_room = capture_reserve - captures
         idle_room = max(0, room) + max(0, capture_room)
         # An operator's limit covers idle arenas too.
         allowed = min(idle_room, max(0, self._prefix_retained_state_bytes_limit - state))

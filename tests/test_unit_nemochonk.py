@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from hipengine.kvcache.prompt_reuse import PromptReuse
 from hipengine.loading.nemochonk import (
     NemochonkHostWeights,
     expected_nemochonk_tensors,
@@ -799,7 +800,7 @@ def test_mtp_telemetry_publishes_server_accounting_block():
     }
     telemetry = NemochonkGenerator._mtp_telemetry(
         stats,
-        prompt_tokens=7,
+        PromptReuse(1024).unread(range(7)),
         generated_tokens=6,
         sampler_mode="greedy",
         execution_path="nemochonk_mtp_device_resident",
@@ -817,14 +818,14 @@ def test_mtp_telemetry_publishes_server_accounting_block():
     assert block["plan_group_rows"] == 1
     assert "output_spans" not in block
     assert telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+    run = PromptReuse(1024).unread(range(520))
+    run.start = 512
     cached = NemochonkGenerator._mtp_telemetry(
         stats,
-        prompt_tokens=520,
+        run,
         generated_tokens=6,
         sampler_mode="greedy",
         execution_path="nemochonk_resident_mtp_batch",
-        reused_tokens=512,
-        prefix_cache_mode="radix",
     )
     prefix = cached.diagnostics["prefix_cache"]
     assert prefix["mode"] == "radix"
@@ -1315,14 +1316,22 @@ def _resident_with_rows(*sizes, prefix_cache="off"):
     from types import SimpleNamespace
 
     from hipengine.generation.nemochonk import NemochonkResidentModelRunner
+    from hipengine.kvcache.prompt_reuse import PromptReuse, PromptRun
+
+    def reading(prompt):
+        run = PromptRun(PromptReuse(prompt), prompt, SimpleNamespace(
+            step=512, follows=False, reaches=lambda end, cursor: end == cursor))
+        run._names = dict.fromkeys(range(512, prompt + 1, 512), b"") if prefix_cache != "off" else {}
+        return run
 
     resident = object.__new__(NemochonkResidentModelRunner)
     resident._prefill_chunk_size = 512
-    resident.generator = SimpleNamespace(_prefix_cache_mode=prefix_cache)
+    resident.generator = SimpleNamespace(prefix_cache_mode=prefix_cache)
     resident._rows = {
         index: SimpleNamespace(
             prompt_ids=(1,) * prompt,
-            request=SimpleNamespace(max_tokens=output, resident_session_cache_action=None),
+            request=SimpleNamespace(max_tokens=output),
+            reading=reading(prompt),
             slot=None,
             position=0,
             prefill_tokens_seen=0,

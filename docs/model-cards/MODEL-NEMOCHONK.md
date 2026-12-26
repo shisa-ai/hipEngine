@@ -55,7 +55,7 @@ fields return a parameter-specific HTTP 400 before sampling. See
 | Vocabulary / head | 262144, untied BF16 LM head |
 | Context | checkpoint declares 1,048,576; the default is that or [what memory holds](../API.md#context-length), and at least 32768; set `max_sequence_length` or `--max-context-tokens` to choose |
 | KV pool | requests and stored prefixes share pages: 4 GiB, or one full context if that is larger, or every slot (at least four with the prefix cache on) at full context if that is smaller. A request reserves its prompt and output limit and queues until they fit |
-| Stored prefixes | recurrent state every 512 tokens at most, 27 MB each, within 2 GiB; their KV pages are shared with the pool |
+| Stored prefixes | recurrent state at the last two 512-token positions of a prompt, 28 MB each, within a quarter of the free memory and at most 32 GiB; their KV pages are shared with the pool. Earlier turns of a conversation are dropped first. A beginning that several prompts share counts as much as a latest turn |
 | Prompt calls | 4096 tokens until a request generates, then 512; stops at the last two 512-token positions when the prefix cache is on |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
 | Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
@@ -71,11 +71,11 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning, vision tensor planning/reading |
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools, tool results and image parts |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
-| `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
+| `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store, the state that a stored prompt consists of (`NemochonkSlot`), batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), WMMA sparse/dense MQA prefill attention, FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four/eight/sixteen-row row-tile linear |
-| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
+| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
 | `hipengine/chat/nemochonk.py` | Mistral v15 `[THINK]`/`[TOOL_CALLS]` reasoning and tool-call parser |
 | `hipengine/generation/grammar.py` | Tekken tokenizer adapter, Mistral v15 special-token tool grammar and optional `[THINK]` prefix wrapper |
 | `hipengine/generation/nemochonk_multimodal.py` | Pixtral image preprocessing, patch columns and image token layout |
@@ -608,7 +608,7 @@ elementwise/normalization glue.
   with W8 rowtile4/8/16 and F32-output rowtile4/8 projection tiles. Target and
   MTP KV caches share a paged pool with copy-on-write pages; retained
   512-token prefix entries are shared across slots and sessions for AR and MTP
-  requests. MTP prefix reuse restores target state, saved target hidden rows
+  requests. MTP prefix reuse restores target state, the last target hidden row
   and MTP KV pages/position, so the drafter resumes from the shared prefix.
   Multi-token stop sequences and AR logprobs/top_logprobs are supported in
   resident serial and batched paths, including streaming logprob chunks;

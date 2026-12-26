@@ -42,7 +42,8 @@ Requests and stored prefixes share the KV pool. It holds every slot at full
 context, and at least four contexts while the prefix cache is on, up to 4 GiB
 (about 540,000 tokens), or one full context if that is larger. A request reserves
 its prompt and output limit, and waits in the queue until that much is free.
-Each stored prefix also keeps 59 MB of recurrent state, up to 2 GiB in total.
+Each stored prefix also keeps 59 MB of recurrent state. All of them together use up
+to a quarter of the memory that is free once the model is loaded.
 A new request joins the ones already generating. While its prompt runs, each
 512-token step pauses their replies for up to 1.3 s.
 

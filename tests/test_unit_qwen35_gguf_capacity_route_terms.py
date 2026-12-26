@@ -296,6 +296,17 @@ def test_capacity_prices_resumable_checkpoint_allocator(monkeypatch, positions, 
         checkpoints
         + gguf_runner._gguf_packed_state_linear_bytes(runner, slot_count=capacity)
     )
+    # What the generator reports as set aside for prefix state is what the pool really left out.
+    captures, retained = generator.prefix_state_reserved_bytes
+    monkeypatch.setattr(generator, "_sizing_prefix_cache_mode", lambda: "off")
+    without = generator.kv_pool_execution_reserve_bytes(runner, max_positions=positions, serving_capacity=capacity)
+    assert captures + retained == reserve - without > 0
+    assert generator.prefix_state_reserved_bytes == (0, 0)
+    monkeypatch.setattr(generator, "_capacity_route_terms", lambda *_args, **_kwargs: {})
+    generator.prefix_state_reserved_bytes = (1, 1)  # A route without a price sets nothing aside.
+    assert generator.kv_pool_execution_reserve_bytes(
+        runner, max_positions=positions, serving_capacity=capacity) is None
+    assert generator.prefix_state_reserved_bytes == (0, 0)
 
 
 def test_bf16_mtp_prices_verify_rows_and_scales_with_width(monkeypatch) -> None:

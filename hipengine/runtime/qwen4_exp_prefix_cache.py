@@ -35,7 +35,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from hipengine.core.hip import HipMemcpyKind, is_device_fault
+from hipengine.core.failure import is_device_fault
+from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import DeviceBuffer, free, malloc
 from hipengine.kvcache.host_parking import (
     DEFAULT_SLAB_BYTES,
@@ -1140,7 +1141,9 @@ class Qwen4ExpPrefixCache:
             except MemoryError:
                 if not self._evict_oldest_parked_lineage(protected_parked):
                     return False
-            except Exception:
+            except Exception as error:
+                if is_device_fault(error):
+                    raise
                 self.counters["host_park_failures"] += 1
                 return False
         offset = 0
@@ -1159,10 +1162,7 @@ class Qwen4ExpPrefixCache:
                     offset=offset,
                 )
         except Exception as error:
-            try:
-                arena.free(extent)
-            except Exception:
-                pass
+            arena.free(extent)
             if is_device_fault(error):
                 raise
             self.counters["host_park_failures"] += 1

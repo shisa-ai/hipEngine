@@ -17,11 +17,13 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3 | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting | Generators no longer implement common policy |
-| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract | The existing strategies work without their own coordination |
-| **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay | Drafting does not turn off reuse of the target's state |
-| **P6. Inheritance** | Capabilities come from the registered backend and model metadata | An ordinary new model reuses prompts with no prefix code |
-| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure | Correct output, real reuse, safe eviction and true accounting |
+| **P3. Coordinator** | One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families) and [NemoChonk](#nemochonk-and-the-parts-of-a-state) use it | Generators no longer implement common policy |
+| **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state). Open: [shared segments and storage on the host](#what-qwen-needs-from-the-contracts) | The existing strategies work without their own coordination |
+| **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
+| **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
+| **P7. Qualification** | Direct, resident, streaming and server routes, under concurrency and memory pressure. Under way for the three families that moved | Correct output, real reuse, safe eviction and true accounting |
+
+P3 to P5 overlap, and work done in one of them is not repeated in another. What counts is the last column.
 
 Take Hy4 and Muse Glimmer as the first pair. NemoChonk is the counterexample with recurrent state. Qwen's paged and DMS paths check that the contract is not just a wrapper around copied blocks. Do not force one physical representation on all of them.
 
@@ -34,11 +36,11 @@ Every fix or stage lands alone, and the default path keeps working after each.
 | Turning the cache off in Muse Glimmer or NemoChonk could free blocks that a restore was reading | Configuration, clearing and shutdown take the generator's lock, as in Hy4. NemoChonk's resident steps take it too. Turning the cache off also empties the drafter's store |
 | A NemoChonk save that failed late kept its memory and pages, with no entry to evict | Each hold is on the entry as soon as it exists. A failure releases all of them |
 | When one release failed, `clear` lost the other entries, and `remove` stopped counting the entry | The store tries every entry. One that fails can no longer be matched, still counts in its bytes and is tried again by the next `clear`. The first error is raised |
-| Any `RuntimeError` counted as a lack of memory, also a device fault | `is_out_of_memory` in `core/hip.py` recognizes only a real shortage. Everything else is raised |
+| Any `RuntimeError` counted as a lack of memory, also a device fault | `is_out_of_memory` in `core/failure.py` recognizes only a real shortage. Everything else is raised |
 
 `test_unit_prefix_store.py`, `test_unit_nemochonk_prefix.py` and `test_unit_muse_glimmer_prefix_reuse.py` cover each case and fail on the old code. No ordinary server request is known to reach the first one, because the engine loop is the only driver.
 
-The lock is enough while one thread runs a model. A **lease** is the general answer: a match borrows its entry until the last read from it ends, and eviction leaves borrowed entries alone. It belongs to P3.
+The lock is enough while one thread runs a model. The general answer is the lease that the [coordinator](#one-coordinator) uses.
 
 ## Retention follows memory
 
@@ -49,10 +51,12 @@ Qwen GGUF kept one finished prompt per request slot. Eight agents that took turn
 | The limit is a quarter of the memory that is free once the weights are loaded, from 1 to 32 GiB. An operator can still set a count or a size | `stored_prefix_budget` |
 | An earlier turn goes before any conversation's latest turn. A beginning that several conversations share counts as a latest turn | `eviction_order` |
 | A pool short of pages grows and keeps stored prompts, while they are within the limit and half of the pool's budget stays for requests. Otherwise one prompt goes, and the pool looks again | `GlobalDeviceKVPool` |
-| All state on the device counts in the pool's budget, less what context sizing set aside. Pages and scratch memory of requests go before it | `_settle_stored_state` |
+| All state on the device counts in the pool's budget, less what context sizing set aside. Sizing records that amount, and nothing that is stored later changes it. Pages and scratch memory of requests go before stored state | `_settle_stored_state` |
 | A long prompt no longer needs its pages in one run | Admission |
 
 The review of this change found that an evicted state stopped counting while its memory waited for the next capture. Now idle memory beyond what sizing set aside goes back to the device first, and memory in quarantine counts until it is free. A scratch allocation that competes for it is the regression test.
+
+A second review found that the amount set aside was worked out from the largest state seen so far. A drafter's checkpoint on the device or the padding of an arena raised it, and memory that sizing had never left out was not charged. It is now the number that sizing used. The live test does not trust that record: it sizes the context once more without the cache and compares.
 
 Four quantities stay apart, in the rules and in the server's report. A strategy may add them up where its hardware allows it, but the shared policy must not:
 
@@ -101,13 +105,13 @@ Read from the code on 26 December 2026.
 | Qwen GGUF, DMS from a metadata path | Compact snapshot, partly on the host | `DMSPrefixCache` | Whole prompt and block boundaries | 16 entries, 4 GiB |
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
 | Qwen 4 | Shared row segments and a private recurrent copy, with host parking | `Qwen4ExpPrefixCache` | First block, even spacing, where two prompts parted, end | Half of the free memory, at most 32 GiB, and 64 entries |
-| Hy4 | Copied blocks | `PrefixStore` | 512 tokens | One full context |
-| Muse Glimmer | Live session and copied blocks | `PrefixStore`, a second one for DFlash | 1,024 tokens | A quarter of the free memory, at most 8 GiB; 1 GiB for DFlash |
-| NemoChonk | Recurrent copy and shared pages, target and MTP | `PrefixStore` | The last two multiples of 512 tokens | 1 GiB, and pages on demand |
+| Hy4 | Copied blocks | `PromptReuse` | 512 tokens | A quarter of the free memory, at most 32 GiB; one full context if that fits in half of it |
+| Muse Glimmer | Live session and copied blocks | `PromptReuse`, and a `PrefixStore` for DFlash | 1,024 tokens | The same; 1 GiB for DFlash |
+| NemoChonk | Recurrent copy and shared pages; for drafts also the drafter's pages and one hidden row | `PromptReuse` | The last two multiples of 512 tokens | A quarter of the free memory, at most 32 GiB, and pages on demand from a pool of at least four contexts |
 | Laguna | Live session of the last conversation | None | End of the reply | One conversation, 15 minutes |
 | Gemma 4, Inkling 2, dense Llama, PARO, Maple | None | | | |
 
-`BackendRadixCache` in `kvcache/backend_prefix.py` already has scopes, leases, limits per tenant and a ledger. Only `DenseKVCacheBackend` uses it, and no generator uses that. P3 either builds on it or removes it. A third coordinator beside these two would be a mistake.
+`BackendRadixCache` in `kvcache/backend_prefix.py` has scopes, leases, limits per tenant and a ledger. Only `DenseKVAdmissionManager` uses it, and no generator uses that. [P3](#one-coordinator) takes over its rules and removes it.
 
 ### Differences with a reason in the architecture
 
@@ -125,15 +129,185 @@ Read from the code on 26 December 2026.
 | Is the cache on? | Eight owners read the mode. Qwen 4 refuses a change while requests run, others wait for a lock, and Laguna never reads it: `--prefix-cache off` does not stop its reuse | P3 |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
 | What names a prefix? | Token ids in Qwen, Qwen 4, DMS, MTP and Laguna. Token ids and image tags in the shared store. Muse Glimmer's drafter leaves the tags out. No image request reaches a store without tags today: Qwen 4 answers them on a route of its own | P3 |
-| Who may reuse? | Content decides, except in Laguna and for text on NemoChonk's direct route, which need a `resident_session_key`. A key may be a hint; it should not be a condition | P3 |
+| Who may reuse? | Content decides, except in Laguna, which needs a `resident_session_key`. A key may be a hint; it should not be a condition | P3 |
 | Where to save? | Each store has its own rule. The common part is: the end of the prompt, a little before it, and where two prompts parted | P3, with the positions a family allows as input |
-| What to drop first? | Least recently used in Hy4, Muse Glimmer, NemoChonk, DMS and DFlash2. Qwen keeps every conversation's latest turn, Qwen 4 protects what was reused | P3, from `eviction_order` |
+| What to drop first? | `eviction_order` in the coordinator and in Qwen: every conversation's latest turn stays longer than its earlier ones. Least recently used in DMS and DFlash2. Qwen 4 protects what was reused | P3 |
 | How much to keep? | A quarter or half of the free memory, a fixed size, one full context, four copies or one conversation | P3, from `stored_prefix_budget` |
-| What happens when memory runs out? | Qwen's pool asks for pages. NemoChonk drops entries for pages. Hy4 drops everything when a session does not fit. Muse Glimmer and Qwen 4 are not asked | P3 |
+| What happens when memory runs out? | Qwen's pool asks for pages. The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short. Qwen 4 is not asked | P3 |
 | The same prompt again | Qwen 4 and DMS answer from stored logits. The others compute the last tokens again | P3 |
 | Store on the host | Qwen 4, DMS and the MTP checkpoints, each in its own way | P4 |
-| A failed restore | Every family raises a device fault. Qwen 4 did not until this inventory found it: it went on with a cold prompt, or without the checkpoint. After other errors it still does, and the others raise them | P3 |
+| A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors Qwen 4 starts cold, Qwen GGUF's MTP goes on without drafts, and the others raise them | P3 |
 | What a request reports | `prefix_cache` in all but Laguna, which has its own names, so the server shows no `cached_tokens` for it | P3 |
+
+## One coordinator
+
+Decided on 26 December 2026, before any code of P3. There is one coordinator, in `hipengine/kvcache/`, and it owns every decision. What exists now becomes a part of it or goes:
+
+| Today | Becomes |
+| --- | --- |
+| `PrefixStore` | The coordinator's index of entries. An entry's state stays opaque, so pages, copied blocks and recurrent copies all fit |
+| `RadixCache` | The page index inside the shared-page strategy. It owns references to pages and decides nothing |
+| `BackendRadixCache` | Removed, once Qwen's paged path has moved. Until then it gets no new user. Its entries can only be pages of one global pool, so it cannot hold the other kinds of state |
+| Lookup, budget, checkpoints, eviction and reports in the generators | The coordinator |
+
+Three rules of `BackendRadixCache` carry over:
+
+- **Scope.** `PrefixCompatibilityKey` becomes the scope of every entry: model and weights, KV representation and how it is executed, position encoding, adapter, drafter, and a namespace. Tokens and the content of images name the entry within its scope. These are properties of the state. They are never a list of models that may use the cache.
+- **Lease.** A match borrows its entries until the last read from them ends. Eviction, clearing and shutdown leave borrowed entries alone, and the end of the lease releases what was cleared meanwhile.
+- **Generation.** An entry from before the pool or the session was rebuilt never matches.
+
+Its page limits per tenant do not carry over: nothing in the server names a tenant. The namespace is where one would go.
+
+Every request goes through the same steps:
+
+1. Resolve the configuration and the scope.
+2. Find the longest stored beginning that the family can use, and borrow it.
+3. Restore it, or start cold.
+4. Read the rest of the prompt.
+5. Save checkpoints.
+6. End the lease.
+7. Keep, evict or release.
+
+A family supplies only what its architecture decides: how large a piece of state is, how to copy it out and back or how to share it, and at which positions that is possible.
+
+The coordinator enforces these results, and its tests are the acceptance criteria of P3:
+
+| Event | Result |
+| --- | --- |
+| Nothing matches | Cold |
+| Not enough memory for something optional | No checkpoint |
+| The state cannot be represented | No checkpoint, or another form that is allowed |
+| A restore fails and the reset is proven | Cold |
+| A restore fails and the state is unknown | The request is contained, or the engine stops |
+| A device fault | Raised |
+| A copy fails before its entry exists, and releasing the block fails too | As the next two rows. The store owns the block from its allocation on |
+| A release fails on the host | The memory stays counted and has an owner, which tries again |
+| A release reports a device fault | The memory stays counted, and nobody releases it again. It may be free already, and its address may belong to somebody else |
+
+The order is Hy4 and Muse Glimmer, NemoChonk, Qwen GGUF, Qwen 4 and DMS, then the drafters. The first stage already includes the test of P6 in a small form: a synthetic paged-attention model on an existing backend reuses its prompt without any cache method. If that needs a hook, the contract is wrong, and it is cheaper to learn that before five families use it.
+
+### The first two families
+
+`PromptReuse` in `kvcache/prompt_reuse.py` is the coordinator, and Hy4 and Muse Glimmer have no cache policy of their own any more. A session states five things, and it runs on the first four of them anyway:
+
+| Fact | Used for |
+| --- | --- |
+| Its K/V arrays: address, bytes per row, rows held, tokens per row | Copying a step out and back. Hy4's sliding rings and pooled groups and Muse Glimmer's plain rows need no code of their own |
+| Tokens per prefill step | Where to save, and where a prompt can resume with the arithmetic of a cold one |
+| The tokens whose rows it holds | What a prompt can still use of the session itself |
+| How to continue after a given beginning | The cursor after a restore, and the reset after a failed one |
+| Whether it stays for the next request | A session that ends saves each step. One that stays saves only what another prompt overwrites |
+
+What changed for users of these models: turning the cache off no longer waits for a restore. Memory pressure costs Hy4 a few stored steps and not all of them. In Muse Glimmer stored prompts now make room for the vision tower and the drafter.
+
+`test_unit_prompt_reuse.py` has the small form of the P6 test: a model with one full and one sliding attention layer, which states these facts and reuses prompts, with the logits of a cold run. It found one rule that no family needed so far: a ring that has dropped rows cannot go back, so a session that stays must not offer an earlier beginning. The generator still has to call the coordinator around its prefill loop. Moving that call into shared code is the rest of P6.
+
+Muse Glimmer's drafter keeps its own store until the last stage.
+
+### What the next families have to show
+
+`PromptReuse` was generic for copied rows. It did not follow that it was generic for reuse. So the copying became one storage strategy, and the life of a stored prompt stays above it:
+
+| The coordinator | The strategy |
+| --- | --- |
+| Whether the cache is on, and what a prompt matches | Which stored states fit the session |
+| Which checkpoint to take | Where one is possible |
+| Borrowing, retiring, and what gives way when memory runs out | How to copy or share a state, how to release it, and how much memory that frees |
+| What a request reports | What really ran |
+
+A recurrent snapshot or a drafter's state is a part that the architecture adds to an entry. If the coordinator has to ask whether a session has recurrent state, shares pages or uses DMS, the split is wrong.
+
+| Before | Required |
+| --- | --- |
+| NemoChonk is done | [Shown](#nemochonk-and-the-parts-of-a-state). Two running requests borrow prefixes that overlap. One is cancelled, memory runs short, and its slot is used again. The other one's logits are those of a cold run. Hy4 and Muse Glimmer run one prompt at a time, so their tests do not show this |
+| `BackendRadixCache` goes | State never crosses an execution generation, a K/V layout, a model's state, the content of an image or the owner of the storage. Today the scope names the step and the kind of each part, with the pool for pages. The rest follows from one `PromptReuse` for each loaded model |
+| P6 is done | A model on a supported attention backend does not create a `PromptReuse`, wrap its prefill loop, pass on the configuration or publish the report |
+
+### NemoChonk, and the parts of a state
+
+NemoChonk keeps a recurrent state that cannot go back, shares K/V pages between running requests, and has a drafter with state of its own. It has no cache policy any more either. `kvcache/prompt_parts.py` holds the strategies, one for each kind of state:
+
+| Part | How it is kept | Where it can be saved | Used by |
+| --- | --- | --- | --- |
+| `CopiedRows` | One block for each prefill step, which needs the steps before it | Until a ring drops the rows | Hy4, Muse Glimmer |
+| `SharedPages` | References to pages of a pool. A writer gets its own copy | Any position that was read | NemoChonk, its drafter |
+| `CopiedArrays` | One block for one position | Only where the session stands | NemoChonk's recurrent state, the hidden row its drafter reads next |
+
+A session says where its K/V cache is: in arrays of its own (`kv_rows`) or in a pool (`kv_pages`). Only an architecture with more state than that adds `other_state`. `NemochonkSlot` does, in about twenty lines.
+
+The coordinator never asks which parts there are. It asks the state as a whole: can it be had at this position, does a step need the one before it, does this stored one fit, does dropping it free what is short? From the answers follow three things that NemoChonk used to do itself: which calls end at the last two full steps, an ordinary stored prompt that is replaced when a drafting request brings the drafter's part, and stored prompts that make room for pages.
+
+`test_unit_prompt_reuse.py` now has a second ordinary model, with paged attention. All it says is where its pages are, and its prompts resume with no extra device call.
+
+What changed for users of NemoChonk:
+
+- When memory runs out, the instructions that every prompt starts with count as much as a conversation's latest turn. Before, one long conversation could drop them while its own earlier turns stayed.
+- The limit is a quarter of the free memory and not 2 GiB.
+- A stored drafting prompt keeps the one hidden row that the drafter reads next, not all of them.
+- A direct call with text reuses prompts without a session key. An image can share the text before it with a request that has another image.
+
+Measured on Nano (95B), gfx1151 (`zbook`), 14 prompts of real text from 700 to 9,000 tokens, half of them with drafts, each read cold and then restored:
+
+| Comparison | Result |
+| --- | --- |
+| Logits for the first output token, restored against cold, in the calls of the library | Same bits, 14 of 14 |
+| The same for six of the prompts in the calls of the server | Same bits, 6 of 6 |
+| The same logits, this code against `5d1c01481`, also with the server's calls | Same bits, 40 of 40 |
+| Time to the first token, 9,000 tokens, cold and restored | 8.02 s and 0.49 s; before 8.07 s and 0.49 s |
+| Two running prompts share 1,536 tokens, one is cancelled, a third takes its slot, and three of six stored prompts go for lack of pages | The other two give the same bits as alone, whichever is cancelled |
+| One eviction with 128 and with 512 stored prompts, host time | 0.7 ms and 7 ms |
+| Default server with four slots, eight agents, 32 requests, before and after | Same texts, 32 of 32. The same 75,776 tokens from the cache. Eight at once: 5.23 s to the first token in both |
+
+Where the calls of a prompt end is now one rule of the coordinator. The old code depended on how much of the prompt had arrived. A call that ends at the last full step anyway is split only if the stop before it is more than two steps back:
+
+| Prompt | Calls of 1,024 tokens, the library's default | Calls of up to 4,096 tokens, as on the server |
+| --- | --- | --- |
+| 1,100 tokens | As before. A split would take 0.2 s, and save a later prompt 512 tokens at most | As before |
+| 4,200 tokens | Not measured | One more stop, at 3,584. Cold 3.32 s and not 3.10 s, but a prompt that differs shortly before the end no longer starts from nothing |
+
+Rereading this change showed that the pool checked only whole pages when a prompt was stored. It now refuses to share rows that the slot does not hold, so a drafter that has fallen behind cannot be stored.
+
+Direct drafting calls (`generate_speculative_mtp_detailed` on the generator, which the server and `LLM` do not use) reuse prompts too. The draft head used to read the prompt after the target had read all of it, so there was no position at which both states existed. Now it follows one token behind, with the code of the engine loop. On Nano, a prompt of 4,700 tokens with 32 tokens of output takes 1.07 s when it is repeated, and took 4.57 s. Cold it takes 4.80 s and not 4.62 s, for the two stops. Five of five repeated texts equal the cold ones. With the cache off, 12 of 12 texts and the times are those of the old code. The route shares its draft head with the engine loop, and refuses to start while a request there is drafting.
+
+NemoChonk Flash 422B was not measured. Its state uses the same code, with 59 MB for each stored prompt.
+
+The review of this stage found three errors where eviction meets the pool. All of them were older than the coordinator, and each has a test that fails on the old code:
+
+| Finding | Correction |
+| --- | --- |
+| A writer that shares a page with a stored prompt was refused when the pool was full. Dropping that prompt had left the page to the writer alone, but the pool still waited for a free one | The writer stops asking once the page is its own. A stored prompt that shares just this page counts as one that helps, so no other conversation goes for it |
+| A failed copy of a page lost the new page for good | It goes back to the pool. After a device fault it stays in use, because the device may still write to it. The slot keeps its old page table either way, and a table that an error kept from the device is sent before the next write |
+| When several stored prompts failed to release, only the first error was raised, and it could hide a device fault | All of them are raised as one group |
+
+Qwen 4 frees a recurrent copy in its own error handlers, without an owner if that fails. It gets one when it moves.
+
+### What Qwen needs from the contracts
+
+**A drafter answers with a position, not with yes or no.** `SessionState.fits` asks whether every part of a session is in the stored state. For NemoChonk that is enough. A Qwen drafter can often go on without having been stored: MTP replays a few tokens of the target, DFlash2 rebuilds its window, and either can sit out the first cycles. So a missing or shorter provider state must not cost the target its match. The coordinator takes the target's longest beginning, and the provider says from where it has to read again, and what that costs.
+
+**Memory is asked for, not added up.** A stored state in Qwen 4 can share its segments with others, hold logits, and move to the host. A strategy therefore reports owners and not views:
+
+- Each physical owner counts once, however many stored states refer to it.
+- Device and host memory have a budget each.
+- What is idle or in quarantine counts until it is free.
+- What dropping a state frees is a question of its own.
+- What a session reserves comes from the sizing of its context.
+
+Neither goes into `SessionState` as a field that one family needs. They extend the parts and the store.
+
+### What a failure may cost
+
+The first version of this inventory said that every family raises a device fault. That was wrong. Qwen GGUF's MTP adapter skipped the checkpoint after any error, on save, lookup and restore, and the sink of a streamed prompt had a second handler that did the same. Qwen 4 looked only at explicit causes, so it missed a fault that was raised while another error was handled, or that was in an exception group. It also ignored one while it made room on the host.
+
+The rules are now in `core/failure.py`. A scan of all handlers in the package that drop an error found no other one that saves, looks up or restores a stored prompt for a generator:
+
+| Failure | Result |
+| --- | --- |
+| A device fault anywhere: the error itself, its causes and contexts, the members of a group | Raised |
+| A lack of memory, with no fault behind it | The optional step is skipped |
+| Another error during a restore | A cold prompt, only after the reset has succeeded |
+
+Tests put each shape of fault into save, host parking, lookup and restore. Recording a graph ahead of time is optional too and still skips after any error. It touches no stored prompt, so it is not part of this campaign.
 
 ## A cached prompt can round differently
 
@@ -155,17 +329,21 @@ Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-sto
 
 | Test | State |
 | --- | --- |
-| The cache is turned off, or the model closed, during a restore | Muse Glimmer; NemoChonk waits for the step |
+| The cache is turned off, or the model closed, during a restore | Coordinator, Muse Glimmer; NemoChonk waits for the step, because its pages are only safe with the thread that runs the model |
 | Target pages are kept, and keeping the draft pages fails | NemoChonk |
 | A device copy fails halfway through a save | NemoChonk |
 | One entry fails to release during a full clear | Store |
-| An allocation fails for lack of memory; an allocation reports a device fault | Store, NemoChonk, Hy4 |
-| Equal token ids, different images | Muse Glimmer |
+| A copy fails, and so does the release of its block | Store, coordinator |
+| One part of an entry fails to release, on the host or with a device fault | NemoChonk |
+| Two running requests borrow overlapping prefixes; one is cancelled, memory runs short and its slot is used again | NemoChonk: on host memory, on the device slot by slot, and through the engine loop with and without drafts |
+| A pool is built again while prompts from the old one are stored | NemoChonk |
+| An allocation fails for lack of memory; an allocation reports a device fault | Coordinator, NemoChonk |
+| Equal token ids, different images | Muse Glimmer, NemoChonk |
 | Two requests match one prefix and one is cancelled | Qwen GGUF, live |
-| An eviction during another request's restore | Open |
+| An eviction during another request's restore | Coordinator; open for the families that do not use it |
 | Shutdown while a snapshot is being built | Open |
 | An ordinary and a drafting request share a prefix | Qwen GGUF, live |
-| A slot is used again while a prefix outlives it | Open for the shared store |
+| A slot is used again while a prefix outlives it | NemoChonk |
 | Streaming and non-streaming report the same reused tokens | Open for all families |
 | The same prompt twice: direct, resident, streaming, completion, chat, drafting | Open |
-| **A synthetic paged-attention model with no prefix methods reuses its prompt** | Open; this is the acceptance test of P6 |
+| **A synthetic paged-attention model with no prefix methods reuses its prompt** | Small form in the coordinator's tests, with K/V arrays and with pages; the full one is the acceptance test of P6 |

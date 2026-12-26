@@ -108,10 +108,10 @@ def test_resumed_prefill_matches_fresh_prefill(generator) -> None:
     session = gen._ensure_session()
     session.reset()
     fresh = session.prefill(ids).copy()
-    assert session.reusable_prefix(ids) == _aligned(gen, ids.size - 1)
+    assert gen.prefix_reuse_start(session, ids) == _aligned(gen, ids.size - 1)
     # A common prefix that ends mid-chunk resumes at the chunk boundary below it.
     session.truncate(1500)
-    start = session.reusable_prefix(ids)
+    start = gen.prefix_reuse_start(session, ids)
     assert start == 1024
     resumed = session.prefill(ids, start=start)
     np.testing.assert_array_equal(resumed, fresh)

@@ -10,6 +10,7 @@ import pytest
 from hipengine.chat.hy4 import (
     HY4_GRAMMAR_MARKERS, HY4_THINK_CLOSE, Hy4ToolParser, argument_types, decode_argument,
 )
+from hipengine.kvcache.prompt_reuse import PromptReuse
 
 ROLES = {role: index + 1 for index, role in enumerate(HY4_GRAMMAR_MARKERS)}
 
@@ -313,6 +314,7 @@ def test_generator_masks_every_step_and_frees_the_session(monkeypatch, temperatu
         prefill_chunk=lambda tokens, logits=True, check=None: row if logits else None,
         step=lambda token, logits=True: row, close=lambda: closed.append(True))
     generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    generator.reuse = PromptReuse(64)
     generator.model = SimpleNamespace(config=SimpleNamespace(vocab=vocab))
     generator.weights = SimpleNamespace(prefill_rows=8)
     generator._lock, generator.max_sequence_length = RLock(), 256
@@ -341,6 +343,7 @@ def test_generator_rejects_a_bad_grammar_before_prefill():
 
     llt, names = _byte_tokenizer()
     generator = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    generator.reuse = PromptReuse(64)
     generator.model = SimpleNamespace(config=SimpleNamespace(vocab=300))
     generator._lock, generator.max_sequence_length = RLock(), 64
     generator._grammar_tokenizer = llt

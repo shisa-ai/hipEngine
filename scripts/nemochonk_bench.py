@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from hipengine import LLM
+from hipengine.generation.engine_loop import EngineLoopConfig
 from hipengine.generation.registry import GenerationRequest
 
 
@@ -254,6 +255,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         max_sequence_length=args.context_length,
     )
     generator = _unwrap_generator(llm._get_text_generator())
+    generator.configure_engine_loop(EngineLoopConfig(prefix_cache="off"))  # Every repeat reads its prompt.
     metadata_seconds = time.perf_counter() - load_started
     runner = generator._ensure_runner()
     mtp_runner = generator._ensure_mtp_runner() if generator.supports_speculative_mtp else None

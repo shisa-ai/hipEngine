@@ -38,6 +38,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   required package.
 - **Long waits no longer cut a stream.** A stream with nothing to send for 15 seconds
   sends a comment line. Some agents close a reply after 300 silent seconds.
+- **Fixed: one timeout could fail other requests.** When a request with drafts was
+  cancelled or reached its deadline just after a drafting step had finished, the server
+  answered every request in that step with HTTP 500. Now only that request ends.
 - **Fixed: tool-call arguments in another order.** NemoChonk, Hy4, Qwen 4 and Inkling 2
   could only write arguments in the order in which the tool declares them. NemoChonk
   could run on until the token or time limit, and Hy4 left the argument out.
@@ -45,7 +48,9 @@ evidence under [`benchmarks/results/`](benchmarks/results/).
   error `invalid_tool_call`. The reply now ends after its calls.
 - **NemoChonk remembers longer conversations.** With one request slot, two conversations
   of 50,000 tokens that take turns on Nano now start after 1.6 s instead of 23 s on
-  `gfx1151`. Stored prompts can use up to 2 GiB of state instead of 1.
+  `gfx1151`. Stored prompts can use up to a quarter of the free memory instead of 1 GiB.
+  When it runs out, earlier turns of a conversation go before instructions that several
+  conversations share.
 - **Full context.** The error now uses OpenAI's words, "maximum context length is N
   tokens", which agents recognize to shorten a conversation.
 - **NemoChonk Flash 422B on Radeon 8060S.** hipEngine runs TernaryNet's 105 GB ternary

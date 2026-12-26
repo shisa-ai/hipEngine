@@ -34,6 +34,7 @@ from hipengine.generation.qwen35_gguf_mtp2 import (
 )
 from hipengine.kernels.backends import backend_package_capability
 from hipengine.kernels.policy import QWEN35_DENSE_H5120_GEOMETRY, QWEN35_MOE_H2048_E256_GEOMETRY
+from hipengine.runtime import qwen35_gguf_mtp as mtp_module
 from hipengine.runtime import qwen35_gguf_runner as runner_mod
 from hipengine.runtime.qwen35_gguf_state import TargetHiddenRow
 from hipengine.runtime.qwen35_gguf_nextn import (
@@ -56,6 +57,7 @@ from hipengine.speculative import (
 from hipengine.speculative.policy import plan_speculative_requests
 from hipengine.speculative.serving import SpeculativeMTPServingKey
 from hipengine.speculative.accounting import speculative_output_accounting
+from tests.support.failures import FAULTS, shortage
 
 
 class _AdapterDouble:
@@ -7812,6 +7814,66 @@ def test_prefix_checkpoint_capture_skips_without_a_key_or_a_snapshot_route(
     assert executor.snapshots == []
     assert adapter._prefix_checkpoint_store_instance is not None
     assert len(adapter._prefix_checkpoint_store_instance) == 0
+
+
+def _raiser(error):
+    def fail(*_args, **_kwargs):
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "memory", "host"])
+@pytest.mark.parametrize("step", ["snapshot", "key", "sink"])
+def test_a_failed_checkpoint_costs_drafts_unless_the_device_failed(monkeypatch, step, name) -> None:
+    error = {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name]()
+    executor = _PrefixCaptureExecutor()
+    adapter = _prefix_capture_adapter(monkeypatch, executor)
+    if step == "key":
+        adapter.prefix_checkpoint_key = _raiser(error)
+    else:
+        monkeypatch.setattr(executor, "snapshot_prefix_state", _raiser(error))
+    if step == "sink":  # The route of a streamed prompt, which has a handler of its own.
+        executor.enqueue_prompt_rows = lambda *_args, **_kwargs: None
+        monkeypatch.setattr(mtp_module, "malloc", lambda n, **_kwargs: DeviceBuffer(0x2000, n))
+        monkeypatch.setattr(mtp_module, "free", lambda *_args, **_kwargs: None)
+        runtime = SimpleNamespace(memset=lambda *_args: None, memcpy_async=lambda *_args: None)
+        sink = mtp_module._StreamingNextNPromptSink(
+            request_id=7, prompt_tokens=tuple(range(8)), hidden_size=4, executor=executor, runtime=runtime,
+            checkpoint=None, capture_boundary=8, prefix_capture=lambda boundary, ptr: adapter._capture_prefix_checkpoint(
+                SimpleNamespace(executor=executor), 7, tuple(range(8)), None, boundary, DeviceBuffer(ptr, 8), None))
+        run = lambda: sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=8, stream=0)
+    else:
+        rows = np.arange(40, dtype=np.float32).reshape(10, 4)
+        run = lambda: adapter._catch_up_provider(
+            SimpleNamespace(executor=executor), 7, tuple(range(10)), rows, SimpleNamespace(runtime=SimpleNamespace()))
+    if name in FAULTS:
+        with pytest.raises(type(error)) as caught:
+            run()
+        assert caught.value is error
+    else:
+        run()
+        assert not len(adapter._prefix_checkpoint_store_instance)
+
+
+@pytest.mark.parametrize("name", [*FAULTS, "memory", "host"])
+@pytest.mark.parametrize("step", ["restore", "key"])
+def test_a_failed_restore_costs_drafts_unless_the_device_failed(monkeypatch, step, name) -> None:
+    error = {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name]()
+    row = SimpleNamespace(prompt_ids=tuple(range(10)), prefix_reused_tokens=8, mtp2_prompt_fallback_reason=None)
+    adapter = _restored_source_adapter(monkeypatch, checkpoint=_checkpoint_double())
+    if step == "key":
+        adapter.prefix_checkpoint_key = _raiser(error)
+    provider = SimpleNamespace(executor=SimpleNamespace(restore_prefix_state=_raiser(error)))
+    restore = lambda: adapter._restore_prefix_checkpoint_for_streaming(row, 7, 8, provider=provider, hidden_size=4)
+    if name in FAULTS:
+        with pytest.raises(type(error)) as caught:
+            restore()
+        assert caught.value is error
+    else:
+        assert restore() is None
+        assert row.mtp2_prompt_fallback_reason == (
+            "restored_checkpoint_restore_failed_k0" if step == "restore" else "restored_checkpoint_absent_k0")
 
 
 def test_prefix_checkpoint_capture_needs_an_executor_that_can_release(monkeypatch) -> None:

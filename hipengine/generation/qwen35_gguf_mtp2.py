@@ -12,6 +12,7 @@ import numpy as np
 
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
+from hipengine.core.failure import is_device_fault
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -2562,9 +2563,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
 
         Returns ``(suffix_tokens, start_position, initial_hidden)`` for the sink
         that will stream the suffix the target is about to prefill, or ``None``
-        after recording why the row cannot be primed. A restore that cannot be
-        performed is never raised: the checkpoint is an optimization, and a
-        request must not fail because its prefix could not be put back.
+        after recording why the row cannot be primed. The caller then releases
+        the provider slot, and the request goes on without drafts. A device
+        fault is raised: the target runs on the same device.
         """
 
         checkpoint = self._lookup_prefix_checkpoint(row, request_id, reused)
@@ -2583,7 +2584,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             return None
         try:
             restore(checkpoint, int(request_id))
-        except Exception:
+        except Exception as exc:
+            if is_device_fault(exc):
+                raise
             row.mtp2_prompt_fallback_reason = "restored_checkpoint_restore_failed_k0"
             return None
         prompt_ids = tuple(int(token) for token in row.prompt_ids)
@@ -2615,7 +2618,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             return None
         try:
             block_ids = key_provider(int(request_id), int(reused))
-        except Exception:
+        except Exception as exc:
+            if is_device_fault(exc):
+                raise
             return None
         if not block_ids:
             return None
@@ -7143,10 +7148,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         in device memory, because that row is what the sink would feed next. The
         snapshot takes its own copy in both cases.
 
-        A capture that cannot be taken is skipped, never raised: the checkpoint
-        is an optimization, and a request must not fail because its prefix could
-        not be cached. A later turn then simply misses and decodes
-        autoregressively, which is today's behavior for every prefix hit.
+        A capture that cannot be taken is skipped: the checkpoint is an
+        optimization, and a later turn then misses and decodes without drafts.
+        A device fault is raised, because the request runs on the same device.
         """
 
         store = self._prefix_checkpoint_store(provider)
@@ -7161,7 +7165,9 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
             return
         try:
             block_ids = key_provider(int(request_id), int(boundary))
-        except Exception:
+        except Exception as exc:
+            if is_device_fault(exc):
+                raise
             _trace_prefix_checkpoint(f"skipped prefix={boundary}: key provider raised")
             return
         if not block_ids:
@@ -7196,6 +7202,8 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         except Exception as exc:
             # Silent to the request, visible to an operator: a swallowed capture
             # failure is otherwise indistinguishable from capture being off.
+            if is_device_fault(exc):
+                raise
             _trace_prefix_checkpoint(
                 f"capture failed at prefix={boundary}: {type(exc).__name__}:{exc}"
             )

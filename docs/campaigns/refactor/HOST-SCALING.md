@@ -74,14 +74,13 @@ Other leads from source only: `kvcache/global_pool.py` sorts free pages for plac
 
 ### From the shared prefix store
 
-Read in `kvcache/prefix_store.py` and its callers after `792b03ee6`; nothing measured. Its stores may stay small enough for these to be fine.
+Read in `kvcache/prefix_store.py` and its callers after `792b03ee6`. Only the eviction was measured. Its stores may stay small enough for these to be fine.
 
 | Operation | Today |
 | --- | --- |
-| NemoChonk saving checkpoints | Hashes the prompt from its beginning at each 512-token checkpoint, so the work grows with the square of the prompt length |
-| `prefix_keys` | Builds the whole token and tag array on each call. Hy4 calls it to look up and again to save |
+| `prefix_keys` | Builds the whole token and tag array on each call. The coordinator calls it once to look up and once to name all beginnings of a prompt |
 | `PrefixStore.find` | Scans all entries for candidate lengths |
-| `PrefixStore.evict` | Scans all entries for the oldest one that nothing continues |
+| `PrefixStore.evict` | Orders all entries that nothing continues, for each one it drops: 0.7 ms with 128 stored prompts and 7 ms with 512, measured on `zbook` |
 | `PrefixStore._touch` | Walks the whole parent chain |
 | Muse Glimmer's draft restore | Puts each block at the front of a list |
 

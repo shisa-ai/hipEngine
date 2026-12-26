@@ -3454,6 +3454,9 @@ class ResidentEngineLoop:
         """Run one planned cycle; return None when its rows must decode plainly."""
 
         work, plan = group.work, group.plan
+        # The runner looks again until it commits. A request that is cancelled after that ends before the next step,
+        # as in plain decoding; its cycle stands, and so do those of the rows beside it.
+        ignored = self._pending_speculative_cancellations(plan.request_ids)
         start = time.perf_counter()
         try:
             # First of all: a failure from here on belongs to this cycle.
@@ -3523,8 +3526,7 @@ class ResidentEngineLoop:
         self.scheduler.record_work_duration(spec_work, elapsed)
         if result.stage is SpecCycleStage.CANCELLED:
             return self._cancelled_speculative_events(spec_work, result)
-        pending = self._pending_speculative_cancellations(plan.request_ids)
-        if pending:
+        if ignored:
             raise RuntimeError(
                 "runner committed speculative output despite pending cancellation"
             )
