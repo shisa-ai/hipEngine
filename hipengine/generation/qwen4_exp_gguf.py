@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Sequence
 
-from hipengine.chat.qwen4_exp import decode_generated_text
+from hipengine.chat.qwen4_exp import GeneratedTextStream, decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
@@ -1159,6 +1159,8 @@ class _Qwen4ExpServingRow:
     next_result: Any | None = None
     generated_ids: list[int] = field(default_factory=list)
     emitted_text: str = ""
+    text_stream: GeneratedTextStream | None = None
+    streamed_ids: int = 0
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
@@ -2008,14 +2010,19 @@ class Qwen4ExpResidentServingRunner(
             row.next_result = results[row.request_id]
 
     def _stream_text_delta(self, row, visible, *, final):
-        text = decode_generated_text(self.generator.tokenizer, visible)
         if not final:
-            # Byte-fallback tokens may end inside a UTF-8 codepoint. Do not
-            # publish a replacement character that the next token will repair.
-            text = text.rstrip("\ufffd")
+            # Decode only the new tokens; the stream holds back a codepoint
+            # that the next token will complete.
+            if row.text_stream is None:
+                row.text_stream = GeneratedTextStream(self.generator.tokenizer)
+            delta = row.text_stream.feed(visible[row.streamed_ids:])
+            row.streamed_ids = len(visible)
+            row.emitted_text += delta
+            return delta
+        text = decode_generated_text(self.generator.tokenizer, visible)
         if text.startswith(row.emitted_text):
             delta = text[len(row.emitted_text):]
-        elif final and row.emitted_text.startswith(text):
+        elif row.emitted_text.startswith(text):
             # A terminal stop suffix is held by the service's token filter.
             delta = ""
         else:

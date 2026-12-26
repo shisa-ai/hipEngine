@@ -23,9 +23,10 @@ from hipengine.generation.qwen4_exp_mtp import (
 )
 from hipengine.generation.registry import GenerationOutput, GenerationRequest
 from hipengine.speculative.registry import SpeculativeProviderConfig
+from tests._fake_streaming import StreamsByDecode
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     def __init__(self, eos_token_id: int = 99_999) -> None:
         self.eos_token_id = int(eos_token_id)
 

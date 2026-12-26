@@ -14,6 +14,7 @@ from hipengine.generation.deadline import GenerationCancellationToken
 from hipengine.generation.qwen4_exp_ar_batch import QWEN4_EXP_DEFAULT_REQUEST_CAPACITY, QWEN4_EXP_STAGING_RUNNERS
 AR_BATCH_ENV = "HIPENGINE_QWEN4_EXP_AR_BATCH"
 from hipengine.generation.registry import GenerationRequest
+from tests._fake_streaming import StreamsByDecode
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +30,7 @@ def _request_owned_c1_path(monkeypatch):
     monkeypatch.setattr(Qwen4ExpResidentServingRunner, "_prepare_ar_batch", prepare_c1)
 
 
-class _Tokenizer:
+class _Tokenizer(StreamsByDecode):
     eos_token_id = 99
 
     def encode(self, text):

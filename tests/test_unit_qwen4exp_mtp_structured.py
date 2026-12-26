@@ -14,6 +14,7 @@ from tests.test_unit_qwen4exp_mtp_sampling import provider, Target
 from tests.test_unit_qwen4exp_mtp_resident_sampling import driver
 from tests.test_unit_qwen4exp_mtp_submission import _finish
 from tests.test_unit_qwen4exp_sampling import generator, request
+from tests._fake_streaming import StreamsByDecode
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +29,7 @@ def _request_owned_c1_path(monkeypatch):
     select_request_owned_c1(monkeypatch)
 
 
-class ByteTokenizer:
+class ByteTokenizer(StreamsByDecode):
     eos_token_id = 256
 
     def __init__(self):

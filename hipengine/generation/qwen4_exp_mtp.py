@@ -670,6 +670,7 @@ class Qwen4ExpMTPTextProvider:
         steps = self.iter_generate(request.prompts[0], request)
         generated: list[int] = []
         emitted = ""
+        text_stream = self.target_generator.tokenizer.incremental_decoder()
         try:
             while True:
                 try:
@@ -686,17 +687,13 @@ class Qwen4ExpMTPTextProvider:
                     )
                     return
                 generated.extend(progress.token_ids)
-                text = self.target_generator.tokenizer.decode(
-                    generated, skip_special=False,
-                ).rstrip("\ufffd")
-                if not text.startswith(emitted):
-                    raise RuntimeError("Flash-Next tokenizer rewrote published text")
+                delta = text_stream.feed(progress.token_ids)
                 yield GenerationStreamChunk(
-                    text=text[len(emitted):],
+                    text=delta,
                     generated_token_ids=tuple(generated),
                     token_logprobs=progress.token_logprobs,
                 )
-                emitted = text
+                emitted += delta
         finally:
             steps.close()
 

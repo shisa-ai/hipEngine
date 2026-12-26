@@ -12,6 +12,7 @@ from scripts.execution_profile_gdn_calibration import (
     PromptCalibrationCapture,
     build_candidate_quality,
 )
+from tests._fake_streaming import StreamsByDecode
 
 
 # -- fixtures ---------------------------------------------------------------
@@ -117,7 +118,7 @@ class FakeOwner:
         return self.batch_runner
 
 
-class FakeTokenizer:
+class FakeTokenizer(StreamsByDecode):
     def decode(self, ids, *, skip_special: bool = False) -> str:
         return "|".join(str(int(token)) for token in ids)
 

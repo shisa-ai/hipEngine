@@ -21,7 +21,7 @@ def test_resident_stream_keeps_chat_delimiters_but_not_other_control_tokens():
         merges=(), token_types=(1, 1, 3, 3, 3, 3, 3, 3), eos_token_id=7,
     )
     owner = SimpleNamespace(generator=SimpleNamespace(tokenizer=tokenizer))
-    row = SimpleNamespace(emitted_text='')
+    row = SimpleNamespace(emitted_text='', text_stream=None, streamed_ids=0)
     ids = (2, 0, 3, 4, 1, 5, 6, 7)
     text = ''.join(
         Qwen4ExpResidentServingRunner._stream_text_delta(
@@ -33,6 +33,27 @@ def test_resident_stream_keeps_chat_delimiters_but_not_other_control_tokens():
     parsed = Qwen4ExpToolParser().parse(text, tools=TOOLS)
     assert parsed.content == '<think>note</think>'
     assert json.loads(parsed.tool_calls[0].arguments) == {'key': 'A'}
+
+
+def test_generated_text_stream_adds_up_to_the_full_decode():
+    import random
+    from hipengine.chat.qwen4_exp import GeneratedTextStream, decode_generated_text
+    from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer, bytes_to_unicode
+
+    byte = bytes_to_unicode()
+    tokenizer = Qwen4ExpGGUFTokenizer(
+        tokens=(*(byte[b] for b in (0x41, 0x80, 0xA9, 0xC3, 0xE2, 0xF0, 0xFF)),
+                '<think>', '</think>', '<tool_call>', '<|im_end|>'),
+        merges=(), token_types=(1,) * 7 + (3,) * 4, eos_token_id=10,
+    )
+    rng = random.Random(5)
+    for _ in range(300):
+        ids = tuple(rng.randrange(11) for _ in range(12))
+        stream = GeneratedTextStream(tokenizer)
+        text = ''.join(stream.feed((token,)) for token in ids)
+        full = decode_generated_text(tokenizer, ids)
+        # Only an incomplete last character may be held back.
+        assert full.startswith(text) and full[len(text):] in ('', '\ufffd')
 
 
 def test_embedded_template_tools_and_multiturn():
