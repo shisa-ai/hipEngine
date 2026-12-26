@@ -150,14 +150,14 @@ class CompactRows(StatePart):
 
 
 class PrimedDrafter(DrafterState):
-    """The drafter's checkpoint. Without one, the hidden rows bring it to the same place."""
+    """The stored hidden rows bring the drafter from where its copy ends to where the target goes on."""
 
-    def fits(self, stored: StoredState) -> bool:
-        return True
+    def resume(self, kept: Any | None, known: int, end: int) -> None:
+        self.drafter.copy, self.drafter.start = kept, known
 
 
 class DMSPrompt(Stops):
-    """One request. ``owner`` is the runner that serves it, and ``sink`` gets the hidden rows for a drafter."""
+    """One request. ``owner`` is the runner that serves it."""
 
     runtime, prefill_rows, stays = None, 1, False
     held_tokens = (np.empty(0, np.int64), None)
@@ -167,7 +167,6 @@ class DMSPrompt(Stops):
         self.owner, self.row, self.session = owner, row, session
         self.ids, self.start, self.call = tuple(row.prompt_ids), 0, 1
         self.run: Any = None
-        self.sink: Any = None
         self.segments: list[Segment] = []  # What this prefill copies, and the recurrent state at the end of each.
         self.states: dict[int, dict[int, list[np.ndarray]]] = {}
         self.prefix: list[Segment] = []  # What a stored prompt gave.
@@ -182,15 +181,7 @@ class DMSPrompt(Stops):
         return DenseRows(self)
 
     def other_state(self) -> tuple[StatePart, ...]:
-        return RecurrentRows(self), CompactRows(self), PrimedDrafter(self)
-
-    def tokens(self, end: int) -> tuple[int, ...]:
-        return self.ids[:end]
-
-    def pages(self, end: int) -> tuple[int, ...]:
-        """The drafter compares this. Here the tokens say it all, because no page can change its owner."""
-
-        return (end,)
+        return RecurrentRows(self), CompactRows(self), PrimedDrafter(self.row.drafter)
 
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
         """The prefill puts a beginning back, after it has reset the session. A whole prompt needs no prefill."""
@@ -271,14 +262,18 @@ class DMSPrompt(Stops):
         collector._next[:] = self.start
 
     def prime(self, sink: Any) -> None:
-        """Bring a drafter without a checkpoint to ``start``."""
+        """Bring the drafter to ``start``, from the position that its copy knows."""
 
         for segment in self.prefix:
-            buffer = malloc(segment.hidden.nbytes, runtime=self.session.runtime)
+            at = max(segment.start, sink.start_position)
+            hidden = segment.hidden[at - segment.start:]
+            if not len(hidden):
+                continue
+            buffer = malloc(hidden.nbytes, runtime=self.session.runtime)
             try:
-                write(buffer, 0, segment.hidden)
-                sink.consume(request_id=self.row.request_id, chunk_start=segment.start, hidden_ptr=buffer.ptr,
-                             rows=len(segment.hidden), stream=0)
+                write(buffer, 0, np.ascontiguousarray(hidden))
+                sink.consume(request_id=self.row.request_id, chunk_start=at - sink.start_position,
+                             hidden_ptr=buffer.ptr, rows=len(hidden), stream=0)
                 self.session.runtime.device_synchronize()
             finally:
                 free(buffer, runtime=self.session.runtime)
@@ -292,8 +287,7 @@ class DMSPrompt(Stops):
         chosen, hidden_bytes = self.run.plan(ends), 2 * int(self.session.runner.hidden_size)
         self.segments = [Segment(start, end, hidden_bytes) for start, end in zip((self.start, *chosen), chosen)]
         self.states = {end: {} for end in chosen}
-        if self.sink is not None:
-            self.sink.capture_boundaries = tuple(chosen)
+        self.row.drafter.ends = lambda: chosen
 
     def read_state(self, layer: int, end: int) -> None:
         if end in self.states:

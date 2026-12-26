@@ -129,10 +129,12 @@ class StoredState:
         """Keep ``parts`` too. If one cannot be kept, False, and what the others took is theirs until the ``release``."""
 
         for part in parts:
-            if not part.exists(end):
+            if not part.exists(end) or part.late and not part.reaches(start, end, cursor):
                 continue
             self._saving = part.kind
             kept = part.save(self, start, end, cursor)
+            if kept is None and part.late:
+                continue
             if kept is None:
                 return False
             self.kept[part.kind] = kept
@@ -204,6 +206,7 @@ class StatePart:
     follows = False  # A stored one holds what the prompt before it lacks, and is of no use without that.
     extra = False  # Ordinary requests to the same model run without it, as they do without a drafter's state.
     costly = False  # A copy waits for the device. It is worth that once for each prompt.
+    late = False  # It may know less of the prompt than the rest does, as a drafter may. Nobody waits for it.
 
     def fits(self, stored: StoredState) -> bool:
         """Whether ``stored`` has what this session needs."""
@@ -242,6 +245,10 @@ class StatePart:
         """Put the state at ``end`` back into a session that holds ``done`` tokens.
 
         ``kept`` is what was saved, and before it what it follows."""
+
+    def resume(self, kept: Any | None, known: int, end: int) -> None:
+        """For a ``late`` part, in place of ``restore``: the session goes on from ``end``, and the longest stored
+        state of this part is ``kept``, which knows ``known`` tokens. The part decides what to do about the rest."""
 
         raise NotImplementedError
 
@@ -502,11 +509,14 @@ class SessionState:
 
     def __init__(self, session: Any):
         self.session, self.step, self.parts = session, int(getattr(session, "prefill_rows", 1)), ()
+        self.late: tuple[StatePart, ...] = ()  # What may be behind. All ``parts`` stand at the same position.
         self.stops: Stops | None = getattr(session, "stops", None)
         self.window: WindowRows | None = None  # Not every stored state has it, but one to resume from does.
         kv = self._kv()
         if kv is not None:
-            self.parts = (kv, *(session.other_state() if hasattr(session, "other_state") else ()))
+            parts = (kv, *(session.other_state() if hasattr(session, "other_state") else ()))
+            self.parts = tuple(part for part in parts if not part.late)
+            self.late = tuple(part for part in parts if part.late)
         self.follows = any(part.follows for part in self.parts)
         self.costly = any(part.costly for part in self.parts)
         self.scope = repr((self.step, [part.kind for part in self._all() if not part.extra])).encode()
@@ -534,7 +544,7 @@ class SessionState:
     def size(self, start: int, end: int) -> int:
         """Device memory to store what comes after ``start``."""
 
-        return sum(part.size(start, end) for part in self.parts)
+        return sum(part.size(start, end) for part in (*self.parts, *self.late))
 
     def bytes_of(self, tokens: int) -> int:
         """Memory to store a prompt of this length once."""
@@ -576,7 +586,7 @@ class SessionState:
 
         stored = StoredState()
         try:
-            if stored.add(self._all() if window else self.parts, start, end, cursor):
+            if stored.add((*(self._all() if window else self.parts), *self.late), start, end, cursor):
                 return stored
         except BaseException as error:
             discard(stored)

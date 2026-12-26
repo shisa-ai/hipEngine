@@ -175,12 +175,12 @@ class PromptRun:
             return most
         if self._state.follows:
             return min(most, self._state.step - at % self._state.step)
-        for stop in self._ends():
+        for stop in self.ends():
             if at < stop < at + most and not self._state.reaches(stop, at + most):
                 return stop - at
         return most
 
-    def _ends(self) -> list[int]:
+    def ends(self) -> list[int]:
         """Where a state is worth a call of its own.
 
         This is the last full step. A prompt that ends shortly after it also needs the one
@@ -189,6 +189,8 @@ class PromptRun:
         prompts with the same beginning go on from there.
         """
 
+        if not self._names or self._sparse is not None or not self.last:
+            return []
         step, last = self._state.step, self.last
         ends = {last}
         if self.prompt_tokens - last < REWRITTEN_TOKENS and not self._state.costly:
@@ -216,7 +218,7 @@ class PromptRun:
             if self._sparse.wants(end):
                 self._store_stop(end, answer)
         elif self._names:
-            only = self._ends() if self._state.costly and not self._state.follows else None
+            only = self.ends() if self._state.costly and not self._state.follows else None
             self._tail = self._reuse._save(self._state, self._names, self._saved, end, self._tail, only)
             self._saved = end
             if self._state.follows and self._tail is None and end >= self._state.step:
@@ -477,6 +479,7 @@ class PromptReuse:
             run.start = run._saved = held
             run._names, run._ids = names, (ids, tags)
             self._reading[id(run)] = run
+            self._resume_late(state, names, held)
             return run
         live = state.common(ids, np.zeros(len(ids), np.uint64) if tags is None else np.asarray(tags, np.uint64))
         with self._lock:
@@ -507,6 +510,7 @@ class PromptReuse:
                 else:
                     run.answer, run.missed = None, "restore_failed"
                 tail = entry if run.start and state.follows else None
+            self._resume_late(state, names, run.start)
         except BaseException:
             run.close()
             raise
@@ -611,6 +615,28 @@ class PromptReuse:
             return False
         return True
 
+    def _resume_late(self, state: SessionState, names: dict[int, bytes], start: int) -> None:
+        """Tell the parts that may be behind where the session goes on, with the most that is stored of each."""
+
+        with self._lock:
+            for part in state.late:
+                found = next((entry for end, name in sorted(names.items(), reverse=True) if end <= start
+                              and (entry := self._store.peek(name)) is not None and part.kind in entry.state.kept), None)
+                with self._store.borrow(found):
+                    if found is None:
+                        part.resume(None, 0, start)
+                    else:
+                        part.resume(found.state.kept[part.kind], found.tokens, start)
+
+    def _add_late(self, state: SessionState, entry: StoredPrefix, start: int, cursor: int) -> None:
+        """Store a part that was behind when ``entry`` was stored."""
+
+        parts = [part for part in state.late
+                 if part.kind not in entry.state.kept and part.reaches(start, entry.tokens, cursor)]
+        if parts and self._store.extend(entry, sum(part.size(start, entry.tokens) for part in parts),
+                                        lambda: self._add_parts(entry.state, parts, start, entry.tokens, cursor)):
+            self.fit()
+
     def _keep_overwritten(self, state: SessionState, held: int) -> None:
         """Save what the session holds of another prompt."""
 
@@ -658,12 +684,15 @@ class PromptReuse:
                 self._store.remove(old)
                 old = None
             start, window = end - state.step, state.window
+            if old is not None:
+                self._add_late(state, old, start, cursor)
             keep = window is not None and window.reaches(start, end, cursor) and self._wants_window(state, names, end)
             if keep and old is not None:
                 if not window.fits(old.state):  # A second prompt parts here from the first, or it was given up.
                     self._store.extend(old, window.nbytes,
                                        lambda: self._add_parts(old.state, [window], start, end, cursor))
                     self.fit()
+            if old is not None:
                 return old if self._store.peek(old.key) is old else None
             entry = self._add(state, names, start, end, cursor, parent, window=keep)
             return entry if entry is not None and self.fit(entry) else None
@@ -693,6 +722,8 @@ class PromptReuse:
                     run.saves += 1
             elif state.missing(entry.state, end) and not self._complete(state, entry, end):
                 return None
+            else:
+                self._add_late(state, entry, entry.parent.tokens if entry.parent is not None else 0, end)
             if entry is None or not self.fit(entry):
                 return None
             if end == len(ids):

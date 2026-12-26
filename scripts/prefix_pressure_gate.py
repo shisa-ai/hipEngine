@@ -159,7 +159,6 @@ def prefix_counters(server: str) -> dict:
         "stats": {"live_requests": stats.get("live_requests")},
         "usable_hits": block.get("usable_hits"),
         "misses": stats.get("misses"),
-        "unusable_hits": block.get("unusable_hits"),
         "fallback_reasons": block.get("fallback_reasons"),
         "reused_tokens": block.get("reused_tokens"),
         "retained_snapshot_entries": block.get("retained_snapshot_entries"),

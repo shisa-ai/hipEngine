@@ -62,9 +62,6 @@ def _owned(loop):
         owned.update(snapshot.device_allocations)
     for arenas in loop._known_prefix_arena_pools():
         owned.update(arenas.device_allocations)
-    store = loop._mtp2_adapter._prefix_checkpoint_store_instance
-    for key in () if store is None else store.token_keys():
-        owned.update(store.device_allocations_for(key))
     return owned
 
 

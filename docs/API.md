@@ -313,16 +313,16 @@ than recomputing its prefix at the longer prompt's chunk widths. Width-dependent
 arithmetic can therefore produce different tokens from a fresh whole-prompt
 prefill; exact cache hits do not have this partition difference.
 
-NextN checkpoints restore draft KV and the carried hidden row at the same
-boundary. If the source request was autoregressive or its draft checkpoint was
-evicted, cached target hidden rows prime NextN without replaying target prefill.
+A stored prompt can also hold the NextN drafter's K/V and hidden row. If the
+copy covers less of the prompt than the target reuses, or is missing, cached
+target hidden rows prime NextN from there without replaying target prefill.
 MTP continues through the serial transactional verifier rather than dense target
 graphs. Completed requests release their private sessions; owned cache entries
 survive until eviction, reconfiguration, or engine close.
 
 Prefix telemetry reports `reuse_scope="prompt_prefix"`, reused and executed
-prefill tokens, `cache_host_bytes`, and `cache_provider_device_bytes`.
-`cache_resident_bytes` includes both cache tiers, separate from live target KV.
+prefill tokens, and `cache_host_bytes`, which includes the drafter's copies.
+`cache_resident_bytes` is separate from live target KV.
 MTP timing fields `specdec2_mtp2_prompt_prime_rows` and
 `specdec2_mtp2_prompt_reused_rows` distinguish draft work from restored state.
 

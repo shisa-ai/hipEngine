@@ -24,10 +24,9 @@ miss while the last-seeded one is a guaranteed hit. Seeding sequentially keeps
 that order deterministic; the final pair is issued concurrently so a real
 overlapping MTP request is live while the cache is under pressure.
 
-The two miss causes are distinct and both are reported: `fallback_reason`
-`"miss"` is "no target hit", while `"provider_checkpoint_unavailable"` is "the
-target hit but its provider checkpoint was not usable". This gate asserts the
-first and records the second when it appears.
+A miss reports the `fallback_reason` `"miss"`. A stored prompt without a copy of
+the drafter's state is a hit: the target reuses it, and the drafter goes on from
+what is stored of it.
 
 Parity claims: the same request sequence runs in all four configurations
 (reuse on/off x MTP on/off) and every probe must return the same generated ids.
@@ -44,7 +43,7 @@ from pathlib import Path
 import httpx
 
 BLOCK_TOKENS = 256
-MISS_REASONS = ("miss", "provider_checkpoint_unavailable")
+MISS_REASONS = ("miss",)
 
 
 def _prefix_cache(metadata):

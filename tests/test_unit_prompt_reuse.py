@@ -879,3 +879,93 @@ def test_windows_inside_one_large_read_are_copied_on_the_way(setup):
         assert again.start == (length - 1) // STEP * STEP and got == cold
     reuse.clear()
     assert not memory.live
+
+
+class Behind(StatePart):
+    """A drafter that may have read less than the model. ``read`` is where it has a copy of its state."""
+
+    kind, extra, late, nbytes = "behind", True, True, 24
+
+    def __init__(self, runtime, read, room=True):
+        self.runtime, self.read, self.room, self.resumed = runtime, set(read), room, None
+
+    def reaches(self, start, end, cursor):
+        return end in self.read
+
+    def save(self, state, start, end, cursor):
+        return state.block(self.runtime, self.nbytes) if self.room else None
+
+    def resume(self, kept, known, end):
+        assert (kept is None) == (not known) and (kept is None or self.runtime.live.get(kept.ptr) is not None)
+        self.resumed = known, end
+
+
+def drafting(model, *read, **how):
+    """``model`` with a drafter that can be copied after ``read`` tokens."""
+
+    model.behind = Behind(model.runtime, read, **how)
+    others = model.other_state() if hasattr(model, "other_state") else ()
+    model.other_state = lambda: (*others, model.behind)
+    return model
+
+
+@pytest.fixture(params=["rows", "pages", "costly"])
+def late_model(request, setup):
+    memory, reuse = setup
+    pool = Pool(200, slots=1)
+    make = {"rows": lambda: Model(memory), "pages": lambda: Paged(memory, pool), "costly": lambda: Hybrid(memory, pool)}
+
+    def ask(ids, model):
+        """Read ``ids`` as a generator does. Returns where the model and its drafter went on."""
+
+        run = reuse.begin(model, ids)
+        at = run.start
+        while at < len(ids):
+            n = run.take(at, STEP)
+            model.step(ids[at:at + n], [0] * n) if request.param == "rows" else model.read(ids[at:at + n])
+            at += n
+            run.done(at)
+        run.close()
+        return run.start, model.behind.resumed if hasattr(model, "behind") else None
+
+    return make[request.param], ask
+
+
+def test_a_part_that_is_behind_never_costs_the_session_its_beginning(late_model):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    assert ask(A, drafting(make())) == (0, (0, 0))  # Its drafter could not be copied anywhere.
+    assert ask(A, drafting(make())) == (last, (0, last))
+    longer = A + [91] * (2 * STEP)
+    end = (len(longer) - 1) // STEP * STEP
+    assert ask(longer, drafting(make(), end)) == (last, (0, last))  # Now it could, at the end.
+    assert ask(longer, make()) == (end, None)
+    assert ask(longer, drafting(make())) == (end, (end, end))
+    more = longer + [92] * (3 * STEP)
+    ask(more, make())  # Somebody without a drafter goes on from there.
+    assert ask(more, drafting(make()))[1] == (end, (len(more) - 1) // STEP * STEP)
+
+
+def test_a_part_that_has_caught_up_joins_what_is_stored(late_model, setup):
+    make, ask = late_model
+    memory, reuse = setup
+    last = (len(A) - 1) // STEP * STEP
+    model = drafting(make(), last)
+    run = reuse.begin(model, A)  # Both read the same prompt, and the one without a drafter is faster.
+    ask(A, make())
+    saves, used, entries = reuse.counts["saves"], reuse.nbytes, len(reuse)
+    for at in range(0, last, STEP):
+        model.step(A[at:at + STEP], [0] * STEP) if hasattr(model, "step") else model.read(A[at:at + STEP])
+        run.done(at + STEP)
+    run.close()
+    assert (reuse.counts["saves"], len(reuse), reuse.nbytes) == (saves, entries, used + Behind.nbytes)
+    assert ask(A, drafting(make())) == (last, (last, last))
+
+
+def test_without_memory_for_a_late_part_the_rest_is_stored(late_model, setup):
+    make, ask = late_model
+    last = (len(A) - 1) // STEP * STEP
+    ask(A, drafting(make(), last, room=False))
+    assert ask(A, drafting(make())) == (last, (0, last))
+    setup[1].clear()
+    assert not setup[0].live or all(not getattr(entry, "nbytes", 0) for entry in setup[1]._store)

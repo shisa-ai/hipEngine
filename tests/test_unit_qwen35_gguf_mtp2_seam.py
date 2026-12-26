@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import inspect
 import os
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -58,8 +59,8 @@ from hipengine.speculative.policy import plan_speculative_requests
 from hipengine.speculative.serving import SpeculativeMTPServingKey
 from hipengine.speculative.accounting import speculative_output_accounting
 from tests.support.failures import FAULTS, shortage
-from hipengine.generation.qwen35_gguf_prompts import PromptSlot
-from tests.support.gguf_prompts import no_prompts, prompt_runner, store_prompt, stored
+from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt
+from tests.support.gguf_prompts import no_prompts
 
 
 class _AdapterDouble:
@@ -5324,6 +5325,7 @@ def test_mtp2_streaming_prompt_success_transfers_one_carried_row_per_request(
             prompt_ids=(11 + rid, 22 + rid),
             lease=SimpleNamespace(session=targets[rid]),
             prefix_reused_tokens=0,
+            drafter=DrafterPrompt(),
             mtp2_prompt_streaming=False,
             mtp2_prompt_prime_rows=0,
             mtp2_prompt_carried_bytes=0,
@@ -5393,6 +5395,7 @@ def test_mtp2_streaming_prompt_success_transfers_one_carried_row_per_request(
             self.total_rows = len(tuple(prompt_tokens))
             self.closed = False
             self.transform_hidden_rows = kwargs.get("transform_hidden_rows")
+            self.capture_ends = kwargs["capture_ends"]
 
         def take_final_pending_buffer(self):
             return carried[self.request_id]
@@ -5457,9 +5460,8 @@ def test_mtp2_streaming_prompt_success_transfers_one_carried_row_per_request(
         return
     if setup_failure == "prefix_miss":
         for row in rows.values():
-            row.prefix_reused_tokens = 1
-        adapter.restorable_prefix_rows = lambda selected: {row.request_id for row in selected}
-        adapter._restore_prefix_checkpoint_for_streaming = lambda *args, **kwargs: None
+            row.prefix_reused_tokens = row.drafter.start = 1
+        adapter._resume_drafter = lambda *args: False
         assert adapter.begin_prompt_streaming((7, 8), checkpoints={}) == (None, None)
         assert provider.released == [7, 8]
         assert released_pool == [("pool", provider)]
@@ -5508,6 +5510,8 @@ def test_mtp2_streaming_prompt_success_transfers_one_carried_row_per_request(
         monkeypatch.setattr(mtp2_module, "_StreamingNextNPromptSink", Sink)
     sinks = adapter.begin_prompt_streaming((7, 8), checkpoints={})
     assert adapter._active_prompt_claims is not None
+    rows[7].drafter.ends = lambda: [2]  # As DMS does, which plans its stops with the stream open.
+    assert [list(sink.capture_ends()) for sink in sinks] == [[2], []]
     assert sinks[0].transform_hidden_rows(0xB000, 2, 3) == 0x9000
     assert norm_calls == [(0xB000, 0x6000, 0x9000, 2, 3)]
     assert adapter._active_prompt_claims.units_by_pool() == {
@@ -5601,6 +5605,7 @@ def test_mtp2_overlapping_prompt_activation_isolates_peers(monkeypatch, peer_fai
             prompt_ids=(11 + rid, 22 + rid),
             lease=SimpleNamespace(session=targets[rid]),
             prefix_reused_tokens=0,
+            drafter=DrafterPrompt(),
             mtp2_candidate_budget=3,
             mtp2_prompt_streaming=False,
             mtp2_prompt_fallback_reason=None,
@@ -6016,6 +6021,7 @@ def test_mtp2_physical_prompt_streaming_is_rejected_before_provider_open() -> No
                 )
             ),
             prefix_reused_tokens=0,
+            drafter=DrafterPrompt(),
             mtp2_candidate_budget=2,
             mtp2_prompt_fallback_reason=None,
         )
@@ -6097,6 +6103,7 @@ def test_mtp2_singleton_only_streaming_opens_one_slot_provider_under_wide_owner(
         prompt_ids=(11, 22),
         lease=SimpleNamespace(session=target),
         prefix_reused_tokens=0,
+        drafter=DrafterPrompt(),
         mtp2_candidate_budget=3,
         mtp2_prompt_fallback_reason=None,
     )
@@ -6438,6 +6445,7 @@ def test_mtp2_prompt_filling_target_capacity_selects_k0_before_provider_streamin
         prompt_ids=tuple(range(4096)),
         lease=SimpleNamespace(session=target),
         prefix_reused_tokens=0,
+        drafter=DrafterPrompt(),
         mtp2_candidate_budget=2,
         mtp2_prompt_fallback_reason=None,
     )
@@ -6490,6 +6498,7 @@ def test_mtp2_prompt_past_the_retired_window_reaches_the_provider() -> None:
         prompt_ids=tuple(range(1022)),
         lease=SimpleNamespace(session=target),
         prefix_reused_tokens=0,
+        drafter=DrafterPrompt(),
         mtp2_candidate_budget=2,
         mtp2_prompt_fallback_reason=None,
     )
@@ -6973,9 +6982,9 @@ def test_prompt_activation_available_does_not_exclude_live_claims() -> None:
 def test_prefill_activation_ready_defers_only_unstarted_speculative_rows() -> None:
     """A row forfeits its provider only if its first chunk runs claim-less.
 
-    A row already mid-prompt, a row with no candidate budget, and a
-    prefix-reused row are all ready: none of them needs the prompt sink that the
-    held claim protects.
+    A row already mid-prompt and a row with no candidate budget are ready: neither
+    needs the prompt sink that the held claim protects. A row that goes on from a
+    stored beginning does, for the rest of its prompt.
     """
 
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
@@ -7001,7 +7010,7 @@ def test_prefill_activation_ready_defers_only_unstarted_speculative_rows() -> No
     assert runner.prefill_activation_ready(1) is False
     assert runner.prefill_activation_ready(2) is True
     assert runner.prefill_activation_ready(3) is True
-    assert runner.prefill_activation_ready(4) is True
+    assert runner.prefill_activation_ready(4) is False
 
     claim_held["value"] = False
     assert runner.prefill_activation_ready(1) is True
@@ -7127,44 +7136,6 @@ def test_sampled_prefill_hands_the_row_to_its_mtp_provider(monkeypatch) -> None:
     runner._mtp2_adapter = None
     runner._observe_mtp2_prefill(_row(budget=3), result)
     assert observed == []
-
-
-def test_streaming_prompt_refusal_names_a_reused_prefix_row() -> None:
-    """The gate that excludes a reused-prefix row is where its reason is set.
-
-    Such a row is filtered out before any adapter gate sees it, so without this
-    it would carry no activation reason at all and the served response would
-    report only the planner's ``no_provider``.
-    """
-
-    row = SimpleNamespace(
-        request_id=7,
-        mtp2_candidate_budget=3,
-        prefix_reused_tokens=256,
-        mtp2_prompt_fallback_reason=None,
-    )
-    runner = SimpleNamespace()
-
-    sinks = Qwen35GGUFResidentModelRunner._begin_mtp2_prompt_streaming(runner, (row,))
-
-    assert sinks == (None,)
-    assert row.mtp2_prompt_fallback_reason == "prefix_reuse_k0"
-
-    # A row that already recorded a refusal keeps it: the first gate to refuse
-    # a row is the one that explains it.
-    row.mtp2_prompt_fallback_reason = "target_context_k0"
-    Qwen35GGUFResidentModelRunner._begin_mtp2_prompt_streaming(runner, (row,))
-    assert row.mtp2_prompt_fallback_reason == "target_context_k0"
-
-    # A row that owns no candidate budget is not a refusal at all.
-    quiet = SimpleNamespace(
-        request_id=8,
-        mtp2_candidate_budget=0,
-        prefix_reused_tokens=256,
-        mtp2_prompt_fallback_reason=None,
-    )
-    Qwen35GGUFResidentModelRunner._begin_mtp2_prompt_streaming(runner, (quiet,))
-    assert quiet.mtp2_prompt_fallback_reason is None
 
 
 def test_note_speculative_plan_publishes_the_group_decision_on_every_row() -> None:
@@ -7609,524 +7580,73 @@ def test_prompt_streaming_refusal_preserves_speculative_intent() -> None:
     assert row.mtp2_candidate_budget == 3
 
 
-class _PrefixCaptureExecutor:
-    """Executor double that records the walk, the snapshot, and the staged rows."""
-
-    hidden_size = 4
-
-    def __init__(self) -> None:
-        self.positions: list[int] = []
-        self.log: list[tuple[str, int]] = []
-        self.snapshots: list[tuple[int, int, int | None]] = []
-        self.staged: list[np.ndarray] = []
-        self.released: list[object] = []
-        self.raise_on_snapshot = False
-
-    def run_step(self, request_id, token, position, hidden, *, return_logits):
-        self.positions.append(int(position))
-        self.log.append(("step", int(position)))
-
-    def advance_state_batch_only(self, request_ids, token_ids, positions, hidden):
-        for position in positions:
-            self.log.append(("step", int(position)))
-        self.batch_steps = getattr(self, "batch_steps", [])
-        self.batch_steps.append(
-            (tuple(int(item) for item in request_ids), tuple(int(p) for p in positions))
-        )
-
-    def snapshot_prefix_state(self, request_id, *, prefix_len, boundary_hidden=None):
-        if self.raise_on_snapshot:
-            raise RuntimeError("snapshot refused")
-        self.log.append(("snapshot", int(prefix_len)))
-        self.snapshots.append(
-            (
-                int(request_id),
-                int(prefix_len),
-                None if boundary_hidden is None else int(boundary_hidden.ptr),
-            )
-        )
-        return f"blob:{int(prefix_len)}"
-
-    def release_prefix_state(self, checkpoint):
-        self.released.append(checkpoint)
-
-
-def _prefix_capture_adapter(monkeypatch, executor, *, capacity=2, block_size=4):
-    monkeypatch.setattr(
-        mtp2_module,
-        "malloc",
-        lambda *args, **kwargs: DeviceBuffer(0x1000, 8),
-    )
-    monkeypatch.setattr(mtp2_module, "free", lambda *args, **kwargs: None)
-
-    def _record_copy(destination, array, nbytes, **kwargs):
-        executor.staged.append(np.asarray(array, dtype=np.uint16).copy())
-
-    monkeypatch.setattr(mtp2_module, "copy_host_array_to_device", _record_copy)
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
-    adapter._prompt_hidden_rows = {}
-    adapter.prefix_checkpoint_capacity = capacity
-    adapter.prefix_checkpoint_block_size = block_size
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: (11, 12)
-    adapter._prefix_checkpoint_store_instance = None
-    return adapter
-
-
-def test_prefix_capture_overwrite_applies_owner_host_bound(monkeypatch):
-    """Capture and replacement both run host trimming, without losing target state."""
-    executor = _PrefixCaptureExecutor()
-    payloads = []
-
-    def snapshot(*args, **kwargs):
-        payload = SimpleNamespace(nbytes=0, host_nbytes=40 if not payloads else 100)
-        payloads.append(payload)
-        return payload
-
-    monkeypatch.setattr(executor, "snapshot_prefix_state", snapshot)
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    owner = prompt_runner(limit=50, drafter=adapter)
-    prompt = (1,) * 256
-    store_prompt(owner, prompt, (1,), nbytes=10)
-    adapter.owner = owner
-    provider = SimpleNamespace(executor=executor)
-    target = SimpleNamespace(runtime=SimpleNamespace())
-    rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-    for _ in range(2):
-        adapter._catch_up_provider(provider, 7, tuple(range(100, 110)), rows, target)
-    store = adapter._prefix_checkpoint_store_instance
-    assert store.host_nbytes == 0
-    assert len(store) == 0
-    assert executor.released == payloads
-    assert store.stats().replaced == 1
-    assert store.stats().evicted == 1
-    assert stored(owner) == [prompt]
-
-
-def test_prefix_checkpoint_capture_takes_one_snapshot_at_the_aligned_boundary(
-    monkeypatch,
-) -> None:
-    """One capture per walk, at the last full block, with the boundary row.
-
-    The cache matches whole blocks, so the checkpoint has to describe the
-    block-aligned prefix rather than the prompt's end: for a 10-token prompt and
-    a 4-token block that is 8 tokens, taken on the iteration whose run_step
-    brings the cursor there.
-    """
-
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    key_calls: list[tuple[int, int]] = []
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: (
-        key_calls.append((int(request_id), int(prefix_len))) or (11, 12)
-    )
-    rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-    prompt_ids = tuple(range(100, 110))
-    provider = SimpleNamespace(executor=executor)
-    target = SimpleNamespace(runtime=SimpleNamespace())
-
-    reviews = []
-    adapter.owner = SimpleNamespace(_trim_prefix_snapshots=lambda: reviews.append(True))
-    buffer = adapter._catch_up_provider(
-        provider, 7, prompt_ids, rows, target
-    )
-    assert reviews == [True]
-
-    assert buffer.ptr == 0x1000
-    assert executor.positions == list(range(10))
-    assert executor.snapshots == [(7, 8, 0x1000)]
-    # The capture happens on the iteration whose step brings the cursor to the
-    # boundary, before the remaining prompt steps: that is what makes the
-    # recurrent state current at exactly prefix_len.
-    assert executor.log[7] == ("step", 7)
-    assert executor.log[8] == ("snapshot", 8)
-    assert executor.log[9:] == [("step", 8), ("step", 9)]
-    # The staged row immediately before the snapshot is the boundary hidden row:
-    # the row that produces the token after the prefix, which is what a restore
-    # hands the first draft step.
-    from hipengine.loading.materialize import float_array_to_bf16_bits
-
-    expected = np.ascontiguousarray(
-        float_array_to_bf16_bits(rows[7]), dtype=np.uint16
-    )
-    # Twelve copies: the ten walk steps, the capture's own boundary copy at
-    # index 8 (the walk staged rows[6] at index 7), and the final root-buffer
-    # copy of rows[9] that the first draft step consumes.
-    assert len(executor.staged) == 12
-    assert np.array_equal(executor.staged[8], expected)
-
-    # The key is asked for the boundary prefix, not the whole prompt: a later
-    # turn matches a shorter prefix, and ids past the match would fail a
-    # validation that should have succeeded.
-    assert key_calls == [(7, 8)]
-
-    store = adapter._prefix_checkpoint_store_instance
-    assert store is not None
-    assert store.get(prompt_ids[:8], (11, 12)) == "blob:8"
-    # A later request whose blocks moved on cannot use the checkpoint.
-    assert store.get(prompt_ids[:8], (99,)) is None
-
-
-def test_prefix_checkpoint_capture_is_off_until_the_runner_configures_it(
-    monkeypatch,
-) -> None:
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor, capacity=0)
-    rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-    provider = SimpleNamespace(executor=executor)
-
-    adapter._catch_up_provider(
-        provider, 7, tuple(range(100, 110)), rows, SimpleNamespace(runtime=SimpleNamespace())
-    )
-
-    assert executor.snapshots == []
-    assert adapter._prefix_checkpoint_store_instance is None
-
-    sized = _PrefixCaptureExecutor()
-    unaligned = _prefix_capture_adapter(monkeypatch, sized, block_size=0)
-    unaligned._catch_up_provider(
-        SimpleNamespace(executor=sized),
-        7,
-        tuple(range(100, 110)),
-        rows,
-        SimpleNamespace(runtime=SimpleNamespace()),
-    )
-    assert sized.snapshots == []
-
-
-def test_prefix_checkpoint_capture_skips_without_a_key_or_a_snapshot_route(
-    monkeypatch,
-) -> None:
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-    provider = SimpleNamespace(executor=executor)
-    target = SimpleNamespace(runtime=SimpleNamespace())
-
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: None
-    adapter._catch_up_provider(provider, 7, tuple(range(100, 110)), rows, target)
-    assert executor.snapshots == []
-
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: (11, 12)
-    executor.raise_on_snapshot = True
-    adapter._catch_up_provider(provider, 7, tuple(range(100, 110)), rows, target)
-    assert executor.snapshots == []
-    assert adapter._prefix_checkpoint_store_instance is not None
-    assert len(adapter._prefix_checkpoint_store_instance) == 0
-
-
-def _raiser(error):
-    def fail(*_args, **_kwargs):
-        raise error
-
-    return fail
-
-
 @pytest.mark.parametrize("name", [*FAULTS, "memory", "host"])
-@pytest.mark.parametrize("step", ["snapshot", "key", "sink"])
-def test_a_failed_checkpoint_costs_drafts_unless_the_device_failed(monkeypatch, step, name) -> None:
-    error = {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name]()
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    if step == "key":
-        adapter.prefix_checkpoint_key = _raiser(error)
-    else:
-        monkeypatch.setattr(executor, "snapshot_prefix_state", _raiser(error))
-    if step == "sink":  # The route of a streamed prompt, which has a handler of its own.
-        executor.enqueue_prompt_rows = lambda *_args, **_kwargs: None
-        monkeypatch.setattr(mtp_module, "malloc", lambda n, **_kwargs: DeviceBuffer(0x2000, n))
-        monkeypatch.setattr(mtp_module, "free", lambda *_args, **_kwargs: None)
-        runtime = SimpleNamespace(memset=lambda *_args: None, memcpy_async=lambda *_args: None)
-        sink = mtp_module._StreamingNextNPromptSink(
-            request_id=7, prompt_tokens=tuple(range(8)), hidden_size=4, executor=executor, runtime=runtime,
-            checkpoint=None, capture_boundary=8, prefix_capture=lambda boundary, ptr: adapter._capture_prefix_checkpoint(
-                SimpleNamespace(executor=executor), 7, tuple(range(8)), None, boundary, DeviceBuffer(ptr, 8), None))
-        run = lambda: sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=8, stream=0)
-    else:
-        rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-        run = lambda: adapter._catch_up_provider(
-            SimpleNamespace(executor=executor), 7, tuple(range(10)), rows, SimpleNamespace(runtime=SimpleNamespace()))
+def test_a_copy_that_fails_costs_only_the_copy_unless_the_device_failed(monkeypatch, name) -> None:
+    error, drafter = {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name](), DrafterPrompt()
+    asked = []
+
+    def snapshot(request_id, *, prefix_len, boundary_hidden):
+        asked.append((request_id, prefix_len, boundary_hidden))
+        if prefix_len == 4:
+            raise error
+        return "copy"
+
+    executor = SimpleNamespace(
+        hidden_size=4, enqueue_prompt_rows=lambda *_args, **_kwargs: None, snapshot_prefix_state=snapshot)
+    monkeypatch.setattr(mtp_module, "malloc", lambda n, **_kwargs: DeviceBuffer(0x2000, n))
+    sink = mtp_module._StreamingNextNPromptSink(
+        request_id=7, prompt_tokens=tuple(range(8)), hidden_size=4, executor=executor, checkpoint=None,
+        runtime=SimpleNamespace(memset=lambda *_args: None, memcpy_async=lambda *_args: None),
+        prefix_capture=partial(Qwen35GGUFMTP2Adapter._copy_drafter, executor, 7, drafter), capture_ends=lambda: (4, 6))
+    read = lambda: sink.consume(request_id=7, chunk_start=0, hidden_ptr=0x5000, rows=8, stream=0)
     if name in FAULTS:
         with pytest.raises(type(error)) as caught:
-            run()
-        assert caught.value is error
+            read()
+        assert caught.value is error and drafter.copies == {}
     else:
-        run()
-        assert not len(adapter._prefix_checkpoint_store_instance)
+        read()
+        assert drafter.copies == {6: "copy"}
+        assert asked == [(7, 4, DeviceBuffer(0x5018, 8)), (7, 6, DeviceBuffer(0x5028, 8))]
 
 
-@pytest.mark.parametrize("name", [*FAULTS, "memory", "host"])
-@pytest.mark.parametrize("step", ["restore", "key"])
-def test_a_failed_restore_costs_drafts_unless_the_device_failed(monkeypatch, step, name) -> None:
-    error = {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name]()
-    row = SimpleNamespace(prompt_ids=tuple(range(10)), prefix_reused_tokens=8, mtp2_prompt_fallback_reason=None)
-    adapter = _restored_source_adapter(monkeypatch, checkpoint=_checkpoint_double())
-    if step == "key":
-        adapter.prefix_checkpoint_key = _raiser(error)
-    provider = SimpleNamespace(executor=SimpleNamespace(restore_prefix_state=_raiser(error)))
-    restore = lambda: adapter._restore_prefix_checkpoint_for_streaming(row, 7, 8, provider=provider, hidden_size=4)
+@pytest.mark.parametrize("name", [*FAULTS, "memory", "host", None])
+def test_a_failed_restore_costs_drafts_unless_the_device_failed(name) -> None:
+    row, asked = SimpleNamespace(drafter=DrafterPrompt(), mtp2_prompt_fallback_reason=None), []
+    row.drafter.start, row.drafter.copy = 8, "copy"
+    error = name and {**FAULTS, "memory": shortage, "host": lambda: ValueError("layout")}[name]()
+
+    def restore(*args):
+        asked.append(args)
+        if error:
+            raise error
+
+    resume = lambda: Qwen35GGUFMTP2Adapter._resume_drafter(row, 7, SimpleNamespace(restore_prefix_state=restore))
     if name in FAULTS:
         with pytest.raises(type(error)) as caught:
-            restore()
+            resume()
         assert caught.value is error
     else:
-        assert restore() is None
-        assert row.mtp2_prompt_fallback_reason == (
-            "restored_checkpoint_restore_failed_k0" if step == "restore" else "restored_checkpoint_absent_k0")
+        assert resume() is (name is None)
+        assert row.mtp2_prompt_fallback_reason == (name and "restored_checkpoint_restore_failed_k0")
+    assert asked == [("copy", 7, 8)]
 
 
-def test_prefix_checkpoint_capture_needs_an_executor_that_can_release(monkeypatch) -> None:
-    """A provider that cannot release a checkpoint gets no store at all."""
+@pytest.mark.parametrize("generated, reason", [([], None), ([1], "provider_state_absent"), ([1, 2], "provider_state_absent")])
+def test_a_drafter_can_follow_a_stored_beginning_only_while_the_rest_is_read(generated, reason) -> None:
+    """Without a stream there are no hidden rows, so an answered prompt has nothing to begin with."""
 
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    executor.release_prefix_state = None
-    rows = np.arange(40, dtype=np.float32).reshape(10, 4)
-
-    adapter._catch_up_provider(
-        SimpleNamespace(executor=executor),
-        7,
-        tuple(range(100, 110)),
-        rows,
-        SimpleNamespace(runtime=SimpleNamespace()),
-    )
-
-    assert executor.snapshots == []
-    assert adapter._prefix_checkpoint_store_instance is None
-
-
-def test_runner_publishes_the_prefix_capture_key_for_the_boundary_prefix(
-    monkeypatch,
-) -> None:
-    """The runner answers with the ids covering the prefix, not the allocation.
-
-    A later turn matches a shorter prefix than the row it arrived on, so ids
-    past the match would fail a validation that should have succeeded.
-    """
-
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._rows = {
-        7: SimpleNamespace(
-            prompt_run=None, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43, 44, 45])
-        )
-    }
-    runner._row = lambda request_id: runner._rows.get(int(request_id))
-
-    assert runner._prefix_checkpoint_block_ids(7, 768) == (41, 42, 43)
-    assert runner._prefix_checkpoint_block_ids(7, 256) == (41,)
-    # A prefix below one block has no ids to validate against.
-    assert runner._prefix_checkpoint_block_ids(7, 128) is None
-    # A prefix longer than the allocation cannot be validated either.
-    assert runner._prefix_checkpoint_block_ids(7, 256 * 6) is None
-    # An unknown request, or one whose allocation is gone, is not an error.
-    assert runner._prefix_checkpoint_block_ids(99, 512) is None
-    runner._rows[8] = SimpleNamespace(prompt_run=None, kv_allocation=None)
-    assert runner._prefix_checkpoint_block_ids(8, 512) is None
-
-
-def test_provider_checkpoint_is_keyed_by_the_pages_the_cache_holds() -> None:
-    """Otherwise one entry without a checkpoint refuses that prefix forever."""
-
-    tokens, runner = tuple(range(600)), prompt_runner()
-    row = SimpleNamespace(
-        prompt_ids=tokens, slot=None, kv_allocation=SimpleNamespace(block_ids=[41, 42, 43]))
-    row.prompt_run = runner._prompts.begin(
-        PromptSlot(runner, row, SimpleNamespace(scratch=None), runner._prompt_pages), tokens)
-    runner._row = lambda request_id: row
-    assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
-
-    store_prompt(runner, tokens[:512], (11, 12))
-    assert runner._prefix_checkpoint_block_ids(7, 512) == (11, 12)
-
-    # A stored prompt of different tokens says nothing about this one.
-    row.prompt_ids = tuple(token + 1 for token in tokens)
-    assert runner._prefix_checkpoint_block_ids(7, 512) == (41, 42)
-
-
-def test_runner_captures_provider_prefix_when_radix_is_enabled(monkeypatch) -> None:
-    runner = object.__new__(Qwen35GGUFResidentModelRunner)
-    runner._prompts = no_prompts("radix")
-    runner._prefix_checkpoint_block_ids = lambda request_id, prefix_len: (1,)
-    adapter = SimpleNamespace()
-
-    monkeypatch.delenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", raising=False)
-    runner._configure_mtp2_prefix_checkpoint_capture(adapter)
-
-    assert adapter.prefix_checkpoint_capacity is None
-    assert adapter.prefix_checkpoint_block_size == 256
-    assert adapter.prefix_checkpoint_key(7, 256) == (1,)
-
-    monkeypatch.setenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", "4")
-    runner._configure_mtp2_prefix_checkpoint_capture(adapter)
-
-    assert adapter.prefix_checkpoint_capacity == 4
-    assert adapter.prefix_checkpoint_key(7, 256) == (1,)
-
-    monkeypatch.setenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", "not-a-number")
-    runner._configure_mtp2_prefix_checkpoint_capture(adapter)
-
-    assert adapter.prefix_checkpoint_capacity is None
-    assert adapter.prefix_checkpoint_key(7, 256) == (1,)
-
-    monkeypatch.setenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", "0")
-    runner._configure_mtp2_prefix_checkpoint_capture(adapter)
-    assert adapter.prefix_checkpoint_capacity == 0
-    assert adapter.prefix_checkpoint_key is None
-
-    monkeypatch.setenv("HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES", "4")
-    runner._prompts = no_prompts()
-    runner._configure_mtp2_prefix_checkpoint_capture(adapter)
-    assert adapter.prefix_checkpoint_capacity == 0
-    assert adapter.prefix_checkpoint_key is None
-
-
-def test_batch_catch_up_captures_each_row_at_its_own_boundary(monkeypatch) -> None:
-    """Two rows of different lengths capture at different positions.
-
-    The batch walk packs its active rows into the front of the shared buffer, so
-    the slice a row is staged into is its offset within the active set rather
-    than its own index. Getting that wrong would snapshot one row's boundary
-    hidden row into another row's slice.
-    """
-
-    executor = _PrefixCaptureExecutor()
-    adapter = _prefix_capture_adapter(monkeypatch, executor)
-    key_calls: list[tuple[int, int]] = []
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: (
-        key_calls.append((int(request_id), int(prefix_len))) or (request_id,)
-    )
-    monkeypatch.setattr(
-        mtp2_module,
-        "malloc",
-        lambda *args, **kwargs: DeviceBuffer(0x5000, 16),
-    )
-    # Row 7 has 3 tokens (no full block), row 8 has 6 (one full block at 4).
-    hidden = {
-        7: np.arange(12, dtype=np.float32).reshape(3, 4),
-        8: np.arange(24, dtype=np.float32).reshape(6, 4),
-    }
-    adapter._prompt_hidden_rows = hidden
-    provider = SimpleNamespace(executor=executor)
-    rows = (
-        SimpleNamespace(prompt_ids=(10, 11, 12)),
-        SimpleNamespace(prompt_ids=(20, 21, 22, 23, 24, 25)),
-    )
-    targets = (SimpleNamespace(runtime=SimpleNamespace()),) * 2
-
-    roots = adapter._catch_up_provider_batch(provider, (7, 8), rows, targets)
-
-    assert set(roots) == {7, 8}
-    # Only row 8 has a block-aligned prefix, and it is captured once, at 4.
-    assert key_calls == [(8, 4)]
-    assert executor.snapshots == [(8, 4, 0x5000)]
-    assert executor.log.index(("snapshot", 4)) == executor.log.index(("step", 3)) + 1
-    store = adapter._prefix_checkpoint_store_instance
-    assert store is not None
-    assert store.get((20, 21, 22, 23), (8,)) == "blob:4"
-    assert store.get((10, 11, 12), (7,)) is None
-
-
-def _checkpoint_double(*, prefix_len: int = 8, boundary_hidden: object = "row") -> SimpleNamespace:
-    """A portable checkpoint as the priming source reads it."""
-
-    return SimpleNamespace(prefix_len=prefix_len, boundary_hidden=boundary_hidden)
-
-
-def _restored_source_adapter(monkeypatch, *, block_ids=(11,), stored_ids=(11,), checkpoint=None):
-    """Adapter double with a checkpoint store and a block-id key provider.
-
-    ``stored_ids`` is what the store recorded with the checkpoint and
-    ``block_ids`` is what the row's allocation answers with now; they differ
-    when the allocator has moved the row's blocks since the capture.
-    """
-
+    row = SimpleNamespace(prompt_ids=tuple(range(10)), prefix_reused_tokens=8, slot=SimpleNamespace(generated_ids=generated))
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
-    adapter._states = {}
-    adapter._prompt_hidden_rows = {}
-    adapter.prefix_checkpoint_key = lambda request_id, prefix_len: block_ids
-    if checkpoint is None:
-        adapter._prefix_checkpoint_store_instance = None
-    else:
-        store = SimpleNamespace(
-            get=lambda tokens, ids: checkpoint if tuple(ids) == tuple(stored_ids) else None,
-            entries={},
-        )
-        adapter._prefix_checkpoint_store_instance = store
-    return adapter
+    adapter._states, adapter._prompt_hidden_rows, adapter.owner = {}, {}, SimpleNamespace(_row=lambda request_id: row)
+    assert adapter._priming_source(7) == (PRIMING_SOURCE_RESTORED, reason)
 
 
-def test_restored_priming_source_needs_a_validated_checkpoint(monkeypatch) -> None:
-    row = SimpleNamespace(prompt_ids=tuple(range(10)), prefix_reused_tokens=8, slot=None)
-    adapter = _restored_source_adapter(monkeypatch)
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
-
-    # No capture has happened in this process, so there is nothing to restore
-    # and the row stays autoregressive.
-    assert adapter._priming_source(7) == (
-        PRIMING_SOURCE_RESTORED,
-        "restored_checkpoint_absent_k0",
-    )
-
-    # A captured checkpoint is complete and current, so the row primes: the
-    # sink that streams its suffix is built from this same checkpoint when the
-    # row activates.
-    adapter = _restored_source_adapter(monkeypatch, checkpoint=_checkpoint_double())
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
-    assert adapter._priming_source(7) == (PRIMING_SOURCE_RESTORED, None)
-
-    # A checkpoint captured without the boundary row cannot hand the first draft
-    # step the row it consumes, so the row stays autoregressive.
-    adapter = _restored_source_adapter(
-        monkeypatch, checkpoint=_checkpoint_double(boundary_hidden=None)
-    )
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
-    assert adapter._priming_source(7) == (
-        PRIMING_SOURCE_RESTORED,
-        "restored_checkpoint_hidden_absent_k0",
-    )
-
-    # A row that has generated past its first draft step has moved on: the
-    # checkpoint's boundary is no longer the row's current position.
-    stale = SimpleNamespace(
-        prompt_ids=tuple(range(10)),
-        prefix_reused_tokens=8,
-        slot=SimpleNamespace(generated_ids=[1, 2]),
-    )
-    adapter.owner = SimpleNamespace(_row=lambda request_id: stale)
-    assert adapter._priming_source(7) == (
-        PRIMING_SOURCE_RESTORED,
-        "restored_checkpoint_stale_k0",
-    )
-
-
-def test_restored_priming_source_misses_are_not_restores(monkeypatch) -> None:
-    row = SimpleNamespace(prompt_ids=tuple(range(10)), prefix_reused_tokens=8, slot=None)
-
-    # Moved block ids are a miss: the allocator reuses freed ids, so a token hit
-    # whose ids differ cannot be validated against the blocks it describes.
-    adapter = _restored_source_adapter(
-        monkeypatch, block_ids=(99,), stored_ids=(11,), checkpoint=_checkpoint_double()
-    )
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
-    assert adapter._priming_source(7) == (
-        PRIMING_SOURCE_RESTORED,
-        "restored_checkpoint_absent_k0",
-    )
-
-    # A prefix shorter than one block has no ids to validate with.
-    adapter = _restored_source_adapter(monkeypatch, block_ids=None, checkpoint=_checkpoint_double())
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
-    assert adapter._priming_source(7) == (
-        PRIMING_SOURCE_RESTORED,
-        "restored_checkpoint_absent_k0",
-    )
-
-
-def test_restored_source_is_not_reached_without_prefix_reuse(monkeypatch) -> None:
+def test_restored_source_is_not_reached_without_prefix_reuse() -> None:
     """A row with no reused prefix keeps the buffered/absent classification."""
 
     row = SimpleNamespace(prompt_ids=tuple(range(4)), prefix_reused_tokens=0, slot=None)
-    adapter = _restored_source_adapter(monkeypatch, checkpoint=_checkpoint_double())
-    adapter.owner = SimpleNamespace(_row=lambda request_id: row)
+    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    adapter._states, adapter._prompt_hidden_rows, adapter.owner = {}, {}, SimpleNamespace(_row=lambda request_id: row)
 
     assert adapter._priming_source(7) == (PRIMING_SOURCE_ABSENT, "provider_state_absent")
 

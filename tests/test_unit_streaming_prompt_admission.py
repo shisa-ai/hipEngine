@@ -12,7 +12,6 @@ def test_streaming_prompt_ignores_retired_disable(monkeypatch):
     adapter = SimpleNamespace(begin_prompt_streaming=lambda ids, **kw: calls.append(ids) or (sink,))
     runner = object.__new__(Qwen35GGUFResidentModelRunner)
     runner._resolved_mtp2_adapter = lambda: adapter
-    runner._restorable_prefix_rows = lambda rows: set()
     row = SimpleNamespace(request_id=1, request=object(), mtp2_candidate_budget=2,
                           prefix_reused_tokens=0, mtp2_prompt_fallback_reason=None)
     assert runner._begin_mtp2_prompt_streaming((row,)) == (sink,)
@@ -20,7 +19,8 @@ def test_streaming_prompt_ignores_retired_disable(monkeypatch):
     assert row.mtp2_candidate_budget == 2
     assert row.mtp2_prompt_fallback_reason is None
 
-    row.prefix_reused_tokens = 4
+    row.prefix_reused_tokens = 4  # The drafter follows from there, whatever is stored of it.
+    assert runner._begin_mtp2_prompt_streaming((row,)) == (sink,)
+    row.mtp2_candidate_budget = 0
     assert runner._begin_mtp2_prompt_streaming((row,)) == (None,)
-    assert row.mtp2_prompt_fallback_reason == "prefix_reuse_k0"
-    assert calls == [(1,)]
+    assert calls == [(1,), (1,)] and row.mtp2_prompt_fallback_reason is None

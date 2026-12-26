@@ -6,7 +6,7 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 import hashlib
 import os
 from pathlib import Path
-from typing import Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
 
@@ -105,86 +105,23 @@ class Qwen35GGUFNextNRequestCheckpoint:
     released: bool = False
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class Qwen35GGUFNextNPrefixCheckpoint:
-    """Portable provider state at one prefix boundary.
+    """The drafter's state after the first ``prefix_len`` tokens of a prompt, in arrays on the host.
 
-    This is not a rewind inside one request: it outlives the request it came
-    from, so a later request whose prompt reuses that prefix can be drafted
-    without re-running the target over the prefix. The two are deliberately
-    separate types, because the request-local checkpoint is bound to a provider
-    request slot and carries no KV.
-
-    ``prefix_len`` is the number of positions the snapshot covers. After a
-    restore, the first draft step consumes the token at ``prefix_len`` together
-    with ``boundary_hidden`` -- the hidden row the priming walk would have left
-    in the root buffer at that boundary -- so the restored provider is
-    positioned exactly where the walk would have left it.
-
-    Prefix KV lives in owned host byte arrays. Capture copies device-to-host;
-    restore copies host-to-device into the destination request's slot.
-    Boundary hidden and recurrent-state backups remain on device.
+    It belongs to no request, and nobody writes to it again. So it can go back into any
+    slot, and it ends with the last reference to it. The next draft step reads the token
+    at ``prefix_len`` together with ``hidden``, the target's hidden row before it.
     """
 
     prefix_len: int
-    hidden_size: int
-    # Per layer: this slot's slice of the private full-attention KV, truncated
-    # to ``prefix_len`` rows and held as an owned host byte array. The provider's
-    # KV is not the target's paged KV, so each checkpoint owns a separate copy.
-    key_buffers: tuple[np.ndarray | None, ...]
-    value_buffers: tuple[np.ndarray | None, ...]
-    # Per layer: the Conv/GDN recurrent state as of ``prefix_len``. Captured
-    # through the request-local checkpoint machinery, which already knows how to
-    # back those buffers up at a given position. These stay device-resident:
-    # they are small, and a restore writes them back into live provider state.
-    state_backups: tuple[DeviceBuffer, ...]
-    # The boundary hidden row also stays device-resident, because the adapter
-    # that consumes a restored checkpoint hands this pointer to a kernel launch.
-    boundary_hidden: DeviceBuffer | None
-    position: int
-    context_length: int
-    released: bool = False
-
-    @property
-    def device_allocations(self) -> tuple[tuple[int, int], ...]:
-        """Owning device pointer/byte pairs; host KV is excluded."""
-        if self.released:
-            return ()
-        return tuple(sorted({
-            (int(buffer.ptr), int(buffer.nbytes))
-            for buffer in (*self.state_backups, self.boundary_hidden)
-            if buffer is not None
-        }))
+    rows: tuple[np.ndarray, ...]  # Of each full-attention cache: the keys of all layers, then the values.
+    states: tuple[np.ndarray, ...]  # The Conv and GDN state, if the drafter has recurrent layers.
+    hidden: np.ndarray
 
     @property
     def nbytes(self) -> int:
-        """Device bytes this checkpoint retains.
-
-        The prefix KV is host memory and is reported by ``host_nbytes`` instead.
-        Serving telemetry publishes this value as
-        ``cache_provider_device_bytes``, so folding host bytes in here would
-        overstate device residency.
-        """
-
-        if self.released:
-            return 0
-        return sum(
-            int(buffer.nbytes)
-            for buffer in (*self.state_backups, self.boundary_hidden)
-            if buffer is not None
-        )
-
-    @property
-    def host_nbytes(self) -> int:
-        """Host bytes held by the prefix KV copies."""
-
-        if self.released:
-            return 0
-        return sum(
-            int(array.nbytes)
-            for array in (*self.key_buffers, *self.value_buffers)
-            if array is not None
-        )
+        return sum(array.nbytes for array in (*self.rows, *self.states, self.hidden))
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,25 +451,6 @@ def _private_slot_buffer(
     if remainder or row_nbytes <= 0:
         raise ValueError("NextN private slot buffer is not slot-major")
     return DeviceBuffer(int(buffer.ptr) + int(slot) * row_nbytes, row_nbytes)
-
-
-def _prefix_kv_host_bytes(source: object) -> np.ndarray:
-    """Return a checkpoint's host KV array, refusing any other payload.
-
-    A device buffer here would be read as if it were a host address, so the
-    representation is checked rather than trusted.
-    """
-
-    if (
-        not isinstance(source, np.ndarray)
-        or source.dtype != np.uint8
-        or source.ndim != 1
-        or not source.flags.c_contiguous
-    ):
-        raise ValueError(
-            "GGUF NextN prefix checkpoint KV must be a contiguous host byte array"
-        )
-    return source
 
 
 @dataclass(frozen=True)
@@ -3538,266 +3456,96 @@ class Qwen35GGUFNextNExecutor:
             if state is not None
         )
 
-    def _cache_row_strides(
-        self,
-        source: DeviceBuffer,
-        *,
-        physical_slots: int,
-        max_positions: int,
-    ) -> tuple[int, int]:
-        """Split one packed KV cache buffer into slot stride and row stride."""
+    def _prefix_rows(self, slot: int, slot_scratch: Any) -> list[tuple[int, int]]:
+        """Address and bytes per position of each full-attention cache of one slot: all keys, then all values."""
 
-        slot_nbytes, remainder = divmod(int(source.nbytes), int(physical_slots))
-        if remainder:
-            raise ValueError("GGUF NextN prefix checkpoint KV slot layout mismatch")
-        row_nbytes, remainder = divmod(int(slot_nbytes), int(max_positions))
-        if remainder:
-            raise ValueError("GGUF NextN prefix checkpoint KV position layout mismatch")
-        return slot_nbytes, row_nbytes
+        slots, positions = int(getattr(self.scratch, "slot_count", 1)), int(slot_scratch.max_positions)
+        found = []
+        for cache in (*slot_scratch.full_key_caches, *slot_scratch.full_value_caches):
+            if cache is not None:
+                row, rest = divmod(int(cache.nbytes), slots * positions)
+                if rest:
+                    raise ValueError("GGUF NextN K/V cache is not made of whole rows")
+                found.append((int(cache.ptr) + slot * positions * row, row))
+        return found
 
     def snapshot_prefix_state(
-        self,
-        request_id: int,
-        *,
-        prefix_len: int,
-        boundary_hidden: DeviceBuffer | None = None,
+        self, request_id: int, *, prefix_len: int, boundary_hidden: DeviceBuffer,
     ) -> Qwen35GGUFNextNPrefixCheckpoint:
-        """Copy this request's provider state at a prefix boundary into a blob.
+        """Copy this request's state to the host. It has to stand exactly at ``prefix_len``.
 
-        The provider cursor must already be at ``prefix_len``: the recurrent
-        state is current state, not history, so a snapshot taken later would
-        describe a later position. The priming walk visits every position in
-        order, which is what makes a block-aligned boundary reachable -- the
-        caller snapshots on the iteration that brings the cursor to it.
-
-        ``boundary_hidden`` is the hidden row the walk has just staged for the
-        token at ``prefix_len`` (the row for position ``prefix_len - 1``); it is
-        what a restore hands the first draft step. It is optional so the
-        KV/recurrent half can be captured and tested on its own.
-
-        The prefix KV is copied into owned host byte arrays rather than into
-        device buffers, so a checkpoint costs host memory instead of the device
-        memory the request needs to finish.
+        ``boundary_hidden`` is the target's hidden row for the token before that.
         """
 
-        rid = int(request_id)
+        rid, length = int(request_id), int(prefix_len)
         slot = self._request_slots.get(rid)
         if slot is None:
             raise ValueError("GGUF NextN prefix snapshot requires an active request")
-        length = int(prefix_len)
-        if length <= 0:
-            raise ValueError("GGUF NextN prefix snapshot requires a positive prefix")
         if getattr(self, "_bulk_prompt_prime", False) and rid in self._prompt_prime_rows:
             # Bulk priming only queues the prompt rows. The cursor and K/V reach the
             # boundary once they have run, which needs their hidden rows to have landed.
             self.runtime.device_synchronize()
             self._run_queued_prompt_rows(rid, stream=0)
         slot_scratch = self.scratch.for_slot(slot, span_role="decode")
-        # The host mirrors are (last consumed position, consumed count), the same
-        # pair ``capture_request_checkpoint`` and the after-root snapshot read,
-        # so a prefix of ``length`` is consumed == length with the last consumed
-        # position one behind it.
-        consumed_position = int(slot_scratch.position_host[0])
-        context_length = int(slot_scratch.context_host[0])
-        if context_length != consumed_position + 1:
-            raise RuntimeError(
-                "GGUF NextN prefix snapshot cursor is inconsistent: "
-                f"position={consumed_position} context={context_length}"
-            )
-        if context_length != length:
-            raise ValueError(
-                "GGUF NextN prefix snapshot requires the cursor at the boundary: "
-                f"consumed={context_length} boundary={length}"
-            )
-        max_positions = int(slot_scratch.max_positions)
-        if length > max_positions:
-            raise ValueError(
-                "GGUF NextN prefix snapshot exceeds the provider window: "
-                f"prefix={length} max_positions={max_positions}"
-            )
-        physical_slots = int(getattr(self.scratch, "slot_count", 1))
-        hidden_size = int(getattr(slot_scratch, "hidden_size", 0))
-        keys: list[np.ndarray | None] = []
-        values: list[np.ndarray | None] = []
-        backups: list[DeviceBuffer] = []
-        boundary: DeviceBuffer | None = None
-        try:
-            if boundary_hidden is not None:
-                boundary = malloc(int(boundary_hidden.nbytes), runtime=self.runtime)
-                self.runtime.memcpy(
-                    int(boundary.ptr),
-                    int(boundary_hidden.ptr),
-                    int(boundary_hidden.nbytes),
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
-            for state in self._slot_state_buffers(slot_scratch):
-                backup = malloc(int(state.nbytes), runtime=self.runtime)
-                backups.append(backup)
-                self.runtime.memcpy(
-                    int(backup.ptr),
-                    int(state.ptr),
-                    int(state.nbytes),
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
-            for key_cache, value_cache in zip(
-                slot_scratch.full_key_caches,
-                slot_scratch.full_value_caches,
-                strict=True,
-            ):
-                for source, destination in ((key_cache, keys), (value_cache, values)):
-                    if source is None:
-                        destination.append(None)
-                        continue
-                    slot_nbytes, row_nbytes = self._cache_row_strides(
-                        source,
-                        physical_slots=physical_slots,
-                        max_positions=max_positions,
-                    )
-                    # Preserve the slot's prefix bytes without another device KV.
-                    nbytes = length * row_nbytes
-                    host = np.empty((nbytes,), dtype=np.uint8)
-                    copy_device_to_host(
-                        host_array_ptr(host),
-                        DeviceBuffer(int(source.ptr) + slot * slot_nbytes, nbytes),
-                        nbytes,
-                        runtime=self.runtime,
-                    )
-                    destination.append(host)
-        except BaseException:
-            # Only the device allocations need unwinding; host byte arrays are
-            # owned by this call and go away with it.
-            for backup in reversed(backups):
-                free(backup, runtime=self.runtime)
-            if boundary is not None:
-                free(boundary, runtime=self.runtime)
-            raise
+        position, context = int(slot_scratch.position_host[0]), int(slot_scratch.context_host[0])
+        if context != position + 1:
+            raise RuntimeError(f"GGUF NextN cursor is inconsistent: position={position} context={context}")
+        if not 0 < length == context <= int(slot_scratch.max_positions):
+            raise ValueError(f"GGUF NextN prefix snapshot at {length}, but the drafter has read {context} tokens")
+
+        def read(ptr: int, nbytes: int) -> np.ndarray:
+            data = np.empty(nbytes, np.uint8)
+            copy_device_to_host(host_array_ptr(data), DeviceBuffer(ptr, nbytes), nbytes, runtime=self.runtime)
+            data.flags.writeable = False
+            return data
+
         return Qwen35GGUFNextNPrefixCheckpoint(
-            prefix_len=length,
-            hidden_size=hidden_size,
-            key_buffers=tuple(keys),
-            value_buffers=tuple(values),
-            state_backups=tuple(backups),
-            boundary_hidden=boundary,
-            position=consumed_position,
-            context_length=context_length,
+            length,
+            tuple(read(ptr, length * row) for ptr, row in self._prefix_rows(slot, slot_scratch)),
+            tuple(read(int(state.ptr), int(state.nbytes)) for state in self._slot_state_buffers(slot_scratch)),
+            read(int(boundary_hidden.ptr), int(boundary_hidden.nbytes)),
         )
 
     def restore_prefix_state(
-        self,
-        checkpoint: Qwen35GGUFNextNPrefixCheckpoint,
-        request_id: int,
+        self, checkpoint: Qwen35GGUFNextNPrefixCheckpoint | None, request_id: int, position: int | None = None,
     ) -> None:
-        """Write a portable checkpoint into this request's provider slot.
+        """Let this request's drafter go on at ``position``, with what ``checkpoint`` knows of the prompt.
 
-        Unlike ``restore_request_checkpoint`` this crosses requests: the blob is
-        content, not slot ownership, so the destination may be any slot whose
-        window covers the prefix. The caller owns the target-side half -- the
-        boundary hidden row it must publish as the row that produced the last
-        prefix token -- because that is target state, not provider state.
-
-        The destination layout is validated before anything is written, so a
-        layout or size mismatch leaves the destination slot untouched. The host
-        KV bytes are uploaded into this request's slot slice.
+        Without a position that is where the checkpoint ends. A drafter that knows less than
+        that has zeros for the tokens between. It then drafts worse, and what the target
+        accepts is as right as before. Nothing is written if the sizes do not match.
         """
 
-        if checkpoint.released:
-            raise RuntimeError("GGUF NextN prefix checkpoint is released")
-        rid = int(request_id)
-        slot = self._slot(rid)
+        slot = self._slot(int(request_id))
         slot_scratch = self.scratch.for_slot(slot, span_role="decode")
-        max_positions = int(slot_scratch.max_positions)
-        if checkpoint.prefix_len > max_positions:
-            raise ValueError(
-                "GGUF NextN prefix checkpoint exceeds the destination window: "
-                f"prefix={checkpoint.prefix_len} max_positions={max_positions}"
-            )
-        physical_slots = int(getattr(self.scratch, "slot_count", 1))
-        live_states = self._slot_state_buffers(slot_scratch)
-        if len(live_states) != len(checkpoint.state_backups):
-            raise ValueError("GGUF NextN prefix checkpoint state layout mismatch")
-        for state, backup in zip(live_states, checkpoint.state_backups, strict=True):
-            if int(state.nbytes) != int(backup.nbytes):
-                raise ValueError("GGUF NextN prefix checkpoint state size mismatch")
-        uploads: list[tuple[DeviceBuffer, np.ndarray, int]] = []
-        for sources, caches in (
-            (checkpoint.key_buffers, slot_scratch.full_key_caches),
-            (checkpoint.value_buffers, slot_scratch.full_value_caches),
+        known = 0 if checkpoint is None else checkpoint.prefix_len
+        position = known if position is None else int(position)
+        if not 0 < position <= int(slot_scratch.max_positions) or known > position:
+            raise ValueError(f"GGUF NextN state of {known} tokens cannot go on at {position}")
+        rows, states = self._prefix_rows(slot, slot_scratch), self._slot_state_buffers(slot_scratch)
+        if checkpoint is not None and (
+            [data.nbytes for data in checkpoint.rows] != [known * row for _ptr, row in rows]
+            or [data.nbytes for data in checkpoint.states] != [int(state.nbytes) for state in states]
         ):
-            for source, cache in zip(sources, caches, strict=True):
-                if (source is None) != (cache is None):
-                    raise ValueError("GGUF NextN prefix checkpoint KV layout mismatch")
-                if source is None or cache is None:
-                    continue
-                host = _prefix_kv_host_bytes(source)
-                slot_nbytes, row_nbytes = self._cache_row_strides(
-                    cache,
-                    physical_slots=physical_slots,
-                    max_positions=max_positions,
-                )
-                nbytes = checkpoint.prefix_len * row_nbytes
-                if int(host.nbytes) != nbytes:
-                    raise ValueError(
-                        "GGUF NextN prefix checkpoint KV row size mismatch: "
-                        f"host={int(host.nbytes)} destination={nbytes}"
-                    )
-                uploads.append(
-                    (
-                        DeviceBuffer(int(cache.ptr) + slot * slot_nbytes, nbytes),
-                        host,
-                        nbytes,
-                    )
-                )
-        for state, backup in zip(live_states, checkpoint.state_backups, strict=True):
-            self.runtime.memcpy(
-                int(state.ptr),
-                int(backup.ptr),
-                int(state.nbytes),
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-        for destination, host, nbytes in uploads:
-            copy_host_array_to_device(
-                destination,
-                host,
-                nbytes,
-                runtime=self.runtime,
-            )
-        slot_scratch.position_host[0] = int(checkpoint.position)
-        slot_scratch.context_host[0] = int(checkpoint.context_length)
-        self._set_batch_session_position(slot, int(checkpoint.context_length))
-        copy_host_array_to_device(
-            slot_scratch.position_buf,
-            slot_scratch.position_host,
-            slot_scratch.position_host.nbytes,
-            runtime=self.runtime,
-        )
-        copy_host_array_to_device(
-            slot_scratch.context_buf,
-            slot_scratch.context_host,
-            slot_scratch.context_host.nbytes,
-            runtime=self.runtime,
-        )
+            raise ValueError("GGUF NextN prefix checkpoint has another layout")
 
-    def release_prefix_state(
-        self,
-        checkpoint: Qwen35GGUFNextNPrefixCheckpoint,
-    ) -> None:
-        """Release a portable checkpoint. Idempotent, like the request-local one.
+        def write(buffer: DeviceBuffer, data: np.ndarray) -> None:
+            copy_host_array_to_device(buffer, data, data.nbytes, runtime=self.runtime)
 
-        Only the state backups and the boundary row hold device memory. The host
-        KV arrays are dropped from the checkpoint here rather than left for the
-        garbage collector, so a long-context blob stops holding host RAM as soon
-        as the store evicts it.
-        """
-
-        if checkpoint.released:
-            return
-        for backup in reversed(checkpoint.state_backups):
-            free(backup, runtime=self.runtime)
-        if checkpoint.boundary_hidden is not None:
-            free(checkpoint.boundary_hidden, runtime=self.runtime)
-        checkpoint.key_buffers = ()
-        checkpoint.value_buffers = ()
-        checkpoint.released = True
+        for index, (ptr, row) in enumerate(rows):
+            if known:
+                write(DeviceBuffer(ptr, known * row), checkpoint.rows[index])
+            if position > known:
+                self.runtime.memset(ptr + known * row, 0, (position - known) * row)
+        for index, state in enumerate(states):
+            if known:
+                write(state, checkpoint.states[index])
+            else:
+                self.runtime.memset(int(state.ptr), 0, int(state.nbytes))
+        slot_scratch.position_host[0], slot_scratch.context_host[0] = position - 1, position
+        self._set_batch_session_position(slot, position)
+        write(slot_scratch.position_buf, slot_scratch.position_host)
+        write(slot_scratch.context_buf, slot_scratch.context_host)
 
     def clone_request_state(
         self,

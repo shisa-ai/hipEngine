@@ -1,74 +1,76 @@
+"""What a stored prompt keeps of a drafter, and what a request that drafts gets from it."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter
-from hipengine.generation.qwen35_gguf_prompts import PromptSlot
-from hipengine.speculative.prefix_checkpoint import PrefixCheckpointStore
-from tests.support.gguf_prompts import prompt, prompt_runner, store_prompt, stored
+from hipengine.generation.qwen35_gguf_prompts import DrafterPrompt
+from tests.support.gguf_prompts import begin_prompt, drafter_copy, prompt_runner, store_prompt, stored
+
+TOKENS = (1,) * 513
 
 
-def _adapter(released):
-    adapter = object.__new__(Qwen35GGUFMTP2Adapter)
-    adapter._prefix_checkpoint_store_instance = PrefixCheckpointStore(
-        capacity=4, release=released.append,
-    )
-    adapter._prompt_streaming_sinks = {}
-    adapter._states = {}
-    adapter._intents = {}
-    adapter._prompt_hidden_rows = {}
-    adapter._disabled_requests = set()
-    adapter._batch_accept_workspace = None
-    adapter._target_pad_token_scratch = None
-    adapter._close_cycle_workspace = lambda: None
-    adapter._release_accept_staging = lambda: None
-    return adapter
+def _begin(runner, tokens=TOKENS):
+    row = SimpleNamespace(prompt_ids=tokens, slot=None, mtp2_candidate_budget=3, drafter=DrafterPrompt(),
+                          kv_allocation=SimpleNamespace(block_ids=(3, 4, 5)))
+    return row, begin_prompt(runner, row)
 
 
-def test_adapter_close_releases_provider_checkpoints_exactly_once():
-    released = []
-    adapter = _adapter(released)
-    adapter._prefix_checkpoint_store_instance.put((1, 2), (4,), "payload")
-    adapter.close()
-    adapter.close()
-    assert released == ["payload"]
-    assert len(adapter._prefix_checkpoint_store_instance) == 0
+@pytest.mark.parametrize("copies, known", [((), 0), ((256,), 256), ((512,), 512), ((256, 512), 512)])
+def test_a_drafter_that_knows_less_does_not_cost_the_target_anything(copies, known):
+    """The target goes on from the longest beginning. The drafter gets the most that is stored of it."""
 
-
-def test_target_prefix_eviction_also_releases_provider_checkpoint():
-    released = []
-    adapter = _adapter(released)
-    runner = prompt_runner(drafter=adapter)
-    store_prompt(runner, prompt(1), (4,), close=lambda: released.append("target"))
-    adapter._prefix_checkpoint_store_instance.put(prompt(1), (4,), "provider")
-    assert runner.evict_prefix_cache_for_pressure(1) == 1
-    assert sorted(released) == ["provider", "target"]
-    assert len(adapter._prefix_checkpoint_store_instance) == 0
-    assert runner.evict_prefix_cache_for_pressure(1) == 0
-    adapter.close()
-    assert sorted(released) == ["provider", "target"]
-
-
-@pytest.mark.parametrize("budget, shorter, start, lacking", [
-    (0, False, 512, 0), (3, False, 0, 512), (3, True, 256, 512),
-])
-def test_a_drafting_request_goes_on_where_the_drafter_can(budget, shorter, start, lacking):
-    """Without a checkpoint for the longest beginning, a shorter one that has it still saves work."""
-
-    adapter = _adapter([])
-    runner = prompt_runner(drafter=adapter)
-    tokens = (1,) * 513
-    store_prompt(runner, tokens[:256], (3,))
-    store_prompt(runner, tokens[:512], (3, 4))
-    if shorter:
-        adapter._prefix_checkpoint_store_instance.put(tokens[:256], (3,), SimpleNamespace(boundary_hidden=1))
-    placed = []
-    runner.place_on_stored_pages = lambda slot, pages: placed.append(tuple(pages))
-    runner.release_request_pages = lambda row, session: None
-    row = SimpleNamespace(prompt_ids=tokens, slot=None, mtp2_candidate_budget=budget)
-    session = SimpleNamespace(scratch=None, clone_prefix_state_from_snapshot=lambda snapshot: 1)
-    slot = PromptSlot(runner, row, session, runner._prompt_pages)
-    run = runner._prompts.begin(slot, tokens)
+    runner = prompt_runner()
+    for end, pages in ((256, (3,)), (512, (3, 4))):
+        store_prompt(runner, TOKENS[:end], pages, drafter=drafter_copy(end) if end in copies else None)
+    row, run = _begin(runner)
     run.close()
-    assert (run.start, slot.lacking) == (start, lacking) and stored(runner) == [tokens[:256], tokens[:512]]
-    assert placed == ([(3, 4)[: start // 256]] if start else [])
+    assert (run.start, row.drafter.start, runner.placed) == (512, 512, [(3, 4)])
+    assert (0 if row.drafter.copy is None else row.drafter.copy.prefix_len) == known
+    # What it got is its own: the stored prompt may go before the drafter has read it.
+    runner._prompts.clear()
+    assert not known or row.drafter.copy.rows[0].nbytes == known
+
+
+def test_a_prompt_that_starts_cold_has_a_drafter_that_starts_cold():
+    row, run = _begin(prompt_runner())
+    assert (run.start, row.drafter.start, row.drafter.copy) == (0, 0, None)
+
+
+def test_a_drafter_that_was_behind_is_stored_when_it_has_caught_up():
+    """A request without drafts stored the prompt. The next one adds the drafter's state, and copies nothing else."""
+
+    runner, copied = prompt_runner(), []
+    store_prompt(runner, TOKENS[:512], (3, 4), nbytes=10)
+    before = runner._prompts.nbytes
+    store_prompt(runner, TOKENS[:512], (3, 4), drafter=drafter_copy(512), close=lambda: copied.append(1))
+    assert stored(runner) == [TOKENS[:512]] and not copied and runner._prompts.counts["saves"] == 1
+    assert runner._prompts.nbytes == before + drafter_copy(512).nbytes
+    assert _begin(runner)[0].drafter.copy.prefix_len == 512
+
+
+def test_where_the_drafter_is_asked_to_stop_is_where_the_prompt_is_stored():
+    runner = prompt_runner()
+    row, run = _begin(runner)
+    assert run.ends() == [512]
+    run.close()
+    assert run.ends() == []
+
+
+def test_a_copy_that_no_stored_prompt_took_goes_with_its_request():
+    """No room for the target's state: the drafter's alone is of no use."""
+
+    runner = prompt_runner(limit=5)
+    store_prompt(runner, TOKENS[:512], (3, 4), nbytes=10, drafter=drafter_copy(512))
+    assert stored(runner) == [] and runner._prompts.nbytes == 0
+
+
+def test_copies_have_one_limit_on_the_host_and_none_on_the_device():
+    one = drafter_copy(256).nbytes
+    runner = prompt_runner(limit=2 * one + 1)
+    for token in range(1, 5):
+        store_prompt(runner, (token,) * 256, (token,), drafter=drafter_copy(256))
+        assert runner._prompts.nbytes <= runner._prefix_host_bytes_limit
+    assert stored(runner) == [(3,) * 256, (4,) * 256]
+    assert runner._retained_prefix_device_bytes(runner._prompts.states()) == 0
+    assert isinstance(_begin(runner, (4,) * 300)[0].drafter.copy.rows[0], np.ndarray)

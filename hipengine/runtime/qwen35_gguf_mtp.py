@@ -171,14 +171,14 @@ class _StreamingNextNPromptSink:
         runtime: HipRuntime,
         checkpoint: Callable[[], None] | None,
         start_position: int = 0,
-        initial_hidden: Tensor | None = None,
+        initial_hidden: np.ndarray | None = None,
         transform_hidden_rows: Callable[[int, int, int], int] | None = None,
         prefix_capture: Callable[[int, int], None] | None = None,
-        capture_boundary: int = 0,
+        capture_ends: Callable[[], Sequence[int]] = tuple,
         max_chunk_rows: int = 0,
     ) -> None:
         tokens = tuple(int(token) for token in prompt_tokens)
-        if not tokens and not (int(start_position) > 0 and initial_hidden is not None):
+        if not tokens and int(start_position) <= 0:
             raise ValueError("streaming NextN prompt sink requires prompt tokens or a restored boundary")
         if int(request_id) < 0:
             raise ValueError("streaming NextN prompt sink request_id must be non-negative")
@@ -186,15 +186,9 @@ class _StreamingNextNPromptSink:
             raise ValueError("streaming NextN prompt sink hidden_size must be positive")
         if int(start_position) < 0:
             raise ValueError("streaming NextN prompt sink start_position must be non-negative")
-        if int(start_position) > 0 and initial_hidden is None:
-            raise ValueError("warm streaming NextN prompt priming requires initial_hidden")
-        if initial_hidden is not None and (
-            initial_hidden.dtype != DType.BF16
-            or initial_hidden.shape != (1, int(hidden_size))
-        ):
-            raise ValueError(
-                "streaming NextN initial_hidden must be BF16 with shape (1, hidden_size)"
-            )
+        # The target's row before ``start_position``. Zeros stand for a row that nobody kept.
+        if initial_hidden is not None and initial_hidden.nbytes != int(hidden_size) * DType.BF16.itemsize:
+            raise ValueError("streaming NextN initial_hidden must be one BF16 row")
 
         self.request_id = int(request_id)
         self.prompt_tokens = tokens
@@ -208,24 +202,17 @@ class _StreamingNextNPromptSink:
         if int(max_chunk_rows) < 0:
             raise ValueError("streaming NextN chunk row limit must be non-negative")
         self.max_chunk_rows = int(max_chunk_rows)
-        # Called once, when a consumed chunk brings the provider cursor to the
-        # request's block-aligned prefix boundary, with (prefix_len,
-        # boundary_hidden_ptr): the row this chunk ends on is the row the first
-        # draft step consumes at the boundary, because the sink feeds token[p]
-        # against row[p-1] and carries the last row forward.
-        self.prefix_capture = prefix_capture
+        # Called with (tokens, hidden row) when the drafter has read as many tokens as one of
+        # ``capture_ends()``, which count like ``start_position``. Chunks are cut there. The row
+        # is the one that the next draft step reads.
+        self.prefix_capture, self.capture_ends = prefix_capture, capture_ends
         self.hidden_nbytes = self.hidden_size * DType.BF16.itemsize
         self._pending_hidden = malloc(self.hidden_nbytes, runtime=runtime)
         try:
             if initial_hidden is None:
                 runtime.memset(self._pending_hidden.ptr, 0, self.hidden_nbytes)
             else:
-                runtime.memcpy(
-                    self._pending_hidden.ptr,
-                    initial_hidden.ptr,
-                    self.hidden_nbytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
+                copy_host_array_to_device(self._pending_hidden, initial_hidden, self.hidden_nbytes, runtime=runtime)
         except Exception:
             free(self._pending_hidden, runtime=runtime)
             raise
@@ -235,19 +222,6 @@ class _StreamingNextNPromptSink:
             request_id=self.request_id,
             total_rows=self.total_rows,
         )
-        # Absolute prefix length to capture at, in the same coordinates as
-        # ``start_position``; 0 means no capture for this sink.
-        self.capture_boundary = int(capture_boundary)
-        # Naming the boundary here cuts a chunk that spans it, so the cursor
-        # stops there however wide the target's prefill chunk was.
-        self.capture_boundaries: tuple[int, ...] = (
-            (self.capture_boundary,)
-            if prefix_capture is not None
-            and self.capture_boundary > int(start_position)
-            else ()
-        )
-        self._capture_failed = False
-        self._captured = False
         self._stream: int | None = None
         self._failed = False
         self._transferred = False
@@ -333,12 +307,9 @@ class _StreamingNextNPromptSink:
             start_position=self.start_position,
             max_chunk_rows=self.max_chunk_rows,
         )
-        for chunk in plan.split(
-            chunk_start=int(chunk_start),
-            rows=int(rows),
-            capture_boundaries=self.capture_boundaries,
-        ):
-            self._consume_slice(chunk=chunk, hidden_ptr=int(hidden_ptr), stream=stream)
+        ends = () if self.prefix_capture is None else tuple(self.capture_ends())
+        for chunk in plan.split(chunk_start=int(chunk_start), rows=int(rows), capture_boundaries=ends):
+            self._consume_slice(chunk=chunk, hidden_ptr=int(hidden_ptr), stream=stream, ends=ends)
 
     def _consume_slice(
         self,
@@ -346,15 +317,13 @@ class _StreamingNextNPromptSink:
         chunk: PromptPrimeChunk,
         hidden_ptr: int,
         stream: int,
+        ends: Sequence[int],
     ) -> None:
         """Consume one validated slice, publishing it only after it lands."""
 
         start = chunk.chunk_start
         count = chunk.rows
         absolute_end = self.start_position + start + count
-        if absolute_end in self.capture_boundaries:
-            self.capture_boundary = absolute_end
-            self._captured = False
         if self.checkpoint is not None:
             self.checkpoint()
 
@@ -399,27 +368,14 @@ class _StreamingNextNPromptSink:
         # Only now, after every enqueue for this slice succeeded, does the row
         # count move: a slice that fails mid-enqueue must not be published.
         self.prompt_prime_ledger.publish(chunk_start=start, rows=count)
-        # The provider cursor is now at start_position + published rows, and the
-        # row it would consume next is the one this chunk ended on -- still live
-        # in the caller's chunk buffer at this point in the call, which is why
-        # the capture is taken here rather than after the sink retires.
-        if self.prefix_capture is not None and self.capture_boundary > self.start_position:
-            reached = self.start_position + self.prompt_prime_ledger.published_rows
-            if reached == self.capture_boundary:
-                try:
-                    self.prefix_capture(
-                        self.capture_boundary,
-                        draft_hidden_ptr + (count - 1) * self.hidden_nbytes,
-                    )
-                except Exception as error:
-                    # A checkpoint is an optimization: a row must not fail
-                    # because one could not be taken.
-                    if is_device_fault(error):
-                        self._failed = True
-                        raise
-                    self._capture_failed = True
-                else:
-                    self._captured = True
+        if absolute_end in ends:
+            try:
+                self.prefix_capture(absolute_end, draft_hidden_ptr + (count - 1) * self.hidden_nbytes)
+            except Exception as error:
+                # A later prompt can do without the copy. A device fault concerns this one too.
+                if is_device_fault(error):
+                    self._failed = True
+                    raise
 
     def finish(self, *, request_id: int, total_rows: int, stream: int) -> None:
         """Validate complete request ownership at the target activation seam."""

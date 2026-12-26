@@ -85,11 +85,12 @@ from hipengine.generation.engine_loop import (
 from hipengine.generation.qwen35_gguf_dms_prompts import DMSPrompt
 from hipengine.generation.qwen35_gguf_prompts import (
     PAGE_TOKENS,
+    DrafterPrompt,
     PlacementRefused,
     PromptPages,
     PromptSlot,
-    names,
     snapshots,
+    stored_pages,
 )
 from hipengine.generation.registry import (
     FinishDetails,
@@ -700,7 +701,6 @@ _GGUF_MTP_SERVER_VERIFY_MODE_ENV = "HIPENGINE_GGUF_MTP_VERIFY_MODE"
 # Provider prefix checkpoints: one entry per captured prefix, each holding a
 # copy of that prefix's provider KV and recurrent state. Bounded capture keeps
 # MTP usable after a target radix hit; zero remains the memory/bisection rollback.
-_GGUF_MTP2_PREFIX_CHECKPOINT_ENTRIES_ENV = "HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES"
 # The prefix cache's block granularity. The trie stores whole blocks and the
 # snapshot path already keys on this same multiple, so the capture boundary is
 # the last full block rather than the prompt's end.
@@ -1057,21 +1057,6 @@ def _gguf_mtp_server_candidate_budget() -> int:
     if explicit is None:
         return _GGUF_MTP_SERVER_DEFAULT_CANDIDATE_BUDGET
     return explicit
-
-
-def _gguf_mtp2_prefix_checkpoint_entries() -> int | None:
-    """Optional rollback entry cap; owner byte budgets bound default capture."""
-
-    raw = os.environ.get(_GGUF_MTP2_PREFIX_CHECKPOINT_ENTRIES_ENV, "")
-    if raw is None or str(raw).strip() == "":
-        return None
-    try:
-        entries = int(str(raw).strip())
-    except ValueError:
-        return None
-    if entries < 0:
-        return None
-    return entries
 
 
 @dataclass(frozen=True)
@@ -7221,6 +7206,7 @@ class _GGUFResidentLoopRow:
     prefix_fallback_reason: str | None = None
     cohort_prefix_target: int = 0
     prompt_run: Any | None = None  # What the store of prompts knows about this one.
+    drafter: DrafterPrompt = field(default_factory=DrafterPrompt)  # The same for its drafter.
     mtp2_candidate_budget: int = 0
     mtp2_requested_budget: int = 0
     mtp2_prompt_streaming: bool = False
@@ -7420,7 +7406,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._prompt_pages: PromptPages | None = None
         self._prompts = PromptReuse(
             0, limit=sys.maxsize,
-            available=lambda: self._prefix_retained_state_bytes_limit - self._prompts.nbytes,
+            available=lambda: self._prefix_host_bytes_limit - self._prompts.nbytes,
         )
         self._prompts.mode = "off"
         self._prompts.most = _gguf_prefix_retained_snapshot_limit()
@@ -7430,7 +7416,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._cohort_prefix_reuses = 0
         self._cohort_prefix_reused_tokens = 0
         self._prefix_usable_hits = 0
-        self._prefix_unusable_hits = 0
         self._prefix_contiguous_admissions = 0
         self._prefix_gapped_admissions = 0
         self._prefix_admission_fallbacks = 0
@@ -8517,7 +8502,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self.release_request_pages(row, session)
             raise
         self._available.pop()
-        row.lease, row.prompt_run = lease, run
+        row.lease, row.prompt_run, row.drafter.ends = lease, run, run.ends
         self._note_prompt_reuse(row, slot, None if cohort is None or run.start != cohort[1] else cohort[0])
         self._sample_kv_hip_memory()
 
@@ -8652,9 +8637,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             reason = "cache_off"
         elif not row.prefix_eligible:
             reason = "prompt_too_short"
-        elif slot.lacking:
-            reason, row.prefix_matched_tokens = "provider_checkpoint_unavailable", slot.lacking
-            self._prefix_unusable_hits += 1
         else:
             reason = "miss"
         row.prefix_fallback_reason = reason
@@ -8840,14 +8822,10 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def _prefix_cache_observability(self) -> dict[str, Any]:
         prompts, pool = self._prompts, self._kv_pool
         states = prompts.states()
-        retained_blocks = set() if pool is None else {page for _tokens, pages in names(states) for page in pages}
+        retained_blocks = set() if pool is None else stored_pages(states)
         page_bytes = 0 if pool is None else int(pool.page_bytes)
-        snapshot_bytes = sum(int(getattr(snapshot, "nbytes", 0)) for snapshot in snapshots(states)) + _host_bytes(states)
+        snapshot_bytes = sum(int(getattr(snapshot, "nbytes", 0)) for snapshot in snapshots(states))
         retained_kv_bytes = len(retained_blocks) * page_bytes
-        provider_store = getattr(getattr(self, "_mtp2_adapter", None),
-                                 "_prefix_checkpoint_store_instance", None)
-        provider_device_bytes = 0 if provider_store is None else provider_store.nbytes
-        provider_host_bytes = 0 if provider_store is None else provider_store.host_nbytes
         retained_owner_bytes = self._retained_prefix_device_bytes(states)
         pool_capacity_bytes = 0
         if pool is not None:
@@ -8864,7 +8842,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 "entries": len(states), "live_requests": sum(row.lease is not None for row in self._rows.values()),
                 **prompts.counts},
             "usable_hits": int(getattr(self, "_prefix_usable_hits", 0)),
-            "unusable_hits": int(getattr(self, "_prefix_unusable_hits", 0)),
             # Which prefill route the hits got: a contiguous run keeps the
             # slot-local AOTriton route, a gapped one falls to packed paged.
             "contiguous_admissions": int(
@@ -8906,9 +8883,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "cohort_prefix_reused_tokens": int(
                 getattr(self, "_cohort_prefix_reused_tokens", 0)
             ),
-            "provider_checkpoint_device_bytes": provider_device_bytes,
-            "provider_checkpoint_host_bytes": provider_host_bytes,
-            "provider_checkpoint_host_limit_bytes": int(getattr(self, "_prefix_host_bytes_limit", 0)),
+            # What drafters copied, and for DMS all of it.
+            "retained_host_bytes": prompts.nbytes,
+            "retained_host_limit_bytes": int(getattr(self, "_prefix_host_bytes_limit", 0)),
             "retained_checkpoint_owner_device_bytes": retained_owner_bytes,
             # Allocated for state, but without a prompt: idle or in quarantine.
             "idle_state_device_bytes": sum(
@@ -8940,11 +8917,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         )
         residency = self._prefix_cache_observability()
         is_dms = getattr(self.generator, "dms_metadata_path", None) is not None
-        provider_store = getattr(getattr(self, "_mtp2_adapter", None),
-                                 "_prefix_checkpoint_store_instance", None)
-        provider_bytes = 0 if provider_store is None else provider_store.nbytes
         if is_dms:
-            residency = {**residency, "resident_bytes": self._prompts.nbytes + provider_bytes}
+            residency = {**residency, "resident_bytes": self._prompts.nbytes}
         mode = self._prefix_cache_mode
         fallback_reason = row.prefix_fallback_reason
         if fallback_reason is None and mode == "off":
@@ -8953,8 +8927,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             "mode": mode,
             "block_size_tokens": 1 if is_dms else 256,
             **({"reuse_scope": "prompt_prefix",
-                "cache_host_bytes": self._prompts.nbytes,
-                "cache_provider_device_bytes": provider_bytes} if is_dms else {}),
+                "cache_host_bytes": self._prompts.nbytes} if is_dms else {}),
             "eligible": bool(row.prefix_eligible),
             "lookup": bool(row.prefix_lookup),
             "hit": bool(row.prefix_reused_tokens),
@@ -9070,63 +9043,24 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             if snapshot is not None:
                 snapshot.close()
 
-    def _retained_prefix_device_bytes(
-        self, states: Sequence[StoredState], *, all_provider: bool = False,
-    ) -> int:
-        """Union target/provider owning allocations for stored prompts.
+    def _retained_prefix_device_bytes(self, states: Sequence[StoredState], *, under_way: bool = False) -> int:
+        """Device memory of the recurrent state of stored prompts, each allocation once.
 
-        ``all_provider`` adds what belongs to none of them yet: checkpoints that a drafter
-        stored on its own, and the copy that a prefill call is writing.
-
-        Legacy payloads without inventories retain their reported byte charge,
-        deduplicated by payload identity. Idle arena-pool owners are separate
-        resources, not live retained checkpoints.
+        ``under_way`` adds the copy that a prefill call is writing. Memory that an arena
+        keeps for the next copy belongs to no stored prompt.
         """
+
         allocations: dict[int, int] = {}
-        legacy: dict[int, int] = {}
-        store = getattr(getattr(self, "_mtp2_adapter", None),
-                        "_prefix_checkpoint_store_instance", None)
         copies = snapshots(states)
-        if all_provider and self._prefix_copy_under_way is not None:
+        if under_way and self._prefix_copy_under_way is not None:
             copies.append(self._prefix_copy_under_way)
         for snapshot in copies:
             inventory = getattr(snapshot, "device_allocations", None)
-            if inventory is None:
-                legacy[id(snapshot)] = int(getattr(snapshot, "nbytes", 0))
-            else:
-                for ptr, size in inventory:
-                    allocations[int(ptr)] = max(allocations.get(int(ptr), 0), int(size))
-        if store is not None:
-            for key in store.token_keys() if all_provider else [tokens for tokens, _pages in names(states)]:
-                for (kind, identity), size in store.device_owner_charges_for(key):
-                    charges = allocations if kind == "device" else legacy
-                    charges[identity] = max(charges.get(identity, 0), size)
-        return sum(allocations.values()) + sum(legacy.values())
-
-    def _trim_prefix_snapshots(self) -> None:
-        """A drafter or DMS has stored something. Make it fit."""
-
-        self._prompts.fit()
-
-    def _trim_drafter_checkpoints(self, states: Sequence[StoredState]) -> None:
-        """Bound what the drafter stores, without giving up a target's state for it.
-
-        On the host it has a limit of its own, unless stored DMS prompts share that. Those
-        leave with their checkpoints. On the device, checkpoints that belong to no stored
-        prompt go first.
-        """
-
-        store = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None)
-        if store is None:
-            return
-        if not _host_bytes(states):
-            store.trim_host_bytes(self._prefix_host_bytes_limit)
-        paired = {tokens for tokens, _pages in names(states)}
-        for key in reversed(store.token_keys()):
-            if self._retained_prefix_device_bytes(states, all_provider=True) <= self._prefix_retained_state_bytes_limit:
-                break
-            if key not in paired:
-                store.drop(key)
+            if inventory is None:  # It only says how much it has.
+                inventory = ((-id(snapshot), getattr(snapshot, "nbytes", 0)),)
+            for ptr, size in inventory:
+                allocations[int(ptr)] = max(allocations.get(int(ptr), 0), int(size))
+        return sum(allocations.values())
 
     def _known_prefix_arena_pools(self, states: Sequence[StoredState] = ()) -> list[Any]:
         """Every arena pool a snapshot came from, also after the snapshot is gone."""
@@ -9149,12 +9083,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         stored prompt per slot. What is beyond that counts in the pool's budget, whatever
         holds it. The state of a dropped prompt is not free memory yet: its arena waits for
         the next copy, and one whose copies may still run waits in quarantine. False when
-        stored prompts have more than their limit, or the pool is over its budget. For DMS
-        prompts that includes the drafter's checkpoints, which are on the host as they are.
+        stored prompts have more than their limit on the device or on the host, or the pool
+        is over its budget.
         """
 
-        self._trim_drafter_checkpoints(states)
-        state = self._retained_prefix_device_bytes(states, all_provider=True)
+        state = self._retained_prefix_device_bytes(states, under_way=True)
         limit, room = self._prefix_retained_state_bytes_limit, sum(self._prefix_state_reserved_bytes) - state
         # An operator's limit covers idle arenas too.
         allowed = min(max(0, room), max(0, limit - state))
@@ -9165,24 +9098,21 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             held += sum(size for _ptr, size in getattr(arenas, "device_allocations", ()))
         charge = getattr(self._kv_pool, "set_cached_bytes", None)
         fits = not callable(charge) or charge("stored_prompts", max(0, held - room))
-        store, host = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None), _host_bytes(states)
-        if host and store is not None:
-            fits = fits and host + store.host_nbytes <= self._prefix_host_bytes_limit
-        return fits and state <= limit
+        return fits and state <= limit and _host_bytes(states) <= self._prefix_host_bytes_limit
 
     def keep_stored_prefixes(self) -> bool:
         """Whether stored prompts, with their KV pages, are within their share of the device.
 
         The pool then grows for a request instead of dropping one of them. Pages that a
-        request uses too do not count: they stay without the cache. Neither does what a
-        drafter stores on the host, which has a limit of its own.
+        request uses too do not count: they stay without the cache. Neither does what is
+        stored on the host, which has a limit of its own.
         """
 
         pool = self._kv_pool
         states = self._prompts.states()
-        pages = {page for _tokens, held in names(states) for page in held}
+        pages = stored_pages(states)
         stored = (
-            self._retained_prefix_device_bytes(states, all_provider=True)
+            self._retained_prefix_device_bytes(states, under_way=True)
             + sum(not pool.actively_leased(page) for page in pages) * int(pool.page_bytes)
         )
         return stored <= self._prefix_retained_state_bytes_limit
@@ -9332,77 +9262,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             candidate_budget=budget,
             quant=quant,
         )
-        self._configure_mtp2_prefix_checkpoint_capture(self._mtp2_adapter)
         self._mtp2_adapter_resolved = True
         return self._mtp2_adapter
-
-    def _configure_mtp2_prefix_checkpoint_capture(self, adapter: Any) -> None:
-        """Publish the prefix-capture key to the adapter.
-
-        The provider's checkpoint describes a prefix the target's cache holds,
-        so both halves of its key are the runner's: the block size that decides
-        which boundary is worth taking, and the block ids a later lookup
-        validates against. With target prefix caching off there is nothing to
-        restore, so provider checkpoints are disabled as well.
-        """
-
-        capacity = (
-            _gguf_mtp2_prefix_checkpoint_entries()
-            if self._prefix_cache_mode != "off" else 0
-        )
-        adapter.prefix_checkpoint_capacity = capacity
-        adapter.prefix_checkpoint_block_size = (
-            1 if getattr(getattr(self, "generator", None), "dms_metadata_path", None) is not None
-            else int(_GGUF_PREFIX_CACHE_BLOCK_TOKENS)
-        )
-        adapter.prefix_checkpoint_key = (
-            self._prefix_checkpoint_block_ids if capacity is None or capacity > 0 else None
-        )
-        try:
-            if os.environ.get("HIPENGINE_MTP2_TRACE_DECLINE", "").strip() not in {"", "0"}:
-                print(
-                    "[mtp2-prefix-checkpoint] configured "
-                    f"entries={capacity} block={int(_GGUF_PREFIX_CACHE_BLOCK_TOKENS)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        except Exception:
-            pass
-
-    def _prefix_checkpoint_block_ids(
-        self, request_id: int, prefix_len: int
-    ) -> tuple[int, ...] | None:
-        """Return the target's block ids covering ``prefix_len`` tokens.
-
-        The store validates a lookup against exactly these ids, so this must
-        answer for the prefix in question rather than for the row's whole
-        allocation: a later turn matches a shorter prefix than the row it
-        arrived on, and ids past the match would fail a validation that should
-        have succeeded.
-        """
-
-        row = self._row(int(request_id))
-        if row is None:
-            return None
-        if getattr(getattr(self, "generator", None), "dms_metadata_path", None) is not None:
-            return (int(prefix_len),)  # What ``DMSPrompt.pages`` says.
-        allocation = getattr(row, "kv_allocation", None)
-        block_ids = getattr(allocation, "block_ids", None)
-        if not block_ids:
-            return None
-        block_count = int(prefix_len) // int(_GGUF_PREFIX_CACHE_BLOCK_TOKENS)
-        if block_count <= 0:
-            return None
-        available = tuple(int(block_id) for block_id in block_ids)
-        if len(available) < block_count:
-            return None
-        # An earlier request may have stored these tokens under its own pages. A later lookup
-        # finds those, so a checkpoint keyed by this row's pages would never be found.
-        # Provider state depends on the tokens only, not on the pages.
-        stored = None if row.prompt_run is None else row.prompt_run.stored(row.prompt_ids[: int(prefix_len)])
-        if stored is not None:
-            return names((stored,))[0][1]
-        return available[:block_count]
 
     def register_speculative_request(
         self,
@@ -11004,14 +10865,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         row = self._row(int(request_id))
         if row.prefill_tokens_seen > 0 or row.mtp2_candidate_budget <= 0:
             return True
-        # A prefix-reused row that has no usable checkpoint never primes a
-        # provider (K0), so it can start whenever the scheduler picks it. One
-        # that does prime streams its suffix like any other row and needs the
-        # claim for the same reason: its first chunk would otherwise forfeit a
-        # provider that is about to be restored.
-        if not row.prefix_reused_tokens:
-            return False
-        return int(row.request_id) not in self._restorable_prefix_rows((row,))
+        return False
 
     def prefill_needs_activation(self, request_id: int) -> bool:
         """Whether prefill must reserve an exclusive activation position.
@@ -11022,62 +10876,13 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
 
         return False
 
-    def _restorable_prefix_rows(
-        self,
-        rows: Sequence[_GGUFResidentLoopRow],
-    ) -> set[int]:
-        """Request ids whose reused prefix has a usable checkpoint.
-
-        Empty when no adapter is resolved, so a row that cannot be restored
-        keeps the pre-checkpoint behavior of never priming a provider.
-        """
-
-        if not hasattr(self, "_mtp2_adapter"):
-            # A runner double that never initialized adapter state has none.
-            return set()
-        adapter = self._resolved_mtp2_adapter()
-        if adapter is None:
-            return set()
-        probe = getattr(adapter, "restorable_prefix_rows", None)
-        if not callable(probe):
-            return set()
-        return set(probe(rows))
-
     def _begin_mtp2_prompt_streaming(
         self,
         rows: Sequence[_GGUFResidentLoopRow],
     ) -> tuple[Any | None, ...]:
         resolver = getattr(self, "_resolved_mtp2_adapter", None)
         adapter = resolver() if callable(resolver) else None
-        restorable: set[int] = set()
-        # A runner double without adapter state has no restorable rows.
-        probe = getattr(self, "_restorable_prefix_rows", None)
-        if adapter is not None and callable(probe):
-            restorable = set(probe(rows))
-        selected = tuple(
-            row
-            for row in rows
-            if row.mtp2_candidate_budget > 0
-            and (
-                not row.prefix_reused_tokens
-                or int(row.request_id) in restorable
-            )
-        )
-        # A reused prefix is never prefilled, so the prompt hidden rows a draft
-        # provider is primed from cannot exist for such a row, and it is filtered
-        # out above before any adapter gate sees it. Record that refusal here --
-        # the adapter's own reuse gate is never reached for these rows -- because
-        # a row refused without a reason is indistinguishable from a row whose
-        # provider was merely still priming, and both used to publish only the
-        # planner's ``no_provider``.
-        for row in rows:
-            if (
-                row.mtp2_candidate_budget > 0
-                and int(row.prefix_reused_tokens) > 0
-                and int(row.request_id) not in restorable
-                and row.mtp2_prompt_fallback_reason is None
-            ):
-                row.mtp2_prompt_fallback_reason = "prefix_reuse_k0"
+        selected = tuple(row for row in rows if row.mtp2_candidate_budget > 0)
         if not selected:
             return (None,) * len(tuple(rows))
         if adapter is None:
@@ -11167,9 +10972,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             session._dms_prompt = None
             run.close()
         row.prefill_ms += _timing_ms_since(start)
-        if getattr(getattr(self, "_mtp2_adapter", None),
-                   "_prefix_checkpoint_store_instance", None) is not None:
-            self._trim_prefix_snapshots()
         row.prefill_chunk_count += int(run.answer is None)
         if row.native_sampled:
             sample = (
@@ -11185,25 +10987,21 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         """Read what is not stored of a prompt, and store it. The drafter follows on the way."""
 
         run, drafts = prompt.run, row.mtp2_candidate_budget > 0
-        # A target can be stored without a drafter's checkpoint. Then the stored hidden rows
-        # prime the drafter, which begins at 0, and the target is not read again.
-        prime = bool(run.start) and drafts and row.request_id not in self._resolved_mtp2_adapter().restorable_prefix_rows((row,))
-        row.prefix_reused_tokens = 0 if prime else run.start
         if drafts and run.answer is None:
             session.hold_prompt_rows(len(row.prompt_ids))
         sinks = self._begin_mtp2_prompt_streaming((row,))
-        row.prefix_reused_tokens, sink = run.start, sinks[0]
+        sink = sinks[0]
         if drafts and sink is None:
             raise NotImplementedError("DMS MTP requires the native NextN prompt streaming provider")
         ends: list[int] = []
         try:
-            if prime:
+            if sink is not None and sink.start_position < run.start:
                 prompt.prime(sink)
             if run.answer is not None:
                 result = prompt.answered()
             else:
                 if run.session is not None:
-                    session._dms_prompt, prompt.sink = prompt, sink
+                    session._dms_prompt = prompt
                 result = session.prefill(
                     row.prompt_ids, use_bulk=True, bulk_attention_mode="bulk",
                     return_logits=bool(row.native_sampled),
@@ -11219,9 +11017,6 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         self._finish_mtp2_prompt_streaming((row,), sinks, success=True)
         for end in ends:
             run.done(end, Answer(int(result.token_id), result.logits if row.native_sampled else None))
-        store = getattr(self._mtp2_adapter, "_prefix_checkpoint_store_instance", None) if drafts else None
-        if store is not None:  # Perhaps not every stop of this prompt was stored, and nothing else would drop these.
-            store.drop_missing(tokens for tokens, _pages in names(self._prompts.states()))
         return result
 
     def _prefill_native_row(self, row: _GGUFResidentLoopRow) -> None:

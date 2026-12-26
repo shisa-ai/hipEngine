@@ -17,7 +17,7 @@ The engine decides when a prefix is reused. The storage strategy decides how reu
 | **P1. Ownership** | [Complete](#what-p1-changed) | A competing restore, clear, eviction or failed save cannot lose ownership |
 | **P2. Inventory** | [Complete](#what-exists). Every implementation, over the models and routes | Each difference has a reason in the architecture or is a candidate for extraction |
 | **Retention** | [Complete](#retention-follows-memory) for Qwen GGUF. The first part of P3, and now a rule of the coordinator | How many prompts stay depends on memory and reuse, not on request slots |
-| **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it. [Two drafters](#what-p3-leaves) still have a store of their own, for P5 | Generators no longer implement common policy |
+| **P3. Coordinator** | Complete for the target of every family that stores prompts. One owner for configuration, lookup, checkpoint positions, memory pressure and reporting. [Hy4, Muse Glimmer](#the-first-two-families), [NemoChonk](#nemochonk-and-the-parts-of-a-state), [Qwen GGUF's paged path](#qwen-gguf-on-shared-pages), [Qwen 4](#qwen-4-on-copied-rows), [DMS](#dms-on-the-host) and [DFlash2](#dflash2-with-the-target) use it. [One drafter](#what-p3-leaves) still has a store of its own, for P5 | Generators no longer implement common policy |
 | **P4. Storage strategies** | Shared pages, copied blocks and compact snapshots behind one contract. The first two [are](#nemochonk-and-the-parts-of-a-state), with [shared segments and storage on the host](#qwen-4-on-copied-rows). So are [compact snapshots](#dms-on-the-host) and Hy4's [sliding windows](#hy4s-sliding-windows). All of them follow [one life cycle](#the-life-of-a-stored-state) | The existing strategies work without their own coordination |
 | **P5. Drafting providers** | A provider reports what it can resume from and what it has to replay. NemoChonk's draft head is a part of the stored state on every route. Open: [the rest](#what-qwen-needs-from-the-contracts) | Drafting does not turn off reuse of the target's state |
 | **P6. Inheritance** | Capabilities come from the registered backend and model metadata. Two synthetic models reuse prompts without cache code. Open: the generator's calls around its prefill loop | An ordinary new model reuses prompts with no prefix code |
@@ -63,7 +63,7 @@ Four quantities stay apart, in the rules and in the server's report. A strategy 
 | Quantity | Report | Limit |
 | --- | --- | --- |
 | State on the device | `retained_checkpoint_owner_device_bytes`, `idle_state_device_bytes` | A quarter of the free device memory |
-| Drafter K/V on the host | `provider_checkpoint_host_bytes` | A quarter of the available host memory, from 1 to 8 GiB |
+| Drafters' copies, and for DMS all stored state, on the host | `retained_host_bytes` | A quarter of the available host memory, from 1 to 8 GiB |
 | Pages that stored prompts occupy | `retained_kv_bytes` | With the state on the device |
 | Pages that dropping all of them frees now | `reclaimable_kv_bytes` | None. A page that a request uses is not in it |
 
@@ -100,7 +100,7 @@ Read from the code on 26 December 2026.
 | Family | State | Store | Checkpoints | Limit |
 | --- | --- | --- | --- | --- |
 | Qwen GGUF, paged | Shared pages and a recurrent snapshot | `PromptReuse` | The last multiple of 256 tokens, and where two prompts parted | A quarter of the free memory, from 1 to 32 GiB |
-| Qwen GGUF, MTP | Drafter checkpoint, its K/V on the host | `PrefixCheckpointStore` | With the target | On the device with the target; on the host a quarter of the available memory, from 1 to 8 GiB |
+| Qwen GGUF, MTP | Copy of the drafter's K/V, recurrence and hidden row, on the host | `PromptReuse` | With the target | On the host, a quarter of the available memory, from 1 to 8 GiB |
 | Qwen GGUF, DFlash2 | Copied rows, recurrent copy and the drafter's window | `PromptReuse` | Where two prompts parted, 32 tokens before the end, end of the reply | As Qwen 4, on the device only |
 | Qwen GGUF, DMS from a metadata path | Dense rows, recurrent state and compact rows, all on the host | `PromptReuse` | First stop, quarters, where two prompts parted, end | 4 GiB on the host |
 | Qwen GGUF, DMS from a `DMSConfig` | None. It does not start unless the cache is set to `off` | | | |
@@ -128,7 +128,7 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 | --- | --- | --- |
 | Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too | Done |
 | Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
-| What names a prefix? | Token ids and image tags in the coordinator. The stores of the two drafters leave the tags out. No image request reaches them today | Done; the drafters in P5 |
+| What names a prefix? | Token ids and image tags in the coordinator. The store of Muse Glimmer's drafter leaves the tags out. No image request reaches it today | Done; the drafters in P5 |
 | Who may reuse? | Content decides, now in Laguna too. It needed a `resident_session_key`. That key is no condition for reuse any more, and `append_none` still keeps a session from being used again | Done |
 | Where to save? | The coordinator: the last steps before the end, a few stops, or where two prompts parted. A family states which positions are possible and what one costs | Done |
 | What to drop first? | `eviction_order`: every conversation's latest turn stays longer than its earlier ones | Done |
@@ -300,7 +300,7 @@ Qwen 4 freed a recurrent copy in its own error handlers, without an owner if tha
 
 ### Qwen GGUF on shared pages
 
-`generation/qwen35_gguf_prompts.py` states what a slot has: its pages, the recurrent state, and for a drafting request the drafter's checkpoint. The trie, the two kinds of stored state (of running and of finished requests), the search for a usable one, the trimming and the reports are gone from the generator.
+`generation/qwen35_gguf_prompts.py` states what a slot has: its pages, the recurrent state, and for a drafting request a copy of the drafter's state. The trie, the two kinds of stored state (of running and of finished requests), the search for a usable one, the trimming and the reports are gone from the generator.
 
 Two things in the shared code are new, and neither names Qwen:
 
@@ -312,7 +312,7 @@ What changed for users:
 | Before | Now |
 | --- | --- |
 | A stored beginning belonged to its running request and was kept or dropped at the end | It is stored once and stays by the common rules, also if the request is cancelled |
-| A drafting request whose longest beginning had no drafter checkpoint started cold | It uses the longest beginning that has one |
+| A drafting request whose longest beginning had no drafter checkpoint started cold | It used the longest beginning that has one. Since [P5](#a-drafter-may-be-behind) it uses the longest beginning |
 | An exact repeat of a prompt of `256 n` tokens reported `full_prompt_boundary_requires_suffix` | It reports `miss`, with no matched tokens |
 | The report counted `snapshot_promotions` and `partial_block_misses` | Both are gone, because nothing is promoted and a part of a page never matches |
 
@@ -420,11 +420,10 @@ A full cache can hold rows from which nothing resumes any more, up to 0.8 GiB in
 
 ### What P3 leaves
 
-No generator decides any more what its target stores, finds or drops. Two drafters still do:
+No generator decides any more what its target stores, finds or drops. One drafter still does:
 
 | Store | Why it is not in the coordinator yet |
 | --- | --- |
-| Qwen GGUF's MTP checkpoints, `PrefixCheckpointStore` | They follow the target's stored prompts already. But the drafter takes them on its way, and has its own rule for what to do without one |
 | Muse Glimmer's DFlash rows, `PrefixStore` | Without them the target reads its last window again, so the drafter answers with a position. That is the contract of [P5](#what-qwen-needs-from-the-contracts). No weights were here to check a change |
 
 Laguna keeps its last conversation in the live session and has no store. A session of its own with several conversations would be a new feature.
@@ -456,6 +455,52 @@ Each test fails when its part of the name is left out. The dense backend still r
 - What a session reserves comes from the sizing of its context.
 
 Neither goes into `SessionState` as a field that one family needs. They extend the parts and the store.
+
+### A drafter may be behind
+
+Before, a drafting request on Qwen GGUF could only resume where its drafter had a checkpoint too. A longer beginning that somebody without drafts had stored was of no use to it, and neither was a [shared system text](#a-shared-system-text). So drafting took reuse away from the target.
+
+Now a part of a state can be `late`: it may know less of the prompt than the rest does. The coordinator does this for it, and knows nothing about drafting:
+
+1. It chooses where the session goes on by the other parts alone.
+2. It looks for the longest stored copy of the late part up to there, which may belong to a shorter prompt.
+3. It tells the part all three: the copy, how much that knows, and where the session goes on.
+4. When the part has caught up, its copy joins the prompt that is stored there already.
+
+What to do about the gap is the drafter's own decision:
+
+| Family | The gap | Why |
+| --- | --- | --- |
+| Qwen GGUF on shared pages | The drafter's K/V has zeros there. It reads the rest of the prompt with the target | The target's hidden rows are gone. To have them, the target would have to read again |
+| DMS | The drafter reads the target's hidden rows for the gap | They are stored with the prompt |
+
+`PrefixCheckpointStore` is gone, with its lookup, budget, eviction and pairing with the target's prompts. A drafter's copy is on the host and never changes, so it needs no loan and no release of its own. The entry limit `HIPENGINE_MTP2_PREFIX_CHECKPOINT_ENTRIES` went with it.
+
+What a gap costs, on Qwen3.8-27B Q4_K_M through the server (`zbook`, gfx1151), with three prompts of about 1,400 tokens that resume at 1,280, and 64 tokens of output:
+
+| The drafter's K/V for the 1,280 tokens | Texts | Accepted drafts | Six requests |
+| --- | --- | --- | --- |
+| Restored | | 256 of 354 | 26.4 s |
+| Zeros | Same | 222 of 464 | 32.3 s |
+
+So a copy is worth having, and drafts are worth having without one. Old and new code with 13 drafting requests of about 1,900 tokens, 32 tokens of output each:
+
+| Request | Old | New |
+| --- | --- | --- |
+| Third prompt with the same system text | 8.34 s, nothing reused | 3.58 s, 1,536 tokens |
+| A prompt that a request without drafts has stored | 8.51 s, nothing reused | 4.52 s, 1,792 tokens |
+| The same again, now with the drafter's copy | 2.89 and 2.96 s | 3.00 and 3.20 s |
+| Next turn of a conversation | 3.66 s | 3.61 s |
+| Four at once, three with the same system text | 27.4 s | 21.9 s |
+| Texts | | Same, 13 of 13 |
+
+On Qwen3.6-35B-A3B Q4_K_M the server does not draft unless a request asks for it. The same 13 requests gave the same texts as the old code, without drafts and with them. With drafts, the third prompt with the same system text took 1.51 s and not 3.04 s, the one that a request without drafts had stored 1.20 s and not 2.94 s, and four at once 8.3 s and not 9.9 s.
+
+With DMS on the 27B, 17 of 17 texts and all reused tokens are the same as before. A drafter without a copy replays 5,162 tokens in 0.75 s, and with one it starts at once. The first version of this change never made that copy, because DMS settles its stops after the drafter's stream is open. No text showed it, only the time of a repeated prompt.
+
+One price stays on shared pages: a prompt that was stored without a drafter keeps its gap. The turns that follow store the drafter's later rows, and not those. Before, the first drafting request read the whole prompt again and filled it.
+
+NemoChonk, Qwen 4 and DFlash2 also have a drafter part. Theirs is still strict: a drafting request uses the longest beginning that has it.
 
 ### The life of a stored state
 

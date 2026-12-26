@@ -20009,7 +20009,7 @@ class Qwen35GGUFResidentSession:
             if int(target_hidden_chunk_sink.hidden_size) != int(self.runner.hidden_size):
                 raise ValueError("target hidden chunk sink hidden_size does not match the runner")
             sink_rows = len(token_ids) - (0 if self._dms_prompt is None else self._dms_prompt.start)
-            if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, len(token_ids)}:
+            if not sink_rows <= int(target_hidden_chunk_sink.total_rows) <= len(token_ids):
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
         self._check_prefill_capacity(len(token_ids))
         min_bulk_tokens = int(self.runner.weights.config.ssm_conv_kernel)
@@ -20312,7 +20312,7 @@ class Qwen35GGUFResidentSession:
             if int(target_hidden_chunk_sink.hidden_size) != int(self.runner.hidden_size):
                 raise ValueError("target hidden chunk sink hidden_size does not match the runner")
             sink_rows = rows - (0 if self._dms_prompt is None else self._dms_prompt.start)
-            if int(target_hidden_chunk_sink.total_rows) not in {sink_rows, rows}:
+            if not sink_rows <= int(target_hidden_chunk_sink.total_rows) <= rows:
                 raise ValueError("target hidden chunk sink row count does not match the uncached prompt")
         if dflash2_capture is not None:
             if int(dflash2_capture.start_row) + int(dflash2_capture.rows) < rows:
@@ -20630,8 +20630,7 @@ class Qwen35GGUFResidentSession:
                     elif target_hidden_chunk_sink is not None:
                         target_hidden_chunk_sink.consume(
                             request_id=int(target_hidden_request_id),
-                            chunk_start=(chunk_start if target_hidden_chunk_sink.total_rows == rows
-                                         else chunk_start - prefix_start),
+                            chunk_start=chunk_start - (rows - int(target_hidden_chunk_sink.total_rows)),
                             hidden_ptr=src.ptr,
                             rows=chunk_rows,
                             stream=stream,
@@ -20872,7 +20871,7 @@ class Qwen35GGUFResidentSession:
                 elif target_hidden_chunk_sink is not None:
                     target_hidden_chunk_sink.consume(
                         request_id=int(target_hidden_request_id),
-                        chunk_start=prefix_start if target_hidden_chunk_sink.total_rows == rows else 0,
+                        chunk_start=prefix_start - (rows - int(target_hidden_chunk_sink.total_rows)),
                         hidden_ptr=src.ptr + prefix_start * target_hidden_row_nbytes,
                         rows=rows - prefix_start,
                         stream=stream,

@@ -17,7 +17,7 @@ from hipengine.core.dtype import DType
 from hipengine.kvcache import DeviceChunkedKVPool
 from hipengine.kvcache.pool import DeviceKVContiguityError
 from hipengine.runtime.qwen35_gguf_graph_lifetime import Qwen35GGUFGraphLifetime
-from tests.support.gguf_prompts import prompt_runner, store_prompt, stored
+from tests.support.gguf_prompts import drafter_copy, prompt_runner, store_prompt, stored
 
 _MANY_PROMPTS = 16
 
@@ -1664,7 +1664,7 @@ def test_scratch_memory_waits_until_the_device_has_the_state_back(first, dropped
 
 
 @pytest.mark.parametrize("case, charged", [
-    ("drafter", 7), ("padding", 2), ("shared", 2), ("copy", 1), ("idle", 0), ("quarantine", 1),
+    ("padding", 2), ("shared", 2), ("copy", 1), ("idle", 0), ("quarantine", 1),
 ])
 def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) -> None:
     """Sizing set aside three pages for state. All else has to be charged, whoever holds it."""
@@ -1682,33 +1682,26 @@ def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) 
         arena_pool=arenas, close=lambda: None, device_allocations=tuple((ptr, runtime.live[ptr]) for ptr in owners))
     states = []
 
-    def store(key, *owners):
+    def store(*owners):
         states.append(StoredState())
-        states[-1].kept = {("recurrent",): snapshot(*owners), "drafter": (key, ())}
+        states[-1].kept = {("recurrent",): snapshot(*owners)}
 
     def settle():
         assert runner._settle_stored_state(states)
         assert sum(runtime.live.values()) <= sum(runner._prefix_state_reserved_bytes) + pool.private_workspace_bytes
         return pool.private_workspace_bytes // page
 
-    if case == "drafter":  # Its checkpoint is on the device and much larger than the model's.
-        provider = snapshot(runtime.malloc(9 * page))
-        runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
-            device_owner_charges_for=lambda key: tuple(
-                (("device", ptr), size) for ptr, size in provider.device_allocations),
-            token_keys=lambda: ((1,),), trim_host_bytes=lambda limit: None))
-        store((1,), runtime.malloc(page))
-    elif case == "padding":
-        store((1,), runtime.malloc(5 * page))
+    if case == "padding":
+        store(runtime.malloc(5 * page))
     elif case == "shared":
         owner = runtime.malloc(5 * page)
-        store((1,), owner)
-        store((2,), owner)
+        store(owner)
+        store(owner)
     elif case == "copy":  # Kernels are still writing it. No prompt has it yet.
-        store((1,), runtime.malloc(page))
+        store(runtime.malloc(page))
         runner._prefix_copy_under_way = snapshot(runtime.malloc(3 * page))
     else:
-        store((1,), runtime.malloc(page))
+        store(runtime.malloc(page))
         held = [arenas.acquire(page) for _ in range(3)]
         for arena in held:
             getattr(arenas, "release" if case == "idle" else "quarantine")(arena)
@@ -1716,7 +1709,7 @@ def test_what_sizing_set_aside_does_not_grow_with_what_is_stored(case, charged) 
     if case == "padding":
         # A large checkpoint leaves nothing behind once a small one has taken its place.
         runtime.free(states.pop().kept[("recurrent",)].device_allocations[0][0])
-        store((2,), runtime.malloc(4 * page))
+        store(runtime.malloc(4 * page))
         assert settle() == 1
     pool.close()
 
@@ -1733,19 +1726,13 @@ def test_stored_state_counts_even_when_it_does_not_fit() -> None:
 
 def test_what_a_drafter_stores_on_the_host_does_not_use_up_the_device() -> None:
     pool, _grown = _guard_pressure_pool()
-    runner = prompt_runner(pool)
-    prompt = tuple(range(256))
-    trimmed = []
-    runner._mtp2_adapter = SimpleNamespace(_prefix_checkpoint_store_instance=SimpleNamespace(
-        host_nbytes=1 << 30, device_owner_charges_for=lambda key: (), token_keys=lambda: (prompt,),
-        trim_host_bytes=trimmed.append))
-    runner._prefix_host_bytes_limit = 1 << 31
+    runner = prompt_runner(pool, limit=pool.page_bytes)
     allocation = pool.allocate(1, 1)
-    store_prompt(runner, prompt, allocation.block_ids)
+    runner._prefix_host_bytes_limit = 1 << 20
+    prompt = tuple(range(256))
+    store_prompt(runner, prompt, allocation.block_ids, drafter=drafter_copy(8 * pool.page_bytes))
     pool.release(1)
-    assert runner.keep_stored_prefixes()
-    runner._trim_prefix_snapshots()
-    assert set(trimmed) == {1 << 31} and stored(runner) == [prompt]
+    assert runner.keep_stored_prefixes() and stored(runner) == [prompt]
     runner._prompts.clear()
     pool.close()
 
