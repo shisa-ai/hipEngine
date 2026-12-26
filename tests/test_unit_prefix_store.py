@@ -41,6 +41,9 @@ class HostMemory:
     def memcpy(self, dst, src, size, kind):
         ctypes.memmove(dst, src, size)
 
+    def memset(self, ptr, value, size):
+        ctypes.memset(ptr, value, size)
+
     def mem_get_info(self):
         return 1 << 20, 1 << 20
 
@@ -49,7 +52,8 @@ def session(runtime, capacity, ring, position=0):
     """A session whose stored rows spell their own position, as prefill would leave them."""
     s = object.__new__(Hy4DeviceSession)
     s.runtime, s.capacity, s.rows, s._rank = runtime, capacity, ROWS, RANK
-    s.cfg = SimpleNamespace(pool=POOL, index_key=KEY, engram=SimpleNamespace(ngram_size=3))
+    s.cfg = SimpleNamespace(pool=POOL, index_key=KEY, sliding=(False, True), window=ROWS + 1,
+                            engram=SimpleNamespace(ngram_size=3))
     s.position, s.history, s.failed, s._closed, s._upload_used = position, (), False, False, 0
     s._key_rows, s._indexed = [capacity, ring], [0]
     s.arrays = [np.full((n, RANK), -1, np.float32) for n in s._key_rows]
@@ -81,6 +85,87 @@ def test_restored_rows_equal_a_cold_prefill(source_ring, ring):
     assert not block_bytes(session(runtime, 40, ROWS - 1).kv_rows(), ROWS)
     with pytest.raises(RuntimeError, match="cannot continue"):
         session(runtime, ROWS, 8).resume(range(ROWS))
+
+
+def test_window_snapshots_fit_and_restore_only_at_saved_points():
+    runtime = HostMemory()
+    history = (ROWS * RANK + ROWS // POOL * KEY) * 4
+    window = ROWS * RANK * 4
+    blocks = 24
+    size = blocks * history + 6 * window
+    reuse = PromptReuse(256, limit=size, available=lambda: size)
+
+    def fresh(end=0):
+        model = session(runtime, 256, 15, end)
+        model.cfg.window = ROWS
+        return model
+
+    ids = list(range(blocks * ROWS + 1))
+    with reuse.prompt(fresh(), ids) as run:
+        for end in range(ROWS, len(ids), ROWS):
+            run._state = SessionState(fresh(end))
+            run.done(end)
+    assert len(reuse) == blocks
+    assert reuse.nbytes == sum(map(len, runtime.live.values())) == size
+    for length, expected in [(blocks, blocks), (blocks - 1, blocks - 1), (blocks - 2, 4)]:
+        warm = fresh()
+        with reuse.prompt(warm, ids[:length * ROWS + 1]) as run:
+            assert run.start == expected * ROWS
+            cold = fresh(run.start)
+            np.testing.assert_array_equal(warm.arrays[0], cold.arrays[0])
+            np.testing.assert_array_equal(warm.pools, cold.pools)
+            at = np.arange(run.start - ROWS, run.start) % 15
+            np.testing.assert_array_equal(warm.arrays[1][at], cold.arrays[1][at])
+    reuse.trim(size - 1)
+    assert reuse.nbytes == sum(map(len, runtime.live.values())) == size - history - window
+    with reuse.prompt(fresh(), ids) as run:
+        assert run.start == (blocks - 1) * ROWS
+    reuse.close()
+    assert not runtime.live and not reuse.nbytes
+
+
+def test_hy41_long_turn_under_the_previous_cache_budget():
+    """Count device allocations without holding gigabytes or launching HIP."""
+    class AccountingMemory:
+        def __init__(self):
+            self.live = {}
+
+        def malloc(self, size):
+            ptr = len(self.live) + 1
+            self.live[ptr] = size
+            return ptr
+
+        def free(self, ptr):
+            del self.live[ptr]
+
+        def memcpy(self, dst, src, size, kind):
+            pass
+
+        def memset(self, ptr, value, size):
+            pass
+
+    runtime = AccountingMemory()
+    budget = 329 * (48 << 20)
+    reuse = PromptReuse(262144, limit=budget, available=lambda: budget)
+
+    def fresh():
+        s = object.__new__(Hy4DeviceSession)
+        s.runtime, s.capacity, s.rows, s._rank = runtime, 262144, 512, 576
+        s.cfg = SimpleNamespace(pool=4, index_key=128, window=512, engram=SimpleNamespace(ngram_size=3),
+                                sliding=[False] * 12 + [True] * 30)
+        s._closed = s.failed = False
+        s._key_rows, s._indexed = [s.capacity] * 12 + [1023] * 30, list(range(12))
+        s._keys, s._buf = list(range(42)), {'pools': 42}
+        return s
+
+    with reuse.prompt(fresh(), range(193297)) as run:
+        for end in range(512, 193298, 512):
+            run.done(end)
+    assert reuse.nbytes == sum(runtime.live.values()) == (377 * 57 + 6 * 135) * (1 << 18)
+    with reuse.prompt(fresh(), range(193333)) as run:
+        assert run.start == 193024 and run.diagnostics()['reused_tokens'] == run.start
+    reuse.close()
+    assert not runtime.live
 
 
 def store_chunks(store, runtime, prompt, size=16):

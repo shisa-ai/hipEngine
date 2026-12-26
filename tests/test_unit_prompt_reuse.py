@@ -39,6 +39,9 @@ class Memory:
             raise OSError("busy")
         del self.live[ptr]
 
+    def memset(self, ptr, value, size):
+        ctypes.memset(ptr, value, size)
+
     def memcpy(self, dst, src, size, kind):
         self.copies += 1
         if self.fail is not None:
@@ -161,6 +164,58 @@ def test_a_ring_that_has_dropped_rows_neither_goes_back_nor_is_stored(setup):
     check(reuse, model, A, 20)  # On from where it stands.
     check(reuse, model, B, 0)
     assert not len(reuse)
+
+
+class OneStepWindow(Model):
+    def __init__(self, memory):
+        super().__init__(memory)
+        self.window = STEP
+
+    def kv_rows(self):
+        full, ring = super().kv_rows()
+        return [full, ring._replace(window=STEP)]
+
+
+def test_promote_shared_window_on_image_fork_and_release_both_parts(setup):
+    memory, reuse = setup
+    ids = list(range(45))
+
+    def turn(image, start):
+        tags = np.zeros(len(ids), np.uint64)
+        tags[29] = image
+        cold = OneStepWindow(memory).step(ids, tags)
+        got, run = generate(reuse, OneStepWindow(memory), ids, tags)
+        assert run.start == start and got == cold
+        assert reuse.nbytes == sum(map(len, memory.live.values()))
+
+    turn(1, 0)
+    turn(2, 16)  # No snapshot at 28 yet. Read through it and save the fork.
+    turn(3, 28)
+    turn(2, 44)
+    turn(1, 44)
+    turn(0, 28)  # Same tokens, no image.
+    reuse.clear()
+    assert not memory.live and not reuse.nbytes
+
+
+def test_failed_window_promotion_does_not_publish_or_lose_history(setup):
+    memory, reuse = setup
+    ids = list(range(45))
+    generate(reuse, OneStepWindow(memory), ids)
+    before = reuse.nbytes
+    with reuse.prompt(OneStepWindow(memory), ids[:29]) as run:
+        assert run.start == 16
+        run.done(20)
+        memory.fail = (0, ValueError('window copy'))
+        with pytest.raises(ValueError, match='window copy'):
+            run.done(24)
+    assert reuse.nbytes == before == sum(map(len, memory.live.values()))
+    with reuse.prompt(OneStepWindow(memory), ids[:29]) as run:
+        assert run.start == 16
+    with reuse.prompt(OneStepWindow(memory), ids) as run:
+        assert run.start == 44
+    reuse.clear()
+    assert not memory.live
 
 
 def test_images_name_a_prompt(setup):

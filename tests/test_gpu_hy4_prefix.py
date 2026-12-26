@@ -62,6 +62,24 @@ def test_restored_logits_equal_a_cold_prefill(model, profile):
             np.testing.assert_array_equal(warm, cold)
 
 
+def test_long_window_fork_matches_cold_logits(model):
+    from hipengine import LLM
+
+    common = tokens(5, 5 * 512 + 8)
+    with closing(LLM(str(model), max_sequence_length=4096)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()._prefill_reusing.__self__
+        for seed, expected in [(1, 0), (2, 4 * 512), (3, 5 * 512), (1, 7 * 512)]:
+            prompt = common + tokens(seed, 2 * 512 + 1)
+            with closing(gen._make_session(4096, len(prompt))) as warm:
+                logits, run = gen._prefill_reusing(warm, prompt, None, check=None)
+                assert run.start == expected
+                got = np.stack([logits, warm.step(7)])
+            with closing(gen._make_session(4096, len(prompt))) as cold:
+                logits = gen._prefill(cold, prompt, check=None)
+                np.testing.assert_array_equal(got, np.stack([logits, cold.step(7)]))
+
+
 def test_public_requests_reuse_and_off_does_not(model):
     from hipengine import LLM, SamplingParams
 
