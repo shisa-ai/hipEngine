@@ -25,7 +25,7 @@ _DECODE = "selected_dot4_decode_f32"
 _SHARED = "selected_dot4_shared_rows_f32"
 # Tokens that share one pass over the experts. A chunk of 512 reads nearly all of
 # their 76.6 GB for about 16 rows each, which memory bandwidth alone holds to 0.7 ms per token.
-_CHUNK = 2048
+_CHUNK = 4096
 
 
 class Hy4FlashGenerator(Hy4GGUFGenerator):

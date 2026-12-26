@@ -213,6 +213,8 @@ class Hy4DeviceSession:
         self._blas = get_rocblas()
         self._const = device_constants(weights, cfg)
         self._arena = 0
+        self._routes_ptr = self._routes_ready = 0
+        self._rows_ahead, self._rows_next = None, ()  # Engram rows being read early, and for which tokens.
         self._upload_ptr = self._upload_used = 0
         self._make_room = make_room
         try:
@@ -419,8 +421,15 @@ class Hy4DeviceSession:
 
     def close(self):
         self._closed = True
-        if self._upload_used:
+        ahead, self._rows_ahead = self._rows_ahead, None
+        if ahead is not None:
+            ahead[1].close()
+        if self._upload_used or self._routes_ready:
             self._synchronize()
+        if self._routes_ready:
+            self.runtime.event_destroy(self._routes_ready)
+            self.runtime.host_free(self._routes_ptr)
+            self._routes_ready = self._routes_ptr = 0
         if self._upload_ptr:
             self.runtime.host_free(self._upload_ptr)
             self._upload_ptr = 0
@@ -450,6 +459,23 @@ class Hy4DeviceSession:
             ctypes.memmove(host, src + start, size)
             self._upload_used += _align(size)
             self.runtime.memcpy_async(dst + start, host, size, MemcpyKind.HOST_TO_DEVICE, 0)
+
+    def _queue_routes(self, routes):
+        """Queue the copy of a chunk's routes to the host. ``_routes`` waits for it, not for what is queued after."""
+        if not self._routes_ready:
+            self._routes_ptr = self.runtime.host_malloc(self._bytes["ids"])
+            self._routes_ready = self.runtime.event_create()
+        self.runtime.memcpy_async(self._routes_ptr, self._buf["ids"], routes * 8, MemcpyKind.DEVICE_TO_HOST, 0)
+        self.runtime.event_record(self._routes_ready)
+        return self._upload_used
+
+    def _routes(self, routes, uploaded):
+        self.runtime.event_synchronize(self._routes_ready)
+        if self._upload_used == uploaded:
+            self._upload_used = 0  # All of it was queued before the copy.
+        ids = np.empty(routes, dtype=np.int64)
+        ctypes.memmove(ids.ctypes.data, self._routes_ptr, ids.nbytes)
+        return ids
 
     # -------------------------------------------------------------- helpers
 
@@ -688,10 +714,12 @@ class Hy4DeviceSession:
                 self._stage(streams, buf["x"] + offset * c.hc * c.hidden * 4)
         prefetch = None
         if count > 1 and c.engram.layers:
-            tasks = engram_prefetch_tasks(
-                c.engram, self.engram, c.engram.layers, tokens, history=self.history
-            )
-            prefetch = ChunkRowPrefetcher(tasks, name="hy4-engram-prefetch").start()
+            (known, prefetch), self._rows_ahead = self._rows_ahead or (None, None), None
+            if prefetch is not None and known != (self.history, tokens):
+                prefetch.close()
+                prefetch = None
+            if prefetch is None:
+                prefetch = self._read_engram(self.history, tokens)
         try:
             # Each block's residual is folded into the next gate. `pending` is the
             # (output, norm) pair of the block whose residual is not applied yet.
@@ -706,6 +734,10 @@ class Hy4DeviceSession:
                         pending = None
                     prefetched = prefetch.take(i) if prefetch is not None else None
                     self._engram(i, tokens, count, prefetched=prefetched)
+                    if i == c.engram.layers[-1] and len(self._rows_next) > 1:
+                        history = self._history_after(tokens)
+                        self._rows_ahead = (history, self._rows_next), self._read_engram(history, self._rows_next)
+                        self._rows_next = ()
                 self._gate(i, "attn", count, pending)
                 for first, rows in self._pieces(count):
                     self._attention(i, rows, pos0 + first, first)
@@ -721,12 +753,25 @@ class Hy4DeviceSession:
             else:
                 self._residual(count, *pending)
                 result = None
-            self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
+            self.history = self._history_after(tokens)
             self.position += count
             return result
         finally:
             if prefetch is not None:
                 prefetch.close()
+
+    def _history_after(self, tokens):
+        return (*self.history, *tokens)[-(self.cfg.engram.ngram_size - 1):]
+
+    def _read_engram(self, history, tokens):
+        """Read the Engram rows of one chunk on a helper thread."""
+        layout = self.cfg.engram
+        tasks = engram_prefetch_tasks(layout, self.engram, layout.layers, tokens, history=history)
+        return ChunkRowPrefetcher(tasks, name="hy4-engram-prefetch").start()
+
+    def read_ahead(self, tokens):
+        """Name the chunk after the next one. Its Engram rows are read while the next one runs."""
+        self._rows_next = tuple(tokens)
 
     def _residual(self, count, out, norm):
         """x[t, h] += rms(out[t], eps, norm) * post[t, h]."""
@@ -1045,6 +1090,12 @@ class Hy4DeviceSession:
         dense_stage(buf["y"], packed, scale, count, hidden, runtime=self.runtime)
         return packed, scale, panels
 
+    def _shared_expert(self, p, count):
+        """The shared expert from its two input projections on."""
+        c, buf = self.cfg, self._buf
+        hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.expert_ff * c.shared, 0., runtime=self.runtime)
+        self._dense(p + "ffn_down_shexp.weight", buf["act"], buf["shared"], count)
+
     def _feedforward(self, i, count, decode):
         c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
         hidden, p = c.hidden, f"blk.{i}."
@@ -1073,7 +1124,11 @@ class Hy4DeviceSession:
                                                  out_features=c.experts)
             hy4_router_topk(buf["router"], self._c(i, "exp_probs_b.bias"), buf["ids"], buf["route_w"], count,
                             c.experts, c.top_k, c.expert_scale, runtime=runtime)
-            if not shared_input:
+            if shared_input:
+                # The device computes the shared expert while the host plans the routed ones.
+                uploaded = self._queue_routes(count * c.top_k)
+                self._shared_expert(p, count)
+            else:
                 self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
             gate_ptr, gate_shape, gate_q, _ = w._device[p + "ffn_gate_exps.weight"]
             up_ptr = w._device[p + "ffn_up_exps.weight"][0]
@@ -1087,9 +1142,12 @@ class Hy4DeviceSession:
                 gate_indices = down_indices = buf["ids"]
             else:
                 # Pairing needs the route map on the host: the one host read of a prefill chunk.
-                self._synchronize()
-                ids = np.empty(routes, dtype=np.int64)
-                runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                if shared_input:
+                    ids = self._routes(routes, uploaded)
+                else:
+                    self._synchronize()
+                    ids = np.empty(routes, dtype=np.int64)
+                    runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
                 run_grouped = self._grouped_experts.get(gate_q) if gate_q == down_q else None
                 grouped = (
                     run_grouped is not None and count >= _GROUPED_MIN_ROWS
@@ -1125,6 +1183,5 @@ class Hy4DeviceSession:
             if not shared_input:
                 self._dense_group((p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"), buf["y"],
                                   (buf["mlp_g"], buf["mlp_u"]), count)
-            hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.expert_ff * c.shared, 0., runtime=runtime)
-            self._dense(p + "ffn_down_shexp.weight", buf["act"], buf["shared"], count)
+                self._shared_expert(p, count)
             hy4_add(buf["routed"], buf["shared"], buf["ffn_out"], count * hidden, runtime=runtime)

@@ -378,10 +378,16 @@ class Hy4GGUFGenerator:
                     check()
                 logits = session.step(token, logits=i == len(ids) - 1)
         else:
-            while start < len(ids):
+            def end_of(start):
                 # The last tokens that fill no piece run alone, as they do after a reused beginning.
                 whole = (len(ids) - start) // piece * piece
-                end = start + (min(whole, chunk_rows) or len(ids) - start)
+                return start + (min(whole, chunk_rows) or len(ids) - start)
+
+            read_ahead = getattr(session, 'read_ahead', None)
+            while start < len(ids):
+                end = end_of(start)
+                if read_ahead is not None:
+                    read_ahead(ids[end:end_of(end)])
                 with nullcontext() if run is None else run.reading(start, end):
                     logits = session.prefill_chunk(ids[start:end], logits=end == len(ids), check=check)
                 start = end
