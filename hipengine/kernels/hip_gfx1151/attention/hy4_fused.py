@@ -13,10 +13,20 @@ KEY_DIM, KV_RANK = 576, 512
 
 
 @lru_cache(maxsize=1)
+def _library():
+    return build_hip(sources=[Path(__file__).with_suffix(".hip")], family="hy4_fused", target_arch="gfx1151")
+
+
+@lru_cache(maxsize=1)
+def _rope():
+    return signed_kernel_fn(_library(), "hipengine_hy4_rope_queries",
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+@lru_cache(maxsize=1)
 def _kernel():
-    library = build_hip(sources=[Path(__file__).with_suffix(".hip")], family="hy4_fused", target_arch="gfx1151")
-    return signed_kernel_fn(library, "hipengine_hy4_fused_attention",
-                            (ctypes.c_void_p,) * 5 + (ctypes.c_int,) * 5 + (ctypes.c_float, ctypes.c_void_p),
+    return signed_kernel_fn(_library(), "hipengine_hy4_fused_attention",
+                            (ctypes.c_void_p,) * 5 + (ctypes.c_int,) * 5 + (ctypes.c_float, ctypes.c_int, ctypes.c_void_p),
                             ctypes.c_int)
 
 
@@ -25,12 +35,21 @@ def fused_scratch_bytes(tokens, heads, keys):
     return 2 * ((tokens + 63) // 64 * 64 * heads * KEY_DIM + (keys + 32) * (KEY_DIM + KV_RANK))
 
 
-def fused_attention(query, keys, sinks, out, scratch, tokens, heads, pos0, window, ring_rows, scale, *, runtime=None):
+def fused_attention(query, keys, sinks, out, scratch, tokens, heads, pos0, window, ring_rows, scale, *,
+                    packed=False, runtime=None):
     """Attention of ``tokens`` queries from ``pos0`` over every earlier key, or those inside ``window``.
 
     ``query`` is token-major [tokens, heads, 576], ``keys`` [rows, 576] with row ``pos % ring_rows``
-    (or ``pos``), and ``out`` token-major [tokens, heads, 512], all FP32.
+    (or ``pos``), and ``out`` token-major [tokens, heads, 512], all FP32. With ``packed``, ``query``
+    and ``out`` are FP16 [heads, 16 values, rows], as ``hy4_dense_fp16.dense_packed`` writes and reads them.
     """
-    status = _kernel()(query, keys, sinks, out, scratch, tokens, heads, pos0, window, ring_rows, scale, 0)
+    status = _kernel()(query, keys, sinks, out, scratch, tokens, heads, pos0, window, ring_rows, scale, int(packed), 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+def rope_queries(q, query, cos, sin, rows, heads, qk, rope, pos0, *, runtime=None):
+    """Rotate the last ``rope`` of each head's ``qk`` values into packed ``query``, both packed FP16."""
+    status = _rope()(q, query, cos, sin, rows, heads, qk, rope, pos0, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)

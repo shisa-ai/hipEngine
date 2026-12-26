@@ -3,6 +3,10 @@
 // Weights stay 8-bit in memory and become FP16 in local memory, once for 128
 // rows. Panels hold 16 columns: per 32 inputs, codes [half][column][16], and
 // after all codes the FP16 scales [block][column] (hy4_pack_dense_panel).
+//
+// Packed activations are [head][16 values][row], a vector of 16 FP16 values for
+// each row, with rows padded to a multiple of 64. Kernels of the attention block
+// hand them on without a round trip through FP32 rows.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -17,7 +21,7 @@ __device__ __forceinline__ f8 dot(h16 a, h16 b, f8 c) { return __builtin_amdgcn_
 
 // One block per (row, head): a power-of-two scale puts the largest input below 512.
 __global__ void stage(const float* __restrict__ x, h16* __restrict__ out, float* __restrict__ scale, int rows,
-                      int heads, int k) {
+                      int pitch, int heads, int k) {
   __shared__ float peaks[4];
   const int row = blockIdx.x, head = blockIdx.y, tid = threadIdx.x;
   const float* in = x + ((int64_t)row * heads + head) * k;
@@ -35,23 +39,32 @@ __global__ void stage(const float* __restrict__ x, h16* __restrict__ out, float*
     h16 v;
 #pragma unroll
     for (int j = 0; j < 16; ++j) v[j] = in[i * 16 + j] * inv;
-    out[((int64_t)head * (k / 16) + i) * rows + row] = v;
+    out[((int64_t)head * (k / 16) + i) * pitch + row] = v;
   }
 }
 
+__device__ __forceinline__ float sigmoid(float v) {
+  const float z = expf(-fabsf(v));
+  return v >= 0.f ? 1.f / (1.f + z) : z / (1.f + z);
+}
+
+// Inputs of one head are `steps` blocks of 16 apart. Without `scale` they are plain FP16.
+// Packed output is FP16, times sigmoid(gate) if there is one.
+template <bool Packed>
 __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const float* __restrict__ scale,
-                                            const uint8_t* __restrict__ panels, float* __restrict__ out, int rows,
-                                            int heads, int n, int k) {
+                                            const _Float16* __restrict__ gate, const uint8_t* __restrict__ panels,
+                                            void* __restrict__ out, int rows, int pitch, int heads, int n, int k,
+                                            int steps, int out_steps) {
   __shared__ _Float16 lx[2][kRows][kPad], lw[2][kCols][kPad];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
   const int head = blockIdx.z, r0 = blockIdx.x * kRows, c0 = blockIdx.y * kCols, nb = k / 32;
   const int at = tid & 127, half = tid >> 7;
-  const int64_t pitch = (int64_t)nb * 544;
-  const uint8_t* panel = panels + ((int64_t)(head * n + c0) / 16 + at / 16) * pitch;
-  const h16* row = x + (int64_t)head * (k / 16) * rows + min(r0 + at, rows - 1);
+  const int64_t panel_bytes = (int64_t)nb * 544;
+  const uint8_t* panel = panels + ((int64_t)(head * n + c0) / 16 + at / 16) * panel_bytes;
+  const h16* row = x + (int64_t)head * steps * pitch + min(r0 + at, rows - 1);
   const bool in_row = r0 + at < rows, in_col = c0 + at < n;
   const auto load = [&](int b, h16& a, h16& w) {
-    a = in_row ? row[(int64_t)(b * 2 + half) * rows] : h16{};
+    a = in_row ? row[(int64_t)(b * 2 + half) * pitch] : h16{};
     w = h16{};
     if (in_col) {
       b16 code;
@@ -94,14 +107,47 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
     for (int l = 0; l < 8; ++l) {
       const int r = r0 + (wave >> 1) * 32 + i * 16 + 2 * l + (lane >> 4);
       if (r >= rows) continue;
-      const float d = scale[(int64_t)head * rows + r];
-      float* target = out + ((int64_t)r * heads + head) * n + c0 + c;
+      const float d = scale ? scale[(int64_t)head * rows + r] : 1.f;
+      if constexpr (Packed) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        if (c0 + c + j * 16 < n) target[j * 16] = acc[i][j][l] * d;
+        for (int j = 0; j < 4; ++j) {
+          if (c0 + c + j * 16 >= n) continue;
+          const int64_t to = ((int64_t)head * out_steps + (c0 + c) / 16 + j) * pitch * 16 + r * 16 + col;
+          float v = acc[i][j][l] * d;
+          if (gate) v *= sigmoid(gate[to]);
+          static_cast<_Float16*>(out)[to] = (_Float16)v;
+        }
+      } else {
+        float* target = static_cast<float*>(out) + ((int64_t)r * heads + head) * n + c0 + c;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (c0 + c + j * 16 < n) target[j * 16] = acc[i][j][l] * d;
+      }
     }
 }
 }  // namespace
+
+extern "C" int hipengine_hy4_dense_fp16_stage(const float* x, h16* out, float* scale, int rows, int pitch, int heads,
+                                              int k, hipStream_t stream) {
+  if (!x || !out || !scale || rows < 1 || rows > 65535 || pitch < rows || heads < 1 || k < 16 || k % 16)
+    return hipErrorInvalidValue;
+  stage<<<dim3(rows, heads), 128, 0, stream>>>(x, out, scale, rows, pitch, heads, k);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, const _Float16* gate,
+                                             const uint8_t* panels, void* out, int rows, int pitch, int heads, int n,
+                                             int k, int steps, int out_steps, int packed, hipStream_t stream) {
+  if (!x || !panels || !out || rows < 1 || pitch < rows || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32 ||
+      steps < k / 16 || out_steps < n / 16 || (gate && !packed))
+    return hipErrorInvalidValue;
+  const dim3 grid((rows + kRows - 1) / kRows, (n + kCols - 1) / kCols, heads);
+  if (packed)
+    gemm<true><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  else
+    gemm<false><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
+  return hipGetLastError();
+}
 
 // x [rows][heads][k], out [rows][heads][n]. scratch holds rows * heads * (k FP16 + one FP32).
 extern "C" int hipengine_hy4_dense_fp16(const float* x, const uint8_t* panels, float* out, h16* scratch, int rows,
@@ -109,10 +155,8 @@ extern "C" int hipengine_hy4_dense_fp16(const float* x, const uint8_t* panels, f
   if (!x || !panels || !out || !scratch || rows < 1 || rows > 65535 || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32)
     return hipErrorInvalidValue;
   float* scale = reinterpret_cast<float*>(scratch + (int64_t)rows * heads * (k / 16));
-  stage<<<dim3(rows, heads), 128, 0, stream>>>(x, scratch, scale, rows, heads, k);
-  const hipError_t status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  gemm<<<dim3((rows + kRows - 1) / kRows, (n + kCols - 1) / kCols, heads), 256, 0, stream>>>(scratch, scale, panels, out,
-                                                                                             rows, heads, n, k);
-  return hipGetLastError();
+  const int status = hipengine_hy4_dense_fp16_stage(x, scratch, scale, rows, rows, heads, k, stream);
+  return status ? status
+                : hipengine_hy4_dense_fp16_gemm(scratch, scale, nullptr, panels, out, rows, rows, heads, n, k, k / 16,
+                                                n / 16, 0,                                                stream);
 }

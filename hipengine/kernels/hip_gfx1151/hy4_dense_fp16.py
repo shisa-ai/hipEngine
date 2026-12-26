@@ -11,14 +11,42 @@ from hipengine.core.hip import get_hip_runtime
 
 
 @lru_cache(maxsize=1)
-def _kernel():
-    library = build_hip(sources=[Path(__file__).with_suffix(".hip")], family="hy4_dense_fp16", target_arch="gfx1151")
-    return signed_kernel_fn(library, "hipengine_hy4_dense_fp16",
-                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,), ctypes.c_int)
+def _library():
+    return build_hip(sources=[Path(__file__).with_suffix(".hip")], family="hy4_dense_fp16", target_arch="gfx1151")
+
+
+@lru_cache(maxsize=None)
+def _kernel(name="", pointers=4, sizes=4):
+    return signed_kernel_fn(_library(), "hipengine_hy4_dense_fp16" + name,
+                            (ctypes.c_void_p,) * pointers + (ctypes.c_int,) * sizes + (ctypes.c_void_p,), ctypes.c_int)
 
 
 def dense_scratch_bytes(rows, heads, k):
     return rows * heads * (2 * k + 4)
+
+
+def row_pitch(rows):
+    """Rows of packed activations, ``[head][16 values][row]``."""
+    return (rows + 63) // 64 * 64
+
+
+def dense_stage(x, out, scale, rows, k, *, heads=1, runtime=None):
+    """Pack FP32 rows ``[rows][heads][k]``, with one FP32 scale per row and head."""
+    status = _kernel("_stage", 3, 4)(x, out, scale, rows, row_pitch(rows), heads, k, 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+def dense_packed(x, scale, panels, out, rows, n, k, *, heads=1, steps=None, out_steps=None, gate=0, packed=True,
+                 runtime=None):
+    """``dense_fp16`` for packed input, whose heads are ``steps`` blocks of 16 apart (``out_steps`` in packed output).
+
+    The output is packed FP16, times ``sigmoid(gate)`` if there is one, or FP32 rows.
+    """
+    status = _kernel("_gemm", 5, 8)(x, scale, gate, panels, out, rows, row_pitch(rows), heads, n, k,
+                                    steps or k // 16, out_steps or n // 16, int(packed), 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
 
 
 def dense_fp16(x, panels, out, scratch, rows, n, k, *, heads=1, runtime=None):

@@ -106,3 +106,58 @@ def test_dense_fp16_matches_float64(rows, heads, n, k):
     norm = np.linalg.norm(want, axis=-1)
     error = np.linalg.norm(got - want, axis=-1)[norm > 0] / norm[norm > 0]
     assert not got[0, 0].any() and (error < 1e-3).all()
+
+
+def unpack(blocks, heads, rows):
+    """[head][16 values][row] to [rows][heads][values]."""
+    return blocks.reshape(heads, -1, (rows + 63) // 64 * 64, 16)[:, :, :rows].transpose(2, 0, 1, 3).reshape(rows, heads, -1)
+
+
+@pytest.mark.parametrize("rows, pos0", [(32, 0), (130, 5), (512, 1024)])
+def test_packed_attention_chain_matches_float64(rows, pos0):
+    """Projections, rotary queries, attention and gated values, handed on as FP16 blocks."""
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_attention, fused_scratch_bytes, rope_queries
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
+
+    rng, heads, qk, value, hidden, end = np.random.default_rng(rows), 4, 256, 192, 512, pos0 + rows
+    pitch = row_pitch(rows)
+
+    def matrix(n, k, size):
+        blocks = np.zeros((n, k // 32), np.dtype([("d", "<f2"), ("q", "i1", 32)]))
+        blocks["d"] = rng.uniform(.5, 1, blocks.shape) * size / 73 / np.sqrt(k)
+        blocks["q"] = rng.integers(-127, 128, (*blocks.shape, 32))
+        packed = d.alloc(n * (k // 32) * 34)
+        hy4_pack_dense_panel(d.put(blocks), packed, n, k)
+        return packed, (blocks["d"].astype(np.float64)[..., None] * blocks["q"]).reshape(n, k)
+
+    with closing(Device()) as d:
+        (q_b, wq), (gate, wg) = matrix(heads * qk, hidden, 1.5), matrix(heads * value, hidden, 1.)
+        (k_b, wk), (v_b, wv) = matrix(heads * 512, qk - 64, 1.), matrix(heads * value, 512, 1.)
+        (last, wo), x = matrix(256, heads * value, 1.), rng.standard_normal((rows, hidden), np.float32)
+        angle = np.arange(end)[:, None] * 10000. ** (-np.arange(32) / 32)
+        cos, sin = np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
+        keys, sinks = rng.standard_normal((end, 576), np.float32), rng.standard_normal(heads, np.float32)
+        stage, scale = d.alloc(dense_scratch_bytes(pitch, 1, hidden)), d.alloc(rows * 4)
+        q, query, v, g, out, y = (d.alloc(pitch * heads * n * 2) for n in (qk, 576, 512, value, value, 256))
+        dense_stage(d.put(x), stage, scale, rows, hidden)
+        dense_packed(stage, scale, q_b, q, rows, heads * qk, hidden)
+        dense_packed(stage, scale, gate, g, rows, heads * value, hidden)
+        dense_packed(q, 0, k_b, query, rows, 512, qk - 64, heads=heads, steps=qk // 16, out_steps=36)
+        rope_queries(q, query, d.put(cos), d.put(sin), rows, heads, qk, 64, pos0)
+        fused_attention(query, d.put(keys), d.put(sinks), v, d.alloc(fused_scratch_bytes(rows, heads, end)), rows, heads,
+                        pos0, 0, 0, 1 / 16, packed=True)
+        dense_packed(v, 0, v_b, out, rows, value, 512, heads=heads, gate=g)
+        dense_packed(out, 0, last, y, rows, 256, heads * value, packed=False)
+        got = d.get(y, (rows, 256))
+        mid = unpack(d.get(query, (heads * 36 * pitch * 8,)).view(np.float16), heads, rows)
+    wide = (x.astype(np.float64) @ wq.T).reshape(rows, heads, qk)
+    tail, c, s = wide[..., -64:].reshape(rows, heads, 32, 2), cos[pos0:, None], sin[pos0:, None]
+    turned = np.stack((tail[..., 0] * c - tail[..., 1] * s, tail[..., 1] * c + tail[..., 0] * s), -1).reshape(rows, heads, 64)
+    latent = np.einsum("hnk,rhk->rhn", wk.reshape(heads, 512, -1), wide[..., :-64])
+    want = np.concatenate((latent, turned), -1)
+    assert np.linalg.norm(mid - want) < 2e-3 * np.linalg.norm(want)
+    values = np.einsum("hnk,rhk->rhn", wv.reshape(heads, value, 512), attention(want, keys, sinks, pos0, 0, 1 / 16))
+    gated = values.reshape(rows, -1) / (1 + np.exp(-(x.astype(np.float64) @ wg.T)))
+    want = gated @ wo.T
+    assert np.isfinite(got).all() and np.linalg.norm(got - want) < 3e-3 * np.linalg.norm(want)

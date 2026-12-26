@@ -50,8 +50,8 @@ from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _LINEAR_KEYS, _exper
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
-from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes
-from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_scratch_bytes
+from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes, rope_queries
+from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
 from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
 _ALIGN = 256
@@ -790,6 +790,8 @@ class Hy4DeviceSession:
         side = "sliding" if sliding else "dense"
         cos, sin = buf[f"cos_{side}"], buf[f"sin_{side}"]
         nope = c.qk - c.rope
+        if self._attention_packed(i, count, pos0, first, cos, sin):
+            return
         y, attn_out = buf["y"] + first * c.hidden * 4, buf["attn_out"] + first * c.hidden * 4
         self._dense_group((f"blk.{i}.attn_q_a.weight", f"blk.{i}.attn_kv_a_mqa.weight", f"blk.{i}.attn_gate.weight"),
                           y, (buf["q_a"], buf["kv"], buf["gate"]), count)
@@ -846,6 +848,48 @@ class Hy4DeviceSession:
             return
         launch(buf["vout"], ptr, attn_out, count, k, n, runtime=self.runtime, library=self._library(qtype))
         # The residual kernel applies post_attention_norm once, as the reference does inside the add.
+
+    def _attention_packed(self, i, count, pos0, first, cos, sin):
+        """``_attention`` with FP16 blocks handed from kernel to kernel, where every query shares one history."""
+        c, w, buf, opts = self.cfg, self.w, self._buf, dict(runtime=self.runtime)
+        heads, sliding, scratch = c.heads[i], c.sliding[i], self._bytes.get('head_planes', 0)
+        attend, packs = getattr(w, '_fused_attention', None), row_pitch(count)
+        names = ("attn_q_a", "attn_gate", "attn_q_b", "attn_output", "attn_k_b", "attn_v_b")
+        panels = [(w._head_panels if name.endswith(("k_b", "v_b")) else w._dense_panels).get(
+            w._device[f"blk.{i}.{name}.weight"][0]) for name in names] if attend else [None]
+        window = c.window if sliding else 0
+        if (not all(panels) or count < _FP16_MIN_ROWS or (self._rank, c.kv_rank) != (KEY_DIM, KV_RANK)
+                or (c.indexed[i] and pos0 + count > c.index_top_k) or scratch < packs * (2 * c.hidden + 4)
+                or self._bytes.get('score_scratch', 0) < fused_scratch_bytes(count, heads, min(pos0, window or pos0) + count)):
+            return False
+        q_a, gate, q_b, output, k_b, v_b = panels
+        y, rank, nope = buf["y"] + first * c.hidden * 4, self._rank, c.qk - c.rope
+        packed, scale = buf['head_planes'], buf['head_planes'] + packs * c.hidden * 2
+        self._dense(f"blk.{i}.attn_kv_a_mqa.weight", y, buf["kv"], count)  # Too narrow for panels.
+        dense_stage(y, packed, scale, count, c.hidden, **opts)
+        dense_packed(packed, scale, q_a, buf["q_a"], count, c.q_rank, c.hidden, packed=False, **opts)
+        dense_packed(packed, scale, gate, buf["gate"], count, heads * c.value, c.hidden, **opts)
+        hy4_rms_rows(buf["q_a"], c.q_rank, self._c(i, "attn_q_a_norm.weight"), buf["q_a"], c.q_rank, count, c.q_rank,
+                     c.eps, **opts)
+        hy4_rms_rows(buf["kv"], rank, self._c(i, "attn_kv_a_norm.weight"), buf["kv"], rank, count, c.kv_rank, c.eps,
+                     **opts)
+        dense_stage(buf["q_a"], packed, scale, count, c.q_rank, **opts)
+        dense_packed(packed, scale, q_b, buf["q"], count, heads * c.qk, c.q_rank, **opts)
+        # The latent part fills the first blocks of each query and the rotary part the rest.
+        dense_packed(buf["q"], 0, k_b, buf["query"], count, KV_RANK, nope, heads=heads, steps=c.qk // 16,
+                     out_steps=rank // 16, **opts)
+        rope_queries(buf["q"], buf["query"], cos, sin, count, heads, c.qk, c.rope, pos0, **opts)
+        ring_rows = self._key_rows[i] if sliding else 0
+        hy4_write_keys(buf["kv"], rank, buf["kv"] + KV_RANK * 4, rank, self._keys[i], rank, ring_rows, KV_RANK, c.rope,
+                       pos0, cos, sin, count, **opts)
+        if c.indexed[i]:
+            self._indexer(i, count, pos0, cos, sin, y)
+        attend(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], buf["score_scratch"], count, heads,
+               pos0, window, ring_rows, float(np.float32(1 / np.sqrt(c.qk))), packed=True, **opts)
+        dense_packed(buf["v"], 0, v_b, buf["vout"], count, c.value, KV_RANK, heads=heads, gate=buf["gate"], **opts)
+        dense_packed(buf["vout"], 0, output, buf["attn_out"] + first * c.hidden * 4, count, c.hidden, heads * c.value,
+                     packed=False, **opts)
+        return True
 
     def _fused(self, i, count, pos0, window, ring_rows, scale, active):
         """Attention over a history that all queries share, where the one-pass kernel covers it."""
