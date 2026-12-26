@@ -112,8 +112,8 @@ class FlashNextPrompt:
                  HostValue("ngrams", lambda: dict(self.runner.ple_hash_states), self._put_ngrams)]
         if self.draft is not None:
             parts += [CopiedRows(self.runtime, _rows(self.draft.attention, self.draft.index), self.prefill_rows,
-                                 "draft rows", extra=True),
-                      HostValue("draft hidden", self._hidden, self._put_hidden, extra=True)]
+                                 "draft rows", late=True),
+                      HostValue("draft hidden", self._hidden, self._put_hidden, late=True)]
         return parts
 
     def _put_ngrams(self, value: Any) -> None:
@@ -123,8 +123,10 @@ class FlashNextPrompt:
         hidden = self.row.previous_hidden
         return None if hidden is None else np.array(hidden, dtype=np.float32)
 
-    def _put_hidden(self, value: np.ndarray) -> None:
-        self.row.previous_hidden = value.copy()
+    def _put_hidden(self, value: np.ndarray | None) -> None:
+        """The target's hidden row of the last token that was read. Nobody has that if it was read without drafts."""
+
+        self.row.previous_hidden = np.zeros(self.draft.config.residual_width, np.float32) if value is None else value.copy()
 
     def resume(self, tokens: Sequence[int], tags: Any) -> None:
         at = len(tokens)

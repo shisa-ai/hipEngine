@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 
 from hipengine.core.hip import HipError
-from hipengine.kvcache.prompt_parts import CopiedArrays, KVRows, SessionState, StatePart, Stops, block_bytes
+from hipengine.kvcache.prompt_parts import (
+    CopiedArrays, CopiedRows, HostValue, KVRows, SessionState, StatePart, Stops, StoredState, block_bytes,
+)
 from hipengine.kvcache.prompt_reuse import PromptReuse
 from tests.support.failures import FAULTS, fault, shortage
 
@@ -568,36 +570,15 @@ class Summary(StatePart):
         self.model.sums = {end: kept[-1]}
 
 
-class Drafts(StatePart):
-    """A drafter's part. Only requests that draft need it."""
-
-    kind, extra = "drafts", True
-
-    def __init__(self, model):
-        self.model = model
-
-    def reaches(self, start, end, cursor):
-        return True
-
-    def fits(self, stored):
-        return not self.model.drafting or stored.kept[self.kind]
-
-    def save(self, state, start, end, cursor):
-        return state.own((self.model.drafting,), lambda _: None)[0] or ()
-
-    def restore(self, kept, done, end):
-        pass
-
-
 class Hybrid(Paged):
     """Paged attention and a recurrence, as Qwen has them."""
 
-    def __init__(self, runtime, pool, slot=0, drafting=False):
+    def __init__(self, runtime, pool, slot=0):
         super().__init__(runtime, pool, slot)
-        self.sums, self.inside, self.copies, self.gone, self.drafting = {0: 0.0}, None, [], [], drafting
+        self.sums, self.inside, self.copies, self.gone = {0: 0.0}, None, [], []
 
     def other_state(self):
-        return Summary(self), Drafts(self)
+        return (Summary(self),)
 
     def resume(self, tokens, tags):
         super().resume(tokens, tags)
@@ -784,23 +765,6 @@ def test_what_a_session_generates_never_costs_its_own_prompt(setup):
     assert [entry.tokens for entry in reuse._store] == [20, 28]
 
 
-def test_a_drafting_request_uses_the_longest_beginning_that_has_its_part(setup):
-    memory, reuse = setup
-    pool = Pool(60)
-    read_all(reuse, Hybrid(memory, pool, drafting=True), A[:9])
-    read_all(reuse, Hybrid(memory, pool), A)
-    run = reuse.begin(Hybrid(memory, pool, drafting=True), A)
-    assert run.start == 8
-    run.close()
-    # It stores the long one again, now with its part. Then both kinds can use it.
-    read_all(reuse, Hybrid(memory, pool, drafting=True), A)
-    for drafting in (True, False):
-        run = reuse.begin(Hybrid(memory, pool, drafting=drafting), A)
-        assert run.start == 20
-        run.close()
-    assert [entry.tokens for entry in reuse._store] == [8, 20]
-
-
 def test_an_account_outside_the_store_limits_it(setup):
     memory, reuse = setup
     pool, seen = Pool(60), []
@@ -884,7 +848,7 @@ def test_windows_inside_one_large_read_are_copied_on_the_way(setup):
 class Behind(StatePart):
     """A drafter that may have read less than the model. ``read`` is where it has a copy of its state."""
 
-    kind, extra, late, nbytes = "behind", True, True, 24
+    kind, late, nbytes = "behind", True, 24
 
     def __init__(self, runtime, read, room=True):
         self.runtime, self.read, self.room, self.resumed = runtime, set(read), room, None
@@ -1014,3 +978,32 @@ def test_a_late_part_can_have_the_session_read_again_only_if_that_can_go_back(la
     model.behind.replays = lambda kept, known, end: end - STEP
     ask(longer, model)
     assert ask(longer, make())[0] == (len(longer) - 1) // STEP * STEP and len(setup[1]) > entries
+
+
+def test_strategies_leave_nothing_of_another_prompt_in_a_gap(setup):
+    """What a late part does not have is zero, wherever its copy ends."""
+
+    memory, _reuse = setup
+    rows = np.full((12, 3), 9, np.uint8)
+    state, value = np.full(5, 9, np.uint8), []
+    parts = (CopiedRows(memory, [KVRows(rows.ctypes.data, 3, 12)], 4, "drafter", late=True),
+             CopiedArrays(memory, "last", lambda end: [(state.ctypes.data, 5)], late=True),
+             HostValue("seen", lambda: 7, value.append, late=True))
+    kept = []
+    for end in (4, 8):
+        stored = StoredState()
+        assert stored.add(parts, end - 4, end, end)
+        kept.append(stored)
+    for links, known, end, zero in ((kept, 8, 8, ()), (kept, 8, 11, (8, 9, 10)), (kept[1:], 8, 8, (0, 1, 2, 3)),
+                                    ([], 0, 11, range(11)), ([], 0, 0, ())):
+        rows[:], state[:] = 5, 5
+        value.clear()
+        for part in parts:
+            part.resume([link.kept[part.kind] for link in links], known, end)
+        assert [n for n in range(end) if not rows[n].any()] == list(zero)
+        assert all((rows[n] == 9).all() for n in range(end) if n not in zero) and (rows[end:] == 5).all()
+        assert (state == (5 if not end else 9 if known == end else 0)).all()
+        assert value == ([] if not end else [7 if known == end else None])
+    for stored in kept:
+        stored.release()
+    assert not memory.live

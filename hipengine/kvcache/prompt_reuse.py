@@ -481,7 +481,7 @@ class PromptReuse:
         session = state.session
         with self._lock:
             self._size(state)
-        for part in state.parts:
+        for part in (*state.parts, *state.late):
             part.ask(self.give_way)
         names = {} if state.stops is not None else prefix_keys(
             ids, range(state.step, len(ids) + 1, state.step), tags, state.scope)
@@ -700,11 +700,6 @@ class PromptReuse:
             if self.mode == "off":
                 return None
             old = self._store.get(names[end])
-            if old is not None and not state.links(old.state):  # An ordinary request stored it, and this one drafts.
-                if old.children:
-                    return None
-                self._store.remove(old)
-                old = None
             start, window = end - state.step, state.window
             if old is not None:
                 self._add_late(state, old, start, cursor)
@@ -764,7 +759,7 @@ class PromptReuse:
                 self._store.get(prompt.key)
 
     def _complete(self, state: SessionState, entry: StoredPrefix, cursor: int) -> bool:
-        """Add what an entry lacks: it gave that up, or a request without a drafter stored it."""
+        """Add what an entry gave up, or never had because its prompt ended elsewhere."""
 
         with self._store.hold(entry):  # What makes room for one link must not be the entry that needs it.
             for link in entry.chain():

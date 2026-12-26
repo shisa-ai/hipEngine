@@ -75,10 +75,8 @@ class DrafterRows(CopiedRows):
     because the target also answers requests without drafts.
     """
 
-    late = True
-
     def __init__(self, provider: Any, drafter: Any, session: Any):
-        super().__init__(drafter.runtime, drafter.kv_rows(), session.prefill_chunk, "drafter", extra=True)
+        super().__init__(drafter.runtime, drafter.kv_rows(), session.prefill_chunk, "drafter", late=True)
         self.provider, self.drafter, self.session = provider, drafter, session
         self.window = int(drafter.config.sliding_window)  # 0 if it reads everything.
         self.prompt: np.ndarray | None = None  # Of the drafting request that begins now.

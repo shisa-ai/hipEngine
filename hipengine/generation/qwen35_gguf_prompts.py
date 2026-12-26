@@ -100,7 +100,7 @@ class DrafterPrompt:
 class DrafterState(StatePart):
     """The drafter's copy, on the host. A target never waits for it or reads a prompt again for it."""
 
-    kind, extra, late = "drafter", True, True
+    kind, late = "drafter", True
 
     def __init__(self, drafter: DrafterPrompt):
         self.drafter = drafter

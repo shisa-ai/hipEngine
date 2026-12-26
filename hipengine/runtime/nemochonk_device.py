@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
@@ -1838,61 +1838,35 @@ class _NemochonkPagedKVStore:
         return page
 
     def _copy_page(self, old_page: int, new_page: int) -> None:
-        ps = self.page_size
-        old_tok = old_page * ps
-        new_tok = new_page * ps
+        for array, size in self._arrays():
+            page = size * self.page_size
+            _memcpy_async_or_sync(
+                self.runtime, array + new_page * page, array + old_page * page, page, HipMemcpyKind.DEVICE_TO_DEVICE)
+
+    def _arrays(self) -> Iterator[tuple[int, int]]:
+        """The address of each array, and the bytes of one token in it."""
+
         for layer in self.layers.values():
-            kv_itemsize = 1 if layer.fp8_kv else 2
-            kv_bytes = ps * layer.kv_width * kv_itemsize
-            _memcpy_async_or_sync(
-                self.runtime,
-                layer.k_cache + new_tok * layer.kv_width * kv_itemsize,
-                layer.k_cache + old_tok * layer.kv_width * kv_itemsize,
-                kv_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
-            _memcpy_async_or_sync(
-                self.runtime,
-                layer.v_cache + new_tok * layer.kv_width * kv_itemsize,
-                layer.v_cache + old_tok * layer.kv_width * kv_itemsize,
-                kv_bytes,
-                HipMemcpyKind.DEVICE_TO_DEVICE,
-            )
+            kv_bytes, blocks = layer.kv_width * (1 if layer.fp8_kv else 2), _fp8_kv_block_count(layer.kv_width)
+            yield from ((layer.k_cache, kv_bytes), (layer.v_cache, kv_bytes))
             if layer.fp8_kv:
-                blocks = _fp8_kv_block_count(layer.kv_width)
-                scale_bytes = ps * blocks * 4
-                _memcpy_async_or_sync(
-                    self.runtime,
-                    layer.k_scales + new_tok * blocks * 4,
-                    layer.k_scales + old_tok * blocks * 4,
-                    scale_bytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
-                _memcpy_async_or_sync(
-                    self.runtime,
-                    layer.v_scales + new_tok * blocks * 4,
-                    layer.v_scales + old_tok * blocks * 4,
-                    scale_bytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
+                yield from ((layer.k_scales, blocks * 4), (layer.v_scales, blocks * 4))
             if layer.has_indexer:
-                idx_itemsize = 1 if layer.fp8_indexer else 2
-                idx_bytes = ps * layer.indexer_width * idx_itemsize
-                _memcpy_async_or_sync(
-                    self.runtime,
-                    layer.idx_cache + new_tok * layer.indexer_width * idx_itemsize,
-                    layer.idx_cache + old_tok * layer.indexer_width * idx_itemsize,
-                    idx_bytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
-                )
+                yield layer.idx_cache, layer.indexer_width * (1 if layer.fp8_indexer else 2)
                 if layer.fp8_indexer:
-                    _memcpy_async_or_sync(
-                        self.runtime,
-                        layer.idx_scales + new_tok * 4,
-                        layer.idx_scales + old_tok * 4,
-                        ps * 4,
-                        HipMemcpyKind.DEVICE_TO_DEVICE,
-                    )
+                    yield layer.idx_scales, 4
+
+    def blank(self, slot: int, start: int, end: int) -> None:
+        """Give the slot rows of zeros from ``start`` to ``end``."""
+
+        self.prepare_write(slot, start, end - start)
+        while start < end:
+            page, row = divmod(start, self.page_size)
+            count = min(end - start, self.page_size - row)
+            row += self._block_tables[slot][page] * self.page_size
+            for array, size in self._arrays():
+                self.runtime.memset(array + row * size, 0, count * size)
+            start += count
 
     def ensure_pages(self, slot: int, upto_position: int) -> None:
         slot = int(slot)
@@ -6774,8 +6748,8 @@ class NemochonkSlot:
             # and of the target's rows it still needs only the last.
             row = self.device.spec.hidden_size * 2
             parts += [
-                SharedPages(self.draft.kv_store, self.slot, behind=1, extra=True),
-                CopiedArrays(self.runtime, "hidden", lambda end: [(self.hidden_ptr + (end - 1) * row, row)], extra=True),
+                SharedPages(self.draft.kv_store, self.slot, behind=1, late=True),
+                CopiedArrays(self.runtime, "hidden", lambda end: [(self.hidden_ptr + (end - 1) * row, row)], late=True),
             ]
         return parts
 

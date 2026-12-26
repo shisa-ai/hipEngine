@@ -204,9 +204,8 @@ class StatePart:
     kind: Any  # What it is, its layout and whose memory it is in. Only a stored part of equal kind can go back.
     nbytes = 0  # Device memory that each stored one takes for itself.
     follows = False  # A stored one holds what the prompt before it lacks, and is of no use without that.
-    extra = False  # Ordinary requests to the same model run without it, as they do without a drafter's state.
     costly = False  # A copy waits for the device. It is worth that once for each prompt.
-    late = False  # It may know less of the prompt than the rest does, as a drafter may. Nobody waits for it.
+    late = False  # It may know less of the prompt than the rest does, as a drafter may, or be missing. Nobody waits for it.
 
     def fits(self, stored: StoredState) -> bool:
         """Whether ``stored`` has what this session needs."""
@@ -283,8 +282,8 @@ class CopiedRows(StatePart):
 
     follows = True
 
-    def __init__(self, runtime: Any, layout: Sequence[KVRows], step: int, name: str = "rows", *, extra: bool = False):
-        self.runtime, self.layout, self.step, self.extra = runtime, layout, step, extra
+    def __init__(self, runtime: Any, layout: Sequence[KVRows], step: int, name: str = "rows", *, late: bool = False):
+        self.runtime, self.layout, self.step, self.late = runtime, layout, step, late
         self.kind = (name, step, tuple((a.row_bytes, a.tokens) for a in layout))
         self.nbytes = block_bytes(layout, step)
 
@@ -332,6 +331,14 @@ class CopiedRows(StatePart):
             if last > done:
                 for held, saved, size in self._copies(block.ptr, first, last, end):
                     self.runtime.memcpy(held, saved, size, block.to_device)
+
+    def resume(self, kept: Sequence[tuple[Block, int, int]], known: int, end: int) -> None:
+        """Rows that are not stored are zero, and not what another prompt left there."""
+
+        for start, stop in ((0, kept[0][1]), (known, end)) if kept else ((0, end),):
+            for held, _, size in self._copies(0, start, stop, end):
+                self.runtime.memset(held, 0, size)
+        self.restore(kept, 0, end)
 
 
 class WindowRows(CopiedRows):
@@ -402,11 +409,12 @@ class SharedPages(StatePart):
     them into a slot (``restore_prefix``), knows which a running request holds (``in_use``)
     and calls ``reclaim`` when it has no free page. A writer that needs a copy of a page
     names that page: it needs none once nobody shares it.
-    ``behind`` is how many tokens fewer the slot holds than the session has read.
+    ``behind`` is how many tokens fewer the slot holds than the session has read. If the slot may
+    be ``late``, the pool can also give it empty rows (``blank``).
     """
 
-    def __init__(self, pool: Any, slot: int, *, behind: int = 0, extra: bool = False):
-        self.pool, self.slot, self.behind, self.extra = pool, slot, behind, extra
+    def __init__(self, pool: Any, slot: int, *, behind: int = 0, late: bool = False):
+        self.pool, self.slot, self.behind, self.late = pool, slot, behind, late
         self.kind = ("pages", id(pool))  # Not those of a pool built again. Stored pages keep theirs, and its id, alive.
 
     def rewinds(self, held: int) -> bool:
@@ -436,8 +444,13 @@ class SharedPages(StatePart):
         return state.own(self.pool.retain_prefix(self.slot, end - self.behind), self.pool.release_pages)
 
     def restore(self, kept: Sequence[Sequence[int]], done: int, end: int) -> None:
-        if not self.pool.restore_prefix(self.slot, kept[-1]):
+        if not self.pool.restore_prefix(self.slot, kept[-1] if kept else ()):
             raise RuntimeError("the stored K/V pages do not fit this slot")
+
+    def resume(self, kept: Sequence[Sequence[int]], known: int, end: int) -> None:
+        if end:
+            self.restore(kept, 0, end)
+            self.pool.blank(self.slot, max(0, known - self.behind), end - self.behind)
 
 
 class CopiedArrays(StatePart):
@@ -445,8 +458,8 @@ class CopiedArrays(StatePart):
 
     A size may depend on ``end``, as that of a window over the latest rows does."""
 
-    def __init__(self, runtime: Any, name: str, arrays: Callable[[int], Sequence[tuple[int, int]]], *, extra: bool = False):
-        self.runtime, self.arrays, self.extra = runtime, arrays, extra
+    def __init__(self, runtime: Any, name: str, arrays: Callable[[int], Sequence[tuple[int, int]]], *, late: bool = False):
+        self.runtime, self.arrays, self.late = runtime, arrays, late
         self.kind = (name, tuple(size for _ptr, size in arrays(1)))
 
     def size(self, start: int, end: int) -> int:
@@ -472,19 +485,31 @@ class CopiedArrays(StatePart):
     def restore(self, kept: Sequence[Block], done: int, end: int) -> None:
         self._copy(end, kept[-1], back=True)
 
+    def resume(self, kept: Sequence[Block], known: int, end: int) -> None:
+        """They describe one position. At any other one they are zero."""
+
+        if known == end:
+            return self.restore(kept, 0, end) if kept else None
+        for ptr, size in self.arrays(end):
+            self.runtime.memset(ptr, 0, size)
+
 
 class HostValue(StatePart):
     """A value on the host that describes one position. ``get()`` returns a copy of it, or None if there is none now.
-    ``put`` takes one back."""
+    ``put`` takes one back, or None if it is ``late`` and there is none for this position."""
 
-    def __init__(self, name: str, get: Callable[[], Any], put: Callable[[Any], None], *, extra: bool = False):
-        self.kind, self.get, self.put, self.extra = (name,), get, put, extra
+    def __init__(self, name: str, get: Callable[[], Any], put: Callable[[Any], None], *, late: bool = False):
+        self.kind, self.get, self.put, self.late = (name,), get, put, late
 
     def save(self, state: StoredState, start: int, end: int, cursor: int) -> Any | None:
         return self.get()
 
     def restore(self, kept: Sequence[Any], done: int, end: int) -> None:
         self.put(kept[-1])
+
+    def resume(self, kept: Sequence[Any], known: int, end: int) -> None:
+        if end:
+            self.put(kept[-1] if known == end else None)
 
 
 class Stops:
@@ -526,7 +551,7 @@ class SessionState:
             self.late = tuple(part for part in parts if part.late)
         self.follows = any(part.follows for part in self.parts)
         self.costly = any(part.costly for part in self.parts)
-        self.scope = repr((self.step, [part.kind for part in self._all() if not part.extra])).encode()
+        self.scope = repr((self.step, [part.kind for part in self._all()])).encode()
 
     def _all(self) -> tuple[StatePart, ...]:
         return self.parts if self.window is None else (*self.parts, self.window)
@@ -566,11 +591,6 @@ class SessionState:
 
     def fits(self, stored: StoredState) -> bool:
         return all(part.fits(stored) for part in self._all())
-
-    def links(self, stored: StoredState) -> bool:
-        """Whether a later stored prompt can continue ``stored``, even if no session can resume there."""
-
-        return all(part.fits(stored) for part in self.parts)
 
     def resumes(self, at: int, prompt_tokens: int, whole: bool) -> bool:
         return self.stops is None or self.stops.resumes(at, prompt_tokens, whole)

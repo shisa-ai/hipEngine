@@ -246,6 +246,8 @@ class _ArenaRunner:
 class _DraftRunner:
     """Minimal MTP draft state owner with one attention/index plane pair."""
 
+    config = SimpleNamespace(residual_width=3)
+
     def __init__(self, arena, positions=2048):
         self.arena = arena
         self.attention = _Attention(arena, positions)
@@ -382,7 +384,8 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     second = [*first, *_tokens(300, seed=7)]
     _read(reuse, runner, first)
     plain = reuse.nbytes
-    # It cannot use the ordinary prompt, but what is stored of that stays and gets the draft's rows.
+    # A drafting request reads the end of its prompt itself, and the grid has no earlier place to go on here.
+    # What is stored of the ordinary prompt stays and gets the draft's rows.
     assert _read(reuse, runner, first, draft=draft).start == 0
     rows = 700 * (2 * ROW + INDEX) + 700 // RATIO * INDEX
     assert reuse.nbytes == plain + rows and len(reuse) == 2
@@ -391,6 +394,23 @@ def test_a_drafting_request_adds_what_an_ordinary_one_left_out():
     other = _DraftRunner(_HostArena())
     assert runner.dump() == _cold(_HostArena(), second, draft=other) and draft.dump() == other.dump()
     assert _read(reuse, runner, [*second, 5, 6]).start == 1000  # An ordinary request can use it as well.
+    _released(arena, reuse, before)
+
+
+def test_a_drafting_request_goes_on_from_an_ordinary_one_with_zeros_for_its_draft():
+    arena = _HostArena()
+    reuse, runner, draft = _reuse(arena), _ArenaRunner(arena), _DraftRunner(arena)
+    before = set(arena.live)
+    first = _tokens(700, seed=16)
+    second = [*first, *_tokens(300, seed=17)]
+    draft.write_tokens(_tokens(1200, seed=18))  # What another prompt left there.
+    _read(reuse, runner, first)
+    row = SimpleNamespace(draft=draft, previous_hidden=None)
+    with reuse.prompt(FlashNextPrompt(runner, 1000, row), second) as run:
+        assert run.start == draft.position == 700 and row.previous_hidden.tolist() == [0] * 3
+        assert not any(draft.dump())
+    assert _read(reuse, runner, second, draft=draft).start == 700
+    assert runner.dump() == _cold(_HostArena(), second)
     _released(arena, reuse, before)
 
 

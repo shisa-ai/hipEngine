@@ -135,7 +135,7 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 | How much to keep? | `stored_prefix_budget` or one full context. DMS has 4 GiB on the host, and Laguna one conversation | Done; the drafters in P5 |
 | What happens when memory runs out? | The coordinator drops one stored state, then two, then four, until what is loaded fits, and first those that free what is short. Qwen's page pool asks it for pages | Done |
 | The same prompt again | The coordinator stores the answer if a family gives it one, as Qwen 4 and DMS do. The others compute the last tokens again | Done |
-| Store on the host | The store moves what a family allows, and DMS has all of its state there from the start. The MTP checkpoints have their own way | P4 |
+| Store on the host | The store moves what a family allows. DMS has all of its state there from the start, and so has Qwen's drafter | Done |
 | A failed save or restore | [One rule](#what-a-failure-may-cost) for device faults. After other errors the coordinator starts cold, and Qwen GGUF's MTP goes on without drafts | Done |
 | What a request reports | `prefix_cache` in all, so the server shows `cached_tokens` for all | Done |
 
@@ -468,6 +468,8 @@ What to do about the gap is the drafter's own decision:
 | Family | The gap | Why |
 | --- | --- | --- |
 | Qwen GGUF on shared pages | The drafter's K/V has zeros there. It reads the rest of the prompt with the target | The target's hidden rows are gone. To have them, the target would have to read again |
+| NemoChonk | The draft head's K/V and the one hidden row it reads next are zero | As for Qwen: the rows of the target are gone |
+| Qwen 4 | The same, in arrays of its own | The same |
 | DMS | The drafter reads the target's hidden rows for the gap | They are stored with the prompt |
 | Muse Glimmer with DFlash | The target reads the drafter's last window again | The drafter reads nothing but that window, and the target's session can go back |
 
@@ -497,9 +499,36 @@ On Qwen3.6-35B-A3B Q4_K_M the server does not draft unless a request asks for it
 
 With DMS on the 27B, 17 of 17 texts and all reused tokens are the same as before. A drafter without a copy replays 5,162 tokens in 0.75 s, and with one it starts at once. The first version of this change never made that copy, because DMS settles its stops after the drafter's stream is open. No text showed it, only the time of a repeated prompt.
 
-One price stays on shared pages: a prompt that was stored without a drafter keeps its gap. The turns that follow store the drafter's later rows, and not those. Before, the first drafting request read the whole prompt again and filled it.
+**The gap stays.** On shared pages, a prompt that was stored without a drafter keeps its gap: the turns that follow store the drafter's later rows, and not those. Before, the first drafting request read the whole prompt again and filled it. The review of this step asked what that costs over a longer conversation. Three conversations on Qwen3.8-27B Q4_K_M (`zbook`, gfx1151) through the server, with six turns of 96 tokens each. The first turn runs without drafts and the others with them. The prompts grow from about 1,300 to 2,900 tokens:
 
-NemoChonk, Qwen 4 and DFlash2 also have a drafter part. Theirs is still strict: a drafting request uses the longest beginning that has it.
+| Sum of three conversations | `4445d9d37`, which reads again | `39e55fb78`, with the gap |
+| --- | --- | --- |
+| Texts | | Same, 18 of 18 |
+| Turn 1, without drafts | 50.9 s | 51.8 s |
+| Turn 2, the first with drafts | 46.3 s | 31.2 s |
+| Turns 3 to 6 | 110.1 s | 112.6 s |
+| All turns | 207.3 s | 195.6 s |
+| Accepted drafts, turns 2 to 6 | 952 of 1,398 (68%) | 947 of 1,415 (67%) |
+
+The gap saves 5 s for each conversation at the switch. Later turns were 0.2 s slower on average, which is no more than the first turn differs between the two runs, where the code does the same. Even if all of it is real, it takes about 25 more turns to lose what the switch saved. So nothing rebuilds the missing rows. Each version ran once.
+
+The same on NemoChonk Nano and Qwen4-35B-A3B, against `39e55fb78`, where a drafting request read such a prompt again:
+
+| | Nano, before | Nano, now | Qwen 4, before | Qwen 4, now |
+| --- | --- | --- | --- | --- |
+| Five requests behind a prompt that was stored without drafts | 24.3 s | 15.6 s | 20.4 s | 15.9 s |
+| The same with the drafter's copy | 14.2 s | 14.2 s | 12.1 s | 12.1 s |
+| Three conversations, turn 2 | 16.5 s | 12.9 s | 12.2 s | 9.8 s |
+| Turns 3 to 6 | 41.5 s | 41.2 s | 33.3 s | 34.8 s |
+| All turns | 72.3 s | 68.5 s | 57.9 s | 56.9 s |
+| Accepted drafts, turns 2 to 6 | 68% | 69% | 87% | 84% |
+| Texts | | Same, 18 of 18 | | Same, 8 of 18 |
+
+On Qwen 4 two of the three conversations part at turn 2, and from there on their prompts differ. The old code read that turn from its start and the new code goes on from what is stored. The stored state is right: for 11 prompts of 950 to 6,900 tokens, the target's K/V, index and recurrent state after the resume have the same bits for an ordinary request, a drafting one with the gap and one with the copy, and so has the first token. Only four rows of the last layer's pooled index keys differed, which nobody reads before they are computed again. The texts differ because Qwen 4's production kernels [depend on the steps](#a-cached-prompt-can-round-differently).
+
+The strategies in `prompt_parts.py` know what to do about a gap by themselves: rows that are not stored are zero, and so is what describes one position if it is that of another one. So NemoChonk's and Qwen 4's drafter parts say `late=True`, and no more. Before, their drafter's part was `extra`: a drafting request used the longest beginning that had it, and replaced a prompt that an ordinary request had stored. Both rules are gone from the coordinator.
+
+DFlash2 is the exception, for a reason in its design. It has a session, a target cache and a coordinator of its own, which only drafting requests use. So every stored state has a drafter's part, and there is no gap.
 
 ### The life of a stored state
 
@@ -555,6 +584,17 @@ The limit for the loss is +0.005. So the restore is correct, and the checkpoint 
 | The same with 120 other prompts of 600 to 7,000 tokens | 120 | -0.00004, 95% interval -0.0044 to +0.0046 |
 
 The 120 prompts were fixed before the run and evaluated once, at the end. Their interval stays below the limit of +0.005, but only just. Both runs together, weighted by prompts, give about +0.001 (-0.003 to +0.005, estimated from the two intervals). The intervals treat prompts as independent, although they come from eight documents. The difference is between two production schedules, not from production to strict. So there is no sign of a wrong restore, and none that the steps after one are worse. Qwen 4 can move to the coordinator with its present steps.
+
+**How far Qwen 4's production kernels are from strict is a question of its own.** Twelve prompts of 1,300 to 3,600 tokens, each read whole and in two parts, and then the same eight tokens, on `zbook` (gfx1151), without a cache and without drafts:
+
+| Comparison | Mean KL divergence, 9 positions | Largest, first token |
+| --- | --- | --- |
+| Strict, whole against two parts | 0 | 0 |
+| Production, whole against two parts | 0.043 | 0.26 |
+| Production against strict, whole | 0.062 | 1.84 |
+| Production against strict, two parts | 0.070 | 2.94 |
+
+So the model does not depend on the steps, and the production kernels do. NemoChonk's are at 0.002. Both ways of reading are about equally far from strict, so the cache does not make it worse. This was so before this campaign. The divergence from strict is a diagnostic and no gate; the loss on known text against strict is, and was not measured here.
 
 Repeated hashing and scans are in [K](HOST-SCALING.md#from-the-shared-prefix-store).
 
