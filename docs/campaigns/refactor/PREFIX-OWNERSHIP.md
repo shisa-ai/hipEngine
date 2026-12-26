@@ -127,7 +127,7 @@ Two more indexes, `BackendRadixCache` and `RadixCache`, had no generator that us
 | Decision | Today | Goes to |
 | --- | --- | --- |
 | Is the cache on? | The coordinator knows for the families that moved, and Laguna reads the mode too | Done |
-| Does this model reuse prompts at all? | Nobody says. For a family without reuse, the server's start message and capability report still show `radix` | P6, and the report earlier |
+| Does this model reuse prompts at all? | Whether it takes the engine's setting. If not, the server's start message says that the cache is not available for this model, and the capability report says `unsupported` | Done |
 | What names a prefix? | Token ids and image tags in the coordinator | Done |
 | Who may reuse? | Content decides, now in Laguna too. It needed a `resident_session_key`. That key is no condition for reuse any more, and `append_none` still keeps a session from being used again | Done |
 | Where to save? | The coordinator: the last steps before the end, a few stops, or where two prompts parted. A family states which positions are possible and what one costs | Done |

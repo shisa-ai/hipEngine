@@ -797,6 +797,12 @@ class LLM:
         return "song" in self.generation_surfaces
 
     @property
+    def reuses_prompts(self) -> bool | None:
+        """Whether the loaded model can go on from a stored prompt. None before it is loaded."""
+
+        return getattr(self._text_generator, "reuses_prompts", None)
+
+    @property
     def supports_vision(self) -> bool:
         generator = self._text_generator
         return bool(generator is not None and getattr(generator, "supports_vision", False))

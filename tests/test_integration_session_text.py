@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hipengine import LLM, SamplingParams
-from hipengine.generation import register_text_generator
+from hipengine.generation import GenerationOutput, register_text_generator
 from hipengine.generation.session_text import SessionTextGenerator, TextSession
 from hipengine.server import create_app
 from hipengine.server.config import ServerConfig
@@ -187,6 +187,29 @@ def test_the_server_reports_what_was_reused(made, stream):
             (text, reused) for (text, _), reused in zip(cold, [0, 48, 48, 56, 0], strict=True)]
         with ThreadPoolExecutor(4) as pool:  # They take turns.
             assert [text for text, _ in pool.map(lambda p: ask(client, p, stream=stream), PROMPTS)] == [text for text, _ in cold]
+
+
+def test_a_model_that_reuses_nothing_does_not_claim_to(made, caplog):
+    """One that has a loop of its own, without the engine's setting."""
+
+    class Older:
+        def generate_detailed(self, request):
+            return [GenerationOutput("text", generated_token_ids=(1,), prompt_tokens=9) for _ in request.prompts]
+
+    def shown(client):
+        text = next(r.getMessage() for r in caplog.records if "Prefix cache" in r.getMessage())
+        caplog.clear()
+        return client.get("/v1/hipengine/capabilities").json()["cache"]["prefix_cache"], text.split("Prefix cache ")[1].split("\n")[0]
+
+    caplog.set_level("INFO")
+    with server() as client:
+        assert shown(client) == ("radix", "radix")
+    with server(prefix_cache="off") as client:
+        assert shown(client) == ("off", "off")
+    register_text_generator(model="new", backend="fake_backend", quant="fake_quant", factory=lambda **_: Older(), replace=True)
+    with server() as client:
+        assert shown(client) == ("unsupported", "not available for this model")
+        assert "cached_tokens" not in client.post("/v1/completions", json={"model": "new", "prompt": A}).text
 
 
 def test_the_rest_of_a_request_works_too(made):

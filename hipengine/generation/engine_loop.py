@@ -1057,6 +1057,13 @@ class SubmitPollTextGenerator:
         return getattr(self._inner, name)
 
     @property
+    def reuses_prompts(self) -> bool:
+        """Whether the model takes the ``prefix_cache`` setting. One that does not reads every prompt from its beginning."""
+
+        owner = self._runner if self._has_resident_runner else self._inner
+        return callable(getattr(owner, "configure_engine_loop", None))
+
+    @property
     def server_mtp_batch_max_active_requests(self) -> int | None:
         """Expose the resident runner's explicit-MTP batch-route width bound."""
 
