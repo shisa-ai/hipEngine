@@ -130,7 +130,7 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
     x = rng.standard_normal((heads, k // 16, inputs_apart, 16), np.float32).astype(np.float16)
     gate = rng.standard_normal((heads, n // 16, pitch, 16), np.float32).astype(np.float16)
     with closing(Device()) as d:
-        panels, inputs, gates = d.put(blocks), d.put(x), d.put(gate)
+        panels, inputs, gates, spare = d.put(blocks), d.put(x), d.put(gate), d.alloc(heads * n * k * 2)
         if weights == FLOATS:
             panels = d.put((blocks["d"].astype(np.float32)[..., None] * blocks["q"]).reshape(heads * n, k))
         elif weights == PANELS:
@@ -141,9 +141,9 @@ def test_a_row_gets_the_same_bits_in_any_batch(packed, weights):
             size = pitch * heads * n * (2 if packed else 4)
             out = d.alloc(size)
             d.runtime.memset(out, 0xFF, size)
-            d.runtime.check(_kernel("_gemm", 5, 10)(
-                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, count, inputs_apart, pitch, heads, n,
-                k, k // 16, n // 16, int(packed), weights, 0))
+            d.runtime.check(_kernel("_gemm", 6, 10)(
+                inputs + first * 32, 0, gates + first * 32 if packed else 0, panels, out, spare, count, inputs_apart,
+                pitch, heads, n, k, k // 16, n // 16, int(packed), weights, 0))
             if packed:
                 return d.get(out, (size // 4,)).view(np.uint16).reshape(heads, n // 16, pitch, 16)[:, :, :count]
             return d.get(out, (pitch, heads, n)).view(np.uint32)[:count].transpose(1, 2, 0)[..., None]
@@ -227,7 +227,8 @@ def test_dense_with_other_weight_layouts_matches_float64(floats):
     with closing(Device()) as d:
         stage, scale, out = d.alloc(dense_scratch_bytes(row_pitch(rows), 1, k)), d.alloc(rows * 4), d.alloc(rows * n * 4)
         dense_stage(d.put(x), stage, scale, rows, k)
-        dense_packed(stage, scale, d.put(source), out, rows, n, k, packed=False, weights=FLOATS if floats else BLOCKS)
+        dense_packed(stage, scale, d.put(source), out, rows, n, k, packed=False, weights=FLOATS if floats else BLOCKS,
+                     spare=d.alloc(n * k * 2) if floats else 0)
         got = d.get(out, (rows, n))
     want = x.astype(np.float64) @ w.T
     assert np.linalg.norm(got - want) < 1e-3 * np.linalg.norm(want)

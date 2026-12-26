@@ -271,7 +271,7 @@ class Hy4DeviceSession:
             "idx_k": rows * c.index_key, "idx_v": rows * c.index_key, "idx_g": rows * c.index_key,
             "slots": indexed * 2 * c.pool * c.index_key,
             "pools": indexed * (self.capacity // c.pool) * c.index_key,
-            "router": chunk * c.experts, "route_w": all_routes,
+            "router": chunk * c.experts, "router_w": c.experts * hidden // 2, "route_w": all_routes,
             "z": chunk * c.latent, "eg": routes * c.expert_ff, "eu": routes * c.expert_ff,
             "act": max(routes * c.expert_ff, chunk * wide), "down": all_routes * c.expert_ff,
             "sum": chunk * c.expert_ff, "routed": chunk * hidden,
@@ -1271,7 +1271,7 @@ class Hy4DeviceSession:
             if shared_input:
                 packed, scale, pitch, panels = shared_input
                 dense_packed(packed, scale, self._c(i, "ffn_gate_inp.weight"), buf["router"], count, c.experts, hidden,
-                             packed=False, weights=FLOATS, pitch=pitch, runtime=runtime)
+                             packed=False, weights=FLOATS, spare=buf["router_w"], pitch=pitch, runtime=runtime)
             else:
                 for first, rows in self._pieces(count):
                     if rows <= 32:

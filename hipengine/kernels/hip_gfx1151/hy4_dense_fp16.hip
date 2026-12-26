@@ -67,7 +67,7 @@ __device__ __forceinline__ float sigmoid(float v) {
 // Packed output is FP16, times sigmoid(gate) if there is one.
 // `Weights` names what `panels` is: those panels, an FP32 matrix [heads * n][k], or the Q8_0 rows of a GGUF file,
 // where each column has blocks of an FP16 scale and 32 codes.
-enum { kPanels, kFloats, kBlocks };
+enum { kPanels, kFloats, kBlocks, kHalves };  // kHalves: that matrix in FP16, made here for many rows.
 // Ten waves per SIMD (at most 144 vector registers) keep five workgroups on each of the 20 processors. Attention
 // output has 96 long workgroups for 512 rows: with room for only 80, the last 16 run almost alone.
 template <bool Packed, int Weights>
@@ -89,11 +89,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void 
   _Float16 d = 0;
   const auto load = [&](int b, h16& w) {
     w = h16{};
-    if constexpr (Weights == kFloats) {
-      if (!in_col) return;
-      const float* in = reinterpret_cast<const float*>(panels) + ((int64_t)head * n + c0 + at) * k + b * 32 + half * 16;
-#pragma unroll
-      for (int j = 0; j < 16; ++j) w[j] = in[j];
+    if constexpr (Weights == kHalves) {
+      if (in_col) w = reinterpret_cast<const h16*>(panels)[(((int64_t)head * n + c0 + at) * nb + b) * 2 + half];
     } else if (in_col) {
       if constexpr (Weights == kBlocks) {
         const uint8_t* block = panels + (((int64_t)head * n + c0 + at) * nb + b) * 34;
@@ -107,7 +104,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void 
   };
   // Codes become FP16 only here, after the products of the block before: on arrival, every block would wait for memory.
   const auto put = [&](int slot, h16 w) {
-    if constexpr (Weights != kFloats) {
+    if constexpr (Weights != kHalves) {
       const uint4 bytes = {code.x ^ 0x80808080u, code.y ^ 0x80808080u, code.z ^ 0x80808080u, code.w ^ 0x80808080u};
       w = (widen(bytes) - (_Float16)1152) * d;
     }
@@ -189,6 +186,20 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void 
           if (c0 + c + j * 16 < n) line[j * 16] = acc[i][j][l] * d;
       }
     }
+}
+
+// Tiles of a large product read a weight many times over, and FP32 would double that and keep each block waiting for
+// its conversion.
+__global__ void halve(const float* __restrict__ in, _Float16* __restrict__ out, int64_t vectors) {
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += (int64_t)gridDim.x * blockDim.x) {
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = in[i * 16 + j];
+    h16 w;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) w[j] = v[j];
+    reinterpret_cast<h16*>(out)[i] = w;
+  }
 }
 
 // gemm for a few rows, with the same order of operations and so the same bits. Tiles of 128 by 128
@@ -275,8 +286,9 @@ extern "C" int hipengine_hy4_dense_fp16_stage(const float* x, h16* out, float* s
 }
 
 extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, const _Float16* gate,
-                                             const uint8_t* panels, void* out, int rows, int in_pitch, int pitch, int heads,
-                                             int n, int k, int steps, int out_steps, int packed, int weights, hipStream_t stream) {
+                                             const uint8_t* panels, void* out, _Float16* spare, int rows, int in_pitch,
+                                             int pitch, int heads, int n, int k, int steps, int out_steps, int packed,
+                                             int weights, hipStream_t stream) {
   if (!x || !panels || !out || rows < 1 || in_pitch < rows || pitch < rows || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32 ||
       steps < k / 16 || out_steps < n / 16 || (gate && !packed) || weights < kPanels || weights > kBlocks || (weights && packed))
     return hipErrorInvalidValue;
@@ -298,9 +310,13 @@ extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, c
     return hipGetLastError();
   }
   const dim3 grid(min(down, across), max(down, across), heads);
-  if (weights == kFloats)
-    gemm<false, kFloats><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, in_pitch, pitch, heads, n, k, steps, out_steps);
-  else if (weights == kBlocks)
+  if (weights == kFloats) {
+    if (!spare) return hipErrorInvalidValue;
+    const int64_t vectors = (int64_t)heads * n * k / 16;
+    halve<<<(uint32_t)(vectors < 262144 ? (vectors + 255) / 256 : 1024), 256, 0, stream>>>(reinterpret_cast<const float*>(panels), spare, vectors);
+    panels = reinterpret_cast<const uint8_t*>(spare);
+    gemm<false, kHalves><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, in_pitch, pitch, heads, n, k, steps, out_steps);
+  } else if (weights == kBlocks)
     gemm<false, kBlocks><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, in_pitch, pitch, heads, n, k, steps, out_steps);
   else if (packed)
     gemm<true, kPanels><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, in_pitch, pitch, heads, n, k, steps, out_steps);
@@ -317,6 +333,6 @@ extern "C" int hipengine_hy4_dense_fp16(const float* x, const uint8_t* panels, f
   float* scale = reinterpret_cast<float*>(scratch + (int64_t)rows * heads * (k / 16));
   const int status = hipengine_hy4_dense_fp16_stage(x, scratch, scale, rows, rows, heads, k, stream);
   return status ? status
-                : hipengine_hy4_dense_fp16_gemm(scratch, scale, nullptr, panels, out, rows, rows, rows, heads, n, k, k / 16,
-                                                n / 16, 0, 0, stream);
+                : hipengine_hy4_dense_fp16_gemm(scratch, scale, nullptr, panels, out, nullptr, rows, rows, rows, heads, n, k,
+                                                k / 16, n / 16, 0, 0, stream);
 }
