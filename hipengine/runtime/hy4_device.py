@@ -50,6 +50,8 @@ from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _LINEAR_KEYS, _exper
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
+from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes
+from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_scratch_bytes
 from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
 _ALIGN = 256
@@ -60,6 +62,8 @@ _UPLOAD_BYTES = 4 << 20
 # pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
 # 512). Evidence: benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json.
 _GROUPED_MIN_ROWS = 32
+# Rows from which the FP16 products, with tiles of 64 and 128 rows, take over.
+_FP16_MIN_ROWS = 32
 
 _EMBED = {Q.Q8_0: hy4_embed_q8_0, Q.BF16: hy4_embed_bf16}
 
@@ -178,6 +182,9 @@ class Hy4DeviceSession:
                  rows: int = HY4_PREFILL_ROWS, make_room=None):
         """Same argument order as ``Hy4Session``; `rows` is the largest prefill chunk.
 
+        A chunk above ``HY4_PREFILL_ROWS`` holds whole pieces of that size. Attention runs piece by
+        piece and the feed-forward over the whole chunk, with the results of one chunk per piece.
+
         ``make_room`` is called with the bytes this session is about to allocate.
         """
         limit = sparse_limit(cfg)
@@ -197,7 +204,8 @@ class Hy4DeviceSession:
         self.history = ()
         self.failed = False
         self._closed = False
-        self.rows = rows
+        self.rows, self._piece = rows, min(rows, HY4_PREFILL_ROWS)
+        self.captures = None
         self._blas = get_rocblas()
         self._const = device_constants(weights, cfg)
         self._arena = 0
@@ -212,10 +220,11 @@ class Hy4DeviceSession:
     def _allocate(self):
         c, runtime = self.cfg, self.w.runtime
         self.runtime = runtime
-        hidden, hc, rows = c.hidden, c.hc, self.rows
+        # Attention scratch covers one piece, feed-forward scratch the whole chunk.
+        hidden, hc, chunk, rows = c.hidden, c.hc, self.rows, self._piece
         heads = max(c.heads)
         self._rank = c.kv_rank + c.rope
-        routes = rows * c.top_k
+        routes, all_routes = rows * c.top_k, chunk * c.top_k
         wide = max(c.dense_ff, c.expert_ff * c.shared, c.latent)
         indexed = sum(c.indexed)
         self._engram_width = c.engram.columns * c.engram.width
@@ -231,27 +240,27 @@ class Hy4DeviceSession:
         shapes = [(wide_heads, self._score_rows, self.capacity)]
         shapes += [(h, rows, ring) for h, sliding in zip(c.heads, c.sliding, strict=True) if sliding]
         float_bytes = {
-            "x": rows * hc * hidden, "y": rows * hidden, "post": rows * hc,
+            "x": chunk * hc * hidden, "y": chunk * hidden, "post": chunk * hc,
             "q_a": rows * c.q_rank, "kv": rows * self._rank, "gate": rows * heads * c.value,
             "q": rows * heads * c.qk, "q_nope_in": rows * heads * (c.qk - c.rope),
             "q_nope": rows * heads * c.kv_rank, "query": rows * heads * self._rank,
             "scores": max(h * n * seq for h, n, seq in shapes),
-            "v": rows * heads * c.kv_rank, "vout": rows * heads * c.value, "attn_out": rows * hidden,
+            "v": rows * heads * c.kv_rank, "vout": rows * heads * c.value, "attn_out": chunk * hidden,
             "idx_k": rows * c.index_key, "idx_v": rows * c.index_key, "idx_g": rows * c.index_key,
             "slots": indexed * 2 * c.pool * c.index_key,
             "pools": indexed * (self.capacity // c.pool) * c.index_key,
-            "router": rows * c.experts, "route_w": routes,
-            "z": rows * c.latent, "eg": routes * c.expert_ff, "eu": routes * c.expert_ff,
-            "act": max(routes * c.expert_ff, rows * wide), "down": routes * c.expert_ff,
-            "sum": rows * c.expert_ff, "routed": rows * hidden,
-            "mlp_g": rows * wide, "mlp_u": rows * wide, "shared": rows * hidden, "ffn_out": rows * hidden,
-            "eng_rows": rows * self._engram_width, "eng_kv": rows * (hc + 1) * hidden,
+            "router": chunk * c.experts, "route_w": all_routes,
+            "z": chunk * c.latent, "eg": routes * c.expert_ff, "eu": routes * c.expert_ff,
+            "act": max(routes * c.expert_ff, chunk * wide), "down": all_routes * c.expert_ff,
+            "sum": chunk * c.expert_ff, "routed": chunk * hidden,
+            "mlp_g": chunk * wide, "mlp_u": chunk * wide, "shared": chunk * hidden, "ffn_out": chunk * hidden,
+            "eng_rows": chunk * self._engram_width, "eng_kv": rows * (hc + 1) * hidden,
             "logits": c.vocab,
             "cos_dense": self.capacity * (c.rope // 2), "sin_dense": self.capacity * (c.rope // 2),
             "cos_sliding": self.capacity * (c.rope // 2), "sin_sliding": self.capacity * (c.rope // 2),
         }
         other_bytes = {
-            "ids": routes * 8, "pairs": routes * 12, "eng_token": rows * 4, "tokens": rows * 4,
+            "ids": all_routes * 8, "pairs": all_routes * 12, "eng_token": chunk * 4, "tokens": chunk * 4,
         }
         if indexed and self.capacity > c.index_top_k:
             groups = self.capacity // c.pool
@@ -267,6 +276,8 @@ class Hy4DeviceSession:
             if getattr(self.w, '_pack_values', False):
                 # Scores are complete before the value product reuses the panels.
                 scratch = max(scratch, *(value_scratch_bytes(n, h, c.kv_rank, seq) for h, n, seq in shapes))
+            if getattr(self.w, '_fused_attention', None) is not None:
+                scratch = max(scratch, *(fused_scratch_bytes(rows, h, min(seq, c.index_top_k) + rows) for h, n, seq in shapes))
             other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
         self._grouped_experts = {}
@@ -274,7 +285,7 @@ class Hy4DeviceSession:
             # Scratch for the grouped expert path: tiles of 16 compact rows, at
             # most routes // 16 + experts of them per chunk. A chunk that needs
             # more keeps the pair-rows path.
-            self._expert_tiles_max = routes // EXPERT_TILE + c.experts + 2
+            self._expert_tiles_max = all_routes // EXPERT_TILE + c.experts + 2
             self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
             width = max(c.latent, c.expert_ff)
             rmax, blocks = self._expert_rows_max, c.latent // 32
@@ -294,7 +305,7 @@ class Hy4DeviceSession:
                 "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
             })
         if getattr(self.w, "_g128_gemm", None) is not None:
-            self._expert_tiles_max = routes // EXPERT_TILE + c.experts + 2
+            self._expert_tiles_max = all_routes // EXPERT_TILE + c.experts + 2
             rmax = self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
             width = max(c.latent, c.expert_ff)
             self._grouped_experts[INT4_G128.name] = self._experts_g128
@@ -308,17 +319,19 @@ class Hy4DeviceSession:
         self._head_cm_uploaded = None
         if self.w._head_grouped_i8 is not None:
             # Scratch for per-head projections on the same tiling: expert = head.
+            dense = max(hidden, wide)  # Widest input of a feed-forward projection.
             self._head_tiles_max = max(c.heads) * ((rows + EXPERT_TILE - 1) // EXPERT_TILE) + 2
             hmax = (self._head_tiles_max + 1 & ~1) * EXPERT_TILE
             wide = max(c.kv_rank, c.qk - c.rope)  # per-head input widths: value and key projections
             float_bytes.update({
-                "head_da": hmax * (wide // 32) * EXPERT_I8_PLANES, "head_xs": hmax * (wide // 32),
+                "head_da": max(hmax * wide, chunk * dense) // 32 * EXPERT_I8_PLANES,
+                "head_xs": max(hmax * wide, chunk * dense) // 32,
             })
             other_bytes.update({
                 # Dense projections borrow the arithmetic scratch above, never the head plan.
-                "dense_te": (rows // EXPERT_TILE) * 4, "dense_tr": (rows // EXPERT_TILE) * 4,
-                "dense_tc": (rows // EXPERT_TILE) * 4, "dense_mask": rows * 4,
-                "head_planes": EXPERT_I8_PLANES * hmax * wide,
+                "dense_te": (chunk // EXPERT_TILE) * 4, "dense_tr": (chunk // EXPERT_TILE) * 4,
+                "dense_tc": (chunk // EXPERT_TILE) * 4, "dense_mask": chunk * 4,
+                "head_planes": EXPERT_I8_PLANES * max(hmax * wide, chunk * dense),
                 "head_te": self._head_tiles_max * 4, "head_tr": self._head_tiles_max * 4,
                 "head_tc": self._head_tiles_max * 4,
                 "head_rr": hmax * 4, "head_rs": hmax * 4, "head_rm": hmax * 4,
@@ -379,7 +392,7 @@ class Hy4DeviceSession:
 
     @property
     def prefill_rows(self):
-        return self.rows
+        return self._piece
 
     @property
     def held_tokens(self):
@@ -450,10 +463,18 @@ class Hy4DeviceSession:
         if qtype == Q.BF16 and self._decode_rows(qtype, rows) and n % 8 == 0 and k % 256 == 0:
             self._decode_rows(qtype, rows)(src, ptr, dst, rows, k, n, runtime=self.runtime)
             return
-        launch = self.w._dense_launch(qtype, rows, k, n)
+        launch = self.w._dense_launch(qtype, min(rows, HY4_PREFILL_ROWS), k, n)
         if launch is self.w._dense_iu8 and self._dense_staged(src, ptr, dst, rows, k, n):
             return
-        launch(src, ptr, dst, rows, k, n, runtime=self.runtime, library=self._library(qtype))
+        for first, count in self._pieces(rows):
+            launch = self.w._dense_launch(qtype, count, k, n)
+            launch(src + first * k * 4, ptr, dst + first * n * 4, count, k, n, runtime=self.runtime,
+                   library=self._library(qtype))
+
+    @staticmethod
+    def _pieces(rows):
+        """(first row, rows) of each launch of a kernel or a buffer that covers one piece."""
+        return [(first, min(HY4_PREFILL_ROWS, rows - first)) for first in range(0, rows, HY4_PREFILL_ROWS)]
 
     def _decode_rows(self, codec, rows):
         """Projection whose 2 to 8 rows share each weight read, or None."""
@@ -474,7 +495,10 @@ class Hy4DeviceSession:
         return True
 
     def _dense_staged(self, src, ptr, dst, rows, k, n):
-        """Stage activation planes once for all output columns of a wide projection."""
+        """Stage the activations once for all output columns of a wide projection."""
+        panels = self.w._dense_panels.get(ptr)
+        if self._fp16_product(src, panels, dst, rows, n, k):
+            return True
         gemm = self.w._head_grouped_i8
         if gemm is None or rows < 128 or rows > self.rows or rows % 32 or k % 64 or n < 1024 or n % 16:
             return False
@@ -509,6 +533,14 @@ class Hy4DeviceSession:
              dst, rows, n, k, rows // EXPERT_TILE, planes, **opts)
         return True
 
+    def _fp16_product(self, src, panels, dst, rows, n, k, heads=1):
+        launch = getattr(self.w, '_dense_fp16', None)
+        if (launch is None or not panels or rows < _FP16_MIN_ROWS
+                or self._bytes.get('head_planes', 0) < dense_scratch_bytes(rows, heads, k)):
+            return False
+        launch(src, panels, dst, self._buf['head_planes'], rows, n, k, heads=heads, runtime=self.runtime)
+        return True
+
     def _dense_group(self, names, src, dsts, rows):
         # Gate/up and query/gate share an input. The middle KV projection can
         # be too narrow for panels and still runs independently.
@@ -531,6 +563,8 @@ class Hy4DeviceSession:
                 and self._bytes.get('head_planes', 0) >= tokens * heads * (k // 16) * 20):
             decode(src, packed, self._buf['head_planes'], dst, tokens, heads, k, n, runtime=self.runtime,
                    library=self.w._expert_i8_library)
+            return
+        if self._fp16_product(src, packed, dst, tokens, n, k, heads):
             return
         if self._heads_grouped(ptr, src, dst, tokens, heads, k, n):
             return
@@ -625,6 +659,8 @@ class Hy4DeviceSession:
             raise RuntimeError("Hy4 session cannot be reused after an incomplete step")
         if not tokens or self.position + len(tokens) > self.capacity:
             raise ValueError("Hy4 prefill chunk must be nonempty and fit the remaining context")
+        if len(tokens) > self.rows or (len(tokens) > self._piece and len(tokens) % self._piece):
+            raise ValueError(f"a Hy4 prefill chunk above {self._piece} tokens needs a multiple of it, up to {self.rows}")
         if any(not 0 <= t < self.cfg.vocab for t in tokens):
             raise ValueError("Hy4 prefill chunk contains a token outside the vocabulary")
         self.failed = True
@@ -665,7 +701,10 @@ class Hy4DeviceSession:
                     prefetched = prefetch.take(i) if prefetch is not None else None
                     self._engram(i, tokens, count, prefetched=prefetched)
                 self._gate(i, "attn", count, pending)
-                self._attention(i, count, pos0)
+                for first, rows in self._pieces(count):
+                    self._attention(i, rows, pos0 + first, first)
+                    if self.captures is not None and c.sliding[i]:
+                        self.captures(self._keys[i], pos0 + first + rows)
                 self._gate(i, "ffn", count, (buf["attn_out"], self._c(i, "post_attention_norm.weight")))
                 self._feedforward(i, count, decode=self._decodes(count, pos0))
                 pending = (buf["ffn_out"], self._c(i, "post_ffw_norm.weight"))
@@ -729,23 +768,31 @@ class Hy4DeviceSession:
             if not found:
                 return
         self._stage(rows, buf["eng_rows"])
-        self._stage(np.flatnonzero(valid).astype(np.int32), buf["eng_token"])
+        at = np.flatnonzero(valid)
+        self._stage(at.astype(np.int32), buf["eng_token"])
         width, columns = c.engram.width, c.engram.columns
         hy4_rms_rows(buf["eng_rows"], width, self._c(i, "engram_lookup_norm.weight"), buf["eng_rows"], width,
                      found * columns, width, FP32_EPS, weight_rows=columns, runtime=self.runtime)
-        self._dense(f"blk.{i}.engram_kv.weight", buf["eng_rows"], buf["eng_kv"], found)
-        hy4_engram_delta(buf["x"], buf["eng_kv"], self._c(i, "engram_kv_b.weight"), buf["eng_token"],
-                         self._c(i, "engram_gate.weight"), self._c(i, "engram_pre_gamma.weight"),
-                         self._c(i, "engram_hc_scale.weight"), found, c.hidden, c.hc, runtime=self.runtime)
+        for piece, tokens_in in self._pieces(count):
+            first, last = np.searchsorted(at, (piece, piece + tokens_in)).tolist()
+            if first == last:
+                continue
+            self._dense(f"blk.{i}.engram_kv.weight", buf["eng_rows"] + first * columns * width * 4, buf["eng_kv"],
+                        last - first)
+            hy4_engram_delta(buf["x"], buf["eng_kv"], self._c(i, "engram_kv_b.weight"), buf["eng_token"] + first * 4,
+                             self._c(i, "engram_gate.weight"), self._c(i, "engram_pre_gamma.weight"),
+                             self._c(i, "engram_hc_scale.weight"), last - first, c.hidden, c.hc, runtime=self.runtime)
 
-    def _attention(self, i, count, pos0):
+    def _attention(self, i, count, pos0, first=0):
+        """Attention of ``count`` tokens from position ``pos0``, row ``first`` of the chunk."""
         c, w, buf = self.cfg, self.w, self._buf
         heads, sliding = c.heads[i], c.sliding[i]
         side = "sliding" if sliding else "dense"
         cos, sin = buf[f"cos_{side}"], buf[f"sin_{side}"]
         nope = c.qk - c.rope
+        y, attn_out = buf["y"] + first * c.hidden * 4, buf["attn_out"] + first * c.hidden * 4
         self._dense_group((f"blk.{i}.attn_q_a.weight", f"blk.{i}.attn_kv_a_mqa.weight", f"blk.{i}.attn_gate.weight"),
-                          buf["y"], (buf["q_a"], buf["kv"], buf["gate"]), count)
+                          y, (buf["q_a"], buf["kv"], buf["gate"]), count)
         hy4_rms_rows(buf["q_a"], c.q_rank, self._c(i, "attn_q_a_norm.weight"), buf["q_a"], c.q_rank, count,
                      c.q_rank, c.eps, runtime=self.runtime)
         self._dense(f"blk.{i}.attn_q_b.weight", buf["q_a"], buf["q"], count)
@@ -762,7 +809,7 @@ class Hy4DeviceSession:
                            ring_rows, c.kv_rank, c.rope, pos0, cos, sin, count, runtime=self.runtime)
             hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
                             pos0, runtime=self.runtime)
-        active = self._indexer(i, count, pos0, cos, sin) if c.indexed[i] else None
+        active = self._indexer(i, count, pos0, cos, sin, y) if c.indexed[i] else None
         pos_last = pos0 + count - 1
         seq = min(pos_last + 1, self._key_rows[i]) if sliding else pos_last + 1
         window = c.window if sliding else 0
@@ -775,33 +822,46 @@ class Hy4DeviceSession:
                 seq = c.index_top_k - c.pool + pos0 % c.pool + 1
             hy4_decode_attention(buf["query"], keys, self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
                                  pos0, window, ring_rows, c.kv_rank, self._rank, scale, runtime=self.runtime)
+        elif self._fused(i, count, pos0, window, ring_rows, scale, active):
+            pass
         else:
             step = count if sliding else min(count, self._score_rows)
             stride = pos_last // c.pool
-            for first in range(0, count, step):
-                rows = min(step, count - first)
+            for at in range(0, count, step):
+                rows = min(step, count - at)
                 strided_attention(
-                    self._blas, buf["query"] + first * heads * self._rank * 4, self._keys[i], buf["scores"],
-                    buf["v"] + first * heads * c.kv_rank * 4, self._c(i, "attn_sinks.weight"), rows, heads, self._rank,
-                    c.kv_rank, seq if sliding else pos0 + first + rows, pos0 + first, window, ring_rows, scale,
+                    self._blas, buf["query"] + at * heads * self._rank * 4, self._keys[i], buf["scores"],
+                    buf["v"] + at * heads * c.kv_rank * 4, self._c(i, "attn_sinks.weight"), rows, heads, self._rank,
+                    c.kv_rank, seq if sliding else pos0 + at + rows, pos0 + at, window, ring_rows, scale,
                     runtime=self.runtime, value_product=w._value_product,
-                    active=active and active + first * stride * 4, active_stride=stride,
+                    active=active and active + at * stride * 4, active_stride=stride,
                     score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
-        if self._decode_panel(ptr, buf['attn_out'], buf['vout'], n, k, rows=count):
+        if self._decode_panel(ptr, attn_out, buf['vout'], n, k, rows=count):
             return
         launch = w._attention_output_launch(count, k, n)
-        if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, buf['attn_out'], count, k, n):
+        if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, attn_out, count, k, n):
             return
-        launch(buf["vout"], ptr, buf["attn_out"], count, k, n, runtime=self.runtime, library=self._library(qtype))
+        launch(buf["vout"], ptr, attn_out, count, k, n, runtime=self.runtime, library=self._library(qtype))
         # The residual kernel applies post_attention_norm once, as the reference does inside the add.
 
-    def _indexer(self, i, count, pos0, cos, sin):
+    def _fused(self, i, count, pos0, window, ring_rows, scale, active):
+        """Attention over a history that all queries share, where the one-pass kernel covers it."""
+        launch, buf, heads = getattr(self.w, '_fused_attention', None), self._buf, self.cfg.heads[i]
+        keys = min(pos0, window or pos0) + count
+        if (launch is None or active or count < _FP16_MIN_ROWS or (self._rank, self.cfg.kv_rank) != (KEY_DIM, KV_RANK)
+                or self._bytes.get('score_scratch', 0) < fused_scratch_bytes(count, heads, keys)):
+            return False
+        launch(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], buf["score_scratch"], count,
+               heads, pos0, window, ring_rows, scale, runtime=self.runtime)
+        return True
+
+    def _indexer(self, i, count, pos0, cos, sin, y):
         c, buf = self.cfg, self._buf
         width = c.index_key
-        self._dense(f"blk.{i}.indexer.attn_k.weight", buf["y"], buf["idx_k"], count)
+        self._dense(f"blk.{i}.indexer.attn_k.weight", y, buf["idx_k"], count)
         hy4_rms_rows(buf["idx_k"], width, self._c(i, "indexer.k_norm.weight"), buf["idx_k"], width, count, width,
                      c.eps, runtime=self.runtime)
         values, gates = self._indexer_rows(i)
@@ -823,9 +883,9 @@ class Hy4DeviceSession:
                         width, c.rope, width - c.rope, pos0, runtime=self.runtime)
         projection = self._c(i, 'indexer.proj.weight')
         if count <= 32:
-            hy4_f32_gemv(buf['y'], projection, buf['idx_weights'], count, c.hidden, c.index_heads, runtime=self.runtime)
+            hy4_f32_gemv(y, projection, buf['idx_weights'], count, c.hidden, c.index_heads, runtime=self.runtime)
         else:
-            self._blas.sgemm_rowmajor_nt(buf['y'], projection, buf['idx_weights'], rows=count,
+            self._blas.sgemm_rowmajor_nt(y, projection, buf['idx_weights'], rows=count,
                                          in_features=c.hidden, out_features=c.index_heads)
         hy4_sparse_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
                            pos0, count, runtime=self.runtime)
@@ -867,7 +927,7 @@ class Hy4DeviceSession:
         planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
         te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
         stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, **opts)
-        if w._expert_super is not None and w._expert_gate_up is not None and ids.shape[0] == HY4_PREFILL_ROWS:
+        if w._expert_super is not None and w._expert_gate_up is not None and ids.shape[0] % HY4_PREFILL_ROWS == 0:
             w._expert_gate_up(planes, da, xs, gate_ptr, up_ptr, te, tr, tc, buf["act_c"], rows, n, k, tiles,
                               c.clamps[layer], **opts)
         else:
@@ -876,7 +936,7 @@ class Hy4DeviceSession:
             hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
         stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, **opts)
         # Only the full-chunk Q4_K down projection shares weights between adjacent tiles.
-        if w._expert_super is not None and ids.shape[0] == HY4_PREFILL_ROWS:
+        if w._expert_super is not None and ids.shape[0] % HY4_PREFILL_ROWS == 0:
             opts['pair_tiles'] = True
         gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
         return True
@@ -918,8 +978,10 @@ class Hy4DeviceSession:
                 hy4_f32_gemv(buf["y"], self._c(i, "ffn_gate_inp.weight"), buf["router"], count, hidden, c.experts,
                              runtime=runtime)
             else:
-                self._blas.sgemm_rowmajor_nt(buf["y"], self._c(i, "ffn_gate_inp.weight"), buf["router"],
-                                             rows=count, in_features=hidden, out_features=c.experts)
+                for first, rows in self._pieces(count):
+                    self._blas.sgemm_rowmajor_nt(buf["y"] + first * hidden * 4, self._c(i, "ffn_gate_inp.weight"),
+                                                 buf["router"] + first * c.experts * 4, rows=rows, in_features=hidden,
+                                                 out_features=c.experts)
             hy4_router_topk(buf["router"], self._c(i, "exp_probs_b.bias"), buf["ids"], buf["route_w"], count,
                             c.experts, c.top_k, c.expert_scale, runtime=runtime)
             self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)

@@ -29,7 +29,8 @@ def expert_tile_plan(ids: np.ndarray, *, max_tiles: int | None = None, tile: int
         raise ValueError("expert ids must be [rows, top_k] and the tile size positive")
     experts = int(ids.max()) + 1 if ids.size else 0
     routes = ids.reshape(-1)
-    order = np.argsort(routes, kind="stable")
+    # NumPy sorts 16-bit keys by radix, several times faster than 64-bit ones.
+    order = np.argsort(routes.astype(np.uint16) if experts <= 1 << 16 else routes, kind="stable")
     counts = np.bincount(routes, minlength=experts)
     per_expert = (counts + tile - 1) // tile
     tiles = int(per_expert.sum())

@@ -65,7 +65,7 @@ class FakeSession:
     closed = 0
     fail_after = None
 
-    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None, make_room=None):
+    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None, rows=512, make_room=None):
         self.kind = type(self).__name__
         self.needed, self.prompt_length = needed, prompt_length
         self.steps = 0
