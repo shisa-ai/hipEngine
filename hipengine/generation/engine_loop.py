@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Protocol, Sequence
 
+from hipengine.core.failure import is_device_fault
 from hipengine.dispatch import RequestState, SlotMove, WorkItem, WorkKind
 from hipengine.generation.batch_scheduler import (
     CompletedRequest,
@@ -598,6 +599,8 @@ class SubmitPollTextGenerator:
                     prepare_runner()
             # Locks protect individual scheduler transitions, not whole requests.
             self._loop_lock = threading.Lock()
+            # For each request whose caller waits in ``generate_detailed``: where to put the error that ended it.
+            self._blocking: dict[int, dict[int, BaseException]] = {}
             self._closed = False
             self._submission_priority = _SubmissionPriority()
             self._stream_queue_max_chunks = int(stream_queue_max_chunks)
@@ -1089,10 +1092,13 @@ class SubmitPollTextGenerator:
         if not prompts:
             return []
         submission = self.submit_detailed(replace(request, prompts=prompts))
-        ticks = 0
+        ticks, ended = 0, {}
+        self._blocking.update(dict.fromkeys(submission.request_ids, ended))
         try:
             while not self.generation_complete(submission):
                 events = self.poll(max_ticks=1)
+                if ended:  # Perhaps another caller's poll has seen it.
+                    raise next(iter(ended.values()))
                 if _events_advance_submission_tick(events, submission.request_ids):
                     ticks += 1
                 if not events:
@@ -1110,6 +1116,9 @@ class SubmitPollTextGenerator:
         except Exception:
             self._abort_submission(submission)
             raise
+        finally:
+            for request_id in submission.request_ids:
+                self._blocking.pop(request_id, None)
 
     def submit_detailed(self, request: GenerationRequest) -> GenerationSubmission:
         """Submit rows without driving the shared loop to completion."""
@@ -1219,6 +1228,9 @@ class SubmitPollTextGenerator:
                         error=exc,
                     ),
                 )
+            for event in events:
+                if event.kind in {"failed", "rejected"} and event.request_id in self._blocking:
+                    self._blocking[event.request_id][event.request_id] = event.error
             for request_id in _terminal_failure_request_ids(events):
                 # A contained execution failure already reclaimed its rows in the
                 # loop; retire the submission here so the service never waits on
@@ -1793,6 +1805,7 @@ class _SubmitPollTextRunner:
         self._rows: dict[int, _SubmitPollTextRow] = {}
         self._outputs: dict[int, GenerationOutput] = {}
         self._next_batch_id = 0
+        self._running: tuple[int, ...] = ()  # The rows of the generator's latest call.
 
     def configure_engine_loop(self, config: Any) -> None:
         """Pass serving policy (for example ``prefix_cache``) to a generator that binds it."""
@@ -1854,7 +1867,13 @@ class _SubmitPollTextRunner:
 
         tokens_by_request: dict[int, GeneratedToken] = {}
         for grouped_ids in grouped.values():
-            ids = tuple(grouped_ids)
+            self._running = ids = tuple(grouped_ids)
+            if self.has_outputs(ids):  # From before another group was cancelled.
+                tokens_by_request.update(
+                    (request_id, GeneratedToken(request_id, row_index, finished=True))
+                    for row_index, request_id in enumerate(ids)
+                )
+                continue
             subrequest = self._subset_request(ids)
             detailed = getattr(self._inner, "generate_detailed", None)
             if callable(detailed):
@@ -1872,6 +1891,28 @@ class _SubmitPollTextRunner:
                 self._outputs[request_id] = generation_output
                 tokens_by_request[request_id] = GeneratedToken(request_id, row_index, finished=True)
         return tuple(tokens_by_request[request_id] for request_id in request_ids)
+
+    def contain_execution_failure(
+        self,
+        error: BaseException,
+        *,
+        phase: str,
+        request_ids: tuple[int, ...],
+        work_kind: str,
+    ) -> ExecutionFailure | None:
+        """A request that the generator ended because it was told to is over, and nothing else is.
+
+        The generator has cleaned up behind it, as it does when it runs without this loop. Any other failure
+        stays fatal: nobody here knows what it has left.
+        """
+
+        if (
+            phase != "decode"
+            or not isinstance(error, (GenerationCancelled, GenerationDeadlineExceeded))
+            or is_device_fault(error)
+        ):
+            return None
+        return ExecutionFailure(self._running, phase, work_kind, "partial", str(error), error)
 
     def compact_batch(self, moves: Sequence[SlotMove]) -> None:
         del moves
