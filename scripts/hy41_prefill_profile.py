@@ -28,7 +28,7 @@ from hipengine.runtime import hy4_device  # noqa: E402
 
 SESSION = ("_engram", "_indexer", "_dense_group", "_dense", "_heads", "_experts_g128", "_attention", "_attention_packed", "_output")
 MODULE = ("hy4_hc_gate", "hy4_rms_rows", "hy4_write_keys", "hy4_build_query", "hy4_copy_rows", "hy4_gate_mul",
-          "strided_attention", "dense_stage", "dense_packed", "rope_queries", "hy4_router_topk", "hy4_swiglu", "hy4_add", "hy4_rms_residual")
+          "strided_attention", "dense_stage", "dense_packed", "rope_queries", "fused_selected_attention", "hy4_router_topk", "hy4_swiglu", "hy4_add", "hy4_rms_residual")
 
 
 def text(tokenizer, tokens):
@@ -56,6 +56,8 @@ class Stages:
             mark = (label or name).lstrip("_")
             if name in ("_dense", "_heads"):
                 mark += ":" + str(args[0]).split(".", 2)[-1].removesuffix(".weight")
+            if name == "dense_packed":
+                mark += f":{kwargs.get('heads', 1)}x{args[5]}x{args[6]}"
             self.sync(0)
             start = time.perf_counter()
             self.stack.append(0.)

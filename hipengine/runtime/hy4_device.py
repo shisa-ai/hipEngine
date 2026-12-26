@@ -50,7 +50,7 @@ from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _LINEAR_KEYS, _exper
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
-from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes, rope_queries
+from hipengine.kernels.hip_gfx1151.attention.hy4_fused import KEY_DIM, KV_RANK, fused_scratch_bytes, fused_selected_attention, rope_queries, selected_scratch_bytes
 from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import dense_packed, dense_scratch_bytes, dense_stage, row_pitch
 from hipengine.kernels.hip_gfx1151.int4_g128_expert import int4_g128_stage
 
@@ -278,6 +278,8 @@ class Hy4DeviceSession:
                 scratch = max(scratch, *(value_scratch_bytes(n, h, c.kv_rank, seq) for h, n, seq in shapes))
             if getattr(self.w, '_fused_attention', None) is not None:
                 scratch = max(scratch, *(fused_scratch_bytes(rows, h, min(seq, c.index_top_k) + rows) for h, n, seq in shapes))
+                if indexed and self.capacity > c.index_top_k:
+                    scratch = max(scratch, selected_scratch_bytes(self.capacity))
             other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
         self._grouped_experts = {}
@@ -850,17 +852,23 @@ class Hy4DeviceSession:
         # The residual kernel applies post_attention_norm once, as the reference does inside the add.
 
     def _attention_packed(self, i, count, pos0, first, cos, sin):
-        """``_attention`` with FP16 blocks handed from kernel to kernel, where every query shares one history."""
+        """``_attention`` with FP16 blocks handed from kernel to kernel and scores, softmax and values in one pass."""
         c, w, buf, opts = self.cfg, self.w, self._buf, dict(runtime=self.runtime)
         heads, sliding, scratch = c.heads[i], c.sliding[i], self._bytes.get('head_planes', 0)
         attend, packs = getattr(w, '_fused_attention', None), row_pitch(count)
         names = ("attn_q_a", "attn_gate", "attn_q_b", "attn_output", "attn_k_b", "attn_v_b")
         panels = [(w._head_panels if name.endswith(("k_b", "v_b")) else w._dense_panels).get(
             w._device[f"blk.{i}.{name}.weight"][0]) for name in names] if attend else [None]
-        window = c.window if sliding else 0
+        window, end = c.window if sliding else 0, pos0 + count
+        selects = c.indexed[i] and end > c.index_top_k
+        if selects:
+            covered = pos0 >= c.index_top_k and (heads, c.index_top_k, c.pool) == (32, 2048, 4)
+            needed = selected_scratch_bytes(end)
+        else:
+            covered, needed = True, fused_scratch_bytes(count, heads, min(pos0, window or pos0) + count)
         if (not all(panels) or count < _FP16_MIN_ROWS or (self._rank, c.kv_rank) != (KEY_DIM, KV_RANK)
-                or (c.indexed[i] and pos0 + count > c.index_top_k) or scratch < packs * (2 * c.hidden + 4)
-                or self._bytes.get('score_scratch', 0) < fused_scratch_bytes(count, heads, min(pos0, window or pos0) + count)):
+                or not covered or scratch < packs * (2 * c.hidden + 4)
+                or self._bytes.get('score_scratch', 0) < needed):
             return False
         q_a, gate, q_b, output, k_b, v_b = panels
         y, rank, nope = buf["y"] + first * c.hidden * 4, self._rank, c.qk - c.rope
@@ -882,10 +890,14 @@ class Hy4DeviceSession:
         ring_rows = self._key_rows[i] if sliding else 0
         hy4_write_keys(buf["kv"], rank, buf["kv"] + KV_RANK * 4, rank, self._keys[i], rank, ring_rows, KV_RANK, c.rope,
                        pos0, cos, sin, count, **opts)
-        if c.indexed[i]:
-            self._indexer(i, count, pos0, cos, sin, y)
-        attend(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], buf["score_scratch"], count, heads,
-               pos0, window, ring_rows, float(np.float32(1 / np.sqrt(c.qk))), packed=True, **opts)
+        active = self._indexer(i, count, pos0, cos, sin, y) if c.indexed[i] else None
+        sinks, factor = self._c(i, "attn_sinks.weight"), float(np.float32(1 / np.sqrt(c.qk)))
+        if active:
+            fused_selected_attention(buf["query"], self._keys[i], active, sinks, buf["v"], buf["score_scratch"], count,
+                                     pos0, (end - 1) // c.pool, factor, **opts)
+        else:
+            attend(buf["query"], self._keys[i], sinks, buf["v"], buf["score_scratch"], count, heads, pos0, window,
+                   ring_rows, factor, packed=True, **opts)
         dense_packed(buf["v"], 0, v_b, buf["vout"], count, c.value, KV_RANK, heads=heads, gate=buf["gate"], **opts)
         dense_packed(buf["vout"], 0, output, buf["attn_out"] + first * c.hidden * 4, count, c.hidden, heads * c.value,
                      packed=False, **opts)

@@ -53,3 +53,24 @@ def rope_queries(q, query, cos, sin, rows, heads, qk, rope, pos0, *, runtime=Non
     status = _rope()(q, query, cos, sin, rows, heads, qk, rope, pos0, 0)
     if status:
         (runtime or get_hip_runtime()).check(status)
+
+
+@lru_cache(maxsize=1)
+def _selected():
+    return signed_kernel_fn(_library(), "hipengine_hy4_fused_selected",
+                            (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 3 + (ctypes.c_float, ctypes.c_void_p), ctypes.c_int)
+
+
+def selected_scratch_bytes(keys):
+    """FP16 score rows and value columns of ``keys`` positions in whole groups of four."""
+    return (keys + 3) // 4 * 4 * 2 * (KEY_DIM + KV_RANK)
+
+
+def fused_selected_attention(query, keys, active, sinks, out, scratch, tokens, pos0, stride, scale, *, runtime=None):
+    """32 heads over the 511 groups of four positions that each token selected, and its own group up to itself.
+
+    ``active`` is int32 [tokens, stride]; ``query`` and ``out`` are packed FP16 as in ``fused_attention``.
+    """
+    status = _selected()(query, keys, active, sinks, out, scratch, tokens, pos0, stride, scale, 0)
+    if status:
+        (runtime or get_hip_runtime()).check(status)

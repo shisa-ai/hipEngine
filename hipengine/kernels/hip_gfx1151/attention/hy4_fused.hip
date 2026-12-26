@@ -206,7 +206,154 @@ __global__ __launch_bounds__(256) void fused(const h16* __restrict__ query, cons
       }
     }
 }
+
+// ------------------------------------------------ a history of its own per query
+
+constexpr int kHeads = 32, kGroup = 4, kSelected = 2048;
+using h4 = _Float16 __attribute__((ext_vector_type(4)));
+
+// Groups of four positions: [group][position][576] for the scores, [group][512][position] for the values.
+__global__ void pack_groups(const float* __restrict__ keys, _Float16* __restrict__ rows, _Float16* __restrict__ cols,
+                            int count) {
+  const int n = blockIdx.x * kGroup + (threadIdx.x & 3), group = blockIdx.x, step = threadIdx.x >> 2;
+  for (int i = step * 4; i < kDim; i += blockDim.x) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const _Float16 v = n < count ? (_Float16)keys[(int64_t)n * kDim + i + j] : (_Float16)0;
+      rows[(int64_t)n * kDim + i + j] = v;
+      if (i + j < kRank) cols[((int64_t)group * kRank + i + j) * kGroup + (n & 3)] = v;
+    }
+  }
+}
+
+// One token, 32 heads. Its keys are 511 selected groups and the group it is in, up to itself.
+__global__ __launch_bounds__(256) void fused_selected(const h16* __restrict__ query, const _Float16* __restrict__ rows,
+                                                      const h4* __restrict__ cols, const int* __restrict__ active,
+                                                      const float* __restrict__ sinks, _Float16* __restrict__ out,
+                                                      int pitch, int pos0, int stride, float scale) {
+  __shared__ h16 lq[kSteps][kHeads];
+  __shared__ _Float16 probs[kHeads][kBlock + 8];
+  __shared__ float peaks[kWaves][kHeads], sums[kWaves][kHeads], shrink[kHeads];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
+  const int t = blockIdx.x, pos = pos0 + t, valid = kSelected - 3 + (pos & 3);
+  const int* groups = active + (int64_t)t * stride;
+  const auto group_of = [&](int g) { return g < kSelected / kGroup - 1 ? groups[g] : pos / kGroup; };
+  for (int step = wave; step < kSteps; step += kWaves)
+    lq[step][lane] = query[((int64_t)lane * kSteps + step) * pitch + t];
+  __syncthreads();
+  float top = sinks[lane], total = 1.f;
+  f8 acc[2][4] = {};
+  for (int start = 0; start < kSelected / 16; start += kWaves) {
+    const int first = (start + wave) * 16, key = first + col;
+    const h16* k = reinterpret_cast<const h16*>(rows + ((int64_t)group_of(key / kGroup) * kGroup + (key & 3)) * kDim);
+    f8 s[2] = {};
+    h16 b = k[0];
+    for (int step = 1; step <= kSteps; ++step) {
+      const h16 next = step < kSteps ? k[step] : b;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) s[i] = dot(lq[step - 1][i * 16 + col], b, s[i]);
+      b = next;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        s[i][j] = key < valid ? s[i][j] * scale : -INFINITY;
+        float peak = s[i][j];
+#pragma unroll
+        for (int d = 8; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 16));
+        if (!col) peaks[wave][i * 16 + 2 * j + half] = peak;
+      }
+    __syncthreads();
+    float next = top;
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) next = fmaxf(next, peaks[w][lane]);
+    const float factor = next == top ? 1.f : expf(top - next);
+    total *= factor;
+    top = next;
+    if (!wave) {
+      shrink[lane] = factor;
+      sums[0][lane] = next;
+    }
+    __syncthreads();
+    float fall[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int head = i * 16 + 2 * j + half;
+        const float p = expf(s[i][j] - sums[0][head]);
+        fall[i][j] = shrink[head];
+        probs[head][wave * 16 + col] = (_Float16)p;
+        s[i][j] = p;
+      }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        float sum = s[i][j];
+#pragma unroll
+        for (int d = 8; d; d >>= 1) sum += __shfl_xor(sum, d, 16);
+        if (!col) sums[wave][i * 16 + 2 * j + half] = sum;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[i][c][j] *= fall[i][j];
+      }
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) {
+      h16 p[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) p[i] = *reinterpret_cast<const h16*>(&probs[i * 16 + col][w * 16]);
+      const h4* v[4];
+#pragma unroll
+      for (int g = 0; g < 4; ++g) v[g] = cols + (int64_t)group_of((start + w) * 4 + g) * kRank + wave * 64 + col;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        h16 b;
+        b.s0123 = v[0][c * 16];
+        b.s4567 = v[1][c * 16];
+        b.s89ab = v[2][c * 16];
+        b.scdef = v[3][c * 16];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) acc[i][c] = dot(p[i], b, acc[i][c]);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) total += sums[w][lane];
+    __syncthreads();
+  }
+  if (!wave) shrink[lane] = 1.f / total;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int head = i * 16 + 2 * j + half;
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        out[((int64_t)(head * (kRank / 16) + wave * 4 + c) * pitch + t) * 16 + col] = (_Float16)(acc[i][c][j] * shrink[head]);
+    }
+}
 }  // namespace
+
+// Packed query and out for 32 heads. active [tokens][stride] holds the 511 groups of four positions that each token
+// selected. scratch takes 2176 bytes for each position of whole groups up to the last token.
+extern "C" int hipengine_hy4_fused_selected(const h16* query, const float* keys, const int* active, const float* sinks,
+                                            _Float16* out, _Float16* scratch, int tokens, int pos0, int stride,
+                                            float scale, hipStream_t stream) {
+  if (!query || !keys || !active || !sinks || !out || !scratch || tokens < 1 || pos0 < kSelected ||
+      stride < kSelected / kGroup - 1)
+    return hipErrorInvalidValue;
+  const int count = pos0 + tokens, groups = (count + kGroup - 1) / kGroup;
+  _Float16* cols = scratch + (int64_t)groups * kGroup * kDim;
+  pack_groups<<<groups, 256, 0, stream>>>(keys, scratch, cols, count);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  fused_selected<<<tokens, 256, 0, stream>>>(query, scratch, reinterpret_cast<const h4*>(cols), active, sinks, out,
+                                             (tokens + kQueries - 1) / kQueries * kQueries, pos0, stride, scale);
+  return hipGetLastError();
+}
 
 // query [tokens][heads][576], keys [rows][576], out [tokens][heads][512].
 // With `packed`, query and out are packed FP16 instead: [head][16 values][row], rows padded to a multiple of 64.

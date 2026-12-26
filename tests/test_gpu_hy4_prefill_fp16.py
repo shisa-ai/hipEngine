@@ -175,3 +175,30 @@ def test_dense_with_fp32_weights_matches_float64():
         got = d.get(out, (rows, n))
     want = x.astype(np.float64) @ w.T
     assert np.linalg.norm(got - want) < 1e-3 * np.linalg.norm(want)
+
+
+@pytest.mark.parametrize("pos0, tokens", [(2048, 512), (2049, 70), (7001, 33)])
+def test_selected_attention_matches_float64(pos0, tokens):
+    from hipengine.kernels.hip_gfx1151.attention.hy4_fused import fused_selected_attention, selected_scratch_bytes
+    from hipengine.kernels.hip_gfx1151.hy4_dense_fp16 import row_pitch
+
+    rng, heads, end, pitch = np.random.default_rng(pos0), 32, pos0 + tokens, row_pitch(tokens)
+    query, keys = rng.standard_normal((tokens, heads, 576), np.float32), rng.standard_normal((end, 576), np.float32)
+    sinks, stride = rng.standard_normal(heads, np.float32), (end - 1) // 4
+    active = np.full((tokens, stride), -1, np.int32)
+    for t in range(tokens):
+        active[t, :511] = np.sort(rng.choice((pos0 + t) // 4, 511, replace=False))
+    packed = np.full((heads, 36, pitch, 16), np.nan, np.float16)
+    packed[:, :, :tokens] = query.reshape(tokens, heads, 36, 16).transpose(1, 2, 0, 3)
+    with closing(Device()) as d:
+        out = d.alloc(heads * 512 * pitch * 2)
+        fused_selected_attention(d.put(packed), d.put(keys), d.put(active), d.put(sinks), out,
+                                 d.alloc(selected_scratch_bytes(end)), tokens, pos0, stride, 1 / 16)
+        got = unpack(d.get(out, (heads * 256 * pitch,)).view(np.float16), heads, tokens)
+    want = np.empty(got.shape)
+    for t in range(tokens):
+        pos = pos0 + t
+        seen = np.r_[(active[t, :511, None] * 4 + np.arange(4)).ravel(), pos // 4 * 4:pos + 1]
+        want[t] = attention(query[t:t + 1], keys[seen], sinks, len(seen) - 1, 0, 1 / 16)[0]
+    error = np.linalg.norm(got - want, axis=-1) / np.linalg.norm(want, axis=-1)
+    assert np.isfinite(got).all() and error.max() < 3e-3 and np.sqrt((error ** 2).mean()) < 1e-3
