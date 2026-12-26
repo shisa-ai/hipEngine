@@ -245,7 +245,7 @@ def test_qwen4_exp_generator_runs_greedy_serial_and_stops_at_eos() -> None:
 
     (output,) = generator.generate_detailed(_request())
 
-    assert output.text == "4:5:9"
+    assert output.text == "4:5"
     assert output.generated_token_ids == (4, 5, 9)
     assert output.finish_details.reason == "eos"
     assert runner.steps == [

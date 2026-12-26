@@ -12,6 +12,7 @@ from hipengine.core.rocblas import Rocblas
 from hipengine.execution_profiles import (
     RuntimeProfileKey, RuntimeProfilePlan, VariantSelection, register_runtime_profile_plan, registered_runtime_profile_keys,
 )
+from hipengine.generation.finish import held_tokens
 from hipengine.generation.inkling2_gguf_resident import Inkling2ResidentRunner
 from hipengine.generation.inkling2_mini import Inkling2ReferenceGenerator
 from hipengine.generation.registry import DecodeState, GenerationStreamChunk, GenerationTelemetry, register_text_generator
@@ -253,8 +254,6 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         if len(rows) != 1:
             raise ValueError("Inkling 2 GGUF streaming requires exactly one prompt")
         decoder = DecodeStream(skip_special_tokens=False)
-        prefixes = {sequence[:n] for sequence in request.stop_token_sequences for n in range(1, len(sequence))}
-        max_prefix = max(map(len, prefixes), default=0)
         pending = []
         published = ""
         with ExitStack() as owned:
@@ -266,19 +265,14 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
                 except StopIteration as done:
                     output = done.value
                     finish = output.finish_details
-                    trim = len(finish.stop_sequence) or int(finish.eos_token_id is not None)
-                    ids = output.generated_token_ids
-                    visible = ids[:-trim] if trim else ids
-                    text = self.detokenize(visible)
+                    ids, text = output.generated_token_ids, output.text
                     if not text.startswith(published):
                         raise RuntimeError("Inkling 2 GGUF incremental text disagrees with full decoding")
                     yield GenerationStreamChunk(text=text[len(published):], finish_details=finish,
                                                 telemetry=output.telemetry, generated_token_ids=ids)
                     return
                 pending.append(token)
-                hold = next((n for n in range(min(len(pending), max_prefix), 0, -1)
-                             if tuple(pending[-n:]) in prefixes), 0)
-                emit_count = len(pending) - hold
+                emit_count = len(pending) - held_tokens(pending, request.stop_token_sequences)
                 text = "".join(decoder.step(self.tokenizer, tok) or "" for tok in pending[:emit_count])
                 del pending[:emit_count]
                 if text:

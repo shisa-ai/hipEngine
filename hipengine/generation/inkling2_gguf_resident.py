@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from tokenizers.decoders import DecodeStream
 
 from hipengine.generation.batch_scheduler import GeneratedToken
+from hipengine.generation.finish import answer_end, visible_tokens
 from hipengine.generation.deadline import generation_deadline_expired
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
 from hipengine.generation.sampling import RowSamplingState, SamplingMode, plan_sampler, row_seed_for_index, select_token
@@ -163,29 +164,22 @@ class Inkling2ResidentRunner:
             sampled = select_token(row.logits, row.request, row.sampling)
             token, mode = sampled.token_id, sampled.mode
         row.generated.append(token)
-        stop = token in row.request.stop_token_ids or (not row.request.ignore_eos and token == row.request.eos_token_id)
-        sequence = next((seq for seq in row.request.stop_token_sequences
-                         if tuple(row.generated[-len(seq):]) == seq), ()) if not stop else ()
-        at_limit = len(row.generated) == row.request.max_tokens
-        reason = "stop" if stop or sequence else "length"
+        finish = answer_end(row.request, row.generated, None, sampler_mode=str(mode.value), phase="decode")
         piece = row.decoder.step(self.generator.tokenizer, token) or ""
         row.published += piece
-        finish = None
-        if stop or sequence or at_limit:
-            finish = FinishDetails(reason=reason, eos_token_id=token if stop else None, stop_sequence=sequence,
-                                   length_limit=row.request.max_tokens if reason == "length" else None,
-                                   sampler_mode=str(mode.value), phase="decode")
+        if finish is not None:
             row.output = self._output(row, finish)
-            if not row.output.text.startswith(row.published):
+            whole = self.generator.detokenize(row.generated)  # The engine's stream leaves out what is not text.
+            if not whole.startswith(row.published):
                 raise RuntimeError("Inkling 2 resident incremental decode disagrees with full decoding")
-            piece += row.output.text[len(row.published):]
-        return GeneratedToken(rid, token, finished=bool(stop or sequence), stream_chunk=GenerationStreamChunk(
+            piece += whole[len(row.published):]
+        return GeneratedToken(rid, token, finished=finish is not None and finish.reason != "length", stream_chunk=GenerationStreamChunk(
             text=piece, finish_details=finish, telemetry=None if row.output is None else row.output.telemetry,
             generated_token_ids=None if finish is None else tuple(row.generated)))
 
     def _output(self, row, finish):
         return self.generator._decorate_output(GenerationOutput(
-            self.generator.detokenize(row.generated), generated_token_ids=tuple(row.generated),
+            self.generator.detokenize(visible_tokens(row.generated, finish)), generated_token_ids=tuple(row.generated),
             prompt_tokens=len(row.prompt), finish_details=finish), row.session)
 
     def compact_batch(self, moves):

@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any
 
-from hipengine.generation import FinishDetails, GenerationOutput, GenerationStreamChunk
+from hipengine.generation import FinishDetails, GenerationOutput, GenerationStreamChunk, TokenLogprob
 from hipengine.server.chat_output import (
     _ParsedChatOutput,
     _ParsedToolCall,
@@ -15,6 +16,8 @@ from hipengine.server.chat_output import (
     _split_reasoning,
 )
 from hipengine.server.engine_calls import _coerce_generation_stream_chunk, _safe_count
+from hipengine.server.errors import OpenAIHTTPError
+from hipengine.server.prompt_tokens import _detokenize_ids
 from hipengine.server.request_control import _iterate_with_request_control
 
 
@@ -25,8 +28,9 @@ class _LiteralStopStream:
     a match so its terminal IDs, usage and speculative attribution survive.
     """
 
-    def __init__(self, stop: str | list[str] | None) -> None:
+    def __init__(self, stop: str | list[str] | None, texts: Mapping[tuple[int, ...], str] = MappingProxyType({})) -> None:
         self.stops = tuple(s for s in _stop_strings(stop) if s)
+        self.texts = texts  # Of the stops that the engine leaves out.
         self.matched = False
         self.raw_parts: list[str] = []
         self.pending: list[GenerationStreamChunk] = []
@@ -122,6 +126,8 @@ async def _iterate_with_literal_stops(iterator, control, stops):
     last = None
     try:
         async for token in source:
+            if stops.texts and not stops.matched:
+                token = _with_hidden_stop(_coerce_generation_stream_chunk(token), stops.texts)
             if not stops.stops:
                 yield token
                 continue
@@ -147,6 +153,34 @@ def _literal_stop_terminal_chunk(chunk, matched):
         finish, reason="stop", length_limit=None, eos_token_id=None,
         continuation_eligible=False,
     ))
+
+
+def _stop_texts(engine: Any, sampling: Any) -> dict[tuple[int, ...], str]:
+    """The text of every stop that the engine will look for, by its tokens."""
+
+    stops = {*((token,) for token in sampling.stop_token_ids), *sampling.stop_token_sequences}
+    try:
+        return {tokens: _detokenize_ids(engine, tokens) for tokens in stops}
+    except OpenAIHTTPError:
+        return {}  # Such an engine gets its stops cut by their strings only.
+
+
+def _with_hidden_stop(
+    item: GenerationOutput | GenerationStreamChunk, texts: Mapping[tuple[int, ...], str],
+) -> GenerationOutput | GenerationStreamChunk:
+    """``item`` with the stop that the engine left out of it at the end of its text again.
+
+    An engine hides whole tokens. One of them can begin with a space that is not part of the client's string, and
+    a stop can also be the end of a tool call, which the parser has to see. What the client named is cut later, by one
+    rule for every answer, which also says which string it was.
+    """
+
+    tokens = () if item.finish_details is None else item.finish_details.stop_sequence
+    text = texts.get(tokens)
+    if not text or item.text.endswith(text):
+        return item
+    record = TokenLogprob(token_id=tokens[0], token_text=text)
+    return replace(item, text=item.text + text, token_logprobs=(*item.token_logprobs, record))
 
 
 def _apply_stop(text: str, stop: str | list[str] | None) -> tuple[str, str, str | None]:

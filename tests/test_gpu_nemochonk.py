@@ -1871,7 +1871,7 @@ def test_generator_greedy_uses_device_resident_path(tmp_path: Path, monkeypatch)
         assert stopped.generated_token_ids == stop_expected.generated_token_ids
         assert stopped.finish_details == stop_expected.finish_details
         assert stopped.finish_details.reason == "stop"
-        assert stopped.finish_details.eos_token_id == expected.generated_token_ids[2]
+        assert stopped.finish_details.stop_sequence == (expected.generated_token_ids[2],)
     finally:
         generator.close()
 
@@ -2088,9 +2088,9 @@ def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
 
         # Stop tokens and EOS in verification slots must stop identically.
         stop_token = int(ar.generated_token_ids[1])
-        for stop_kwargs in (
-            {"stop_token_ids": (stop_token,), "ignore_eos": True},
-            {"eos_token_id": stop_token, "ignore_eos": False},
+        for reason, stop_kwargs in (
+            ("stop", {"stop_token_ids": (stop_token,), "ignore_eos": True}),
+            ("eos", {"eos_token_id": stop_token, "ignore_eos": False}),
         ):
             stopped_request = GenerationRequest(
                 prompts=[(5, 6, 7, 8)],
@@ -2102,7 +2102,8 @@ def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
             ar_stopped = generator.generate_detailed(stopped_request)[0]
             mtp_stopped = generator.generate_speculative_mtp_detailed(stopped_request)[0]
             assert mtp_stopped.generated_token_ids == ar_stopped.generated_token_ids
-            assert mtp_stopped.finish_details.reason == "stop"
+            assert mtp_stopped.text == ar_stopped.text
+            assert mtp_stopped.finish_details.reason == ar_stopped.finish_details.reason == reason
 
         # Context boundary: prompt plus generation fills the declared context.
         boundary = GenerationRequest(
@@ -5274,7 +5275,7 @@ def test_generator_resident_mtp_sampled_processed_stops_and_context(tmp_path: Pa
             else:
                 assert got.telemetry.decode_state.sampler_mode == "greedy"
         assert actual[5].finish_details.reason == "stop"
-        assert actual[6].finish_details.reason == "stop"
+        assert actual[6].finish_details.reason == "eos"
         assert len(actual[7].generated_token_ids) == 4
         with pytest.raises(ValueError):
             gen.generate_detailed(

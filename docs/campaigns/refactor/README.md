@@ -14,7 +14,7 @@ owns: Sequence, scope, effort estimates and stopping points for execution and re
 | **F. Decode grouping** | [Complete](#what-f-changed) | A test that records how today's four split points group one tick | One function returns the groups for a tick; the loop only runs them |
 | **G. Speculative recovery** | [Complete](#what-g-changed) | Adapters report facts; one function decides and records | A new adapter supplies facts and undo, not a recovery policy |
 | **H. Resident state** | [Complete](#what-h-changed) | A list of what outlives the step that wrote it, and who may overwrite it | A new execution path cannot forget to collect deferred writes, or overwrite state another cycle still reads |
-| **I. Generator composition** | F is done | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
+| **I. Generator composition** | [Complete](#what-i-found) | Trace one seeded request through direct, streaming and resident generation | A report names a specific extraction with the change it would have saved, or says why none is worth making |
 | **J. Shared-state survey** | [Complete](#what-j-found) | Read the five classes listed below | Each has a specific extraction, a reason to stay whole, or a named question |
 | **[K. Repeated host work](HOST-SCALING.md)** | After all currently scheduled work and reviews | Re-review then-current main for avoidable linear and superlinear work, including new regressions | Recheck old examples, rank current costs and verify retained changes end to end |
 | **[L. Prompt reuse](PREFIX-OWNERSHIP.md)** | In progress: P1, the [inventory](PREFIX-OWNERSHIP.md#what-exists) and Qwen's [retention](PREFIX-OWNERSHIP.md#retention-follows-memory) are done | Trace how each family reuses prompts today | An ordinary paged-attention model reuses prompts with no prefix code of its own |
@@ -317,6 +317,47 @@ Each slot now has its own ticket. A commit needs the ticket its rows were left u
 Trace the same seeded request through direct, streaming and resident generation in `generation/qwen35_gguf.py`, then in Gemma 4 or NemoChonk. Mark where construction, capacity, session acquisition, preparation, execution and result assembly are decided more than once. Include a failure during preparation and one after generation.
 
 E already found three cases. Muse decided its end tokens separately on each route. Inkling's generator did not pass on what its provider declared. The request sizes existed for DFlash2 but not for the two providers that share its base class. A fourth is open: a direct call on plain Qwen GGUF or Gemma 4 accepts `resident_session_key` and ignores it. Look for a common cause before proposing a structure. A new family must not have to implement Qwen's recurrent state, draft alignment or numerical schedules to reuse lifecycle handling.
+
+#### What I found
+
+I traced one seeded request on each route and noted every function of hipEngine that ran (NemoChonk Nano and Qwen3.6-35B-A3B, `zbook`):
+
+- **Direct, streaming and server calls take the same path.** A streaming call runs 511 functions on Nano and 1,230 on Qwen. All but 13 and 12 of them also run in a direct call, and those are the collector that hands out chunks. The server adds its own code and calls the same engine. All of these routes gave the same text on each model.
+- **Drafting is a path of its own**: 1,179 more engine functions on Qwen, 184 on Nano. The drafted text differs on Qwen, which reads the prompt with other kernels then.
+- **Two families share what is around a step.** Of the functions in `generation/`, Nano runs 271, Qwen 339, and 190 are the same ones. Among the others, 12 have the same name in both. These are the methods that the engine loop calls, such as `prefill_batch`, `decode_batch` and `reclaim`.
+
+So the generators repeat many steps, and most of those have an owner by now: F has the groups, G the recovery, H the slots, L the stored prompts. [P6](PREFIX-OWNERSHIP.md#a-model-without-a-line-about-prefixes) made one loop for a model that reads one prompt at a time, and Hy4 and dense Llama use it. What was left without an owner is **when an answer ends, which of its last tokens are not text, and what a stream holds back until that is known.** Nineteen places in ten modules decided the first two and six the third, besides Gemma 4 and Muse Glimmer, and they disagreed:
+
+| Question | Answers before |
+| --- | --- |
+| What is reported for the model's end token? | `eos` in Qwen GGUF, PARO, Qwen 4, Hy4, dense Llama and for drafts; `stop` in NemoChonk, Maple and Inkling, and for Laguna's second end token. The [API](../../API.md) documents `eos` |
+| What is reported for a stop token that the request names? | `stop_sequence` in most; `eos_token_id` in NemoChonk, Maple and Inkling |
+| What does `min_tokens` hold back? | The end token only, as [documented](../../reference/SAMPLING.md); in Qwen 4, Laguna, Hy4, dense Llama and the final trim of drafts also what the request names |
+| Two stop sequences match at the same token. Which one counts? | The longest, or the first in the list. With the first, the text can still contain the other one |
+| Is the stop part of the text? | In a stream no. In a whole answer of NemoChonk, Qwen GGUF, PARO, Maple and Inkling yes. Seen on Nano and on Qwen3.6-35B-A3B: `seven, eight, nine,` and `seven, eight,` for the same request. An answer that ended by itself had `<\|im_end\|>` in its text |
+| Are its log-probabilities part of the answer? | In a stream, Hy4, dense Llama and Gemma 4 no. In a whole answer of the others yes |
+| Does the server name the stop string that matched? | For whole answers, because the engine had left it in. In streams never |
+
+**The extraction is `generation/finish.py`:** `answer_end` says whether the last token ends an answer and why, `visible_tokens` cuts what is not text from tokens, records and pieces alike, and `held_tokens` says what a stream may not publish yet. Ordinary decoding, the check of drafts, the final trim, whole answers and streams use them. `tests/test_unit_finish_rule.py` runs one table of cases through all of these. In `hipengine/generation` and `hipengine/speculative` the change removes about 800 lines and adds 320.
+
+The server had relied on the difference: it found a stop string in the text because whole answers kept it, and the end of a tool call too. It now puts back the text of the stop that the engine reports and cuts it by its own rule, for both kinds of answer.
+
+What it would have saved: each of these changed the rule in one family or one route only.
+
+| Commit | What it repaired |
+| --- | --- |
+| `fb0f71ba8` | Muse Glimmer ignored `ignore_eos` and an end token of the request |
+| `09a5d6f53` | PARO ignored the end token of the request |
+| `4c1995a02` | NemoChonk had no stop sequences on any route |
+| `90c4022fa`, `ccb65a3e3`, `e015e4407` | Drafting routes ended at another token than ordinary decoding, or showed the stop as text |
+
+What is not worth extracting:
+
+- **Gemma 4 and Muse Glimmer keep their own check.** Gemma's sits in its sampler, which can take tokens back and also counts the thinking budget. Muse Glimmer leaves its end token in the text, and there are no weights here to check a change. Both report `stop` for the end token, and the engine has a line for that.
+- **One base class for resident and single-prompt generators.** As the trace shows, what they share has owners. The steps themselves differ in batching, recurrent state and drafts. A common class would need a switch for each.
+- **The cohort planners of Qwen GGUF and Qwen 4.** They let the first of several equal prompts read alone and the others wait. `PromptReuse.later` does the same for NemoChonk. Replacing them saves code and changes when requests start, so it needs its own measurement.
+
+The open question from E, `resident_session_key`, answers itself: since stored prompts are found by their tokens, no generator picks state by that key. Laguna reads only its `append_none`. A direct call may therefore ignore it.
 
 ### J. Survey the shared-state classes
 

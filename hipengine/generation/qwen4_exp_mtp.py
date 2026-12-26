@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Generator
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import finish_details_with_sampling_state, held_tokens, visible_tokens
 from hipengine.generation.qwen4_exp_mtp_stages import (
     consume_proposal_rows,
     prepare_proposal,
@@ -645,10 +645,10 @@ class Qwen4ExpMTPTextProvider:
         )
         return GenerationOutput(
             text=self.target_generator.tokenizer.decode(
-                generated, skip_special=False
+                visible_tokens(generated, finish), skip_special=False
             ),
             generated_token_ids=tuple(generated),
-            token_logprobs=tuple(token_logprobs),
+            token_logprobs=tuple(visible_tokens(token_logprobs, finish)),
             telemetry=telemetry,
             finish_details=finish_details_with_sampling_state(
                 replace(finish, sampler_mode=sampler_mode), sampling_state,
@@ -669,6 +669,7 @@ class Qwen4ExpMTPTextProvider:
             raise ValueError("Qwen4Exp MTP streaming requires exactly one prompt")
         steps = self.iter_generate(request.prompts[0], request)
         generated: list[int] = []
+        records, told = [], 0
         emitted = ""
         try:
             while True:
@@ -680,23 +681,28 @@ class Qwen4ExpMTPTextProvider:
                         raise RuntimeError("Flash-Next tokenizer rewrote published text")
                     yield GenerationStreamChunk(
                         text=output.text[len(emitted):],
+                        token_logprobs=output.token_logprobs[told:],
                         finish_details=output.finish_details,
                         telemetry=output.telemetry,
                         generated_token_ids=output.generated_token_ids,
                     )
                     return
                 generated.extend(progress.token_ids)
+                records.extend(progress.token_logprobs)
+                if progress.finished:
+                    continue  # The output says which of these tokens are text.
+                ready = len(generated) - held_tokens(generated, request.stop_token_sequences)
                 text = self.target_generator.tokenizer.decode(
-                    generated, skip_special=False,
+                    generated[:ready], skip_special=False,
                 ).rstrip("\ufffd")
                 if not text.startswith(emitted):
                     raise RuntimeError("Flash-Next tokenizer rewrote published text")
                 yield GenerationStreamChunk(
                     text=text[len(emitted):],
                     generated_token_ids=tuple(generated),
-                    token_logprobs=progress.token_logprobs,
+                    token_logprobs=tuple(records[told:ready]),
                 )
-                emitted = text
+                emitted, told = text, ready
         finally:
             steps.close()
 

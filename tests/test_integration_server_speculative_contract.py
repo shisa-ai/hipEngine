@@ -32,7 +32,6 @@ from tests.support.speculative_contract import (
     MAX_TOKENS,
     asks_for,
     observed,
-    reference,
 )
 
 # How a client spells each control the completions endpoint has a field for.
@@ -79,7 +78,7 @@ class Engine(PromptPreparingFakeLLM):
     def generate_detailed(self, prompts, params):
         self.plain.append(params)
         request = _generation_request(tuple(prompts), params)
-        return [reference(request, self.case.generator.tokenizer)]
+        return [self.case.reference(request)]
 
     def generate_speculative_detailed(self, prompts, params):
         request = _generation_request(tuple(prompts), params)
@@ -119,7 +118,7 @@ def test_an_explicit_request_gets_the_answer_a_direct_one_would(engine, control)
     (request, output), = engine.drafted
     assert control in requested_controls(request)
     if request.temperature == 0 or engine.case.same_draws:
-        assert observed(output) == observed(reference(request, engine.case.generator.tokenizer))
+        assert observed(output) == observed(engine.case.reference(request))
 
 
 @pytest.mark.parametrize("control", CONTROLS)

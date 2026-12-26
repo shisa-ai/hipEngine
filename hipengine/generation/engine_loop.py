@@ -39,6 +39,7 @@ from hipengine.kvcache import (
     PREFIX_CACHE_DEFAULT,
     resolve_prefix_cache_mode,
 )
+from hipengine.generation.finish import held_tokens, hidden_tokens
 from hipengine.generation.registry import (
     FinishDetails,
     GenerationOutput,
@@ -1704,7 +1705,11 @@ class SubmitPollTextGenerator:
             state = self._stream_states_by_request.get(request_id)
             if state is None:
                 continue
-            for stream_chunk in _stop_safe_resident_stream_chunks(state, event):
+            pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
+            chunks = stop_safe_chunks(pending, event.token_id, event.stream_chunk, state.submission.request)
+            if not pending:
+                del state.pending_stop_chunks_by_request[request_id]
+            for stream_chunk in chunks:
                 if len(state.events) >= _resident_stream_queue_bound(state):
                     state.overflowed_request_ids.add(request_id)
                     self._loop.cancel(request_id, reason="cancel")
@@ -1984,84 +1989,28 @@ def _surrogate_prompt_tokens(prompt: Any) -> tuple[int, ...]:
     return (len(prompt),)
 
 
-def _stop_safe_resident_stream_chunks(
-    state: _ResidentStreamState,
-    event: EngineLoopEvent,
-) -> tuple[GenerationStreamChunk, ...]:
-    """Hold only token chunks that can still complete a configured stop."""
-
-    assert event.request_id is not None and event.token_id is not None
-    assert event.stream_chunk is not None
-    request_id = int(event.request_id)
-    chunk = event.stream_chunk
-    pending = state.pending_stop_chunks_by_request.setdefault(request_id, [])
-    pending.append((int(event.token_id), chunk))
-    finish = chunk.finish_details
-    if finish is not None:
-        suppressed = _resident_stream_suppressed_suffix(
-            pending,
-            finish,
-            state.submission.request,
-        )
-        if suppressed <= 0:
-            output = tuple(item[1] for item in pending)
-        else:
-            output = (
-                *(item[1] for item in pending[:-suppressed]),
-                replace(chunk, text="", token_logprobs=()),
-            )
-        state.pending_stop_chunks_by_request.pop(request_id, None)
-        return output
-
-    prefixes = _resident_stream_proper_stop_prefixes(
-        state.submission.request.stop_token_sequences
-    )
-    token_ids = tuple(item[0] for item in pending)
-    retained = max(
-        (
-            len(prefix)
-            for prefix in prefixes
-            if len(prefix) <= len(token_ids)
-            and token_ids[-len(prefix) :] == prefix
-        ),
-        default=0,
-    )
-    emit_count = len(pending) - retained
-    output = tuple(item[1] for item in pending[:emit_count])
-    del pending[:emit_count]
-    return output
-
-
-def _resident_stream_proper_stop_prefixes(
-    stop_sequences: Sequence[Sequence[int]],
-) -> frozenset[tuple[int, ...]]:
-    return frozenset(
-        tuple(int(token) for token in sequence[:width])
-        for sequence in stop_sequences
-        for width in range(1, len(sequence))
-    )
-
-
-def _resident_stream_suppressed_suffix(
-    pending: Sequence[tuple[int, GenerationStreamChunk]],
-    finish: FinishDetails,
+def stop_safe_chunks(
+    pending: list[tuple[int, GenerationStreamChunk]],
+    token_id: int,
+    chunk: GenerationStreamChunk,
     request: GenerationRequest,
-) -> int:
-    if finish.stop_sequence:
-        return min(len(pending), len(finish.stop_sequence))
-    token_ids = tuple(item[0] for item in pending)
-    if finish.reason == "stop":
-        for sequence in request.stop_token_sequences:
-            normalized = tuple(int(token) for token in sequence)
-            if normalized and len(normalized) <= len(token_ids) and token_ids[
-                -len(normalized) :
-            ] == normalized:
-                return len(normalized)
-        if token_ids and token_ids[-1] in set(request.stop_token_ids):
-            return 1
-    if finish.reason == "eos" and finish.eos_token_id is not None:
-        return 1
-    return 0
+) -> tuple[GenerationStreamChunk, ...]:
+    """What a stream may publish now that ``chunk`` came. ``pending`` keeps what may still become a stop."""
+
+    pending.append((int(token_id), chunk))
+    tokens = [token for token, _ in pending]
+    finish = chunk.finish_details
+    if finish is None:
+        ready = len(pending) - held_tokens(tokens, request.stop_token_sequences)
+        output = tuple(item for _, item in pending[:ready])
+        del pending[:ready]
+        return output
+    shown = len(pending) - min(len(pending), hidden_tokens(finish, tokens, request))
+    output = tuple(item for _, item in pending[:shown])
+    if shown < len(pending):
+        output += (replace(chunk, text="", token_logprobs=()),)
+    pending.clear()
+    return output
 
 
 def _generated_token_request_id(item: GeneratedToken | Sequence[int]) -> int:

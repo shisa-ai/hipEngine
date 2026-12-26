@@ -59,7 +59,7 @@ def test_cpu_reference_generation_uses_shared_sampler_and_enforces_context():
     output, = gen.generate_detailed(req)
     assert output.generated_token_ids == (1,)
     assert output.prompt_tokens == 2
-    assert output.finish_details.reason == "stop"
+    assert output.finish_details.reason == "eos"
     assert output.finish_details.eos_token_id == 1
     assert tokens == [2, 0]
     req = GenerationRequest(prompts=((2, 0),), max_tokens=3, temperature=0, top_p=1, ignore_eos=False)

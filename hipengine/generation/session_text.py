@@ -14,7 +14,7 @@ from threading import RLock
 import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
-from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.finish import answer_end, finish_details_with_sampling_state, held_tokens, hidden_tokens
 from hipengine.generation.prompt_images import prompt_images
 from hipengine.generation.registry import (
     DecodeState, FinishDetails, GenerationOutput, GenerationStreamChunk, GenerationTelemetry, TokenLogprob,
@@ -166,8 +166,6 @@ class SessionTextGenerator:
             yield from self._stream_row(request)
 
     def _stream_row(self, request):
-        prefixes = {stop[:n] for stop in request.stop_token_sequences for n in range(1, len(stop))}
-        longest = max(map(len, prefixes), default=0)
         # Text that may still turn out to belong to a stop sequence waits.
         waiting, sent = [], []
         records, told = [], 0  # A log-probability goes with the text that its token completes.
@@ -178,9 +176,7 @@ class SessionTextGenerator:
                 except StopIteration as done:
                     output = done.value
                     break
-                tokens = tuple(token for token, _, _ in waiting)
-                hold = next((n for n in range(min(len(tokens), longest), 0, -1) if tokens[-n:] in prefixes), 0)
-                ready = len(waiting) - hold
+                ready = len(waiting) - held_tokens([token for token, _, _ in waiting], request.stop_token_sequences)
                 text = "".join(piece for _, piece, _ in waiting[:ready])
                 complete = 0
                 for _, piece, record in waiting[:ready]:
@@ -307,19 +303,10 @@ class SessionTextGenerator:
                     else:
                         details = FinishDetails("stop")
                     break
-                if len(generated) >= request.min_tokens:
-                    if not request.ignore_eos and token == request.eos_token_id:
-                        details, suppressed = FinishDetails("eos", eos_token_id=token), 1
-                        break
-                    if token in request.stop_token_ids:
-                        details, suppressed = FinishDetails("stop", stop_sequence=(token,)), 1
-                        break
-                    for stop in request.stop_token_sequences:
-                        if len(stop) <= len(generated) and tuple(generated[-len(stop):]) == stop:
-                            details, suppressed = FinishDetails("stop", stop_sequence=stop), len(stop)
-                            break
-                    if suppressed:
-                        break
+                ended = answer_end(request, generated, None)
+                if ended is not None and ended.reason != "length":
+                    details, suppressed = ended, hidden_tokens(ended)
+                    break
                 yield token, piece, logprobs[-1] if logprobs else None
                 if i + 1 < request.max_tokens:
                     logits = session.step(token)

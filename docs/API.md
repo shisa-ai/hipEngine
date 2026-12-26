@@ -1667,6 +1667,13 @@ backend's `eos_token_id`, `length_limit`, and `stop_sequence` from the same
 payload: generation may have also reached EOS, but that is not the reported
 cause and a second cause field beside `reason` would contradict it.
 
+What ends an answer is not part of its text: neither the model's end token nor
+the stop that a request names. This holds for direct calls and the server, with
+and without streaming. `generated_token_ids` keeps all tokens, and `logprobs`
+have the entries of the text. `min_tokens` holds back only the model's end
+token; a named stop always ends the answer. Gemma 4 and Muse Glimmer still
+leave their end token in the text of a direct call.
+
 `finish_reason` remains the coarse OpenAI value for compatibility. For example,
 backend `reason: "eos"` is exposed as `finish_reason: "stop"` with
 `finish_details.reason: "eos"`, while backend `reason: "length"` maps to

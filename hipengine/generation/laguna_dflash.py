@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.finish import hidden_tokens
 from hipengine.generation.laguna_gguf import (
     LagunaGGUFGenerator,
     _IncrementalLagunaDecoder,
     _filter_output_specials,
     _laguna_finish_details,
-    _suppressed_suffix_length,
     _visible_generated_ids,
     _with_total_timing,
 )
@@ -259,7 +259,7 @@ class LagunaDFlashTextProvider:
                     yield GenerationStreamChunk(text=text, telemetry=step.telemetry)
                 continue
 
-            suppressed = _suppressed_suffix_length(finish)
+            suppressed = hidden_tokens(finish)
             safe_ids = pending[:-suppressed] if suppressed else pending
             text = decoder.feed(
                 _filter_output_specials(safe_ids, self.target.tokenizer),
@@ -462,7 +462,7 @@ class LagunaDFlashTextProvider:
         prefill_seconds: float,
         counters: _DFlashCounters,
     ) -> GenerationTelemetry:
-        suppressed = 0 if finish is None else _suppressed_suffix_length(finish)
+        suppressed = 0 if finish is None else hidden_tokens(finish)
         diagnostics = {
             "backend": self.target.backend,
             "model": "laguna_gguf",

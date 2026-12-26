@@ -102,6 +102,7 @@ from hipengine.generation.registry import (
     TokenLogprob,
     register_text_generator,
 )
+from hipengine.generation.finish import visible_tokens
 from hipengine.generation.qwen35_gguf_selection import (
     gguf_finish_details,
     gguf_finished,
@@ -4644,7 +4645,7 @@ class Qwen35GGUFBringupGenerator:
                 generated_ids_by_request = native_run.generated_ids
             outputs = [
                 GenerationOutput(
-                    text=self.tokenizer.decode(generated_ids_by_request[row_index]),
+                    text=self._answer_text(generated_ids_by_request[row_index], request),
                     generated_token_ids=tuple(generated_ids_by_request[row_index]),
                     finish_details=gguf_finish_details(
                         generated_ids_by_request[row_index],
@@ -4711,7 +4712,7 @@ class Qwen35GGUFBringupGenerator:
                     generated_ids_by_request[row_index] = list(generated_ids)
                     finish_details = gguf_finish_details(generated_ids, self.tokenizer, request)
                     decode_text_start = time.perf_counter()
-                    text = self.tokenizer.decode(generated_ids)
+                    text = self.tokenizer.decode(visible_tokens(generated_ids, finish_details))
                     _timing_set(row_timing, "decode_text_ms", decode_text_start)
                     _timing_set(row_timing, "request_total_ms", row_start)
                     outputs.append(
@@ -5306,6 +5307,10 @@ class Qwen35GGUFBringupGenerator:
             self._close_mtp_serving_slots(slots, reuse=release_slots_to_pool)
         return resident_slot_count, target_verify_batching
 
+    def _answer_text(self, generated_ids: Sequence[int], request: GenerationRequest) -> str:
+        return self.tokenizer.decode(
+            visible_tokens(generated_ids, gguf_finish_details(generated_ids, self.tokenizer, request)))
+
     def _mtp_generation_output(
         self,
         prompt_ids: list[int],
@@ -5317,7 +5322,7 @@ class Qwen35GGUFBringupGenerator:
         timing: dict[str, float] | None = None,
     ) -> GenerationOutput:
         return GenerationOutput(
-            text=self.tokenizer.decode(generated_ids),
+            text=self._answer_text(generated_ids, request),
             generated_token_ids=generated_ids,
             finish_details=gguf_finish_details(generated_ids, self.tokenizer, request),
             telemetry=_gguf_telemetry(
@@ -13035,8 +13040,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 }
             )
         return GenerationOutput(
-            text=self.generator.tokenizer.decode(generated_ids),
-            token_logprobs=token_logprobs,
+            text=self.generator.tokenizer.decode(visible_tokens(generated_ids, finish_details)),
+            token_logprobs=visible_tokens(token_logprobs, finish_details),
             generated_token_ids=generated_ids,
             finish_details=finish_details,
             telemetry=_gguf_telemetry(
@@ -13251,8 +13256,8 @@ def _gguf_generation_output(
 ) -> GenerationOutput:
     token_logprobs = tuple(gguf_token_logprob(tokenizer, sample) for sample in samples)
     return GenerationOutput(
-        text=tokenizer.decode(tuple(token.token_id for token in token_logprobs)),
-        token_logprobs=token_logprobs,
+        text=tokenizer.decode(visible_tokens(tuple(token.token_id for token in token_logprobs), finish_details)),
+        token_logprobs=visible_tokens(token_logprobs, finish_details),
         generated_token_ids=tuple(token.token_id for token in token_logprobs),
         finish_details=finish_details,
         telemetry=telemetry,
