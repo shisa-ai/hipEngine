@@ -41,18 +41,19 @@ def _cpu_ref(query, key, value, positions, context_counts, heads, kv_heads, scal
         for qh in range(heads):
             kh = qh // kv_group
             qr = query[t, qh]
-            sc = np.array([key[v, kh] @ qr * scale for v in range(vcount)], dtype=np.float32)
-            sc = sc - sc.max()
-            e = np.exp(sc)
-            p = e / e.sum()
-            out[t, qh] = sum(p[v] * value[v, kh] for v in range(vcount))
+            sc = key[:vcount, kh].astype(np.float64) @ qr * scale
+            e = np.exp(sc - sc.max())
+            out[t, qh] = (e / e.sum()) @ value[:vcount, kh]
     return out
 
 
+# 16128 scores fill shared memory; longer histories run in tiles.
+@pytest.mark.parametrize("cache_tokens", [8, 16128, 16129, 40001])
 @pytest.mark.skipif(not _hip(), reason="HIP runtime is not available")
 def test_mtp_dense_attn_f32_multiposition_matches_cpu_reference(
     monkeypatch: pytest.MonkeyPatch,
     hip_test_target_arch: str,
+    cache_tokens: int,
 ) -> None:
     monkeypatch.setenv("HIPENGINE_GGUF_DECODE_REPACK", "1")
     monkeypatch.setenv("HIPENGINE_HIP_ARCH", hip_test_target_arch)
@@ -67,14 +68,13 @@ def test_mtp_dense_attn_f32_multiposition_matches_cpu_reference(
     lib = build_mtp_nextn(load=True)
     rng = np.random.default_rng(0)
     heads, kv_heads, qkd, vhd = 16, 2, 128, 128
-    cache_tokens = 8
     scale = 1.0 / float(np.sqrt(qkd))
     tokens = 4
     query = (rng.standard_normal((tokens, heads, qkd)) * 0.5).astype(np.float32)
     key = (rng.standard_normal((cache_tokens, kv_heads, qkd)) * 0.5).astype(np.float32)
     value = (rng.standard_normal((cache_tokens, kv_heads, vhd)) * 0.5).astype(np.float32)
-    positions = np.array([4, 5, 6, 7], dtype=np.int64)
-    context_counts = np.array([5, 6, 7, 8], dtype=np.int64)
+    positions = np.arange(cache_tokens - 4, cache_tokens, dtype=np.int64)
+    context_counts = positions + 1
 
     ref = _cpu_ref(query, key, value, positions, context_counts, heads, kv_heads, scale)
 

@@ -47,8 +47,6 @@ from hipengine.kernels.vibevoice import resolve_vibevoice_kernels
 from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.yue2 import YuE2Weights
 
-#: Largest context the in-tree span attention kernel can hold in shared memory.
-SPAN_ATTENTION_MAX_CONTEXT = 16000
 
 
 def _upload(host: np.ndarray) -> DeviceBuffer:
@@ -183,10 +181,8 @@ class Yue2ArRuntime:
     ) -> None:
         if isinstance(max_context, bool) or not isinstance(max_context, Integral):
             raise ValueError("max_context must be an integer")
-        if not 0 < max_context <= SPAN_ATTENTION_MAX_CONTEXT:
-            raise ValueError(
-                f"max_context must be in [1, {SPAN_ATTENTION_MAX_CONTEXT}] for the span attention route"
-            )
+        if max_context <= 0:
+            raise ValueError("max_context must be positive")
         if branches not in (1, 2):
             raise ValueError("branches must be 1 (no CFG) or 2 (CFG)")
         if prefill_variant not in ("strict", "hipblaslt"):
@@ -194,6 +190,8 @@ class Yue2ArRuntime:
         if attention_route not in ("auto", "strict", "splitk"):
             raise ValueError("attention_route must be auto, strict or splitk")
         spec = weights.config
+        if max_context > spec.max_position_embeddings:
+            raise ValueError(f"max_context must be in [1, {spec.max_position_embeddings}], the checkpoint's length")
         self.weights = weights
         self.spec = spec
         self.max_context = int(max_context)
@@ -380,7 +378,7 @@ class Yue2ArRuntime:
             keep(
                 _alloc(
                     attention_spans_splitk.workspace_floats(
-                        1, heads, head_dim, attention_spans_splitk.MAX_SPLITS
+                        1, heads, head_dim, attention_spans_splitk.max_splits(self.max_context)
                     )
                     * 4
                 )

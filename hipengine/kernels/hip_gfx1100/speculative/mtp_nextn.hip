@@ -296,6 +296,11 @@ extern "C" int hipengine_mtp_add_f32(
 // One block per (token, q_head). Thread 0 serially scores visible positions
 // into shared mem; all threads softmax-reduce; threads stride over value_head_dim
 // for the weighted sum.  Correctness-first -- M6 rewrites for real shapes.
+// Keys are taken in tiles that fit shared memory, so the context has no limit:
+// each tile rescales what earlier tiles wrote to the running maximum and sum.
+constexpr int kMtpDenseBlock = 256;
+constexpr int64_t kMtpDenseTile = 65536 / sizeof(float) - kMtpDenseBlock;
+
 extern "C" __global__ void hipengine_mtp_dense_attn_f32_kernel(
     const float* __restrict__ query,
     const float* __restrict__ key_cache,
@@ -329,8 +334,8 @@ extern "C" __global__ void hipengine_mtp_dense_attn_f32_kernel(
     vcount = 0;
   }
   extern __shared__ float shared[];
-  float* scores = shared;              // [cache_tokens]
-  float* reduction = shared + cache_tokens;  // [blockDim.x]
+  float* scores = shared;  // [min(cache_tokens, kMtpDenseTile)]
+  float* reduction = shared + (cache_tokens < kMtpDenseTile ? cache_tokens : kMtpDenseTile);
 
   const float* qr = query + (t * heads + qh) * qk_head_dim;
   float* outr = out + (t * heads + qh) * value_head_dim;
@@ -343,14 +348,52 @@ extern "C" __global__ void hipengine_mtp_dense_attn_f32_kernel(
   }
 
   float max_score = -INFINITY;
-  for (int64_t v = 0; v < vcount; ++v) {
-    const float* kr = key_cache + (v * kv_heads + kh) * qk_head_dim;
-    float partial = 0.0f;
-    for (int64_t d = static_cast<int64_t>(threadIdx.x); d < qk_head_dim;
-         d += static_cast<int64_t>(blockDim.x)) {
-      partial += kr[d] * qr[d];
+  float total = 0.0f;
+  for (int64_t start = 0; start < vcount; start += kMtpDenseTile) {
+    const int64_t rows = vcount - start < kMtpDenseTile ? vcount - start : kMtpDenseTile;
+    const float* keys = key_cache + (start * kv_heads + kh) * qk_head_dim;
+    const float* values = value_cache + (start * kv_heads + kh) * value_head_dim;
+    const float previous_max = max_score;
+    for (int64_t v = 0; v < rows; ++v) {
+      const float* kr = keys + v * kv_heads * qk_head_dim;
+      float partial = 0.0f;
+      for (int64_t d = static_cast<int64_t>(threadIdx.x); d < qk_head_dim;
+           d += static_cast<int64_t>(blockDim.x)) {
+        partial += kr[d] * qr[d];
+      }
+      reduction[threadIdx.x] = partial;
+      __syncthreads();
+      for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+          reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+        }
+        __syncthreads();
+      }
+      if (threadIdx.x == 0) {
+        const float score = reduction[0] * scale;
+        scores[v] = score;
+        if (score > max_score) {
+          max_score = score;
+        }
+      }
+      __syncthreads();
     }
-    reduction[threadIdx.x] = partial;
+
+    if (threadIdx.x == 0) {
+      reduction[0] = max_score;
+    }
+    __syncthreads();
+    max_score = reduction[0];
+    __syncthreads();
+
+    float exp_partial = 0.0f;
+    for (int64_t v = static_cast<int64_t>(threadIdx.x); v < rows;
+         v += static_cast<int64_t>(blockDim.x)) {
+      const float e = __expf(scores[v] - max_score);
+      scores[v] = e;
+      exp_partial += e;
+    }
+    reduction[threadIdx.x] = exp_partial;
     __syncthreads();
     for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
       if (threadIdx.x < stride) {
@@ -358,51 +401,19 @@ extern "C" __global__ void hipengine_mtp_dense_attn_f32_kernel(
       }
       __syncthreads();
     }
-    if (threadIdx.x == 0) {
-      const float score = reduction[0] * scale;
-      scores[v] = score;
-      if (score > max_score) {
-        max_score = score;
+    const float kept = start > 0 ? total * __expf(previous_max - max_score) : 0.0f;
+    total = kept + reduction[0];
+    const float inv = total > 0.0f ? 1.0f / total : 0.0f;
+
+    for (int64_t d = static_cast<int64_t>(threadIdx.x); d < value_head_dim;
+         d += static_cast<int64_t>(blockDim.x)) {
+      float acc = start > 0 ? outr[d] * (kept * inv) : 0.0f;
+      for (int64_t v = 0; v < rows; ++v) {
+        acc += scores[v] * inv * values[v * kv_heads * value_head_dim + d];
       }
+      outr[d] = acc;
     }
     __syncthreads();
-  }
-
-  if (threadIdx.x == 0) {
-    reduction[0] = max_score;
-  }
-  __syncthreads();
-  max_score = reduction[0];
-
-  float exp_partial = 0.0f;
-  for (int64_t v = static_cast<int64_t>(threadIdx.x); v < vcount;
-       v += static_cast<int64_t>(blockDim.x)) {
-    const float e = __expf(scores[v] - max_score);
-    scores[v] = e;
-    exp_partial += e;
-  }
-  reduction[threadIdx.x] = exp_partial;
-  __syncthreads();
-  for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      reduction[threadIdx.x] += reduction[threadIdx.x + stride];
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    reduction[0] = (reduction[0] > 0.0f) ? (1.0f / reduction[0]) : 0.0f;
-  }
-  __syncthreads();
-  const float inv = reduction[0];
-
-  for (int64_t d = static_cast<int64_t>(threadIdx.x); d < value_head_dim;
-       d += static_cast<int64_t>(blockDim.x)) {
-    float acc = 0.0f;
-    for (int64_t v = 0; v < vcount; ++v) {
-      const float* vr = value_cache + (v * kv_heads + kh) * value_head_dim;
-      acc += scores[v] * inv * vr[d];
-    }
-    outr[d] = acc;
   }
 }
 
@@ -425,8 +436,9 @@ extern "C" int hipengine_mtp_dense_attn_f32(
       value_head_dim <= 0 || cache_tokens <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  const int block = 256;
-  const int shbytes = static_cast<int>((cache_tokens + block) * sizeof(float));
+  const int block = kMtpDenseBlock;
+  const int64_t tile = cache_tokens < kMtpDenseTile ? cache_tokens : kMtpDenseTile;
+  const int shbytes = static_cast<int>((tile + block) * sizeof(float));
   dim3 grid(static_cast<unsigned int>(tokens), static_cast<unsigned int>(heads));
   hipLaunchKernelGGL(
       hipengine_mtp_dense_attn_f32_kernel,

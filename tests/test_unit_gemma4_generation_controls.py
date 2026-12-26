@@ -187,6 +187,7 @@ def _ar_generator(runner: _ARRunner, tokenizer: _FakeTokenizer) -> Gemma4GGUFGen
         weight_index=None,
         model_plugin=None,
         backend="hip_gfx1100",
+        context_length=8192,
     )
     generator._runner = runner
     generator._tokenizer = tokenizer

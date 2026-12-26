@@ -76,8 +76,7 @@ def _run(context: int, plan, *, evict=None, seed: int = 0):
     """One decode row through both kernels, plus the NumPy reference."""
 
     rng = np.random.default_rng(seed)
-    # The span ABI caps max_live_count at 16000, so the longest case gets no slack.
-    capacity = min(context + 8, 16000)
+    capacity = context + 8
     query = rng.standard_normal((1, Q_HEADS, HEAD_DIM)).astype(np.float32)
     keys = _bf16_bits(rng.standard_normal((capacity, KV_HEADS, HEAD_DIM)))
     values = _bf16_bits(rng.standard_normal((capacity, KV_HEADS, HEAD_DIM)))
@@ -154,7 +153,9 @@ def _plan(context, splits, chunk=None):
         (256, 8),
         (997, 32),   # product depth with the split count the runtime picks
         (997, 64),   # ...and the widest split count a 96-CU part plans for
-        (16000, 64), # the longest context this route can serve
+        (16000, 64), # the last row the strict kernel holds in shared memory
+        (24576, 96), # YuE2's full length, on both kernels' long paths
+        (40001, 157),
     ],
 )
 @requires_hip
@@ -231,15 +232,14 @@ def test_splitk_rejects_geometry_it_does_not_cover():
 
 @pytest.mark.parametrize("compute_units", [40, 96, 128, 2, None])
 def test_plan_split_stays_inside_the_kernel_bounds(compute_units):
-    for context in (1, 2, 8, 31, 32, 97, 512, 998, 4096, 16000):
+    for context in (1, 2, 8, 31, 32, 97, 512, 998, 4096, 16000, 24576, 131072):
         for kv_heads in (1, 2, 4, 8):
             plan = attention_spans_splitk.plan_split(
                 context, kv_heads, compute_units=compute_units
             )
-            assert 1 <= plan.splits <= attention_spans_splitk.MAX_SPLITS
+            assert 1 <= plan.splits <= attention_spans_splitk.max_splits(context)
             assert 1 <= plan.chunk <= attention_spans_splitk.MAX_CHUNK
-            assert plan.covers >= min(context, attention_spans_splitk.MAX_SPLITS
-                                      * attention_spans_splitk.MAX_CHUNK)
+            assert plan.covers >= context
 
 
 def test_plan_split_widens_with_the_device_where_the_context_does_not_fill_it():

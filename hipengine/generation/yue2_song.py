@@ -26,15 +26,9 @@ from hipengine.generation.registry import register_text_generator
 VAE_ENV = "HIPENGINE_YUE2_VAE_DIR"
 VAE_REPO_DIRNAME = "models--m-a-p--YuE2-Vae"
 
-#: The AR span-attention route allocates its K/V for this many positions, and the
-#: runtime rejects a longer prefill. It is the pipeline's real context bound even
-#: though the checkpoint itself declares 24576 positions. The value has to cover the
-#: shipped phase budgets (``DEFAULT_SEMANTIC_SAMPLING.max_tokens``) plus a planning
-#: prefix, or a default request is refused by the resident-context check. 16000 is the
-#: span-attention kernel's shared-memory ceiling, so the pipeline uses the whole
-#: kernel budget.
-DEFAULT_AR_CONTEXT = 16000
+#: The checkpoint's positions. The AR runtime allocates its K/V for this many by default.
 MODEL_CONTEXT = 24576
+DEFAULT_AR_CONTEXT = MODEL_CONTEXT
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
@@ -137,15 +131,10 @@ class YuE2SongGenerator:
     # -- lifecycle ------------------------------------------------------
     @staticmethod
     def _check_context(value: int) -> int:
-        from hipengine.runtime.yue2_ar import SPAN_ATTENTION_MAX_CONTEXT
-
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError("max_context must be an integer")
-        if not 0 < int(value) <= SPAN_ATTENTION_MAX_CONTEXT:
-            raise ValueError(
-                f"max_context must be in [1, {SPAN_ATTENTION_MAX_CONTEXT}] for the "
-                "AR span-attention route"
-            )
+        if not 0 < int(value) <= MODEL_CONTEXT:
+            raise ValueError(f"max_context must be in [1, {MODEL_CONTEXT}], the checkpoint's length")
         return int(value)
 
     def declare_max_sequence_length(self, value: int) -> None:

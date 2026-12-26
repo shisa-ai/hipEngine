@@ -184,6 +184,15 @@ def generator(monkeypatch, tmp_path):
     monkeypatch.setattr(laguna_gguf, "LagunaGGUFResidentSession", _FakeSession)
     monkeypatch.setattr(
         laguna_gguf,
+        "laguna_gguf_config_from_metadata",
+        lambda info: SimpleNamespace(
+            context_length=262_144, head_count_kv=8, key_length=128, value_length=128,
+            layer_types=(laguna_gguf.FULL_ATTENTION,) * 12,
+        ),
+    )
+    monkeypatch.setattr(laguna_gguf, "default_context_length", lambda limit, *_, **__: limit)
+    monkeypatch.setattr(
+        laguna_gguf,
         "get_hip_runtime",
         lambda: SimpleNamespace(
             device_synchronize=lambda: _FakeSession.events.append(("sync",))
@@ -522,7 +531,7 @@ def test_laguna_blocking_generation_suppresses_eot_and_retains_weights(generator
     assert generator.weights.freed is False
     assert generator.materialize_calls[0][1]["repacked_cache"] == generator.cache
     assert [event for event in _FakeSession.events if event[0] == "open"] == [
-        ("open", 4_096, "hip_gfx1151")
+        ("open", 262_144, "hip_gfx1151")
     ]
     assert ("close",) not in _FakeSession.events
     assert output.telemetry.diagnostics is not None
@@ -961,8 +970,8 @@ def test_laguna_abandoned_stream_retires_session(generator) -> None:
 def test_laguna_expired_deadline_and_context_overflow_fail_closed(generator) -> None:
     with pytest.raises(GenerationDeadlineExceeded):
         generator.instance.generate_detailed(_request(deadline_at=time.perf_counter() - 1.0))
-    with pytest.raises(ValueError, match="4096"):
-        generator.instance.generate_detailed(_request(prompts=(tuple(range(4_096)),), max_tokens=2))
+    with pytest.raises(ValueError, match="262144"):
+        generator.instance.generate_detailed(_request(prompts=((1,) * 262_144,), max_tokens=2))
 
     assert generator.materialize_calls == []
 

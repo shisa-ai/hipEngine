@@ -27,10 +27,12 @@ from hipengine.generation.registry import (
 from hipengine.kernels.backends import resolve_backend
 from hipengine.loading.maple import MapleCheckpoint, validate_maple_weight_index
 from hipengine.loading.safetensors import WeightIndex
+from hipengine.runtime.context_length import default_context_length, weight_file_bytes
 from hipengine.runtime.maple import MapleBatchRunner, MapleRunner
 from hipengine.tokenization.maple import MapleTokenizer
 
 _MAPLE_QUANT = "maple_ternary2"
+# The window without a requested length where memory is short; otherwise it grows to the model's length.
 _MAPLE_DEFAULT_CONTEXT = 4_096
 _MAPLE_PUBLIC_BATCH_CAPACITY = 8
 _MAPLE_RESIDENT_EXECUTION_PATH = "maple_scheduler_native_prefill_batch_decode"
@@ -44,7 +46,7 @@ class MapleGenerator:
     weight_index: WeightIndex
     model_plugin: Any
     backend: str = "hip_gfx1151"
-    context_length: int = _MAPLE_DEFAULT_CONTEXT
+    context_length: int | None = None
     runner_type: type[MapleRunner] = field(default=MapleRunner, repr=False)
     resident_batch_enabled: bool = field(default=True, repr=False)
     tokenizer: MapleTokenizer = field(init=False)
@@ -76,11 +78,13 @@ class MapleGenerator:
     def __post_init__(self) -> None:
         self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
         self.backend = resolve_backend(self.backend)
-        self.context_length = int(self.context_length)
         self.checkpoint = MapleCheckpoint(
             index=self.weight_index,
             validation=validate_maple_weight_index(self.weight_index),
         )
+        if self.context_length is None:
+            self.context_length = self._default_context()
+        self.context_length = int(self.context_length)
         if self.context_length <= 0 or self.context_length > self.checkpoint.spec.max_position_embeddings:
             raise ValueError("Maple context_length is outside the checkpoint capacity")
         self.tokenizer = MapleTokenizer.from_model_path(
@@ -103,6 +107,18 @@ class MapleGenerator:
 
     def decode(self, token_ids, *, skip_special: bool = False) -> str:
         return self.tokenizer.decode(token_ids, skip_special=skip_special)
+
+    def _default_context(self) -> int:
+        spec = self.checkpoint.spec
+        if not self.backend.startswith("hip_"):
+            return _MAPLE_DEFAULT_CONTEXT  # free memory is only known through HIP
+        # The shared runner and every batch slot own a full window.
+        windows = 1 + (_MAPLE_PUBLIC_BATCH_CAPACITY if self.resident_batch_enabled else 0)
+        per_token = 2 * 2 * spec.kv_size * spec.layer_types.count("full_attention") * windows
+        return default_context_length(
+            spec.max_position_embeddings, per_token, weight_file_bytes(self.model_path),
+            at_least=_MAPLE_DEFAULT_CONTEXT,
+        )
 
     @property
     def create_resident_model_runner(self):
@@ -671,6 +687,7 @@ def make_maple_generator_cuda_sm120a(
     model_path: str | Path,
     weight_index: WeightIndex,
     model_plugin: Any,
+    max_sequence_length: int | None = None,
 ) -> MapleGenerator:
     from hipengine.runtime.maple_cuda import MapleCudaRunner
 
@@ -679,6 +696,7 @@ def make_maple_generator_cuda_sm120a(
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend="cuda_sm120a",
+        context_length=max_sequence_length,
         runner_type=MapleCudaRunner,
         resident_batch_enabled=False,
     )
@@ -689,12 +707,14 @@ def make_maple_generator_gfx1151(
     model_path: str | Path,
     weight_index: WeightIndex,
     model_plugin: Any,
+    max_sequence_length: int | None = None,
 ) -> MapleGenerator:
     return MapleGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend="hip_gfx1151",
+        context_length=max_sequence_length,
     )
 
 
@@ -703,12 +723,14 @@ def make_maple_generator_gfx1100(
     model_path: str | Path,
     weight_index: WeightIndex,
     model_plugin: Any,
+    max_sequence_length: int | None = None,
 ) -> MapleGenerator:
     return MapleGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
         backend="hip_gfx1100",
+        context_length=max_sequence_length,
     )
 
 

@@ -60,39 +60,6 @@ _F32_BYTES = 4
 #: only sets how the cache is addressed. The KV policy default is 256.
 DEFAULT_INT8_KV_BLOCK_SIZE = 256
 
-#: 64 KiB of shared memory per consumer block, in floats. The consumer sizes its
-#: logit scratch as ``capacity + head_dim + 2 * num_warps`` floats; a context
-#: whose count would exceed this is a named capability miss, reported at load.
-_MAX_CONSUMER_SHARED_FLOATS = 64 * 1024 // _F32_BYTES
-
-#: Warps per consumer block. The kernel's logit scratch is sized for one partial
-#: reduction slot per warp on each side of the row.
-_CONSUMER_NUM_WARPS = 8
-
-
-def int8_kv_consumer_shared_bytes(*, capacity: int, head_dim: int) -> int:
-    """Shared memory the direct INT8 consumer needs for ``capacity`` and ``head_dim``.
-
-    One formula, used by the cache owner and by the runner's admission check, so
-    the two cannot drift: the kernel keeps ``capacity`` logits plus ``head_dim``
-    staging slots plus two partial-reduction slots per warp in LDS. A context
-    that needs more than the 64 KiB gfx1100 block limit is a named capability
-    miss -- reported here, at load, rather than as a launch failure deep inside a
-    forward pass.
-    """
-
-    shared_floats = int(capacity) + int(head_dim) + 2 * _CONSUMER_NUM_WARPS
-    required = shared_floats * _F32_BYTES
-    if shared_floats > _MAX_CONSUMER_SHARED_FLOATS:
-        raise ValueError(
-            "the Gemma 4 direct INT8 attention consumer needs "
-            f"{required} bytes of shared memory for capacity={int(capacity)}, "
-            f"head_dim={int(head_dim)}; this kernel supports at most "
-            f"{_MAX_CONSUMER_SHARED_FLOATS * _F32_BYTES} bytes, so reduce the "
-            "context length"
-        )
-    return required
-
 #: The two consumer variants the layer resolves. Kept here so the owner and its
 #: tests name the same keys the layer selects.
 INT8_ATTENTION_QUANT = "int8_per_token_head"
@@ -225,7 +192,6 @@ class Gemma4Int8KVCache:
                 raise ValueError("attention geometry entries must be positive")
             if num_heads % num_kv_heads != 0:
                 raise ValueError("num_heads must be divisible by num_kv_heads")
-            int8_kv_consumer_shared_bytes(capacity=self.capacity, head_dim=head_dim)
         try:
             self._allocate()
         except BaseException:

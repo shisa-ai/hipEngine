@@ -109,7 +109,7 @@ def test_server_protocol_uses_the_artifact_template(enable_thinking) -> None:
     from hipengine.server.thinking import _thinking_control_from_request
     from hipengine.server.schemas import ChatCompletionRequest
 
-    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object())
+    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object(), context_length=8192)
     generator._tokenizer = SimpleNamespace(chat_template=_TEMPLATE)
     request = ChatCompletionRequest(
         model="test", messages=_MESSAGES,

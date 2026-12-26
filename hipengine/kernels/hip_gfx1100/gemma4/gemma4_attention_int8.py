@@ -92,9 +92,6 @@ _SUPPORTED_GEOMETRIES = frozenset({(16, 8, 256), (16, 2, 512)})
 _GEMMA4_INT8_ATTENTION_QUANT = "int8_per_token_head"
 _GEMMA4_INT8_ATTENTION_VARIANT = "gemma4_direct_spans"
 
-_MAX_SHARED_BYTES = 64 * 1024
-_THREADS = 256
-_NUM_WARPS = _THREADS // 32
 
 # `blockIdx.y` selects the query row. HIP's gridDim.y maximum is 65535, so a
 # larger row count must be refused before launch rather than silently truncated
@@ -405,13 +402,6 @@ def _check_decode_shape(
                 f"hold exactly one position; got {spans.row_positions.numel}"
             )
 
-    shared_bytes = (int(max_context_len) + int(head_dim) + 2 * _NUM_WARPS) * 4
-    if shared_bytes > _MAX_SHARED_BYTES:
-        raise ValueError(
-            f"Gemma 4 direct INT8 attention needs {shared_bytes} bytes of shared memory "
-            f"for max_context_len={max_context_len}, head_dim={head_dim}; this kernel "
-            f"supports at most {_MAX_SHARED_BYTES} bytes"
-        )
     return block_table_len, scale_blocks
 
 
@@ -565,13 +555,6 @@ def _check_prefill_shape(
     if spans.evict_mask is not None and spans.evict_mask.numel < int(max_context_len):
         raise ValueError("evict_mask must cover max_context_len slots")
 
-    shared_bytes = (int(max_context_len) + int(head_dim) + 2 * _NUM_WARPS) * 4
-    if shared_bytes > _MAX_SHARED_BYTES:
-        raise ValueError(
-            f"Gemma 4 direct INT8 prefill needs {shared_bytes} bytes of shared memory "
-            f"for max_context_len={max_context_len}, head_dim={head_dim}; this kernel "
-            f"supports at most {_MAX_SHARED_BYTES} bytes"
-        )
     return block_table_len, scale_blocks
 
 

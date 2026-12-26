@@ -168,9 +168,10 @@ def test_row_subset_logits_agree_with_the_full_projection(tiny_checkpoint, monke
 
 
 @pytest.mark.parametrize("tokens,keys", [(1, 1), (1, 37), (7, 7), (7, 128), (8, 129), (9, 129), (17, 1024), (33, 65)])
+@pytest.mark.parametrize("head_dim", [32, 64, 96, 128, 160, 192, 256])
 @pytest.mark.parametrize("mask_kind", ["causal", "holes", "empty"])
-def test_tiled_attention_matches_the_exact_kernel(tokens, keys, mask_kind):
-    """The tiled route is the default for head_dim 128; the exact one is strict.
+def test_tiled_attention_matches_the_exact_kernel(tokens, keys, head_dim, mask_kind):
+    """The tiled route is the default for these head widths; the exact one is strict.
 
     Shared memory in the tiled kernel is a fixed K/V tile, so ``keys`` only
     changes how many tiles are walked -- the point of the parameterization is
@@ -193,7 +194,7 @@ def test_tiled_attention_matches_the_exact_kernel(tokens, keys, mask_kind):
 
     runtime = get_hip_runtime()
     rng = np.random.default_rng(keys)
-    heads, kv_heads, head_dim = 4, 2, 128
+    heads, kv_heads = 4, 2
     width = heads * head_dim
     kv_width = kv_heads * head_dim
 

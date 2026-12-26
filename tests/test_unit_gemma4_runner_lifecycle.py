@@ -439,8 +439,8 @@ def test_int8_storage_admits_a_context_only_the_selected_consumer_bounds(
     BF16 bound regardless of storage refused these contexts.
 
     The lengths are deliberately not the configured block or window sizes: 8192
-    is unrelated to both bounds, 15700 sits between them, and 15856 is the
-    largest capacity the INT8 consumer fits.
+    is unrelated to both bounds, and 15856 and 15857 are the two sides of the
+    row the INT8 consumer once held in one piece of shared memory.
     """
 
     runner, _, owner_allocator = _fake_allocated_runner(
@@ -457,25 +457,11 @@ def test_int8_storage_admits_a_context_only_the_selected_consumer_bounds(
         runner.close()
 
 
-def test_int8_storage_refuses_a_context_past_its_own_bound(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One token past the INT8 edge is still a named capability miss."""
-
-    with pytest.raises(ValueError, match="shared memory"):
-        _fake_allocated_runner(
-            monkeypatch,
-            config=_wide_config(),
-            capacity=15857,
-            kv_storage="int8_per_token_head",
-        )
-
-
 @pytest.mark.parametrize("capacity", [15700, 15856, 16640, 32771])
 def test_bf16_storage_admits_global_logit_scratch_past_resident_bound(
     monkeypatch: pytest.MonkeyPatch, capacity: int,
 ) -> None:
-    """BF16 can move logits to global scratch; INT8 still has its own bound."""
+    """BF16 moves its logits to global scratch past the shared-memory row."""
     runner, runner_allocator, _ = _fake_allocated_runner(
         monkeypatch,
         config=_wide_config(),

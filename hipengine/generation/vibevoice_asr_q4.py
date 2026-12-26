@@ -5,12 +5,12 @@ This packaging adapter does not certify a new production arithmetic profile.
 import json
 import math
 from threading import RLock
-from hipengine.generation.vibevoice_asr import VibeVoiceASRGenerator
+from hipengine.generation.vibevoice_asr import VibeVoiceASRGenerator, speech_context
 from hipengine.generation.vibevoice_protocol import AUDIO_TOKEN, AUDIO_BOS, AUDIO_EOS, AUDIO_TOKEN_ID, IM_END_ID
 
 
 class VibeVoiceASRQ4Generator(VibeVoiceASRGenerator):
-    def __init__(self, model_path, *, max_sequence_length=4096, backend='auto'):
+    def __init__(self, model_path, *, max_sequence_length=None, backend='auto'):
         from tokenizers import Tokenizer
         from hipengine.loading.gguf import scan_gguf
         from hipengine.loading.vibevoice_assets import read_assets
@@ -20,12 +20,12 @@ class VibeVoiceASRQ4Generator(VibeVoiceASRGenerator):
         from hipengine.runtime.vibevoice_qwen2_q4 import VibevoiceQwen2Q4Runtime
         self._lock = RLock()
         self._closed = False
-        self.max_context = max_sequence_length
         info = scan_gguf(model_path)
         if info.architecture != 'vibevoice-asr':
             raise ValueError('expected hipEngine vibevoice-asr GGUF')
         assets = read_assets(info.metadata)
         config = json.loads(assets['config.json'])
+        self.max_context = speech_context(config['text_config'], model_path, max_sequence_length)
         processor = json.loads(assets['processor_config.json'])
         self.tokenizer = Tokenizer.from_str(assets['tokenizer.json'])
         for token, expected in ((AUDIO_TOKEN, AUDIO_TOKEN_ID), (AUDIO_BOS,151646),

@@ -131,11 +131,11 @@ def test_an_unimplemented_global_score_geometry_is_refused_before_allocation(mon
     assert "16384" in str(caught.value)
 
 
-def test_int8_admission_uses_its_own_consumer_not_the_bf16_global_path() -> None:
+@pytest.mark.parametrize("storage", ["bf16", "int8_per_token_head"])
+@pytest.mark.parametrize("capacity", [15_857, 16_384, 262_144])
+def test_a_wide_global_layer_serves_any_length_in_either_storage(storage, capacity) -> None:
     config = _config(head_dim=512, window=None)
-    gemma4_require_context_capacity(config, 16_384, kv_storage="bf16")
-    with pytest.raises(ValueError, match="INT8 attention consumer"):
-        gemma4_require_context_capacity(config, 16_384, kv_storage="int8_per_token_head")
+    gemma4_require_context_capacity(config, capacity, kv_storage=storage)
 
 
 def test_a_sliding_window_lifts_the_ceiling_it_is_charged(monkeypatch) -> None:

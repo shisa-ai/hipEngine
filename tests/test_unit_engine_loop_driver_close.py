@@ -80,6 +80,7 @@ def test_gemma4_generator_close_releases_its_speculative_provider() -> None:
         weight_index=None,
         model_plugin=None,
         backend="hip_gfx1100",
+        context_length=8192,
     )
     provider = _Provider()
     generator.attach_speculative_provider(provider)

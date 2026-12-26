@@ -28,7 +28,7 @@ def _request(**kwargs):
 
 
 def _generator(tokens=(8, 9, 10)):
-    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object())
+    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object(), context_length=8192)
     iterator = iter(tokens)
     calls = []
     generator._tokenizer = SimpleNamespace(
@@ -105,7 +105,7 @@ def test_unimplemented_generation_controls_fail_before_device_work(options):
 def test_failed_runner_construction_releases_loaded_weights(monkeypatch):
     import hipengine.generation.gemma4_gguf as module
 
-    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object())
+    generator = Gemma4GGUFGenerator("/unused.gguf", object(), object(), context_length=8192)
     generator._reader = object()
     released = []
     weights = SimpleNamespace(free=lambda: released.append(True))

@@ -46,8 +46,8 @@ class VibevoiceQwen2Q4Runtime(VibevoiceQwen2Runtime):
         backend: str = "auto",
     ) -> None:
         if isinstance(max_context, bool) or not isinstance(max_context, Integral) \
-                or not 0 < max_context <= 16000:
-            raise ValueError("max_context must be an integer in [1, 16000]")
+                or max_context <= 0:
+            raise ValueError("max_context must be a positive integer")
         self.prefill_variant = "q4"
         self.prefill_fallback_reason = None
         spec = q4_weights.spec
