@@ -161,6 +161,17 @@ CONFIDENT_EXTRA_DRAFTS = 2
 CONFIDENT_CHAIN_PROBABILITY = 0.6
 
 
+def confident_extra_drafts(generator: Any, budget: int) -> int:
+    """Extra rows reachable only by the default native-graph proposal."""
+
+    if not getattr(generator, "speculative_candidate_budget_is_default", False):
+        return 0
+    # Compact DMS verifies serially; its journal cannot use the extension.
+    if getattr(generator, "dms_metadata_path", None) is not None:
+        return 0
+    return CONFIDENT_EXTRA_DRAFTS if budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH else 0
+
+
 def sampled_route_qualified_for(generator: Any) -> bool:
     """Whether the loaded plugin declares the sampled accept route.
 
@@ -847,12 +858,7 @@ class Qwen35GGUFMTP2Adapter(CycleRecovery):
         self.target_verify_mode = str(target_verify_mode)
         self.candidate_budget = int(candidate_budget)
         # An operator's depth is exact; only the default may grow.
-        self.confident_extra_drafts = (
-            CONFIDENT_EXTRA_DRAFTS
-            if getattr(self.generator, "speculative_candidate_budget_is_default", False)
-            and self.candidate_budget + CONFIDENT_EXTRA_DRAFTS <= MTP2_MAX_CANDIDATE_DEPTH
-            else 0
-        )
+        self.confident_extra_drafts = confident_extra_drafts(self.generator, self.candidate_budget)
         self.quant = str(quant)
         self.target_key = "qwen_dense_gguf"
         self.provider_key = "qwen_nextn_dense"

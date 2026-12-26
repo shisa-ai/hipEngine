@@ -750,6 +750,7 @@ class Q6FullGemmWorkspace:
     def __init__(self) -> None:
         self.weights: dict[tuple, object] = {}
         self.plans: dict[tuple, tuple] = {}
+        self.stream_scratch: dict[tuple, tuple] = {}
         self.bindings: dict[tuple, tuple[HipRuntime, int, int]] = {}
         self.resources: list[tuple[tuple, object, str]] = []
         self.lock = RLock()
@@ -795,6 +796,7 @@ class Q6FullGemmWorkspace:
                     raise RuntimeError("Q6 workspace close requires its allocation device")
                 runtime.stream_synchronize(stream)
             self.plans.clear()
+            self.stream_scratch.clear()
             self.weights.clear()
             try:
                 self.release_since(0)
@@ -879,10 +881,16 @@ def _launch_q6_fullgemm(
         try:
             out_f32 = malloc(rows * out_features * 4, runtime=runtime)
             owner.resources.append((binding, out_f32, "buffer"))
-            workspace = malloc(workspace_nbytes, runtime=runtime)
-            owner.resources.append((binding, workspace, "buffer"))
-            lt = HipblasLt()
-            owner.resources.append((binding, lt, "handle"))
+            # A binding submits under the owner lock to one ordered stream.
+            # Shape-specific descriptors can reuse its handle and scratch.
+            scratch = owner.stream_scratch.get(binding)
+            if scratch is None:
+                workspace = malloc(workspace_nbytes, runtime=runtime)
+                owner.resources.append((binding, workspace, "buffer"))
+                lt = HipblasLt()
+                owner.resources.append((binding, lt, "handle"))
+            else:
+                workspace, lt = scratch
             # Register before initialization so partially created descriptors
             # remain owned if hipBLASLt rejects a layout or preference.
             prob = HipblasLtProblem.__new__(HipblasLtProblem)
@@ -947,6 +955,8 @@ def _launch_q6_fullgemm(
                 except BaseException as cleanup_error:
                     error.add_note(f"Q6 workspace cleanup failed: {cleanup_error!r}")
             raise
+        # Publish only after setup: rollback releases newly acquired resources.
+        owner.stream_scratch[binding] = (workspace, lt)
         plan = (prob, best, out_f32, workspace)
         owner.plans[pkey] = plan
     owner.weights[wkey] = weight_f16

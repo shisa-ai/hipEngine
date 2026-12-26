@@ -45,6 +45,10 @@ lives in
 | Brilliance | [Dad_Vibes/Brilliance](https://codeberg.org/Dad_Vibes/Brilliance) | Two RDNA4 R9700 cards, Windows 11 | `.rad` containers | PowerShell setup and build scripts | Apache-2.0 | radiance on native Windows, without WSL or Docker. |
 | vllm-radiance | [magiccodingman/vllm-radiance](https://github.com/magiccodingman/vllm-radiance) | RDNA4 R9700, qualified on two | Native FP8 or Quark MXFP4 checkpoints | Container image, Docker Compose | Not stated; vLLM and radiance are Apache-2.0 | vLLM's serving with RDNA4 kernels underneath. |
 | paiton-vllm-plugin | [Eliovp-BV/paiton-vllm-plugin](https://github.com/Eliovp-BV/paiton-vllm-plugin) | RDNA4 R9700, one or two | The checkpoint named in each model guide | Docker launchers per model, pip plugin | Apache-2.0 | Per-model guides and containers that carry their own runtime. |
+| Caldera | [yassinsolim/caldera](https://github.com/yassinsolim/caldera) | RDNA 2 through 4, Linux and Windows | NVFP4 and STQ packs | Source build, install script | MIT | Basalt port with separate HIP kernels for each Radeon generation. |
+| Krater | [syntstar/krater](https://github.com/syntstar/krater) | RX 7900 XTX (`gfx1100`), Windows 11 | Basalt NVFP4 and MXFP4 packs | Scripted source build | MIT | Caldera tuned for one card, with speculative decoding and a persistent conversation cache. |
+| Pyroclast | [AlienTekOrigin/Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) | One RDNA 3 or 4 Radeon, tested on RX 7900 XTX | Selected GGUF files and model-specific weights | Source build | Custom noncommercial | Splitting expert computation between CPU and GPU when weights exceed VRAM. |
+| Carnelian | [android-imdad/Carnelian](https://github.com/android-imdad/Carnelian) | RX 7900 XTX (`gfx1100`), Linux | GGUF and EXL3 expert packs | Source build | MIT | Strata fork with fused low-bit prefill and Wave32 expert kernels. |
 | DS41Engine | [vincalkr/DS41Engine](https://github.com/vincalkr/DS41Engine) | One or two RX 7900 XTX (`gfx1100`), Linux | DeepSeek-V4.1-Flash Q2 GGUF plus Engram tables | Source build, fetch script | MIT | Exact routing: every selected expert is computed, from VRAM, RAM, or NVMe. |
 | WHIRL | [tsaipifong/whirl-llm](https://github.com/tsaipifong/whirl-llm) | Radeon 8060S (`gfx1151`) or R9700 (`gfx1201`), Windows 11 | Its own MXFP4 GGUFs | Zip download, run | Apache-2.0 | Zero-install Windows HIP, with three explicit numerics modes. |
 | Kyojin | [Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin) | Strix Halo only (`gfx1151`), one 128 GB mini PC | Own EXL3 packs | Source build, published HF packs | MIT | 300B-class MoE models on one APU, with quality and long-context reports to match. |
@@ -390,6 +394,59 @@ Limits that matter for comparison:
 - R9700 only; other GPUs are explicitly unqualified.
 - One model at a time on a single card.
 - A distribution layer over vLLM, so engine-level behaviour is vLLM's.
+
+### Caldera
+
+[`yassinsolim/caldera`](https://github.com/yassinsolim/caldera) ports
+[Basalt](#basalt) to Linux and Windows on RDNA 2 through 4, including Strix
+Halo. The MIT source distribution includes an installer, an OpenAI-compatible
+server and a web chat. The project publishes [model packs](https://huggingface.co/collections/yassinsolim/caldera-models)
+in formats including NVFP4 and sub-4-bit STQ.
+
+The HIP kernels show how the same engine handles different generations:
+RDNA 2 uses dot products, RDNA 3 adapts matrix tile sizes, and RDNA 4 uses
+native FP8/FP4 matrix instructions for prefill. Its [radiance comparison](https://github.com/yassinsolim/caldera/blob/main/docs/benchmarks/vs-radiance.md)
+separates speculative from ordinary decode and reports host and device memory.
+Check the pack for each card: the comparison changes quantization with capacity.
+
+### Krater
+
+[`syntstar/krater`](https://github.com/syntstar/krater) is an MIT fork of
+[Caldera](#caldera) for the RX 7900 XTX on Windows 11. PowerShell scripts build
+it from source and a Python helper prepares Basalt NVFP4 and MXFP4 packs.
+The author no longer actively maintains it.
+
+The `krater` branch pairs native `gfx1100` attention and expert kernels with
+DFlash 2 or MTP/EAGLE-3 drafting. Its conversation cache survives server
+restarts. Qwen4 needs all experts in VRAM for the author's fastest setup;
+Mistral 5 Nano keeps some in system RAM. The [llama.cpp comparisons](https://github.com/syntstar/krater/blob/krater/docs/krater/benchmarks.md)
+use different quants for Qwen4 and Muse Glimmer.
+
+### Pyroclast
+
+[`AlienTekOrigin/Pyroclast`](https://github.com/AlienTekOrigin/Pyroclast) is
+an independent Rust/HIP engine for a single RDNA 3 or 4 Radeon, tested on the
+RX 7900 XTX. The source carries a [noncommercial license](https://github.com/AlienTekOrigin/Pyroclast/blob/main/LICENSE).
+It runs one model at a time and requires the specific files in its
+[model guide](https://github.com/AlienTekOrigin/Pyroclast/blob/main/docs/MODELS.md),
+including selected Qwen4 GGUFs.
+
+For NemoChonk Nano 95B it splits expert work between CPU and GPU, keeps
+experts in page-locked host memory and supports an optional draft head.
+The project also documents SSD-backed configurations. Some smaller-memory
+results come from limiting a larger machine, not testing smaller cards.
+
+### Carnelian
+
+[`android-imdad/Carnelian`](https://github.com/android-imdad/Carnelian) is an
+MIT fork of [Strata](#strata) for one RX 7900 XTX on Linux with ROCm. The
+`rx7900xtx` branch builds from source and supports GGUF weights and EXL3
+expert packs.
+
+Its [kernel notes](https://github.com/android-imdad/Carnelian/blob/rx7900xtx/docs/RX7900XTX.md)
+cover fused IQ2/IQ3/IQ4_XS prefill and Wave32 expert decode on `gfx1100`.
+For Qwen4, distinguish DFlash2 speculation from the optional Loop Transformer:
+the latter changes the model computation, not just the decoding strategy.
 
 ### DS41Engine
 

@@ -1,0 +1,247 @@
+{
+  "commit": "1c180602471fa89fa57487f3fd51109962aa7d03",
+  "created_at": "2026-12-26T16:34:27Z",
+  "gpu": {
+    "arch": "gfx1100",
+    "device_name": "AMD Radeon Pro W7900",
+    "slug": "gfx1100-amd-radeon-pro-w7900"
+  },
+  "metrics": {
+    "attention.full_decode.rows1.ctx2048.us": {
+      "group": "attention.full_decode",
+      "higher_is_better": false,
+      "key": "attention.full_decode.rows1.ctx2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "block_size": 256,
+        "context": 2048,
+        "head_dim": 256,
+        "num_kv_heads": 2,
+        "num_q_heads": 24,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 213.84599998176176
+    },
+    "attention.full_decode.rows64.ctx2048.us": {
+      "group": "attention.full_decode",
+      "higher_is_better": false,
+      "key": "attention.full_decode.rows64.ctx2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "block_size": 256,
+        "context": 2048,
+        "head_dim": 256,
+        "num_kv_heads": 2,
+        "num_q_heads": 24,
+        "rows": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 2124.0997502900427
+    },
+    "gdn.recurrent_prefill_f32.us": {
+      "group": "gdn",
+      "higher_is_better": false,
+      "key": "gdn.recurrent_prefill_f32.us",
+      "kind": "kernel",
+      "metadata": {
+        "head_k_dim": 128,
+        "head_v_dim": 128,
+        "kernel": "qwen35_gdn_prefill_recurrent_f32",
+        "num_v_heads": 8,
+        "tokens": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 48.062027781270444
+    },
+    "gdn.rmsnorm_gate_bf16.us": {
+      "group": "gdn",
+      "higher_is_better": false,
+      "key": "gdn.rmsnorm_gate_bf16.us",
+      "kind": "kernel",
+      "metadata": {
+        "head_dim": 128,
+        "kernel": "qwen35_gdn_prefill_rmsnorm_gate_bf16",
+        "num_v_heads": 32,
+        "tokens": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 9.700266539137093
+    },
+    "linear.q4_k.decode.rows1.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows1.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 23.854599996758182
+    },
+    "linear.q4_k.decode.rows16.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows16.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 273.6902083900835
+    },
+    "linear.q4_k.decode.rows4.2048x2048.us": {
+      "group": "linear.q4_k.decode",
+      "higher_is_better": false,
+      "key": "linear.q4_k.decode.rows4.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q4_k_gemv_decode",
+        "out_features": 2048,
+        "rows": 4
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 71.94640000105008
+    },
+    "linear.q8_0.decode.rows1.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows1.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 1
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 11.184959820249267
+    },
+    "linear.q8_0.decode.rows2.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows2.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 2
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 12.480699507589224
+    },
+    "linear.q8_0.decode.rows4.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows4.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 4
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 16.62529802591675
+    },
+    "linear.q8_0.decode.rows8.2048x2048.us": {
+      "group": "linear.q8_0.decode",
+      "higher_is_better": false,
+      "key": "linear.q8_0.decode.rows8.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_gemv_decode",
+        "out_features": 2048,
+        "rows": 8
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 24.221983655409602
+    },
+    "linear.q8_0.prefill.rows16.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows16.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 16
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 43.153120689033855
+    },
+    "linear.q8_0.prefill.rows2048.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows2048.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 2048
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 751.4758527737713
+    },
+    "linear.q8_0.prefill.rows512.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows512.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 512
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 196.77629998813455
+    },
+    "linear.q8_0.prefill.rows64.2048x2048.us": {
+      "group": "linear.q8_0.prefill",
+      "higher_is_better": false,
+      "key": "linear.q8_0.prefill.rows64.2048x2048.us",
+      "kind": "kernel",
+      "metadata": {
+        "in_features": 2048,
+        "kernel": "q8_0_t16_wmma_prefill",
+        "out_features": 2048,
+        "rows": 64
+      },
+      "tolerance": 0.08,
+      "unit": "us",
+      "value": 80.28068750718376
+    }
+  },
+  "schema": "hipengine.perf_regression_baseline.v1",
+  "tolerances": {
+    "e2e": 0.06,
+    "kernel": 0.08
+  },
+  "updated_at": "2026-12-26T18:28:45Z"
+}

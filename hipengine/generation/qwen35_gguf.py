@@ -2889,6 +2889,7 @@ class Qwen35GGUFBringupGenerator:
         from hipengine.runtime.qwen35_gguf_runner import (
             _gguf_aotriton_head_major_kv_scratch_nbytes,
             _gguf_bulk_prefill_hidden_plane_count,
+            _gguf_packed_state_linear_bytes,
             _gguf_prefill_hidden_buffer_count,
             _gguf_prefill_scratch_nbytes,
         )
@@ -2941,7 +2942,10 @@ class Qwen35GGUFBringupGenerator:
             # The complete device store is restored only after bulk/oracle
             # release, so these are separate peaks, not additive lifetimes.
             pack_peak = bulk + compact // max(1, layers)
-            restored_peak = compact + split
+            # The speculative term covers the root and each draft. Serial DMS
+            # also journals the state before the root, after bulk release.
+            rollback = _gguf_packed_state_linear_bytes(runner, slot_count=1) if mtp_sized else 0
+            restored_peak = compact + split + rollback
             return (max(pack_peak, restored_peak) + staging
                     + projectors + decisions + norm)
 
@@ -3085,8 +3089,9 @@ class Qwen35GGUFBringupGenerator:
         capacity competes directly with context. Pick the largest capacity in
         (default, 2, 1) whose priced footprint still serves a usable context:
         the pinned context when there is one, otherwise
-        ``_GGUF_AUTO_CAPACITY_MIN_CONTEXT_TOKENS`` (or the model maximum when
-        that is shorter). ``None`` when the route cannot be priced.
+        at least ``_GGUF_AUTO_CAPACITY_MIN_CONTEXT_TOKENS`` and the context
+        that fits in that many BF16 KV bytes, capped at the model maximum.
+        ``None`` when the route cannot be priced.
         """
 
         try:
@@ -3134,7 +3139,17 @@ class Qwen35GGUFBringupGenerator:
                 )
                 if estimate is None:
                     return None
-                if int(estimate.allocatable_context_tokens) >= floor:
+                required = floor
+                if max_sequence_length is None and estimate.page_bytes > 0:
+                    # Preserve the context benefit of smaller KV pages instead
+                    # of spending it all on another resident slot. The priced
+                    # page includes scales, mirrors and mixed storage layers.
+                    layers = cfg.layer_types.count(FULL_ATTENTION)
+                    bf16_page = estimate.block_size * layers * shared_runner.kv_width * 2 * DType.BF16.itemsize
+                    required = max(floor, -(-floor * bf16_page // estimate.page_bytes))
+                    if model_max:
+                        required = min(required, model_max)
+                if int(estimate.allocatable_context_tokens) >= required:
                     break
         finally:
             self._pending_sizing_loop_config = None
@@ -3163,6 +3178,14 @@ class Qwen35GGUFBringupGenerator:
             .replace("-", "_")
         )
         return policy != "off"
+
+    def _mtp_verify_shape(self, capacity: int) -> tuple[int, int]:
+        """Widest provider and target row count sharing one verification buffer."""
+
+        width = max(w for w in (1, 2, 8) if w <= capacity)
+        budget = self._mtp_candidate_budget()
+        extra = _qwen35_gguf_mtp2_module.confident_extra_drafts(self, budget)
+        return width, max(width * (budget + 1), budget + extra + 1)
 
     def _capacity_route_terms(
         self,
@@ -3333,11 +3356,7 @@ class Qwen35GGUFBringupGenerator:
         speculative = None
         if mtp_sized:
             per_verify_row = _gguf_packed_state_linear_bytes(shared_runner, slot_count=1)
-            budget = self._mtp_candidate_budget()
-            width = 1
-            for physical in (2, 8):
-                if physical <= capacity:
-                    width = physical
+            width, verify_rows = self._mtp_verify_shape(capacity)
             draft_fields = {
                 "block_count": 1,
                 "declared_block_count": 1,
@@ -3371,7 +3390,9 @@ class Qwen35GGUFBringupGenerator:
             provider_shapes = sorted({1, width})
 
             def speculative(max_positions: int) -> int:
-                total = width * (budget + 1) * per_verify_row
+                # A native verifier retains its initial rollback snapshot alongside
+                # provisional rows. DMS prices its serial snapshot after prefill.
+                total = (verify_rows + int(server_pool)) * per_verify_row
                 for requests in provider_shapes:
                     draft_plan = _full_stack_scratch_plan(
                         draft_cfg,
@@ -10780,6 +10801,11 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 max_sequence_length=max_sequence_length,
             )
             batch_owner._reset_current_slot_only = True
+            verify_shape = getattr(self.generator, "_mtp_verify_shape", None)
+            if callable(verify_shape):
+                batch_owner._planned_verify_rows = (
+                    verify_shape(self.capacity)[1] if self.generator._mtp_serving_enabled_for_sizing() else 0
+                )
             acquired.append(_GGUFResidentSessionLease(batch_owner, pool_key))
             slot_view = getattr(batch_owner, "resident_slot_view", None)
             if self.capacity > 1 and not callable(slot_view):
