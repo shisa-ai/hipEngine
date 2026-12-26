@@ -1572,8 +1572,14 @@ def test_direct_drafting_calls_reuse_prompts(tmp_path: Path, monkeypatch, temper
             for _ in range(2):
                 assert draft(fresh, prompt)[2:] == (0, False)
             fresh.close()
-        assert generator.generate_detailed(request(text))[0].generated_token_ids == cold[text][0]
-        # An ordinary call has stored nothing that the draft head could go on from. The first drafting one does.
+        # A drafting call goes on from what an ordinary one has stored. The head knows the rest of the prompt only.
+        after_ordinary = make()
+        assert after_ordinary.generate_detailed(request(text))[0].generated_token_ids == cold[text][0]
+        for prompt in (text, other, text[:513]):
+            tokens, _first, start, _lookup = draft(after_ordinary, prompt)
+            assert (tokens, start) == (cold[prompt][0], 512)
+        after_ordinary.close()
+        # After a drafting one the head too goes on where it was.
         for prompt, reused in ((text, 0), (text, 512), (other, 512), (text[:513], 512)):
             tokens, first, start, _lookup = draft(generator, prompt)
             assert start == reused and (tokens, first) == cold[prompt][:2]
@@ -4515,10 +4521,6 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             ),
         )
         try:
-            # An AR-only entry has no target hidden/MTP prefix, so speculative
-            # requests must not reuse it.
-            ar = adapter.generate_detailed(request)[0]
-            mtp_forward_tokens.clear()
             first = run_speculative(adapter, request)
             first_mtp_tokens = list(mtp_forward_tokens)
             mtp_forward_tokens.clear()
@@ -4530,6 +4532,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             mtp_forward_tokens.clear()
             third = run_speculative(adapter, request)
             third_mtp_tokens = list(mtp_forward_tokens)
+            ar = adapter.generate_detailed(request)[0]
             expected_ar = fresh_adapter.generate_detailed(request)[0]
             expected_mtp = run_speculative(fresh_adapter, request)
             expected_divergent = fresh_adapter.generate_detailed(
@@ -4560,6 +4563,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(
             second_prefix = second.telemetry.diagnostics["prefix_cache"]
             divergent_prefix = divergent.telemetry.diagnostics["prefix_cache"]
             third_prefix = third.telemetry.diagnostics["prefix_cache"]
+            assert ar.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 512
             assert first_prefix["reused_tokens"] == 0
             for reused_prefix in (
                 second_prefix,
