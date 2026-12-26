@@ -336,6 +336,22 @@ cat /sys/bus/pci/devices/<pci-address>/gpu_busy_percent   # must fall below 10
 sudo cat /sys/kernel/debug/dri/<pci-address>/amdgpu_gpu_recover   # otherwise reset; affects every GPU client
 ```
 
+### A hang that a remap did not free (27 December 2026)
+
+Two servers ran at once on zbook: Qwen4-35B-A3B and NemoChonk Nano 95B, 97 GB of memory in use together, both with a drafting request. Both stopped about 35 s into a request and stayed so for 16 minutes, until Qwen 4 was ended.
+
+| | Qwen 4 | NemoChonk |
+| --- | --- | --- |
+| Where the engine waited | The copy of the hidden rows after a draft check in the replayed graph (`_read_hidden_seed_rows`) | An upload of the K/V block table (`_upload_block_table`) |
+| Compute units in use, from `cu_occupancy` in KFD's sysfs | 30 to 40 of 40 | 0 |
+| Remaps by the stall guard | 121 in the first 240 s, one each 2 s, without effect | The same rate. One wait ended after 110 s, and the next one stopped again |
+
+- `gpu_busy_percent` was 100 and the power 35 W, at 2,447 MHz. The kernel logged nothing.
+- The number of units stayed the same for seconds and then changed, as when a remap spreads the same waves again. That is no proof of progress.
+- Ending Qwen 4 with SIGABRT freed the GPU within 10 s, without a reset. NemoChonk had units again at once, and the GPU then ran the next model normally. So the waves of one process held the GPU for both.
+
+This differs from the stall above, which a remap frees. A dispatch that never ends, or takes very long, would look like this, because a remap saves its waves and goes on with them. That is not confirmed: the wave state needs root, and nobody captured it. When it happens again, run `scripts/capture_gfx1151_stall.py` on the process with units in use, before anything ends it. Seen once. Other pairs of models ran side by side for some minutes each that day without it.
+
 ### Corrections to the first capture
 
 - `CP_HQD_PERSISTENT_STATE` bit 31 is `DISP_ACTIVE`. It reads both 0 and 1
