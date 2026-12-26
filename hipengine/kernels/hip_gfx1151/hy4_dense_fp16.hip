@@ -66,18 +66,25 @@ __device__ __forceinline__ float sigmoid(float v) {
 // `Weights` names what `panels` is: those panels, an FP32 matrix [heads * n][k], or the Q8_0 rows of a GGUF file,
 // where each column has blocks of an FP16 scale and 32 codes.
 enum { kPanels, kFloats, kBlocks };
+// Ten waves per SIMD (at most 144 vector registers) keep five workgroups on each of the 20 processors. Attention
+// output has 96 long workgroups for 512 rows: with room for only 80, the last 16 run almost alone.
 template <bool Packed, int Weights>
-__global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const float* __restrict__ scale,
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10))) void gemm(const h16* __restrict__ x, const float* __restrict__ scale,
                                             const _Float16* __restrict__ gate, const uint8_t* __restrict__ panels,
                                             void* __restrict__ out, int rows, int pitch, int heads, int n, int k,
                                             int steps, int out_steps) {
   __shared__ _Float16 lw[2][kCols][kPad];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
-  const int head = blockIdx.z, r0 = blockIdx.x * kRows, c0 = blockIdx.y * kCols, nb = k / 32;
+  // The direction with fewer tiles runs fastest, so that workgroups which run together share what they read.
+  const bool flip = (rows + kRows - 1) / kRows > (n + kCols - 1) / kCols;
+  const int head = blockIdx.z, r0 = (flip ? blockIdx.y : blockIdx.x) * kRows, c0 = (flip ? blockIdx.x : blockIdx.y) * kCols;
+  const int nb = k / 32;
   const int at = tid & 127, half = tid >> 7;
   const int64_t panel_bytes = (int64_t)nb * 544;
   const uint8_t* panel = panels + ((int64_t)(head * n + c0) / 16 + at / 16) * panel_bytes;
   const bool in_col = c0 + at < n;
+  uint4 code = {0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u};
+  _Float16 d = 0;
   const auto load = [&](int b, h16& w) {
     w = h16{};
     if constexpr (Weights == kFloats) {
@@ -86,8 +93,6 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
 #pragma unroll
       for (int j = 0; j < 16; ++j) w[j] = in[j];
     } else if (in_col) {
-      uint4 code;
-      _Float16 d;
       if constexpr (Weights == kBlocks) {
         const uint8_t* block = panels + (((int64_t)head * n + c0 + at) * nb + b) * 34;
         __builtin_memcpy(&d, block, 2);
@@ -96,11 +101,14 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
         d = reinterpret_cast<const _Float16*>(panel + (int64_t)nb * 512 + b * 32)[at & 15];
         __builtin_memcpy(&code, panel + (int64_t)b * 512 + half * 256 + (at & 15) * 16, 16);
       }
-      code.x ^= 0x80808080u; code.y ^= 0x80808080u; code.z ^= 0x80808080u; code.w ^= 0x80808080u;
-      w = (widen(code) - (_Float16)1152) * d;
     }
   };
+  // Codes become FP16 only here, after the products of the block before: on arrival, every block would wait for memory.
   const auto put = [&](int slot, h16 w) {
+    if constexpr (Weights != kFloats) {
+      const uint4 bytes = {code.x ^ 0x80808080u, code.y ^ 0x80808080u, code.z ^ 0x80808080u, code.w ^ 0x80808080u};
+      w = (widen(bytes) - (_Float16)1152) * d;
+    }
     *reinterpret_cast<h16*>(&lw[slot][at][half * 16]) = w;
   };
   const int m = (wave >> 1) * 32 + col, c = (wave & 1) * 64 + col;
@@ -108,24 +116,24 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
   const h16* rows1 = x + (int64_t)head * steps * pitch + min(r0 + m + 16, rows - 1);
   f8 acc[2][4] = {};
   h16 w, left[2][2];
-  const auto input = [&](int b) {
-#pragma unroll
-    for (int s = 0; s < 2; ++s) {
-      left[0][s] = rows0[(int64_t)(b * 2 + s) * pitch];
-      left[1][s] = rows1[(int64_t)(b * 2 + s) * pitch];
-    }
+  const auto input = [&](int b, int s) {
+    left[0][s] = rows0[(int64_t)(b * 2 + s) * pitch];
+    left[1][s] = rows1[(int64_t)(b * 2 + s) * pitch];
+  };
+  // Only local memory needs an order here; __syncthreads would also drop the first-level cache.
+  const auto sync = [] {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
   };
   load(0, w);
-  input(0);
+  input(0, 0);
+  input(0, 1);
   put(0, w);
-  __syncthreads();
+  sync();
   for (int b = 0; b < nb; ++b) {
     const int slot = b & 1;
-    const h16 now[2][2] = {{left[0][0], left[0][1]}, {left[1][0], left[1][1]}};
-    if (b + 1 < nb) {
-      load(b + 1, w);
-      input(b + 1);
-    }
+    if (b + 1 < nb) load(b + 1, w);
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
       h16 right[4];
@@ -134,10 +142,11 @@ __global__ __launch_bounds__(256) void gemm(const h16* __restrict__ x, const flo
 #pragma unroll
       for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = dot(now[i][s], right[j], acc[i][j]);
+        for (int j = 0; j < 4; ++j) acc[i][j] = dot(left[i][s], right[j], acc[i][j]);
+      if (b + 1 < nb) input(b + 1, s);  // Into the registers just used.
     }
     if (b + 1 < nb) put(slot ^ 1, w);
-    __syncthreads();
+    sync();
   }
 #pragma unroll
   for (int i = 0; i < 2; ++i)
@@ -179,7 +188,8 @@ extern "C" int hipengine_hy4_dense_fp16_gemm(const h16* x, const float* scale, c
   if (!x || !panels || !out || rows < 1 || pitch < rows || heads < 1 || n < 16 || n % 16 || k < 64 || k % 32 ||
       steps < k / 16 || out_steps < n / 16 || (gate && !packed) || weights < kPanels || weights > kBlocks || (weights && packed))
     return hipErrorInvalidValue;
-  const dim3 grid((rows + kRows - 1) / kRows, (n + kCols - 1) / kCols, heads);
+  const int down = (rows + kRows - 1) / kRows, across = (n + kCols - 1) / kCols;
+  const dim3 grid(min(down, across), max(down, across), heads);
   if (weights == kFloats)
     gemm<false, kFloats><<<grid, 256, 0, stream>>>(x, scale, gate, panels, out, rows, pitch, heads, n, k, steps, out_steps);
   else if (weights == kBlocks)
